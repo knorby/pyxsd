@@ -176,6 +176,12 @@ def test_distribution_checks_run_the_offline_xslt_install_test(filename):
     ]
     assert len(pinned) == 1, filename
     assert pinned[0]["env"]["PYXSD_DIST_DIR"] == "dist"
+    if filename == "ci.yml":
+        command = pinned[0]["run"]
+        assert "uv sync --locked --extra mcp" in command
+        assert (
+            "uv pip install --python .venv/bin/python --reinstall defusedxml elementpath" in command
+        ), "cold uv caches must contain runtime packages for the offline archive probes"
 
 
 def test_registry_publication_is_separate_from_github_and_uses_oidc():

@@ -33,6 +33,11 @@ jobs:
       - name: Build and test distribution contents outside the checkout
         run: |
           uv build
+          uv sync --locked --extra mcp
+          # A pyproject change gives setup-uv a cold cache. uv run can install
+          # without retaining every registry artifact, so warm both runtime
+          # packages explicitly before the tests disable network access.
+          uv pip install --python .venv/bin/python --reinstall defusedxml elementpath
           uv run --locked --extra mcp pytest tests/test_distributions.py tests/xslt/test_distribution.py -q
         env:
           PYXSD_DIST_DIR: dist
