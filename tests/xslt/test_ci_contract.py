@@ -688,6 +688,14 @@ def test_standalone_corpus_job_never_weakens_unit_coverage() -> None:
     base_run = next(run for run in unit_runs if "--cov --cov-branch" in run)
     assert "-n 4" in base_run
     assert "--dist loadfile" in base_run
+    assert "--cov-fail-under=0" in base_run
+
+    coverage_steps = workflow_steps(ci["jobs"]["coverage"])
+    coverage_runs = "\n".join(step.get("run", "") for step in coverage_steps)
+    assert "validate_coverage_data" in coverage_runs
+    assert "coverage combine coverage-data" in coverage_runs
+    assert "coverage report --show-missing" in coverage_runs
+    assert "--cov-fail-under=0" not in coverage_runs
 
     for job in load_workflow()["jobs"].values():
         for step in workflow_steps(job):

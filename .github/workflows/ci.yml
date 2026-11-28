@@ -33,6 +33,11 @@ jobs:
       - name: Build and test distribution contents outside the checkout
         run: |
           uv build
+          uv sync --locked --extra mcp
+          # A pyproject change gives setup-uv a cold cache. uv run can install
+          # without retaining every registry artifact, so warm both runtime
+          # packages explicitly before the tests disable network access.
+          uv pip install --python .venv/bin/python --reinstall defusedxml elementpath
           uv run --locked --extra mcp pytest tests/test_distributions.py tests/xslt/test_distribution.py -q
         env:
           PYXSD_DIST_DIR: dist
@@ -138,13 +143,24 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    # 20 min: the four-way parallel coverage run covers the base suite, and
-    # the XSD Test Suite runs concurrently in its own `xsts` job.
-    timeout-minutes: 20
+    # Functional suites bound every job to ten minutes. Coverage is combined
+    # only after all six suites on a Python version have run successfully.
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        group:
+          [
+            core,
+            xslt-engine,
+            xslt-operations,
+            relaxng-schema,
+            relaxng-patterns,
+            relaxng-instances,
+            data,
+            examples,
+          ]
     steps:
       - uses: actions/checkout@v7
 
@@ -154,10 +170,12 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Resolve the pinned xsdtests corpus commit
+        if: matrix.group == 'core'
         id: corpus
         run: echo "sha=$(git rev-parse HEAD:tests/xsts/corpus)" >> "$GITHUB_OUTPUT"
 
       - name: Cache the xsdtests corpus submodule
+        if: matrix.group == 'core'
         uses: actions/cache@v6
         with:
           path: |
@@ -166,9 +184,11 @@ jobs:
           key: xsdtests-${{ runner.os }}-${{ steps.corpus.outputs.sha }}
 
       - name: Check out the xsdtests corpus
+        if: matrix.group == 'core'
         run: git submodule update --init --depth 1 tests/xsts/corpus
 
       - name: Cache downloaded example schemas
+        if: matrix.group == 'examples'
         id: schemas
         uses: actions/cache@v6
         with:
@@ -182,13 +202,14 @@ jobs:
         run: uv sync --group dev --python ${{ matrix.python-version }}
 
       - name: Download example schemas
-        if: steps.schemas.outputs.cache-hit != 'true'
+        if: matrix.group == 'examples' && steps.schemas.outputs.cache-hit != 'true'
         run: |
           uv run python examples/musicxml/download_sources.py --only musicxml-schema
           uv run python examples/gpx/download_schemas.py
           uv run python examples/docx/download_schemas.py
 
       - name: Cache the conformance corpus
+        if: matrix.group == 'examples'
         id: conformance
         uses: actions/cache@v6
         with:
@@ -196,22 +217,64 @@ jobs:
           key: conformance-schemas-${{ runner.os }}-${{ hashFiles('tests/conformance/fetch.py') }}
 
       - name: Fetch the conformance corpus
-        if: steps.conformance.outputs.cache-hit != 'true'
+        if: matrix.group == 'examples' && steps.conformance.outputs.cache-hit != 'true'
         run: uv run python -m tests.conformance.fetch
 
       - name: Run tests with coverage
-        run: uv run pytest -n 4 --dist loadfile --cov --cov-branch --cov-report=xml --cov-report=term-missing --ignore=tests/mcp
+        run: uv run python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- -n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0
         env:
-          PYXSD_RUN_RELAXNG: "1"
+          COVERAGE_FILE: .coverage.${{ matrix.group }}
 
-      - name: Upload coverage artifact
+      - name: Upload coverage data
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-${{ matrix.python-version }}
-          path: |
-            .coverage
-            coverage.xml
+          name: coverage-data-${{ matrix.python-version }}-${{ matrix.group }}
+          path: .coverage.${{ matrix.group }}
           include-hidden-files: true
+
+      - name: Benchmark the conformance corpus
+        if: matrix.group == 'examples' && github.event_name == 'pull_request'
+        run: uv run python -m tests.conformance.run --json > conformance-benchmarks.json
+
+      - name: Upload conformance benchmarks artifact
+        if: matrix.group == 'examples' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: conformance-benchmarks-${{ matrix.python-version }}
+          path: conformance-benchmarks.json
+
+  coverage:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync environment
+        run: uv sync --group dev --python ${{ matrix.python-version }}
+
+      - name: Download coverage data
+        uses: actions/download-artifact@v8
+        with:
+          pattern: coverage-data-${{ matrix.python-version }}-*
+          path: coverage-data
+          merge-multiple: true
+
+      - name: Validate and combine coverage
+        run: |
+          uv run python -c "from pathlib import Path; from scripts.test_suite import validate_coverage_data; validate_coverage_data(Path('coverage-data'))"
+          uv run coverage combine coverage-data
+          uv run coverage xml
+          uv run coverage report --show-missing
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -220,16 +283,20 @@ jobs:
           files: coverage.xml
           flags: python-${{ matrix.python-version }}
 
-      - name: Benchmark the conformance corpus
-        if: github.event_name == 'pull_request'
-        run: uv run python -m tests.conformance.run --json > conformance-benchmarks.json
+  batch-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
 
-      - name: Upload conformance benchmarks artifact
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          name: conformance-benchmarks-${{ matrix.python-version }}
-          path: conformance-benchmarks.json
+          python-version: ${{ matrix.python-version }}
 
       - name: Smoke-test installed base-only batch API
         run: |
@@ -241,7 +308,7 @@ jobs:
 
   xsts:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

@@ -62,30 +62,111 @@ def test_validation_workflows_push_only_from_develop(filename):
 
 def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
     jobs = _workflow("ci.yml")["jobs"]
+    supported = ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    test_job = jobs["test"]
+    assert test_job["timeout-minutes"] == "10"
+    assert test_job["strategy"]["fail-fast"] == "false"
+    assert test_job["strategy"]["matrix"] == {
+        "python-version": supported,
+        "group": [
+            "core",
+            "xslt-engine",
+            "xslt-operations",
+            "relaxng-schema",
+            "relaxng-patterns",
+            "relaxng-instances",
+            "data",
+            "examples",
+        ],
+    }
     coverage = next(
-        step for step in jobs["test"]["steps"] if step.get("name") == "Run tests with coverage"
+        step for step in test_job["steps"] if step.get("name") == "Run tests with coverage"
     )
-    assert "-n 4" in coverage["run"]
-    assert "--dist loadfile" in coverage["run"]
-    assert "--cov" in coverage["run"]
-    assert "--cov-branch" in coverage["run"]
-    assert coverage["env"]["PYXSD_RUN_RELAXNG"] == "1"
+    assert coverage["run"] == (
+        'uv run python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- '
+        "-n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0"
+    )
+    assert coverage["env"]["COVERAGE_FILE"] == ".coverage.${{ matrix.group }}"
+    artifact = next(
+        step for step in test_job["steps"] if step.get("name") == "Upload coverage data"
+    )
+    assert artifact["with"]["name"] == (
+        "coverage-data-${{ matrix.python-version }}-${{ matrix.group }}"
+    )
+    assert artifact["with"]["path"] == ".coverage.${{ matrix.group }}"
+    assert artifact["with"]["include-hidden-files"] == "true"
+    assert all("codecov" not in step.get("uses", "") for step in test_job["steps"]), (
+        "suite jobs must not upload partial coverage"
+    )
+
+    coverage_job = jobs["coverage"]
+    assert coverage_job["needs"] == "test"
+    assert coverage_job["timeout-minutes"] == "5"
+    assert coverage_job["strategy"]["matrix"]["python-version"] == supported
+    download = next(
+        step for step in coverage_job["steps"] if step.get("name") == "Download coverage data"
+    )
+    assert download["with"] == {
+        "pattern": "coverage-data-${{ matrix.python-version }}-*",
+        "path": "coverage-data",
+        "merge-multiple": "true",
+    }
+    commands = "\n".join(step.get("run", "") for step in coverage_job["steps"])
+    assert "validate_coverage_data" in commands
+    assert "coverage combine coverage-data" in commands
+    assert "coverage xml" in commands
+    assert "coverage report --show-missing" in commands
+    assert "--cov-fail-under=0" not in commands
+    codecov = next(step for step in coverage_job["steps"] if "codecov" in step.get("uses", ""))
+    assert codecov["with"]["files"] == "coverage.xml"
+    assert codecov["with"]["flags"] == "python-${{ matrix.python-version }}"
+
+    batch = jobs["batch-install"]
+    assert batch["timeout-minutes"] == "10"
+    assert batch["strategy"]["matrix"]["python-version"] == supported
+    batch_command = next(
+        step["run"]
+        for step in batch["steps"]
+        if step.get("name") == "Smoke-test installed base-only batch API"
+    )
+    assert "uv build --wheel" in batch_command
+    assert "pyxsd-batch" in batch_command
+    assert "tests/test_batch_parse.py tests/test_batch_example.py" in batch_command
 
     xsts_job = jobs["xsts"]
-    assert xsts_job["strategy"]["matrix"]["python-version"] == [
-        "3.11",
-        "3.12",
-        "3.13",
-        "3.14",
-        "3.15",
-    ]
+    assert xsts_job["timeout-minutes"] == "10"
+    assert xsts_job["strategy"]["matrix"]["python-version"] == supported
     assert xsts_job["strategy"]["fail-fast"] == "false"
     assert "needs" not in xsts_job
-    assert "Run the XSD Test Suite" not in {step.get("name") for step in jobs["test"]["steps"]}
+    assert "Run the XSD Test Suite" not in {step.get("name") for step in test_job["steps"]}
     xsts = next(step for step in xsts_job["steps"] if step.get("name") == "Run the XSD Test Suite")
     assert xsts["env"]["PYXSD_RUN_XSTS"] == "1"
     assert xsts["env"]["PYXSD_XSTS_TIMEOUT"] == "180"
     assert "PYXSD_RUN_RELAXNG" not in xsts["env"]
+
+
+def test_suite_setup_is_scoped_to_the_group_that_needs_it():
+    steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
+    core_steps = {
+        "Resolve the pinned xsdtests corpus commit",
+        "Cache the xsdtests corpus submodule",
+        "Check out the xsdtests corpus",
+    }
+    example_steps = {
+        "Cache downloaded example schemas",
+        "Download example schemas",
+        "Cache the conformance corpus",
+        "Fetch the conformance corpus",
+        "Benchmark the conformance corpus",
+        "Upload conformance benchmarks artifact",
+    }
+    assert core_steps | example_steps <= {step.get("name") for step in steps}
+    for step in steps:
+        name = step.get("name")
+        if name in core_steps:
+            assert step["if"] == "matrix.group == 'core'", name
+        elif name in example_steps:
+            assert step["if"].startswith("matrix.group == 'examples'"), name
 
 
 @pytest.mark.parametrize("filename", ["ci.yml", "release.yml"])
@@ -104,6 +185,12 @@ def test_distribution_checks_run_the_offline_xslt_install_test(filename):
     ]
     assert len(pinned) == 1, filename
     assert pinned[0]["env"]["PYXSD_DIST_DIR"] == "dist"
+    if filename == "ci.yml":
+        command = pinned[0]["run"]
+        assert "uv sync --locked --extra mcp" in command
+        assert (
+            "uv pip install --python .venv/bin/python --reinstall defusedxml elementpath" in command
+        ), "cold uv caches must contain runtime packages for the offline archive probes"
 
 
 def test_registry_publication_is_separate_from_github_and_uses_oidc():

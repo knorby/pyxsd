@@ -1433,11 +1433,15 @@ def test_ci_matrices_execute_every_supported_python_version_and_split_suites() -
     ci = _workflow("ci.yml")["jobs"]
     test_job = ci["test"]
     assert test_job["strategy"]["matrix"]["python-version"] == supported
+    groups = test_job["strategy"]["matrix"]["group"]
+    assert {"relaxng-schema", "relaxng-patterns", "relaxng-instances"} <= set(groups)
+    assert "relaxng" not in groups
     coverage_step = _step(test_job, "Run tests with coverage")
     run = coverage_step["run"]
     assert "--cov" in run and "--cov-branch" in run
-    assert "--ignore=tests/mcp" in run
-    assert coverage_step.get("env", {}).get("PYXSD_RUN_RELAXNG") == "1"
+    # The suite entry point excludes MCP and enables the full RELAX NG corpus
+    # when either relaxng CI group is selected; its behavior tests pin both.
+    assert 'scripts/test_suite.py --ci-group "${{ matrix.group }}"' in run
     assert "Run the XSD Test Suite" in {step.get("name") for step in ci["xsts"]["steps"]}
 
     mcp_job = _workflow("mcp.yml")["jobs"]["mcp"]
