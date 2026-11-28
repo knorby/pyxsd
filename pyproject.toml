@@ -231,7 +231,9 @@ omit = [
 [tool.coverage.report]
 show_missing = true
 precision = 1
-# Coverage floor enforced by CI; raise it as coverage grows. The base
-# suite (core + dependency-free projection) measured 99.3% after the
-# coverage burndown; per-version CI runs sit around 99.1-99.3%.
+# Package-relative test fixtures can exist only in a worker's temporary
+# directory. Report every checked-in source file, never those transient paths.
+include = ["*/src/pyxsd/*", "*/scripts/check_mcp_registry.py", "*/scripts/test_suite.py"]
+# Coverage floor enforced by CI; raise it as coverage grows. The combined base
+# suite covers the core, XSLT, RELAX NG, and dependency-free integration paths.
 fail_under = 99
