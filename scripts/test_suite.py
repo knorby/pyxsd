@@ -27,7 +27,9 @@ CI_GROUPS = {
     "core": ("core",),
     "xslt-engine": ("xslt-engine",),
     "xslt-operations": ("xslt-operations", "xpath"),
-    "relaxng": ("relaxng",),
+    "relaxng-schema": ("relaxng",),
+    "relaxng-patterns": ("relaxng",),
+    "relaxng-instances": ("relaxng",),
     "data": ("schemaless", "integrations"),
     "examples": ("examples", "conformance"),
 }
@@ -60,6 +62,63 @@ _XSLT_OPERATIONAL_PREFIXES = (
     "test_xpath_parser_reuse",
 )
 _XPATH_ROOT_FILES = {"test_xpath_api.py", "test_sequence_type_matching.py"}
+# CI scheduling boundary within the development relaxng suite. New modules
+# default to the instances group, so extending the schema set cannot lose tests.
+_RELAXNG_SCHEMA_FILES = {
+    f"test_relaxng_{name}.py"
+    for name in (
+        "annotations",
+        "api",
+        "binding",
+        "checks",
+        "compact_annotations",
+        "compact_api",
+        "compact_composition",
+        "compact_corpus",
+        "compact_diagnostics",
+        "compact_lexer",
+        "compact_parser",
+        "compact_source",
+        "comparison",
+        "composition",
+        "conversion",
+        "conversion_parity",
+        "corpus",
+        "deep_derivatives",
+        "deep_interleaved_derivatives",
+        "derivatives",
+        "diagnostics",
+        "evidence",
+        "evidence_limits",
+        "introspection",
+        "mutation",
+        "names",
+        "patterns",
+        "recovery",
+        "resources",
+        "schema",
+        "schema_corpus",
+        "schema_deep_choice",
+        "schema_deep_mixed",
+        "simplify",
+        "syntax",
+        "tree",
+    )
+}
+_RELAXNG_PATTERN_FILES = {
+    f"test_relaxng_{name}.py"
+    for name in (
+        "deep_derivatives",
+        "deep_interleaved_derivatives",
+        "derivatives",
+        "evidence",
+        "evidence_limits",
+        "patterns",
+        "schema_deep_choice",
+        "schema_deep_mixed",
+        "simplify",
+    )
+}
 _INTEGRATION_TERMS = (
     "integration",
     "projection",
@@ -124,6 +183,22 @@ def files_for_suites(suites: Iterable[str], root: Path) -> list[str]:
     return [path for path in base_test_files(root) if suite_for(path) in selected]
 
 
+def files_for_ci_group(group: str, root: Path) -> list[str]:
+    """Return one CI group's duplicate-free slice of its development suites."""
+    files = files_for_suites(CI_GROUPS[group], root)
+    if group == "relaxng-patterns":
+        return [path for path in files if path.rsplit("/", 1)[-1] in _RELAXNG_PATTERN_FILES]
+    if group == "relaxng-schema":
+        return [
+            path
+            for path in files
+            if path.rsplit("/", 1)[-1] in _RELAXNG_SCHEMA_FILES - _RELAXNG_PATTERN_FILES
+        ]
+    if group == "relaxng-instances":
+        return [path for path in files if path.rsplit("/", 1)[-1] not in _RELAXNG_SCHEMA_FILES]
+    return files
+
+
 def validate_coverage_data(directory: Path) -> None:
     """Require exactly one coverage data file for every CI group."""
     expected = {f".coverage.{group}" for group in CI_GROUPS}
@@ -173,7 +248,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         selected = DEVELOPMENT_SUITES
     else:
         selected = arguments.suites
-    files = files_for_suites(selected, PROJECT_ROOT)
+    files = (
+        files_for_ci_group(arguments.ci_group, PROJECT_ROOT)
+        if arguments.ci_group
+        else files_for_suites(selected, PROJECT_ROOT)
+    )
     environment = os.environ.copy()
     if "relaxng" in selected:
         environment["PYXSD_RUN_RELAXNG"] = "1"

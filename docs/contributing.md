@@ -49,7 +49,7 @@ Use verification in stages so the full gate does not interrupt every edit:
    or documentation checks when the change touches their areas.
 4. **In CI:** every functional suite runs on Python 3.11–3.15 on every PR,
    regardless of changed paths. Six CI groups combine the small development
-   suites where useful, and a separate job combines all six coverage data sets
+   suites where useful, and a separate job combines every CI group's coverage data
    before enforcing the repository-wide floor.
 
 The functional boundaries are `core` for general XSD behavior, `xslt-engine`

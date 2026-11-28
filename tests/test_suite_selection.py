@@ -11,6 +11,7 @@ from scripts import test_suite
 from scripts.test_suite import (
     CI_GROUPS,
     base_test_files,
+    files_for_ci_group,
     files_for_suites,
     main,
     suite_for,
@@ -36,7 +37,9 @@ def test_ci_groups_match_the_approved_layout() -> None:
         "core": ("core",),
         "xslt-engine": ("xslt-engine",),
         "xslt-operations": ("xslt-operations", "xpath"),
-        "relaxng": ("relaxng",),
+        "relaxng-schema": ("relaxng",),
+        "relaxng-patterns": ("relaxng",),
+        "relaxng-instances": ("relaxng",),
         "data": ("schemaless", "integrations"),
         "examples": ("examples", "conformance"),
     }
@@ -105,6 +108,10 @@ def test_base_files_are_partitioned_exactly_once() -> None:
     assert all(not path.startswith("tests/mcp/") for path in base_files)
     assert all("corpus" not in Path(path).parts for path in base_files)
 
+    ci_assigned = [path for group in CI_GROUPS for path in files_for_ci_group(group, PROJECT_ROOT)]
+    assert len(ci_assigned) == len(set(ci_assigned))
+    assert set(ci_assigned) == set(base_files)
+
 
 def test_files_for_multiple_suites_is_sorted_and_duplicate_free() -> None:
     selected = files_for_suites(("integrations", "schemaless", "integrations"), PROJECT_ROOT)
@@ -162,7 +169,7 @@ def test_main_ci_group_uses_the_shared_mapping(monkeypatch: pytest.MonkeyPatch, 
     assert main(["--ci-group", group, "--", "-q"]) == 0
 
     command, _environment = calls[0]
-    assert command[3:-1] == files_for_suites(CI_GROUPS[group], PROJECT_ROOT)
+    assert command[3:-1] == files_for_ci_group(group, PROJECT_ROOT)
 
 
 @pytest.mark.parametrize(
@@ -200,7 +207,7 @@ def test_main_rejects_missing_mixed_or_unknown_selections(argv: list[str]) -> No
     assert error.value.code == 2
 
 
-def test_validate_coverage_data_accepts_all_six_groups(tmp_path: Path) -> None:
+def test_validate_coverage_data_accepts_all_ci_groups(tmp_path: Path) -> None:
     for group in CI_GROUPS:
         (tmp_path / f".coverage.{group}").touch()
 
@@ -209,7 +216,7 @@ def test_validate_coverage_data_accepts_all_six_groups(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("missing", "extra"),
-    [("relaxng", None), (None, "foreign"), ("relaxng", "foreign")],
+    [("relaxng-schema", None), (None, "foreign"), ("relaxng-schema", "foreign")],
 )
 def test_validate_coverage_data_rejects_missing_and_extra_files(
     tmp_path: Path, missing: str | None, extra: str | None

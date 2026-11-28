@@ -68,7 +68,16 @@ def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
     assert test_job["strategy"]["fail-fast"] == "false"
     assert test_job["strategy"]["matrix"] == {
         "python-version": supported,
-        "group": ["core", "xslt-engine", "xslt-operations", "relaxng", "data", "examples"],
+        "group": [
+            "core",
+            "xslt-engine",
+            "xslt-operations",
+            "relaxng-schema",
+            "relaxng-patterns",
+            "relaxng-instances",
+            "data",
+            "examples",
+        ],
     }
     coverage = next(
         step for step in test_job["steps"] if step.get("name") == "Run tests with coverage"
