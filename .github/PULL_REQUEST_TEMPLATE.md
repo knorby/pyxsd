@@ -12,7 +12,7 @@
 <!-- Commands you ran and their actual output. Do not check boxes for
      commands you did not run. -->
 
-- [ ] `uv run pytest` passes
+- [ ] `uv run python scripts/test_suite.py all -- -n auto --dist loadfile --cov --cov-branch --cov-report=term-missing` passes
 - [ ] `uvx ruff@0.16.6 check .` passes
 - [ ] `uvx ruff@0.16.6 format --check .` passes
 - [ ] `uv run mypy src/pyxsd` passes

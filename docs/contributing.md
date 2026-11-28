@@ -24,9 +24,10 @@ but they are greatly appreciated.
 git clone https://github.com/knorby/pyxsd
 cd pyxsd
 uv sync --group dev          # runtime + dev/test dependencies
-uv run pytest -n auto --dist loadfile --ignore=tests/mcp  # fast default suite
-PYXSD_RUN_RELAXNG=1 uv run pytest -n auto --dist loadfile --cov --cov-branch --ignore=tests/mcp  # full coverage gate
-uv run pytest --cov --cov-branch --ignore=tests/mcp  # serial fallback with branch coverage
+uv run pytest tests/test_schema_api.py -q  # narrow feedback while editing
+uv run python scripts/test_suite.py core -- -n auto --dist loadfile  # affected suite
+uv run python scripts/test_suite.py all -- -n auto --dist loadfile --cov --cov-branch --cov-report=term-missing  # pre-PR gate
+uv run coverage report --show-missing     # inspect combined pre-PR coverage
 uvx ruff@0.16.6 check .      # lint
 uvx ruff@0.16.6 format --check .
 uv run mypy src/pyxsd        # type check
@@ -35,13 +36,37 @@ uv run python -m tests.conformance.run     # real-schema conformance + benchmark
 PYXSD_RUN_XSTS=1 uv run pytest tests/test_xsts_suite.py  # W3C XML Schema Test Suite
 ```
 
-`-n auto --dist loadfile` runs the suite under pytest-xdist with one worker
-per available CPU, and `loadfile` hands each worker whole test files rather
-than individual tests. Serial pytest remains supported: omit the `-n` and
-`--dist` flags and the same tests run in one process. These commands use CI's
-base selection, which ignores `tests/mcp/`; the MCP tests need the `mcp` extra
-and run in their own CI workflow. CI runs the coverage gate with four workers
-(`-n 4 --dist loadfile`).
+Use verification in stages so the full gate does not interrupt every edit:
+
+1. **While editing:** run the narrowest relevant file or test node.
+2. **Before committing:** run only affected functional suites, plus relevant
+   lint and type checks. Pass one or more suite names to
+   `scripts/test_suite.py`; use `core`, `xslt-engine`, `xslt-operations`,
+   `xpath`, `relaxng`, `schemaless`, `integrations`, `examples`, or
+   `conformance`.
+3. **Before opening a PR:** run `all` with coverage once and inspect the changed
+   lines in the coverage report. Run the dedicated XSTS, oracle, MCP, adapter,
+   or documentation checks when the change touches their areas.
+4. **In CI:** every functional suite runs on Python 3.11–3.15 on every PR,
+   regardless of changed paths. Six CI groups combine the small development
+   suites where useful, and a separate job combines all six coverage data sets
+   before enforcing the repository-wide floor.
+
+The functional boundaries are `core` for general XSD behavior, `xslt-engine`
+for XSLT language/compiler/runtime behavior, `xslt-operations` for
+scheduler/recovery/limit/CI harness behavior, and the remaining names for their
+corresponding source areas. For example, run `xslt-operations` after changing
+recovery or worker scheduling and `schemaless integrations` after changing
+dependency-free projection behavior.
+
+`-n auto --dist loadfile` runs the selected suites under pytest-xdist with one
+worker per available CPU, and `loadfile` hands each worker whole test files
+rather than individual tests. Serial pytest remains supported: omit the `-n`
+and `--dist` flags and the same selected tests run in one process. The `all`
+selection ignores `tests/mcp/`; the MCP tests need the `mcp` extra and run in
+their own CI workflow. CI runs each functional group with four workers
+(`-n 4 --dist loadfile`). A partial suite never establishes the
+repository-wide coverage floor by itself.
 
 `uv run pre-commit install` installs hooks that run on every commit: ruff lint and
 format, file hygiene (whitespace, line endings, TOML/YAML validity,
@@ -135,8 +160,11 @@ documentation channel exists.
 1. For a behavior change or new feature, open an issue first and keep
    the pull request focused on that one change.
 2. Fork, branch from `develop`, and keep the diff minimal.
-3. Pull requests must pass the same gates CI runs: ruff lint and format,
-   mypy, the full test suite, and the strict Sphinx documentation build.
+3. Before opening a pull request, run the complete base `all` gate with
+   coverage once, plus the dedicated checks for affected areas. CI repeats
+   every functional suite on Python 3.11–3.15 and enforces combined coverage;
+   ruff lint and format, mypy, and the strict Sphinx documentation build also
+   remain required.
 4. Bug fixes come with a test that fails without the fix and passes with
    it. New public behavior comes with tests and, where applicable, a
    documentation update (schema features belong in {doc}`supported`).

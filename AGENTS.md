@@ -41,20 +41,40 @@
   what its README already says, it is slop: extend the existing page or the
   README instead of writing it.
 
+## Test in development stages
+
+- While editing, run the narrowest relevant file or node, for example
+  `uv run pytest tests/test_schema_api.py -q` or
+  `uv run pytest tests/test_schema_api.py::test_name -q`.
+- Before committing, run only the affected functional suites and relevant
+  lint/type checks:
+  `uv run python scripts/test_suite.py SUITE... -- -n auto --dist loadfile`.
+  Use `core` for general XSD work, `xslt-engine` for language/compiler/runtime
+  work, `xslt-operations` for scheduler/recovery/limit/CI harness work, and the
+  matching `xpath`, `relaxng`, `schemaless`, `integrations`, `examples`, or
+  `conformance` suite for those areas. Repeat a suite only when its inputs
+  change; do not run the monolithic gate after every edit.
+- Before opening a PR, run the complete base gate once:
+  `uv run python scripts/test_suite.py all -- -n auto --dist loadfile --cov --cov-branch --cov-report=term-missing`,
+  then inspect `uv run coverage report --show-missing` against the changed
+  lines. Run the dedicated XSTS, oracle, MCP, adapter, or documentation checks
+  when the change touches their areas.
+- CI runs every functional suite on Python 3.11–3.15 on every PR, regardless
+  of changed paths. A partial local suite never establishes the repository-wide
+  coverage floor.
+
 ## Every change needs 100% patch coverage
 
 - Every change or patch must have **100% statement and branch coverage on its
-  added and changed lines**, verified before committing and again on the PR.
-  The overall branch-coverage floor (`fail_under = 99` in `pyproject.toml`)
+  added and changed lines**, verified before opening the PR and again on the
+  PR. The overall branch-coverage floor (`fail_under = 99` in `pyproject.toml`)
   is only a repository-wide minimum: Codecov evaluates *patch* coverage on
   the PR diff, and every uncovered added line or untaken new branch arm is a
   defect, even when the overall floor passes.
-- Before committing, measure the diff, not just the suite:
-  `uv run pytest --cov --cov-branch`, then compare
-  `uv run coverage report --show-missing` (or `htmlcov/`) against the lines
-  you added. A new condition needs a test for each arm — a happy-path test
-  usually executes only one. After opening the PR, check the Codecov patch
-  result and resolve every reported miss before marking it ready.
+- Before opening the PR, measure the diff, not just the suite. A new condition
+  needs a test for each arm — a happy-path test usually executes only one.
+  After opening the PR, check the Codecov patch result and resolve every
+  reported miss before marking it ready.
 - Cover defensive branches too: collision loops, fallback keys, error
   paths, and version-gated code each need a case that actually reaches
   them. Verify by mutation when in doubt: revert the change and confirm the
