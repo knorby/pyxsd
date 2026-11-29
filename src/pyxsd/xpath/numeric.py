@@ -152,8 +152,8 @@ def _install_integer_floor_division(parser: Any) -> None:
             and division[0].symbol in {"$", "(integer)"}
             and division[1].symbol in {"$", "(integer)"}
         ):
-            left = division[0].get_atomized_operand(context)
-            right = division[1].get_atomized_operand(context)
+            left = division[0].evaluate(context)
+            right = division[1].evaluate(context)
             if (
                 isinstance(left, int)
                 and not isinstance(left, bool)

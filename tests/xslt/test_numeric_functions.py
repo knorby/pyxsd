@@ -14,6 +14,7 @@ import io
 from functools import partial
 
 import pytest
+from elementpath.xpath_tokens.base import XPathToken
 from tests.xslt.support import stylesheet as _stylesheet
 from tests.xslt.support import transform as _transform
 
@@ -122,6 +123,22 @@ def test_floor_division_is_exact_for_integer_variables_and_literals() -> None:
     assert text("for $x in (2.5) return floor(5 div $x)") == "2"
     assert error_code("for $x in (true()) return floor($x div 2)") == "XPTY0004"
     assert error_code("for $x in (true()) return floor(5 div $x)") == "XPTY0004"
+
+
+def test_floor_integer_tokens_avoid_generic_atomization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = XPathToken.get_atomized_operand
+
+    def guarded(self: XPathToken, context: object):
+        if self.symbol in {"$", "(integer)"}:
+            raise AssertionError("integer floor division entered generic atomization")
+        return original(self, context)
+
+    monkeypatch.setattr(XPathToken, "get_atomized_operand", guarded)
+    assert text("for $x in (-7) return floor($x div 2)") == "-4"
+    monkeypatch.setattr(XPathToken, "get_atomized_operand", original)
+    assert text("for $x in (5.5) return floor($x div 2)") == "2"
 
 
 def test_round_atomizes_a_node_argument() -> None:
