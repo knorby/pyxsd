@@ -236,7 +236,7 @@ def test_to_document_rejects_a_tree_without_a_document_element(
 ) -> None:
     result = TransformationResult(ResultEntry((), tree=_build_result_tree(())))
 
-    with pytest.raises(PyXSDError, match="no document element"):
+    with pytest.raises(ResultShapeError, match="no document element"):
         result.to_document(result_target_schema)
 
 

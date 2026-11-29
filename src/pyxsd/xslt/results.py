@@ -375,8 +375,8 @@ class TransformationResult:
         available. Do not bind concurrently or reentrantly to the same schema.
 
         :raises KeyError: The secondary URI is unknown.
-        :raises ResultShapeError: The selected entry is not a document tree.
-        :raises ~pyxsd.exceptions.PyXSDError: The tree has no document element.
+        :raises ResultShapeError: The selected entry is not a document tree,
+            or the tree has no document element.
         :raises ~pyxsd.exceptions.ValidationError: The document fails validation.
             The exception carries the target validation report.
         :raises TypeError: The schema is not a compiled XSD schema.

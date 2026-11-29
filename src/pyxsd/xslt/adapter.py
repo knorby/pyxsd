@@ -20,7 +20,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from pyxsd.document_transform import AncillaryResultError
-from pyxsd.exceptions import PyXSDError, ValidationError
+from pyxsd.exceptions import ValidationError
 from pyxsd.schema import Schema
 from pyxsd.xdm.document import element_from_xdm
 from pyxsd.xdm.nodes import XdmDocument
@@ -124,7 +124,7 @@ def _document_from_xdm(tree: XdmDocument, target_schema: Schema) -> Document:
     """Bind an XDM document to a target schema with a fresh captured XDM view."""
     root_element = tree.root_element
     if root_element is None:
-        raise PyXSDError(
+        raise ResultShapeError(
             "the stylesheet's principal result has no document element; "
             "it cannot be bound as a schema document"
         )
