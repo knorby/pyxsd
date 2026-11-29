@@ -28,6 +28,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Load XML without a schema or work with native JSON: {doc}`schemaless-data`.
 - Use native RELAX NG schemas, alternatives, and grammar introspection:
   {doc}`relax-ng`.
+- Validate standalone ISO Schematron schemas and inspect native outcomes:
+  {doc}`schematron`.
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.
 - Find an application workflow: {doc}`data-workflows` or {doc}`rendering-examples`.
@@ -65,6 +67,7 @@ data-model
 validation
 schemaless-data
 relax-ng
+schematron
 transforms/index
 batch
 extensions
