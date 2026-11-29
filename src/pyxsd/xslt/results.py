@@ -16,10 +16,10 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
-from pyxsd.exceptions import PyXSDError
+from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xdm.values import XdmItem, XdmSequence
 from pyxsd.xslt.errors import XsltDynamicError, is_budget_alarm
@@ -37,6 +37,12 @@ from pyxsd.xslt.runtime.builder import build_result_tree
 from pyxsd.xslt.runtime.frames import ExecutionBudget
 from pyxsd.xslt.serialization import SerializationParameters, Serializer
 from pyxsd.xslt.serialization.characters import character_map_pairs
+
+if TYPE_CHECKING:
+    from pyxsd.document import Document
+    from pyxsd.relaxng import RelaxNGSchema
+    from pyxsd.schema import Schema
+    from pyxsd.schemaless.json_document import JsonDocument
 
 _build_result_tree = build_result_tree
 
@@ -359,6 +365,81 @@ class TransformationResult:
         if uri is None:
             return self.principal_entry
         return self.secondary[uri]
+
+    def to_document(
+        self, schema: Schema | RelaxNGSchema | None, *, uri: str | None = None
+    ) -> Document:
+        """Bind one result as a schema-bound or schemaless XML document.
+
+        Omit *uri* for the principal result, or pass the exact absolute URI of
+        a secondary result. The selected entry must have a delivered document
+        tree or a single raw XDM document. Binding uses that tree directly
+        and leaves all results and messages available. A RELAX NG target's
+        captured XDM has no XSD occurrence annotations. Do not bind
+        concurrently or reentrantly to the same schema. Pass ``None`` for a
+        fresh schemaless document with a current empty report and lexical
+        typing. Its untyped XDM view reflects the editable tree, which
+        omits comments and processing instructions.
+
+        :raises KeyError: The secondary URI is unknown.
+        :raises ResultShapeError: The selected entry is not a document tree,
+            or the tree has no document element.
+        :raises ~pyxsd.exceptions.ValidationError: The document fails validation.
+            The exception carries the target validation report.
+        :raises TypeError: The schema is neither a compiled XSD or RELAX NG
+            schema nor ``None``.
+        """
+        from pyxsd.relaxng import RelaxNGSchema
+        from pyxsd.schema import Schema
+        from pyxsd.xslt.adapter import _document_from_xdm, _document_tree
+
+        entry = self._entry(uri)
+        if schema is not None and not isinstance(schema, (Schema, RelaxNGSchema)):
+            raise TypeError("schema must be a compiled pyxsd Schema, RelaxNGSchema, or None")
+        result_kind = "principal" if uri is None else "secondary"
+        tree = _document_tree(entry, result_kind=result_kind)
+        document = _document_from_xdm(tree, schema, result_kind=result_kind)
+        if not document.is_valid:
+            raise ValidationError(
+                "the transformation result is not valid against the target schema: "
+                f"{document.report.error_count} error(s); inspect ValidationError.report",
+                document.report,
+            )
+        return document
+
+    def to_json_document(self, *, uri: str | None = None) -> JsonDocument:
+        """Convert one raw result to an independent native JSON document.
+
+        Omit *uri* for the principal result, whose source is ``"<memory>"``,
+        or select a secondary result by its exact absolute URI, which
+        becomes the document's source. The document has a native type
+        policy and an empty validation report. Conversion does not serialize
+        or perform I/O and leaves all results and messages available.
+
+        Empty sequences are null and singleton sequences convert directly,
+        including map values and array members. Maps require ``xs:string``
+        keys, and only XDM arrays become arrays. Strings, untyped atomics,
+        and booleans become native scalars. Integers (including derived
+        integers) and decimals keep their exact value as ``int`` and
+        :class:`~decimal.Decimal`; finite doubles and floats become ``float``.
+
+        :raises KeyError: The secondary URI is unknown.
+        :raises ResultShapeError: The raw result contains a multi-item
+            sequence, a non-string map key, an XML node, a function,
+            an unsupported atomic type, or a non-finite number.
+        """
+        from pyxsd.schemaless.json_document import JsonDocument
+        from pyxsd.schemaless.json_xdm import xdm_to_native
+        from pyxsd.schemaless.types import TypePolicy
+
+        entry = self._entry(uri)
+        try:
+            value = xdm_to_native(entry.raw)
+        except ValueError as exc:
+            raise ResultShapeError(str(exc)) from exc
+        return JsonDocument(
+            value, source="<memory>" if uri is None else uri, types=TypePolicy.native()
+        )
 
     def serialize(
         self,

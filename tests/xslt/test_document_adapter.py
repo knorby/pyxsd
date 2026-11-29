@@ -17,6 +17,7 @@ The tests are corpus-independent: a ``note`` source schema, a namespaced
 from __future__ import annotations
 
 import io
+import xml.etree.ElementTree as ET
 from typing import Any
 
 import pytest
@@ -63,12 +64,13 @@ TARGET_SCHEMA = """<?xml version="1.0"?>
 """
 
 SUMMARY_XML = (
-    '<s:summary xmlns:s="urn:summary" total="3" kind="s:regular"><s:line>you</s:line></s:summary>'
+    '<s:summary xmlns:s="urn:summary" xmlns:k="urn:kind" total="3" kind="k:regular">'
+    "<s:line>you</s:line></s:summary>"
 )
 
 MAPPER_BODY = (
     '<xsl:template match="/">'
-    '<s:summary total="{/*/count}" kind="s:regular">'
+    '<s:summary xmlns:k="urn:kind" total="{/*/count}" kind="k:regular">'
     '<s:line><xsl:value-of select="/*/to"/></s:line>'
     "</s:summary>"
     "</xsl:template>"
@@ -149,6 +151,8 @@ def test_document_adapter_fresh_target():
 
     converted = source_document.transform(sheet_adapter)
 
+    assert isinstance(converted.source, ET.Element)
+    assert target_schema.namespace_context.bindings_for(converted.source)["k"] == "urn:kind"
     assert converted.schema is target_schema
     assert converted.report is not source_document.report
     assert converted.root._descriptor_ is expected._descriptor_
@@ -312,16 +316,24 @@ def test_target_validation_failure_raises_with_the_fresh_report():
     assert excinfo.value.report is not source_document.report
 
 
-def test_message_producing_transform_requires_a_callback():
+@pytest.mark.parametrize("schemaless_target", [False, True], ids=["xsd", "schemaless"])
+def test_message_producing_transform_requires_a_callback(schemaless_target):
     sheet = _compiled(MESSAGE_BODY, **_MAPPER_OPTIONS)
-    adapter = sheet.as_transform(target_schema=_target_schema())
+    adapter = sheet.as_transform(target_schema=None if schemaless_target else _target_schema())
 
     with pytest.raises(AncillaryResultError, match="message"):
         _source_document().transform(adapter)
 
 
-def test_callback_receives_the_complete_result_and_grants_no_writes():
+def test_callback_receives_the_complete_result_and_grants_no_writes(
+    monkeypatch: pytest.MonkeyPatch,
+):
     observed: list[TransformationResult] = []
+
+    def refuse_write(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the adapter wrote a transformation result")
+
+    monkeypatch.setattr(Serializer, "write", refuse_write)
 
     def on_result(result: TransformationResult) -> str:
         observed.append(result)

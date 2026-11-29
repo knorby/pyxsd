@@ -142,9 +142,11 @@ class Document:
         ``Schema.parse(..., capture_xdm=True)``.  For a path or readable
         stream the returned tree is source-complete (comments, processing
         instructions, namespace declarations, and occurrence annotations
-        survive) and immutable. A pre-parsed ``Element`` is represented by
-        its ElementTree serialization, and a text stream is normalized to
-        UTF-8 with the declaration encoding rewritten to match the bytes.
+        survive) and immutable. XSD capture of a pre-parsed ``Element`` uses
+        its ElementTree serialization. RELAX NG captures a pre-parsed
+        ``Element`` structurally, without source bytes or spans. A text
+        stream is normalized to UTF-8 with the declaration encoding
+        rewritten to match the bytes.
         If the bound tree was edited, replaced, or built by the caller, this
         raises :class:`~pyxsd.xdm.errors.XdmInputError` instead of returning
         a view that disagrees with the document.
