@@ -69,7 +69,12 @@ from pyxsd.xslt.processor import (
 from pyxsd.xslt.runtime.context import EvaluationContext
 from pyxsd.xslt.runtime.frames import ExecutionBudget, ExecutionLimits
 from pyxsd.xslt.runtime.instructions import _effective_boolean
-from pyxsd.xslt.runtime.resources import _UNSET, DocumentResources, resolve_document_uri
+from pyxsd.xslt.runtime.resources import (
+    _UNSET,
+    DocumentResources,
+    _DocumentPolicy,
+    resolve_document_uri,
+)
 
 __all__ = [
     "HostScope",
@@ -309,13 +314,15 @@ class XsltExpressionHost:
             entry="function",
         )
         invocation = _Invocation(stylesheet, options, budget=ExecutionBudget(limits))
-        if primary.document_uri is not None:
-            invocation.documents[primary.document_uri] = primary
+        uri = primary.document_uri
+        if uri is not None:
+            invocation.documents[uri] = primary
         # The invocation's resolver re-reads a held document whenever an
         # application policy exists. The supplied primary must stay the tree
-        # the caller sees, so a document this session holds is returned as it
-        # is.
-        invocation.document_resources = _SessionResources.over(invocation.document_resources)
+        # the caller sees, so the session's resolver never reads it again.
+        invocation.document_resources = _SessionResources.over(
+            invocation.document_resources, supplied=() if uri is None else (uri,)
+        )
         return XsltExpressionSession(self, invocation)
 
     def _static_context(self, scope: HostScope) -> StaticContext:
@@ -512,12 +519,29 @@ def _compile_library(
 
 
 class _SessionResources(DocumentResources):
-    """A session's document resolver: a held document is returned, never re-read."""
+    """A session's document resolver: a held document is never read again.
+
+    The invocation re-reads a held document through an application policy, so
+    a document the session already holds would lose its identity and its
+    budget exemption. Suppressing the policy for a held document leaves the
+    rest of the ordinary resolution in place: a loaded URI keeps one
+    package-filtered tree and is charged once, while a text resource of the
+    same URI still needs authorization.
+
+    The primary document is different. It is the tree its caller already
+    holds, so it is returned exactly as supplied rather than filtered into a
+    second tree that its own nodes could never match.
+    """
+
+    #: Document URIs the caller supplied rather than the session loaded.
+    _supplied: frozenset[str]
 
     @classmethod
-    def over(cls, resources: DocumentResources) -> _SessionResources:
+    def over(
+        cls, resources: DocumentResources, *, supplied: Sequence[str] = ()
+    ) -> _SessionResources:
         """The resolver *resources* configures, sharing its document registry."""
-        return cls(
+        session = cls(
             resources.documents,
             policy=resources.policy,
             remote_policy=resources.remote_policy,
@@ -529,6 +553,19 @@ class _SessionResources(DocumentResources):
             input_type_annotations=resources.input_type_annotations,
             space_rules=resources.space_rules,
         )
+        session._supplied = frozenset(supplied)
+        return session
+
+    def _policy_for(self, target: str, *, label: str, held: bool = False) -> _DocumentPolicy | None:
+        """Select the policy for *target*, or none for a document already held.
+
+        A held document resolves without a read, as
+        :meth:`DocumentResources.resolve` already provides. A text resource
+        with the same URI is not a document: it keeps its own authorization.
+        """
+        if label == "document" and target in self.documents:
+            return None
+        return super()._policy_for(target, label=label, held=held)
 
     def resolve(
         self,
@@ -543,14 +580,13 @@ class _SessionResources(DocumentResources):
     ) -> XdmDocument:
         """Return the document identified by *uri*.
 
-        One the session already holds is returned exactly as it holds it. This
-        keeps the supplied primary document the tree the caller sees, and one
-        URI names one XDM document for the whole session. Any other document is
-        resolved as :meth:`DocumentResources.resolve` resolves it.
+        A URI the caller supplied returns the supplied tree unchanged. Any
+        other document resolves as :meth:`DocumentResources.resolve` resolves
+        it, with a held document reused instead of read again.
         """
-        held = self.documents.get(resolve_document_uri(uri, base))
-        if held is not None:
-            return held
+        target = resolve_document_uri(uri, base)
+        if target in self._supplied:
+            return self.documents[target]
         return super().resolve(
             uri,
             base=base,

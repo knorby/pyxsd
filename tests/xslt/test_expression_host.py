@@ -1093,6 +1093,62 @@ def test_primary_document_is_registered_under_its_document_uri() -> None:
     assert bare.evaluate(expression, context=anonymous) == ()
 
 
+def test_load_document_follows_space_rules_but_the_primary_is_supplied() -> None:
+    module = (
+        f'<xsl:transform xmlns:xsl="{XSLT}" version="3.0">'
+        f'<xsl:strip-space elements="list"/></xsl:transform>'
+    ).encode()
+    included_uri = "http://example.org/library/spaces.xsl"
+    loaded_uri = "urn:loaded"
+    included = _declaration(
+        f'<xsl:include xmlns:xsl="{XSLT}" href="spaces.xsl"/>'.encode(),
+        base_uri="http://example.org/library/main.xsl",
+    )
+    policy = _MemoryPolicy(
+        {included_uri: module, loaded_uri: b"<list> <item>loaded</item> </list>"}
+    )
+    host = XsltExpressionHost.compile((included,), version="3.0", resource_policy=policy)
+    primary = XdmDocument.parse(
+        b"<list> <item>supplied</item> </list>", document_uri=PRIMARY, base_uri=PRIMARY
+    )
+    session = host.session(primary)
+
+    # The supplied tree is the tree its caller sees: its own whitespace stays,
+    # and its URI names that same object.
+    assert session.load_document(PRIMARY) is primary
+    assert [child.kind for child in primary.root_element.children].count(NodeKind.TEXT) == 2
+
+    # A document the session loads follows the included module's strip-space
+    # declaration, and the session keeps that one tree for the URI.
+    loaded = session.load_document(loaded_uri)
+    assert loaded is not primary
+    assert NodeKind.TEXT not in {child.kind for child in loaded.root_element.children}
+    assert session.load_document(loaded_uri) is loaded
+    text = host.expression(f"count(doc('{loaded_uri}')/list/text())", scope=HostScope())
+    assert session.evaluate(text, context=primary) == (XdmAtomic.integer(0),)
+    # A different resolution request for a held document is served from the
+    # registry without another read.
+    variant = session._invocation.document_resources.resolve(
+        loaded_uri, base=None, validation="preserve"
+    )
+    assert NodeKind.TEXT not in {child.kind for child in variant.root_element.children}
+    # The include and the document were each read once.
+    assert [source for source, _, _ in policy.reads] == [included_uri, loaded_uri]
+
+
+def test_a_supplied_document_uri_still_authorizes_text_reads() -> None:
+    policy = _MemoryPolicy({PRIMARY: b"raw text"})
+    host = XsltExpressionHost.compile(version="3.0", resource_policy=policy)
+    primary = XdmDocument.parse(b"<list/>", document_uri=PRIMARY, base_uri=PRIMARY)
+    session = host.session(primary)
+    expression = host.expression(f"unparsed-text('{PRIMARY}')", scope=HostScope())
+
+    # The supplied document is not read as a document, but a text resource
+    # under the same URI is not that document and keeps its authorization.
+    assert session.evaluate(expression, context=primary) == (XdmAtomic.string("raw text"),)
+    assert policy.reads == [(PRIMARY, None, "text")]
+
+
 def test_load_document_registers_and_reuses_document(tmp_path: Any) -> None:
     target = tmp_path / "lookup.xml"
     target.write_text("<lookup>found</lookup>", encoding="utf-8")
