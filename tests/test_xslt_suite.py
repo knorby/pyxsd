@@ -4,7 +4,9 @@ The catalogue/profiles smoke checks run whenever the submodule is present.
 The full baseline comparison is opt-in because it takes tens of minutes; set
 ``PYXSD_RUN_XSLT=1`` to enable it, ``PYXSD_XSLT_PROFILE`` to select one
 profile (default: all three), and ``PYXSD_XSLT_TIMEOUT`` for the per-case
-budget.
+budget.  ``PYXSD_XSLT_SHARD=INDEX/COUNT`` runs one deterministic slice and
+compares only the corresponding recorded outcomes; without it the gate runs all
+cases exactly as before.
 
 Baseline contract: each profile has its own file under
 ``tests/xslt/baselines`` and records every case the profile declares
@@ -32,11 +34,11 @@ from pathlib import Path
 import pytest
 from elementpath.regex import unicode_version
 from tests import report_xslt
-from tests.xslt.baseline import build_baseline, gate_changes, load_baseline
+from tests.xslt.baseline import build_baseline, gate_changes, load_baseline, restrict_baseline
 from tests.xslt.catalog import load_catalog
 from tests.xslt.model import Dependency
 from tests.xslt.outcomes import Outcome
-from tests.xslt.selection import inapplicability, select_cases
+from tests.xslt.selection import inapplicability, select_cases, shard_cases
 from tests.xslt.suite import (
     ENGINE_UNICODE_VERSION,
     SUITE_PROFILES,
@@ -177,7 +179,10 @@ def test_each_baseline_names_the_pinned_catalog_and_profile() -> None:
 def test_full_run_matches_the_baseline(profile_name: str) -> None:
     profile = SUITE_PROFILES[profile_name]
     catalog = load_catalog(CORPUS)
-    cases = select_cases(catalog, profile.feature_profile)
+    cases = shard_cases(
+        select_cases(catalog, profile.feature_profile),
+        os.environ.get("PYXSD_XSLT_SHARD"),
+    )
     # The budget is a harness knob, not a verdict.  The checked-in baselines
     # were recorded with the same budget the CI jobs use; regex and Unicode
     # cases that need more are recorded as timeouts, not as passes.
@@ -202,6 +207,7 @@ def test_full_run_matches_the_baseline(profile_name: str) -> None:
         f"but this run uses {timeout:g}s; verdicts recorded under different budgets "
         "are not comparable -- regenerate the baseline deliberately with --write-baseline"
     )
+    recorded = restrict_baseline(recorded, (case.name for case in cases))
     changes, drift = gate_changes(recorded, current)
     if drift:
         print(

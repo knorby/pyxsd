@@ -1,10 +1,10 @@
 name: xslt
 
-# One job per language profile, each on every supported Python version.  The
-# 3.0 job measures the default processor; the 2.0 and 1.0 jobs construct their
-# native XsltProcessor identities, so a profile's verdicts never describe a
-# version attribute on the 3.0 engine.  The jobs share the pinned xslt30-test
-# checkout but never share a baseline.
+# Two deterministic shards per language profile, each on every supported Python
+# version.  The 3.0 jobs measure the default processor; the 2.0 and 1.0 jobs
+# construct their native XsltProcessor identities, so a profile's verdicts never
+# describe a version attribute on the 3.0 engine.  Every case runs in exactly one
+# shard; the jobs share the pinned xslt30-test checkout but never share a baseline.
 on:
   workflow_dispatch:
   pull_request:
@@ -26,16 +26,17 @@ permissions:
 jobs:
   xslt30:
     runs-on: ubuntu-latest
-    # The regex and Unicode families are exercised with a real per-case
-    # budget; four workers on a standard runner need the headroom.
-    timeout-minutes: 90
+    # Two workers per shard keep descheduled wall time below the unchanged
+    # five-second per-case budget; every case has one deterministic owner.
+    timeout-minutes: 10
     concurrency:
-      group: xslt-xslt30-${{ github.ref }}-${{ matrix.python-version }}
+      group: xslt-xslt30-${{ github.ref }}-${{ matrix.python-version }}-${{ matrix.shard }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        shard: ["1", "2"]
     steps:
       - uses: actions/checkout@v7
 
@@ -71,26 +72,28 @@ jobs:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt30
           PYXSD_XSLT_TIMEOUT: "5"
-          PYXSD_XSLT_JOBS: "4"
+          PYXSD_XSLT_JOBS: "2"
+          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/2"
 
       - name: Upload the XSLT 3.0 report
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: xslt-report-xslt30-${{ matrix.python-version }}
+          name: xslt-report-xslt30-${{ matrix.python-version }}-${{ matrix.shard }}
           path: xslt-report-xslt30.json
           if-no-files-found: ignore
 
   xslt20:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 10
     concurrency:
-      group: xslt-xslt20-${{ github.ref }}-${{ matrix.python-version }}
+      group: xslt-xslt20-${{ github.ref }}-${{ matrix.python-version }}-${{ matrix.shard }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        shard: ["1", "2"]
     steps:
       - uses: actions/checkout@v7
 
@@ -126,26 +129,28 @@ jobs:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt20
           PYXSD_XSLT_TIMEOUT: "5"
-          PYXSD_XSLT_JOBS: "4"
+          PYXSD_XSLT_JOBS: "2"
+          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/2"
 
       - name: Upload the XSLT 2.0 report
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: xslt-report-xslt20-${{ matrix.python-version }}
+          name: xslt-report-xslt20-${{ matrix.python-version }}-${{ matrix.shard }}
           path: xslt-report-xslt20.json
           if-no-files-found: ignore
 
   xslt10:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     concurrency:
-      group: xslt-xslt10-${{ github.ref }}-${{ matrix.python-version }}
+      group: xslt-xslt10-${{ github.ref }}-${{ matrix.python-version }}-${{ matrix.shard }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        shard: ["1", "2"]
     steps:
       - uses: actions/checkout@v7
 
@@ -181,12 +186,13 @@ jobs:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt10
           PYXSD_XSLT_TIMEOUT: "5"
-          PYXSD_XSLT_JOBS: "4"
+          PYXSD_XSLT_JOBS: "2"
+          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/2"
 
       - name: Upload the XSLT 1.0 report
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: xslt-report-xslt10-${{ matrix.python-version }}
+          name: xslt-report-xslt10-${{ matrix.python-version }}-${{ matrix.shard }}
           path: xslt-report-xslt10.json
           if-no-files-found: ignore

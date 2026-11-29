@@ -74,6 +74,15 @@ class Baseline:
         return self.cases.get(name)
 
 
+def restrict_baseline(baseline: Baseline, names: Iterable[str]) -> Baseline:
+    """Keep only the recorded cases executed by the current deterministic shard."""
+    selected = frozenset(names)
+    return Baseline(
+        baseline.meta,
+        {name: outcome for name, outcome in baseline.cases.items() if name in selected},
+    )
+
+
 @dataclass(frozen=True)
 class BaselineChange:
     """One difference between two baselines."""
