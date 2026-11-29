@@ -317,7 +317,15 @@ class _XdmMapValue(XPathMap):
         return str(key) if isinstance(key, UntypedAtomic) else key
 
     def __call__(self, *args: Any, context: Any = None) -> Any:
-        return super().__call__(self._call_key(args), context=context)
+        key = self._call_key(args)
+        holder = cast(Any, self.parser)._pyxsd_bridge_holder
+        bridge = holder.bridge
+        converted_key = cast(XdmAtomic, bridge.to_xdm_sequence(key)[0])
+        for existing, value in self.items(context):
+            converted_existing = cast(XdmAtomic, bridge.to_xdm_sequence(existing)[0])
+            if converted_existing.same_key(converted_key):
+                return value
+        return []
 
 
 class _XdmArrayValue(XPathArray):

@@ -779,7 +779,32 @@ class XsltContextBridge:
                 )
         if self.idref_lookup is not None:
             table[f"{{{FN_NS}}}idref"] = ContextFunction(self._direct_idref, self._dynamic_idref)
+        if _version_at_least(self.version, "3.0"):
+            map_namespace = f"{FN_NS}/map"
+            table[f"{{{map_namespace}}}put"] = ContextFunction(self._map_put_function)
+            table[f"{{{map_namespace}}}remove"] = ContextFunction(self._map_remove_function)
         return MappingProxyType(table)
+
+    def _map_put_function(
+        self,
+        context_item: XdmItem | None,
+        arguments: tuple[XdmSequence, ...],
+    ) -> XdmSequence:
+        del context_item
+        mapping = _map_operand(arguments[0], "map:put")
+        key = _atomic_key_operand(arguments[1], "map:put")
+        return (mapping.put(key, arguments[2]),)
+
+    def _map_remove_function(
+        self,
+        context_item: XdmItem | None,
+        arguments: tuple[XdmSequence, ...],
+    ) -> XdmSequence:
+        del context_item
+        mapping = _map_operand(arguments[0], "map:remove")
+        for key in arguments[1]:
+            mapping = mapping.remove(_atomic_key_operand((key,), "map:remove"))
+        return (mapping,)
 
     def _xml_to_json_function(
         self,
@@ -2516,6 +2541,25 @@ def _json_fallback(options: JsonParseOptions) -> Callable[[str], str] | None:
         return _json_string_value(result, "the fallback result")
 
     return fallback
+
+
+def _map_operand(sequence: XdmSequence, label: str) -> XdmMap:
+    if len(sequence) != 1 or not isinstance(sequence[0], XdmMap):
+        raise XsltDynamicError(
+            f"{label} requires one map argument",
+            code="XPTY0004",
+        )
+    return sequence[0]
+
+
+def _atomic_key_operand(sequence: XdmSequence, label: str) -> XdmAtomic:
+    atoms = _json_atoms(sequence)
+    if len(atoms) != 1 or not isinstance(atoms[0], XdmAtomic):
+        raise XsltDynamicError(
+            f"{label} requires one atomic key",
+            code="XPTY0004",
+        )
+    return atoms[0]
 
 
 def _single_node(sequence: XdmSequence, label: str) -> XdmNode:

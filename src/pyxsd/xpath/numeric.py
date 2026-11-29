@@ -135,6 +135,47 @@ def _float_mod(left: Any, right: Any) -> float:
     return math.fmod(left, right)
 
 
+def _install_integer_floor_division(parser: Any) -> None:
+    """Evaluate ``floor(integer div integer)`` without a decimal round-trip.
+
+    Only variables and integer literals take the fast path: other operand
+    expressions stay on the original implementation and are never evaluated
+    twice. Python's ``//`` has the required floor semantics for negative and
+    arbitrarily large integers.
+    """
+    floor_base = parser.symbol_table["floor"]
+
+    def evaluate_floor(self: Any, context: Any = None) -> Any:
+        division = self[0]
+        if (
+            division.symbol == "div"
+            and division[0].symbol in {"$", "(integer)"}
+            and division[1].symbol in {"$", "(integer)"}
+        ):
+            left = division[0].get_atomized_operand(context)
+            right = division[1].get_atomized_operand(context)
+            if (
+                isinstance(left, int)
+                and not isinstance(left, bool)
+                and isinstance(right, int)
+                and not isinstance(right, bool)
+            ):
+                if right == 0:
+                    raise self.error("FOAR0001")
+                return left // right
+        return floor_base.evaluate(self, context)
+
+    parser._register(
+        "floor",
+        "_PyxsdFloorFunction",
+        bases=(floor_base,),
+        label=floor_base.label,
+        nargs=getattr(floor_base, "nargs", 1),
+        sequence_types=getattr(floor_base, "sequence_types", ()),
+        evaluate=evaluate_floor,
+    )
+
+
 def install_numeric_functions(parser: Any, *, include_round: bool = True) -> None:
     """Install the F&O ``round``, ``round-half-to-even``, and ``mod`` rules.
 
@@ -144,6 +185,7 @@ def install_numeric_functions(parser: Any, *, include_round: bool = True) -> Non
 
     if include_round:
         _install_round_functions(parser)
+    _install_integer_floor_division(parser)
     mod_base = parser.symbol_table["mod"]
 
     def evaluate_mod(self: Any, context: Any = None) -> Any:

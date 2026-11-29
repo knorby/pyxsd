@@ -106,6 +106,24 @@ def test_round_and_mod_argument_edges() -> None:
     assert text("(xs:float(5e0) mod xs:float(2e0)) instance of xs:float") == "true"
 
 
+def test_floor_division_is_exact_for_integer_variables_and_literals() -> None:
+    assert text("floor(7 div 2)") == "3"
+    assert text("floor(-7 div 2)") == "-4"
+    assert text("floor(7 div -2)") == "-4"
+    assert text("floor(100000000000000000000000000000000000001 div 3)") == (
+        "33333333333333333333333333333333333333"
+    )
+    assert text("for $x in (-7) return floor($x div 2)") == "-4"
+    assert text("for $x in (7) return floor($x div -2)") == "-4"
+    assert error_code("floor(1 div 0)") == "FOAR0001"
+    assert text("floor(5.5 div 2)") == "2"
+    assert text("floor(() div 2)") == ""
+    assert text("for $x in (5.5) return floor($x div 2)") == "2"
+    assert text("for $x in (2.5) return floor(5 div $x)") == "2"
+    assert error_code("for $x in (true()) return floor($x div 2)") == "XPTY0004"
+    assert error_code("for $x in (true()) return floor(5 div $x)") == "XPTY0004"
+
+
 def test_round_atomizes_a_node_argument() -> None:
     body = '<xsl:template name="main"><xsl:value-of select="round(/doc/n)"/></xsl:template>'
     result = transform(
