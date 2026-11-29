@@ -141,6 +141,41 @@ def test_floor_integer_tokens_avoid_generic_atomization(
     assert text("for $x in (5.5) return floor($x div 2)") == "2"
 
 
+def test_pure_integer_comparison_avoids_generic_sequence_comparison(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(self: XPathToken, context: object):
+        raise AssertionError("pure integer comparison entered generic sequence comparison")
+
+    monkeypatch.setattr(XPathToken, "iter_comparison_data", unexpected)
+    assert text("for $x in (-7) return floor($x div 2) * 2 = $x") == "false"
+    assert text("every $x in (-7, -5) satisfies floor($x div 2) * 2 + 1 = $x") == "true"
+
+
+@pytest.mark.parametrize(
+    ("operator", "expected"),
+    [
+        ("=", "true"),
+        ("!=", "false"),
+        ("<", "false"),
+        ("<=", "true"),
+        (">", "false"),
+        (">=", "true"),
+    ],
+)
+def test_pure_integer_comparison_operators(operator: str, expected: str) -> None:
+    xml_operator = operator.replace("<", "&lt;")
+    assert text(f"floor(7 div 2) * 2 {xml_operator} 6") == expected
+
+
+def test_numeric_comparison_fallbacks_keep_generic_semantics() -> None:
+    assert text("floor(5.5 div 2) * 2 = 4") == "true"
+    assert text("floor(5e0 div 2) * 2 = 4") == "true"
+    assert text("for $x in (true()) return $x = true()") == "true"
+    assert text("for $x in (1 to 3) return count((1, 2)) = $x") == "false true false"
+    assert text("(1, 2) = 2") == "true"
+
+
 def test_round_atomizes_a_node_argument() -> None:
     body = '<xsl:template name="main"><xsl:value-of select="round(/doc/n)"/></xsl:template>'
     result = transform(

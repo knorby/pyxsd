@@ -2563,6 +2563,26 @@ def _install_constructor_partial_application(parser: Any) -> None:
         )
 
 
+def _pure_numeric_expression(token: Any) -> bool:
+    """Whether a token tree cannot mutate the context or call external code."""
+    cached = getattr(token, "_pyxsd_pure_numeric", None)
+    if cached is not None:
+        return bool(cached)
+    symbol = token.symbol
+    if symbol == "$":
+        result = len(token) == 1 and token[0].symbol == "(name)"
+    elif symbol in {"(integer)", "(decimal)", "(float)"}:
+        result = len(token) == 0
+    elif symbol == "floor":
+        result = len(token) == 1 and _pure_numeric_expression(token[0])
+    elif symbol in {"+", "-", "*", "div", "idiv", "mod"}:
+        result = all(_pure_numeric_expression(child) for child in token)
+    else:
+        result = False
+    token._pyxsd_pure_numeric = result
+    return result
+
+
 def _install_comparison_string_atomization(parser: Any) -> None:
     """Compare two untyped atomic operands as strings in general comparisons.
 
@@ -2578,6 +2598,26 @@ def _install_comparison_string_atomization(parser: Any) -> None:
         for left, right in XPathToken.iter_comparison_data(self, context):
             yield continuation.comparison_operands(left, right)
 
+    def evaluate_numeric(base: Any, symbol: str) -> Callable[..., Any]:
+        operation = {
+            "=": operator.eq,
+            "!=": operator.ne,
+            "<": operator.lt,
+            ">": operator.gt,
+            "<=": operator.le,
+            ">=": operator.ge,
+        }[symbol]
+
+        def evaluate(self: Any, context: Any = None) -> Any:
+            if _pure_numeric_expression(self[0]) and _pure_numeric_expression(self[1]):
+                left = self[0].evaluate(context)
+                right = self[1].evaluate(context)
+                if type(left) is int and type(right) is int:
+                    return operation(left, right)
+            return base.evaluate(self, context)
+
+        return evaluate
+
     for symbol in ("=", "!=", "<", ">", "<=", ">="):
         base = parser.symbol_table[symbol]
         parser._register(
@@ -2590,6 +2630,7 @@ def _install_comparison_string_atomization(parser: Any) -> None:
             nargs=getattr(base, "nargs", (2, 2)),
             sequence_types=getattr(base, "sequence_types", ()),
             iter_comparison_data=iter_comparison_data,
+            evaluate=evaluate_numeric(base, symbol),
         )
 
 
