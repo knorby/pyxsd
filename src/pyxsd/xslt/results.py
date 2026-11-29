@@ -16,10 +16,10 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
-from pyxsd.exceptions import PyXSDError
+from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xdm.values import XdmItem, XdmSequence
 from pyxsd.xslt.errors import XsltDynamicError, is_budget_alarm
@@ -37,6 +37,11 @@ from pyxsd.xslt.runtime.builder import build_result_tree
 from pyxsd.xslt.runtime.frames import ExecutionBudget
 from pyxsd.xslt.serialization import SerializationParameters, Serializer
 from pyxsd.xslt.serialization.characters import character_map_pairs
+
+if TYPE_CHECKING:
+    from pyxsd.document import Document
+    from pyxsd.relaxng import RelaxNGSchema
+    from pyxsd.schema import Schema
 
 _build_result_tree = build_result_tree
 
@@ -359,6 +364,37 @@ class TransformationResult:
         if uri is None:
             return self.principal_entry
         return self.secondary[uri]
+
+    def to_document(self, schema: Schema | RelaxNGSchema, *, uri: str | None = None) -> Document:
+        """Bind one result directly to a compiled XSD schema.
+
+        Omit *uri* for the principal result, or pass the exact absolute URI of
+        a secondary result. The selected entry must have a delivered document
+        tree or a single raw XDM document. Conversion uses that tree directly,
+        with no serialization or I/O, and leaves all results and messages
+        available. Do not bind concurrently or reentrantly to the same schema.
+
+        :raises KeyError: The secondary URI is unknown.
+        :raises ResultShapeError: The selected entry is not a document tree.
+        :raises ~pyxsd.exceptions.PyXSDError: The tree has no document element.
+        :raises ~pyxsd.exceptions.ValidationError: The document fails validation.
+            The exception carries the target validation report.
+        :raises TypeError: The schema is not a compiled XSD schema.
+        """
+        from pyxsd.schema import Schema
+        from pyxsd.xslt.adapter import _document_from_xdm, _document_tree
+
+        entry = self._entry(uri)
+        if not isinstance(schema, Schema):
+            raise TypeError("schema must be a compiled pyxsd Schema")
+        document = _document_from_xdm(_document_tree(entry), schema)
+        if not document.is_valid:
+            raise ValidationError(
+                "the transformation result is not valid against the target schema: "
+                f"{document.report.error_count} error(s); inspect ValidationError.report",
+                document.report,
+            )
+        return document
 
     def serialize(
         self,

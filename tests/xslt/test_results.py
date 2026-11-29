@@ -8,13 +8,17 @@ result objects and the sequence-normalization boundary directly.
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from io import StringIO
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 from tests.xslt.support import element_children as _element_children
 
 import pyxsd.xslt.adapter as xslt_adapter
-from pyxsd.exceptions import PyXSDError
+from pyxsd.document import Document
+from pyxsd.exceptions import PyXSDError, ValidationError
+from pyxsd.schema import Schema
 from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap
 from pyxsd.xdm.nodes import NodeKind, XdmDocument
 from pyxsd.xslt.errors import XsltError, XsltSerializationError
@@ -28,6 +32,7 @@ from pyxsd.xslt.results import (
     _inferred_method,
     _NodeFactory,
 )
+from pyxsd.xslt.serialization import Serializer
 
 OUT_URI = "http://example.com/result.xml"
 SECONDARY_URI = "http://example.com/secondary.xml"
@@ -142,6 +147,113 @@ def test_transformation_result_exposes_principal_and_secondary() -> None:
         _ = TransformationResult(ResultEntry(())).principal_tree
     with pytest.raises(ResultShapeError, match="not a document tree"):
         _ = TransformationResult(ResultEntry((document, document))).principal_tree
+
+
+@pytest.fixture
+def result_target_schema() -> Schema:
+    return Schema.compile(
+        StringIO(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+            '<xs:element name="principal" type="xs:string"/>'
+            '<xs:element name="secondary" type="xs:integer"/>'
+            "</xs:schema>"
+        )
+    )
+
+
+def test_to_document_binds_the_principal_without_consuming_ancillary_results(
+    result_target_schema: Schema, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse_serialization(*args: object, **kwargs: object) -> None:
+        pytest.fail("direct result conversion serialized or wrote the result")
+
+    monkeypatch.setattr(Serializer, "serialize", refuse_serialization)
+    monkeypatch.setattr(Serializer, "write", refuse_serialization)
+    principal = ResultEntry(
+        (XdmAtomic.string("principal text"),),
+        tree=_document(b"<principal>principal text</principal>"),
+        output_uri=(tmp_path / "principal.xml").as_uri(),
+    )
+    secondary_uri = (tmp_path / "secondary.xml").as_uri()
+    secondary = ResultEntry((RAW_MAP,), output_uri=secondary_uri)
+    message = Message("retained")
+    result = TransformationResult(
+        principal, secondary={secondary_uri: secondary}, messages=(message,)
+    )
+
+    document = result.to_document(result_target_schema)
+
+    assert isinstance(document, Document)
+    assert document.schema is result_target_schema
+    assert document.is_valid
+    assert document.to_xdm().root_element.name == "principal"
+    assert result.principal_entry is principal
+    assert result.secondary[secondary_uri] is secondary
+    assert result.messages == (message,)
+    assert not list(tmp_path.iterdir())
+
+
+def test_to_document_binds_the_exact_secondary_uri(result_target_schema: Schema) -> None:
+    secondary = ResultEntry((_document(b"<secondary>42</secondary>"),), output_uri=SECONDARY_URI)
+    other_uri = SECONDARY_URI.upper()
+    other = ResultEntry((_document(b"<principal/>"),), output_uri=other_uri)
+    result = TransformationResult(
+        ResultEntry((RAW_MAP,)), secondary={SECONDARY_URI: secondary, other_uri: other}
+    )
+
+    document = result.to_document(result_target_schema, uri=SECONDARY_URI)
+
+    assert isinstance(document, Document)
+    assert document.schema is result_target_schema
+    assert document.is_valid
+    assert document.to_xdm().root_element.name == "secondary"
+    assert result.secondary[SECONDARY_URI] is secondary
+    assert result.secondary[other_uri] is other
+
+
+def test_to_document_rejects_unknown_secondary_uri(result_target_schema: Schema) -> None:
+    principal = ResultEntry((_document(b"<principal/>"),), output_uri=OUT_URI)
+    result = TransformationResult(principal)
+
+    with pytest.raises(KeyError) as caught:
+        result.to_document(result_target_schema, uri=OUT_URI)
+
+    assert caught.value.args == (OUT_URI,)
+
+
+def test_to_document_rejects_a_selected_non_document(result_target_schema: Schema) -> None:
+    secondary = ResultEntry((RAW_MAP,), output_uri=SECONDARY_URI)
+    result = TransformationResult(
+        ResultEntry((_document(b"<principal/>"),)), secondary={SECONDARY_URI: secondary}
+    )
+
+    with pytest.raises(ResultShapeError):
+        result.to_document(result_target_schema, uri=SECONDARY_URI)
+
+
+def test_to_document_rejects_a_tree_without_a_document_element(
+    result_target_schema: Schema,
+) -> None:
+    result = TransformationResult(ResultEntry((), tree=_build_result_tree(())))
+
+    with pytest.raises(PyXSDError, match="no document element"):
+        result.to_document(result_target_schema)
+
+
+def test_to_document_reports_xsd_validation_errors(result_target_schema: Schema) -> None:
+    result = TransformationResult(ResultEntry((_document(b"<secondary>invalid</secondary>"),)))
+
+    with pytest.raises(ValidationError) as caught:
+        result.to_document(result_target_schema)
+
+    assert caught.value.report.has_errors
+
+
+def test_to_document_rejects_an_unsupported_schema() -> None:
+    result = TransformationResult(ResultEntry((_document(b"<principal/>"),)))
+
+    with pytest.raises(TypeError, match="Schema"):
+        result.to_document(object())  # type: ignore[arg-type]
 
 
 def test_transformation_result_keeps_ordered_warnings() -> None:
