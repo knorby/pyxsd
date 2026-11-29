@@ -56,7 +56,7 @@ from pyxsd.schematron.ir import (
     SourceElement,
     SourceSchema,
 )
-from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits
+from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits, _stage_counter
 from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
@@ -250,13 +250,13 @@ class _ClosureResolver:
         self,
         schema: SourceSchema,
         resource_policy: ResourcePolicy | None,
-        limits: SchematronCompileLimits | None,
+        counter: SchematronBudgetCounter,
         xml_policy: XmlParserPolicy | None,
         xml_limits: XmlLimits | None,
     ) -> None:
         self._schema = schema
         self._policy = resource_policy
-        self._counter = SchematronBudgetCounter("compile", limits)
+        self._counter = counter
         self._xml_policy = xml_policy
         self._xml_limits = xml_limits
         self._documents: dict[str, _LoadedResource] = {}
@@ -490,6 +490,7 @@ def resolve_resources(
     limits: SchematronCompileLimits | None = None,
     xml_policy: XmlParserPolicy | None = None,
     xml_limits: XmlLimits | None = None,
+    counter: SchematronBudgetCounter | None = None,
 ) -> SourceSchema:
     """Resolve ``sch:include`` and external ``sch:extends`` references.
 
@@ -525,9 +526,15 @@ def resolve_resources(
     dependency.  ``limits.max_expanded_elements`` counts each element spliced
     by an include or an external extends, including elements produced by a
     nested expansion, but not the original root tree.
+
+    ``counter`` shares one compile-stage counter with the abstract expansion
+    that follows, so ``max_expanded_elements`` then bounds the elements both
+    stages produce together instead of restarting between them.  Supply
+    either ``limits`` or ``counter``, never both.
     """
     reject_parser_override(resource_policy, xml_policy, xml_limits)
-    resolver = _ClosureResolver(schema, resource_policy, limits, xml_policy, xml_limits)
+    counter = _stage_counter(limits, counter, "compile")
+    resolver = _ClosureResolver(schema, resource_policy, counter, xml_policy, xml_limits)
     return resolver.resolve()
 
 

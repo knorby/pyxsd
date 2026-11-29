@@ -42,8 +42,10 @@ class SchematronCompileLimits:
 
     ``max_resources`` counts admitted source resources, including the root.
     ``max_expanded_elements`` counts source elements produced by include,
-    external-extends, and abstract expansion.  ``max_expressions`` counts
-    compiled query expressions.  A zero budget admits no unit of that work.
+    external-extends, and abstract expansion together, so one value bounds the
+    combined work of both stages rather than each stage on its own.
+    ``max_expressions`` counts compiled query expressions.  A zero budget
+    admits no unit of that work.
     """
 
     max_resources: int | None = None
@@ -72,6 +74,25 @@ class SchematronValidationLimits:
         _validate_budget("max_outcomes", self.max_outcomes)
         if not isinstance(self.execution, ExecutionLimits):
             raise TypeError("Schematron validation execution must be an ExecutionLimits value")
+
+
+def _stage_counter(
+    limits: SchematronCompileLimits | SchematronValidationLimits | None,
+    counter: SchematronBudgetCounter | None,
+    stage: str,
+) -> SchematronBudgetCounter:
+    """Return the shared stage *counter*, or a fresh one for *limits*.
+
+    A pipeline that runs several stages under one budget creates one counter
+    and hands it to each stage, so the stages observe one cumulative count
+    instead of restarting the budget between them.  A stage called on its own
+    passes only ``limits``.  Passing both is ambiguous and is rejected.
+    """
+    if counter is None:
+        return SchematronBudgetCounter(stage, limits)
+    if limits is not None:
+        raise ValueError("supply either limits or a shared counter, not both")
+    return counter
 
 
 _COMPILE_BUDGETS = frozenset(limit.name for limit in fields(SchematronCompileLimits))

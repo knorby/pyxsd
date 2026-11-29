@@ -51,7 +51,11 @@ from pyxsd.resource_refs import (
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import CompiledSchema
-from pyxsd.schematron.limits import SchematronCompileLimits, SchematronValidationLimits
+from pyxsd.schematron.limits import (
+    SchematronBudgetCounter,
+    SchematronCompileLimits,
+    SchematronValidationLimits,
+)
 from pyxsd.schematron.model import SchematronReport
 from pyxsd.schematron.resources import (
     ResourceSource,
@@ -120,7 +124,11 @@ class SchematronSchema:
         include and external extends.
 
         ``query_binding`` overrides the authored ``@queryBinding``. ``limits``
-        bounds resource closure, expansion, and expression compilation.
+        bounds resource closure, expansion, and expression compilation. Each
+        field is one compile-stage budget: ``max_expanded_elements`` counts the
+        elements that includes, external extends, and abstract expansion
+        produce together, so a value every stage fits alone can still be
+        exhausted by their sum.
         Compile failures raise :class:`~pyxsd.schematron.errors.SchematronError`
         subclasses with the responsible source occurrence where one exists.
         """
@@ -138,19 +146,22 @@ class SchematronSchema:
                 xml_policy=xml_policy,
                 xml_limits=xml_limits,
             )
+            # One compile-stage counter charges every stage, so no budget
+            # restarts between resource closure, expansion, and compilation.
+            counter = SchematronBudgetCounter("compile", limits)
             resolved = resolve_resources(
                 loaded,
                 resource_policy=resource_policy,
-                limits=limits,
+                counter=counter,
                 xml_policy=xml_policy,
                 xml_limits=xml_limits,
             )
-            expanded = expand_abstract(resolved, limits=limits)
+            expanded = expand_abstract(resolved, counter=counter)
             compiled = compile_expanded(
                 expanded,
                 query_binding=query_binding,
                 resource_policy=resource_policy,
-                limits=limits,
+                counter=counter,
             )
         return cls(compiled)
 

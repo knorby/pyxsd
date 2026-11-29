@@ -36,7 +36,7 @@ from pyxsd.schematron.ir import (
     SourceElement,
     SourceSchema,
 )
-from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits
+from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits, _stage_counter
 
 __all__ = ["expand_abstract"]
 
@@ -62,7 +62,10 @@ _QUERY_ATTRIBUTES: dict[str, tuple[str, ...]] = {
 
 
 def expand_abstract(
-    schema: SourceSchema, *, limits: SchematronCompileLimits | None = None
+    schema: SourceSchema,
+    *,
+    limits: SchematronCompileLimits | None = None,
+    counter: SchematronBudgetCounter | None = None,
 ) -> SourceSchema:
     """Expand abstract rules and abstract patterns in *schema*.
 
@@ -86,17 +89,22 @@ def expand_abstract(
     :class:`~pyxsd.schematron.errors.SchematronCompileError` with the
     responsible occurrence.
 
+    ``counter`` shares one compile-stage counter with the resource resolution
+    that produced ``schema``, so ``max_expanded_elements`` then also covers the
+    elements that resolution spliced and bounds both stages together.  Supply
+    either ``limits`` or ``counter``, never both.
+
     ``resources`` is forwarded unchanged: expansion neither reads nor reparses
     a source.
     """
-    return _Expander(limits).expand(schema)
+    return _Expander(_stage_counter(limits, counter, "compile")).expand(schema)
 
 
 class _Expander:
     """One expansion pass over a resolved schema."""
 
-    def __init__(self, limits: SchematronCompileLimits | None) -> None:
-        self._counter = SchematronBudgetCounter("compile", limits)
+    def __init__(self, counter: SchematronBudgetCounter) -> None:
+        self._counter = counter
         self._patterns: dict[str, SourceElement] = {}
         self._rule_indexes: dict[int, dict[str, SourceElement]] = {}
         self._validated_rules: set[tuple[int, int]] = set()

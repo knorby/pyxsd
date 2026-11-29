@@ -34,6 +34,8 @@ from pyxsd.remote import (
 from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.schematron import (
     SchematronCompileError,
+    SchematronCompileLimits,
+    SchematronLimitError,
     SchematronSchema,
 )
 from pyxsd.schematron import compile as compile_schematron
@@ -513,3 +515,70 @@ def test_the_root_parser_policy_governs_an_included_dependency(tmp_path: Path) -
 
     with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
         compile_schematron(root, xml_policy=XmlParserPolicy.strict())
+
+
+# -- one compile budget across closure and expansion --------------------------
+
+
+def _budget_schema(tmp_path: Path) -> Path:
+    """Three included elements followed by three abstract-expansion elements."""
+    _write(
+        tmp_path / "inc.sch",
+        _pattern("inc", '<rule context="/root/i"><assert id="i" test="false()">i</assert></rule>'),
+    )
+    return _write(
+        tmp_path / "root.sch",
+        _schema(
+            '<pattern abstract="true" id="abs">'
+            '<rule context="$ctx"><assert id="a" test="false()">a</assert></rule>'
+            "</pattern>"
+            '<pattern is-a="abs"><param name="ctx" value="/root/a"/></pattern>'
+            '<include href="inc.sch"/>'
+        ),
+    )
+
+
+def test_max_expanded_elements_bounds_closure_and_expansion_together(tmp_path: Path) -> None:
+    root = _budget_schema(tmp_path)
+
+    # Neither stage exceeds five alone; together they produce six.
+    exact = compile_schematron(root, limits=SchematronCompileLimits(max_expanded_elements=6))
+    report = exact.validate(b"<root><a/><i/></root>")
+    assert sorted(outcome.check_id for outcome in report.outcomes) == ["a", "i"]
+    with pytest.raises(SchematronLimitError) as caught:
+        compile_schematron(root, limits=SchematronCompileLimits(max_expanded_elements=5))
+    assert (caught.value.stage, caught.value.budget, caught.value.configured) == (
+        "compile",
+        "max_expanded_elements",
+        5,
+    )
+    assert caught.value.observed == 6
+
+
+def test_the_shared_budget_is_charged_in_production_order(tmp_path: Path) -> None:
+    root = _budget_schema(tmp_path)
+
+    # The three include elements fit; the first abstract-expansion element is
+    # the fourth unit and crosses the bound.
+    with pytest.raises(SchematronLimitError) as caught:
+        compile_schematron(root, limits=SchematronCompileLimits(max_expanded_elements=3))
+    assert caught.value.observed == 4
+
+
+def test_a_zero_shared_budget_admits_no_spliced_element(tmp_path: Path) -> None:
+    root = _budget_schema(tmp_path)
+
+    with pytest.raises(SchematronLimitError) as caught:
+        compile_schematron(root, limits=SchematronCompileLimits(max_expanded_elements=0))
+    assert (caught.value.configured, caught.value.observed) == (0, 1)
+
+
+def test_the_shared_budget_never_counts_the_original_root_tree(tmp_path: Path) -> None:
+    root = _write(
+        tmp_path / "root.sch",
+        _schema(
+            '<pattern id="p"><rule context="/root"><assert test="true()">x</assert></rule></pattern>'
+        ),
+    )
+
+    assert compile_schematron(root, limits=SchematronCompileLimits(max_expanded_elements=0))

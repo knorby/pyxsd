@@ -74,7 +74,7 @@ from pyxsd.schematron.ir import (
     SourceElement,
     SourceSchema,
 )
-from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits
+from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits, _stage_counter
 from pyxsd.xdm.nodes import NodeKind, XdmNode
 from pyxsd.xslt.compiler.context import XSLT_NS
 from pyxsd.xslt.errors import XsltStaticError
@@ -112,6 +112,7 @@ def compile_expanded(
     query_binding: str | None = None,
     resource_policy: ResourcePolicy | None = None,
     limits: SchematronCompileLimits | None = None,
+    counter: SchematronBudgetCounter | None = None,
 ) -> CompiledSchema:
     """Compile one expanded Schematron source model.
 
@@ -136,10 +137,16 @@ def compile_expanded(
     ``value-of``/``name`` path.  A limit failure raises
     :class:`~pyxsd.schematron.errors.SchematronLimitError`.
 
+    ``counter`` is the compile-stage counter the preceding resolution and
+    expansion stages already charged.  It observes the same ``limits`` value,
+    so a pipeline passes one counter through every stage.  Supply either
+    ``limits`` or ``counter``, never both.
+
     The result is immutable and holds no per-instance state.  A validation
     opens a fresh session on :attr:`CompiledSchema.host`.
     """
-    return _Compiler(schema, query_binding, resource_policy, limits).compile()
+    counter = _stage_counter(limits, counter, "compile")
+    return _Compiler(schema, query_binding, resource_policy, counter).compile()
 
 
 class _Compiler:
@@ -150,12 +157,12 @@ class _Compiler:
         schema: SourceSchema,
         query_binding: str | None,
         resource_policy: ResourcePolicy | None,
-        limits: SchematronCompileLimits | None,
+        counter: SchematronBudgetCounter,
     ) -> None:
         self._root = schema.root
         self._requested_binding = query_binding
         self._resource_policy = resource_policy
-        self._counter = SchematronBudgetCounter("compile", limits)
+        self._counter = counter
         self._binding = "xslt"
         self._version: LanguageVersion = "1.0"
         self._namespaces: dict[str, str] = {}

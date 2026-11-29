@@ -211,7 +211,9 @@ SchematronValidationLimits(
 
 `max_resources` counts admitted schema resources, including the root.
 `max_expanded_elements` counts elements produced by includes, external
-extends, and abstract expansion. `max_expressions` counts compiled queries.
+extends, and abstract expansion together under one compile-stage budget: a
+value that each stage fits on its own can still be exhausted by their sum.
+`max_expressions` counts compiled queries.
 `max_outcomes` bounds retained outcomes, while `execution` applies the shared
 XSLT execution budgets (`max_steps`, `max_documents`, and the other
 `ExecutionLimits` fields) to one validation.
