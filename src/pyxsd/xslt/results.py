@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from pyxsd.document import Document
     from pyxsd.relaxng import RelaxNGSchema
     from pyxsd.schema import Schema
+    from pyxsd.schemaless.json_document import JsonDocument
 
 _build_result_tree = build_result_tree
 
@@ -403,6 +404,40 @@ class TransformationResult:
                 document.report,
             )
         return document
+
+    def to_json_document(self, *, uri: str | None = None) -> JsonDocument:
+        """Convert one raw result to an independent native JSON document.
+
+        Omit *uri* for the principal result, whose source is ``"<memory>"``,
+        or select a secondary result by its exact absolute URI, which
+        becomes the document's source. The document has a native type
+        policy and an empty validation report. Conversion does not serialize
+        or perform I/O and leaves all results and messages available.
+
+        Empty sequences are null and singleton sequences convert directly,
+        including map values and array members. Maps require ``xs:string``
+        keys, and only XDM arrays become arrays. Strings, untyped atomics,
+        and booleans become native scalars. Integers (including derived
+        integers) and decimals keep their exact value as ``int`` and
+        :class:`~decimal.Decimal`; finite doubles and floats become ``float``.
+
+        :raises KeyError: The secondary URI is unknown.
+        :raises ResultShapeError: The raw result contains a multi-item
+            sequence, a non-string map key, an XML node, a function,
+            an unsupported atomic type, or a non-finite number.
+        """
+        from pyxsd.schemaless.json_document import JsonDocument
+        from pyxsd.schemaless.json_xdm import xdm_to_native
+        from pyxsd.schemaless.types import TypePolicy
+
+        entry = self._entry(uri)
+        try:
+            value = xdm_to_native(entry.raw)
+        except ValueError as exc:
+            raise ResultShapeError(str(exc)) from exc
+        return JsonDocument(
+            value, source="<memory>" if uri is None else uri, types=TypePolicy.native()
+        )
 
     def serialize(
         self,

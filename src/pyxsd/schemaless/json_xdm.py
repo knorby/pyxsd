@@ -23,10 +23,23 @@ from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import TypeVar
 
+from elementpath.datatypes import UntypedAtomic
+
+from pyxsd.namespaces import XSD_NS
 from pyxsd.schemaless.errors import JsonParseError
 from pyxsd.schemaless.json_values import NativeJsonValue
-from pyxsd.xdm.values import XdmArray, XdmAtomic, XdmMap, XdmSequence, as_xdm
-from pyxsd.xsd_data_types import integer_to_decimal
+from pyxsd.xdm.values import (
+    XdmArray,
+    XdmAtomic,
+    XdmMap,
+    XdmSequence,
+    _is_schema_derived_subtype,
+    as_xdm,
+    is_xsd_subtype,
+)
+from pyxsd.xsd_data_types import Boolean, integer_to_decimal
+
+_XSD_PREFIX = f"{{{XSD_NS}}}"
 
 #: One native JSON scalar, as passed to the internal converter hook.
 _ScalarValue = bool | int | float | Decimal | str
@@ -91,6 +104,86 @@ def json_to_xdm(
         ),
         array_value=lambda members: (XdmArray(members),),
     )
+
+
+def xdm_to_native(sequence: XdmSequence) -> NativeJsonValue:
+    """Convert a raw XDM sequence to independent native JSON data without I/O.
+
+    An empty sequence becomes ``None``; a singleton becomes its item. This
+    rule applies at the root and to each map value and array member. Maps
+    require ``xs:string`` keys. Only an XDM array produces a JSON array,
+    with member order preserved.
+
+    Accept ``xs:string``, ``xs:untypedAtomic``, and ``xs:boolean`` as
+    strings and booleans. Integer-family values become exact ``int`` and
+    ``xs:decimal`` becomes exact :class:`~decimal.Decimal`, without a float
+    round trip. Finite ``xs:double`` and ``xs:float`` become Python ``float``.
+
+    :raises ValueError: A sequence has multiple items, a map key is not an
+        ``xs:string``, or an item is an XML node, function, unsupported
+        atomic, or non-finite number.
+    """
+    root: list[NativeJsonValue] = []
+    pending: list[tuple[XdmSequence, list[NativeJsonValue] | dict[str, NativeJsonValue], str]] = [
+        (sequence, root, "")
+    ]
+    while pending:
+        member, parent, key = pending.pop()
+        value: NativeJsonValue
+        match member:
+            case ():
+                value = None
+            case (XdmMap() as item,):
+                obj: dict[str, NativeJsonValue] = {}
+                for map_key, child in reversed(item.entries):
+                    if map_key.type_name != f"{_XSD_PREFIX}string" or not isinstance(
+                        map_key.value, str
+                    ):
+                        raise ValueError(f"expected an xs:string map key, got {map_key.type_name}")
+                    pending.append((child, obj, str(map_key.value)))
+                value = obj
+            case (XdmArray() as item,):
+                array: list[NativeJsonValue] = []
+                pending.extend((child, array, "") for child in reversed(item.members))
+                value = array
+            case (XdmAtomic() as item,):
+                value = _native_atomic(item)
+            case (item,):
+                raise ValueError(f"{type(item).__name__} is not a native JSON item")
+            case _:
+                raise ValueError(
+                    f"a native JSON sequence requires at most one item, got {len(member)}"
+                )
+
+        if isinstance(parent, list):
+            parent.append(value)
+        else:
+            parent[key] = value
+    return root[0]
+
+
+def _native_atomic(item: XdmAtomic) -> _ScalarValue:
+    """Convert by XDM type identity before extracting the native payload."""
+    type_name = item.type_name
+    local = type_name[len(_XSD_PREFIX) :] if type_name.startswith(_XSD_PREFIX) else None
+    value = item.value
+    if local == "untypedAtomic" and isinstance(value, UntypedAtomic):
+        value = value.value
+    if local in ("string", "untypedAtomic") and isinstance(value, str):
+        return str(value)
+    if isinstance(value, (bool, Boolean)):
+        if local == "boolean":
+            return bool(value)
+    elif isinstance(value, int) and (
+        (local is not None and is_xsd_subtype(local, "integer"))
+        or _is_schema_derived_subtype(item, "integer")
+    ):
+        return int(value)
+    if local == "decimal" and isinstance(value, Decimal) and value.is_finite():
+        return Decimal(value)
+    if local in ("float", "double") and isinstance(value, float) and math.isfinite(value):
+        return float(value)
+    raise ValueError(f"{type_name} is not a supported finite native JSON atomic value")
 
 
 def _fold_json(
@@ -183,4 +276,4 @@ def _atomic(value: NativeJsonValue) -> XdmAtomic:
     raise TypeError(f"{type(value).__name__} is not a native JSON scalar")
 
 
-__all__ = ["escape_pointer_segment", "json_to_xdm"]
+__all__ = ["escape_pointer_segment", "json_to_xdm", "xdm_to_native"]
