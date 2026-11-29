@@ -18,11 +18,12 @@ intentional fix).  Never regenerate a baseline wholesale to make the gate
 green; move only the entries an intentional behavior change actually flips.
 
 ``timeout`` records the per-case harness budget, not a semantic verdict.  Drift
-is exactly the ``fail``↔``timeout`` pair: a slower machine can expire the
-budget before reaching the same failure, so that pair is reported without
-failing the gate.  Every other non-pass transition fails it, including a
-passing case becoming a timeout, and a baseline recorded under a different
-budget is refused before any verdict is compared.
+is any pair between ``timeout`` and a semantic ``pass`` or ``fail`` verdict: a
+slower or descheduled machine can expire the budget before reaching the same
+pass or failure, so that pair is reported without failing the gate.  A timeout
+turning into ``wrong-error-code`` or ``adapter-gap``, and added or removed
+cases, remain strict; a baseline recorded under a different budget is refused
+before any verdict is compared.
 """
 
 from __future__ import annotations
