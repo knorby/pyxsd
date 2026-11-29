@@ -59,6 +59,8 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 - Repeated XPath evaluations within a transformation reuse non-closure parsed
   expressions and resolved function-override symbols while keeping dynamic
   callbacks and inline-function closure state evaluation-local.
+- `xsl:analyze-string` advances directly to the next match and preserves skipped
+  input as one non-matching run instead of retrying and appending per character.
 
 ## [1.4.0] - 2026-11-08
 
