@@ -22,6 +22,7 @@ from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import SchematronEvaluationError, SchematronLimitError
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import (
+    ASSERT_NAME,
     LET_NAME,
     PARAM_NAME,
     RULE_NAME,
@@ -29,10 +30,11 @@ from pyxsd.schematron.ir import (
     CompiledSchema,
 )
 from pyxsd.schematron.limits import SchematronValidationLimits
-from pyxsd.schematron.model import SchematronReport
+from pyxsd.schematron.model import SchematronReport, node_location_path
 from pyxsd.schematron.resources import load_schema_source
 from pyxsd.schematron.runtime import validate_xdm
-from pyxsd.xdm.nodes import NodeKind, XdmDocument
+from pyxsd.xdm import XdmAtomic
+from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xslt.errors import XsltError
 from pyxsd.xslt.expression_host import HostedSequenceType
 
@@ -1992,3 +1994,516 @@ def test_typed_content_honors_xml_space_preserve_and_default() -> None:
     )
 
     assert validate_xdm(schema, _instance(b"<root/>")).is_valid is True
+
+
+# -- 2025 rule visit-each -----------------------------------------------------
+
+
+def test_visit_each_evaluates_each_item_in_sequence_order_with_visited_focus() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="item[@id = $wanted or @id = 'b']">
+            <s:let name="wanted" value="'a'"/>
+            <s:let name="depth" value="count(ancestor::*)"/>
+            <s:assert id="outer-let" test="$depth = 0"/>
+            <s:assert id="a" test="@id != 'a'"/>
+            <s:report id="seen" test="@id = 'b'"/>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(b'<root><item id="a"/><item id="b"/></root>')
+    root = instance.root_element
+    first, second = root.children
+
+    report = validate_xdm(schema, instance)
+
+    assert len(report.fired_rules) == 1
+    fired = report.fired_rules[0]
+    assert fired.context is root
+    assert fired.visited == (first, second)
+    assert [outcome.kind for outcome in report.outcomes] == [
+        "failed_assert",
+        "successful_report",
+    ]
+    failed, reported = report.outcomes
+    assert failed.context is root
+    assert failed.visited is first
+    assert failed.visited_ordinal == 0
+    assert failed.subjects == (first,)
+    assert failed.check_id == "a"
+    assert reported.context is root
+    assert reported.visited is second
+    assert reported.visited_ordinal == 1
+    assert reported.subjects == (second,)
+    assert reported.check_id == "seen"
+
+
+def test_visit_each_empty_sequence_keeps_the_fired_rule_without_outcomes() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="missing">
+            <s:assert id="a" test="false()">must hold</s:assert>
+            <s:report id="seen" test="true()">found</s:report>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(b"<root/>")
+
+    report = validate_xdm(schema, instance)
+
+    assert report.outcomes == ()
+    assert report.is_valid is True
+    assert len(report.fired_rules) == 1
+    fired = report.fired_rules[0]
+    assert fired.context is instance.root_element
+    assert fired.visited == ()
+
+
+def test_visit_each_retains_outer_rule_and_visited_item_provenance() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="(item, 3)">
+            <s:report id="found" test="true()"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root><item>value</item></root>")
+    root = instance.root_element
+    item = root.children[0]
+
+    report = validate_xdm(schema, instance)
+
+    fired = report.fired_rules[0]
+    assert fired.context is root
+    assert fired.visited is not None
+    assert fired.visited[0] is item
+    assert isinstance(fired.visited[1], XdmAtomic)
+    node_outcome, atomic_outcome = report.outcomes
+
+    # Both outcomes retain the outer matched rule context.
+    assert node_outcome.context is root
+    assert atomic_outcome.context is root
+    assert node_outcome.visited is item
+    assert node_outcome.visited_ordinal == 0
+    assert atomic_outcome.visited is fired.visited[1]
+    assert atomic_outcome.visited_ordinal == 1
+
+    # A visited node is the default subject and carries its true byte span.
+    assert node_outcome.subjects == (item,)
+    span = item.source_span()
+    assert span is not None
+    assert node_outcome.primary_subject.source_span() == span
+
+    # An atomic item has no node subject, path, or invented byte span.
+    assert atomic_outcome.subjects == ()
+    assert isinstance(atomic_outcome.visited, XdmAtomic)
+    assert atomic_outcome.primary_subject is root
+    assert atomic_outcome.primary_subject.source_span() == root.source_span()
+
+
+def test_visit_each_preserves_atomic_values_and_duplicate_nodes() -> None:
+    integer_schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="(3, 1, 3)">
+            <s:assert id="a" test=". != 1"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    string_schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="('x', 'y')">
+            <s:assert id="a" test=". = 'y'"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    node_schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="(item, item)">
+            <s:report id="found" test="true()"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root><item/></root>")
+    item = instance.root_element.children[0]
+
+    integer_report = validate_xdm(integer_schema, instance)
+    assert len(integer_report.outcomes) == 1
+    integer = integer_report.outcomes[0]
+    assert isinstance(integer.visited, XdmAtomic)
+    assert str(integer.visited) == "1"
+    assert integer.visited_ordinal == 1
+    assert integer.subjects == ()
+
+    string_report = validate_xdm(string_schema, instance)
+    assert len(string_report.outcomes) == 1
+    string = string_report.outcomes[0]
+    assert isinstance(string.visited, XdmAtomic)
+    assert str(string.visited) == "x"
+    assert string.visited_ordinal == 0
+    assert string.subjects == ()
+
+    node_report = validate_xdm(node_schema, instance)
+    assert node_report.fired_rules[0].visited == (item, item)
+    assert [outcome.visited_ordinal for outcome in node_report.outcomes] == [0, 1]
+    assert [outcome.visited for outcome in node_report.outcomes] == [item, item]
+    assert [outcome.subjects for outcome in node_report.outcomes] == [(item,), (item,)]
+
+
+def test_visit_each_uses_the_visited_focus_for_current_and_nested_nodes() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="group/item">
+            <s:assert id="matching" test="link[@ref = current()/@id]"/>
+            <s:report id="link" test="true()" subject="link[@ref = current()/@id]">
+              <s:value-of select="current()/@id"/>
+            </s:report>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(
+        b'<root><group><item id="a"><link ref="a"/></item>'
+        b'<item id="b"><link ref="b"/></item></group>'
+        b'<group><item id="c"><link ref="a"/></item></group></root>'
+    )
+
+    report = validate_xdm(schema, instance)
+
+    successful = report.successful_reports
+    assert [
+        outcome.message.text.strip() if outcome.message else None for outcome in successful
+    ] == ["a", "b", "c"]
+    assert [node_location_path(outcome.subjects[0]) for outcome in successful[:2]] == [
+        "/root[1]/group[1]/item[1]/link[1]",
+        "/root[1]/group[1]/item[2]/link[1]",
+    ]
+    assert successful[2].subjects == ()
+    failed = report.failed_assertions[0]
+    assert node_location_path(failed.visited) == "/root[1]/group[2]/item[1]"
+    assert node_location_path(failed.primary_subject) == "/root[1]/group[2]/item[1]"
+
+
+def test_visit_each_rule_metadata_stays_outer_and_check_metadata_uses_the_item() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="item" flag="{string(@name)}" role="rule-{name()}">
+            <s:assert id="inherit" test="false()" severity="{string(@id)}" diagnostics="d" properties="prop">
+              item <s:value-of select="@id"/>
+            </s:assert>
+            <s:assert id="override" test="false()" flag="{string(@id)}" role="{string(@id)}"/>
+          </s:rule>
+        </s:pattern>
+        <s:diagnostics>
+          <s:diagnostic id="d" role="diag-{string(@id)}">diag <s:value-of select="@id"/></s:diagnostic>
+        </s:diagnostics>
+        <s:properties>
+          <s:property id="prop" role="prop-{string(@id)}">prop <s:value-of select="@id"/></s:property>
+        </s:properties>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b'<root name="outer"><item id="a"/><item id="b"/></root>')
+
+    report = validate_xdm(schema, instance)
+
+    inherited_a, override_a, inherited_b, override_b = report.outcomes
+    assert inherited_a.flags == ("outer",)
+    assert inherited_a.role == "rule-root"
+    assert inherited_a.severity == "a"
+    assert inherited_a.message is not None
+    assert inherited_a.message.text.strip() == "item a"
+    assert inherited_a.diagnostics[0].message.text.strip() == "diag a"
+    assert inherited_a.diagnostics[0].role == "diag-a"
+    assert inherited_a.properties[0].message.text.strip() == "prop a"
+    assert inherited_a.properties[0].role == "prop-a"
+    assert override_a.flags == ("a",)
+    assert override_a.role == "a"
+    assert inherited_b.flags == ("outer",)
+    assert inherited_b.severity == "b"
+    assert inherited_b.message is not None
+    assert inherited_b.message.text.strip() == "item b"
+    assert override_b.flags == ("b",)
+    assert override_b.role == "b"
+
+
+def test_visit_each_subjects_follow_the_visited_focus() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p1">
+          <s:rule id="rule-subject" context="/root" visit-each="group/item" subject="ancestor::group">
+            <s:assert id="a" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        <s:pattern id="p2">
+          <s:rule id="check-subject" context="/root" visit-each="group/item">
+            <s:report id="rep" test="true()"/>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(
+        b'<root><group id="g1"><item id="i1"/></group><group id="g2"><item id="i2"/></group></root>'
+    )
+    groups = list(instance.root_element.children)
+
+    report = validate_xdm(schema, instance)
+
+    failures, reports = report.outcomes[:2], report.outcomes[2:]
+    assert [outcome.subjects for outcome in failures] == [(groups[0],), (groups[1],)]
+    for outcome, group in zip(failures, groups, strict=True):
+        span = group.source_span()
+        assert span is not None
+        assert outcome.subjects[0].source_span() == span
+    assert [node_location_path(outcome.primary_subject) for outcome in reports] == [
+        "/root[1]/group[1]/item[1]",
+        "/root[1]/group[2]/item[1]",
+    ]
+    assert [outcome.visited_ordinal for outcome in reports] == [0, 1]
+
+
+def test_visit_each_does_not_change_outer_rule_selection() -> None:
+    schema = _compile(
+        """
+        <s:phase id="ph"><s:active pattern="p"/></s:phase>
+        <s:pattern id="p">
+          <s:rule id="shadow" context="item" visit-each="missing">
+            <s:assert id="shadow-a" test="false()"/>
+          </s:rule>
+          <s:rule id="shadowed" context="item" visit-each=".">
+            <s:assert id="shadowed-a" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        <s:group id="g">
+          <s:rule id="g1" context="root" visit-each="item">
+            <s:assert id="g1-a" test="@id = 'a'"/>
+          </s:rule>
+          <s:rule id="g2" context="root" visit-each="item">
+            <s:report id="g2-rep" test="true()"/>
+          </s:rule>
+        </s:group>
+        """
+    )
+    instance = _instance(b'<root><item id="a"/><item id="b"/></root>')
+
+    selected = validate_xdm(schema, instance, phase="ph")
+    assert [fired.rule_id for fired in selected.fired_rules] == ["shadow", "shadow"]
+    assert all(fired.visited == () for fired in selected.fired_rules)
+    assert selected.outcomes == ()
+
+    report = validate_xdm(schema, instance, phase="#ALL")
+    assert [fired.rule_id for fired in report.fired_rules] == [
+        "g1",
+        "g2",
+        "shadow",
+        "shadow",
+    ]
+    assert [fired.visited for fired in report.fired_rules[:2]] == [
+        tuple(instance.root_element.children),
+        tuple(instance.root_element.children),
+    ]
+    assert [outcome.check_id for outcome in report.outcomes] == ["g1-a", "g2-rep", "g2-rep"]
+
+
+def test_visit_each_expression_error_is_operational() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="1 div 0">
+            <s:assert id="a" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root/>")
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "visit-each"
+    assert error.code == "FOAR0001"
+    assert (error.pattern_id, error.rule_id, error.check_id) == ("p", "r", None)
+    assert error.location == instance.root_element.source_location()
+    assert error.schema_location is not None
+    assert error.schema_location.path[-1].name == RULE_NAME
+    assert isinstance(error.__cause__, XsltError)
+
+
+def test_visit_each_check_error_names_the_visited_item_and_outer_context() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="(1, 2)">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root/>")
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "check"
+    assert error.code == "FOAR0001"
+    assert (error.pattern_id, error.rule_id, error.check_id) == ("p", "r", "a")
+    assert error.location == instance.root_element.source_location()
+    assert error.schema_location is not None
+    assert error.schema_location.path[-1].name == ASSERT_NAME
+    assert "visit-each item 0" in str(error)
+    assert "(XdmAtomic 1)" in str(error)
+
+
+def test_visit_each_check_error_at_a_visited_node_uses_its_location() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="item">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root><item/></root>")
+    item = instance.root_element.children[0]
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.location == item.source_location()
+    assert "visit-each item 0" in str(error)
+
+
+def test_visit_each_message_name_on_an_atomic_item_is_operational() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="(1, 2)">
+            <s:assert id="a" test="false()"><s:name/></s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root/>")
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "message"
+    assert error.code is None
+    assert error.location == instance.root_element.source_location()
+    assert "visit-each item 0" in str(error)
+
+
+def test_visit_each_synthetic_node_has_no_default_subject_path() -> None:
+    schema = _compile(
+        """
+        <s:let name="made" as="element()"><item/></s:let>
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="$made">
+            <s:assert id="a" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root/>")
+    root = instance.root_element
+
+    report = validate_xdm(schema, instance)
+
+    outcome = report.outcomes[0]
+    visited = outcome.visited
+    assert isinstance(visited, XdmNode)
+    assert visited.parent is None
+    assert visited.source_span() is None
+    assert outcome.subjects == ()
+    assert outcome.primary_subject is root
+
+
+def test_visit_each_synthetic_node_error_uses_the_outer_location() -> None:
+    schema = _compile(
+        """
+        <s:let name="made" as="element()"><item/></s:let>
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="$made">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root/>")
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "check"
+    assert error.location == instance.root_element.source_location()
+    assert "visit-each item 0 (a synthetic node)" in str(error)
+
+
+def test_visit_each_accepts_profile_valid_maps_and_arrays() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="(map { 'a': 1 }, array { 1, 2 })">
+            <s:report id="rep" test="true()"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"))
+
+    assert [type(outcome.visited).__name__ for outcome in report.outcomes] == [
+        "XdmMap",
+        "XdmArray",
+    ]
+    assert [outcome.subjects for outcome in report.outcomes] == [(), ()]
+    assert [outcome.visited_ordinal for outcome in report.outcomes] == [0, 1]
+
+
+def test_visit_each_map_item_error_names_the_item() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="map { 'a': 1 }">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    assert "visit-each item 0 (XdmMap)" in str(caught.value)

@@ -350,3 +350,57 @@ def test_documents_item_without_a_string_value_is_an_operational_error(
     assert error.code is None
     assert error.pattern_id == "p"
     assert error.schema_location is not None
+
+
+def test_visit_each_runs_once_per_document_and_preserves_item_identity(
+    tmp_path: Path,
+) -> None:
+    main = _write(
+        tmp_path / "main.xml",
+        "<root><item>main one</item><item>main two</item></root>",
+    )
+    sub = _write(tmp_path / "sub.xml", "<root><item>sub one</item></root>")
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="'sub.xml'">
+          <s:rule id="r" context="/root" visit-each="item">
+            <s:assert id="a" test="false()"><s:value-of select="string(.)"/></s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, XdmDocument.parse(main))
+
+    sub_document = report.fired_rules[1].context.document
+    sub_uri = sub.resolve().as_uri()
+    assert sub_document.document_uri == sub_uri
+    assert [pattern.document_uri for pattern in report.active_patterns] == [
+        report.instance.document_uri,
+        sub_uri,
+    ]
+
+    main_fired, sub_fired = report.fired_rules
+    assert main_fired.document_uri == report.instance.document_uri
+    assert sub_fired.document_uri == sub_uri
+    assert [item.string_value for item in main_fired.visited or ()] == [
+        "main one",
+        "main two",
+    ]
+    assert [item.string_value for item in sub_fired.visited or ()] == ["sub one"]
+    assert {id(item) for item in main_fired.visited or ()} & {
+        id(item) for item in sub_fired.visited or ()
+    } == set()
+
+    assert [outcome.document_uri for outcome in report.outcomes] == [
+        report.instance.document_uri,
+        report.instance.document_uri,
+        sub_uri,
+    ]
+    assert [outcome.visited_ordinal for outcome in report.outcomes] == [0, 1, 0]
+    assert [outcome.primary_subject.document.document_uri for outcome in report.outcomes] == [
+        report.instance.document_uri,
+        report.instance.document_uri,
+        sub_uri,
+    ]

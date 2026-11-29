@@ -495,8 +495,6 @@ class _Compiler:
             _fail("an abstract rule remained in the expanded schema", wrapper)
         if wrapper.attribute("context") is None:
             _fail("a rule requires a context expression", wrapper)
-        if wrapper.attribute("visit-each") is not None:
-            _unsupported("sch:rule/@visit-each", wrapper)
         for child in wrapper.children:
             if child.element.namespace_uri != SCHEMATRON_NS:
                 continue
@@ -1030,6 +1028,11 @@ class _Compiler:
         subject = None
         if wrapper.attribute("subject") is not None:
             subject = self._expression(wrapper, "subject", frozenset(visible), "rule subject")
+        visit_each = None
+        if wrapper.attribute("visit-each") is not None:
+            visit_each = self._expression(
+                wrapper, "visit-each", frozenset(visible), "rule visit-each"
+            )
         return CompiledRule(
             id=wrapper.attribute("id"),
             context=context,
@@ -1039,6 +1042,7 @@ class _Compiler:
             origin=wrapper.origin,
             role=self._metadata(wrapper, "role", frozenset(visible), "rule role"),
             flag=self._metadata(wrapper, "flag", frozenset(visible), "rule flag"),
+            visit_each=visit_each,
         )
 
     def _compile_check(self, wrapper: SourceElement, visible: frozenset[str]) -> CompiledCheck:

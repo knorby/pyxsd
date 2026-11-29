@@ -22,6 +22,13 @@ distinct through their ordinals.
 The message classes are data containers.  The message stage fills them from a
 check's compiled message, its diagnostics, and its properties; serializers read
 the parts and their flattened text without reparsing anything.
+
+A 2025 ``visit-each`` firing keeps two identities.  The fired rule's ``context``
+and every outcome's ``context`` stay the outer matched rule node, while
+``FiredRule.visited`` holds the whole evaluated sequence, and each outcome
+carries its own ``visited`` item plus zero-based ``visited_ordinal``.  A visited
+instance node may act as the default subject; atomic and synthetic items never
+acquire an invented node path or byte span.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.schematron.ir import CompiledSchema, PatternKind
 from pyxsd.xdm.nodes import NodeKind, XdmNode
+from pyxsd.xdm.values import XdmItem
 
 if TYPE_CHECKING:
     from pyxsd.validation import ValidationReport
@@ -262,6 +270,12 @@ class FiredRule:
     path string, distinguishes repeated firings.  ``pattern_ordinal`` is the
     producing pattern or group's position in the compiled schema's native
     order, the identity it shares with its active-pattern record and outcomes.
+    ``visited`` is the evaluated 2025 ``@visit-each`` sequence for this firing:
+    ``None`` when the rule has no ``@visit-each``, an empty tuple when the
+    expression selected nothing, and the items in sequence order otherwise.
+    The visited items never replace ``context``: the outer matched node remains
+    the rule-selection identity, while each outcome also retains its own
+    visited item.
     """
 
     pattern_id: str | None
@@ -270,6 +284,11 @@ class FiredRule:
     origin: IssueLocation | None
     document_uri: str | None
     pattern_ordinal: int | None = None
+    visited: tuple[XdmItem, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.visited is not None:
+            object.__setattr__(self, "visited", tuple(self.visited))
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +315,16 @@ class SchematronOutcome:
     ``pattern_ordinal`` is the producing pattern or group's position in the
     compiled schema's native order, the identity it shares with its
     active-pattern record and fired rules.
+
+    ``visited`` is the 2025 ``visit-each`` item whose focus produced this
+    outcome, and ``visited_ordinal`` is its zero-based position in the
+    sequence.  Both are ``None`` for a rule without ``@visit-each``.
+    ``context`` always stays the outer matched rule node, so the two identities
+    never collapse.  A visited node that belongs to an instance tree supplies
+    the default subject; an atomic item, or a synthetic node with no tree root,
+    supplies no subject and therefore no invented path or byte span.
+    ``primary_subject`` still falls back to the real outer ``context`` in that
+    case.
     """
 
     kind: OutcomeKind
@@ -318,6 +347,8 @@ class SchematronOutcome:
     icon: str | None = None
     pattern_ordinal: int | None = None
     severity: str | None = None
+    visited: XdmItem | None = None
+    visited_ordinal: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "subjects", tuple(self.subjects))

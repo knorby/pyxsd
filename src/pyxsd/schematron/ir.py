@@ -403,6 +403,11 @@ class CompiledRule:
     ``context`` is an XSLT match pattern.  ``lets`` are scoped to the rule and
     are evaluated at the matched context node in lexical order before any
     check.  ``subject`` is the rule-level subject path, when authored.
+    ``visit_each`` is the compiled 2025 ``@visit-each`` expression.  A
+    validation evaluates it once at the outer matched context, after the rule's
+    lets, and evaluates every check once for each returned item with that item
+    as the assertion focus.  ``None`` keeps the classic behavior of evaluating
+    checks directly at the matched context.
     """
 
     id: str | None
@@ -413,6 +418,7 @@ class CompiledRule:
     origin: IssueLocation | None
     role: CompiledMetadata | None
     flag: CompiledMetadata | None
+    visit_each: HostedExpression | None = None
 
 
 #: The two rule containers in native schema order: an ordinary pattern and an

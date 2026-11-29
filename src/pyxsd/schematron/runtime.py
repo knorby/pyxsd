@@ -31,13 +31,27 @@ instance.  Each outcome retains its evaluated message, subjects, diagnostics,
 properties, flag tokens, and link metadata; message and subject expressions
 run through the same session, focus, and rule variables as the check.
 
+A 2025 ``rule/@visit-each`` is evaluated exactly once at the outer matched rule
+context, after that rule's lets.  Every item of the returned XDM sequence, in
+order and including duplicates, becomes the assertion focus for one pass over
+the rule's checks: the test, message, explicit subjects, diagnostics,
+properties, and check-level dynamic metadata all evaluate at that item, with
+``current()`` tied to it.  Rule lets are not re-evaluated and rule-level
+dynamic metadata stays at the outer context.  The fired record keeps the outer
+context and the whole visited sequence, and each outcome keeps its item and
+zero-based ordinal, so the two identities never collapse.  A visited instance
+node is the default subject; an atomic item or a synthetic node with no
+document root supplies no subject, so no path or byte span is invented.  An
+empty sequence still records the firing and produces no outcome.
+
 A pattern with ``@documents`` evaluates that query once at the supplied
 original instance root, loads each allowed subordinate document through the
 session's resource registry, and runs that pattern independently over the
 original instance and every subordinate document.  Active patterns, fired
 rules, and outcomes retain the identity of the document they describe and the
 ordinal of the pattern that produced them, so a serializer pairs records by
-pattern occurrence rather than by an optional authored identifier.
+pattern occurrence rather than by an optional authored identifier.  Every
+matched rule in each document evaluates its own ``visit-each`` sequence.
 
 A dynamic evaluation error, an unusable subject or document value, and a
 denied subordinate document abort validation as an operational error with the
@@ -51,6 +65,7 @@ raw instance keeps the bare :class:`~pyxsd.resource_policy.ResourcePolicyError`.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any, NoReturn, cast
 
 from pyxsd.locations import IssueLocation
@@ -80,6 +95,7 @@ from pyxsd.schematron.model import (
     OutcomeKind,
     SchematronOutcome,
     SchematronReport,
+    node_location_path,
 )
 from pyxsd.xdm import XdmItem, XdmSequence
 from pyxsd.xdm.legacy import ResultTreeFragment
@@ -93,6 +109,20 @@ from pyxsd.xslt.expression_host import (
 from pyxsd.xslt.runtime.builder import AttributeName, _NodeFactory, build_result_tree
 
 __all__ = ["validate_xdm"]
+
+
+@dataclass(frozen=True, slots=True)
+class _VisitedFocus:
+    """One 2025 ``visit-each`` item and the outer rule context that selected it.
+
+    ``outer`` remains the rule-selection identity carried by every native
+    record.  ``item`` is the assertion focus for one iteration, and ``ordinal``
+    is its zero-based position in the evaluated sequence.
+    """
+
+    outer: XdmNode
+    item: XdmItem
+    ordinal: int
 
 
 def validate_xdm(
@@ -130,6 +160,11 @@ def validate_xdm(
     ``stage="parameters"``.  Defaults are evaluated in lexical declaration
     order at ``instance`` before any schema, phase, pattern, or rule variable,
     and each override replaces its declaration's default in that order.
+
+    A rule's 2025 ``@visit-each`` expression evaluates once at the outer
+    matched context after the rule's lets.  Every returned item then becomes
+    the assertion focus, in sequence order and with duplicates preserved; an
+    empty sequence still records the fired rule without any outcome.
 
     A pattern's ``documents`` query is evaluated at ``instance``, the supplied
     original instance root, with the pattern's variables; every relative
@@ -761,17 +796,15 @@ def _fire_rule(
     fired_rules: list[FiredRule],
     outcomes: list[SchematronOutcome],
 ) -> None:
-    """Record one matched rule and evaluate its lets, metadata, and checks."""
-    fired_rules.append(
-        FiredRule(
-            pattern_id=pattern.id,
-            rule_id=rule.id,
-            context=candidate,
-            origin=rule.origin,
-            document_uri=document_uri,
-            pattern_ordinal=ordinal,
-        )
-    )
+    """Record one matched rule and evaluate its lets, metadata, and checks.
+
+    A 2025 ``@visit-each`` expression is evaluated exactly once at the outer
+    matched context, after the rule's lets.  Every returned item then evaluates
+    the authored checks in sequence order with that item as the assertion
+    focus, while the fired record keeps the outer context and the whole visited
+    sequence.  An empty sequence still records the firing but produces no
+    outcome.
+    """
     rule_variables = dict(variables)
     _evaluate_lets(
         schema,
@@ -802,13 +835,88 @@ def _fire_rule(
         pattern,
         rule,
     )
+    visited: tuple[XdmItem, ...] | None = None
+    if rule.visit_each is not None:
+        session.take_step()
+        try:
+            visited = tuple(
+                session.evaluate(rule.visit_each, context=candidate, variables=rule_variables)
+            )
+        except (XsltError, ResourcePolicyError) as error:
+            _raise_evaluation(
+                "visit-each", candidate, error, origin=rule.origin, pattern=pattern, rule=rule
+            )
+    fired_rules.append(
+        FiredRule(
+            pattern_id=pattern.id,
+            rule_id=rule.id,
+            context=candidate,
+            origin=rule.origin,
+            document_uri=document_uri,
+            pattern_ordinal=ordinal,
+            visited=visited,
+        )
+    )
+    if visited is None:
+        _fire_checks(
+            schema,
+            session,
+            rule,
+            candidate,
+            None,
+            rule_variables,
+            pattern,
+            document_uri,
+            ordinal,
+            rule_flag,
+            rule_role,
+            counter,
+            outcomes,
+        )
+        return
+    for visited_ordinal, item in enumerate(visited):
+        session.take_step()
+        _fire_checks(
+            schema,
+            session,
+            rule,
+            candidate,
+            _VisitedFocus(outer=candidate, item=item, ordinal=visited_ordinal),
+            rule_variables,
+            pattern,
+            document_uri,
+            ordinal,
+            rule_flag,
+            rule_role,
+            counter,
+            outcomes,
+        )
+
+
+def _fire_checks(
+    schema: CompiledSchema,
+    session: XsltExpressionSession,
+    rule: CompiledRule,
+    context: XdmNode,
+    focus: _VisitedFocus | None,
+    variables: dict[str, XdmSequence],
+    pattern: CompiledPattern,
+    document_uri: str | None,
+    ordinal: int,
+    rule_flag: str | None,
+    rule_role: str | None,
+    counter: SchematronBudgetCounter,
+    outcomes: list[SchematronOutcome],
+) -> None:
+    """Evaluate one rule's checks once at *focus*, or at the classic context."""
     for check in rule.checks:
         outcome = _check_outcome(
             schema,
             session,
             check,
-            candidate,
-            rule_variables,
+            context,
+            focus,
+            variables,
             pattern,
             rule,
             document_uri,
@@ -827,6 +935,7 @@ def _check_outcome(
     session: XsltExpressionSession,
     check: CompiledCheck,
     context: XdmNode,
+    focus: _VisitedFocus | None,
     variables: dict[str, XdmSequence],
     pattern: CompiledPattern,
     rule: CompiledRule,
@@ -835,13 +944,27 @@ def _check_outcome(
     rule_flag: str | None,
     rule_role: str | None,
 ) -> SchematronOutcome | None:
-    """Emit an outcome when *check* fails an assertion or succeeds a report."""
+    """Emit an outcome when *check* fails an assertion or succeeds a report.
+
+    *context* stays the outer matched rule node for the native record.  When
+    *focus* is present, the test, subjects, message, diagnostics, properties,
+    and check-level metadata all evaluate at the visited item, whose sequence
+    position becomes ``current()``.
+    """
+    evaluation = _evaluation_context(context, focus)
     session.take_step()
     try:
-        holds = session.ebv(check.test, context=context, variables=variables)
+        holds = session.ebv(check.test, context=evaluation, variables=variables)
     except (XsltError, ResourcePolicyError) as error:
         _raise_evaluation(
-            "check", context, error, origin=check.origin, pattern=pattern, rule=rule, check=check
+            "check",
+            context,
+            error,
+            origin=check.origin,
+            pattern=pattern,
+            rule=rule,
+            check=check,
+            focus=focus,
         )
     if check.kind == "assert":
         if holds:
@@ -852,74 +975,77 @@ def _check_outcome(
             return None
         kind = "successful_report"
 
-    subjects = _subjects(session, check, rule, context, variables, pattern)
+    subjects = _subjects(session, check, rule, context, focus, variables, pattern)
     try:
         message = evaluate_message(
             check.message,
             session=session,
-            context=context,
+            context=evaluation,
             variables=variables,
             version=schema.xslt_version,
         )
     except MessageExpansionError as error:
-        _raise_message_error("message", context, error, pattern, rule, check)
+        _raise_message_error("message", context, error, pattern, rule, check, focus)
     try:
         diagnostics = resolve_diagnostics(
             schema,
             check.diagnostic_ids,
             session=session,
-            context=context,
+            context=evaluation,
             variables=variables,
         )
     except MessageExpansionError as error:
-        _raise_message_error("diagnostic", context, error, pattern, rule, check)
+        _raise_message_error("diagnostic", context, error, pattern, rule, check, focus)
     try:
         properties = resolve_properties(
             schema,
             check.property_ids,
             session=session,
-            context=context,
+            context=evaluation,
             variables=variables,
         )
     except MessageExpansionError as error:
-        _raise_message_error("property", context, error, pattern, rule, check)
+        _raise_message_error("property", context, error, pattern, rule, check, focus)
 
     flag = _metadata_value(
         check.flag,
         session,
-        context,
+        evaluation,
         variables,
         "flag",
         check.origin,
         pattern,
         rule,
         check,
+        focus,
     )
     if flag is None:
         flag = rule_flag
     role = _metadata_value(
         check.role,
         session,
-        context,
+        evaluation,
         variables,
         "role",
         check.origin,
         pattern,
         rule,
         check,
+        focus,
     )
     if role is None:
         role = rule_role
     severity = _metadata_value(
         check.severity,
         session,
-        context,
+        evaluation,
         variables,
         "severity",
         check.origin,
         pattern,
         rule,
         check,
+        focus,
     )
     return SchematronOutcome(
         kind=kind,
@@ -942,25 +1068,29 @@ def _check_outcome(
         fpi=check.fpi,
         icon=check.icon,
         pattern_ordinal=ordinal,
+        visited=None if focus is None else focus.item,
+        visited_ordinal=None if focus is None else focus.ordinal,
     )
 
 
 def _metadata_value(
     value: CompiledMetadata | None,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     stage: str,
     origin: IssueLocation | None,
     pattern: CompiledPattern,
     rule: CompiledRule,
     check: CompiledCheck | None = None,
+    focus: _VisitedFocus | None = None,
 ) -> str | None:
     """Resolve one compiled metadata value at the owning context.
 
-    The messages layer evaluates every dynamic form through the same hosted
-    attribute value template path and raises :class:`MessageExpansionError`
-    with the owning declaration's occurrence.
+    *context* is the outer matched node for rule metadata and the visited item
+    for check metadata.  The messages layer evaluates every dynamic form
+    through the same hosted attribute value template path and raises
+    :class:`MessageExpansionError` with the owning declaration's occurrence.
     """
     try:
         return evaluate_metadata(
@@ -973,13 +1103,14 @@ def _metadata_value(
     except MessageExpansionError as error:
         _raise_operation(
             stage,
-            context,
+            focus.outer if focus is not None else cast(XdmNode, context),
             error.cause,
             origin=error.origin if error.origin is not None else origin,
             pattern=pattern,
             rule=rule,
             check=check,
             detail=str(error),
+            focus=focus,
         )
 
 
@@ -988,14 +1119,17 @@ def _subjects(
     check: CompiledCheck,
     rule: CompiledRule,
     context: XdmNode,
+    focus: _VisitedFocus | None,
     variables: dict[str, XdmSequence],
     pattern: CompiledPattern,
 ) -> tuple[XdmNode, ...]:
     """Evaluate a check's or rule's subject to XDM nodes.
 
-    No subject means the rule context.  An explicit empty selection stays
-    empty.  An atomic item is not a node and is an operational error, never a
-    silently discarded value.
+    No subject means the classic rule context, or the visited node when
+    ``visit-each`` is in force.  An explicit empty selection stays empty.  An
+    atomic item is not a node and is an operational error, never a silently
+    discarded value.  A visited atomic item or synthetic node supplies no
+    default subject, so no path or byte span is invented for it.
     """
     subject = check.subject
     origin = check.origin
@@ -1003,9 +1137,13 @@ def _subjects(
         subject = rule.subject
         origin = rule.origin
     if subject is None:
-        return (context,)
+        if focus is None:
+            return (context,)
+        return _visited_default_subject(focus.item)
     try:
-        sequence = session.evaluate(subject, context=context, variables=variables)
+        sequence = session.evaluate(
+            subject, context=_evaluation_context(context, focus), variables=variables
+        )
     except (XsltError, ResourcePolicyError) as error:
         _raise_evaluation(
             "subject",
@@ -1015,6 +1153,7 @@ def _subjects(
             pattern=pattern,
             rule=rule,
             check=check,
+            focus=focus,
         )
     subjects: list[XdmNode] = []
     for item in sequence:
@@ -1028,9 +1167,47 @@ def _subjects(
                 rule=rule,
                 check=check,
                 detail="a subject must select nodes",
+                focus=focus,
             )
         subjects.append(item)
     return tuple(subjects)
+
+
+def _visited_default_subject(item: XdmItem) -> tuple[XdmNode, ...]:
+    """Return the default subject of one visited item, without invention.
+
+    A node that belongs to a document tree keeps its identity and true span.
+    An atomic item cannot be a subject.  A synthetic node built by a variable
+    or expression has no document root, so it has no addressable path either;
+    both cases yield the empty selection rather than a fabricated location.
+    """
+    if isinstance(item, XdmNode) and _has_tree_root(item):
+        return (item,)
+    return ()
+
+
+def _has_tree_root(node: XdmNode) -> bool:
+    """Whether *node* belongs to a tree rooted at an XDM document node."""
+    current = node
+    while current.parent is not None:
+        current = current.parent
+    return current.kind is NodeKind.DOCUMENT
+
+
+def _evaluation_context(context: XdmNode, focus: _VisitedFocus | None) -> XdmItem:
+    """The context item an expression evaluates at for this check."""
+    return context if focus is None else focus.item
+
+
+def _location_node(context: XdmNode, focus: _VisitedFocus | None) -> XdmNode:
+    """The instance node whose occurrence describes a failure.
+
+    A visited item is used when it is an addressable instance node; an atomic
+    or synthetic item falls back to the real outer rule context.
+    """
+    if focus is not None and isinstance(focus.item, XdmNode) and _has_tree_root(focus.item):
+        return focus.item
+    return context
 
 
 def _raise_message_error(
@@ -1040,6 +1217,7 @@ def _raise_message_error(
     pattern: CompiledPattern,
     rule: CompiledRule,
     check: CompiledCheck,
+    focus: _VisitedFocus | None,
 ) -> NoReturn:
     """Raise one message-stage operational error with its part's provenance."""
     _raise_operation(
@@ -1051,6 +1229,7 @@ def _raise_message_error(
         rule=rule,
         check=check,
         detail=str(error),
+        focus=focus,
     )
 
 
@@ -1063,6 +1242,7 @@ def _raise_evaluation(
     pattern: CompiledPattern | None = None,
     rule: CompiledRule | None = None,
     check: CompiledCheck | None = None,
+    focus: _VisitedFocus | None = None,
 ) -> NoReturn:
     """Raise one evaluation error with full provenance.
 
@@ -1078,6 +1258,7 @@ def _raise_evaluation(
         pattern=pattern,
         rule=rule,
         check=check,
+        focus=focus,
     )
 
 
@@ -1091,16 +1272,32 @@ def _raise_operation(
     rule: CompiledRule | None = None,
     check: CompiledCheck | None = None,
     detail: str | None = None,
+    focus: _VisitedFocus | None = None,
 ) -> NoReturn:
-    """Raise one operational validation error with full provenance."""
+    """Raise one operational validation error with full provenance.
+
+    *context* is the outer matched rule node.  A visited addressable node
+    supplies the reported instance location; for an atomic or synthetic item
+    the outer context remains the location and the message names the visited
+    ordinal and item.  The rule's schema occurrence and identifiers are always
+    retained, and the original failure keeps its code and identity as the
+    cause.
+    """
     pattern_id = None if pattern is None else pattern.id
     rule_id = None if rule is None else rule.id
     check_id = None if check is None else check.id
-    location = context.source_location()
+    location_node = _location_node(context, focus)
+    location = location_node.source_location()
     reason = detail if detail is not None else ("" if error is None else str(error))
+    visit = ""
+    if focus is not None:
+        visit = f" for visit-each item {focus.ordinal} ({_describe_item(focus.item)})"
+        if location_node is not context:
+            visit += f"; rule context {_describe_location(context.source_location())}"
     message = (
         f"operational error during {stage} for pattern {pattern_id!r}, "
-        f"rule {rule_id!r}, check {check_id!r} at {_describe_location(location)}: {reason}"
+        f"rule {rule_id!r}, check {check_id!r} at {_describe_location(location)}"
+        f"{visit}: {reason}"
     )
     raise SchematronEvaluationError(
         message,
@@ -1113,6 +1310,18 @@ def _raise_operation(
         cause=error,
         stage=stage,
     ) from error
+
+
+def _describe_item(item: XdmItem) -> str:
+    """Render one visited item for an operational error message."""
+    if isinstance(item, XdmNode):
+        if _has_tree_root(item):
+            return f"node {node_location_path(item)}"
+        return "a synthetic node"
+    value = getattr(item, "string_value", None)
+    if isinstance(value, str):
+        return f"{type(item).__name__} {value}"
+    return type(item).__name__
 
 
 def _describe_location(location: IssueLocation | None) -> str:

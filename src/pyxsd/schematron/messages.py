@@ -13,6 +13,12 @@ Diagnostics and properties are reusable compiled messages.  Referencing checks
 resolve them in their authored reference order, keep the source identifier and
 metadata, and evaluate their expressions with the referencing rule's variables.
 
+A 2025 ``visit-each`` item is an ordinary XDM item focus here.  Every message,
+diagnostic, property, and metadata template evaluates at that item, so a node
+item supplies its own name and path while an atomic item has no name: a
+``sch:name`` with no path is then an operational message error rather than an
+invented empty name.
+
 An expression failure, a resource policy's refusal of a document a message
 part loads, or an unusable selected item raises
 :class:`MessageExpansionError`; the rule driver turns that into one
@@ -86,7 +92,7 @@ def evaluate_message(
     parts: tuple[CompiledMessagePart, ...],
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     version: LanguageVersion,
 ) -> SchematronMessage:
@@ -106,7 +112,7 @@ def evaluate_metadata(
     value: CompiledMetadata | None,
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     origin: IssueLocation | None,
 ) -> str | None:
@@ -135,7 +141,7 @@ def resolve_diagnostics(
     identifiers: tuple[str, ...],
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
 ) -> tuple[DiagnosticMessage, ...]:
     """Resolve *identifiers* in authored order against *schema*'s definitions."""
@@ -156,7 +162,7 @@ def resolve_properties(
     identifiers: tuple[str, ...],
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
 ) -> tuple[PropertyMessage, ...]:
     """Resolve *identifiers* in authored order against *schema*'s definitions."""
@@ -176,7 +182,7 @@ def _diagnostic(
     diagnostic: CompiledDiagnostic,
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     version: LanguageVersion,
 ) -> DiagnosticMessage:
@@ -206,7 +212,7 @@ def _property(
     property_value: CompiledProperty,
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     version: LanguageVersion,
 ) -> PropertyMessage:
@@ -237,7 +243,7 @@ def _evaluate_parts(
     parts: tuple[CompiledMessagePart, ...],
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     version: LanguageVersion,
 ) -> tuple[MessagePart, ...]:
@@ -258,7 +264,7 @@ def _evaluate_part(
     part: CompiledMessagePart,
     *,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     version: LanguageVersion,
 ) -> MessagePart:
@@ -286,11 +292,21 @@ def _evaluate_part(
 def _evaluate_name(
     part: CompiledName,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
 ) -> MessagePart:
-    """Evaluate a ``name`` part, naming the first selected node."""
+    """Evaluate a ``name`` part, naming the first selected node.
+
+    A path evaluates under the current focus and must select nodes.  Without a
+    path the part names the context item, which must therefore be a node: an
+    atomic ``visit-each`` item has no name and is an operational message error
+    rather than an invented empty name.
+    """
     if part.path is None:
+        if not isinstance(context, XdmNode):
+            raise MessageExpansionError(
+                "a name element requires a node context", origin=part.origin
+            )
         return MessagePart(text=_node_name(context), nodes=(context,))
     sequence = _evaluate(part.path, part.origin, session, context, variables)
     nodes: list[XdmNode] = []
@@ -305,7 +321,7 @@ def _evaluate_name(
 def _evaluate_markup(
     part: CompiledMarkup,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
     version: LanguageVersion,
 ) -> MessagePart:
@@ -329,7 +345,7 @@ def _evaluate(
     expression: HostedExpression,
     origin: IssueLocation | None,
     session: XsltExpressionSession,
-    context: XdmNode,
+    context: XdmItem,
     variables: Mapping[str, XdmSequence],
 ) -> XdmSequence:
     """Evaluate one hosted expression, preserving failure provenance.

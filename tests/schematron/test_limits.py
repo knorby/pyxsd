@@ -26,6 +26,7 @@ from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.limits import SchematronBudgetCounter
 from pyxsd.schematron.resources import load_schema_source, resolve_resources
+from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xslt.runtime.frames import ExecutionLimits
 
 NS = "http://purl.oclc.org/dsdl/schematron"
@@ -302,3 +303,76 @@ def test_limit_failure_never_returns_a_partial_report() -> None:
         )
 
     assert reported == []
+
+
+VISITED_SCHEMA = (
+    f"""<schema xmlns="{NS}">
+  <pattern id="p">
+    <rule id="r" context="/root" visit-each="item">
+      <assert id="a" test="true()"/>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+VISITED_REPORT_SCHEMA = (
+    f"""<schema xmlns="{NS}">
+  <pattern id="p">
+    <rule id="r" context="/root" visit-each="item">
+      <report id="rep" test="true()"/>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+
+@pytest.mark.parametrize(
+    ("xml", "max_steps", "raises", "observed"),
+    [
+        ("<root/>", 3, False, None),
+        ("<root><item/></root>", 4, True, 5),
+        ("<root><item/><item/></root>", 6, True, 7),
+    ],
+)
+def test_visit_each_items_are_charged_to_max_steps(
+    xml: str, max_steps: int, raises: bool, observed: int | None
+) -> None:
+    schema = compile_schematron(VISITED_SCHEMA)
+    instance = XdmDocument.parse(xml.encode()).root_element
+    limits = SchematronValidationLimits(execution=ExecutionLimits(max_steps=max_steps))
+
+    if raises:
+        with pytest.raises(SchematronLimitError) as caught:
+            schema.validate(instance, limits=limits)
+        assert (caught.value.stage, caught.value.budget) == ("validate", "max_steps")
+        assert caught.value.configured == max_steps
+        assert caught.value.observed == observed
+    else:
+        report = schema.validate(instance, limits=limits)
+        assert report.fired_rules[0].visited == ()
+        assert report.outcomes == ()
+
+
+@pytest.mark.parametrize(
+    ("max_outcomes", "raises", "observed"),
+    [
+        (0, True, 1),
+        (1, True, 2),
+        (2, False, None),
+    ],
+)
+def test_visit_each_outcomes_are_charged_to_max_outcomes(
+    max_outcomes: int, raises: bool, observed: int | None
+) -> None:
+    schema = compile_schematron(VISITED_REPORT_SCHEMA)
+    instance = XdmDocument.parse(b"<root><item/><item/></root>").root_element
+    limits = SchematronValidationLimits(max_outcomes=max_outcomes)
+
+    if raises:
+        with pytest.raises(SchematronLimitError) as caught:
+            schema.validate(instance, limits=limits)
+        assert (caught.value.stage, caught.value.budget) == ("validate", "max_outcomes")
+        assert caught.value.observed == observed
+    else:
+        report = schema.validate(instance, limits=limits)
+        assert len(report.outcomes) == 2

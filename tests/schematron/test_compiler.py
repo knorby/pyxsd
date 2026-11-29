@@ -1995,6 +1995,58 @@ def test_rule_subject_can_use_rule_lets() -> None:
     assert subject.source == "$selected"
 
 
+def test_rule_visit_each_compiles_in_the_rule_scope() -> None:
+    body = """
+      <s:pattern>
+        <s:rule context="/root" visit-each="item[@kind = $only]">
+          <s:let name="only" value="'a'"/>
+          <s:assert test="true()">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body)
+
+    visit_each = compiled.patterns[0].rules[0].visit_each
+    assert isinstance(visit_each, HostedExpression)
+    assert visit_each.source == "item[@kind = $only]"
+
+
+def test_rule_without_visit_each_compiles_none() -> None:
+    compiled = _compile()
+
+    assert compiled.patterns[0].rules[0].visit_each is None
+
+
+def test_invalid_rule_visit_each_is_a_compile_error() -> None:
+    body = """
+      <s:pattern>
+        <s:rule context="/" visit-each="item[">
+          <s:assert test="true()">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError, match="visit-each") as info:
+        _compile(body)
+
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == RULE_NAME
+
+
+def test_rule_visit_each_rejects_an_undeclared_variable() -> None:
+    body = """
+      <s:pattern>
+        <s:rule context="/" visit-each="$missing">
+          <s:assert test="true()">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError, match="visit-each"):
+        _compile(body, attrs='queryBinding="xslt2"')
+
+
 def test_pattern_and_rule_origins_are_preserved() -> None:
     body = """
       <s:pattern id="p">
@@ -2297,11 +2349,6 @@ def test_a_residual_rules_container_fails_explicitly_without_expansion() -> None
     ("label", "body", "element"),
     [
         (
-            "visit-each",
-            '<s:pattern><s:rule context="/" visit-each="."><s:assert test="true()">ok</s:assert></s:rule></s:pattern>',
-            RULE_NAME,
-        ),
-        (
             "phase when",
             '<s:phase id="ph" when="true()"><s:active pattern="p1"/></s:phase>',
             PHASE_NAME,
@@ -2328,19 +2375,17 @@ def test_unsupported_2025_constructs_fail_feature_specifically(
     assert info.value.location.path[-1] == PathStep(element, 1)
 
 
-def test_unsupported_2025_constructs_read_effective_attribute_overlays() -> None:
+def test_rule_visit_each_reads_effective_attribute_overlays() -> None:
     source = _source()
     rule = _element(source.root, RULE_NAME)
-    overlaid_rule = replace(rule, attribute_overrides={"visit-each": "."})
+    overlaid_rule = replace(rule, attribute_overrides={"visit-each": "item"})
     overlaid_root = _replace_wrapper(source.root, rule, overlaid_rule)
 
-    with pytest.raises(SchematronCompileError) as info:
-        compile_expanded(expand_abstract(SourceSchema(overlaid_root, source.resources)))
+    compiled = compile_expanded(expand_abstract(SourceSchema(overlaid_root, source.resources)))
 
-    assert "2025" in str(info.value)
-    assert "visit-each" in str(info.value)
-    assert info.value.location is not None
-    assert info.value.location.path[-1].name == RULE_NAME
+    visit_each = compiled.patterns[0].rules[0].visit_each
+    assert isinstance(visit_each, HostedExpression)
+    assert visit_each.source == "item"
 
 
 def test_diagnostics_foreign_children_are_ignored() -> None:
