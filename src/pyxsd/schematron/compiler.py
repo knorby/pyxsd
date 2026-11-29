@@ -140,13 +140,13 @@ def compile_expanded(
     there is no fallback.
 
     Top-level ``xsl:*`` declaration elements are compiled into the host's
-    in-memory library module.  The set is the 2025 query-language surface the
-    host genuinely implements: keys, functions, variables, parameters, decimal
-    formats, accumulators, imported schemas, templates, and the declarations
-    that compose the library.  A construct or profile the XSLT engine does not
-    implement fails with the engine's own static error.  ``resource_policy``
-    authorizes the modules those declarations import or include: a refused
-    module read raises
+    in-memory library module.  The set is the declarations supported by the
+    XSLT host: keys, functions, variables, parameters, decimal formats,
+    accumulators, imported schemas, templates where a hosted function can reach
+    them, and the declarations that compose the library.  A construct or
+    profile the XSLT engine does not implement, or an unreachable declaration,
+    fails with the host's static error.  ``resource_policy`` authorizes the
+    modules those declarations import or include: a refused module read raises
     :class:`~pyxsd.resource_policy.ResourcePolicyError` unchanged, while any
     other static failure of the declarations raises
     :class:`~pyxsd.schematron.errors.SchematronCompileError`.
