@@ -118,7 +118,8 @@ VALUE_OF_NAME = clark(SCHEMATRON_NS, "value-of")
 #: The message element that inserts a selected node name.
 NAME_NAME = clark(SCHEMATRON_NS, "name")
 
-#: The ISO/IEC 19757-3:2025 library root, reserved for the later 2025 phase.
+#: The ISO/IEC 19757-3:2025 library root, admitted as a source of definitions
+#: but never as a standalone validation schema.
 LIBRARY_NAME = clark(SCHEMATRON_NS, "library")
 
 #: The phase element that groups active patterns.
@@ -421,8 +422,9 @@ class CompiledSchema:
     including an explicitly empty value, or ``None`` when the schema has no
     title.  ``schema_version`` is the authored ``schemaVersion`` attribute,
     including an explicitly empty value, or ``None`` when it is absent.
-    ``schematronEdition`` is the authored ``schematronEdition`` attribute, or
-    ``None`` when it is absent; the only accepted value is ``"2025"``.
+    ``schematronEdition`` is the normalized ``schematronEdition`` attribute
+    (surrounding whitespace stripped), or ``None`` when it is absent; the only
+    accepted value is ``"2025"``.
     ``root_lets`` are schema-level variables; pattern-level variables remain
     on their patterns.  A validator evaluates root lets, then the selected
     phase's lets, then every pattern's lets in lexical order, before matching

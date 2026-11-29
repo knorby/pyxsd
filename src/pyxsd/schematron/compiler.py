@@ -51,7 +51,6 @@ from pyxsd.schematron.ir import (
     GROUP_NAME,
     INCLUDE_NAME,
     LET_NAME,
-    LIBRARY_NAME,
     NAME_NAME,
     NS_NAME,
     P_NAME,
@@ -85,6 +84,7 @@ from pyxsd.schematron.ir import (
     SourceSchema,
 )
 from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits, _stage_counter
+from pyxsd.schematron.resources import _require_validation_root
 from pyxsd.xdm.nodes import NodeKind, XdmNode
 from pyxsd.xslt.compiler.context import XSLT_NS
 from pyxsd.xslt.errors import XsltStaticError
@@ -184,6 +184,7 @@ class _Compiler:
         self._counter = counter
         self._binding = "xslt"
         self._version: LanguageVersion = "1.0"
+        self._edition: str | None = None
         self._namespaces: dict[str, str] = {}
         self._declarations: list[XdmNode] = []
         self._phases: dict[str, SourceElement] = {}
@@ -204,7 +205,7 @@ class _Compiler:
     def compile(self) -> CompiledSchema:
         """Validate the source, build the host, and compile every definition."""
         self._binding, self._version = self._resolve_binding()
-        self._validate_edition()
+        self._edition = self._validate_edition()
         self._validate_source()
         self._host = self._compile_host()
         return self._build_schema()
@@ -234,17 +235,24 @@ class _Compiler:
             )
         _fail(f"unknown query binding {normalized!r}", self._root)
 
-    def _validate_edition(self) -> None:
-        """Accept the defined 2025 edition value and reject every other one."""
+    def _validate_edition(self) -> str | None:
+        """Accept the defined 2025 edition value and reject every other one.
+
+        The returned value is normalized by stripping surrounding whitespace,
+        so a padded authored value and its canonical spelling compile to the
+        same metadata.
+        """
         edition = self._root.attribute("schematronEdition")
         if edition is None:
-            return
-        if edition.strip() != "2025":
+            return None
+        normalized = edition.strip()
+        if normalized != "2025":
             _fail(
                 f"unsupported Schematron edition {edition!r}; the only defined "
                 "schematronEdition value is '2025'",
                 self._root,
             )
+        return normalized
 
     def _validate_source(self) -> None:
         """Validate the complete source tree before any expression compiles."""
@@ -729,7 +737,7 @@ class _Compiler:
             default_phase=self._root.attribute("defaultPhase"),
             title=self._schema_title(),
             schema_version=self._root.attribute("schemaVersion"),
-            schematronEdition=self._root.attribute("schematronEdition"),
+            schematronEdition=self._edition,
             phases=phases,
             patterns=tuple(patterns),
             root_lets=tuple(root_lets),
@@ -1064,13 +1072,3 @@ def _unsupported(feature: str, wrapper: SourceElement) -> NoReturn:
         "implements the 2016-compatible language and rejects it explicitly",
         location=wrapper.origin,
     )
-
-
-def _require_validation_root(root: SourceElement) -> None:
-    """Reject a library root: it supplies definitions but validates nothing."""
-    if root.element.name == LIBRARY_NAME:
-        raise SchematronCompileError(
-            "a Schematron library is not a standalone validation schema; "
-            "include its definitions from a sch:schema",
-            location=root.origin,
-        )

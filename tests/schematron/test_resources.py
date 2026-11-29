@@ -361,6 +361,9 @@ def test_pinned_2025_grammar_provenance_records_the_upstream_revision() -> None:
     assert _GRAMMAR_2025_SHA256 in source
     assert "unofficial working copy" in source
     assert "Permission is hereby granted" in license_text
+    assert "WARRANTY OF ANY KIND" in license_text
+    assert "THIS SCHEMA HAS BEEN MODIFIED" in license_text
+    assert "SHOULD NOT BE INTERPRETED AS COMPLYING WITH THAT STANDARD" in license_text
 
 
 def test_pinned_2025_grammar_validates_a_schema_and_a_library_offline() -> None:

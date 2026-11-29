@@ -1,8 +1,8 @@
 # ISO/IEC 19757-3:2025 Schematron grammar
 
-`schematron-2025.rnc` is the official ISO/IEC 19757-3:2025 Schematron RELAX NG
-compact grammar, copied byte-for-byte and used offline by
-`tests/schematron/test_resources.py`.
+`schematron-2025.rnc` is an unofficial working copy of the 2025-edition
+ISO/IEC 19757-3 Schematron RELAX NG compact grammar, copied byte-for-byte and
+used offline by `tests/schematron/test_resources.py`.
 
 - Repository: `https://github.com/Schematron/schema.git`
 - Commit: `f12483d056f97feac7630dea1949449d72741271`

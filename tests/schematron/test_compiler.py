@@ -227,6 +227,7 @@ def test_declared_2025_edition_is_accepted() -> None:
 def test_schematron_edition_is_absent_or_round_trips() -> None:
     assert _compile().schematronEdition is None
     assert _compile(attrs='schematronEdition="2025"').schematronEdition == "2025"
+    assert _compile(attrs='schematronEdition="  2025  "').schematronEdition == "2025"
 
 
 def test_schematron_edition_is_read_through_effective_attribute_overlays() -> None:
@@ -265,6 +266,30 @@ def test_a_library_root_is_not_a_standalone_validation_schema() -> None:
     assert "standalone validation schema" in str(error)
     assert error.location is not None
     assert error.location.path == (PathStep(LIBRARY_NAME, 1),)
+
+
+def test_public_library_rejection_precedes_dependency_resolution(tmp_path: Path) -> None:
+    library = tmp_path / "library.sch"
+    library.write_text(
+        f'<s:library xmlns:s="{NS}">'
+        '<s:include href="absent.sch"/>'
+        '<s:pattern id="p"><s:rule context="/">'
+        '<s:extends rule="missing"/>'
+        "</s:rule></s:pattern></s:library>",
+        encoding="utf-8",
+    )
+    policy = _ModulePolicy("absent.sch")
+
+    with pytest.raises(SchematronCompileError) as info:
+        SchematronSchema.compile(str(library), resource_policy=policy)
+
+    error = info.value
+    assert "standalone validation schema" in str(error)
+    assert "could not be opened" not in str(error)
+    assert "abstract rule" not in str(error)
+    assert error.location is not None
+    assert error.location.path == (PathStep(LIBRARY_NAME, 1),)
+    assert policy.reads == [(str(library), None, "schema")]
 
 
 # -- namespaces ---------------------------------------------------------------
@@ -1992,7 +2017,7 @@ def test_value_of_requires_a_select_attribute() -> None:
 def test_unsupported_2025_constructs_fail_feature_specifically(
     label: str, body: str, element: str
 ) -> None:
-    if element is PHASE_NAME:
+    if element == PHASE_NAME:
         body += _two_patterns()
 
     with pytest.raises(SchematronCompileError) as info:

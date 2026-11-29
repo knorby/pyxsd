@@ -200,6 +200,16 @@ def _require_supported_root(document: XdmDocument) -> XdmNode:
     )
 
 
+def _require_validation_root(root: SourceElement) -> None:
+    """Reject a library root: it supplies definitions but validates nothing."""
+    if root.element.name == LIBRARY_NAME:
+        raise SchematronCompileError(
+            "a Schematron library is not a standalone validation schema; "
+            "include its definitions from a sch:schema",
+            location=root.origin,
+        )
+
+
 def _wrap_element(element: XdmNode) -> SourceElement:
     """Wrap one XDM element and its element descendants without copying XML."""
     return SourceElement(

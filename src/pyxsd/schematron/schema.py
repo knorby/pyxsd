@@ -59,6 +59,7 @@ from pyxsd.schematron.limits import (
 from pyxsd.schematron.model import SchematronReport
 from pyxsd.schematron.resources import (
     ResourceSource,
+    _require_validation_root,
     load_schema_source,
     resolve_resources,
 )
@@ -146,6 +147,10 @@ class SchematronSchema:
                 xml_policy=xml_policy,
                 xml_limits=xml_limits,
             )
+            # A library is a source of definitions, never a validation schema.
+            # Reject it before resolving includes or expanding anything, so a
+            # source that can never validate reads no dependency.
+            _require_validation_root(loaded.root)
             # One compile-stage counter charges every stage, so no budget
             # restarts between resource closure, expansion, and compilation.
             counter = SchematronBudgetCounter("compile", limits)
