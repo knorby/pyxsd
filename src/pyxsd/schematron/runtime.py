@@ -22,11 +22,11 @@ instance.  Each outcome retains its evaluated message, subjects, diagnostics,
 properties, flag tokens, and link metadata; message and subject expressions
 run through the same session, focus, and rule variables as the check.
 
-A pattern with ``@documents`` evaluates that query once at the original
-instance root, loads each allowed subordinate document through the session's
-resource registry, and runs that pattern independently over the original
-instance and every subordinate document.  Active patterns, fired rules, and
-outcomes retain the identity of the document they describe.
+A pattern with ``@documents`` evaluates that query once at the supplied
+original instance root, loads each allowed subordinate document through the
+session's resource registry, and runs that pattern independently over the
+original instance and every subordinate document.  Active patterns, fired
+rules, and outcomes retain the identity of the document they describe.
 
 A dynamic evaluation error, an unusable subject or document value, and a
 denied subordinate document abort validation as an operational error with the
@@ -97,10 +97,11 @@ def validate_xdm(
     when no such phase exists.  A selected phase contributes its own variables;
     ``#ALL`` and an unrestricted default contribute none.
 
-    A pattern's ``documents`` query is evaluated at the original instance
-    document root, with the pattern's variables, and every relative reference
-    resolves against that document's base URI.  The pattern is then executed
-    over the original instance and each distinct subordinate document.
+    A pattern's ``documents`` query is evaluated at ``instance``, the supplied
+    original instance root, with the pattern's variables; every relative
+    reference resolves against the primary document's base URI.  The pattern is
+    then executed over the original instance and each distinct subordinate
+    document.
 
     ``resource_policy`` authorizes documents this validation loads.
     ``limits.max_outcomes`` bounds retained outcomes as they are produced, and
@@ -142,7 +143,7 @@ def validate_xdm(
     # Load every subordinate document before producing outcomes, so a denied
     # or unusable reference can never leave an earlier outcome as a verdict.
     documents_by_pattern = tuple(
-        (pattern, _subordinate_documents(session, pattern, primary, variables))
+        (pattern, _subordinate_documents(session, pattern, primary, instance, variables))
         for pattern in active
     )
     active_patterns_list: list[ActivePattern] = []
@@ -288,22 +289,25 @@ def _candidates(node: XdmNode) -> Iterator[XdmNode]:
 def _subordinate_documents(
     session: XsltExpressionSession,
     pattern: CompiledPattern,
-    original: XdmDocument,
+    primary: XdmDocument,
+    root: XdmNode,
     variables: dict[str, XdmSequence],
 ) -> tuple[XdmDocument, ...]:
     """Load the distinct subordinate documents of one pattern.
 
-    The query runs at the original instance document root.  Relative
-    references resolve against that document's base URI, and the original
-    document is never treated as its own subordinate.
+    The query runs at the supplied original instance root, not at the
+    containing document, so a subtree's context attributes select the same
+    documents its variables were evaluated against.  Relative references
+    resolve against the primary document's base URI, and the primary document
+    is never treated as its own subordinate.
     """
     expression = pattern.documents
     if expression is None:
         return ()
     try:
-        references = session.evaluate(expression, context=original, variables=variables)
+        references = session.evaluate(expression, context=root, variables=variables)
     except XsltError as error:
-        _raise_evaluation("documents", original, error, origin=pattern.origin, pattern=pattern)
+        _raise_evaluation("documents", root, error, origin=pattern.origin, pattern=pattern)
     documents: list[XdmDocument] = []
     seen: set[int] = set()
     for item in references:
@@ -311,25 +315,25 @@ def _subordinate_documents(
         if not isinstance(uri, str):
             _raise_operation(
                 "documents",
-                original,
+                root,
                 None,
                 origin=pattern.origin,
                 pattern=pattern,
                 detail="a documents value must be an IRI",
             )
         try:
-            document = session.load_document(uri, base_uri=original.base_uri)
+            document = session.load_document(uri, base_uri=primary.base_uri)
         except XsltError as error:
-            _raise_evaluation("documents", original, error, origin=pattern.origin, pattern=pattern)
+            _raise_evaluation("documents", root, error, origin=pattern.origin, pattern=pattern)
         except ResourcePolicyError as error:
             _raise_operation(
                 "documents",
-                original,
+                root,
                 error,
                 origin=pattern.origin,
                 pattern=pattern,
             )
-        if document is original or id(document) in seen:
+        if document is primary or id(document) in seen:
             continue
         seen.add(id(document))
         documents.append(document)

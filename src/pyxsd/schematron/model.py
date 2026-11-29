@@ -2,10 +2,13 @@
 
 The native model is the stable surface between the rule driver, the message
 expander, and the serializers.  Validation returns one immutable
-:class:`SchematronReport` whose outcomes are produced in document, pattern,
-rule, and check order.  Active patterns and fired rules are retained even when
-they produce no outcome, because a report describes what the schema did, not
-only what failed.
+:class:`SchematronReport`.  Original-instance outcomes are produced in
+candidate-major order: every active pattern attempts a candidate before the next
+candidate, and each fired rule emits its checks in authored order.  Outcomes
+from a pattern's subordinate documents follow that original traversal, grouped
+by pattern and then by the documents query's order.  Active patterns and fired
+rules are retained even when they produce no outcome, because a report describes
+what the schema did, not only what failed.
 
 The message classes are data containers.  The message stage fills them from a
 check's compiled message, its diagnostics, and its properties; serializers read
@@ -44,8 +47,9 @@ class MessagePart:
     ``text`` is the component's flattened string value.  ``nodes`` retains the
     XDM nodes a ``value-of`` or ``name`` selected, in selection order.
     ``name``, ``attributes``, and ``children`` describe one markup element;
-    literal text has no nodes or markup.  A later message stage evaluates the
-    compiled parts into this model; the rule driver never invents content.
+    literal text has no nodes or markup.  The rule driver's message expansion
+    fills this model by evaluating compiled parts at the rule focus; serializers
+    read the parts and never reparse or invent content.
     """
 
     text: str

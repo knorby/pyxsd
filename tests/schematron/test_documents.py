@@ -98,6 +98,35 @@ def test_documents_runs_the_pattern_on_original_and_subordinate_documents(
     assert failed.message.text == "sub in main"
 
 
+def test_documents_query_uses_the_supplied_instance_root(tmp_path: Path) -> None:
+    main = _write(
+        tmp_path / "main.xml",
+        '<root><section href="sub.xml"><item>main</item></section></root>',
+    )
+    sub = _write(tmp_path / "sub.xml", "<root><item>sub</item></root>")
+    instance = XdmDocument.parse(main)
+    section = instance.children[0].children[0]
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="@href">
+          <s:rule id="r" context="item">
+            <s:assert id="a" test="false()"><s:value-of select="."/></s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, section)
+
+    assert [pattern.document_uri for pattern in report.active_patterns] == [
+        instance.document_uri,
+        sub.resolve().as_uri(),
+    ]
+    assert [rule.context.string_value for rule in report.fired_rules] == ["main", "sub"]
+    assert [outcome.message.text for outcome in report.outcomes] == ["main", "sub"]
+
+
 def test_documents_skips_the_original_and_duplicate_subordinates(tmp_path: Path) -> None:
     main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
     _write(tmp_path / "sub.xml", '<root name="sub"><item/></root>')
