@@ -24,10 +24,11 @@ one without ``value`` is required at ``is-a`` expansion, and one with ``value``
 supplies a default.  A concrete value overrides a default, while a concrete
 ``param`` without a value takes the matching default.  Defaults are resolved
 once per concrete expansion.  A ``param`` supplies the replacement for
-``$name`` occurrences in the query attributes defined by ISO/IEC 19757-3:2016:
-pattern ``documents``, rule ``context`` and ``subject``, assert/report ``test``
-and ``subject``, let ``value``, value-of ``select``, and name ``path``.  Text
-content is not a query attribute and is left alone.  One left-to-right pass
+``$name`` occurrences in the query attributes defined by ISO/IEC 19757-3:
+pattern and group ``documents``, rule ``context``, ``subject``, and
+``visit-each``, assert/report ``test`` and ``subject``, let ``value``,
+value-of ``select``, and name ``path``.  Text content is not a query attribute
+and is left alone.  One left-to-right pass
 replaces whole parameter names, so ``$p`` never alters ``$p2`` or a qualified
 ``$p:local`` reference, and a replacement value is not scanned again.
 
@@ -83,7 +84,7 @@ _PARAMETER_NAME = re.compile(_NCNAME)
 _QUERY_ATTRIBUTES: dict[str, tuple[str, ...]] = {
     PATTERN_NAME: ("documents",),
     GROUP_NAME: ("documents",),
-    RULE_NAME: ("context", "subject"),
+    RULE_NAME: ("context", "subject", "visit-each"),
     ASSERT_NAME: ("test", "subject"),
     REPORT_NAME: ("test", "subject"),
     LET_NAME: ("value",),

@@ -163,9 +163,10 @@ def compile_expanded(
     other static failure of the declarations raises
     :class:`~pyxsd.schematron.errors.SchematronCompileError`.
 
-    ``limits.max_expressions`` counts every compiled rule context, pattern or
-    group ``documents`` query, variable value, check test and subject, and
-    message ``value-of``/``name`` path.  A limit failure raises
+    ``limits.max_expressions`` counts every compiled rule context and
+    ``visit-each`` expression, pattern or group ``documents`` query, variable
+    value, check test and subject, and message ``value-of``/``name`` path.  A
+    limit failure raises
     :class:`~pyxsd.schematron.errors.SchematronLimitError`.
 
     ``counter`` is the compile-stage counter the preceding resolution and

@@ -11,6 +11,7 @@ provenance instead of producing a verdict.
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -2507,3 +2508,116 @@ def test_visit_each_map_item_error_names_the_item() -> None:
         validate_xdm(schema, _instance(b"<root/>"))
 
     assert "visit-each item 0 (XdmMap)" in str(caught.value)
+
+
+_CONSTRUCTED_VISITED_EXPRESSIONS = (
+    "analyze-string('abc', 'b')/*",
+    "parse-xml('&lt;x&gt;&lt;y/&gt;&lt;/x&gt;')/*",
+)
+
+
+@pytest.mark.parametrize("expression", _CONSTRUCTED_VISITED_EXPRESSIONS)
+def test_visit_each_constructed_tree_node_is_not_instance_addressable(
+    expression: str,
+) -> None:
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="{expression}">
+            <s:assert id="a" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+    instance = _instance(b"<root/>")
+
+    report = validate_xdm(schema, instance)
+
+    outcome = report.outcomes[0]
+    visited = outcome.visited
+    assert isinstance(visited, XdmNode)
+    assert visited.document is not instance.document
+    assert outcome.subjects == ()
+    assert outcome.primary_subject is instance.root_element
+    payload = json.loads(report.to_json())["outcomes"][0]
+    assert payload["subjects"] == []
+    assert payload["context"] == "/root[1]"
+    assert "<result>" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("expression", _CONSTRUCTED_VISITED_EXPRESSIONS)
+def test_visit_each_constructed_tree_error_uses_the_outer_location(
+    expression: str, tmp_path: Path
+) -> None:
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="{expression}">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+    path = tmp_path / "instance.xml"
+    path.write_text("<root/>", encoding="utf-8")
+    instance = XdmDocument.parse(path)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.location == instance.root_element.source_location()
+    assert error.location is not None
+    assert error.location.source == instance.document.source_name
+    assert error.location.source not in ("<result>", "<memory>")
+    assert "a synthetic node" in str(error)
+
+
+def test_visit_each_text_node_error_has_a_structured_instance_location() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="text()">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root>hello</root>")
+    text = instance.root_element.children[0]
+    assert text.kind is NodeKind.TEXT
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.location is not None
+    assert error.location.source == instance.document.source_name
+    assert [step.name for step in error.location.path] == ["root", "#text"]
+    assert error.location.attribute is None
+    assert "rule context" in str(error)
+
+
+def test_visit_each_long_atomic_error_message_is_bounded() -> None:
+    value = "x" * 500
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="'{value}'">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    message = str(caught.value)
+    assert "XdmAtomic " + "x" * 77 + "..." in message
+    assert "x" * 78 not in message
+    assert value not in message

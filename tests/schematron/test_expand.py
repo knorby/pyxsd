@@ -1195,6 +1195,56 @@ def test_a_concrete_parameter_without_a_value_uses_the_default() -> None:
     assert _one(_one(result.root, PATTERN_NAME), RULE_NAME).attribute("context") == "item"
 
 
+def test_visit_each_parameters_substitute_with_a_default_and_an_override() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="items" value="item"/>
+        <s:rule context="root" visit-each="$items"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="defaulted"/>
+      <s:pattern is-a="abs" id="overridden">
+        <s:param name="items" value="thing"/>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    defaulted, overridden = result.root.children
+    assert _one(defaulted, RULE_NAME).attribute("visit-each") == "item"
+    assert _one(overridden, RULE_NAME).attribute("visit-each") == "thing"
+
+
+def test_a_parameter_used_only_in_visit_each_is_discovered() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="items"/>
+        <s:rule context="root" visit-each="$items"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="supplied">
+        <s:param name="items" value="item"/>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    assert _one(_one(result.root, PATTERN_NAME), RULE_NAME).attribute("visit-each") == "item"
+
+
+def test_a_required_parameter_used_only_in_visit_each_must_be_supplied() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="items"/>
+        <s:rule context="root" visit-each="$items"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="missing"/>
+    """
+
+    with pytest.raises(SchematronCompileError, match="requires a value") as info:
+        _expand(body)
+
+    assert info.value.location is not None
+
+
 def test_defaults_resolve_once_per_concrete_expansion() -> None:
     body = """
       <s:pattern abstract="true" id="abs">

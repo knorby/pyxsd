@@ -404,3 +404,7 @@ def test_visit_each_runs_once_per_document_and_preserves_item_identity(
         report.instance.document_uri,
         sub_uri,
     ]
+    for outcome in report.outcomes:
+        assert outcome.subjects == (outcome.visited,)
+        assert outcome.primary_subject.source_span() is not None
+        assert outcome.primary_subject.document is outcome.visited.document

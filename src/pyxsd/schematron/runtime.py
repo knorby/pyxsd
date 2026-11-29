@@ -39,10 +39,13 @@ properties, and check-level dynamic metadata all evaluate at that item, with
 ``current()`` tied to it.  Rule lets are not re-evaluated and rule-level
 dynamic metadata stays at the outer context.  The fired record keeps the outer
 context and the whole visited sequence, and each outcome keeps its item and
-zero-based ordinal, so the two identities never collapse.  A visited instance
-node is the default subject; an atomic item or a synthetic node with no
-document root supplies no subject, so no path or byte span is invented.  An
-empty sequence still records the firing and produces no outcome.
+zero-based ordinal, so the two identities never collapse.  A visited node from
+one of the validated instance documents (the primary document or an admitted
+``pattern/@documents`` subordinate) is the default subject and keeps its true
+path and span; an atomic item, a constructed temporary tree, a foreign
+``doc()`` tree, or a detached synthetic node supplies no subject, so no path or
+byte span is invented.  An empty sequence still records the firing and
+produces no outcome.
 
 A pattern with ``@documents`` evaluates that query once at the supplied
 original instance root, loads each allowed subordinate document through the
@@ -95,6 +98,7 @@ from pyxsd.schematron.model import (
     OutcomeKind,
     SchematronOutcome,
     SchematronReport,
+    _node_issue_location,
     node_location_path,
 )
 from pyxsd.xdm import XdmItem, XdmSequence
@@ -117,12 +121,18 @@ class _VisitedFocus:
 
     ``outer`` remains the rule-selection identity carried by every native
     record.  ``item`` is the assertion focus for one iteration, and ``ordinal``
-    is its zero-based position in the evaluated sequence.
+    is its zero-based position in the evaluated sequence.  ``documents`` is the
+    exact set of instance documents this pattern and firing cover: the primary
+    document plus every admitted ``pattern/@documents`` subordinate.  Only a
+    node whose ``document`` is one of those objects is instance-addressable;
+    a constructed temporary tree, a ``doc()`` foreign document, or any other
+    tree keeps its native visited identity but no invented subject or location.
     """
 
     outer: XdmNode
     item: XdmItem
     ordinal: int
+    documents: frozenset[XdmDocument]
 
 
 def validate_xdm(
@@ -164,7 +174,11 @@ def validate_xdm(
     A rule's 2025 ``@visit-each`` expression evaluates once at the outer
     matched context after the rule's lets.  Every returned item then becomes
     the assertion focus, in sequence order and with duplicates preserved; an
-    empty sequence still records the fired rule without any outcome.
+    empty sequence still records the fired rule without any outcome.  Only a
+    node whose document object is the primary document or one of this
+    pattern's admitted subordinate documents is instance-addressable; a
+    constructed or foreign node remains natively visited but supplies no
+    default subject or instance location.
 
     A pattern's ``documents`` query is evaluated at ``instance``, the supplied
     original instance root, with the pattern's variables; every relative
@@ -176,11 +190,11 @@ def validate_xdm(
     compile-time policy is never reused, so ``None`` reaches only local files.
     ``limits.max_outcomes`` bounds retained outcomes as they are produced, and
     ``limits.execution`` bounds the shared expression host's work.
-    ``max_steps`` also charges this driver's candidate, rule, test, and
-    variable work, and ``max_documents`` counts every admitted subordinate
-    load. An exhausted execution budget raises
-    :class:`~pyxsd.schematron.errors.SchematronLimitError` with the exhausted
-    field; it is not an instance verdict.
+    ``max_steps`` also charges this driver's candidate, rule, `visit-each`
+    expression, visited-item, test, and variable work, and ``max_documents``
+    counts every admitted subordinate load. An exhausted execution budget
+    raises :class:`~pyxsd.schematron.errors.SchematronLimitError` with the
+    exhausted field; it is not an instance verdict.
     """
     if not isinstance(schema, CompiledSchema):
         raise TypeError("schema must be a CompiledSchema")
@@ -242,6 +256,13 @@ def _validate(
         (pattern, _subordinate_documents(session, pattern, primary, instance, variables))
         for pattern in active
     )
+    # A visited node is instance-addressable only when it belongs to one of the
+    # documents this pattern and firing actually validate.  Constructed
+    # temporary trees, foreign doc() trees, and top-level variables built from
+    # them have their own documents and therefore stay non-addressable.
+    instance_documents = {
+        id(pattern): frozenset((primary, *documents)) for pattern, documents in documents_by_pattern
+    }
     active_patterns_list: list[ActivePattern] = []
     for pattern, documents in documents_by_pattern:
         # The pattern runs over the original document and each subordinate one.
@@ -270,6 +291,7 @@ def _validate(
                 candidate,
                 variables,
                 document_uri,
+                instance_documents[id(pattern)],
                 counter,
                 fired_rules,
                 outcomes,
@@ -286,6 +308,7 @@ def _validate(
                     candidate,
                     variables,
                     document.document_uri,
+                    instance_documents[id(pattern)],
                     counter,
                     fired_rules,
                     outcomes,
@@ -750,6 +773,7 @@ def _scan_candidate(
     candidate: XdmNode,
     variables: dict[str, XdmSequence],
     document_uri: str | None,
+    instance_documents: frozenset[XdmDocument],
     counter: SchematronBudgetCounter,
     fired_rules: list[FiredRule],
     outcomes: list[SchematronOutcome],
@@ -759,7 +783,9 @@ def _scan_candidate(
     An ordinary pattern fires only its first matching rule.  A 2025 group
     fires every matching rule independently, in lexical rule order.
     ``ordinal`` is the container's position in the compiled schema's native
-    order; every record a firing produces carries it.
+    order; every record a firing produces carries it.  ``instance_documents``
+    is the exact document set this pattern validates, which decides whether a
+    visited node is instance-addressable.
     """
     session.take_step()
     if pattern.kind == "group":
@@ -777,6 +803,7 @@ def _scan_candidate(
             candidate,
             variables,
             document_uri,
+            instance_documents,
             counter,
             fired_rules,
             outcomes,
@@ -792,6 +819,7 @@ def _fire_rule(
     candidate: XdmNode,
     variables: dict[str, XdmSequence],
     document_uri: str | None,
+    instance_documents: frozenset[XdmDocument],
     counter: SchematronBudgetCounter,
     fired_rules: list[FiredRule],
     outcomes: list[SchematronOutcome],
@@ -881,7 +909,12 @@ def _fire_rule(
             session,
             rule,
             candidate,
-            _VisitedFocus(outer=candidate, item=item, ordinal=visited_ordinal),
+            _VisitedFocus(
+                outer=candidate,
+                item=item,
+                ordinal=visited_ordinal,
+                documents=instance_documents,
+            ),
             rule_variables,
             pattern,
             document_uri,
@@ -1139,7 +1172,7 @@ def _subjects(
     if subject is None:
         if focus is None:
             return (context,)
-        return _visited_default_subject(focus.item)
+        return _visited_default_subject(focus)
     try:
         sequence = session.evaluate(
             subject, context=_evaluation_context(context, focus), variables=variables
@@ -1173,25 +1206,30 @@ def _subjects(
     return tuple(subjects)
 
 
-def _visited_default_subject(item: XdmItem) -> tuple[XdmNode, ...]:
+def _visited_default_subject(focus: _VisitedFocus) -> tuple[XdmNode, ...]:
     """Return the default subject of one visited item, without invention.
 
-    A node that belongs to a document tree keeps its identity and true span.
-    An atomic item cannot be a subject.  A synthetic node built by a variable
-    or expression has no document root, so it has no addressable path either;
-    both cases yield the empty selection rather than a fabricated location.
+    Only a node that belongs to one of this pattern's actual instance
+    documents keeps its identity and true span.  An atomic item cannot be a
+    subject.  A constructed temporary tree, a foreign ``doc()`` tree, or any
+    other node has no instance location, so each yields the empty selection
+    rather than a fabricated path or span.  The native ``visited`` item still
+    records it for serialization.
     """
-    if isinstance(item, XdmNode) and _has_tree_root(item):
-        return (item,)
+    if isinstance(focus.item, XdmNode) and _is_addressable(focus.item, focus.documents):
+        return (focus.item,)
     return ()
 
 
-def _has_tree_root(node: XdmNode) -> bool:
-    """Whether *node* belongs to a tree rooted at an XDM document node."""
-    current = node
-    while current.parent is not None:
-        current = current.parent
-    return current.kind is NodeKind.DOCUMENT
+def _is_addressable(node: XdmNode, documents: frozenset[XdmDocument]) -> bool:
+    """Whether *node* belongs to one of the validated instance documents.
+
+    Document membership is object identity, not a source name or a tree-root
+    shape: ``analyze-string``/``parse-xml`` temporary trees, foreign ``doc()``
+    trees, and typed-let detached nodes each have their own documents and are
+    not instance-addressable.
+    """
+    return node.document in documents
 
 
 def _evaluation_context(context: XdmNode, focus: _VisitedFocus | None) -> XdmItem:
@@ -1199,15 +1237,25 @@ def _evaluation_context(context: XdmNode, focus: _VisitedFocus | None) -> XdmIte
     return context if focus is None else focus.item
 
 
-def _location_node(context: XdmNode, focus: _VisitedFocus | None) -> XdmNode:
-    """The instance node whose occurrence describes a failure.
+def _failure_location(context: XdmNode, focus: _VisitedFocus | None) -> IssueLocation | None:
+    """Return the structured instance occurrence for one operational failure.
 
-    A visited item is used when it is an addressable instance node; an atomic
-    or synthetic item falls back to the real outer rule context.
+    An addressable visited node supplies its own occurrence.  Elements and
+    attributes use their source location directly; a text, comment,
+    processing-instruction, or document node has no ``source_location`` of its
+    own, so its real instance path is rendered by the native issue-location
+    helper.  Every non-addressable visited item, including a constructed
+    temporary tree node, falls back to the outer rule context; the visited
+    identity stays on the native records for Task 8.
     """
-    if focus is not None and isinstance(focus.item, XdmNode) and _has_tree_root(focus.item):
-        return focus.item
-    return context
+    if (
+        focus is not None
+        and isinstance(focus.item, XdmNode)
+        and _is_addressable(focus.item, focus.documents)
+    ):
+        location = focus.item.source_location()
+        return location if location is not None else _node_issue_location(focus.item)
+    return context.source_location()
 
 
 def _raise_message_error(
@@ -1276,23 +1324,26 @@ def _raise_operation(
 ) -> NoReturn:
     """Raise one operational validation error with full provenance.
 
-    *context* is the outer matched rule node.  A visited addressable node
-    supplies the reported instance location; for an atomic or synthetic item
-    the outer context remains the location and the message names the visited
-    ordinal and item.  The rule's schema occurrence and identifiers are always
-    retained, and the original failure keeps its code and identity as the
-    cause.
+    *context* is the outer matched rule node.  An addressable visited node
+    supplies the reported instance location; for an atomic, constructed, or
+    foreign item the outer context remains the location and the message names
+    the visited ordinal and item.  The rule's schema occurrence and identifiers
+    are always retained, and the original failure keeps its code and identity
+    as the cause.
     """
     pattern_id = None if pattern is None else pattern.id
     rule_id = None if rule is None else rule.id
     check_id = None if check is None else check.id
-    location_node = _location_node(context, focus)
-    location = location_node.source_location()
+    location = _failure_location(context, focus)
     reason = detail if detail is not None else ("" if error is None else str(error))
     visit = ""
     if focus is not None:
-        visit = f" for visit-each item {focus.ordinal} ({_describe_item(focus.item)})"
-        if location_node is not context:
+        visit = f" for visit-each item {focus.ordinal} ({_describe_item(focus)})"
+        if (
+            isinstance(focus.item, XdmNode)
+            and _is_addressable(focus.item, focus.documents)
+            and focus.item is not context
+        ):
             visit += f"; rule context {_describe_location(context.source_location())}"
     message = (
         f"operational error during {stage} for pattern {pattern_id!r}, "
@@ -1312,14 +1363,25 @@ def _raise_operation(
     ) from error
 
 
-def _describe_item(item: XdmItem) -> str:
-    """Render one visited item for an operational error message."""
+#: The maximum displayed length of one atomic visited item in an error message.
+_ITEM_DESCRIPTION_LIMIT = 80
+_ITEM_DESCRIPTION_ELLIPSIS = "..."
+
+
+def _describe_item(focus: _VisitedFocus) -> str:
+    """Render one visited item, bounding unbounded atomic text."""
+    item = focus.item
     if isinstance(item, XdmNode):
-        if _has_tree_root(item):
+        if _is_addressable(item, focus.documents):
             return f"node {node_location_path(item)}"
         return "a synthetic node"
     value = getattr(item, "string_value", None)
     if isinstance(value, str):
+        if len(value) > _ITEM_DESCRIPTION_LIMIT:
+            value = (
+                value[: _ITEM_DESCRIPTION_LIMIT - len(_ITEM_DESCRIPTION_ELLIPSIS)]
+                + _ITEM_DESCRIPTION_ELLIPSIS
+            )
         return f"{type(item).__name__} {value}"
     return type(item).__name__
 

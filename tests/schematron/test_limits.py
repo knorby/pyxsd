@@ -325,13 +325,37 @@ VISITED_REPORT_SCHEMA = (
 </schema>"""
 ).encode()
 
+# One driver charge each, in evaluation order, for the supplied root element:
+#   1 candidate inspection, 1 rule match, 1 visit-each evaluation, then
+#   1 visited-item inspection followed by 1 charge per check for each item.
+# The root-only instance has no further candidates after the firing.
+_CANDIDATE_STEP = 1
+_RULE_MATCH_STEP = 1
+_VISIT_EACH_STEP = 1
+_VISITED_ITEM_STEP = 1
+_CHECK_STEP = 1
+_STEPS_BEFORE_ITEMS = _CANDIDATE_STEP + _RULE_MATCH_STEP + _VISIT_EACH_STEP
+
 
 @pytest.mark.parametrize(
     ("xml", "max_steps", "raises", "observed"),
     [
-        ("<root/>", 3, False, None),
-        ("<root><item/></root>", 4, True, 5),
-        ("<root><item/><item/></root>", 6, True, 7),
+        # No items: the empty sequence is reached exactly at the bound.
+        ("<root/>", _STEPS_BEFORE_ITEMS, False, None),
+        # First item's inspection fits; its check is the next charge.
+        (
+            "<root><item/></root>",
+            _STEPS_BEFORE_ITEMS + _VISITED_ITEM_STEP,
+            True,
+            _STEPS_BEFORE_ITEMS + _VISITED_ITEM_STEP + _CHECK_STEP,
+        ),
+        # Both item inspections fit; the second item's check crosses.
+        (
+            "<root><item/><item/></root>",
+            _STEPS_BEFORE_ITEMS + 2 * _VISITED_ITEM_STEP + _CHECK_STEP,
+            True,
+            _STEPS_BEFORE_ITEMS + 2 * _VISITED_ITEM_STEP + 2 * _CHECK_STEP,
+        ),
     ],
 )
 def test_visit_each_items_are_charged_to_max_steps(
