@@ -286,15 +286,22 @@ class _Compiler:
             _fail("a namespace declaration requires a uri", wrapper)
         self._namespaces[prefix] = uri
 
-    def _validate_id(self, wrapper: SourceElement) -> None:
-        """Validate and register an ``id`` when the element carries one."""
+    def _validate_id(self, wrapper: SourceElement, *, definition: bool = False) -> None:
+        """Validate and register an ``id`` when the element carries one.
+
+        A leaf copied by abstract expansion keeps one XDM node and may appear
+        in several concrete rules, so the same identifier on that same node is
+        not a duplicate.  A phase, pattern, diagnostic, or property is a named
+        definition whose occurrence must be unique even when resource
+        resolution reused one XDM node for repeated include splices.
+        """
         value = wrapper.attribute("id")
         if value is None:
             return
         _require_ncname(value, wrapper, "id")
         identity = id(wrapper.element)
         previous = self._ids.get(value)
-        if previous is not None and previous != identity:
+        if previous is not None and (definition or previous != identity):
             _fail(f"duplicate id {value!r}", wrapper)
         self._ids[value] = identity
 
@@ -327,7 +334,7 @@ class _Compiler:
         if identifier is None:
             _fail("a phase requires a non-empty id", wrapper)
         _require_ncname(identifier, wrapper, "phase id")
-        self._validate_id(wrapper)
+        self._validate_id(wrapper, definition=True)
         if wrapper.attribute("when") is not None:
             _unsupported("sch:phase/@when dynamic phases", wrapper)
         if wrapper.attribute("from") is not None:
@@ -362,7 +369,7 @@ class _Compiler:
         """Validate one concrete pattern after abstract expansion."""
         identifier = wrapper.attribute("id")
         if identifier is not None:
-            self._validate_id(wrapper)
+            self._validate_id(wrapper, definition=True)
             self._pattern_ids[identifier] = wrapper
             self._pattern_order.append(identifier)
         if wrapper.attribute("abstract") == "true":
@@ -443,9 +450,11 @@ class _Compiler:
             if name == VALUE_OF_NAME:
                 if child.attribute("select") is None:
                     _fail("a value-of element requires a select attribute", child)
+                self._require_empty_content(child, "value-of")
             elif name == NAME_NAME:
                 if not allow_name:
                     _fail(f"a name element is not allowed in a {label} message", child)
+                self._require_empty_content(child, "name")
             elif name in (EMPH_NAME, DIR_NAME, SPAN_NAME):
                 self._validate_message(child, allow_name=allow_name, label=label)
             else:
@@ -453,6 +462,19 @@ class _Compiler:
                     f"unknown Schematron element sch:{_local(child)} in a {label} message",
                     child,
                 )
+
+    def _require_empty_content(self, wrapper: SourceElement, label: str) -> None:
+        """Reject element or non-whitespace text content in an empty element.
+
+        ``value-of`` and ``name`` are foreign-empty in the grammar.  Whitespace
+        strings are allowed everywhere, and comments and processing
+        instructions carry no message content.
+        """
+        for node in wrapper.element.children:
+            if node.kind is NodeKind.ELEMENT:
+                _fail(f"a {label} element must be empty; it contains an element", wrapper)
+            if node.kind is NodeKind.TEXT and node.string_value.strip():
+                _fail(f"a {label} element must be empty; it contains text", wrapper)
 
     def _validate_diagnostics(self, wrapper: SourceElement) -> None:
         """Validate every diagnostic; messages compile once for the schema."""
@@ -465,7 +487,7 @@ class _Compiler:
                 if identifier is None:
                     _fail("a diagnostic requires a non-empty id", child)
                 _require_ncname(identifier, child, "diagnostic id")
-                self._validate_id(child)
+                self._validate_id(child, definition=True)
                 self._validate_message(child, allow_name=False, label="diagnostic")
                 self._diagnostic_wrappers[identifier] = child
             elif name == INCLUDE_NAME:
@@ -487,7 +509,7 @@ class _Compiler:
                 if identifier is None:
                     _fail("a property requires a non-empty id", child)
                 _require_ncname(identifier, child, "property id")
-                self._validate_id(child)
+                self._validate_id(child, definition=True)
                 self._validate_message(child, allow_name=True, label="property")
                 self._property_wrappers[identifier] = child
             elif name == INCLUDE_NAME:
@@ -846,7 +868,7 @@ class _Compiler:
                 parts.append(
                     CompiledMarkup(
                         name=cast(str, node.name),
-                        attributes=_attributes(node),
+                        attributes=_attributes(child),
                         children=self._compile_message(child, visible, literal=True),
                         origin=child.origin,
                     )
@@ -869,7 +891,7 @@ class _Compiler:
                 parts.append(
                     CompiledMarkup(
                         name=name,
-                        attributes=_attributes(node),
+                        attributes=_attributes(child),
                         children=self._compile_message(child, visible),
                         origin=child.origin,
                     )
@@ -877,11 +899,30 @@ class _Compiler:
         return tuple(parts)
 
 
-def _attributes(node: XdmNode) -> tuple[tuple[str, str], ...]:
-    """Return one element's attributes as expanded-name/value pairs."""
-    return tuple(
-        (cast(str, attribute.name), attribute.string_value) for attribute in node.attributes
-    )
+def _attributes(wrapper: SourceElement) -> tuple[tuple[str, str], ...]:
+    """Return one element's effective attributes as expanded-name/value pairs.
+
+    Names follow the admitted element's document order, then any override-only
+    name an expansion introduced.  Values always come from
+    :meth:`SourceElement.attribute`, so substitutions apply and a removed
+    attribute is omitted rather than read from the underlying XDM node.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for attribute in wrapper.element.attributes:
+        name = cast(str, attribute.name)
+        names.append(name)
+        seen.add(name)
+    for name in wrapper.attribute_overrides:
+        if name not in seen:
+            names.append(name)
+            seen.add(name)
+    values: list[tuple[str, str]] = []
+    for name in names:
+        value = wrapper.attribute(name)
+        if value is not None:
+            values.append((name, value))
+    return tuple(values)
 
 
 def _name(wrapper: SourceElement) -> str:

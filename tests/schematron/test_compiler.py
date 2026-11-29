@@ -11,7 +11,8 @@ exhausted budget raises a limit error; neither is an instance verdict.
 from __future__ import annotations
 
 import io
-from dataclasses import FrozenInstanceError, fields
+from dataclasses import FrozenInstanceError, fields, replace
+from pathlib import Path
 
 import pytest
 
@@ -37,7 +38,7 @@ from pyxsd.schematron.ir import (
     SourceSchema,
 )
 from pyxsd.schematron.limits import SchematronCompileLimits
-from pyxsd.schematron.resources import load_schema_source
+from pyxsd.schematron.resources import load_schema_source, resolve_resources
 from pyxsd.xslt.errors import XsltStaticError
 from pyxsd.xslt.expression_host import (
     HostedExpression,
@@ -102,6 +103,23 @@ def _element(root: SourceElement, name: str, **attributes: str) -> SourceElement
     ]
     assert len(matches) == 1, f"expected one {name} with {attributes}, got {len(matches)}"
     return matches[0]
+
+
+def _resolved_schema(path: Path) -> SourceSchema:
+    """Load and resource-close one schema without abstract expansion."""
+    return resolve_resources(load_schema_source(path))
+
+
+def _replace_wrapper(
+    wrapper: SourceElement, target: SourceElement, replacement: SourceElement
+) -> SourceElement:
+    """Rebuild a source tree with one wrapper replaced."""
+    if wrapper is target:
+        return replacement
+    return replace(
+        wrapper,
+        children=tuple(_replace_wrapper(child, target, replacement) for child in wrapper.children),
+    )
 
 
 def _children_of_type(part_type: type, parts: tuple[object, ...]) -> list[object]:
@@ -570,6 +588,89 @@ def test_duplicate_schema_id_fails() -> None:
         _compile(body, attrs='id="root"')
 
     assert "duplicate" in str(info.value)
+
+
+def test_repeated_phase_include_fails_as_a_duplicate(tmp_path: Path) -> None:
+    (tmp_path / "phase.sch").write_text(
+        f'<s:phase xmlns:s="{NS}" id="ph"><s:active pattern="p"/></s:phase>',
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.sch"
+    root.write_text(
+        _document('<s:include href="phase.sch"/><s:include href="phase.sch"/>' + BASIC),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(_resolved_schema(root))
+
+    assert "duplicate" in str(info.value)
+    assert "ph" in str(info.value)
+
+
+def test_repeated_pattern_include_fails_as_a_duplicate(tmp_path: Path) -> None:
+    (tmp_path / "pattern.sch").write_text(
+        f'<s:pattern xmlns:s="{NS}" id="dup"><s:rule context="/">'
+        '<s:assert test="true()">ok</s:assert></s:rule></s:pattern>',
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.sch"
+    root.write_text(
+        _document('<s:include href="pattern.sch"/><s:include href="pattern.sch"/>'),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(_resolved_schema(root))
+
+    assert "duplicate" in str(info.value)
+    assert "dup" in str(info.value)
+
+
+def test_repeated_diagnostic_include_fails_as_a_duplicate(tmp_path: Path) -> None:
+    (tmp_path / "diagnostic.sch").write_text(
+        f'<s:diagnostic xmlns:s="{NS}" id="d">detail</s:diagnostic>',
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.sch"
+    root.write_text(
+        _document(
+            BASIC + "<s:diagnostics>"
+            '<s:include href="diagnostic.sch"/>'
+            '<s:include href="diagnostic.sch"/>'
+            "</s:diagnostics>"
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(_resolved_schema(root))
+
+    assert "duplicate" in str(info.value)
+    assert "'d'" in str(info.value)
+
+
+def test_repeated_property_include_fails_as_a_duplicate(tmp_path: Path) -> None:
+    (tmp_path / "property.sch").write_text(
+        f'<s:property xmlns:s="{NS}" id="prop">value</s:property>',
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.sch"
+    root.write_text(
+        _document(
+            BASIC + "<s:properties>"
+            '<s:include href="property.sch"/>'
+            '<s:include href="property.sch"/>'
+            "</s:properties>"
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(_resolved_schema(root))
+
+    assert "duplicate" in str(info.value)
+    assert "prop" in str(info.value)
 
 
 def test_invalid_id_fails() -> None:
@@ -1211,6 +1312,85 @@ def test_foreign_markup_is_copied_literally() -> None:
     assert nested.attributes == (("select", "'v'"),)
 
 
+@pytest.mark.parametrize(
+    "content",
+    ['<s:name path="."/>', "<e:x/>"],
+)
+def test_value_of_rejects_element_content(content: str) -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        f'<s:value-of select=".">{content}</s:value-of>'
+        "</s:assert></s:rule></s:pattern>"
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body)
+
+    assert "value-of" in str(info.value)
+    assert "empty" in str(info.value)
+
+
+def test_value_of_rejects_non_whitespace_text_content() -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        '<s:value-of select=".">text</s:value-of>'
+        "</s:assert></s:rule></s:pattern>"
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body)
+
+    assert "value-of" in str(info.value)
+    assert "text" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['<s:value-of select="."/>', "<e:x/>"],
+)
+def test_name_rejects_element_content(content: str) -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        f'<s:name path=".">{content}</s:name>'
+        "</s:assert></s:rule></s:pattern>"
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body)
+
+    assert "name" in str(info.value)
+    assert "empty" in str(info.value)
+
+
+def test_name_rejects_non_whitespace_text_content() -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        '<s:name path=".">text</s:name>'
+        "</s:assert></s:rule></s:pattern>"
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body)
+
+    assert "name" in str(info.value)
+    assert "text" in str(info.value)
+
+
+def test_value_of_and_name_allow_whitespace_content() -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        '<s:value-of select="."> \n </s:value-of>'
+        '<s:name path="."> \n </s:name>'
+        "</s:assert></s:rule></s:pattern>"
+    )
+
+    compiled = _compile(body)
+
+    parts = compiled.patterns[0].rules[0].checks[0].message
+    assert len(_children_of_type(CompiledValueOf, parts)) == 1
+    assert len(_children_of_type(CompiledName, parts)) == 1
+
+
 def test_name_without_a_path_compiles_without_an_expression() -> None:
     body = """
       <s:pattern>
@@ -1225,6 +1405,34 @@ def test_name_without_a_path_compiles_without_an_expression() -> None:
     parts = compiled.patterns[0].rules[0].checks[0].message
     name = _children_of_type(CompiledName, parts)[0]
     assert name.path is None  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    ("name", "markup"),
+    [
+        (f"{{{NS}}}span", '<s:span class="c" data-x="raw">S</s:span>'),
+        ("{urn:example}b", '<e:b class="c" data-x="raw">B</e:b>'),
+    ],
+)
+def test_compiled_markup_uses_effective_overlay_attributes(name: str, markup: str) -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        f"{markup}"
+        "</s:assert></s:rule></s:pattern>"
+    )
+    source = _expand(body)
+    target = _element(source.root, name)
+    replacement = replace(
+        target,
+        attribute_overrides={"class": "overridden", "added": "yes"},
+        removed_attributes=frozenset({"data-x"}),
+    )
+    compiled = compile_expanded(
+        replace(source, root=_replace_wrapper(source.root, target, replacement))
+    )
+
+    part = _children_of_type(CompiledMarkup, compiled.patterns[0].rules[0].checks[0].message)[0]
+    assert part.attributes == (("class", "overridden"), ("added", "yes"))  # type: ignore[union-attr]
 
 
 def test_diagnostic_message_value_of_is_compiled() -> None:
