@@ -155,6 +155,50 @@ def test_svrl_fired_rule_without_outcomes_is_retained() -> None:
     assert len(_findall(active, "successful-report")) == 1
 
 
+def test_svrl_root_carries_schema_title_and_version() -> None:
+    report = _report(
+        b"<root/>",
+        """
+        <s:title>Payment Rules</s:title>
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:assert test="true()">ok</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='schemaVersion="2.1"',
+    )
+    root = _svrl(report)
+
+    assert root.get("title") == "Payment Rules"
+    assert root.get("schemaVersion") == "2.1"
+
+
+def test_svrl_root_omits_absent_metadata_and_retains_empty_metadata() -> None:
+    absent = _svrl(_rich_report())
+
+    assert absent.get("title") is None
+    assert absent.get("schemaVersion") is None
+
+    empty = _svrl(
+        _report(
+            b"<root/>",
+            """
+            <s:title/>
+            <s:pattern id="p">
+              <s:rule context="/">
+                <s:assert test="true()">ok</s:assert>
+              </s:rule>
+            </s:pattern>
+            """,
+            attrs='schemaVersion=""',
+        )
+    )
+
+    assert empty.get("title") == ""
+    assert empty.get("schemaVersion") == ""
+
+
 def test_svrl_reports_phase_only_when_a_phase_identifier_was_selected() -> None:
     phase_body = _RICH_BODY.replace(
         '<s:pattern id="p">',

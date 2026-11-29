@@ -325,6 +325,8 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
         "query_binding": "xslt",
         "xslt_version": "1.0",
         "default_phase": None,
+        "title": None,
+        "schema_version": None,
         "namespaces": [{"prefix": "e", "uri": "urn:example"}],
     }
     assert payload["document"] == {
@@ -396,6 +398,51 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
     for marker in ("XdmNode", "MessagePart(", "SchematronOutcome(", "PropertyMessage("):
         assert marker not in encoded
     assert report.to_json() == encoded
+
+
+def test_json_schema_metadata_distinguishes_absent_and_empty_values() -> None:
+    present = json.loads(
+        _report(
+            b"<root/>",
+            """
+            <s:title>Payment Rules</s:title>
+            <s:pattern id="p">
+              <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+            </s:pattern>
+            """,
+            attrs='schemaVersion="2.1"',
+        ).to_json()
+    )["schema"]
+    assert present["title"] == "Payment Rules"
+    assert present["schema_version"] == "2.1"
+
+    absent = json.loads(
+        _report(
+            b"<root/>",
+            """
+            <s:pattern id="p">
+              <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+            </s:pattern>
+            """,
+        ).to_json()
+    )["schema"]
+    assert absent["title"] is None
+    assert absent["schema_version"] is None
+
+    empty = json.loads(
+        _report(
+            b"<root/>",
+            """
+            <s:title/>
+            <s:pattern id="p">
+              <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+            </s:pattern>
+            """,
+            attrs='schemaVersion=""',
+        ).to_json()
+    )["schema"]
+    assert empty["title"] == ""
+    assert empty["schema_version"] == ""
 
 
 def test_json_records_the_selector_and_a_valid_instance() -> None:

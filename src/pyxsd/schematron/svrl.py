@@ -207,6 +207,8 @@ def serialize_json(report: SchematronReport) -> str:
             "query_binding": report.schema.query_binding,
             "xslt_version": report.schema.xslt_version,
             "default_phase": report.schema.default_phase,
+            "title": report.schema.title,
+            "schema_version": report.schema.schema_version,
             "namespaces": [
                 {"prefix": prefix, "uri": uri}
                 for prefix, uri in sorted(report.schema.namespaces.items())
@@ -259,6 +261,8 @@ def serialize_svrl(report: SchematronReport) -> str:
     lines = ['<?xml version="1.0" encoding="UTF-8"?>']
     root_attributes = "".join(f' xmlns:{prefix}="{_attribute(uri)}"' for prefix, uri in bindings)
     root_attributes += _attributes(
+        ("title", report.schema.title),
+        ("schemaVersion", report.schema.schema_version),
         ("phase", _selected_phase(report.phase)),
     )
     lines.append(f"<{_SVRL_PREFIX}:schematron-output{root_attributes}>")

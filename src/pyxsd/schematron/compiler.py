@@ -647,6 +647,13 @@ class _Compiler:
 
     # -- compiled model -------------------------------------------------------
 
+    def _schema_title(self) -> str | None:
+        """Return the first schema-level title's effective string value."""
+        for child in self._root.children:
+            if _name(child) == TITLE_NAME:
+                return child.element.string_value
+        return None
+
     def _build_schema(self) -> CompiledSchema:
         """Compile every definition in lexical schema order."""
         diagnostics = self._compile_diagnostics()
@@ -677,6 +684,8 @@ class _Compiler:
             query_binding=self._binding,
             xslt_version=self._version,
             default_phase=self._root.attribute("defaultPhase"),
+            title=self._schema_title(),
+            schema_version=self._root.attribute("schemaVersion"),
             phases=phases,
             patterns=tuple(patterns),
             root_lets=tuple(root_lets),

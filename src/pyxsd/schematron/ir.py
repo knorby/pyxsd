@@ -417,15 +417,21 @@ class CompiledSchema:
     ``query_binding`` is the effective binding name in lower case (``xslt``
     when the schema omits one) and ``xslt_version`` is the host's selected
     language profile.  ``default_phase`` is the authored ``defaultPhase`` or
-    ``None``.  ``root_lets`` are schema-level variables; pattern-level
-    variables remain on their patterns.  A validator evaluates root lets,
-    then the selected phase's lets, then every pattern's lets in lexical
-    order, before matching rules.
+    ``None``.  ``title`` is the first schema-level ``sch:title`` string value,
+    including an explicitly empty value, or ``None`` when the schema has no
+    title.  ``schema_version`` is the authored ``schemaVersion`` attribute,
+    including an explicitly empty value, or ``None`` when it is absent.
+    ``root_lets`` are schema-level variables; pattern-level variables remain
+    on their patterns.  A validator evaluates root lets, then the selected
+    phase's lets, then every pattern's lets in lexical order, before matching
+    rules.
     """
 
     query_binding: str
     xslt_version: LanguageVersion
     default_phase: str | None
+    title: str | None
+    schema_version: str | None
     phases: Mapping[str, CompiledPhase]
     patterns: tuple[CompiledPattern, ...]
     root_lets: tuple[CompiledLet, ...]

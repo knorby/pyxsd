@@ -1582,6 +1582,8 @@ def test_compiled_definitions_are_immutable() -> None:
         "query_binding",
         "xslt_version",
         "default_phase",
+        "title",
+        "schema_version",
         "phases",
         "patterns",
         "root_lets",
@@ -1779,6 +1781,36 @@ def test_top_level_title_and_paragraph_ids_are_validated() -> None:
     compiled = _compile(body)
 
     assert len(compiled.patterns) == 1
+
+
+def test_schema_metadata_is_retained_without_changing_pattern_provenance() -> None:
+    body = (
+        """
+      <s:title>Payment Rules</s:title>
+    """
+        + BASIC
+    )
+    attrs = 'schemaVersion="2.1"'
+    expanded = _expand(body, attrs=attrs)
+    expected = _element(expanded.root, PATTERN_NAME).origin
+
+    compiled = compile_expanded(expanded)
+
+    assert compiled.title == "Payment Rules"
+    assert compiled.schema_version == "2.1"
+    assert compiled.patterns[0].origin == expected
+
+
+def test_schema_metadata_absent_and_empty_values_are_distinct() -> None:
+    absent = _compile(BASIC)
+
+    assert absent.title is None
+    assert absent.schema_version is None
+
+    empty = _compile("<s:title/>" + BASIC, attrs='schemaVersion=""')
+
+    assert empty.title == ""
+    assert empty.schema_version == ""
 
 
 def test_pattern_and_rule_titles_and_paragraphs_are_accepted() -> None:
