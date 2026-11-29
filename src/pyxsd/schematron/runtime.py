@@ -18,10 +18,20 @@ different patterns fire independently at the same node.
 
 A false assertion emits a ``failed_assert`` outcome and a true report emits a
 ``successful_report`` outcome.  Successful reports never invalidate an
-instance.  A dynamic evaluation error aborts validation as a
-:class:`~pyxsd.schematron.errors.SchematronEvaluationError` with the producing
-schema occurrence, the instance occurrence, and the original error and code
-preserved; no report is returned.
+instance.  Each outcome retains its evaluated message, subjects, diagnostics,
+properties, flag tokens, and link metadata; message and subject expressions
+run through the same session, focus, and rule variables as the check.
+
+A pattern with ``@documents`` evaluates that query once at the original
+instance root, loads each allowed subordinate document through the session's
+resource registry, and runs that pattern independently over the original
+instance and every subordinate document.  Active patterns, fired rules, and
+outcomes retain the identity of the document they describe.
+
+A dynamic evaluation error, an unusable subject or document value, and a
+denied subordinate document abort validation as an operational error with the
+producing schema occurrence and the original failure preserved; no report is
+returned.
 """
 
 from __future__ import annotations
@@ -30,7 +40,7 @@ from collections.abc import Iterator
 from typing import NoReturn, cast
 
 from pyxsd.locations import IssueLocation
-from pyxsd.resource_policy import ResourcePolicy
+from pyxsd.resource_policy import ResourcePolicy, ResourcePolicyError
 from pyxsd.schematron.errors import SchematronEvaluationError
 from pyxsd.schematron.ir import (
     CompiledCheck,
@@ -40,6 +50,12 @@ from pyxsd.schematron.ir import (
     CompiledSchema,
 )
 from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronValidationLimits
+from pyxsd.schematron.messages import (
+    MessageExpansionError,
+    evaluate_message,
+    resolve_diagnostics,
+    resolve_properties,
+)
 from pyxsd.schematron.model import (
     ActivePattern,
     FiredRule,
@@ -81,6 +97,11 @@ def validate_xdm(
     when no such phase exists.  A selected phase contributes its own variables;
     ``#ALL`` and an unrestricted default contribute none.
 
+    A pattern's ``documents`` query is evaluated at the original instance
+    document root, with the pattern's variables, and every relative reference
+    resolves against that document's base URI.  The pattern is then executed
+    over the original instance and each distinct subordinate document.
+
     ``resource_policy`` authorizes documents this validation loads.
     ``limits.max_outcomes`` bounds retained outcomes as they are produced, and
     ``limits.execution`` bounds the expression host's work.  An exhausted
@@ -117,51 +138,62 @@ def validate_xdm(
         wanted = set(selected_patterns)
         active = tuple(pattern for pattern in schema.patterns if pattern.id in wanted)
     document_uri = primary.document_uri
-    active_patterns = tuple(
-        ActivePattern(pattern_id=pattern.id, origin=pattern.origin, document_uri=document_uri)
+
+    # Load every subordinate document before producing outcomes, so a denied
+    # or unusable reference can never leave an earlier outcome as a verdict.
+    documents_by_pattern = tuple(
+        (pattern, _subordinate_documents(session, pattern, primary, variables))
         for pattern in active
     )
+    active_patterns_list: list[ActivePattern] = []
+    for pattern, documents in documents_by_pattern:
+        active_patterns_list.append(
+            ActivePattern(
+                pattern_id=pattern.id,
+                origin=pattern.origin,
+                document_uri=document_uri,
+            )
+        )
+        for document in documents:
+            active_patterns_list.append(
+                ActivePattern(
+                    pattern_id=pattern.id,
+                    origin=pattern.origin,
+                    document_uri=document.document_uri,
+                )
+            )
+    active_patterns = tuple(active_patterns_list)
 
     fired_rules: list[FiredRule] = []
     outcomes: list[SchematronOutcome] = []
     for candidate in _candidates(instance):
         for pattern in active:
-            rule = _matching_rule(session, pattern, candidate, variables)
-            if rule is None:
-                continue
-            fired_rules.append(
-                FiredRule(
-                    pattern_id=pattern.id,
-                    rule_id=rule.id,
-                    context=candidate,
-                    origin=rule.origin,
-                    document_uri=document_uri,
-                )
-            )
-            rule_variables = dict(variables)
-            _evaluate_lets(
+            _scan_candidate(
                 schema,
                 session,
-                rule.lets,
+                pattern,
                 candidate,
-                rule_variables,
-                pattern=pattern,
-                rule=rule,
+                variables,
+                document_uri,
+                counter,
+                fired_rules,
+                outcomes,
             )
-            for check in rule.checks:
-                outcome = _check_outcome(
+
+    for pattern, documents in documents_by_pattern:
+        for document in documents:
+            for candidate in _candidates(document):
+                _scan_candidate(
+                    schema,
                     session,
-                    check,
-                    candidate,
-                    rule_variables,
                     pattern,
-                    rule,
-                    document_uri,
+                    candidate,
+                    variables,
+                    document.document_uri,
+                    counter,
+                    fired_rules,
+                    outcomes,
                 )
-                if outcome is None:
-                    continue
-                counter.consume("max_outcomes")
-                outcomes.append(outcome)
 
     return SchematronReport(
         schema=schema,
@@ -253,6 +285,57 @@ def _candidates(node: XdmNode) -> Iterator[XdmNode]:
         yield from _candidates(child)
 
 
+def _subordinate_documents(
+    session: XsltExpressionSession,
+    pattern: CompiledPattern,
+    original: XdmDocument,
+    variables: dict[str, XdmSequence],
+) -> tuple[XdmDocument, ...]:
+    """Load the distinct subordinate documents of one pattern.
+
+    The query runs at the original instance document root.  Relative
+    references resolve against that document's base URI, and the original
+    document is never treated as its own subordinate.
+    """
+    expression = pattern.documents
+    if expression is None:
+        return ()
+    try:
+        references = session.evaluate(expression, context=original, variables=variables)
+    except XsltError as error:
+        _raise_evaluation("documents", original, error, origin=pattern.origin, pattern=pattern)
+    documents: list[XdmDocument] = []
+    seen: set[int] = set()
+    for item in references:
+        uri = getattr(item, "string_value", None)
+        if not isinstance(uri, str):
+            _raise_operation(
+                "documents",
+                original,
+                None,
+                origin=pattern.origin,
+                pattern=pattern,
+                detail="a documents value must be an IRI",
+            )
+        try:
+            document = session.load_document(uri, base_uri=original.base_uri)
+        except XsltError as error:
+            _raise_evaluation("documents", original, error, origin=pattern.origin, pattern=pattern)
+        except ResourcePolicyError as error:
+            _raise_operation(
+                "documents",
+                original,
+                error,
+                origin=pattern.origin,
+                pattern=pattern,
+            )
+        if document is original or id(document) in seen:
+            continue
+        seen.add(id(document))
+        documents.append(document)
+    return tuple(documents)
+
+
 def _matching_rule(
     session: XsltExpressionSession,
     pattern: CompiledPattern,
@@ -284,7 +367,59 @@ def _matching_rule(
     return None
 
 
+def _scan_candidate(
+    schema: CompiledSchema,
+    session: XsltExpressionSession,
+    pattern: CompiledPattern,
+    candidate: XdmNode,
+    variables: dict[str, XdmSequence],
+    document_uri: str | None,
+    counter: SchematronBudgetCounter,
+    fired_rules: list[FiredRule],
+    outcomes: list[SchematronOutcome],
+) -> None:
+    """Fire *pattern*'s first matching rule at *candidate* and record outcomes."""
+    rule = _matching_rule(session, pattern, candidate, variables)
+    if rule is None:
+        return
+    fired_rules.append(
+        FiredRule(
+            pattern_id=pattern.id,
+            rule_id=rule.id,
+            context=candidate,
+            origin=rule.origin,
+            document_uri=document_uri,
+        )
+    )
+    rule_variables = dict(variables)
+    _evaluate_lets(
+        schema,
+        session,
+        rule.lets,
+        candidate,
+        rule_variables,
+        pattern=pattern,
+        rule=rule,
+    )
+    for check in rule.checks:
+        outcome = _check_outcome(
+            schema,
+            session,
+            check,
+            candidate,
+            rule_variables,
+            pattern,
+            rule,
+            document_uri,
+        )
+        if outcome is None:
+            continue
+        counter.consume("max_outcomes")
+        outcomes.append(outcome)
+
+
 def _check_outcome(
+    schema: CompiledSchema,
     session: XsltExpressionSession,
     check: CompiledCheck,
     context: XdmNode,
@@ -308,6 +443,41 @@ def _check_outcome(
         if not holds:
             return None
         kind = "successful_report"
+
+    subjects = _subjects(session, check, rule, context, variables, pattern)
+    try:
+        message = evaluate_message(
+            check.message,
+            session=session,
+            context=context,
+            variables=variables,
+            version=schema.xslt_version,
+        )
+    except MessageExpansionError as error:
+        _raise_message_error("message", context, error, pattern, rule, check)
+    try:
+        diagnostics = resolve_diagnostics(
+            schema,
+            check.diagnostic_ids,
+            session=session,
+            context=context,
+            variables=variables,
+        )
+    except MessageExpansionError as error:
+        _raise_message_error("diagnostic", context, error, pattern, rule, check)
+    try:
+        properties = resolve_properties(
+            schema,
+            check.property_ids,
+            session=session,
+            context=context,
+            variables=variables,
+        )
+    except MessageExpansionError as error:
+        _raise_message_error("property", context, error, pattern, rule, check)
+
+    flag = check.flag if check.flag is not None else rule.flag
+    role = check.role if check.role is not None else rule.role
     return SchematronOutcome(
         kind=kind,
         test=check.test.source,
@@ -317,6 +487,87 @@ def _check_outcome(
         check_id=check.id,
         origin=check.origin,
         document_uri=document_uri,
+        message=message,
+        subjects=subjects,
+        diagnostics=diagnostics,
+        properties=properties,
+        flags=() if flag is None else tuple(flag.split()),
+        language=check.language,
+        role=role,
+        see=check.see,
+        fpi=check.fpi,
+        icon=check.icon,
+    )
+
+
+def _subjects(
+    session: XsltExpressionSession,
+    check: CompiledCheck,
+    rule: CompiledRule,
+    context: XdmNode,
+    variables: dict[str, XdmSequence],
+    pattern: CompiledPattern,
+) -> tuple[XdmNode, ...]:
+    """Evaluate a check's or rule's subject to XDM nodes.
+
+    No subject means the rule context.  An explicit empty selection stays
+    empty.  An atomic item is not a node and is an operational error, never a
+    silently discarded value.
+    """
+    subject = check.subject
+    origin = check.origin
+    if subject is None:
+        subject = rule.subject
+        origin = rule.origin
+    if subject is None:
+        return (context,)
+    try:
+        sequence = session.evaluate(subject, context=context, variables=variables)
+    except XsltError as error:
+        _raise_evaluation(
+            "subject",
+            context,
+            error,
+            origin=origin,
+            pattern=pattern,
+            rule=rule,
+            check=check,
+        )
+    subjects: list[XdmNode] = []
+    for item in sequence:
+        if not isinstance(item, XdmNode):
+            _raise_operation(
+                "subject",
+                context,
+                None,
+                origin=origin,
+                pattern=pattern,
+                rule=rule,
+                check=check,
+                detail="a subject must select nodes",
+            )
+        subjects.append(item)
+    return tuple(subjects)
+
+
+def _raise_message_error(
+    stage: str,
+    context: XdmNode,
+    error: MessageExpansionError,
+    pattern: CompiledPattern,
+    rule: CompiledRule,
+    check: CompiledCheck,
+) -> NoReturn:
+    """Raise one message-stage operational error with its part's provenance."""
+    _raise_operation(
+        stage,
+        context,
+        error.cause,
+        origin=error.origin if error.origin is not None else check.origin,
+        pattern=pattern,
+        rule=rule,
+        check=check,
+        detail=str(error),
     )
 
 
@@ -330,14 +581,38 @@ def _raise_evaluation(
     rule: CompiledRule | None = None,
     check: CompiledCheck | None = None,
 ) -> NoReturn:
+    """Raise one evaluation error with full provenance."""
+    _raise_operation(
+        stage,
+        context,
+        error,
+        origin=origin,
+        pattern=pattern,
+        rule=rule,
+        check=check,
+    )
+
+
+def _raise_operation(
+    stage: str,
+    context: XdmNode,
+    error: BaseException | None,
+    *,
+    origin: IssueLocation | None,
+    pattern: CompiledPattern | None = None,
+    rule: CompiledRule | None = None,
+    check: CompiledCheck | None = None,
+    detail: str | None = None,
+) -> NoReturn:
     """Raise one operational validation error with full provenance."""
     pattern_id = None if pattern is None else pattern.id
     rule_id = None if rule is None else rule.id
     check_id = None if check is None else check.id
     location = context.source_location()
+    reason = detail if detail is not None else ("" if error is None else str(error))
     message = (
-        f"dynamic error during {stage} for pattern {pattern_id!r}, "
-        f"rule {rule_id!r}, check {check_id!r} at {_describe_location(location)}: {error}"
+        f"operational error during {stage} for pattern {pattern_id!r}, "
+        f"rule {rule_id!r}, check {check_id!r} at {_describe_location(location)}: {reason}"
     )
     raise SchematronEvaluationError(
         message,
@@ -346,7 +621,7 @@ def _raise_evaluation(
         pattern_id=pattern_id,
         rule_id=rule_id,
         check_id=check_id,
-        code=error.code,
+        code=error.code if isinstance(error, XsltError) else None,
         cause=error,
         stage=stage,
     ) from error

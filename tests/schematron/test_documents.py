@@ -1,0 +1,295 @@
+"""Subordinate-document execution for ``pattern/@documents``.
+
+The documents expression is evaluated at the original instance root.  Every
+allowed subordinate document is loaded once through the validation session's
+resource registry and the pattern is executed independently over the original
+instance and each subordinate document.  Active patterns, fired rules, and
+outcomes retain the document identity they came from, and a denied document or
+failed expression aborts validation instead of returning earlier outcomes.
+"""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+
+from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.schematron.compiler import compile_expanded
+from pyxsd.schematron.errors import SchematronEvaluationError
+from pyxsd.schematron.expand import expand_abstract
+from pyxsd.schematron.ir import SCHEMATRON_NS, CompiledSchema
+from pyxsd.schematron.resources import load_schema_source
+from pyxsd.schematron.runtime import validate_xdm
+from pyxsd.xdm.nodes import XdmDocument
+
+NS = SCHEMATRON_NS
+
+
+def _document(body: str, *, attrs: str = "") -> str:
+    return f'<s:schema xmlns:s="{NS}" {attrs}>{body}</s:schema>'
+
+
+def _compile(body: str, *, attrs: str = "") -> CompiledSchema:
+    source = load_schema_source(io.StringIO(_document(body, attrs=attrs)))
+    return compile_expanded(expand_abstract(source))
+
+
+def _write(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+_PATTERN = """
+<s:pattern id="p" documents="{documents}">
+  <s:let name="rootname" value="/root/@name"/>
+  <s:rule id="r" context="//item">
+    <s:let name="here" value="string(.)"/>
+    <s:assert id="a" test=". = $rootname" subject="."><s:value-of select="$here"/> in <s:value-of select="$rootname"/></s:assert>
+  </s:rule>
+</s:pattern>
+<s:pattern id="other">
+  <s:rule id="o" context="//item">
+    <s:report id="rep" test="true()">other</s:report>
+  </s:rule>
+</s:pattern>
+"""
+
+
+def test_documents_runs_the_pattern_on_original_and_subordinate_documents(
+    tmp_path: Path,
+) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item>main</item></root>')
+    sub = _write(tmp_path / "sub.xml", '<root name="sub"><item>sub</item></root>')
+    instance = XdmDocument.parse(main)
+    report = validate_xdm(
+        _compile(_PATTERN.format(documents="'sub.xml'"), attrs='queryBinding="xslt2"'),
+        instance,
+    )
+
+    sub_document = report.fired_rules[2].context.document
+    sub_uri = sub_document.document_uri
+    assert sub_uri == sub.resolve().as_uri()
+
+    assert [pattern.pattern_id for pattern in report.active_patterns] == ["p", "p", "other"]
+    assert [pattern.document_uri for pattern in report.active_patterns] == [
+        instance.document_uri,
+        sub_uri,
+        instance.document_uri,
+    ]
+
+    assert [(rule.pattern_id, rule.document_uri) for rule in report.fired_rules] == [
+        ("p", instance.document_uri),
+        ("other", instance.document_uri),
+        ("p", sub_uri),
+    ]
+    assert report.fired_rules[2].context is sub_document.children[0].children[0]
+
+    successful, failed = report.outcomes
+    assert successful.kind == "successful_report"
+    assert successful.document_uri == instance.document_uri
+    assert successful.context is instance.children[0].children[0]
+
+    assert failed.kind == "failed_assert"
+    assert failed.document_uri == sub_uri
+    assert failed.context is sub_document.children[0].children[0]
+    assert failed.subjects == (failed.context,)
+    assert failed.message.text == "sub in main"
+
+
+def test_documents_skips_the_original_and_duplicate_subordinates(tmp_path: Path) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    _write(tmp_path / "sub.xml", '<root name="sub"><item/></root>')
+    instance = XdmDocument.parse(main)
+    report = validate_xdm(
+        _compile(
+            """
+            <s:pattern id="p" documents="('main.xml', 'sub.xml', 'sub.xml')">
+              <s:rule id="r" context="item">
+                <s:assert test="false()"/>
+              </s:rule>
+            </s:pattern>
+            """,
+            attrs='queryBinding="xslt2"',
+        ),
+        instance,
+    )
+
+    assert [pattern.document_uri for pattern in report.active_patterns] == [
+        instance.document_uri,
+        report.outcomes[1].document_uri,
+    ]
+    assert len(report.fired_rules) == 2
+    assert len(report.outcomes) == 2
+
+
+def test_documents_can_select_several_subordinate_documents(tmp_path: Path) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    first = _write(tmp_path / "first.xml", '<root name="first"><item/></root>')
+    second = _write(tmp_path / "second.xml", '<root name="second"><item/></root>')
+    instance = XdmDocument.parse(main)
+    report = validate_xdm(
+        _compile(
+            """
+            <s:pattern id="p" documents="('first.xml', 'second.xml')">
+              <s:rule id="r" context="item">
+                <s:report test="true()">found</s:report>
+              </s:rule>
+            </s:pattern>
+            """,
+            attrs='queryBinding="xslt2"',
+        ),
+        instance,
+    )
+
+    uris = [pattern.document_uri for pattern in report.active_patterns]
+    assert uris == [
+        instance.document_uri,
+        first.resolve().as_uri(),
+        second.resolve().as_uri(),
+    ]
+    assert [rule.document_uri for rule in report.fired_rules] == uris
+    assert [outcome.document_uri for outcome in report.outcomes] == uris
+    assert len(report.outcomes) == 3
+
+
+def test_empty_documents_keeps_only_the_original(tmp_path: Path) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    instance = XdmDocument.parse(main)
+    report = validate_xdm(
+        _compile(
+            """
+            <s:pattern id="p" documents="()">
+              <s:rule id="r" context="item">
+                <s:report test="true()">found</s:report>
+              </s:rule>
+            </s:pattern>
+            """,
+            attrs='queryBinding="xslt2"',
+        ),
+        instance,
+    )
+
+    assert [pattern.document_uri for pattern in report.active_patterns] == [instance.document_uri]
+    assert len(report.outcomes) == 1
+
+
+def test_documents_expression_error_is_an_operational_error(tmp_path: Path) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    instance = XdmDocument.parse(main)
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="1 div 0">
+          <s:rule context="item">
+            <s:report test="true()">found</s:report>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "documents"
+    assert error.code == "FOAR0001"
+    assert error.pattern_id == "p"
+    assert error.rule_id is None
+    assert error.check_id is None
+    assert error.location is None
+    assert error.schema_location is not None
+    assert isinstance(error.__cause__, Exception)
+
+
+def test_missing_subordinate_document_is_an_operational_error(tmp_path: Path) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    instance = XdmDocument.parse(main)
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="'missing.xml'">
+          <s:rule context="item">
+            <s:report test="true()">found</s:report>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "documents"
+    assert error.code == "FODC0002"
+    assert error.pattern_id == "p"
+    assert error.schema_location is not None
+
+
+class _DenyPolicy:
+    """Refuse every subordinate read and record the attempted purpose."""
+
+    def __init__(self) -> None:
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source: str, *, base: str | None, purpose: str):
+        self.reads.append((source, base, purpose))
+        raise ResourcePolicyError(f"the subordinate document {source!r} is denied")
+
+    def parse(self, data, context):  # pragma: no cover - never reached
+        raise AssertionError("a denied document is never parsed")
+
+
+def test_denied_subordinate_document_is_an_operational_error(tmp_path: Path) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    _write(tmp_path / "sub.xml", '<root name="sub"><item/></root>')
+    instance = XdmDocument.parse(main)
+    policy = _DenyPolicy()
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="'sub.xml'">
+          <s:rule context="item">
+            <s:report test="true()">found</s:report>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance, resource_policy=policy)
+
+    error = caught.value
+    assert error.stage == "documents"
+    assert error.code is None
+    assert error.pattern_id == "p"
+    assert error.schema_location is not None
+    assert isinstance(error.__cause__, ResourcePolicyError)
+    assert policy.reads
+
+
+def test_documents_item_without_a_string_value_is_an_operational_error(
+    tmp_path: Path,
+) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    instance = XdmDocument.parse(main)
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="map{}">
+          <s:rule context="item">
+            <s:report test="true()">found</s:report>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "documents"
+    assert error.code is None
+    assert error.pattern_id == "p"
+    assert error.schema_location is not None

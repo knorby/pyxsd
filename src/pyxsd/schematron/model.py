@@ -7,10 +7,9 @@ rule, and check order.  Active patterns and fired rules are retained even when
 they produce no outcome, because a report describes what the schema did, not
 only what failed.
 
-The message classes are data containers.  Task 7 only records the compiled
-definition of a failed assertion or successful report; evaluating message,
-diagnostic, and property content into these parts belongs to the later message
-stage.
+The message classes are data containers.  The message stage fills them from a
+check's compiled message, its diagnostics, and its properties; serializers read
+the parts and their flattened text without reparsing anything.
 """
 
 from __future__ import annotations
@@ -24,9 +23,11 @@ from pyxsd.xdm.nodes import XdmNode
 
 __all__ = [
     "ActivePattern",
+    "DiagnosticMessage",
     "FiredRule",
     "MessagePart",
     "OutcomeKind",
+    "PropertyMessage",
     "SchematronMessage",
     "SchematronOutcome",
     "SchematronReport",
@@ -59,6 +60,46 @@ class SchematronMessage:
     """One check, diagnostic, or property message as native structured parts."""
 
     parts: tuple[MessagePart, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "parts", tuple(self.parts))
+
+    @property
+    def text(self) -> str:
+        """The flattened string value of every part, in authored order."""
+        return "".join(part.text for part in self.parts)
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticMessage:
+    """One reusable diagnostic resolved for an outcome.
+
+    ``id`` is the authored diagnostic identifier and ``message`` its evaluated
+    parts.  ``origin`` is the diagnostic's schema occurrence; ``language`` and
+    ``role`` are the diagnostic's own metadata, never the referencing check's.
+    """
+
+    id: str
+    message: SchematronMessage
+    origin: IssueLocation | None
+    language: str | None
+    role: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyMessage:
+    """One reusable property resolved for an outcome.
+
+    A property carries a ``scheme`` in addition to the diagnostic metadata, and
+    its message may name the context node.
+    """
+
+    id: str
+    message: SchematronMessage
+    origin: IssueLocation | None
+    language: str | None
+    role: str | None
+    scheme: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,10 +139,19 @@ class SchematronOutcome:
 
     ``kind`` distinguishes an ``assert`` whose effective boolean value was
     false from a ``report`` whose effective boolean value was true.  ``test``
-    is the compiled test's source text, ``context`` the rule's matched node,
-    and the identifiers name the producing pattern, rule, and check.  ``origin``
-    is the check's schema occurrence and ``document_uri`` the instance
-    document's URI.  ``message`` is filled by the later message stage.
+    is the compiled test's source text and ``context`` the rule's matched node.
+    ``subjects`` holds the subject nodes in selection order: the rule context
+    when neither the check nor the rule declares a subject, an empty tuple for
+    an explicitly empty selection, and every selected node otherwise.
+    ``primary_subject`` is the first selected subject, or the rule context when
+    the selection is empty; serializers use it for the generic location without
+    dropping the remaining subjects.
+
+    ``message`` is the check's evaluated message, and ``diagnostics`` and
+    ``properties`` are its referenced reusable messages in authored reference
+    order.  ``flags`` is the check's flag token list, inherited from the rule
+    when the check declares none.  ``language``, ``role``, ``see``, ``fpi``,
+    and ``icon`` are retained verbatim; no severity is inferred from a flag.
     """
 
     kind: OutcomeKind
@@ -113,6 +163,26 @@ class SchematronOutcome:
     origin: IssueLocation | None
     document_uri: str | None
     message: SchematronMessage | None = None
+    subjects: tuple[XdmNode, ...] = ()
+    diagnostics: tuple[DiagnosticMessage, ...] = ()
+    properties: tuple[PropertyMessage, ...] = ()
+    flags: tuple[str, ...] = ()
+    language: str | None = None
+    role: str | None = None
+    see: str | None = None
+    fpi: str | None = None
+    icon: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "subjects", tuple(self.subjects))
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        object.__setattr__(self, "properties", tuple(self.properties))
+        object.__setattr__(self, "flags", tuple(self.flags))
+
+    @property
+    def primary_subject(self) -> XdmNode:
+        """The first subject, or the rule context when none was selected."""
+        return self.subjects[0] if self.subjects else self.context
 
 
 @dataclass(frozen=True, slots=True)
