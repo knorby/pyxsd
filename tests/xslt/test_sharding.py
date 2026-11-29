@@ -9,9 +9,16 @@ from tests.xslt.ci_contract_support import REPO_ROOT
 from tests.xslt.selection import select_cases, shard_cases
 from tests.xslt.suite import SUITE_PROFILES
 
+CORPUS = REPO_ROOT / "tests" / "xslt" / "corpus" / "catalog.xml"
+requires_corpus = pytest.mark.skipif(
+    not CORPUS.is_file(),
+    reason="initialize the pinned XSLT corpus submodule",
+)
 
+
+@requires_corpus
 def test_two_shards_are_disjoint_complete_and_stable() -> None:
-    catalog = load_catalog(REPO_ROOT / "tests" / "xslt" / "corpus" / "catalog.xml")
+    catalog = load_catalog(CORPUS)
     for profile in SUITE_PROFILES.values():
         selected = select_cases(catalog, profile.feature_profile)
         first = shard_cases(selected, "1/2")
@@ -24,8 +31,9 @@ def test_two_shards_are_disjoint_complete_and_stable() -> None:
         assert shard_cases(selected, "1/2") == first
 
 
+@requires_corpus
 def test_default_shard_runs_every_case() -> None:
-    catalog = load_catalog(REPO_ROOT / "tests" / "xslt" / "corpus" / "catalog.xml")
+    catalog = load_catalog(CORPUS)
     selected = select_cases(catalog, SUITE_PROFILES["xslt10"].feature_profile)
     assert shard_cases(selected, None) == selected
 
