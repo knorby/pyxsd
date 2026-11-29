@@ -74,6 +74,7 @@ jobs:
           PYXSD_XSLT_TIMEOUT: "5"
           PYXSD_XSLT_JOBS: "1"
           PYXSD_XSLT_SHARD: "${{ matrix.shard }}/4"
+          PYXSD_XSLT_TRACE_SLOW: "1"
 
       - name: Upload the XSLT 3.0 report
         if: always()
