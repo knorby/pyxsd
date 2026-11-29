@@ -1,0 +1,430 @@
+"""Abstract-rule and abstract-pattern expansion over the resolved source model.
+
+Expansion consumes one resource-closed :class:`~pyxsd.schematron.ir.SourceSchema`
+and returns another whose active content no longer contains abstract pattern or
+rule definitions, ``is-a`` instances, or internal ``extends`` placeholders.
+Only immutable :class:`~pyxsd.schematron.ir.SourceElement` wrappers are
+rewritten: the admitted XDM tree is never mutated, no XML is reparsed, and the
+resolved resource tuple is forwarded unchanged.
+
+Parameters are lexical.  A ``param`` supplies the replacement for ``$name``
+occurrences in the query attributes defined by ISO/IEC 19757-3:2016: pattern
+``documents``, rule ``context``, assert/report ``test``, let ``value``,
+value-of ``select``, and name ``path``.  Text content is not a query attribute
+and is left alone.  One left-to-right pass replaces whole parameter names, so
+``$p`` never alters ``$p2`` or a qualified ``$p:local`` reference, and a
+replacement value is not scanned again.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+from typing import cast
+
+from pyxsd.schematron.errors import SchematronCompileError
+from pyxsd.schematron.ir import (
+    ASSERT_NAME,
+    EXTENDS_NAME,
+    LET_NAME,
+    NAME_NAME,
+    PARAM_NAME,
+    PATTERN_NAME,
+    REPORT_NAME,
+    RULE_NAME,
+    VALUE_OF_NAME,
+    SourceElement,
+    SourceSchema,
+)
+from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits
+
+__all__ = ["expand_abstract"]
+
+#: A lexical XML name.  Hyphens, dots, and underscores continue a name.
+_NCNAME = r"(?:[^\W\d]|_)[\w.\-]*"
+
+#: One variable reference: an NCName, optionally qualified by a prefix.
+_PARAMETER_REFERENCE = re.compile(rf"\$(?P<name>{_NCNAME}(?::{_NCNAME})?)")
+
+#: A complete parameter name, which is an NCName and never qualified.
+_PARAMETER_NAME = re.compile(_NCNAME)
+
+#: The attribute values that carry query expressions on each element.
+_QUERY_ATTRIBUTES: dict[str, tuple[str, ...]] = {
+    PATTERN_NAME: ("documents",),
+    RULE_NAME: ("context",),
+    ASSERT_NAME: ("test",),
+    REPORT_NAME: ("test",),
+    LET_NAME: ("value",),
+    VALUE_OF_NAME: ("select",),
+    NAME_NAME: ("path",),
+}
+
+
+def expand_abstract(
+    schema: SourceSchema, *, limits: SchematronCompileLimits | None = None
+) -> SourceSchema:
+    """Expand abstract rules and abstract patterns in *schema*.
+
+    ``schema`` is the resolved source model returned by
+    :func:`~pyxsd.schematron.resources.resolve_resources`; callers that pass an
+    unresolved tree remain responsible for include and external-extends
+    closure.  The result has no abstract ``pattern`` or ``rule`` definitions,
+    no ``pattern/@is-a`` instance, and no internal ``rule/@extends``
+    placeholder.  Abstract-rule children are spliced where the extension
+    appeared, keeping their exact XDM node and source origin, while the
+    concrete rule keeps its own origin.  A concrete pattern is a copy of its
+    abstract definition with the instance ``id`` and ``documents`` taking
+    precedence and parameters substituted in every query attribute.
+
+    ``limits.max_expanded_elements`` counts each element produced by abstract
+    pattern instantiation and each element spliced by an internal extends.
+    Exhausting the budget raises
+    :class:`~pyxsd.schematron.errors.SchematronLimitError`; a missing or
+    non-abstract reference, an unknown or malformed parameter, a duplicate
+    definition or identifier, and a true expansion cycle raise
+    :class:`~pyxsd.schematron.errors.SchematronCompileError` with the
+    responsible occurrence.
+
+    ``resources`` is forwarded unchanged: expansion neither reads nor reparses
+    a source.
+    """
+    return _Expander(limits).expand(schema)
+
+
+class _Expander:
+    """One expansion pass over a resolved schema."""
+
+    def __init__(self, limits: SchematronCompileLimits | None) -> None:
+        self._counter = SchematronBudgetCounter("compile", limits)
+        self._patterns: dict[str, SourceElement] = {}
+        self._rule_indexes: dict[int, dict[str, SourceElement]] = {}
+        self._validated_rules: set[tuple[int, int]] = set()
+
+    def expand(self, schema: SourceSchema) -> SourceSchema:
+        """Index definitions, then expand every schema-level pattern."""
+        self._index_definitions(schema.root)
+        children: list[SourceElement] = []
+        for child in schema.root.children:
+            if _name(child) != PATTERN_NAME:
+                children.append(child)
+                continue
+            expanded = self._expand_pattern(child)
+            if expanded is not None:
+                children.append(expanded)
+        return SourceSchema(
+            root=replace(schema.root, children=tuple(children)),
+            resources=schema.resources,
+        )
+
+    def _index_definitions(self, root: SourceElement) -> None:
+        """Validate pattern and rule identifiers before any expansion."""
+        identifiers: set[str] = set()
+        for child in root.children:
+            if _name(child) != PATTERN_NAME:
+                continue
+            identifier = child.attribute("id")
+            if identifier is not None:
+                if identifier in identifiers:
+                    raise SchematronCompileError(
+                        f"duplicate pattern id {identifier!r}",
+                        location=child.origin,
+                    )
+                identifiers.add(identifier)
+            abstract = _is_abstract(child)
+            is_a = child.attribute("is-a")
+            if abstract and is_a is not None:
+                raise SchematronCompileError(
+                    "an abstract pattern cannot also use is-a",
+                    location=child.origin,
+                )
+            if abstract and not identifier:
+                raise SchematronCompileError(
+                    "an abstract pattern requires a non-empty id",
+                    location=child.origin,
+                )
+            if identifier is not None:
+                self._patterns[identifier] = child
+            index = self._rule_index(child)
+            self._rule_indexes[id(child)] = index
+            for rule in child.children:
+                if _name(rule) == RULE_NAME:
+                    self._validate_extends(rule, index)
+
+    def _rule_index(self, pattern: SourceElement) -> dict[str, SourceElement]:
+        """Index one pattern's rules and reject ambiguous definitions."""
+        index: dict[str, SourceElement] = {}
+        for child in pattern.children:
+            if _name(child) != RULE_NAME:
+                continue
+            identifier = child.attribute("id")
+            if _is_abstract(child) and not identifier:
+                raise SchematronCompileError(
+                    "an abstract rule requires a non-empty id",
+                    location=child.origin,
+                )
+            if identifier is not None:
+                if identifier in index:
+                    raise SchematronCompileError(
+                        f"duplicate rule id {identifier!r}",
+                        location=child.origin,
+                    )
+                index[identifier] = child
+        return index
+
+    def _validate_extends(
+        self,
+        rule: SourceElement,
+        index: dict[str, SourceElement],
+        active: tuple[str, ...] = (),
+    ) -> None:
+        """Validate every internal extends even in an unused definition."""
+        key = (id(index), id(rule))
+        if key in self._validated_rules:
+            return
+        for child in rule.children:
+            if _name(child) != EXTENDS_NAME:
+                continue
+            target_id, target = self._extends_target(child, index, active)
+            self._validate_extends(target, index, (*active, target_id))
+        self._validated_rules.add(key)
+
+    def _extends_target(
+        self,
+        extends: SourceElement,
+        index: dict[str, SourceElement],
+        active: tuple[str, ...],
+    ) -> tuple[str, SourceElement]:
+        """Resolve one internal extends to an abstract rule in this pattern."""
+        target_id = extends.attribute("rule")
+        if not target_id:
+            raise SchematronCompileError(
+                "an internal extends requires a non-empty rule reference",
+                location=extends.origin,
+            )
+        target = index.get(target_id)
+        if target is None:
+            raise SchematronCompileError(
+                f"no abstract rule with id {target_id!r} was found in this pattern",
+                location=extends.origin,
+            )
+        if not _is_abstract(target):
+            raise SchematronCompileError(
+                f"the rule {target_id!r} is not abstract",
+                location=extends.origin,
+            )
+        if target_id in active:
+            raise SchematronCompileError(
+                f"an abstract rule expansion cycle was detected for {target_id!r}",
+                location=extends.origin,
+            )
+        return target_id, target
+
+    def _expand_pattern(self, pattern: SourceElement) -> SourceElement | None:
+        """Return the concrete replacement for *pattern*, or drop a definition."""
+        if _is_abstract(pattern):
+            return None
+        is_a = pattern.attribute("is-a")
+        if is_a is None:
+            return self._expand_concrete_pattern(pattern)
+        if not is_a:
+            raise SchematronCompileError(
+                "a pattern requires a non-empty is-a reference",
+                location=pattern.origin,
+            )
+        definition = self._patterns.get(is_a)
+        if definition is None:
+            raise SchematronCompileError(
+                f"no abstract pattern with id {is_a!r} was found",
+                location=pattern.origin,
+            )
+        if not _is_abstract(definition):
+            raise SchematronCompileError(
+                f"the pattern {is_a!r} is not abstract",
+                location=pattern.origin,
+            )
+        return self._instantiate(pattern, definition)
+
+    def _expand_concrete_pattern(self, pattern: SourceElement) -> SourceElement:
+        """Remove abstract rules and expand extends in a concrete pattern."""
+        index = self._rule_indexes[id(pattern)]
+        children: list[SourceElement] = []
+        for child in pattern.children:
+            if _name(child) != RULE_NAME:
+                children.append(child)
+                continue
+            if _is_abstract(child):
+                continue
+            children.append(self._expand_rule(child, index, {}))
+        return replace(pattern, children=tuple(children))
+
+    def _instantiate(self, pattern: SourceElement, definition: SourceElement) -> SourceElement:
+        """Copy one abstract pattern and substitute the instance parameters."""
+        params = self._parameters(pattern, definition)
+        index = self._rule_indexes[id(definition)]
+        children: list[SourceElement] = []
+        for child in definition.children:
+            if _name(child) == RULE_NAME:
+                if _is_abstract(child):
+                    continue
+                children.append(self._expand_rule(child, index, params, charge=False))
+            else:
+                children.append(_copy_tree(child, params))
+
+        overrides = dict(definition.attribute_overrides)
+        overrides.update(_substituted_attributes(definition, params))
+        overrides.pop("abstract", None)
+        removed = set(definition.removed_attributes)
+        removed.add("abstract")
+        identifier = pattern.attribute("id")
+        if identifier:
+            overrides["id"] = identifier
+            removed.discard("id")
+        else:
+            overrides.pop("id", None)
+            removed.add("id")
+        documents = pattern.attribute("documents")
+        if documents is not None:
+            overrides["documents"] = _substitute(documents, params)
+
+        expanded = replace(
+            definition,
+            children=tuple(children),
+            origin=pattern.origin,
+            attribute_overrides=overrides,
+            removed_attributes=frozenset(removed),
+        )
+        self._counter.consume("max_expanded_elements", _element_count(expanded))
+        return expanded
+
+    def _parameters(self, pattern: SourceElement, definition: SourceElement) -> dict[str, str]:
+        """Validate and collect the instance parameters used by *definition*."""
+        references = _referenced_parameters(definition)
+        values: dict[str, str] = {}
+        wrappers: dict[str, SourceElement] = {}
+        for child in pattern.children:
+            if _name(child) != PARAM_NAME:
+                continue
+            name = child.attribute("name")
+            if not name or _PARAMETER_NAME.fullmatch(name) is None:
+                raise SchematronCompileError(
+                    "a parameter name must be an unqualified non-empty name",
+                    location=child.origin,
+                )
+            if name in values:
+                raise SchematronCompileError(
+                    f"duplicate parameter name {name!r}",
+                    location=child.origin,
+                )
+            value = child.attribute("value")
+            if value is None or not value.strip():
+                raise SchematronCompileError(
+                    f"the parameter {name!r} requires a non-empty value",
+                    location=child.origin,
+                )
+            values[name] = value
+            wrappers[name] = child
+        for name, wrapper in wrappers.items():
+            if name not in references:
+                raise SchematronCompileError(
+                    f"unknown parameter {name!r} for abstract pattern "
+                    f"{definition.attribute('id')!r}",
+                    location=wrapper.origin,
+                )
+        return values
+
+    def _expand_rule(
+        self,
+        rule: SourceElement,
+        index: dict[str, SourceElement],
+        params: dict[str, str],
+        active: tuple[str, ...] = (),
+        *,
+        charge: bool = True,
+    ) -> SourceElement:
+        """Expand one rule's internal extends and substitute its attributes."""
+        children: list[SourceElement] = []
+        spliced = 0
+        for child in rule.children:
+            if _name(child) != EXTENDS_NAME:
+                children.append(_copy_tree(child, params))
+                continue
+            target_id, target = self._extends_target(child, index, active)
+            body = self._expand_rule(
+                target,
+                index,
+                params,
+                (*active, target_id),
+                charge=False,
+            )
+            children.extend(body.children)
+            spliced += sum(_element_count(copied) for copied in body.children)
+        result = replace(
+            rule,
+            children=tuple(children),
+            attribute_overrides=_substituted_attributes(rule, params),
+        )
+        if charge and spliced:
+            self._counter.consume("max_expanded_elements", spliced)
+        return result
+
+
+def _copy_tree(wrapper: SourceElement, params: dict[str, str]) -> SourceElement:
+    """Copy one wrapper tree, substituting query attributes along the way."""
+    return replace(
+        wrapper,
+        children=tuple(_copy_tree(child, params) for child in wrapper.children),
+        attribute_overrides=_substituted_attributes(wrapper, params),
+    )
+
+
+def _substituted_attributes(wrapper: SourceElement, params: dict[str, str]) -> dict[str, str]:
+    """Return the effective attribute overrides for one expanded wrapper."""
+    overrides = dict(wrapper.attribute_overrides)
+    for name in _QUERY_ATTRIBUTES.get(_name(wrapper), ()):
+        value = wrapper.attribute(name)
+        if value is None:
+            continue
+        substituted = _substitute(value, params)
+        if substituted != value:
+            overrides[name] = substituted
+    return overrides
+
+
+def _substitute(text: str, params: dict[str, str]) -> str:
+    """Replace whole ``$name`` occurrences in *text* in one pass."""
+    if not params:
+        return text
+    return _PARAMETER_REFERENCE.sub(
+        lambda match: params.get(match.group("name"), match.group(0)),
+        text,
+    )
+
+
+def _referenced_parameters(definition: SourceElement) -> frozenset[str]:
+    """Return every whole parameter reference in one abstract definition."""
+    names: set[str] = set()
+    stack = [definition]
+    while stack:
+        wrapper = stack.pop()
+        for name in _QUERY_ATTRIBUTES.get(_name(wrapper), ()):
+            value = wrapper.attribute(name)
+            if value is not None:
+                names.update(match.group("name") for match in _PARAMETER_REFERENCE.finditer(value))
+        stack.extend(wrapper.children)
+    return frozenset(names)
+
+
+def _element_count(wrapper: SourceElement) -> int:
+    """Count the elements in one immutable wrapper tree."""
+    return 1 + sum(_element_count(child) for child in wrapper.children)
+
+
+def _is_abstract(wrapper: SourceElement) -> bool:
+    """Whether this wrapper declares itself abstract."""
+    return wrapper.attribute("abstract") == "true"
+
+
+def _name(wrapper: SourceElement) -> str:
+    """The expanded element name of one wrapper."""
+    return cast(str, wrapper.element.name)
