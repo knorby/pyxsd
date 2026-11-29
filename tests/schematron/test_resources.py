@@ -1059,8 +1059,8 @@ def test_external_extends_splices_rule_contents_without_the_rule_wrapper(
     for imported in (imported_let, imported_assert, german_assert):
         assert imported.origin is not None
         assert imported.origin.source == str(shared_path.resolve())
-    assert imported_let.language == "en"
-    assert imported_assert.language == "en"
+    assert imported_let.language == "fr"
+    assert imported_assert.language == "fr"
     assert german_assert.language == "de"
     assert local_assert.language == "en"
     assert local_assert.origin is not None
@@ -1328,16 +1328,70 @@ def test_include_of_a_whole_library_splices_its_definitions(tmp_path: Path) -> N
     for child in resolved.root.children:
         assert child.origin is not None
         assert child.origin.source == str(library_path.resolve())
-        assert child.language == "en"
-        assert all(grandchild.language == "en" for grandchild in child.children)
+        assert child.language is None
+        assert all(grandchild.language is None for grandchild in child.children)
     assert resolved.root.children[1].children[0].attribute("abstract") == "true"
     assert len(resolved.resources) == 2
+
+
+def test_whole_library_language_comes_from_the_library_and_keeps_resets(
+    tmp_path: Path,
+) -> None:
+    library_path = _write_xml(
+        tmp_path / "shared.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}" xml:lang="fr">'
+        "<s:title>Shared</s:title>"
+        '<s:pattern id="inherited"><s:rule context="item">'
+        '<s:assert test="@id">ok</s:assert></s:rule></s:pattern>'
+        '<s:pattern id="reset" xml:lang=""><s:rule context="item">'
+        '<s:assert test="@id">ok</s:assert></s:rule></s:pattern>'
+        "</s:library>",
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="shared.sch"/>', attrs=' xml:lang="en"'),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    title, inherited, reset = resolved.root.children
+    assert title.origin is not None and title.origin.source == str(library_path.resolve())
+    assert title.language == "fr"
+    assert inherited.language == "fr"
+    assert inherited.children[0].language == "fr"
+    assert inherited.children[0].children[0].language == "fr"
+    assert reset.language is None
+    assert reset.children[0].language is None
+    assert reset.children[0].children[0].language is None
+
+
+def test_a_rule_level_extends_uses_the_target_rule_language(tmp_path: Path) -> None:
+    _write_xml(
+        tmp_path / "plain.sch",
+        f'<s:rule xmlns:s="{SCHEMATRON_NS}" id="plain">'
+        '<s:assert test="@plain">plain</s:assert></s:rule>',
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item" xml:lang="en">'
+            '<s:extends href="plain.sch#plain"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    imported = resolved.root.children[0].children[0].children[0]
+    assert imported.language is None
 
 
 def test_nested_library_includes_and_extends_expand_recursively(tmp_path: Path) -> None:
     base_path = _write_xml(
         tmp_path / "base.sch",
-        _schema(_pattern("base", '<s:rule context="b"><s:assert test="@b">b</s:assert></s:rule>')),
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">'
+        + _pattern("base", '<s:rule context="b"><s:assert test="@b">b</s:assert></s:rule>')
+        + "</s:library>",
     )
     inner_path = _write_xml(
         tmp_path / "inner.sch",
@@ -1437,17 +1491,97 @@ def test_top_level_extends_imports_schema_definitions_with_fixup(tmp_path: Path)
     pattern = resolved.root.children[0]
     assert _identifier(pattern) == "base"
     assert pattern.origin is not None and pattern.origin.source == str(base_path.resolve())
-    assert pattern.language == "en"
+    assert pattern.language is None
     rule = pattern.children[0]
-    assert rule.language == "en"
+    assert rule.language is None
     imported = rule.children[0]
     assert imported.origin is not None and imported.origin.source == str(part_path.resolve())
-    assert imported.language == "en"
+    assert imported.language is None
     assert tuple(document.source_name for document in resolved.resources) == (
         str(root_path.resolve()),
         str(base_path.resolve()),
         str(part_path.resolve()),
     )
+
+
+def test_top_level_extends_preserves_the_referenced_schema_language(tmp_path: Path) -> None:
+    base_path = _write_xml(
+        tmp_path / "base.sch",
+        _schema(
+            '<s:pattern id="base"><s:rule context="item">'
+            '<s:assert test="@id">ok</s:assert></s:rule></s:pattern>',
+            attrs=' xml:lang="fr"',
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:extends href="base.sch"/>', attrs=' xml:lang="en"'),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    pattern = resolved.root.children[0]
+    assert pattern.origin is not None and pattern.origin.source == str(base_path.resolve())
+    assert pattern.language == "fr"
+    assert pattern.children[0].language == "fr"
+    assert pattern.children[0].children[0].language == "fr"
+
+
+def test_top_level_extends_accepts_a_schema_or_library_fragment(tmp_path: Path) -> None:
+    library_path = _write_xml(
+        tmp_path / "library.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}" id="lib">'
+        '<s:pattern id="shared"><s:rule context="item">'
+        '<s:assert test="@id">ok</s:assert></s:rule></s:pattern>'
+        "</s:library>",
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:extends href="library.sch#lib"/>'),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("shared",)
+    pattern = resolved.root.children[0]
+    assert pattern.origin is not None and pattern.origin.source == str(library_path.resolve())
+
+
+def test_a_library_may_extend_another_library(tmp_path: Path) -> None:
+    inner_path = _write_xml(
+        tmp_path / "inner.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">' + _pattern("inner", "") + "</s:library>",
+    )
+    outer_path = _write_xml(
+        tmp_path / "outer.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}"><s:extends href="inner.sch"/></s:library>',
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:extends href="outer.sch"/>'))
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("inner",)
+    pattern = resolved.root.children[0]
+    assert pattern.origin is not None and pattern.origin.source == str(inner_path.resolve())
+    assert str(outer_path.resolve()) in [document.source_name for document in resolved.resources]
+
+
+def test_a_library_cannot_extend_a_schema(tmp_path: Path) -> None:
+    _write_xml(
+        tmp_path / "schema.sch",
+        _schema(_pattern("schema-only", "")),
+    )
+    outer_path = _write_xml(
+        tmp_path / "outer.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}"><s:extends href="schema.sch"/></s:library>',
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:extends href="outer.sch"/>'))
+
+    with pytest.raises(SchematronCompileError, match="library extends") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(outer_path.resolve())
 
 
 @pytest.mark.parametrize(

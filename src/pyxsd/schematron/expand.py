@@ -25,6 +25,12 @@ and ``subject``, let ``value``, value-of ``select``, and name ``path``.  Text
 content is not a query attribute and is left alone.  One left-to-right pass
 replaces whole parameter names, so ``$p`` never alters ``$p2`` or a qualified
 ``$p:local`` reference, and a replacement value is not scanned again.
+
+Clause 5.4.11's statement that parameter names and counts correspond between
+abstract and concrete patterns is ambiguous.  This project treats an omitted
+parameter that has a default as taking that default; only a declaration without
+a default is required, and a concrete pattern may therefore omit defaulted
+parameters.  Unknown and duplicate concrete names still fail.
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from typing import NoReturn, cast
+
+from elementpath.helpers import is_ncname
 
 from pyxsd.locations import IssueLocation
 from pyxsd.schematron.errors import SchematronCompileError
@@ -133,6 +141,7 @@ class _Expander:
         self._patterns: dict[str, SourceElement] = {}
         self._rule_indexes: dict[int, dict[str, SourceElement]] = {}
         self._shared_rules: dict[str, SourceElement] = {}
+        self._ids: dict[str, SourceElement] = {}
         self._validated_rules: set[tuple[int, int]] = set()
 
     def expand(self, schema: SourceSchema) -> SourceSchema:
@@ -180,11 +189,6 @@ class _Expander:
     def _index_pattern(self, pattern: SourceElement) -> None:
         """Validate one pattern's identifier and abstract declaration."""
         identifier = pattern.attribute("id")
-        if identifier is not None:
-            previous = self._patterns.get(identifier)
-            if previous is not None:
-                _duplicate("pattern id", identifier, previous, pattern)
-            self._patterns[identifier] = pattern
         abstract = _is_abstract(pattern)
         is_a = pattern.attribute("is-a")
         if abstract and is_a is not None:
@@ -197,9 +201,17 @@ class _Expander:
                 "an abstract pattern requires a non-empty id",
                 location=pattern.origin,
             )
+        if identifier is not None:
+            self._register_id(pattern, "pattern")
+            self._patterns[identifier] = pattern
+        if abstract:
+            # Declarations are validated even when the pattern is never used.
+            _declared_parameters(pattern)
 
     def _index_rules_container(self, container: SourceElement) -> None:
         """Index one schema-level ``rules`` container and its definitions."""
+        self._register_id(container, "rules container")
+        definitions = 0
         for child in container.children:
             name = _name(child)
             if name in (TITLE_NAME, P_NAME):
@@ -217,16 +229,25 @@ class _Expander:
                     "a rules container may contain only abstract rules",
                     location=child.origin,
                 )
+            if child.attribute("context") is not None:
+                raise SchematronCompileError(
+                    "an abstract rule cannot have a context attribute",
+                    location=child.origin,
+                )
             identifier = child.attribute("id")
             if not identifier:
                 raise SchematronCompileError(
                     "an abstract rule requires a non-empty id",
                     location=child.origin,
                 )
-            previous = self._shared_rules.get(identifier)
-            if previous is not None:
-                _duplicate("abstract rule", identifier, previous, child)
+            self._register_id(child, "abstract rule")
+            definitions += 1
             self._shared_rules[identifier] = child
+        if not definitions:
+            raise SchematronCompileError(
+                "a rules container requires at least one abstract rule",
+                location=container.origin,
+            )
 
     def _rule_index(self, pattern: SourceElement) -> dict[str, SourceElement]:
         """Index one pattern's rules and reject ambiguous definitions."""
@@ -234,18 +255,43 @@ class _Expander:
         for child in pattern.children:
             if _name(child) != RULE_NAME:
                 continue
+            abstract = _is_abstract(child)
             identifier = child.attribute("id")
-            if _is_abstract(child) and not identifier:
+            if abstract and not identifier:
                 raise SchematronCompileError(
                     "an abstract rule requires a non-empty id",
+                    location=child.origin,
+                )
+            if abstract and child.attribute("context") is not None:
+                raise SchematronCompileError(
+                    "an abstract rule cannot have a context attribute",
                     location=child.origin,
                 )
             if identifier is not None:
                 previous = index.get(identifier)
                 if previous is not None:
-                    _duplicate("rule id", identifier, previous, child)
+                    kind = "abstract rule" if abstract else "rule"
+                    _duplicate(f"{kind} id", identifier, previous, child)
+                if not abstract:
+                    # A pattern-local abstract rule is a lexical definition and
+                    # may shadow a container definition; a concrete rule id is
+                    # a global XML ID and must not collide with any definition.
+                    self._register_id(child, "rule")
+                else:
+                    _require_ncname(identifier, child, "abstract rule id")
                 index[identifier] = child
         return index
+
+    def _register_id(self, wrapper: SourceElement, kind: str) -> None:
+        """Validate and globally register one definition's XML ID."""
+        identifier = wrapper.attribute("id")
+        if identifier is None:
+            return
+        _require_ncname(identifier, wrapper, f"{kind} id")
+        previous = self._ids.get(identifier)
+        if previous is not None:
+            _duplicate(f"{kind} id", identifier, previous, wrapper)
+        self._ids[identifier] = wrapper
 
     def _validate_extends(
         self,
@@ -277,6 +323,7 @@ class _Expander:
                 "an internal extends requires a non-empty rule reference",
                 location=extends.origin,
             )
+        _require_ncname(target_id, extends, "extends rule reference")
         target = index.get(target_id)
         scope = index
         if target is None:
@@ -596,9 +643,19 @@ def _duplicate(
 
 def _describe_origin(origin: IssueLocation | None) -> str:
     """Render one definition's source and element path for a message."""
-    assert origin is not None
+    if origin is None:
+        raise SchematronCompileError("a Schematron definition has no source origin for diagnostics")
     steps = "/".join(f"{_local_name(step.name)}[{step.index}]" for step in origin.path)
     return f"{cast(str, origin.source)} ({steps})"
+
+
+def _require_ncname(value: str, wrapper: SourceElement, label: str) -> None:
+    """Reject a value that is not an XML NCName."""
+    if not is_ncname(value):
+        raise SchematronCompileError(
+            f"the {label} {value!r} is not a valid NCName",
+            location=wrapper.origin,
+        )
 
 
 def _local_name(name: str) -> str:

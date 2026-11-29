@@ -289,7 +289,7 @@ class _ClosureResolver:
                 self._schema.root,
                 inherited_language=self._schema.root.language,
                 charge=False,
-                definition_children=True,
+                definition_parent=_element_name(self._schema.root),
             )
         finally:
             self._active.pop()
@@ -309,7 +309,7 @@ class _ClosureResolver:
         *,
         inherited_language: str | None,
         charge: bool,
-        definition_children: bool = False,
+        definition_parent: str | None = None,
     ) -> SourceElement:
         if charge:
             self._counter.consume("max_expanded_elements")
@@ -320,7 +320,7 @@ class _ClosureResolver:
             wrapper.children,
             context_language=language,
             charge=charge,
-            definition_children=definition_children,
+            definition_parent=definition_parent,
         )
         return SourceElement(
             element=wrapper.element,
@@ -337,7 +337,7 @@ class _ClosureResolver:
         *,
         context_language: str | None,
         charge: bool,
-        definition_children: bool,
+        definition_parent: str | None,
     ) -> tuple[SourceElement, ...]:
         expanded: list[SourceElement] = []
         for child in children:
@@ -347,24 +347,19 @@ class _ClosureResolver:
                     self._expand_include(
                         child,
                         context_language=context_language,
-                        definition_children=definition_children,
+                        definition_parent=definition_parent,
                     )
                 )
             elif name == EXTENDS_NAME and child.element.attribute("href") is not None:
-                if definition_children:
+                if definition_parent is not None:
                     expanded.extend(
                         self._expand_definition_extends(
                             child,
-                            context_language=context_language,
+                            parent_kind=definition_parent,
                         )
                     )
                 else:
-                    expanded.extend(
-                        self._expand_rule_extends(
-                            child,
-                            context_language=context_language,
-                        )
-                    )
+                    expanded.extend(self._expand_rule_extends(child))
             else:
                 expanded.append(
                     self._reframe(
@@ -380,7 +375,7 @@ class _ClosureResolver:
         wrapper: SourceElement,
         *,
         context_language: str | None,
-        definition_children: bool,
+        definition_parent: str | None,
     ) -> tuple[SourceElement, ...]:
         href = _required_href(wrapper, "include")
         location, fragment = _split_reference(href)
@@ -403,7 +398,7 @@ class _ClosureResolver:
         self._enter(loaded.identity, _target_key(target), wrapper)
         try:
             if _element_name(target) == LIBRARY_NAME:
-                if not definition_children:
+                if definition_parent is None:
                     raise SchematronCompileError(
                         "a whole Schematron library may be included only at the "
                         "schema or library level",
@@ -411,9 +406,9 @@ class _ClosureResolver:
                     )
                 return self._expand_children(
                     target.children,
-                    context_language=context_language,
+                    context_language=target.language,
                     charge=True,
-                    definition_children=True,
+                    definition_parent=LIBRARY_NAME,
                 )
             return (
                 self._reframe(
@@ -429,7 +424,7 @@ class _ClosureResolver:
         self,
         wrapper: SourceElement,
         *,
-        context_language: str | None,
+        parent_kind: str,
     ) -> tuple[SourceElement, ...]:
         """Import a schema's or library's declarations at the top level."""
         href = _required_href(wrapper, "extends")
@@ -445,18 +440,25 @@ class _ClosureResolver:
             )
         loaded = self._load(location, base=_containing_base(wrapper), at=wrapper)
         target = self._target(loaded, fragment, at=wrapper)
-        if _element_name(target) not in (SCHEMA_NAME, LIBRARY_NAME):
+        target_kind = _element_name(target)
+        if parent_kind == SCHEMA_NAME:
+            if target_kind not in (SCHEMA_NAME, LIBRARY_NAME):
+                raise SchematronCompileError(
+                    "a schema extends must target a schema or library",
+                    location=wrapper.origin,
+                )
+        elif target_kind != LIBRARY_NAME:
             raise SchematronCompileError(
-                "a top-level Schematron extends must target a schema or library",
+                "a library extends must target a library",
                 location=wrapper.origin,
             )
         self._enter(loaded.identity, _target_key(target), wrapper)
         try:
             return self._expand_children(
                 target.children,
-                context_language=context_language,
+                context_language=target.language,
                 charge=True,
-                definition_children=True,
+                definition_parent=target_kind,
             )
         finally:
             self._active.pop()
@@ -464,8 +466,6 @@ class _ClosureResolver:
     def _expand_rule_extends(
         self,
         wrapper: SourceElement,
-        *,
-        context_language: str | None,
     ) -> tuple[SourceElement, ...]:
         """Splice one referenced rule's contents inside the current rule."""
         href = _required_href(wrapper, "extends")
@@ -490,9 +490,9 @@ class _ClosureResolver:
         try:
             return self._expand_children(
                 target.children,
-                context_language=context_language,
+                context_language=target.language,
                 charge=True,
-                definition_children=False,
+                definition_parent=None,
             )
         finally:
             self._active.pop()
@@ -588,9 +588,14 @@ def resolve_resources(
     the referenced schema's or library's declaration contents.  A rule-level
     external extends is replaced by the referenced rule's contents.  Spliced
     wrappers retain the XDM node, source origin, namespace context, and
-    effective base URI from the resource that supplied them, while their
-    effective language reflects the inclusion point.  ``resources`` names each
-    admitted document once, in depth-first load order.
+    effective base URI from the resource that supplied them.  A contents-only
+    splice (whole library, top-level extends, or rule-level extends) gives its
+    children the referenced declaration's language; if that declaration has no
+    language, the children have none.  A fragment include splices the element
+    itself and inherits the inclusion point's language when the element
+    declares none.  An explicit child ``xml:lang=""`` remains a reset in every
+    case.  ``resources`` names each admitted document once, in depth-first load
+    order.
 
     ``resource_policy`` authorizes every nested read; admitting the root does
     not authorize a dependency.  Each nested read names the canonical identity
