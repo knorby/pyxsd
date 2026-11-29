@@ -717,6 +717,18 @@ def test_the_contract_declares_the_yaml_parser_it_imports() -> None:
     assert "pyyaml" in declared
 
 
+def test_conformance_workflow_runs_for_matching_pull_requests() -> None:
+    """Relevant source changes exercise every full conformance profile."""
+    workflow = load_workflow()
+    triggers = workflow.get("on", workflow.get(True, {}))
+    paths = triggers["pull_request"]["paths"]
+    assert "src/pyxsd/xslt/**" in paths
+    assert "src/pyxsd/xdm/**" in paths
+    for job in workflow["jobs"].values():
+        condition = job.get("if")
+        assert condition is None or "pull_request" in condition
+
+
 def test_conformance_workflow_reacts_to_dependency_lock_changes() -> None:
     """A dependency-only change still exercises the conformance gate."""
     workflow = load_workflow()
