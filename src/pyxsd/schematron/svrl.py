@@ -3,26 +3,37 @@
 Every serializer reads the immutable native report directly.  Active patterns,
 fired rules, and outcomes are never inferred from a path string, reparsed from
 instance text, or reordered beyond the SVRL grouping that the standard
-requires: one ``svrl:active-pattern`` per native active-pattern record, with
-that record's fired rules and their outcomes following in production order.
+requires: each native active-pattern record is an empty root child followed by
+its fired rules and their outcomes as root-level siblings, in production order.
 
 SVRL uses a fixed ``svrl`` prefix unless a schema namespace already claims it.
 Element and attribute names in location paths use Clark notation, while foreign
 rich-text markup receives deterministic ``nsN`` prefixes that avoid every
 declared prefix.  JSON and generic issues encode explicit fields and spans; no
 serializer writes an object ``repr``, a generator comment, or a library marker.
+
+Standard SVRL cannot represent every native detail.  A diagnostic's ``role`` is
+therefore omitted from ``svrl:diagnostic-reference`` (the grammar permits only
+``@diagnostic``) while remaining in the native model and JSON.  Diagnostic
+language moves to the nested ``svrl:text``; property ``role``/``scheme`` remain
+on ``svrl:property-reference`` and its language moves to the nested text.
+
+Malformed reports and rich content that cannot be represented losslessly raise
+:class:`SchematronSerializationError` before invalid SVRL is returned.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from typing import cast
 from xml.sax.saxutils import escape
 
 from pyxsd.locations import IssueLocation
 from pyxsd.namespaces import XML_NS, namespace_of
 from pyxsd.schematron.ir import SCHEMATRON_NS
 from pyxsd.schematron.model import (
+    ActivePattern,
     DiagnosticMessage,
     FiredRule,
     MessagePart,
@@ -38,6 +49,7 @@ from pyxsd.xdm.nodes import XdmNode
 
 __all__ = [
     "SVRL_NS",
+    "SchematronSerializationError",
     "serialize_json",
     "serialize_svrl",
     "validation_report",
@@ -49,6 +61,17 @@ SVRL_NS = "http://purl.oclc.org/dsdl/svrl"
 _SVRL_PREFIX = "svrl"
 _INDENT = "  "
 _FAILED_ASSERT = "failed_assert"
+
+
+class SchematronSerializationError(ValueError):
+    """One native report or rich-text value has no lossless standard SVRL form.
+
+    The serializer raises this before returning output for a report with no
+    active pattern, records for an undeclared active pattern, outcomes without
+    their firing rule, or message parts that the SVRL grammar cannot represent.
+    It also rejects characters forbidden by XML 1.0.
+    """
+
 
 #: Authored ISO message elements that SVRL represents in its own namespace.
 _SVRL_MESSAGE_ELEMENTS = {
@@ -255,8 +278,17 @@ class _Group:
     outcomes: list[SchematronOutcome] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _Firing:
+    """One fired rule and the outcomes produced at that firing."""
+
+    rule: FiredRule
+    outcomes: tuple[SchematronOutcome, ...]
+
+
 def serialize_svrl(report: SchematronReport) -> str:
     """Serialize *report* as an ISO SVRL document."""
+    planned = _plan(report)
     uri_prefix, bindings = _namespace_bindings(report)
     lines = ['<?xml version="1.0" encoding="UTF-8"?>']
     root_attributes = "".join(f' xmlns:{prefix}="{_attribute(uri)}"' for prefix, uri in bindings)
@@ -273,24 +305,46 @@ def serialize_svrl(report: SchematronReport) -> str:
             f' prefix="{_attribute(prefix)}" uri="{_attribute(uri)}"/>'
         )
 
-    groups = _groups(report)
-    for active in report.active_patterns:
-        group = groups.pop((active.pattern_id, active.document_uri), None)
-        _emit_active_pattern(
-            active.pattern_id,
-            active.document_uri,
-            group,
-            lines,
-            uri_prefix,
+    for active, firings in planned:
+        lines.append(
+            f"{_INDENT}<{_SVRL_PREFIX}:active-pattern"
+            f"{_attributes(('id', active.pattern_id), ('documents', active.document_uri))}/>"
         )
-
-    # A manually assembled report may carry records without an active-pattern
-    # record.  Emit a trailing active pattern rather than dropping a finding.
-    for (pattern_id, document_uri), group in groups.items():
-        _emit_active_pattern(pattern_id, document_uri, group, lines, uri_prefix)
+        for firing in firings:
+            lines.append(
+                f"{_INDENT}<{_SVRL_PREFIX}:fired-rule"
+                f"{_attributes(('context', node_location_path(firing.rule.context)), ('id', firing.rule.rule_id), ('document', firing.rule.document_uri))}/>"
+            )
+            for outcome in firing.outcomes:
+                _emit_outcome(outcome, lines, uri_prefix, _INDENT)
 
     lines.append(f"</{_SVRL_PREFIX}:schematron-output>")
     return "\n".join(lines) + "\n"
+
+
+def _plan(
+    report: SchematronReport,
+) -> tuple[tuple[ActivePattern, tuple[_Firing, ...]], ...]:
+    """Validate the native report shape and plan the standard SVRL hierarchy."""
+    if not report.active_patterns:
+        raise SchematronSerializationError(
+            "standard SVRL requires at least one active-pattern record"
+        )
+    groups = _groups(report)
+    planned: list[tuple[ActivePattern, tuple[_Firing, ...]]] = []
+    for active in report.active_patterns:
+        group = groups.pop((active.pattern_id, active.document_uri), None)
+        planned.append((active, _plan_group(group)))
+    if groups:
+        keys = ", ".join(repr(key) for key in groups)
+        raise SchematronSerializationError(
+            f"the report contains records for active pattern(s) {keys} that it does not declare"
+        )
+    for _, firings in planned:
+        for firing in firings:
+            for outcome in firing.outcomes:
+                _validate_outcome(outcome)
+    return tuple(planned)
 
 
 def _selected_phase(phase: str | None) -> str | None:
@@ -298,23 +352,6 @@ def _selected_phase(phase: str | None) -> str | None:
     if phase is None or phase.startswith("#"):
         return None
     return phase
-
-
-def _emit_active_pattern(
-    pattern_id: str | None,
-    document_uri: str | None,
-    group: _Group | None,
-    lines: list[str],
-    uri_prefix: dict[str, str],
-) -> None:
-    """Emit one active pattern and the records that belong to it."""
-    attributes = _attributes(("id", pattern_id), ("documents", document_uri))
-    if group is None:
-        lines.append(f"{_INDENT}<{_SVRL_PREFIX}:active-pattern{attributes}/>")
-        return
-    lines.append(f"{_INDENT}<{_SVRL_PREFIX}:active-pattern{attributes}>")
-    _emit_group(group, lines, uri_prefix, _INDENT * 2)
-    lines.append(f"{_INDENT}</{_SVRL_PREFIX}:active-pattern>")
 
 
 def _groups(report: SchematronReport) -> dict[tuple[str | None, str | None], _Group]:
@@ -329,26 +366,96 @@ def _groups(report: SchematronReport) -> dict[tuple[str | None, str | None], _Gr
     return groups
 
 
-def _emit_group(
-    group: _Group,
-    lines: list[str],
-    uri_prefix: dict[str, str],
-    indent: str,
-) -> None:
-    """Emit one group's fired rules and then their outcomes in native order."""
+def _plan_group(group: _Group | None) -> tuple[_Firing, ...]:
+    """Pair a group's outcomes with their fired rules, or raise."""
+    if group is None:
+        return ()
     by_fire: dict[tuple[int, str | None], list[SchematronOutcome]] = {}
     for outcome in group.outcomes:
         by_fire.setdefault((id(outcome.context), outcome.rule_id), []).append(outcome)
-    for rule in group.fired:
-        lines.append(
-            f"{indent}<{_SVRL_PREFIX}:fired-rule"
-            f"{_attributes(('context', node_location_path(rule.context)), ('id', rule.rule_id), ('document', rule.document_uri))}/>"
+    planned = [
+        _Firing(rule, tuple(by_fire.pop((id(rule.context), rule.rule_id), ())))
+        for rule in group.fired
+    ]
+    if by_fire:
+        orphan = next(iter(by_fire.values()))[0]
+        raise SchematronSerializationError(
+            f"outcome {orphan.check_id!r} for pattern {orphan.pattern_id!r} "
+            "has no matching fired rule"
         )
-        for outcome in by_fire.pop((id(rule.context), rule.rule_id), []):
-            _emit_outcome(outcome, lines, uri_prefix, indent)
-    for outcomes in by_fire.values():
-        for outcome in outcomes:
-            _emit_outcome(outcome, lines, uri_prefix, indent)
+    return tuple(planned)
+
+
+def _validate_outcome(outcome: SchematronOutcome) -> None:
+    """Preflight every rich-text message attached to one outcome."""
+    _validate_message(outcome.message)
+    for diagnostic in outcome.diagnostics:
+        _validate_message(diagnostic.message)
+    for property_value in outcome.properties:
+        _validate_message(property_value.message)
+
+
+def _validate_message(message: SchematronMessage | None) -> None:
+    """Preflight a message tree for standard SVRL representability."""
+    if message is None:
+        return
+    for part in message.parts:
+        _validate_part(part)
+
+
+def _validate_part(part: MessagePart, *, inside_foreign: bool = False) -> None:
+    """Reject a message part that the SVRL rich-text grammar cannot represent."""
+    if part.name is None:
+        if part.attributes or part.children:
+            raise SchematronSerializationError(
+                "a literal message part cannot carry attributes or children"
+            )
+        return
+    if namespace_of(part.name) == SVRL_NS and part.name not in _SVRL_MESSAGE_ELEMENTS:
+        raise SchematronSerializationError(
+            f"message element {part.name!r} uses the SVRL namespace but is not "
+            "a supported rich-text element"
+        )
+    if part.name in _SVRL_MESSAGE_ELEMENTS:
+        if inside_foreign:
+            raise SchematronSerializationError(
+                f"SVRL {_SVRL_MESSAGE_ELEMENTS[part.name]} cannot be nested inside foreign markup"
+            )
+        _validate_svrl_element(part)
+        return
+    for child in part.children:
+        _validate_part(child, inside_foreign=True)
+
+
+def _validate_svrl_element(part: MessagePart) -> None:
+    """Enforce the text-only content and attribute grammar of emph/span/dir."""
+    local = _SVRL_MESSAGE_ELEMENTS[cast(str, part.name)]
+    direction = local == "dir"
+    rendered: list[str] = []
+    for name, _ in part.attributes:
+        if direction and name == "value":
+            rendered.append("dir")
+        elif namespace_of(name) is not None:
+            raise SchematronSerializationError(
+                f"SVRL {local} attribute {name!r} must be unqualified"
+            )
+        else:
+            rendered.append(name)
+    if len(rendered) != len(set(rendered)):
+        raise SchematronSerializationError(f"SVRL {local} has a duplicate attribute")
+    allowed = {"class", "dir"} if direction else {"class"}
+    if not set(rendered) <= allowed:
+        extra = sorted(set(rendered) - allowed)[0]
+        raise SchematronSerializationError(f"SVRL {local} does not permit the {extra!r} attribute")
+    if local == "span" and "class" not in rendered:
+        raise SchematronSerializationError("SVRL span requires a class attribute")
+    for child in part.children:
+        if child.name is not None:
+            raise SchematronSerializationError(
+                f"SVRL {local} content is text-only; nested element "
+                f"{child.name!r} cannot be represented"
+            )
+        _validate_part(child)
 
 
 def _emit_outcome(
@@ -367,24 +474,29 @@ def _emit_outcome(
         ("flag", " ".join(outcome.flags) if outcome.flags else None),
     )
     lines.append(f"{indent}<{_SVRL_PREFIX}:{tag}{attributes}>")
-    lines.append(
-        f"{indent}{_INDENT}{_text_element(outcome.message, _text_attributes(outcome), uri_prefix)}"
-    )
     for diagnostic in outcome.diagnostics:
         lines.append(
             f"{indent}{_INDENT}<{_SVRL_PREFIX}:diagnostic-reference"
-            f"{_attributes(('diagnostic', diagnostic.id), ('xml:lang', diagnostic.language), ('role', diagnostic.role))}>"
-            f"{_text_element(diagnostic.message, '', uri_prefix)}"
+            f"{_attributes(('diagnostic', diagnostic.id))}>"
+            f"{_text_element(diagnostic.message, _language(diagnostic.language), uri_prefix)}"
             f"</{_SVRL_PREFIX}:diagnostic-reference>"
         )
     for property_value in outcome.properties:
         lines.append(
             f"{indent}{_INDENT}<{_SVRL_PREFIX}:property-reference"
-            f"{_attributes(('property', property_value.id), ('scheme', property_value.scheme), ('xml:lang', property_value.language), ('role', property_value.role))}>"
-            f"{_text_element(property_value.message, '', uri_prefix)}"
+            f"{_attributes(('property', property_value.id), ('role', property_value.role), ('scheme', property_value.scheme))}>"
+            f"{_text_element(property_value.message, _language(property_value.language), uri_prefix)}"
             f"</{_SVRL_PREFIX}:property-reference>"
         )
+    lines.append(
+        f"{indent}{_INDENT}{_text_element(outcome.message, _text_attributes(outcome), uri_prefix)}"
+    )
     lines.append(f"{indent}</{_SVRL_PREFIX}:{tag}>")
+
+
+def _language(language: str | None) -> str:
+    """Render the ``xml:lang`` attribute for a nested SVRL text element."""
+    return _attributes(("xml:lang", language))
 
 
 def _text_attributes(outcome: SchematronOutcome) -> str:
@@ -526,10 +638,27 @@ def _attributes(*pairs: tuple[str, str | None]) -> str:
 
 
 def _attribute(value: str) -> str:
-    """Escape one attribute value; only double quotes delimit attributes."""
-    return escape(value, {'"': "&quot;"})
+    """Escape one attribute value and preserve XML whitespace exactly."""
+    _check_xml_characters(value)
+    escaped = escape(value, {'"': "&quot;"})
+    return escaped.replace("\t", "&#9;").replace("\n", "&#10;").replace("\r", "&#13;")
 
 
 def _text(value: str) -> str:
-    """Escape one text node."""
-    return escape(value)
+    """Escape one text node; a literal carriage return would be normalized."""
+    _check_xml_characters(value)
+    return escape(value).replace("\r", "&#13;")
+
+
+def _check_xml_characters(value: str) -> None:
+    """Reject characters the XML 1.0 Char production forbids."""
+    for character in value:
+        code = ord(character)
+        if (
+            code in (0x09, 0x0A, 0x0D)
+            or 0x20 <= code <= 0xD7FF
+            or 0xE000 <= code <= 0xFFFD
+            or 0x10000 <= code <= 0x10FFFF
+        ):
+            continue
+        raise SchematronSerializationError(f"character U+{code:04X} is not permitted by XML 1.0")

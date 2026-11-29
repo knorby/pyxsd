@@ -11,21 +11,29 @@ import io
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
+from pyxsd.relaxng.schema import RelaxNGSchema
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import SCHEMATRON_NS, CompiledSchema
 from pyxsd.schematron.model import (
+    ActivePattern,
     FiredRule,
+    MessagePart,
+    SchematronMessage,
     SchematronOutcome,
     SchematronReport,
 )
 from pyxsd.schematron.resources import load_schema_source
 from pyxsd.schematron.runtime import validate_xdm
+from pyxsd.schematron.svrl import SchematronSerializationError
 from pyxsd.xdm.nodes import XdmDocument
 
 NS = SCHEMATRON_NS
 SVRL = "http://purl.oclc.org/dsdl/svrl"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
+_SVRL_FIXTURE = Path(__file__).parent / "fixtures" / "svrl.rnc"
 
 
 def _document(body: str, *, attrs: str = "") -> str:
@@ -108,6 +116,30 @@ def _iterall(element: ET.Element, name: str) -> list[ET.Element]:
     return list(element.iter(f"{{{SVRL}}}{name}"))
 
 
+def _assert_svrl_conforms(serialized: str) -> None:
+    grammar = RelaxNGSchema.compile(_SVRL_FIXTURE)
+    document = grammar.parse(io.StringIO(serialized), typed=False)
+    assert not document.report.has_errors, [issue.format() for issue in document.report.errors]
+
+
+def _manual_report(
+    *,
+    schema: CompiledSchema,
+    instance: XdmDocument,
+    active_patterns: tuple[ActivePattern, ...] = (),
+    fired_rules: tuple[FiredRule, ...] = (),
+    outcomes: tuple[SchematronOutcome, ...] = (),
+) -> SchematronReport:
+    return SchematronReport(
+        schema=schema,
+        instance=instance,
+        phase=None,
+        active_patterns=active_patterns,
+        fired_rules=fired_rules,
+        outcomes=outcomes,
+    )
+
+
 # -- document structure -------------------------------------------------------
 
 
@@ -132,6 +164,17 @@ def test_svrl_root_carries_schema_namespaces_and_document_identity() -> None:
     [active] = _findall(root, "active-pattern")
     assert active.get("id") == "p"
     assert active.get("documents") == "urn:test:main"
+    assert list(active) == []
+    assert [child.tag for child in root] == [
+        f"{{{SVRL}}}ns-prefix-in-attribute-values",
+        f"{{{SVRL}}}ns-prefix-in-attribute-values",
+        f"{{{SVRL}}}active-pattern",
+        f"{{{SVRL}}}fired-rule",
+        f"{{{SVRL}}}failed-assert",
+        f"{{{SVRL}}}successful-report",
+        f"{{{SVRL}}}fired-rule",
+    ]
+    _assert_svrl_conforms(serialized)
 
     fired = _iterall(root, "fired-rule")
     assert [(rule.get("id"), rule.get("document")) for rule in fired] == [
@@ -146,13 +189,12 @@ def test_svrl_root_carries_schema_namespaces_and_document_identity() -> None:
 
 def test_svrl_fired_rule_without_outcomes_is_retained() -> None:
     root = _svrl(_rich_report())
-    [active] = _findall(root, "active-pattern")
-    children = list(active)
+    children = list(root)
 
     assert children[-1].tag == f"{{{SVRL}}}fired-rule"
     assert children[-1].get("id") == "r2"
-    assert len(_findall(active, "failed-assert")) == 1
-    assert len(_findall(active, "successful-report")) == 1
+    assert len(_findall(root, "failed-assert")) == 1
+    assert len(_findall(root, "successful-report")) == 1
 
 
 def test_svrl_root_carries_schema_title_and_version() -> None:
@@ -216,14 +258,19 @@ def test_svrl_reports_phase_only_when_a_phase_identifier_was_selected() -> None:
 
 def test_svrl_failed_assert_carries_native_metadata_and_rich_text() -> None:
     root = _svrl(_rich_report())
-    [active] = _findall(root, "active-pattern")
-    [failed] = _findall(active, "failed-assert")
+    [failed] = _findall(root, "failed-assert")
 
     assert failed.get("test") == "false()"
     assert failed.get("location") == ("/root[1]/{urn:example}item[1]/@code")
     assert failed.get("id") == "a"
     assert failed.get("flag") == "fatal"
     assert failed.get("role") == "err"
+
+    assert [child.tag for child in failed] == [
+        f"{{{SVRL}}}diagnostic-reference",
+        f"{{{SVRL}}}property-reference",
+        f"{{{SVRL}}}text",
+    ]
 
     text = _find(failed, "text")
     assert text.get(f"{{{XML_NS}}}lang") == "en"
@@ -257,33 +304,35 @@ def test_svrl_failed_assert_carries_native_metadata_and_rich_text() -> None:
 
 def test_svrl_successful_report_is_emitted() -> None:
     root = _svrl(_rich_report())
-    [active] = _findall(root, "active-pattern")
-    [reported] = _findall(active, "successful-report")
+    [reported] = _findall(root, "successful-report")
 
     assert reported.get("test") == "true()"
     assert reported.get("location") == "/root[1]/{urn:example}item[1]"
     assert reported.get("id") == "rep"
     assert _find(reported, "text").text == "Found"
-    assert len(_findall(active, "failed-assert")) == 1
+    assert len(_findall(root, "failed-assert")) == 1
 
 
 def test_svrl_diagnostics_and_properties_keep_reference_metadata() -> None:
     root = _svrl(_rich_report())
-    [active] = _findall(root, "active-pattern")
-    failed = _findall(active, "failed-assert")[0]
+    failed = _findall(root, "failed-assert")[0]
 
     [diagnostic] = _findall(failed, "diagnostic-reference")
     assert diagnostic.get("diagnostic") == "d"
-    assert diagnostic.get(f"{{{XML_NS}}}lang") == "en"
-    assert diagnostic.get("role") == "diag"
-    assert _find(diagnostic, "text").text == "diag c1"
+    assert diagnostic.get(f"{{{XML_NS}}}lang") is None
+    assert diagnostic.get("role") is None
+    diagnostic_text = _find(diagnostic, "text")
+    assert diagnostic_text.get(f"{{{XML_NS}}}lang") == "en"
+    assert diagnostic_text.text == "diag c1"
 
     [property_reference] = _findall(failed, "property-reference")
     assert property_reference.get("property") == "prop"
     assert property_reference.get("scheme") == "urn:scheme"
-    assert property_reference.get(f"{{{XML_NS}}}lang") == "de"
+    assert property_reference.get(f"{{{XML_NS}}}lang") is None
     assert property_reference.get("role") == "meta"
-    assert _find(property_reference, "text").text == "prop e:item"
+    property_text = _find(property_reference, "text")
+    assert property_text.get(f"{{{XML_NS}}}lang") == "de"
+    assert property_text.text == "prop e:item"
 
 
 # -- location paths and document identity ------------------------------------
@@ -412,54 +461,209 @@ def test_svrl_does_not_declare_an_empty_namespace_uri() -> None:
     ] == [("empty", "")]
 
 
-def test_svrl_retains_records_that_have_no_active_pattern() -> None:
+def _malformed_inputs() -> tuple[CompiledSchema, XdmDocument]:
     schema = _compile(
         '<s:pattern id="p"><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:pattern>'
     )
     instance = _instance(b"<root/>", document_uri="urn:test:doc")
-    fired = FiredRule(
-        pattern_id="p",
-        rule_id="r",
+    return schema, instance
+
+
+def _fired(instance: XdmDocument, *, pattern_id: str = "p", rule_id: str = "r") -> FiredRule:
+    return FiredRule(
+        pattern_id=pattern_id,
+        rule_id=rule_id,
         context=instance,
         origin=None,
         document_uri=instance.document_uri,
-    )
-    matched = SchematronOutcome(
-        kind="failed_assert",
-        test="false()",
-        context=instance,
-        pattern_id="p",
-        rule_id="r",
-        check_id="a",
-        origin=None,
-        document_uri=instance.document_uri,
-        message=None,
-        subjects=(instance,),
-    )
-    unmatched = SchematronOutcome(
-        kind="failed_assert",
-        test="false()",
-        context=instance,
-        pattern_id="p",
-        rule_id="other",
-        check_id="b",
-        origin=None,
-        document_uri=instance.document_uri,
-        message=None,
-    )
-    report = SchematronReport(
-        schema=schema,
-        instance=instance,
-        phase=None,
-        active_patterns=(),
-        fired_rules=(fired,),
-        outcomes=(matched, unmatched),
     )
 
-    root = _svrl(report)
-    [active] = _findall(root, "active-pattern")
-    assert active.get("id") == "p"
-    assert active.get("documents") == "urn:test:doc"
-    assertions = _findall(active, "failed-assert")
-    assert [node.get("id") for node in assertions] == ["a", "b"]
-    assert _find(assertions[0], "text").text is None
+
+def _outcome(
+    instance: XdmDocument,
+    *,
+    pattern_id: str = "p",
+    rule_id: str = "r",
+    check_id: str = "a",
+    message: SchematronMessage | None = None,
+    see: str | None = None,
+) -> SchematronOutcome:
+    return SchematronOutcome(
+        kind="failed_assert",
+        test="false()",
+        context=instance,
+        pattern_id=pattern_id,
+        rule_id=rule_id,
+        check_id=check_id,
+        origin=None,
+        document_uri=instance.document_uri,
+        message=message,
+        subjects=(instance,),
+        see=see,
+    )
+
+
+def test_svrl_rejects_a_report_without_active_patterns() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(schema=schema, instance=instance)
+
+    with pytest.raises(SchematronSerializationError, match="active-pattern"):
+        report.to_svrl()
+
+
+def test_svrl_rejects_outcomes_without_a_matching_fired_rule() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        outcomes=(_outcome(instance),),
+    )
+
+    with pytest.raises(SchematronSerializationError, match="matching fired rule"):
+        report.to_svrl()
+
+
+def test_svrl_rejects_records_for_an_undeclared_active_pattern() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("other", None, instance.document_uri),),
+        fired_rules=(_fired(instance),),
+    )
+
+    with pytest.raises(SchematronSerializationError, match="does not declare"):
+        report.to_svrl()
+
+
+def test_svrl_manual_report_with_matching_records_is_standard() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(_fired(instance),),
+        outcomes=(_outcome(instance),),
+    )
+
+    serialized = report.to_svrl()
+    root = ET.fromstring(serialized)
+    assert [child.tag for child in root] == [
+        f"{{{SVRL}}}active-pattern",
+        f"{{{SVRL}}}fired-rule",
+        f"{{{SVRL}}}failed-assert",
+    ]
+    [assertion] = _findall(root, "failed-assert")
+    assert _find(assertion, "text").text is None
+    _assert_svrl_conforms(serialized)
+
+
+def _message_report(message: SchematronMessage, *, see: str | None = None) -> SchematronReport:
+    schema, instance = _malformed_inputs()
+    return _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(_fired(instance),),
+        outcomes=(_outcome(instance, message=message, see=see),),
+    )
+
+
+def test_svrl_rejects_element_content_inside_text_only_rich_text() -> None:
+    message = SchematronMessage(
+        parts=(
+            MessagePart(
+                text="x",
+                name=f"{{{NS}}}emph",
+                children=(MessagePart(text="y", name="{urn:foreign}b"),),
+            ),
+        )
+    )
+
+    with pytest.raises(SchematronSerializationError, match="text-only"):
+        _message_report(message).to_svrl()
+
+
+def test_svrl_rejects_svrl_rich_text_nested_inside_foreign_markup() -> None:
+    message = SchematronMessage(
+        parts=(
+            MessagePart(
+                text="x",
+                name="{urn:foreign}b",
+                children=(MessagePart(text="y", name=f"{{{NS}}}emph"),),
+            ),
+        )
+    )
+
+    with pytest.raises(SchematronSerializationError, match="foreign markup"):
+        _message_report(message).to_svrl()
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        MessagePart(text="x", name=f"{{{NS}}}span"),
+        MessagePart(text="x", name=f"{{{NS}}}emph", attributes=(("extra", "x"),)),
+        MessagePart(
+            text="x",
+            name=f"{{{NS}}}emph",
+            attributes=(("{urn:foreign}extra", "x"),),
+        ),
+        MessagePart(
+            text="x",
+            name=f"{{{NS}}}dir",
+            attributes=(("value", "ltr"), ("dir", "rtl")),
+        ),
+        MessagePart(text="x", name=f"{{{SVRL}}}foo"),
+        MessagePart(text="x", name=None, children=(MessagePart(text="y"),)),
+        MessagePart(
+            text="x",
+            name=f"{{{NS}}}emph",
+            children=(MessagePart(text="y", children=(MessagePart(text="z"),)),),
+        ),
+    ],
+)
+def test_svrl_rejects_unrepresentable_message_parts(part: MessagePart) -> None:
+    message = SchematronMessage(parts=(part,))
+
+    with pytest.raises(SchematronSerializationError):
+        _message_report(message).to_svrl()
+
+
+def test_svrl_round_trips_xml_10_text_and_attribute_characters() -> None:
+    report = _report(
+        b"<root/>",
+        """
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:assert id="a" test="false()" see="a&#9;b&#10;c&#13;d">snowman \u2603&#13;b&#9;c&#10;d</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+    )
+    serialized = report.to_svrl()
+    root = ET.fromstring(serialized)
+    [assertion] = _findall(root, "failed-assert")
+    text = _find(assertion, "text")
+
+    assert text.get("see") == "a\tb\nc\rd"
+    assert text.text == "snowman \u2603\rb\tc\nd"
+    assert 'see="a&#9;b&#10;c&#13;d"' in serialized
+    assert "snowman \u2603&#13;b\tc\nd" in serialized
+    _assert_svrl_conforms(serialized)
+
+
+@pytest.mark.parametrize(
+    ("message", "see"),
+    [
+        (SchematronMessage(parts=(MessagePart(text="bad\x01"),)), None),
+        (SchematronMessage(parts=(MessagePart(text="bad\ud800"),)), None),
+        (SchematronMessage(parts=(MessagePart(text="ok"),)), "bad\x01"),
+    ],
+)
+def test_svrl_rejects_characters_forbidden_by_xml_10(
+    message: SchematronMessage, see: str | None
+) -> None:
+    with pytest.raises(SchematronSerializationError, match=r"XML 1\.0"):
+        _message_report(message, see=see).to_svrl()
