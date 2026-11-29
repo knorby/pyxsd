@@ -4,7 +4,8 @@ A load admits exactly one source.  A supplied
 :class:`~pyxsd.resource_policy.ResourcePolicy` owns the read and a validating
 parse; without one, a local path or caller-supplied stream is read directly and
 :class:`~pyxsd.xml_policy.XmlParserPolicy` and
-:class:`~pyxsd.xml_policy.XmlLimits` govern parsing.  The admitted bytes feed
+:class:`~pyxsd.xml_policy.XmlLimits` govern parsing, of the source and of every
+include and external extends it names.  The admitted bytes feed
 one :class:`~pyxsd.source_spans.SourceIndex` and one XDM document, so
 well-formedness, structural budgets, and the source model all describe the same
 revision.
@@ -250,10 +251,14 @@ class _ClosureResolver:
         schema: SourceSchema,
         resource_policy: ResourcePolicy | None,
         limits: SchematronCompileLimits | None,
+        xml_policy: XmlParserPolicy | None,
+        xml_limits: XmlLimits | None,
     ) -> None:
         self._schema = schema
         self._policy = resource_policy
         self._counter = SchematronBudgetCounter("compile", limits)
+        self._xml_policy = xml_policy
+        self._xml_limits = xml_limits
         self._documents: dict[str, _LoadedResource] = {}
         self._resources: list[XdmDocument] = []
         self._active: list[tuple[str, _TargetKey]] = []
@@ -420,7 +425,9 @@ class _ClosureResolver:
             return existing
         if self._policy is not None:
             _check_policy_parse(data, self._policy, location=at.origin)
-        index = _source_index(data, None, None, location=at.origin)
+        # Without a policy the dependency is parsed under the root's own XML
+        # contract, exactly as the root was; a policy's parse owns the bytes.
+        index = _source_index(data, self._xml_policy, self._xml_limits, location=at.origin)
         document_uri = _document_uri(data.source_id)
         document = XdmDocument.parse(
             data.content,
@@ -481,6 +488,8 @@ def resolve_resources(
     *,
     resource_policy: ResourcePolicy | None = None,
     limits: SchematronCompileLimits | None = None,
+    xml_policy: XmlParserPolicy | None = None,
+    xml_limits: XmlLimits | None = None,
 ) -> SourceSchema:
     """Resolve ``sch:include`` and external ``sch:extends`` references.
 
@@ -503,12 +512,23 @@ def resolve_resources(
     :class:`~pyxsd.schematron.errors.SchematronCompileError`, and an exhausted
     budget raises :class:`~pyxsd.schematron.errors.SchematronLimitError`.
 
+    ``xml_policy`` and ``xml_limits`` are the root's own XML parser contract
+    and apply to every dependency parsed without a resource policy, exactly
+    as :class:`~pyxsd.relaxng.resources.ResourceLoader` carries them: a root
+    that passes its bound does not admit an include or external extends that
+    exceeds the depth, element, or byte limit or violates the parser policy.
+    They cannot be combined with ``resource_policy``; that combination is
+    rejected before any input is read, and a policy's own ``parse`` is then
+    the only parser applied to the bytes it admitted.
+
     ``limits.max_resources`` counts the root and every newly retained
     dependency.  ``limits.max_expanded_elements`` counts each element spliced
     by an include or an external extends, including elements produced by a
     nested expansion, but not the original root tree.
     """
-    return _ClosureResolver(schema, resource_policy, limits).resolve()
+    reject_parser_override(resource_policy, xml_policy, xml_limits)
+    resolver = _ClosureResolver(schema, resource_policy, limits, xml_policy, xml_limits)
+    return resolver.resolve()
 
 
 def _document_identity(document: XdmDocument) -> str:

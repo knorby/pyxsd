@@ -115,7 +115,9 @@ class SchematronSchema:
         and accounts every one against the same closure budgets.
         ``xml_policy`` and ``xml_limits`` configure parsing only when no
         resource policy is supplied; combining them is rejected before any
-        input is read.
+        input is read. They govern the root and every dependency parsed
+        without a policy, so a bound the root satisfies also bounds each
+        include and external extends.
 
         ``query_binding`` overrides the authored ``@queryBinding``. ``limits``
         bounds resource closure, expansion, and expression compilation.
@@ -136,7 +138,13 @@ class SchematronSchema:
                 xml_policy=xml_policy,
                 xml_limits=xml_limits,
             )
-            resolved = resolve_resources(loaded, resource_policy=resource_policy, limits=limits)
+            resolved = resolve_resources(
+                loaded,
+                resource_policy=resource_policy,
+                limits=limits,
+                xml_policy=xml_policy,
+                xml_limits=xml_limits,
+            )
             expanded = expand_abstract(resolved, limits=limits)
             compiled = compile_expanded(
                 expanded,

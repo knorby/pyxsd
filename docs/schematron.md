@@ -101,7 +101,10 @@ not a successful validation report.
 stream. A remote schema or reference needs an authorizing `resource_policy`;
 without one it is a policy denial rather than a local filesystem path. An
 already-built XML `Element` is not accepted because it carries no parser
-evidence.
+evidence. Without a resource policy, `xml_policy` and `xml_limits` govern the
+root and every include and external extends alike, so a dependency cannot
+exceed a depth, element, or byte bound the root satisfies or carry a
+declaration the parser policy forbids.
 
 `SchematronSchema.validate` accepts:
 

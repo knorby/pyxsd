@@ -37,6 +37,7 @@ from pyxsd.schematron import (
     SchematronSchema,
 )
 from pyxsd.schematron import compile as compile_schematron
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 NS = "http://purl.oclc.org/dsdl/schematron"
 SVRL = "http://purl.oclc.org/dsdl/svrl"
@@ -434,3 +435,81 @@ def test_a_transport_failure_for_a_dependency_keeps_its_own_identity() -> None:
         compile_schematron(ROOT, resource_policy=_remote(transport))
 
     assert transport.requests == [ROOT, CHILD]
+
+
+# -- root XML parser controls reach every dependency --------------------------
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+#: Depth five: pattern, rule, assert, and two foreign elements.
+_DEEP_DEPENDENCY = _pattern(
+    "deep",
+    '<rule context="/root/a/b/c"><assert test="false()"><x xmlns="urn:x"><y/></x></assert></rule>',
+)
+
+
+def test_the_root_depth_limit_bounds_an_included_dependency(tmp_path: Path) -> None:
+    _write(tmp_path / "deep.sch", _DEEP_DEPENDENCY)
+    root = _write(tmp_path / "root.sch", _schema('<include href="deep.sch"/>'))
+    # The two-level root passes a bound its five-level dependency exceeds.
+    assert compile_schematron(root, xml_limits=XmlLimits(max_depth=5))
+
+    with pytest.raises(ResourcePolicyError, match="max_depth=4"):
+        compile_schematron(root, xml_limits=XmlLimits(max_depth=4))
+
+
+def test_the_root_depth_limit_bounds_an_extends_dependency(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "shared.sch",
+        f'<rule xmlns="{NS}" id="shared"><assert test="false()"><emph>'
+        '<x xmlns="urn:x"><y/></x></emph></assert></rule>',
+    )
+    root = _write(
+        tmp_path / "root.sch",
+        _schema(
+            '<pattern id="p"><rule context="/root"><extends href="shared.sch#shared"/></rule></pattern>'
+        ),
+    )
+    # The four-level root passes a bound its five-level dependency exceeds.
+    assert compile_schematron(root, xml_limits=XmlLimits(max_depth=5))
+
+    with pytest.raises(ResourcePolicyError, match="max_depth=4"):
+        compile_schematron(root, xml_limits=XmlLimits(max_depth=4))
+
+
+def test_the_root_element_limit_bounds_an_included_dependency(tmp_path: Path) -> None:
+    _write(tmp_path / "deep.sch", _DEEP_DEPENDENCY)
+    root = _write(tmp_path / "root.sch", _schema('<include href="deep.sch"/>'))
+    # The root has two start tags; the dependency has five.
+    assert compile_schematron(root, xml_limits=XmlLimits(max_elements=5))
+
+    with pytest.raises(ResourcePolicyError, match="max_elements=4"):
+        compile_schematron(root, xml_limits=XmlLimits(max_elements=4))
+
+
+def test_the_root_byte_limit_bounds_an_included_dependency(tmp_path: Path) -> None:
+    dependency = _write(tmp_path / "deep.sch", _DEEP_DEPENDENCY)
+    root = _write(tmp_path / "root.sch", _schema('<include href="deep.sch"/>'))
+    assert len(root.read_bytes()) < len(dependency.read_bytes())
+    assert compile_schematron(root, xml_limits=XmlLimits(max_bytes=len(dependency.read_bytes())))
+
+    with pytest.raises(ResourcePolicyError, match="max_bytes"):
+        compile_schematron(root, xml_limits=XmlLimits(max_bytes=len(dependency.read_bytes()) - 1))
+
+
+def test_the_root_parser_policy_governs_an_included_dependency(tmp_path: Path) -> None:
+    _write(
+        tmp_path / "dtd.sch",
+        '<!DOCTYPE pattern [<!ENTITY e "x">]>'
+        f'<pattern xmlns="{NS}" id="d"><rule context="/root"><assert test="false()">&e;</assert></rule></pattern>',
+    )
+    root = _write(tmp_path / "root.sch", _schema('<include href="dtd.sch"/>'))
+    assert compile_schematron(root)
+
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
+        compile_schematron(root, xml_policy=XmlParserPolicy.strict())

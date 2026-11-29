@@ -476,6 +476,108 @@ def test_parser_options_are_rejected_with_a_resource_policy(extra: str) -> None:
     assert policy.reads == []
 
 
+@pytest.mark.parametrize("extra", ["xml_policy", "xml_limits"])
+def test_resolver_rejects_parser_options_with_a_resource_policy(extra: str) -> None:
+    option = XmlParserPolicy.default() if extra == "xml_policy" else XmlLimits(max_bytes=10)
+    policy = RecordingPolicy(MINIMAL.encode("utf-8"))
+
+    with pytest.raises(ValueError) as source_error:
+        resolve_resources(
+            load_schema_source(io.StringIO(MINIMAL)),
+            resource_policy=policy,
+            **{extra: option},
+        )
+    with pytest.raises(ValueError) as relaxng_error:
+        RelaxNGSchema.compile("schema.sch", resource_policy=policy, **{extra: option})
+
+    assert str(source_error.value) == str(relaxng_error.value)
+    assert policy.reads == []
+
+
+def test_resolver_applies_root_xml_limits_to_dependencies(tmp_path: Path) -> None:
+    deep = _write_xml(
+        tmp_path / "deep.sch",
+        _pattern(
+            "deep",
+            '<s:rule context="a"><s:assert test="@a"><x xmlns="urn:x"><y/></x></s:assert></s:rule>',
+        ),
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:include href="deep.sch"/>'))
+    _write_xml(
+        tmp_path / "shared.sch",
+        f'<s:rule xmlns:s="{SCHEMATRON_NS}" id="shared">'
+        '<s:assert test="@a"><s:emph><x xmlns="urn:x"><y/></x></s:emph></s:assert></s:rule>',
+    )
+    extends_path = _write_xml(
+        tmp_path / "extends.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:extends href="shared.sch#shared"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    # Both dependencies nest five levels; each root is shallower, so a bound of
+    # five admits the whole closure and one of four fails only the dependency.
+    assert len(deep.read_bytes()) > len(root_path.read_bytes())
+    assert resolve_resources(load_schema_source(root_path), xml_limits=XmlLimits(max_depth=5))
+    assert resolve_resources(load_schema_source(root_path), xml_limits=XmlLimits(max_elements=5))
+    assert resolve_resources(
+        load_schema_source(root_path), xml_limits=XmlLimits(max_bytes=len(deep.read_bytes()))
+    )
+    assert resolve_resources(load_schema_source(extends_path), xml_limits=XmlLimits(max_depth=5))
+
+    with pytest.raises(ResourcePolicyError, match="max_depth=4"):
+        resolve_resources(load_schema_source(root_path), xml_limits=XmlLimits(max_depth=4))
+    with pytest.raises(ResourcePolicyError, match="max_elements=4"):
+        resolve_resources(load_schema_source(root_path), xml_limits=XmlLimits(max_elements=4))
+    with pytest.raises(ResourcePolicyError, match="max_bytes"):
+        resolve_resources(
+            load_schema_source(root_path),
+            xml_limits=XmlLimits(max_bytes=len(deep.read_bytes()) - 1),
+        )
+    with pytest.raises(ResourcePolicyError, match="max_depth=4"):
+        resolve_resources(load_schema_source(extends_path), xml_limits=XmlLimits(max_depth=4))
+
+
+def test_resolver_applies_root_parser_policy_to_dependencies(tmp_path: Path) -> None:
+    _write_xml(
+        tmp_path / "dtd.sch",
+        '<!DOCTYPE pattern [<!ENTITY e "x">]>'
+        f'<pattern xmlns="{SCHEMATRON_NS}" id="d">'
+        '<rule context="a"><assert test="@a">&e;</assert></rule></pattern>',
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:include href="dtd.sch"/>'))
+
+    assert resolve_resources(load_schema_source(root_path))
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
+        resolve_resources(load_schema_source(root_path), xml_policy=XmlParserPolicy.strict())
+
+
+def test_resolver_leaves_dependency_parsing_to_the_resource_policy(tmp_path: Path) -> None:
+    """A policy's parse is the only parser applied to the bytes it admitted."""
+    root_path = tmp_path / "root.sch"
+    nested_path = tmp_path / "nested.sch"
+    policy = FileSetPolicy(
+        {
+            str(root_path): _schema('<s:include href="nested.sch"/>').encode(),
+            str(nested_path): _pattern("nested", "").encode(),
+        }
+    )
+
+    resolved = resolve_resources(
+        load_schema_source(str(root_path), resource_policy=policy),
+        resource_policy=policy,
+    )
+
+    assert _identifier(resolved.root.children[0]) == "nested"
+    assert policy.reads == [
+        (str(root_path.resolve()), None, "schema"),
+        (str(nested_path.resolve()), str(root_path.resolve()), "schema"),
+    ]
+    assert policy.parsed == [str(root_path.resolve()), str(nested_path.resolve())]
+
+
 def test_xml_policy_denial_is_an_operational_error() -> None:
     source = (
         f'<!DOCTYPE schema [<!ENTITY boom "x">]><schema xmlns="{SCHEMATRON_NS}">&boom;</schema>'
