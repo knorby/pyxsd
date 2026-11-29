@@ -5,7 +5,8 @@ from decimal import Decimal
 
 import pytest
 
-from pyxsd.schemaless import JsonParseError, from_data, from_json
+from pyxsd import xsd_data_types as xsd
+from pyxsd.schemaless import JsonParseError, from_data, from_json, json_xdm
 from pyxsd.schemaless.json_xdm import json_to_xdm
 from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap
 
@@ -178,3 +179,56 @@ def test_unsupported_objects_are_rejected_before_the_converter(value):
     with pytest.raises(TypeError, match="not a native JSON scalar"):
         json_to_xdm(value, converter=_accepting_converter(calls))  # type: ignore[arg-type]
     assert calls == []
+
+
+def test_reverse_conversion_preserves_a_schema_derived_integer():
+    class DerivedInteger(xsd.PositiveInteger):
+        name = "customInteger"
+
+    number = 9007199254740993
+    item = XdmAtomic(DerivedInteger(number), "{urn:test}customInteger", DerivedInteger)
+    converted = json_xdm.xdm_to_native((item,))
+    assert type(converted) is int
+    assert converted == number
+
+
+@pytest.mark.parametrize("value", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")])
+def test_reverse_conversion_rejects_a_nonfinite_decimal_payload(value):
+    item = XdmAtomic(value, f"{{{XSD_NS}}}decimal")
+    with pytest.raises(ValueError, match="decimal"):
+        json_xdm.xdm_to_native((item,))
+
+
+@pytest.mark.parametrize(
+    ("key", "type_local"),
+    [
+        (XdmAtomic(42, f"{{{XSD_NS}}}string"), "string"),
+        (XdmAtomic.untyped_atomic("k"), "untypedAtomic"),
+    ],
+)
+def test_reverse_conversion_rejects_keys_other_than_xs_string_values(key, type_local):
+    with pytest.raises(ValueError, match=f"map key.*{type_local}"):
+        json_xdm.xdm_to_native((XdmMap([(key, ())]),))
+
+
+def test_reverse_conversion_accepts_an_untyped_atomic_with_native_storage():
+    assert json_xdm.xdm_to_native((XdmAtomic.untyped_atomic("text"),)) == "text"
+
+
+def test_reverse_conversion_rejects_an_integer_with_a_boolean_payload():
+    item = XdmAtomic(True, f"{{{XSD_NS}}}integer")
+    with pytest.raises(ValueError, match="integer"):
+        json_xdm.xdm_to_native((item,))
+
+
+def test_reverse_conversion_accepts_deep_array_members():
+    depth = 2000
+    sequence = ()
+    for _ in range(depth):
+        sequence = (XdmArray([sequence]),)
+
+    value = json_xdm.xdm_to_native(sequence)
+    for _ in range(depth):
+        assert isinstance(value, list)
+        [value] = value
+    assert value is None

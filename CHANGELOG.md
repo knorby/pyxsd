@@ -35,6 +35,11 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 - A native XSLT transformation engine covering XSLT 1.0, 2.0, and 3.0
   (non-streaming): templates, modes, keys, attribute sets, `xsl:number`
   formatting, result documents, packages, and the XPath 3.1 function library.
+- XSLT results convert directly into validated XSD or RELAX NG documents,
+  independent schemaless XML documents, or native JSON documents.
+  `CompiledStylesheet.as_transform()` accepts the same XML target choices;
+  conversion preserves exact result URIs and native JSON integer/decimal
+  precision without implicit serialization or I/O.
 - A conformance harness with per-profile baselines (`tests/xslt/baselines/`),
   family/exact `--filter` slices, `--skip-timeouts` fast censuses, and a
   self-describing partial-census format.

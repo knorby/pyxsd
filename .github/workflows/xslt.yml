@@ -25,16 +25,12 @@ permissions:
 
 jobs:
   xslt30:
-    # Manual runs only for now: the baselines were re-established on a
-    # different machine shape and the four-worker budget is not yet proven on
-    # CI runners.  Delete this condition to re-enable pull-request gating.
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # The regex and Unicode families are exercised with a real per-case
     # budget; four workers on a standard runner need the headroom.
     timeout-minutes: 90
     concurrency:
-      group: xslt-xslt30-${{ github.ref }}
+      group: xslt-xslt30-${{ github.ref }}-${{ matrix.python-version }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -86,11 +82,10 @@ jobs:
           if-no-files-found: ignore
 
   xslt20:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     concurrency:
-      group: xslt-xslt20-${{ github.ref }}
+      group: xslt-xslt20-${{ github.ref }}-${{ matrix.python-version }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -142,11 +137,10 @@ jobs:
           if-no-files-found: ignore
 
   xslt10:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: xslt-xslt10-${{ github.ref }}
+      group: xslt-xslt10-${{ github.ref }}-${{ matrix.python-version }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
