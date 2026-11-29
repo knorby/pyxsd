@@ -1,0 +1,914 @@
+"""Semantic compilation of an expanded Schematron source schema.
+
+Compilation consumes the immutable, resource-closed, abstract-expanded
+:class:`~pyxsd.schematron.ir.SourceSchema` from the earlier stages and returns
+an immutable :class:`~pyxsd.schematron.ir.CompiledSchema`.  It performs every
+static check the native validator must not repeat: identifiers and references,
+namespace-prefix declarations, lexical variable visibility, query-binding and
+edition gates, and explicit rejection of the 2025 constructs this core does
+not implement.
+
+Every query is compiled once through the internal
+:class:`~pyxsd.xslt.expression_host.XsltExpressionHost`.  Rule contexts are
+compiled as XSLT match patterns; every other query is a hosted expression.
+Top-level foreign XSLT declarations become one in-memory library module, so
+keys, stylesheet functions, global variables, and decimal formats behave as
+they do in a stylesheet.
+
+A compile failure is not an instance verdict.  :class:`SchematronCompileError`
+carries the responsible source occurrence, and host static errors are wrapped
+with that occurrence and retained as the cause.  An exhausted
+``max_expressions`` budget raises :class:`SchematronLimitError` with the
+``compile`` stage.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import NoReturn, cast
+
+from elementpath.helpers import is_ncname
+
+from pyxsd.resource_policy import ResourcePolicy
+from pyxsd.schematron.errors import SchematronCompileError
+from pyxsd.schematron.ir import (
+    ACTIVE_NAME,
+    ASSERT_NAME,
+    DIAGNOSTIC_NAME,
+    DIAGNOSTICS_NAME,
+    DIR_NAME,
+    EMPH_NAME,
+    EXTENDS_NAME,
+    GROUP_NAME,
+    INCLUDE_NAME,
+    LET_NAME,
+    NAME_NAME,
+    NS_NAME,
+    P_NAME,
+    PARAM_NAME,
+    PATTERN_NAME,
+    PHASE_NAME,
+    PROPERTIES_NAME,
+    PROPERTY_NAME,
+    REPORT_NAME,
+    RULE_NAME,
+    RULES_NAME,
+    SCHEMATRON_NS,
+    SPAN_NAME,
+    TITLE_NAME,
+    VALUE_OF_NAME,
+    CheckKind,
+    CompiledCheck,
+    CompiledDiagnostic,
+    CompiledLet,
+    CompiledMarkup,
+    CompiledMessagePart,
+    CompiledName,
+    CompiledPattern,
+    CompiledPhase,
+    CompiledProperty,
+    CompiledRule,
+    CompiledSchema,
+    CompiledText,
+    CompiledValueOf,
+    SourceElement,
+    SourceSchema,
+)
+from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits
+from pyxsd.xdm.nodes import NodeKind, XdmNode
+from pyxsd.xslt.compiler.context import XSLT_NS
+from pyxsd.xslt.errors import XsltStaticError
+from pyxsd.xslt.expression_host import (
+    HostedExpression,
+    HostedPattern,
+    HostScope,
+    LanguageVersion,
+    XsltExpressionHost,
+)
+
+__all__ = ["compile_expanded"]
+
+#: Supported query bindings and the XSLT language profile each selects.
+_SUPPORTED_BINDINGS: Mapping[str, LanguageVersion] = {
+    "xslt": "1.0",
+    "xslt2": "2.0",
+    "xslt3": "3.0",
+}
+
+#: Reserved binding names this core recognizes but does not implement.  They
+#: fail as unsupported; any other unrecognized name fails as unknown.  Neither
+#: falls back to XPath or XSLT.
+_KNOWN_UNSUPPORTED_BINDINGS = frozenset(
+    {"xpath", "xpath2", "xpath3", "xquery", "xquery3", "xquery30", "xquery31", "stx", "exslt"}
+)
+
+#: Prefixes the expression host supplies itself or that XML reserves.
+_RESERVED_PREFIXES = frozenset({"xml", "xmlns", "xsl", "xs", "fn"})
+
+
+def compile_expanded(
+    schema: SourceSchema,
+    *,
+    query_binding: str | None = None,
+    resource_policy: ResourcePolicy | None = None,
+    limits: SchematronCompileLimits | None = None,
+) -> CompiledSchema:
+    """Compile one expanded Schematron source model.
+
+    ``schema`` must already be resource-closed and abstract-expanded by
+    :func:`~pyxsd.schematron.resources.resolve_resources` and
+    :func:`~pyxsd.schematron.expand.expand_abstract`.  Attributes are read
+    through :meth:`~pyxsd.schematron.ir.SourceElement.attribute`, so substituted
+    abstract-pattern values and consumed attributes apply.
+
+    ``query_binding`` overrides ``schema/@queryBinding`` when given.  The
+    effective binding is case-insensitive: ``xslt`` selects XSLT 1.0 and is
+    the default, ``xslt2`` selects 2.0, and ``xslt3`` selects 3.0.  Any other
+    binding raises :class:`~pyxsd.schematron.errors.SchematronCompileError`;
+    there is no fallback.
+
+    Top-level ``xsl:*`` declaration elements are compiled into the host's
+    in-memory library module.  ``resource_policy`` authorizes the modules those
+    declarations import or include.
+
+    ``limits.max_expressions`` counts every compiled rule context, pattern
+    ``documents`` query, variable value, check test and subject, and message
+    ``value-of``/``name`` path.  A limit failure raises
+    :class:`~pyxsd.schematron.errors.SchematronLimitError`.
+
+    The result is immutable and holds no per-instance state.  A validation
+    opens a fresh session on :attr:`CompiledSchema.host`.
+    """
+    return _Compiler(schema, query_binding, resource_policy, limits).compile()
+
+
+class _Compiler:
+    """One semantic compilation pass over one expanded source model."""
+
+    def __init__(
+        self,
+        schema: SourceSchema,
+        query_binding: str | None,
+        resource_policy: ResourcePolicy | None,
+        limits: SchematronCompileLimits | None,
+    ) -> None:
+        self._root = schema.root
+        self._requested_binding = query_binding
+        self._resource_policy = resource_policy
+        self._counter = SchematronBudgetCounter("compile", limits)
+        self._binding = "xslt"
+        self._version: LanguageVersion = "1.0"
+        self._namespaces: dict[str, str] = {}
+        self._declarations: list[XdmNode] = []
+        self._phases: dict[str, SourceElement] = {}
+        self._active: dict[str, tuple[str, ...]] = {}
+        self._patterns: list[SourceElement] = []
+        self._pattern_ids: dict[str, SourceElement] = {}
+        self._pattern_order: list[str] = []
+        self._checks: list[SourceElement] = []
+        self._diagnostic_wrappers: dict[str, SourceElement] = {}
+        self._property_wrappers: dict[str, SourceElement] = {}
+        self._has_diagnostics = False
+        self._has_properties = False
+        self._ids: dict[str, int] = {}
+        self._check_references: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        self._all_let_names: set[str] = set()
+        self._host: XsltExpressionHost | None = None
+
+    def compile(self) -> CompiledSchema:
+        """Validate the source, build the host, and compile every definition."""
+        self._binding, self._version = self._resolve_binding()
+        self._validate_edition()
+        self._validate_source()
+        self._host = self._compile_host()
+        return self._build_schema()
+
+    # -- static validation ----------------------------------------------------
+
+    def _resolve_binding(self) -> tuple[str, LanguageVersion]:
+        """Resolve the effective query binding and its XSLT profile."""
+        declared = (
+            self._requested_binding
+            if self._requested_binding is not None
+            else self._root.attribute("queryBinding")
+        )
+        if declared is None:
+            return "xslt", "1.0"
+        normalized = declared.strip().lower()
+        if not normalized:
+            _fail("the queryBinding attribute must not be empty", self._root)
+        version = _SUPPORTED_BINDINGS.get(normalized)
+        if version is not None:
+            return normalized, version
+        if normalized in _KNOWN_UNSUPPORTED_BINDINGS:
+            _fail(
+                f"the query binding {normalized!r} is known but is not supported "
+                "by this compiler core",
+                self._root,
+            )
+        _fail(f"unknown query binding {normalized!r}", self._root)
+
+    def _validate_edition(self) -> None:
+        """Accept the defined 2025 edition value and reject every other one."""
+        edition = self._root.attribute("schematronEdition")
+        if edition is None:
+            return
+        if edition.strip() != "2025":
+            _fail(
+                f"unsupported Schematron edition {edition!r}; the only defined "
+                "schematronEdition value is '2025'",
+                self._root,
+            )
+
+    def _validate_source(self) -> None:
+        """Validate the complete source tree before any expression compiles."""
+        self._validate_id(self._root)
+        diagnostics_seen = False
+        properties_seen = False
+        for child in self._root.children:
+            name = _name(child)
+            if child.element.namespace_uri == XSLT_NS:
+                self._declarations.append(child.element)
+                continue
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            if name in (TITLE_NAME, P_NAME):
+                self._validate_id(child)
+            elif name == NS_NAME:
+                self._validate_namespace(child)
+            elif name == LET_NAME:
+                self._validate_let(child)
+            elif name == PHASE_NAME:
+                self._validate_phase(child)
+            elif name == PATTERN_NAME:
+                self._validate_pattern(child)
+            elif name == DIAGNOSTICS_NAME:
+                if diagnostics_seen:
+                    _fail("a schema may contain only one diagnostics section", child)
+                diagnostics_seen = True
+                self._has_diagnostics = True
+                self._validate_diagnostics(child)
+            elif name == PROPERTIES_NAME:
+                if properties_seen:
+                    _fail("a schema may contain only one properties section", child)
+                properties_seen = True
+                self._has_properties = True
+                self._validate_properties(child)
+            elif name == GROUP_NAME:
+                _unsupported("sch:group", child)
+            elif name == RULES_NAME:
+                _unsupported("sch:rules", child)
+            elif name == PARAM_NAME:
+                _unsupported("the schema-level sch:param external parameter", child)
+            elif name == INCLUDE_NAME:
+                _fail("an unresolved sch:include remained in the expanded schema", child)
+            elif name == EXTENDS_NAME:
+                _fail("an unresolved sch:extends remained in the expanded schema", child)
+            else:
+                _fail(f"unknown Schematron element sch:{_local(child)} at schema level", child)
+
+        if not self._patterns:
+            _fail("a Schematron schema requires at least one pattern", self._root)
+        self._validate_references()
+
+    def _validate_namespace(self, wrapper: SourceElement) -> None:
+        """Validate one ``sch:ns`` declaration and add its binding."""
+        prefix = wrapper.attribute("prefix")
+        if prefix is None:
+            _fail("a namespace declaration requires a prefix", wrapper)
+        _require_ncname(prefix, wrapper, "namespace prefix")
+        if prefix in _RESERVED_PREFIXES:
+            _fail(f"the namespace prefix {prefix!r} is reserved", wrapper)
+        if prefix in self._namespaces:
+            _fail(f"duplicate namespace prefix {prefix!r}", wrapper)
+        uri = wrapper.attribute("uri")
+        if uri is None:
+            _fail("a namespace declaration requires a uri", wrapper)
+        self._namespaces[prefix] = uri
+
+    def _validate_id(self, wrapper: SourceElement) -> None:
+        """Validate and register an ``id`` when the element carries one."""
+        value = wrapper.attribute("id")
+        if value is None:
+            return
+        _require_ncname(value, wrapper, "id")
+        identity = id(wrapper.element)
+        previous = self._ids.get(value)
+        if previous is not None and previous != identity:
+            _fail(f"duplicate id {value!r}", wrapper)
+        self._ids[value] = identity
+
+    def _validate_let(self, wrapper: SourceElement) -> None:
+        """Validate one variable declaration and record its name."""
+        name = wrapper.attribute("name")
+        if name is None:
+            _fail("a let requires a non-empty name", wrapper)
+        _require_ncname(name, wrapper, "let name")
+        if wrapper.attribute("as") is not None:
+            _unsupported("sch:let/@as typed variables", wrapper)
+        value = wrapper.attribute("value")
+        content = wrapper.children
+        if value is not None and content:
+            _fail("a let with a value attribute must not also have element content", wrapper)
+        if value is None and not content:
+            _fail("a let requires a value attribute or foreign element content", wrapper)
+        for child in content:
+            if child.element.namespace_uri == SCHEMATRON_NS:
+                _fail(
+                    "a let's element content must be foreign; "
+                    "it may not contain Schematron elements",
+                    child,
+                )
+        self._all_let_names.add(name)
+
+    def _validate_phase(self, wrapper: SourceElement) -> None:
+        """Validate one phase, its identifiers, and its active references."""
+        identifier = wrapper.attribute("id")
+        if identifier is None:
+            _fail("a phase requires a non-empty id", wrapper)
+        _require_ncname(identifier, wrapper, "phase id")
+        self._validate_id(wrapper)
+        if wrapper.attribute("when") is not None:
+            _unsupported("sch:phase/@when dynamic phases", wrapper)
+        if wrapper.attribute("from") is not None:
+            _unsupported("sch:phase/@from dynamic phases", wrapper)
+        active: list[str] = []
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == LET_NAME:
+                self._validate_let(child)
+            elif name == ACTIVE_NAME:
+                reference = child.attribute("pattern")
+                if reference is None:
+                    _fail("an active element requires a pattern reference", child)
+                _require_ncname(reference, child, "active pattern reference")
+                active.append(reference)
+            elif name in (TITLE_NAME, P_NAME):
+                self._validate_id(child)
+            elif name == GROUP_NAME:
+                _unsupported("sch:group", child)
+            elif name == RULES_NAME:
+                _unsupported("sch:rules", child)
+            elif name == INCLUDE_NAME:
+                _fail("an unresolved sch:include remained in a phase", child)
+            else:
+                _fail(f"unknown Schematron element sch:{_local(child)} in a phase", child)
+        self._phases[identifier] = wrapper
+        self._active[identifier] = tuple(active)
+
+    def _validate_pattern(self, wrapper: SourceElement) -> None:
+        """Validate one concrete pattern after abstract expansion."""
+        identifier = wrapper.attribute("id")
+        if identifier is not None:
+            self._validate_id(wrapper)
+            self._pattern_ids[identifier] = wrapper
+            self._pattern_order.append(identifier)
+        if wrapper.attribute("abstract") == "true":
+            _fail("an abstract pattern remained in the expanded schema", wrapper)
+        if wrapper.attribute("is-a") is not None:
+            _fail("an unresolved pattern is-a reference remained in the expanded schema", wrapper)
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == LET_NAME:
+                self._validate_let(child)
+            elif name == RULE_NAME:
+                self._validate_rule(child)
+            elif name in (TITLE_NAME, P_NAME):
+                self._validate_id(child)
+            elif name == PARAM_NAME:
+                _fail("a concrete pattern may not contain sch:param", child)
+            elif name == GROUP_NAME:
+                _unsupported("sch:group", child)
+            elif name == RULES_NAME:
+                _unsupported("sch:rules", child)
+            elif name == INCLUDE_NAME:
+                _fail("an unresolved sch:include remained in a pattern", child)
+            elif name == EXTENDS_NAME:
+                _fail("an unresolved sch:extends remained in a pattern", child)
+            else:
+                _fail(f"unknown Schematron element sch:{_local(child)} in a pattern", child)
+        self._patterns.append(wrapper)
+
+    def _validate_rule(self, wrapper: SourceElement) -> None:
+        """Validate one concrete rule and its checks."""
+        if wrapper.attribute("id") is not None:
+            self._validate_id(wrapper)
+        if wrapper.attribute("abstract") == "true":
+            _fail("an abstract rule remained in the expanded schema", wrapper)
+        if wrapper.attribute("context") is None:
+            _fail("a rule requires a context expression", wrapper)
+        if wrapper.attribute("visit-each") is not None:
+            _unsupported("sch:rule/@visit-each", wrapper)
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == LET_NAME:
+                self._validate_let(child)
+            elif name in (ASSERT_NAME, REPORT_NAME):
+                self._validate_check(child)
+            elif name in (TITLE_NAME, P_NAME):
+                self._validate_id(child)
+            elif name == EXTENDS_NAME:
+                _fail("an unresolved sch:extends remained in a rule", child)
+            elif name == INCLUDE_NAME:
+                _fail("an unresolved sch:include remained in a rule", child)
+            else:
+                _fail(f"unknown Schematron element sch:{_local(child)} in a rule", child)
+
+    def _validate_check(self, wrapper: SourceElement) -> None:
+        """Validate one assertion or report before its queries compile."""
+        kind = "assert" if _name(wrapper) == ASSERT_NAME else "report"
+        if wrapper.attribute("test") is None:
+            _fail(f"an {kind} requires a test expression", wrapper)
+        if wrapper.attribute("severity") is not None:
+            _unsupported(f"sch:{kind}/@severity", wrapper)
+        if wrapper.attribute("id") is not None:
+            self._validate_id(wrapper)
+        self._validate_message(wrapper, allow_name=True, label=kind)
+        self._checks.append(wrapper)
+
+    def _validate_message(self, wrapper: SourceElement, *, allow_name: bool, label: str) -> None:
+        """Validate the element structure of one message."""
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                # Foreign content is copied literally: its descendants are not
+                # Schematron message parts and carry no compiled queries.
+                continue
+            name = _name(child)
+            if name == VALUE_OF_NAME:
+                if child.attribute("select") is None:
+                    _fail("a value-of element requires a select attribute", child)
+            elif name == NAME_NAME:
+                if not allow_name:
+                    _fail(f"a name element is not allowed in a {label} message", child)
+            elif name in (EMPH_NAME, DIR_NAME, SPAN_NAME):
+                self._validate_message(child, allow_name=allow_name, label=label)
+            else:
+                _fail(
+                    f"unknown Schematron element sch:{_local(child)} in a {label} message",
+                    child,
+                )
+
+    def _validate_diagnostics(self, wrapper: SourceElement) -> None:
+        """Validate every diagnostic; messages compile once for the schema."""
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == DIAGNOSTIC_NAME:
+                identifier = child.attribute("id")
+                if identifier is None:
+                    _fail("a diagnostic requires a non-empty id", child)
+                _require_ncname(identifier, child, "diagnostic id")
+                self._validate_id(child)
+                self._validate_message(child, allow_name=False, label="diagnostic")
+                self._diagnostic_wrappers[identifier] = child
+            elif name == INCLUDE_NAME:
+                _fail("an unresolved sch:include remained in a diagnostics section", child)
+            else:
+                _fail(
+                    f"unknown Schematron element sch:{_local(child)} in a diagnostics section",
+                    child,
+                )
+
+    def _validate_properties(self, wrapper: SourceElement) -> None:
+        """Validate every property; messages compile once for the schema."""
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == PROPERTY_NAME:
+                identifier = child.attribute("id")
+                if identifier is None:
+                    _fail("a property requires a non-empty id", child)
+                _require_ncname(identifier, child, "property id")
+                self._validate_id(child)
+                self._validate_message(child, allow_name=True, label="property")
+                self._property_wrappers[identifier] = child
+            elif name == INCLUDE_NAME:
+                _fail("an unresolved sch:include remained in a properties section", child)
+            else:
+                _fail(
+                    f"unknown Schematron element sch:{_local(child)} in a properties section",
+                    child,
+                )
+
+    def _validate_references(self) -> None:
+        """Resolve phase, default-phase, diagnostic, and property references."""
+        for phase, active in self._active.items():
+            for reference in active:
+                if reference not in self._pattern_ids:
+                    _fail(
+                        f"the active phase reference {reference!r} does not name a pattern",
+                        self._phases[phase],
+                    )
+        default_phase = self._root.attribute("defaultPhase")
+        if default_phase is not None:
+            _require_ncname(default_phase, self._root, "defaultPhase")
+            if default_phase not in self._phases:
+                _fail(
+                    f"the defaultPhase reference {default_phase!r} does not name a phase",
+                    self._root,
+                )
+        for check in self._checks:
+            diagnostic_ids = self._idrefs(check, "diagnostics")
+            property_ids = self._idrefs(check, "properties")
+            if diagnostic_ids and not self._has_diagnostics:
+                _fail(
+                    f"the diagnostic reference {diagnostic_ids[0]!r} has no declarations",
+                    check,
+                )
+            for reference in diagnostic_ids:
+                if reference not in self._diagnostic_wrappers:
+                    _fail(
+                        f"the diagnostic reference {reference!r} does not name a diagnostic",
+                        check,
+                    )
+            if property_ids and not self._has_properties:
+                _fail(
+                    f"the property reference {property_ids[0]!r} has no declarations",
+                    check,
+                )
+            for reference in property_ids:
+                if reference not in self._property_wrappers:
+                    _fail(
+                        f"the property reference {reference!r} does not name a property",
+                        check,
+                    )
+            self._check_references[id(check.element)] = (diagnostic_ids, property_ids)
+
+    def _idrefs(self, wrapper: SourceElement, attribute: str) -> tuple[str, ...]:
+        """Parse and validate one whitespace-separated identifier list."""
+        value = wrapper.attribute(attribute)
+        if value is None:
+            return ()
+        references = tuple(value.split())
+        if not references:
+            _fail(f"the {attribute} attribute requires at least one identifier", wrapper)
+        for reference in references:
+            _require_ncname(reference, wrapper, f"{attribute} reference")
+        return references
+
+    # -- host and expression compilation --------------------------------------
+
+    def _compile_host(self) -> XsltExpressionHost:
+        """Compile the top-level XSLT declarations into the host library."""
+        try:
+            return XsltExpressionHost.compile(
+                tuple(self._declarations),
+                version=self._version,
+                base_uri=self._root.base_uri,
+                resource_policy=self._resource_policy,
+            )
+        except XsltStaticError as error:
+            raise SchematronCompileError(
+                f"invalid top-level XSLT declaration: {error}",
+                location=error.location,
+            ) from error
+
+    def _expression(
+        self,
+        wrapper: SourceElement,
+        attribute: str,
+        visible: frozenset[str],
+        label: str,
+    ) -> HostedExpression:
+        """Compile one query attribute as a hosted expression."""
+        assert self._host is not None
+        source = cast(str, wrapper.attribute(attribute))
+        self._counter.consume("max_expressions")
+        try:
+            return self._host.expression(
+                source,
+                scope=HostScope(
+                    namespaces=self._namespaces,
+                    variable_names=visible,
+                    base_uri=wrapper.base_uri,
+                ),
+            )
+        except XsltStaticError as error:
+            raise SchematronCompileError(
+                f"invalid {label} expression {source!r}: {error}",
+                location=wrapper.origin,
+            ) from error
+
+    def _pattern(
+        self,
+        wrapper: SourceElement,
+        attribute: str,
+        visible: frozenset[str],
+        label: str,
+    ) -> HostedPattern:
+        """Compile one query attribute as an XSLT match pattern."""
+        assert self._host is not None
+        source = cast(str, wrapper.attribute(attribute))
+        self._counter.consume("max_expressions")
+        try:
+            return self._host.pattern(
+                source,
+                scope=HostScope(
+                    namespaces=self._namespaces,
+                    variable_names=visible,
+                    base_uri=wrapper.base_uri,
+                ),
+            )
+        except XsltStaticError as error:
+            raise SchematronCompileError(
+                f"invalid {label} pattern {source!r}: {error}",
+                location=wrapper.origin,
+            ) from error
+
+    # -- compiled model -------------------------------------------------------
+
+    def _build_schema(self) -> CompiledSchema:
+        """Compile every definition in lexical schema order."""
+        diagnostics = self._compile_diagnostics()
+        properties = self._compile_properties()
+        root_lets: list[CompiledLet] = []
+        phases: dict[str, CompiledPhase] = {}
+        patterns: list[CompiledPattern] = []
+        schema_names: set[str] = set()
+        phase_names: set[str] = set()
+        pattern_names: set[str] = set()
+        for child in self._root.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == LET_NAME:
+                compiled = self._compile_let(child, frozenset(schema_names))
+                root_lets.append(compiled)
+                schema_names.add(compiled.name)
+            elif name == PHASE_NAME:
+                phase = self._compile_phase(child, schema_names)
+                phases[phase.id] = phase
+                phase_names.update(let.name for let in phase.lets)
+            elif name == PATTERN_NAME:
+                patterns.append(
+                    self._compile_pattern(child, schema_names, phase_names, pattern_names)
+                )
+        return CompiledSchema(
+            query_binding=self._binding,
+            xslt_version=self._version,
+            default_phase=self._root.attribute("defaultPhase"),
+            phases=phases,
+            patterns=tuple(patterns),
+            root_lets=tuple(root_lets),
+            namespaces=self._namespaces,
+            host=cast(XsltExpressionHost, self._host),
+            diagnostics=diagnostics,
+            properties=properties,
+        )
+
+    def _compile_diagnostics(self) -> dict[str, CompiledDiagnostic]:
+        """Compile every reusable diagnostic message once."""
+        visible = frozenset(self._all_let_names)
+        return {
+            identifier: CompiledDiagnostic(
+                id=identifier,
+                message=self._compile_message(wrapper, visible),
+                origin=wrapper.origin,
+                language=wrapper.language,
+                role=wrapper.attribute("role"),
+            )
+            for identifier, wrapper in self._diagnostic_wrappers.items()
+        }
+
+    def _compile_properties(self) -> dict[str, CompiledProperty]:
+        """Compile every reusable property message once."""
+        visible = frozenset(self._all_let_names)
+        return {
+            identifier: CompiledProperty(
+                id=identifier,
+                message=self._compile_message(wrapper, visible),
+                origin=wrapper.origin,
+                language=wrapper.language,
+                role=wrapper.attribute("role"),
+                scheme=wrapper.attribute("scheme"),
+            )
+            for identifier, wrapper in self._property_wrappers.items()
+        }
+
+    def _compile_phase(self, wrapper: SourceElement, schema_names: set[str]) -> CompiledPhase:
+        """Compile one phase's lexical variables and active pattern table."""
+        identifier = cast(str, wrapper.attribute("id"))
+        lets: list[CompiledLet] = []
+        visible = set(schema_names)
+        for child in wrapper.children:
+            if child.element.namespace_uri == SCHEMATRON_NS and _name(child) == LET_NAME:
+                compiled = self._compile_let(child, frozenset(visible))
+                lets.append(compiled)
+                visible.add(compiled.name)
+        active = set(self._active[identifier])
+        patterns = tuple(pattern_id for pattern_id in self._pattern_order if pattern_id in active)
+        return CompiledPhase(
+            id=identifier,
+            patterns=patterns,
+            lets=tuple(lets),
+            origin=wrapper.origin,
+        )
+
+    def _compile_pattern(
+        self,
+        wrapper: SourceElement,
+        schema_names: set[str],
+        phase_names: set[str],
+        pattern_names: set[str],
+    ) -> CompiledPattern:
+        """Compile one pattern, its global variables, and its rules."""
+        visible = set(schema_names) | set(phase_names) | set(pattern_names)
+        lets: list[CompiledLet] = []
+        rules: list[CompiledRule] = []
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == LET_NAME:
+                compiled = self._compile_let(child, frozenset(visible))
+                lets.append(compiled)
+                visible.add(compiled.name)
+                pattern_names.add(compiled.name)
+            elif name == RULE_NAME:
+                rules.append(self._compile_rule(child, frozenset(visible)))
+        documents = None
+        if wrapper.attribute("documents") is not None:
+            documents = self._expression(
+                wrapper, "documents", frozenset(visible), "pattern documents"
+            )
+        return CompiledPattern(
+            id=wrapper.attribute("id"),
+            documents=documents,
+            lets=tuple(lets),
+            rules=tuple(rules),
+            origin=wrapper.origin,
+        )
+
+    def _compile_rule(self, wrapper: SourceElement, global_visible: frozenset[str]) -> CompiledRule:
+        """Compile one rule's context, lexical variables, and checks."""
+        context = self._pattern(wrapper, "context", global_visible, "rule context")
+        visible = set(global_visible)
+        lets: list[CompiledLet] = []
+        checks: list[CompiledCheck] = []
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name == LET_NAME:
+                compiled = self._compile_let(child, frozenset(visible))
+                lets.append(compiled)
+                visible.add(compiled.name)
+            elif name in (ASSERT_NAME, REPORT_NAME):
+                checks.append(self._compile_check(child, frozenset(visible)))
+        subject = None
+        if wrapper.attribute("subject") is not None:
+            subject = self._expression(wrapper, "subject", frozenset(visible), "rule subject")
+        return CompiledRule(
+            id=wrapper.attribute("id"),
+            context=context,
+            subject=subject,
+            lets=tuple(lets),
+            checks=tuple(checks),
+            origin=wrapper.origin,
+            role=wrapper.attribute("role"),
+            flag=wrapper.attribute("flag"),
+        )
+
+    def _compile_check(self, wrapper: SourceElement, visible: frozenset[str]) -> CompiledCheck:
+        """Compile one assertion or report and its message tree."""
+        kind: CheckKind = "assert" if _name(wrapper) == ASSERT_NAME else "report"
+        test = self._expression(wrapper, "test", visible, f"{kind} test")
+        subject = None
+        if wrapper.attribute("subject") is not None:
+            subject = self._expression(wrapper, "subject", visible, f"{kind} subject")
+        diagnostic_ids, property_ids = self._check_references[id(wrapper.element)]
+        return CompiledCheck(
+            kind=kind,
+            test=test,
+            id=wrapper.attribute("id"),
+            subject=subject,
+            message=self._compile_message(wrapper, visible),
+            diagnostic_ids=diagnostic_ids,
+            property_ids=property_ids,
+            origin=wrapper.origin,
+            language=wrapper.language,
+            role=wrapper.attribute("role"),
+            flag=wrapper.attribute("flag"),
+            see=wrapper.attribute("see"),
+            fpi=wrapper.attribute("fpi"),
+            icon=wrapper.attribute("icon"),
+        )
+
+    def _compile_let(self, wrapper: SourceElement, visible: frozenset[str]) -> CompiledLet:
+        """Compile one variable declaration in its lexical scope."""
+        name = cast(str, wrapper.attribute("name"))
+        if name in visible:
+            _fail(f"duplicate variable name {name!r} in this lexical scope", wrapper)
+        value = None
+        content: tuple[SourceElement, ...] = ()
+        if wrapper.attribute("value") is not None:
+            value = self._expression(wrapper, "value", visible, f"let {name!r}")
+        else:
+            content = tuple(wrapper.children)
+        return CompiledLet(
+            name=name,
+            value=value,
+            content=content,
+            origin=wrapper.origin,
+        )
+
+    def _compile_message(
+        self,
+        wrapper: SourceElement,
+        visible: frozenset[str],
+        *,
+        literal: bool = False,
+    ) -> tuple[CompiledMessagePart, ...]:
+        """Compile a message's text and element structure into parts.
+
+        A ``literal`` subtree is foreign markup: it and its descendants are
+        copied as markup, so a same-named element inside it is never treated
+        as a compiled ``value-of`` or ``name``.
+        """
+        wrappers = {id(child.element): child for child in wrapper.children}
+        parts: list[CompiledMessagePart] = []
+        for node in wrapper.element.children:
+            if node.kind is NodeKind.TEXT:
+                parts.append(CompiledText(node.string_value))
+                continue
+            if node.kind is not NodeKind.ELEMENT:
+                continue
+            child = wrappers[id(node)]
+            if literal or child.element.namespace_uri != SCHEMATRON_NS:
+                parts.append(
+                    CompiledMarkup(
+                        name=cast(str, node.name),
+                        attributes=_attributes(node),
+                        children=self._compile_message(child, visible, literal=True),
+                        origin=child.origin,
+                    )
+                )
+                continue
+            name = _name(child)
+            if name == VALUE_OF_NAME:
+                parts.append(
+                    CompiledValueOf(
+                        select=self._expression(child, "select", visible, "value-of"),
+                        origin=child.origin,
+                    )
+                )
+            elif name == NAME_NAME:
+                path = None
+                if child.attribute("path") is not None:
+                    path = self._expression(child, "path", visible, "name path")
+                parts.append(CompiledName(path=path, origin=child.origin))
+            else:
+                parts.append(
+                    CompiledMarkup(
+                        name=name,
+                        attributes=_attributes(node),
+                        children=self._compile_message(child, visible),
+                        origin=child.origin,
+                    )
+                )
+        return tuple(parts)
+
+
+def _attributes(node: XdmNode) -> tuple[tuple[str, str], ...]:
+    """Return one element's attributes as expanded-name/value pairs."""
+    return tuple(
+        (cast(str, attribute.name), attribute.string_value) for attribute in node.attributes
+    )
+
+
+def _name(wrapper: SourceElement) -> str:
+    """Return one wrapper's expanded element name."""
+    return cast(str, wrapper.element.name)
+
+
+def _local(wrapper: SourceElement) -> str:
+    """Return one wrapper's local element name for diagnostics."""
+    return cast(str, wrapper.element.local_name)
+
+
+def _require_ncname(value: str, wrapper: SourceElement, label: str) -> None:
+    """Reject a value that is not an XML NCName."""
+    if not is_ncname(value):
+        _fail(f"the {label} {value!r} is not a valid NCName", wrapper)
+
+
+def _fail(message: str, wrapper: SourceElement) -> NoReturn:
+    """Raise a compile error carrying the wrapper's source occurrence."""
+    raise SchematronCompileError(message, location=wrapper.origin)
+
+
+def _unsupported(feature: str, wrapper: SourceElement) -> NoReturn:
+    """Reject one feature this 2016-compatible core does not implement."""
+    raise SchematronCompileError(
+        f"{feature} is an ISO/IEC 19757-3:2025 feature; this compiler core "
+        "implements the 2016-compatible language and rejects it explicitly",
+        location=wrapper.origin,
+    )

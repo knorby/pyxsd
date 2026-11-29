@@ -10,6 +10,13 @@ All collections are immutable: children and resources are tuples and
 namespace bindings are exposed through a read-only mapping.  Expansion stages
 overlay effective attribute values on the immutable XDM element instead of
 rewriting it, so one admitted tree can supply several expanded views.
+
+The compiled half of this module is the compiler's output.  It holds only
+immutable definitions and handles owned by one
+:class:`~pyxsd.xslt.expression_host.XsltExpressionHost`; evaluation state
+belongs to a later validation session.  Every query, including message
+``value-of`` and ``name`` paths, is compiled once, so a validator never
+recompiles a schema expression.
 """
 
 from __future__ import annotations
@@ -17,25 +24,60 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Literal
 
 from pyxsd.locations import IssueLocation
 from pyxsd.namespaces import clark
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
+from pyxsd.xslt.expression_host import (
+    HostedExpression,
+    HostedPattern,
+    LanguageVersion,
+    XsltExpressionHost,
+)
 
 __all__ = [
+    "ACTIVE_NAME",
     "ASSERT_NAME",
+    "DIAGNOSTICS_NAME",
+    "DIAGNOSTIC_NAME",
+    "DIR_NAME",
+    "EMPH_NAME",
     "EXTENDS_NAME",
+    "GROUP_NAME",
     "INCLUDE_NAME",
     "LET_NAME",
     "LIBRARY_NAME",
     "NAME_NAME",
+    "NS_NAME",
     "PARAM_NAME",
     "PATTERN_NAME",
+    "PHASE_NAME",
+    "PROPERTIES_NAME",
+    "PROPERTY_NAME",
+    "P_NAME",
     "REPORT_NAME",
+    "RULES_NAME",
     "RULE_NAME",
     "SCHEMATRON_NS",
     "SCHEMA_NAME",
+    "SPAN_NAME",
+    "TITLE_NAME",
     "VALUE_OF_NAME",
+    "CheckKind",
+    "CompiledCheck",
+    "CompiledDiagnostic",
+    "CompiledLet",
+    "CompiledMarkup",
+    "CompiledMessagePart",
+    "CompiledName",
+    "CompiledPattern",
+    "CompiledPhase",
+    "CompiledProperty",
+    "CompiledRule",
+    "CompiledSchema",
+    "CompiledText",
+    "CompiledValueOf",
     "SourceElement",
     "SourceSchema",
 ]
@@ -78,6 +120,48 @@ NAME_NAME = clark(SCHEMATRON_NS, "name")
 
 #: The ISO/IEC 19757-3:2025 library root, reserved for the later 2025 phase.
 LIBRARY_NAME = clark(SCHEMATRON_NS, "library")
+
+#: The phase element that groups active patterns.
+PHASE_NAME = clark(SCHEMATRON_NS, "phase")
+
+#: The phase child that activates one pattern.
+ACTIVE_NAME = clark(SCHEMATRON_NS, "active")
+
+#: The diagnostics container.
+DIAGNOSTICS_NAME = clark(SCHEMATRON_NS, "diagnostics")
+
+#: One reusable diagnostic message.
+DIAGNOSTIC_NAME = clark(SCHEMATRON_NS, "diagnostic")
+
+#: The properties container.
+PROPERTIES_NAME = clark(SCHEMATRON_NS, "properties")
+
+#: One reusable property message.
+PROPERTY_NAME = clark(SCHEMATRON_NS, "property")
+
+#: The namespace-prefix declaration.
+NS_NAME = clark(SCHEMATRON_NS, "ns")
+
+#: The documentation title element.
+TITLE_NAME = clark(SCHEMATRON_NS, "title")
+
+#: The documentation paragraph element.
+P_NAME = clark(SCHEMATRON_NS, "p")
+
+#: The 2025 group container.
+GROUP_NAME = clark(SCHEMATRON_NS, "group")
+
+#: The 2025 abstract-rule container.
+RULES_NAME = clark(SCHEMATRON_NS, "rules")
+
+#: The emphasis message element.
+EMPH_NAME = clark(SCHEMATRON_NS, "emph")
+
+#: The direction message element.
+DIR_NAME = clark(SCHEMATRON_NS, "dir")
+
+#: The span message element.
+SPAN_NAME = clark(SCHEMATRON_NS, "span")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,3 +240,204 @@ class SourceSchema:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "resources", tuple(self.resources))
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledLet:
+    """One lexical variable declaration compiled into the expression host.
+
+    ``value`` is the compiled query of a ``let/@value`` declaration.
+    ``content`` holds the foreign element wrappers of a declaration whose
+    value is element content, in which case ``value`` is ``None``.  Exactly
+    one of the two is present.  ``name`` is the unprefixed variable name and
+    ``origin`` is the declaration element's exact source occurrence.
+    """
+
+    name: str
+    value: HostedExpression | None
+    content: tuple[SourceElement, ...]
+    origin: IssueLocation | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledText:
+    """Literal text inside a check, diagnostic, or property message."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledValueOf:
+    """A message ``value-of`` whose selection is compiled once."""
+
+    select: HostedExpression
+    origin: IssueLocation | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledName:
+    """A message ``name`` with its optional, compiled path query."""
+
+    path: HostedExpression | None
+    origin: IssueLocation | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledMarkup:
+    """One message element, such as ``emph``, ``dir``, or foreign markup.
+
+    ``name`` is an expanded name and ``attributes`` carries expanded
+    attribute names in document order.  The part tree preserves the authored
+    message structure for native outcomes and SVRL without reparsing.
+    """
+
+    name: str
+    attributes: tuple[tuple[str, str], ...]
+    children: tuple[CompiledMessagePart, ...]
+    origin: IssueLocation | None
+
+
+CompiledMessagePart = CompiledText | CompiledValueOf | CompiledName | CompiledMarkup
+
+#: The two outcome-producing check kinds.
+CheckKind = Literal["assert", "report"]
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledCheck:
+    """One compiled ``assert`` or ``report``.
+
+    ``test`` is evaluated in the rule context; ``subject`` optionally narrows
+    the reported nodes.  ``message`` is the compiled part tree, and
+    ``diagnostic_ids``/``property_ids`` name reusable messages on
+    :class:`CompiledSchema`.  ``kind`` distinguishes a failed assertion from
+    a successful report.
+    """
+
+    kind: CheckKind
+    test: HostedExpression
+    id: str | None
+    subject: HostedExpression | None
+    message: tuple[CompiledMessagePart, ...]
+    diagnostic_ids: tuple[str, ...]
+    property_ids: tuple[str, ...]
+    origin: IssueLocation | None
+    language: str | None
+    role: str | None
+    flag: str | None
+    see: str | None
+    fpi: str | None
+    icon: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledRule:
+    """One concrete rule with its lexical variables and checks.
+
+    ``context`` is an XSLT match pattern.  ``lets`` are scoped to the rule and
+    are evaluated at the matched context node in lexical order before any
+    check.  ``subject`` is the rule-level subject path, when authored.
+    """
+
+    id: str | None
+    context: HostedPattern
+    subject: HostedExpression | None
+    lets: tuple[CompiledLet, ...]
+    checks: tuple[CompiledCheck, ...]
+    origin: IssueLocation | None
+    role: str | None
+    flag: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledPattern:
+    """One concrete pattern in lexical schema order.
+
+    ``documents`` is the compiled subordinate-document query evaluated at the
+    original instance root.  ``lets`` are pattern-level variables; they are
+    global in the 2016-compatible core and therefore visible to later
+    patterns as well as to every rule of this pattern.  A validator evaluates
+    them at the instance root in schema pattern order.
+    """
+
+    id: str | None
+    documents: HostedExpression | None
+    lets: tuple[CompiledLet, ...]
+    rules: tuple[CompiledRule, ...]
+    origin: IssueLocation | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledPhase:
+    """One declared phase.
+
+    ``patterns`` holds the active pattern identifiers in lexical pattern
+    order, regardless of the order of the authored ``active`` references.
+    ``lets`` are evaluated at the instance root after schema-level variables
+    and before pattern variables whenever this phase is selected.
+    """
+
+    id: str
+    patterns: tuple[str, ...]
+    lets: tuple[CompiledLet, ...]
+    origin: IssueLocation | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledDiagnostic:
+    """One reusable diagnostic message, compiled once."""
+
+    id: str
+    message: tuple[CompiledMessagePart, ...]
+    origin: IssueLocation | None
+    language: str | None
+    role: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledProperty:
+    """One reusable property message, compiled once."""
+
+    id: str
+    message: tuple[CompiledMessagePart, ...]
+    origin: IssueLocation | None
+    language: str | None
+    role: str | None
+    scheme: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledSchema:
+    """One immutable compiled Schematron schema.
+
+    The value is safe to share: it holds no per-instance state, and every
+    handle belongs to ``host``.  A validation opens a fresh session on that
+    host and evaluates the stored definitions.
+
+    ``query_binding`` is the effective binding name in lower case (``xslt``
+    when the schema omits one) and ``xslt_version`` is the host's selected
+    language profile.  ``default_phase`` is the authored ``defaultPhase`` or
+    ``None``.  ``root_lets`` are schema-level variables; pattern-level
+    variables remain on their patterns.  A validator evaluates root lets,
+    then the selected phase's lets, then every pattern's lets in lexical
+    order, before matching rules.
+    """
+
+    query_binding: str
+    xslt_version: LanguageVersion
+    default_phase: str | None
+    phases: Mapping[str, CompiledPhase]
+    patterns: tuple[CompiledPattern, ...]
+    root_lets: tuple[CompiledLet, ...]
+    namespaces: Mapping[str, str]
+    host: XsltExpressionHost = field(repr=False, compare=False)
+    diagnostics: Mapping[str, CompiledDiagnostic]
+    properties: Mapping[str, CompiledProperty]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "phases", MappingProxyType(dict(self.phases)))
+        object.__setattr__(self, "patterns", tuple(self.patterns))
+        object.__setattr__(self, "root_lets", tuple(self.root_lets))
+        object.__setattr__(self, "namespaces", MappingProxyType(dict(self.namespaces)))
+        object.__setattr__(self, "diagnostics", MappingProxyType(dict(self.diagnostics)))
+        object.__setattr__(self, "properties", MappingProxyType(dict(self.properties)))
