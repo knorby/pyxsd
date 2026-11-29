@@ -30,7 +30,7 @@ jobs:
     # budget; four workers on a standard runner need the headroom.
     timeout-minutes: 90
     concurrency:
-      group: xslt-xslt30-${{ github.ref }}
+      group: xslt-xslt30-${{ github.ref }}-${{ matrix.python-version }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -85,7 +85,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     concurrency:
-      group: xslt-xslt20-${{ github.ref }}
+      group: xslt-xslt20-${{ github.ref }}-${{ matrix.python-version }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: xslt-xslt10-${{ github.ref }}
+      group: xslt-xslt10-${{ github.ref }}-${{ matrix.python-version }}
       cancel-in-progress: false
     strategy:
       fail-fast: false

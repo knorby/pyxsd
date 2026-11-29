@@ -729,6 +729,14 @@ def test_conformance_workflow_runs_for_matching_pull_requests() -> None:
         assert condition is None or "pull_request" in condition
 
 
+def test_conformance_matrix_jobs_have_distinct_concurrency_groups() -> None:
+    """Python jobs in one profile must queue independently, not cancel peers."""
+    for job in load_workflow()["jobs"].values():
+        concurrency = job["concurrency"]
+        assert "${{ matrix.python-version }}" in concurrency["group"]
+        assert concurrency["cancel-in-progress"] is False
+
+
 def test_conformance_workflow_reacts_to_dependency_lock_changes() -> None:
     """A dependency-only change still exercises the conformance gate."""
     workflow = load_workflow()
