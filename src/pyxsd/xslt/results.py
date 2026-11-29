@@ -396,7 +396,9 @@ class TransformationResult:
         entry = self._entry(uri)
         if schema is not None and not isinstance(schema, (Schema, RelaxNGSchema)):
             raise TypeError("schema must be a compiled pyxsd Schema, RelaxNGSchema, or None")
-        document = _document_from_xdm(_document_tree(entry), schema)
+        result_kind = "principal" if uri is None else "secondary"
+        tree = _document_tree(entry, result_kind=result_kind)
+        document = _document_from_xdm(tree, schema, result_kind=result_kind)
         if not document.is_valid:
             raise ValidationError(
                 "the transformation result is not valid against the target schema: "

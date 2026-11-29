@@ -296,8 +296,8 @@ def _capture_element(
             if child.tag is ET.Comment:
                 builder.comment(child.text or "")
             elif child.tag is ET.ProcessingInstruction:
-                target, _, data = (child.text or "").partition(" ")
-                builder.processing_instruction(target, data)
+                target, *data = re.split(r"[ \t\r\n]+", child.text or "", maxsplit=1)
+                builder.processing_instruction(target, data[0] if data else "")
             else:
                 visit(child, frame)
             if child.tail:

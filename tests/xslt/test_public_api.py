@@ -2,6 +2,8 @@
 
 from inspect import Parameter, signature
 
+from pyxsd import Document
+from pyxsd.schemaless import JsonDocument
 from pyxsd.xslt import CompiledStylesheet, TransformationResult
 
 
@@ -17,8 +19,32 @@ def test_to_document_public_signature() -> None:
     assert method.return_annotation == "Document"
 
 
-def test_as_transform_public_target_parameter() -> None:
+def test_to_json_document_public_signature() -> None:
+    method = signature(TransformationResult.to_json_document)
+    assert tuple(method.parameters) == ("self", "uri")
+    assert method.parameters["uri"] == Parameter(
+        "uri", Parameter.KEYWORD_ONLY, default=None, annotation="str | None"
+    )
+    assert method.return_annotation == "JsonDocument"
+
+
+def test_as_transform_public_signature() -> None:
     method = signature(CompiledStylesheet.as_transform)
+    assert tuple(method.parameters) == ("self", "target_schema", "on_result")
     assert method.parameters["target_schema"] == Parameter(
         "target_schema", Parameter.KEYWORD_ONLY, annotation="Schema | RelaxNGSchema | None"
     )
+    assert method.parameters["on_result"] == Parameter(
+        "on_result",
+        Parameter.KEYWORD_ONLY,
+        default=None,
+        annotation="Callable[[TransformationResult], None] | None",
+    )
+    assert method.return_annotation == "XsltDocumentTransform"
+
+
+def test_json_document_keeps_a_separate_public_api() -> None:
+    assert not issubclass(JsonDocument, Document)
+    assert not hasattr(JsonDocument, "transform")
+    assert not hasattr(JsonDocument, "as_json_transform")
+    assert not hasattr(CompiledStylesheet, "as_json_transform")

@@ -116,7 +116,7 @@ class XsltDocumentTransform:
         return _document_from_xdm(tree, self._target_schema)
 
 
-def _document_tree(entry: ResultEntry) -> XdmDocument:
+def _document_tree(entry: ResultEntry, *, result_kind: str = "principal") -> XdmDocument:
     """Return the delivered document or the sole raw document without wrapping."""
     if entry.tree is not None:
         return entry.tree
@@ -124,17 +124,22 @@ def _document_tree(entry: ResultEntry) -> XdmDocument:
     if len(raw) == 1 and isinstance(raw[0], XdmDocument):
         return raw[0]
     raise ResultShapeError(
-        "the principal result is not a document tree; request delivery='document', "
+        f"the {result_kind} result is not a document tree; request delivery='document', "
         "honor a tree-building output method, or inspect the raw sequence"
     )
 
 
-def _document_from_xdm(tree: XdmDocument, target_schema: Schema | RelaxNGSchema | None) -> Document:
+def _document_from_xdm(
+    tree: XdmDocument,
+    target_schema: Schema | RelaxNGSchema | None,
+    *,
+    result_kind: str = "principal",
+) -> Document:
     """Bind an XDM document to the selected target with a fresh XDM view."""
     root_element = tree.root_element
     if root_element is None:
         raise ResultShapeError(
-            "the stylesheet's principal result has no document element; "
+            f"the stylesheet's {result_kind} result has no document element; "
             "it cannot be bound as an XML document"
         )
     if target_schema is None:

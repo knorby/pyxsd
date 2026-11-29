@@ -227,7 +227,7 @@ def test_to_document_rejects_a_selected_non_document(result_target_schema: Schem
         ResultEntry((_document(b"<principal/>"),)), secondary={SECONDARY_URI: secondary}
     )
 
-    with pytest.raises(ResultShapeError):
+    with pytest.raises(ResultShapeError, match="secondary result is not a document tree"):
         result.to_document(result_target_schema, uri=SECONDARY_URI)
 
 
@@ -236,8 +236,20 @@ def test_to_document_rejects_a_tree_without_a_document_element(
 ) -> None:
     result = TransformationResult(ResultEntry((), tree=_build_result_tree(())))
 
-    with pytest.raises(ResultShapeError, match="no document element"):
+    with pytest.raises(ResultShapeError, match="principal result has no document element"):
         result.to_document(result_target_schema)
+
+
+def test_to_document_rejects_a_secondary_tree_without_a_document_element(
+    result_target_schema: Schema,
+) -> None:
+    secondary = ResultEntry((), tree=_build_result_tree(()), output_uri=SECONDARY_URI)
+    result = TransformationResult(
+        ResultEntry((_document(b"<principal/>"),)), secondary={SECONDARY_URI: secondary}
+    )
+
+    with pytest.raises(ResultShapeError, match="secondary result has no document element"):
+        result.to_document(result_target_schema, uri=SECONDARY_URI)
 
 
 def test_to_document_reports_xsd_validation_errors(result_target_schema: Schema) -> None:

@@ -370,3 +370,26 @@ def test_trusted_unqualified_element_capture_preserves_recorded_default_for_qnam
     root = document.to_xdm().root_element
     assert root.name == "label"
     assert root.in_scope_namespaces[""] == "urn:kind"
+
+
+@pytest.mark.parametrize(
+    "separator", [" ", "\t", "\r", "\n", ""], ids=["space", "tab", "cr", "lf", "empty"]
+)
+def test_trusted_element_capture_splits_processing_instruction_on_xml_whitespace(
+    source_schema: RelaxNGSchema, separator: str
+) -> None:
+    tree = ET.Element("{urn:source}note")
+    amount = ET.SubElement(tree, "{urn:source}amount")
+    amount.text = "42"
+    instruction = ET.ProcessingInstruction("next")
+    data = "digit\tand space " if separator else ""
+    instruction.text = f"next{separator}{data}"
+    amount.append(instruction)
+
+    document = source_schema.parse(tree, typed=False, capture_xdm=True)
+
+    assert document.is_valid
+    node = document.to_xdm().root_element.children[0].children[-1]
+    assert node.kind is NodeKind.PROCESSING_INSTRUCTION
+    assert node.name == "next"
+    assert node.string_value == data
