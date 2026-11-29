@@ -28,10 +28,12 @@ __all__ = [
     "validate_dispositions",
 ]
 
-_KINDS = frozenset({"feature", "validity", "expectation"})
+_KINDS = frozenset({"feature", "validity", "expectation", "oracle"})
 _SCALAR_FIELDS = ("id", "kind", "feature", "reason", "standards")
 _EXPECTATION_FIELDS = ("upstream_expectation", "replacement_expectation")
-_FIELDS = frozenset(_SCALAR_FIELDS + _EXPECTATION_FIELDS + ("cases", "expected_valid"))
+_FIELDS = frozenset(
+    _SCALAR_FIELDS + _EXPECTATION_FIELDS + ("cases", "expected_valid", "added_expectations")
+)
 
 
 class DispositionError(Exception):
@@ -51,6 +53,7 @@ class Disposition:
     expected_valid: bool | None = None
     upstream_expectation: str | None = None
     replacement_expectation: str | None = None
+    added_expectations: tuple[str, ...] = ()
 
 
 def load_dispositions(path: Path) -> tuple[Disposition, ...]:
@@ -121,11 +124,23 @@ def _entry_values(entry: dict[str, object], where: str) -> dict[str, object]:
     replacement = entry.get("replacement_expectation")
     if replacement is not None and not isinstance(replacement, str):
         raise DispositionError(f"{where}: replacement_expectation must be a string")
+    raw_added = entry.get("added_expectations", [])
+    if not isinstance(raw_added, list) or not all(
+        isinstance(item, str) and item.strip() for item in raw_added
+    ):
+        raise DispositionError(f"{where}: added_expectations must be an array of strings")
+    if len(set(raw_added)) != len(raw_added):
+        raise DispositionError(f"{where}: duplicate added expectation")
+    added = tuple(raw_added)
 
     if kind == "feature":
         if expected_valid is not None or upstream is not None or replacement is not None:
             raise DispositionError(
                 f"{where}: a feature disposition must not carry validity or expectation fields"
+            )
+        if added:
+            raise DispositionError(
+                f"{where}: a feature disposition must not carry added expectations"
             )
         if standards is not None:
             raise DispositionError(f"{where}: a feature disposition must not carry standards")
@@ -134,20 +149,30 @@ def _entry_values(entry: dict[str, object], where: str) -> dict[str, object]:
             raise DispositionError(f"{where}: validity requires expected_valid")
         if not standards or not standards.strip():
             raise DispositionError(f"{where}: validity requires standards")
-        if upstream is not None or replacement is not None:
+        if upstream is not None or replacement is not None or added:
             raise DispositionError(
                 f"{where}: a validity disposition must not carry expectation fields"
             )
-    else:
+    elif kind == "expectation":
         if not upstream or not upstream.strip():
             raise DispositionError(f"{where}: expectation requires upstream_expectation")
         if not replacement or not replacement.strip():
             raise DispositionError(f"{where}: expectation requires replacement_expectation")
         if not standards or not standards.strip():
             raise DispositionError(f"{where}: expectation requires standards")
-        if expected_valid is not None:
+        if expected_valid is not None or added:
             raise DispositionError(
-                f"{where}: an expectation disposition must not carry expected_valid"
+                f"{where}: an expectation disposition must not carry expected_valid "
+                "or added_expectations"
+            )
+    else:
+        if not added:
+            raise DispositionError(f"{where}: oracle requires added_expectations")
+        if not standards or not standards.strip():
+            raise DispositionError(f"{where}: oracle requires standards")
+        if expected_valid is not None or upstream is not None or replacement is not None:
+            raise DispositionError(
+                f"{where}: an oracle disposition must not carry validity or replacement fields"
             )
 
     return {
@@ -160,6 +185,7 @@ def _entry_values(entry: dict[str, object], where: str) -> dict[str, object]:
         "expected_valid": expected_valid,
         "upstream_expectation": upstream,
         "replacement_expectation": replacement,
+        "added_expectations": added,
     }
 
 
@@ -172,6 +198,7 @@ def validate_dispositions(
     claimed_features: set[tuple[str, str]] = set()
     claimed_validity: set[str] = set()
     claimed_expectations: set[tuple[str, str]] = set()
+    claimed_oracles: set[str] = set()
     kinds_by_case: dict[str, set[str]] = defaultdict(set)
     seen_ids: set[str] = set()
 
@@ -190,7 +217,7 @@ def validate_dispositions(
             problems.append(f"{label}: feature is blank")
         if not entry.reason.strip():
             problems.append(f"{label}: reason is blank")
-        if entry.kind in {"validity", "expectation"} and not (
+        if entry.kind in {"validity", "expectation", "oracle"} and not (
             entry.standards and entry.standards.strip()
         ):
             problems.append(f"{label}: standards is blank")
@@ -220,7 +247,7 @@ def validate_dispositions(
                     kinds_by_case,
                     problems,
                 )
-            else:
+            elif entry.kind == "expectation":
                 _validate_expectation_entry(
                     entry,
                     case,
@@ -229,7 +256,21 @@ def validate_dispositions(
                     kinds_by_case,
                     problems,
                 )
+            else:
+                _validate_oracle_entry(
+                    entry,
+                    case,
+                    label,
+                    claimed_oracles,
+                    kinds_by_case,
+                    problems,
+                )
 
+    for case_id in sorted(claimed_oracles):
+        if case_id not in claimed_validity:
+            problems.append(
+                f"case {case_id!r} has a runtime oracle without a validity adjudication"
+            )
     for case_id, case in sorted(cases.items()):
         for feature in case.unsupported_features:
             if (case_id, feature) not in claimed_features:
@@ -256,7 +297,7 @@ def _validate_feature_entry(
     if entry.feature not in case.unsupported_features:
         problems.append(f"{label}: case {case.id!r} does not require feature {entry.feature!r}")
     kinds_by_case[case.id].add("feature")
-    if kinds_by_case[case.id] & {"validity", "expectation"}:
+    if kinds_by_case[case.id] & {"validity", "expectation", "oracle"}:
         problems.append(
             f"{label}: cannot mix a feature exclusion with validity or expectation "
             f"adjudication for case {case.id!r}"
@@ -325,6 +366,33 @@ def _validate_expectation_entry(
         problems.append(f"{label}: replacement {exc}")
 
 
+def _validate_oracle_entry(
+    entry: Disposition,
+    case: CorpusCase,
+    label: str,
+    claimed_oracles: set[str],
+    kinds_by_case: dict[str, set[str]],
+    problems: list[str],
+) -> None:
+    kinds_by_case[case.id].add("oracle")
+    if "feature" in kinds_by_case[case.id]:
+        problems.append(
+            f"{label}: cannot mix a feature exclusion with a runtime oracle for case {case.id!r}"
+        )
+    if case.id in claimed_oracles:
+        problems.append(f"{label}: duplicate runtime oracle for case {case.id!r}")
+    claimed_oracles.add(case.id)
+    for expression in entry.added_expectations:
+        if expression in case.expectations:
+            problems.append(
+                f"{label}: case {case.id!r} already declares expectation {expression!r}"
+            )
+        try:
+            validate_expectation(expression)
+        except CatalogError as exc:
+            problems.append(f"{label}: added expectation {exc}")
+
+
 def plan_cases(
     dispositions: tuple[Disposition, ...],
     cases: Mapping[str, CorpusCase],
@@ -353,6 +421,9 @@ def plan_cases(
                 assert entry.replacement_expectation is not None
                 index = expectations.index(entry.upstream_expectation)
                 expectations[index] = entry.replacement_expectation
+                adjudications.append(f"{entry.id}: {entry.standards}")
+            elif entry.kind == "oracle":
+                expectations.extend(entry.added_expectations)
                 adjudications.append(f"{entry.id}: {entry.standards}")
         plans.append(
             CasePlan(

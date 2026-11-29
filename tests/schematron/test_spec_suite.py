@@ -229,6 +229,7 @@ def disposition_entry(
         "expected_valid": extra.pop("expected_valid", None),
         "upstream_expectation": extra.pop("upstream_expectation", None),
         "replacement_expectation": extra.pop("replacement_expectation", None),
+        "added_expectations": extra.pop("added_expectations", ()),
     }
     assert not extra
     return Disposition(**values)  # type: ignore[arg-type]
@@ -456,6 +457,47 @@ def test_missing_corpus_is_distinct_from_a_malformed_one(tmp_path: Path):
     (tmp_path / "testsuite.xml").unlink()
     (tmp_path / "tests").mkdir()
     with pytest.raises(CorpusUnavailable, match="missing"):
+        load_cases(tmp_path)
+
+
+def test_present_non_file_manifest_is_malformed(tmp_path: Path):
+    (tmp_path / "testsuite.xml").mkdir()
+    with pytest.raises(CatalogError, match="regular file"):
+        load_cases(tmp_path)
+
+
+def test_corpus_root_that_is_a_file_is_malformed(tmp_path: Path):
+    root = tmp_path / "corpus"
+    root.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(CatalogError, match="not a directory"):
+        load_cases(root)
+
+
+def test_manifest_inspection_failure_is_malformed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    manifest = tmp_path / "testsuite.xml"
+    real_lstat = Path.lstat
+
+    def deny_manifest(self: Path) -> os.stat_result:
+        if self == manifest:
+            raise PermissionError("denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", deny_manifest)
+    with pytest.raises(CatalogError, match="cannot inspect"):
+        load_cases(tmp_path)
+
+
+def test_unreadable_manifest_is_malformed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    manifest = write_manifest(tmp_path, ("tests/a.xml",))
+    real_read_bytes = Path.read_bytes
+
+    def deny_manifest(self: Path) -> bytes:
+        if self == manifest:
+            raise PermissionError("denied")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", deny_manifest)
+    with pytest.raises(CatalogError, match="cannot read"):
         load_cases(tmp_path)
 
 
@@ -1091,6 +1133,68 @@ def test_load_dispositions_reads_all_three_kinds(tmp_path: Path):
             ),
             "must not carry expected_valid",
         ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "oracle"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nstandards = "s"'
+            ),
+            "oracle requires added_expectations",
+        ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "oracle"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nstandards = "s"\n'
+                'added_expectations = ["true()", "true()"]'
+            ),
+            "duplicate added expectation",
+        ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "oracle"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nstandards = "s"\n'
+                'added_expectations = "true()"'
+            ),
+            "array of strings",
+        ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "oracle"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nstandards = "s"\nexpected_valid = true\n'
+                'added_expectations = ["true()"]'
+            ),
+            "must not carry validity or replacement fields",
+        ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "oracle"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nadded_expectations = ["true()"]'
+            ),
+            "oracle requires standards",
+        ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "feature"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nadded_expectations = ["true()"]'
+            ),
+            "must not carry added expectations",
+        ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "validity"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nexpected_valid = true\nstandards = "s"\n'
+                'added_expectations = ["true()"]'
+            ),
+            "must not carry expectation fields",
+        ),
+        (
+            toml_entry(
+                'id = "x"\nkind = "expectation"\nfeature = "x"\ncases = ["a"]\n'
+                'reason = "r"\nupstream_expectation = "x"\n'
+                'replacement_expectation = "y"\nstandards = "s"\n'
+                'added_expectations = ["true()"]'
+            ),
+            "must not carry expected_valid or added_expectations",
+        ),
     ],
 )
 def test_malformed_disposition_files_are_rejected(tmp_path: Path, text: str, message: str):
@@ -1354,7 +1458,12 @@ def test_expectation_disposition_rejects_unknown_equal_and_malformed_replacement
         )
 
 
-def report_only_case(tmp_path: Path, *, features: str | None = None) -> CorpusCase:
+def report_only_case(
+    tmp_path: Path,
+    *,
+    features: str | None = None,
+    report_test: str = "true()",
+) -> CorpusCase:
     return load_synthetic(
         tmp_path,
         {
@@ -1364,7 +1473,7 @@ def report_only_case(tmp_path: Path, *, features: str | None = None) -> CorpusCa
                 schemas=(
                     schema_manifest(
                         body='<sch:pattern><sch:rule context="/">'
-                        '<sch:report test="true()"/></sch:rule></sch:pattern>'
+                        f'<sch:report test="{report_test}"/></sch:rule></sch:pattern>'
                     ),
                 ),
             )
@@ -1527,6 +1636,169 @@ def test_feature_and_adjudication_mixing_is_rejected_in_both_orders(tmp_path: Pa
         )
 
 
+def test_runtime_oracle_requires_a_validity_adjudication(tmp_path: Path):
+    case = report_only_case(tmp_path)
+    oracle = disposition_entry(
+        "oracle",
+        "oracle",
+        feature="successful-report-count",
+        added_expectations=("count(//svrl:successful-report) = 1",),
+        standards="ISO",
+    )
+    with pytest.raises(DispositionError, match="without a validity adjudication"):
+        validate_dispositions((oracle,), {"alpha": case})
+
+
+def test_runtime_oracle_rejects_duplicates_and_bad_expressions(tmp_path: Path):
+    case = report_only_case(tmp_path)
+    validity = disposition_entry(
+        "validity",
+        "validity",
+        feature="successful-report-validity",
+        expected_valid=True,
+        standards="ISO",
+    )
+    oracle = disposition_entry(
+        "oracle",
+        "oracle",
+        feature="successful-report-count",
+        added_expectations=("count(//svrl:successful-report) = 1",),
+        standards="ISO",
+    )
+    with pytest.raises(DispositionError, match="duplicate runtime oracle"):
+        validate_dispositions((validity, oracle, oracle), {"alpha": case})
+
+    duplicate_expression = disposition_entry(
+        "duplicate-expression",
+        "oracle",
+        feature="successful-report-count",
+        added_expectations=("true()",),
+        standards="ISO",
+    )
+    expectation_case = load_synthetic(
+        tmp_path / "authored",
+        {"tests/alpha.xml": case_manifest("alpha", expectations=("true()",))},
+    )[0]
+    with pytest.raises(DispositionError, match="already declares expectation"):
+        validate_dispositions(
+            (
+                disposition_entry(
+                    "validity",
+                    "validity",
+                    feature="successful-report-validity",
+                    expected_valid=True,
+                    standards="ISO",
+                ),
+                duplicate_expression,
+            ),
+            {"alpha": expectation_case},
+        )
+
+    malformed = disposition_entry(
+        "malformed",
+        "oracle",
+        feature="successful-report-count",
+        added_expectations=("//svrl:broken[",),
+        standards="ISO",
+    )
+    with pytest.raises(DispositionError, match="added expectation"):
+        validate_dispositions(
+            (
+                disposition_entry(
+                    "validity",
+                    "validity",
+                    feature="successful-report-validity",
+                    expected_valid=True,
+                    standards="ISO",
+                ),
+                malformed,
+            ),
+            {"alpha": case},
+        )
+
+
+def test_runtime_oracle_feature_mixing_is_rejected(tmp_path: Path):
+    case = report_only_case(tmp_path, features="iso2016")
+    with pytest.raises(DispositionError, match="runtime oracle"):
+        validate_dispositions(
+            (
+                disposition_entry("feature", "feature", feature="iso2016"),
+                disposition_entry(
+                    "oracle",
+                    "oracle",
+                    feature="successful-report-count",
+                    added_expectations=("true()",),
+                    standards="ISO",
+                ),
+            ),
+            {"alpha": case},
+        )
+
+
+def test_report_only_case_needs_an_emitted_report_to_pass(tmp_path: Path):
+    firing = report_only_case(tmp_path / "firing")
+    silent = report_only_case(tmp_path / "silent", report_test="false()")
+    validity = disposition_entry(
+        "validity",
+        "validity",
+        feature="successful-report-validity",
+        expected_valid=True,
+        standards="ISO",
+    )
+    oracle = disposition_entry(
+        "oracle",
+        "oracle",
+        feature="successful-report-count",
+        added_expectations=("count(//svrl:successful-report) = 1",),
+        standards="ISO",
+    )
+    dispositions = (validity, oracle)
+    firing_plan = plan_cases(dispositions, {"alpha": firing})[0]
+    assert firing_plan.expectations == ("count(//svrl:successful-report) = 1",)
+    assert firing_plan.adjudications == ("validity: ISO", "oracle: ISO")
+    firing_result = SchematronDriver().run(firing_plan)
+    assert firing_result.outcome is Outcome.PASS
+
+    silent_result = SchematronDriver().run(plan_cases(dispositions, {"alpha": silent})[0])
+    assert silent_result.outcome is Outcome.FAIL
+    assert silent_result.failure is CaseFailure.WRONG_SVRL
+    assert "count(//svrl:successful-report) = 1" in (silent_result.detail or "")
+
+
+def test_replacement_expectations_require_the_expected_report_count():
+    dispositions = load_dispositions(DISPOSITIONS)
+    replacements = {
+        entry.id: entry.replacement_expectation
+        for entry in dispositions
+        if entry.kind == "expectation"
+    }
+    assert replacements == {
+        "svrl-value-of-context-focus": (
+            "count(//svrl:successful-report) = 1 and normalize-space(//svrl:successful-report) = ''"
+        ),
+        "svrl-name-path-context-focus": (
+            "count(//svrl:successful-report) = 1 and "
+            "normalize-space(//svrl:successful-report) eq ''"
+        ),
+    }
+    absent = f'<schematron-output xmlns="{SVRL_NS}"/>'
+    one_empty = (
+        f'<schematron-output xmlns="{SVRL_NS}">'
+        "<successful-report><text> </text></successful-report>"
+        "</schematron-output>"
+    )
+    two_empty = (
+        f'<schematron-output xmlns="{SVRL_NS}">'
+        "<successful-report><text> </text></successful-report>"
+        "<successful-report><text> </text></successful-report>"
+        "</schematron-output>"
+    )
+    for expression in replacements.values():
+        assert not evaluate_expectation(absent, expression)
+        assert evaluate_expectation(one_empty, expression)
+        assert not evaluate_expectation(two_empty, expression)
+
+
 def test_disposition_validation_aggregates_every_problem():
     with pytest.raises(DispositionError) as caught:
         validate_dispositions(
@@ -1634,17 +1906,20 @@ def test_native_verdict_mismatch_is_a_fail():
     assert "native validity mismatch" in (result.detail or "")
 
 
-def test_svrl_serialization_failures_are_fails_not_gaps():
+def test_svrl_serialization_crashes_are_adapter_gaps():
     for error in (
         SchematronSerializationError("cannot serialize"),
         ValueError("unexpected"),
+        RuntimeError("serializer crash"),
     ):
         result = driver_with(report=FakeReport(True, svrl_error=error)).run(
             synthetic_plan(expectations=("true()",))
         )
-        assert result.outcome is Outcome.FAIL
-        assert result.failure is CaseFailure.SVRL_ERROR
-        assert "SVRL" in (result.detail or "")
+        assert result.outcome is Outcome.ADAPTER_GAP
+        assert result.failure is CaseFailure.SERIALIZATION_ERROR
+        assert result.expected_valid is True
+        assert result.actual_valid is True
+        assert "SVRL serialization failed" in (result.detail or "")
 
 
 def test_svrl_parse_failure_is_a_fail():
@@ -1758,7 +2033,9 @@ def test_default_evaluator_distinguishes_svrl_and_expression_failures():
 
 
 def _available_corpus() -> Path:
-    if not (CORPUS / "testsuite.xml").is_file():
+    try:
+        (CORPUS / "testsuite.xml").lstat()
+    except FileNotFoundError:
         pytest.skip(f"pinned SchXslt corpus is missing at {CORPUS}")
     return CORPUS
 
@@ -1803,6 +2080,20 @@ def test_pinned_corpus_inventory_and_dispositions():
         for plan in plans
         if plan.case.id in overridden_validity
     )
+    oracle_cases = {
+        "extends-baseuri-fixup",
+        "extends-recursive",
+        "include-baseuri-fixup",
+        "include-recursive",
+        "pattern-documents",
+        "rule-abstract",
+    }
+    assert all(
+        plan.expectations == ("count(//svrl:successful-report) = 1",)
+        for plan in plans
+        if plan.case.id in oracle_cases
+    )
+    assert all(plan.expectations for plan in plans if plan.case.id in overridden_validity)
 
 
 def test_full_pinned_corpus_execution():

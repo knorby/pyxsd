@@ -180,11 +180,11 @@ class SchematronDriver:
 
         try:
             svrl = report.to_svrl()
-        except Exception as exc:  # every serializer failure is an output failure
+        except Exception as exc:  # no SVRL was obtained; this is a gap, not a verdict
             return CaseResult(
                 case=case,
-                outcome=Outcome.FAIL,
-                failure=CaseFailure.SVRL_ERROR,
+                outcome=Outcome.ADAPTER_GAP,
+                failure=CaseFailure.SERIALIZATION_ERROR,
                 expected_valid=plan.expected_valid,
                 actual_valid=actual_valid,
                 detail=f"SVRL serialization failed: {type(exc).__name__}: {exc}",

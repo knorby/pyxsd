@@ -15,6 +15,7 @@ case is a catalog failure.
 from __future__ import annotations
 
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -89,8 +90,16 @@ def load_cases(root: Path, *, binding: str = DEFAULT_BINDING) -> tuple[CorpusCas
     """
     root = Path(root)
     manifest = root / MANIFEST_FILE
-    if not manifest.is_file():
-        raise CorpusUnavailable(f"{manifest}: pinned corpus manifest is missing")
+    try:
+        metadata = manifest.lstat()
+    except FileNotFoundError as exc:
+        raise CorpusUnavailable(f"{manifest}: pinned corpus manifest is missing") from exc
+    except NotADirectoryError as exc:
+        raise CatalogError(f"{manifest}: corpus root is not a directory: {exc}") from exc
+    except OSError as exc:
+        raise CatalogError(f"{manifest}: cannot inspect manifest: {exc}") from exc
+    if not stat.S_ISREG(metadata.st_mode):
+        raise CatalogError(f"{manifest}: pinned corpus manifest is not a regular file")
 
     hrefs = _manifest_entries(manifest)
     cases: list[CorpusCase] = []

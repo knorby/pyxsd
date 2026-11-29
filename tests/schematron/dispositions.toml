@@ -29,14 +29,30 @@ standards = "ISO/IEC 19757-3:2025, 3.25 (valid): an instance is valid when every
 reason = "The selected schema in each of these cases contains only sch:report checks in its resource closure. The native verdict follows clause 3.25 and the SVRL structure is checked separately."
 
 [[dispositions]]
+id = "successful-report-runtime-oracle"
+kind = "oracle"
+feature = "successful-report-count"
+cases = [
+    "extends-baseuri-fixup",
+    "extends-recursive",
+    "include-baseuri-fixup",
+    "include-recursive",
+    "pattern-documents",
+    "rule-abstract",
+]
+added_expectations = ["count(//svrl:successful-report) = 1"]
+standards = "ISO/IEC 19757-3:2025, 5.4.12 and 6.5: each fired sch:report contributes one successful report to the validation report. These cases test include/extends/subordinate-document behavior, so the expected report must actually be present."
+reason = "Native validity alone cannot show that the include, external extends, subordinate-document, or abstract-rule behavior fired its report. The runtime oracle requires the expected svrl:successful-report without editing the canonical case."
+
+[[dispositions]]
 id = "svrl-value-of-context-focus"
 kind = "expectation"
 feature = "message-focus"
 cases = ["svrl-value-of"]
 upstream_expectation = "normalize-space(//svrl:successful-report) = 'Text content'"
-replacement_expectation = "normalize-space(//svrl:successful-report) = ''"
-standards = "ISO/IEC 19757-3:2025, 5.4.14: the required select query is evaluated with the rule context as focus. The rule context is /element; select=\"element\" asks for a child element named element, and the primary document has none. The standard SVRL text is therefore empty."
-reason = "The upstream expectation requires text that its own input and rule context cannot select. The replacement asserts the standard result without editing the canonical case."
+replacement_expectation = "count(//svrl:successful-report) = 1 and normalize-space(//svrl:successful-report) = ''"
+standards = "ISO/IEC 19757-3:2025, 5.4.14: the required select query is evaluated with the rule context as focus. The rule context is /element; select=\"element\" asks for a child element named element, and the primary document has none. The standard SVRL text is therefore empty, and the fired report must still be present."
+reason = "The upstream expectation requires text that its own input and rule context cannot select. The replacement asserts the standard result and requires the expected report without editing the canonical case."
 
 [[dispositions]]
 id = "svrl-name-path-context-focus"
@@ -44,6 +60,6 @@ kind = "expectation"
 feature = "message-focus"
 cases = ["svrl-name-path"]
 upstream_expectation = "normalize-space(//svrl:successful-report) eq 'value'"
-replacement_expectation = "normalize-space(//svrl:successful-report) eq ''"
+replacement_expectation = "count(//svrl:successful-report) = 1 and normalize-space(//svrl:successful-report) eq ''"
 standards = "ISO/IEC 19757-3:2025, 5.4.6: the optional path query is evaluated with the rule context as focus, and an empty selection produces an empty name. The rule context is /element in a document that declares no attribute, so @attribute selects nothing and the standard SVRL text is empty."
 reason = "The upstream expectation names a value that the case's document does not contain. The replacement asserts the standard result without editing the canonical case."

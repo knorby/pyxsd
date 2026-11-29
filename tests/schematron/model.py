@@ -185,6 +185,7 @@ class CaseFailure(enum.StrEnum):
     LIMIT = "limit"
     CRASH = "crash"
     EXPECTATION_ERROR = "expectation-error"
+    SERIALIZATION_ERROR = "serialization-error"
     SVRL_ERROR = "svrl-error"
 
 
