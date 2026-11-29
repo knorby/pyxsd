@@ -425,20 +425,64 @@ def test_top_level_xsl_function_reaches_the_host() -> None:
 
 def test_unsupported_top_level_xsl_declaration_reports_its_origin() -> None:
     body = """
-      <xsl:template match="/"/>
+      <xsl:attribute-set name="out"/>
       <s:pattern>
         <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
       </s:pattern>
     """
     source = _expand(body)
-    declaration = _element(source.root, f"{XSL}template")
+    declaration = _element(source.root, f"{XSL}attribute-set")
 
     with pytest.raises(SchematronCompileError) as info:
         compile_expanded(source)
 
     assert info.value.location == declaration.origin
     assert isinstance(info.value.__cause__, XsltStaticError)
-    assert "template" in str(info.value)
+    assert "attribute-set" in str(info.value)
+
+
+def test_2025_top_level_xsl_declarations_reach_the_host() -> None:
+    body = """
+      <xsl:template match="/"><out/></xsl:template>
+      <xsl:import-schema>
+        <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="amount" type="xs:decimal"/>
+        </xs:schema>
+      </xsl:import-schema>
+      <xsl:accumulator name="a:count" as="xs:integer" initial-value="0"
+          xmlns:a="urn:a" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xsl:accumulator-rule match="item" select="$value + 1"/>
+      </xsl:accumulator>
+      <s:pattern>
+        <s:rule context="/">
+          <s:assert test="accumulator-after('a:count') = 0">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt3"')
+
+    assert compiled.xslt_version == "3.0"
+    assert isinstance(compiled.patterns[0].rules[0].checks[0].test, HostedExpression)
+
+
+def test_2025_top_level_xsl_declarations_follow_the_query_binding() -> None:
+    accumulator = """
+      <xsl:accumulator name="a:count" as="xs:integer" initial-value="0"
+          xmlns:a="urn:a" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xsl:accumulator-rule match="item" select="$value + 1"/>
+      </xsl:accumulator>
+    """
+    source = _expand(accumulator + BASIC, attrs='queryBinding="xslt2"')
+    declaration = _element(source.root, f"{XSL}accumulator")
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(source)
+
+    # The host's own XTSE0010 and the declaration's occurrence survive.
+    assert info.value.location == declaration.origin
+    assert isinstance(info.value.__cause__, XsltStaticError)
+    assert info.value.__cause__.code == "XTSE0010"
 
 
 class _ModulePolicy:

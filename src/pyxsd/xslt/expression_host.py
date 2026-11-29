@@ -17,11 +17,18 @@ package's public API.
 
 A host language may carry top-level XSLT declarations. The host copies them
 into one in-memory ``xsl:transform`` module and compiles that with the
-processor, so keys, stylesheet functions, global variables and parameters, and
-decimal formats behave exactly as they do in a stylesheet. The module exists
-only in memory and is never read through a resource policy; the modules it
-imports or includes are ordinary loads that the policy governs, and the
-packages it uses come from the host's package resolver.
+processor, so keys, stylesheet functions, global variables and parameters,
+decimal formats, accumulators, imported schemas, and templates behave exactly
+as they do in a stylesheet. The module exists only in memory and is never read
+through a resource policy; the modules it imports or includes are ordinary
+loads that the policy governs, and the packages it uses come from the host's
+package resolver.
+
+A validation can also supply values for the library's external parameters and
+evaluate attribute and text value templates. Those handles compile through the
+processor's value-template and sequence-type compilers, and a session owns the
+parameter bindings and template evaluation state, so neither crosses a
+validation.
 """
 
 from __future__ import annotations
@@ -30,19 +37,25 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import count
 from types import MappingProxyType
-from typing import Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
+
+from elementpath.helpers import is_ncname
 
 from pyxsd.namespaces import XML_NS, XSD_NS
 from pyxsd.resource_policy import ResourcePolicy, ResourcePolicyError
 from pyxsd.source_spans import SourceIndex
-from pyxsd.xdm import XdmItem, XdmSequence
+from pyxsd.xdm import XdmItem, XdmSequence, as_xdm
 from pyxsd.xdm.nodes import NodeKind, XdmAnnotation, XdmDocument, XdmNode
 from pyxsd.xpath.engine import CompiledExpression, _expanded_variable_name
 from pyxsd.xpath.environment import Focus, XPathStaticContext
+from pyxsd.xslt.compiler.components import Component
 from pyxsd.xslt.compiler.context import XSLT_NS, StaticContext, StaticVariable
 from pyxsd.xslt.compiler.expressions import (
     CompiledSequenceType,
+    CompiledValueTemplate,
+    compile_avt,
     compile_sequence_type,
+    compile_tvt,
     compile_xpath,
 )
 from pyxsd.xslt.compiler.instructions import normalize_element
@@ -78,11 +91,16 @@ from pyxsd.xslt.runtime.resources import (
 
 __all__ = [
     "HostScope",
+    "HostedAttributeValueTemplate",
     "HostedExpression",
     "HostedPattern",
+    "HostedSequenceType",
+    "HostedTextValueTemplate",
+    "HostedValueTemplate",
     "LanguageVersion",
     "XsltExpressionHost",
     "XsltExpressionSession",
+    "expand_parameter_name",
 ]
 
 #: The XSLT language profiles a host can select, each paired with the XPath
@@ -93,12 +111,27 @@ LanguageVersion: TypeAlias = Literal["1.0", "2.0", "3.0"]
 _LIBRARY_SOURCE = "<library>"
 
 #: Top-level XSLT declarations the library carries. Each is observable by a
-#: hosted expression (a key, a function, a global, a decimal format) or
-#: composes the library (``xsl:import``, ``xsl:include``, ``xsl:use-package``).
-#: Anything else would only be compiled or ignored, because nothing evaluates
-#: it, so the host rejects it instead.
+#: hosted expression (a key, a function, a global, a decimal format, an
+#: accumulator) or composes the library (``xsl:import``, ``xsl:include``,
+#: ``xsl:use-package``, ``xsl:import-schema``).  ``xsl:template`` is admitted
+#: because the 2025 Schematron query-language annexes permit it, and the
+#: processor compiles it with every other template in the module even though a
+#: hosted expression never invokes one.  Anything else would only be compiled or
+#: ignored, because nothing evaluates it, so the host rejects it instead.
 _LIBRARY_DECLARATIONS = frozenset(
-    {"decimal-format", "function", "import", "include", "key", "param", "use-package", "variable"}
+    {
+        "accumulator",
+        "decimal-format",
+        "function",
+        "import",
+        "import-schema",
+        "include",
+        "key",
+        "param",
+        "template",
+        "use-package",
+        "variable",
+    }
 )
 
 _TRANSFORM = f"{{{XSLT_NS}}}transform"
@@ -175,6 +208,114 @@ class HostedPattern:
         return f"{type(self).__name__}({self.source!r})"
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class HostedAttributeValueTemplate:
+    """One XSLT attribute value template compiled by a host.
+
+    The handle is immutable and shareable like :class:`HostedExpression`, and
+    is valid only with a session of its own host. ``locals`` holds the expanded
+    names the scope declared, so the session never substitutes a library global
+    for one of them.
+    """
+
+    source: str
+    compiled: CompiledValueTemplate
+    host: XsltExpressionHost
+    locals: frozenset[str] = frozenset()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.source!r})"
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class HostedTextValueTemplate:
+    """One XSLT text value template compiled by a host.
+
+    ``compiled.expand_text`` records whether the source expands at all. A
+    template compiled without expansion is a literal string, as it is in a
+    stylesheet. The handle is otherwise identical to
+    :class:`HostedAttributeValueTemplate`.
+    """
+
+    source: str
+    compiled: CompiledValueTemplate
+    host: XsltExpressionHost
+    locals: frozenset[str] = frozenset()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.source!r})"
+
+
+#: Any hosted value-template handle a session can evaluate.
+HostedValueTemplate: TypeAlias = HostedAttributeValueTemplate | HostedTextValueTemplate
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class HostedSequenceType:
+    """One XPath sequence type compiled by a host.
+
+    The handle is immutable and shareable, and is valid only with a session of
+    its own host. A session coerces a host value with it through the processor's
+    function-conversion rules; the handle itself holds no evaluation state.
+    """
+
+    source: str
+    compiled: CompiledSequenceType
+    host: XsltExpressionHost
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.source!r})"
+
+
+def expand_parameter_name(name: str, namespaces: Mapping[str, str]) -> str:
+    """Return the expanded name of one external stylesheet parameter key.
+
+    Accepted spellings are the ones the rest of the XSLT surface accepts: a
+    Clark name ``{uri}local``, an EQName ``Q{uri}local``, or a lexical QName
+    whose prefix *namespaces* binds. An unprefixed lexical name and the empty
+    URI form ``Q{}local`` both denote a name in no namespace. The result is the
+    Clark form the processor uses for component identity, or the bare local
+    name when the namespace is empty.
+
+    A non-string, an empty or malformed name, and an unbound prefix raise
+    :class:`TypeError` or :class:`ValueError` rather than leaving an
+    unresolvable key for later lookup.
+    """
+    if not isinstance(name, str):
+        raise TypeError("a parameter name must be a string")
+    if not name:
+        raise ValueError("a stylesheet parameter name must not be empty")
+    if name.startswith("Q{"):
+        close = name.find("}")
+        if close < 0:
+            raise ValueError(f"the parameter name {name!r} is not a valid EQName")
+        return _expanded_parameter_name(name[2:close], name[close + 1 :], name)
+    if name.startswith("{"):
+        close = name.find("}")
+        if close < 0:
+            raise ValueError(f"the parameter name {name!r} is not a valid Clark name")
+        return _expanded_parameter_name(name[1:close], name[close + 1 :], name)
+    prefix, separator, local = name.partition(":")
+    if not separator:
+        if not is_ncname(name):
+            raise ValueError(f"the parameter name {name!r} is not an NCName")
+        return name
+    if not prefix or not local or not is_ncname(prefix) or not is_ncname(local):
+        raise ValueError(f"the parameter name {name!r} is not a valid QName")
+    try:
+        uri = namespaces[prefix]
+    except KeyError as error:
+        raise ValueError(f"the parameter name {name!r} uses an unbound prefix") from error
+    return f"{{{uri}}}{local}"
+
+
+def _expanded_parameter_name(uri: str, local: str, source: str) -> str:
+    """Return one already-split expanded parameter name."""
+    if not is_ncname(local):
+        raise ValueError(f"the parameter name {source!r} does not end in an NCName")
+    return local if not uri else f"{{{uri}}}{local}"
+
+
 @dataclass(frozen=True, slots=True)
 class XsltExpressionHost:
     """An immutable XSLT evaluation context shared by any number of sessions.
@@ -210,14 +351,16 @@ class XsltExpressionHost:
 
         *declarations* are top-level ``xsl:*`` declaration elements:
         ``xsl:key``, ``xsl:function``, ``xsl:variable``, ``xsl:param``,
-        ``xsl:decimal-format``, and the declarations that compose the library
+        ``xsl:decimal-format``, ``xsl:accumulator``, ``xsl:import-schema``,
+        ``xsl:template``, and the declarations that compose the library
         (``xsl:import``, ``xsl:include``, ``xsl:use-package``). They are copied
         into one in-memory ``xsl:transform`` module that keeps their namespace
         bindings, base URIs, and source locations, and the processor compiles
         that module under *version*. A static error inside a declaration
         therefore reports the element's position in its own document, and a
-        declaration the selected profile does not define (``xsl:function``
-        under 1.0, for instance) fails as it fails in a stylesheet.
+        declaration the selected profile does not define (``xsl:accumulator``
+        under 2.0 or ``xsl:import-schema`` under 1.0, for instance) fails as it
+        fails in a stylesheet.
 
         The library root also binds every prefix the declarations had in
         scope. A hosted expression's ``key()`` name is expanded with that
@@ -277,6 +420,48 @@ class XsltExpressionHost:
         static = self._static_context(scope)
         return HostedPattern(source, compile_pattern(source, static), self, _scope_locals(scope))
 
+    def attribute_value_template(
+        self, source: str, *, scope: HostScope
+    ) -> HostedAttributeValueTemplate:
+        """Compile the attribute value template *source* in *scope*.
+
+        Literal text, escaped braces, and ``{expression}`` parts follow XSLT
+        attribute value template rules. An unescaped ``}``, an invalid
+        expression, or an unbound variable raises
+        :class:`~pyxsd.xslt.errors.XsltStaticError` exactly as it does in a
+        stylesheet.
+        """
+        static = self._static_context(scope)
+        return HostedAttributeValueTemplate(
+            source, compile_avt(source, static), self, _scope_locals(scope)
+        )
+
+    def text_value_template(
+        self, source: str, *, scope: HostScope, expand_text: bool | None = None
+    ) -> HostedTextValueTemplate:
+        """Compile the text value template *source* in *scope*.
+
+        *expand_text* selects whether the text expands: ``None`` uses the
+        scope's effective ``expand-text`` (off by default), ``False`` keeps the
+        whole source literal, and ``True`` applies text value template rules.
+        A non-boolean value raises :class:`ValueError`; a static template
+        failure is reported as :meth:`expression` reports one.
+        """
+        static = self._static_context(scope)
+        return HostedTextValueTemplate(
+            source, compile_tvt(source, static, expand_text=expand_text), self, _scope_locals(scope)
+        )
+
+    def sequence_type(self, source: str, *, scope: HostScope) -> HostedSequenceType:
+        """Compile the XPath SequenceType *source* in *scope*.
+
+        The result is a handle a session of this host coerces host values with.
+        An unknown type name, an unbound prefix, or malformed syntax raises
+        :class:`~pyxsd.xslt.errors.XsltStaticError`.
+        """
+        static = self._static_context(scope)
+        return HostedSequenceType(source, compile_sequence_type(source, static), self)
+
     def session(
         self,
         primary: XdmDocument,
@@ -284,6 +469,7 @@ class XsltExpressionHost:
         resource_policy: ResourcePolicy | None = None,
         limits: ExecutionLimits | None = None,
         inherit_policy: bool = True,
+        parameters: Mapping[str, Any] | None = None,
     ) -> XsltExpressionSession:
         """Open one evaluation session over the *primary* document.
 
@@ -301,9 +487,24 @@ class XsltExpressionHost:
         reaches only local files. A host language that validates a later
         request uses it to prevent compile-time authority from authorizing
         validation-time reads.
+
+        ``parameters`` supplies values for the library's external ``xsl:param``
+        declarations. A key is a Clark name ``{uri}local``, an EQName
+        ``Q{uri}local``, or a lexical QName resolved by the library's namespace
+        bindings, exactly as :func:`expand_parameter_name` defines. A value is
+        any host value :func:`pyxsd.xdm.as_xdm` accepts. Supplied values are
+        converted to each declaration's ``as`` sequence type before the session
+        exists, so an invalid type or cardinality raises the processor's
+        ``XTTE0590``. An unknown or duplicate name, a static parameter, and a
+        non-mapping or non-string key raise :class:`ValueError` or
+        :class:`TypeError`; a missing required parameter raises
+        :class:`~pyxsd.xslt.errors.XsltError` with ``XTDE0050``. Omitted
+        defaulted parameters keep their declared default. Every session owns
+        its own bindings, so no value reaches another validation.
         """
         if not isinstance(primary, XdmDocument):
             raise TypeError("the primary document must be an XdmDocument")
+        bindings = self._parameter_bindings(parameters)
         stylesheet = self._stylesheet
         if resource_policy is not None or not inherit_policy:
             # One processor snapshot carries the session's policy, so every
@@ -318,6 +519,12 @@ class XsltExpressionHost:
                     remote_resource_policy=resource_policy,
                 ),
             )
+        supplied_parameters = MappingProxyType(
+            {
+                (component.owner, expanded): value
+                for expanded, (component, value) in bindings.items()
+            }
+        )
         # Nothing executes this entry. Any entry except a mode's makes the
         # invocation select accumulators from the global context item.
         options = _InvocationOptions(
@@ -329,12 +536,26 @@ class XsltExpressionHost:
             function_arguments=(),
             template_parameters={},
             tunnel_parameters={},
-            parameters={},
+            parameters=supplied_parameters,
             output_uri=None,
             delivery="raw",
             entry="function",
         )
         invocation = _Invocation(stylesheet, options, budget=ExecutionBudget(limits))
+        if bindings:
+            converted = MappingProxyType(
+                {
+                    (component.owner, expanded): invocation._coerce(
+                        value,
+                        None if component.signature is None else component.signature.sequence_type,
+                        code="XTTE0590",
+                        label=f"global parameter {expanded!r}",
+                        package_name=component.owner,
+                    )
+                    for expanded, (component, value) in bindings.items()
+                }
+            )
+            invocation.options = replace(invocation.options, parameters=converted)
         uri = primary.document_uri
         if uri is not None:
             invocation.documents[uri] = primary
@@ -346,6 +567,69 @@ class XsltExpressionHost:
         )
         invocation.document_resources = resources
         return XsltExpressionSession(self, invocation, resources)
+
+    def _parameter_bindings(
+        self, parameters: Mapping[str, Any] | None
+    ) -> dict[str, tuple[Component, XdmSequence]]:
+        """Validate *parameters* and return each expanded name's declaration and value.
+
+        Only this library's own or accepted visible ``xsl:param`` components can
+        be supplied. The check happens once per session, before any expression
+        or global is evaluated, so unknown names, duplicate expanded names,
+        static declarations, and missing required values never reach a
+        validation.
+        """
+        if parameters is None:
+            parameters = {}
+        elif not isinstance(parameters, Mapping):
+            raise TypeError("parameters must be a mapping or None")
+        components = self._parameter_components()
+        bindings: dict[str, tuple[Component, XdmSequence]] = {}
+        spellings: dict[str, str] = {}
+        for key, value in parameters.items():
+            if not isinstance(key, str):
+                raise TypeError("parameter names must be strings")
+            expanded = expand_parameter_name(key, self._stylesheet.package.namespaces)
+            if expanded in spellings:
+                raise ValueError(
+                    f"duplicate stylesheet parameter {expanded!r} supplied as "
+                    f"{spellings[expanded]!r} and {key!r}"
+                )
+            spellings[expanded] = key
+            component = components.get(expanded)
+            if component is None:
+                raise ValueError(f"unknown stylesheet parameter {key!r}")
+            if _is_static_parameter(component):
+                raise ValueError(
+                    f"the stylesheet parameter {key!r} is static and cannot be supplied "
+                    "at validation time"
+                )
+            bindings[expanded] = (component, as_xdm(value))
+        for expanded, component in components.items():
+            signature = component.signature
+            if (
+                signature is not None
+                and signature.required
+                and not _is_static_parameter(component)
+                and expanded not in bindings
+            ):
+                raise XsltError(
+                    f"the required stylesheet parameter {expanded!r} was not supplied",
+                    code="XTDE0050",
+                )
+        return bindings
+
+    def _parameter_components(self) -> dict[str, Component]:
+        """Return this library's visible global parameters by expanded name."""
+        return {
+            component.name: component
+            for component in self._stylesheet.package.components.values()
+            if component.kind == "variable"
+            and component.name is not None
+            and not component.hidden
+            and component.signature is not None
+            and component.signature.variable_kind == "param"
+        }
 
     def _static_context(self, scope: HostScope) -> StaticContext:
         """The XSLT static context of *scope* under this host's profile.
@@ -497,6 +781,12 @@ def _scope_locals(scope: HostScope) -> frozenset[str]:
         return frozenset()
     static = XPathStaticContext(namespaces=scope.namespaces)
     return frozenset(_expanded_variable_name(name, static) for name in scope.variable_names)
+
+
+def _is_static_parameter(component: Component) -> bool:
+    """Whether *component* is an ``xsl:param`` fixed at compile time."""
+    value = component.declaration.attribute("static")
+    return value in ("yes", "true", "1")
 
 
 def _permitted(declarations: Sequence[object]) -> tuple[XdmNode, ...]:
@@ -746,6 +1036,91 @@ class XsltExpressionSession:
         :class:`~pyxsd.xslt.errors.XsltError` with code ``FORG0006``.
         """
         return _effective_boolean(self.evaluate(expression, context=context, variables=variables))
+
+    def evaluate_template(
+        self,
+        template: HostedValueTemplate,
+        *,
+        context: XdmItem,
+        variables: Mapping[str, XdmSequence] | None = None,
+    ) -> str:
+        """Evaluate one hosted value template with *context* as its context item.
+
+        ``current()`` is *context* for every expression part, including inside
+        nested predicates. ``variables`` and the handle's scope follow
+        :meth:`evaluate`: a declared name with no value is an unbound-variable
+        dynamic error, never the empty sequence and never a library global of
+        the same name. Literal parts are returned unchanged; each expression
+        part is converted to a string under the template's XSLT rules.
+
+        A dynamic error propagates as an XSLT error through the same boundary
+        :meth:`evaluate` uses.
+        """
+        if not isinstance(template, (HostedAttributeValueTemplate, HostedTextValueTemplate)):
+            raise TypeError(
+                "template must be a HostedAttributeValueTemplate or HostedTextValueTemplate"
+            )
+        if template.host is not self._host:
+            raise ValueError("the template was compiled by a different XsltExpressionHost")
+        evaluation = self._evaluation(context, variables)
+        try:
+            for expression in template.compiled.expressions:
+                self._bind_globals(expression, evaluation.locals, template.locals)
+            return self._invocation._value_template(template.compiled, evaluation)
+        except XsltError:
+            raise
+        except Exception as error:
+            if is_budget_alarm(error):
+                raise
+            wrapped = self._invocation.coded_boundary_error(error)
+            if wrapped is None:
+                raise
+            raise wrapped from error
+
+    def coerce(
+        self,
+        value: Any,
+        sequence_type: HostedSequenceType,
+        *,
+        label: str = "value",
+        code: str = "XTTE0570",
+    ) -> XdmSequence:
+        """Convert *value* to the sequence type *sequence_type*.
+
+        The value is first converted to an XDM sequence by
+        :func:`pyxsd.xdm.as_xdm` and then checked by the processor's own
+        function-conversion rules, including atomization, casting, and
+        cardinality. No Schematron or host code stringifies the value.
+
+        *label* names the value in a failure message and *code* selects the
+        XSLT error code, ``XTTE0570`` for a variable by default and
+        ``XTTE0590`` for a parameter. A type or cardinality failure raises
+        :class:`~pyxsd.xslt.errors.XsltError` with that code.
+        """
+        if not isinstance(sequence_type, HostedSequenceType):
+            raise TypeError("sequence_type must be a HostedSequenceType")
+        if sequence_type.host is not self._host:
+            raise ValueError("the sequence type was compiled by a different XsltExpressionHost")
+        return self._invocation._coerce(
+            as_xdm(value),
+            sequence_type.compiled,
+            code=code,
+            label=label,
+            package_name=self._package_name,
+        )
+
+    def _evaluation(
+        self,
+        context: XdmItem,
+        variables: Mapping[str, XdmSequence] | None,
+    ) -> EvaluationContext:
+        """The evaluation context one hosted expression or template starts from."""
+        return EvaluationContext(
+            focus=Focus.singleton(context),
+            locals=dict(variables or {}),
+            package_name=self._package_name,
+            final_output=False,
+        )
 
     def matches(
         self,

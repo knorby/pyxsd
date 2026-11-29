@@ -40,10 +40,14 @@ from pyxsd.xslt.errors import (
     XsltStaticError,
 )
 from pyxsd.xslt.expression_host import (
+    HostedAttributeValueTemplate,
     HostedExpression,
     HostedPattern,
+    HostedSequenceType,
+    HostedTextValueTemplate,
     HostScope,
     XsltExpressionHost,
+    expand_parameter_name,
 )
 from pyxsd.xslt.runtime.frames import ExecutionLimits
 
@@ -102,6 +106,23 @@ PACKAGE = f"""<xsl:package xmlns:xsl="{XSLT}" xmlns:f="{MATH}" xmlns:xs="{XSD}"
   {TRIPLED.decode()}
   <xsl:expose component="function" names="f:triple" visibility="public"/>
 </xsl:package>""".encode()
+TEMPLATE = f'<xsl:template xmlns:xsl="{XSLT}" match="/"><out/></xsl:template>'.encode()
+ACCUMULATOR = f"""<xsl:accumulator xmlns:xsl="{XSLT}" xmlns:a="{MATH}" xmlns:xs="{XSD}"
+    name="a:count" as="xs:integer" initial-value="0">
+  <xsl:accumulator-rule match="item" select="$value + 1"/>
+</xsl:accumulator>""".encode()
+INLINE_SCHEMA = f"""<xsl:import-schema xmlns:xsl="{XSLT}" xmlns:xs="{XSD}">
+  <xs:schema><xs:element name="amount" type="xs:decimal"/></xs:schema>
+</xsl:import-schema>""".encode()
+PARAMETER = f'<xsl:param xmlns:xsl="{XSLT}" name="scale" select="1000"/>'.encode()
+REQUIRED_PARAMETER = f'<xsl:param xmlns:xsl="{XSLT}" name="scale" required="yes"/>'.encode()
+TYPED_PARAMETER = (
+    f'<xsl:param xmlns:xsl="{XSLT}" xmlns:xs="{XSD}" name="count" as="xs:integer+"/>'.encode()
+)
+STATIC_PARAMETER = f'<xsl:param xmlns:xsl="{XSLT}" name="scale" static="yes" select="1"/>'.encode()
+PRICED_PARAMETER = (
+    f'<xsl:param xmlns:xsl="{XSLT}" xmlns:p="{PRICE}" name="p:rate" select="2"/>'.encode()
+)
 
 
 def _document(xml: bytes = CODE_DOCUMENT) -> XdmDocument:
@@ -924,18 +945,22 @@ def test_an_unsupplied_scope_variable_never_takes_the_global_value() -> None:
     assert session.matches(pattern, candidate=second, variables=supplied) is True
 
 
-def test_a_required_global_parameter_fails_only_when_referenced() -> None:
+def test_a_required_global_parameter_must_be_supplied_to_a_session() -> None:
     required = _declaration(f'<xsl:param xmlns:xsl="{XSLT}" name="scale" required="yes"/>'.encode())
     host = XsltExpressionHost.compile((required,), version="3.0")
     document = _document()
-    session = host.session(document)
 
+    with pytest.raises(XsltError, match=r"XTDE0050") as caught:
+        host.session(document)
+    assert "'scale'" in str(caught.value)
+
+    session = host.session(document, parameters={"scale": "supplied"})
     assert session.evaluate(host.expression("1 + 1", scope=HostScope()), context=document) == (
         XdmAtomic.integer(2),
     )
-    # No host API supplies stylesheet parameters, so the default applies.
-    with pytest.raises(XsltDynamicError, match=r"XTDE0050"):
-        session.evaluate(host.expression("$scale", scope=HostScope()), context=document)
+    assert session.evaluate(host.expression("$scale", scope=HostScope()), context=document) == (
+        XdmAtomic.string("supplied"),
+    )
 
 
 def test_the_library_keeps_the_declarations_namespaces() -> None:
@@ -1007,20 +1032,21 @@ def test_compile_rejects_declarations_the_library_cannot_use() -> None:
     document = _document()
     source = "http://example.org/rules.sch"
     template = _declaration(
-        f'<xsl:template xmlns:xsl="{XSLT}" match="/"><out/></xsl:template>'.encode(),
+        f'<xsl:attribute-set xmlns:xsl="{XSLT}" name="out"/>'.encode(),
         document_uri=source,
     )
 
-    # A template would compile, but nothing could ever run it: an explicit
-    # unsupported feature carrying the declaration's own document and location.
+    # An attribute set would compile, but nothing could ever use it: an
+    # explicit unsupported feature carrying the declaration's own document and
+    # location.
     with pytest.raises(XsltStaticError) as caught:
         XsltExpressionHost.compile((template,), version="3.0")
 
     assert caught.value.code == UNSUPPORTED_FEATURE_CODE
     assert caught.value.uri == source
     assert caught.value.location is not None
-    assert caught.value.location.path[-1].name == f"{{{XSLT}}}template"
-    assert "xsl:template" in str(caught.value)
+    assert caught.value.location.path[-1].name == f"{{{XSLT}}}attribute-set"
+    assert "xsl:attribute-set" in str(caught.value)
 
     # Elements outside the XSLT namespace, and nodes that are not elements,
     # are not declarations at all: an XSLT-namespaced attribute is not one
@@ -1184,6 +1210,344 @@ def test_declarations_keep_their_source_and_base_uri() -> None:
         f"{{{SCHEMATRON}}}schema",
         f"{{{XSLT}}}variable",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Hosted value templates, sequence types, and external parameters
+
+
+def test_value_templates_expand_literals_escapes_expressions_and_variables() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    scope = HostScope(variable_names={"wanted"})
+    source = "a{{b}}{1 + 1}-{$wanted}-{1, 2}"
+    avt = host.attribute_value_template(source, scope=scope)
+    tvt = host.text_value_template(source, scope=scope, expand_text=True)
+    document = _document()
+    variables = {"wanted": (XdmAtomic.string("w"),)}
+
+    assert isinstance(avt, HostedAttributeValueTemplate)
+    assert isinstance(tvt, HostedTextValueTemplate)
+    assert repr(avt) == f"HostedAttributeValueTemplate({source!r})"
+    assert repr(tvt) == f"HostedTextValueTemplate({source!r})"
+    with pytest.raises(FrozenInstanceError):
+        avt.source = "other"  # type: ignore[misc]
+
+    session = host.session(document)
+    expected = "a{b}2-w-1 2"
+    assert session.evaluate_template(avt, context=document, variables=variables) == expected
+    assert session.evaluate_template(tvt, context=document, variables=variables) == expected
+
+
+def test_text_value_templates_are_literal_until_expansion_is_requested() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    source = "literal {not-an-expression}"
+    tvt = host.text_value_template(source, scope=HostScope())
+    document = _document()
+
+    assert tvt.compiled.expand_text is False
+    assert host.session(document).evaluate_template(tvt, context=document) == source
+
+
+@pytest.mark.parametrize("attribute", [True, False], ids=["avt", "tvt"])
+def test_value_templates_bind_current_inside_nested_predicates(attribute: bool) -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    source = "{count(//item[@code = current()/@code])}"
+    if attribute:
+        template = host.attribute_value_template(source, scope=HostScope())
+    else:
+        template = host.text_value_template(source, scope=HostScope(), expand_text=True)
+    document = _document()
+    first, second = _items(document)
+    session = host.session(document)
+
+    assert session.evaluate_template(template, context=first) == "1"
+    assert session.evaluate_template(template, context=second) == "1"
+    assert session.evaluate_template(template, context=document) == "0"
+
+
+def test_value_template_errors_follow_the_session_boundary() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    other = XsltExpressionHost.compile(version="3.0")
+    document = _document()
+    session = host.session(document)
+
+    with pytest.raises(XsltStaticError, match=r"XTSE0370"):
+        host.attribute_value_template("a}b", scope=HostScope())
+    with pytest.raises(XsltStaticError, match=r"XTSE0370"):
+        host.text_value_template("a}b", scope=HostScope(), expand_text=True)
+    with pytest.raises(ValueError, match="expand_text must be a boolean or None"):
+        host.text_value_template("a", scope=HostScope(), expand_text="yes")  # type: ignore[arg-type]
+
+    expression = host.expression("1", scope=HostScope())
+    with pytest.raises(TypeError, match="HostedAttributeValueTemplate or HostedTextValueTemplate"):
+        session.evaluate_template(expression, context=document)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="different XsltExpressionHost"):
+        session.evaluate_template(
+            other.attribute_value_template("x", scope=HostScope()), context=document
+        )
+    with pytest.raises(XsltDynamicError, match=r"\[FOAR0001\]"):
+        session.evaluate_template(
+            host.attribute_value_template("{1 div 0}", scope=HostScope()), context=document
+        )
+
+
+def test_value_template_never_substitutes_a_global_for_a_scope_variable() -> None:
+    failing = _declaration(
+        f'<xsl:variable xmlns:xsl="{XSLT}" name="wanted" select="1 div 0"/>'.encode()
+    )
+    host = XsltExpressionHost.compile((failing,), version="3.0")
+    template = host.attribute_value_template(
+        "{$wanted}", scope=HostScope(variable_names={"wanted"})
+    )
+    document = _document()
+
+    with pytest.raises(XsltDynamicError, match=r"\[XPST0008\].*'wanted'"):
+        host.session(document).evaluate_template(template, context=document)
+    # The shadowed global is never evaluated, and a supplied value wins.
+    assert (
+        host.session(document).evaluate_template(
+            template, context=document, variables={"wanted": (XdmAtomic.string("v"),)}
+        )
+        == "v"
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(RuntimeError("uncoded defect"), id="uncoded"),
+        pytest.param(TimeoutError("the case exceeded its budget"), id="alarm"),
+    ],
+)
+def test_value_template_unconverted_failures_keep_their_identity(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    template = host.attribute_value_template("{1 + 1}", scope=HostScope())
+    document = _document()
+    monkeypatch.setattr(XPathEngine, "evaluate", _raise(failure))
+
+    with pytest.raises(type(failure)) as caught:
+        host.session(document).evaluate_template(template, context=document)
+
+    assert caught.value is failure
+    assert caught.value.__cause__ is None
+
+
+def test_sequence_type_coercion_uses_the_xslt_conversion_rules() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    scope = HostScope()
+    document = _document()
+    session = host.session(document)
+    one_or_more = host.sequence_type("xs:integer+", scope=scope)
+    optional = host.sequence_type("xs:integer?", scope=scope)
+    zero_or_more = host.sequence_type("xs:integer*", scope=scope)
+
+    assert isinstance(one_or_more, HostedSequenceType)
+    assert repr(one_or_more) == "HostedSequenceType('xs:integer+')"
+    assert session.coerce((XdmAtomic.integer(1), XdmAtomic.integer(2)), one_or_more) == (
+        XdmAtomic.integer(1),
+        XdmAtomic.integer(2),
+    )
+    # A lexical string is cast by the function-conversion rules, not by hand.
+    assert session.coerce("3", optional) == (XdmAtomic.integer(3),)
+    assert session.coerce((), optional) == ()
+    assert session.coerce((), zero_or_more) == ()
+    assert session.coerce((1, 2), zero_or_more) == (
+        XdmAtomic.integer(1),
+        XdmAtomic.integer(2),
+    )
+
+
+def test_sequence_type_failures_are_typed_and_carry_provenance() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    other = XsltExpressionHost.compile(version="3.0")
+    one_or_more = host.sequence_type("xs:integer+", scope=HostScope())
+    session = host.session(_document())
+
+    with pytest.raises(XsltError) as cardinality:
+        session.coerce((), one_or_more, label="let 'n'")
+    assert cardinality.value.code == "XTTE0570"
+    assert "let 'n'" in str(cardinality.value)
+    assert "xs:integer+" in str(cardinality.value)
+
+    with pytest.raises(XsltError) as typed:
+        session.coerce(
+            (XdmAtomic.string("no"),), one_or_more, code="XTTE0590", label="parameter 'n'"
+        )
+    assert typed.value.code == "XTTE0590"
+    assert "parameter 'n'" in str(typed.value)
+
+    with pytest.raises(TypeError, match="HostedSequenceType"):
+        session.coerce((), "xs:integer")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="different XsltExpressionHost"):
+        session.coerce((), other.sequence_type("xs:integer", scope=HostScope()))
+    with pytest.raises(XsltStaticError, match=r"XPST0051"):
+        host.sequence_type("xs:not-a-type", scope=HostScope())
+
+
+def test_external_parameters_use_defaults_and_stay_session_local() -> None:
+    host = XsltExpressionHost.compile((_declaration(PARAMETER),), version="3.0")
+    expression = host.expression("$scale", scope=HostScope())
+    document = _document()
+
+    assert host.session(document).evaluate(expression, context=document) == (
+        XdmAtomic.integer(1000),
+    )
+    supplied = host.session(document, parameters={"scale": 5})
+    assert supplied.evaluate(expression, context=document) == (XdmAtomic.integer(5),)
+    # A later session starts from the declaration's default, not the last value.
+    assert host.session(document).evaluate(expression, context=document) == (
+        XdmAtomic.integer(1000),
+    )
+
+
+def test_external_parameter_keys_accept_expanded_and_lexical_names() -> None:
+    host = XsltExpressionHost.compile((_declaration(PRICED_PARAMETER),), version="3.0")
+    expression = host.expression("$p:rate", scope=HostScope(namespaces={"p": PRICE}))
+    document = _document()
+
+    for key in ("{urn:price}rate", "Q{urn:price}rate", "p:rate"):
+        session = host.session(document, parameters={key: 7})
+        assert session.evaluate(expression, context=document) == (XdmAtomic.integer(7),)
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("rate", "rate"),
+        ("p:rate", "{urn:price}rate"),
+        ("{urn:price}rate", "{urn:price}rate"),
+        ("Q{urn:price}rate", "{urn:price}rate"),
+        ("Q{}rate", "rate"),
+    ],
+)
+def test_parameter_name_expansion_forms(key: str, expected: str) -> None:
+    assert expand_parameter_name(key, {"p": "urn:price"}) == expected
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["", "1rate", "p:", ":rate", "a:b:c", "{urn:price", "Q{urn:price", "{urn:price}", "q:rate"],
+)
+def test_parameter_name_expansion_rejects_invalid_forms(key: str) -> None:
+    with pytest.raises(ValueError):
+        expand_parameter_name(key, {"p": "urn:price"})
+    with pytest.raises(TypeError, match="parameter name must be a string"):
+        expand_parameter_name(1, {})  # type: ignore[arg-type]
+
+
+def test_parameter_supply_rejects_unknown_duplicate_and_static_names() -> None:
+    host = XsltExpressionHost.compile((_declaration(PRICED_PARAMETER),), version="3.0")
+    document = _document()
+
+    with pytest.raises(ValueError, match="unknown stylesheet parameter 'missing'"):
+        host.session(document, parameters={"missing": 1})
+    with pytest.raises(ValueError, match="duplicate stylesheet parameter"):
+        host.session(
+            document,
+            parameters={"{urn:price}rate": 1, "Q{urn:price}rate": 2},
+        )
+    static = XsltExpressionHost.compile((_declaration(STATIC_PARAMETER),), version="3.0")
+    with pytest.raises(ValueError, match="static"):
+        static.session(document, parameters={"scale": 1})
+    with pytest.raises(TypeError, match="parameters must be a mapping or None"):
+        host.session(document, parameters=[("rate", 1)])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="parameter names must be strings"):
+        host.session(document, parameters={1: 1})  # type: ignore[dict-item]
+
+
+def test_required_and_typed_parameters_fail_before_evaluation() -> None:
+    document = _document()
+    required = XsltExpressionHost.compile((_declaration(REQUIRED_PARAMETER),), version="3.0")
+
+    with pytest.raises(XsltError) as missing:
+        required.session(document)
+    assert missing.value.code == "XTDE0050"
+    assert "'scale'" in str(missing.value)
+    # Supplying the required parameter succeeds without evaluating anything.
+    assert required.session(document, parameters={"scale": "ok"}) is not None
+
+    typed = XsltExpressionHost.compile((_declaration(TYPED_PARAMETER),), version="3.0")
+    with pytest.raises(XsltError) as cardinality:
+        typed.session(document, parameters={"count": ()})
+    assert cardinality.value.code == "XTTE0590"
+    assert "xs:integer+" in str(cardinality.value)
+    with pytest.raises(XsltError) as invalid:
+        typed.session(document, parameters={"count": ("not-an-integer",)})
+    assert invalid.value.code == "XTTE0590"
+
+
+def test_parameters_reach_keys_documents_and_value_templates_per_session() -> None:
+    host = XsltExpressionHost.compile((_declaration(KEY), _declaration(PARAMETER)), version="3.0")
+    template = host.attribute_value_template(
+        "{$scale}:{key('code', '1')/string()}", scope=HostScope()
+    )
+    expression = host.expression("$scale", scope=HostScope())
+    document = _document()
+    first, _ = _items(document)
+    barrier = Barrier(4, timeout=60)
+
+    def work(index: int) -> tuple[str, XdmSequence]:
+        session = host.session(document, parameters={"scale": index + 1})
+        barrier.wait()
+        text = session.evaluate_template(template, context=first)
+        barrier.wait()
+        value = session.evaluate(expression, context=document)
+        return text, value
+
+    for index, (text, value) in enumerate(run_workers(barrier, work)):
+        assert text == f"{index + 1}:a"
+        assert value == (XdmAtomic.integer(index + 1),)
+    # The key index and the parameter value never cross sessions.
+    assert host.session(document).evaluate(expression, context=document) == (
+        XdmAtomic.integer(1000),
+    )
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0", "3.0"])
+def test_top_level_xsl_template_is_admitted_in_every_profile(version: str) -> None:
+    host = XsltExpressionHost.compile((_declaration(TEMPLATE),), version=version)  # type: ignore[arg-type]
+    document = _document()
+
+    assert host.session(document).evaluate(
+        host.expression("1 + 1", scope=HostScope()), context=document
+    ) == (XdmAtomic.integer(2),)
+
+
+@pytest.mark.parametrize("version", ["2.0", "3.0"])
+def test_top_level_xsl_import_schema_is_admitted(version: str) -> None:
+    host = XsltExpressionHost.compile((_declaration(INLINE_SCHEMA),), version=version)  # type: ignore[arg-type]
+    document = _document()
+
+    assert host._stylesheet.schema_pool is not None
+    assert host.session(document).evaluate(
+        host.expression("1 + 1", scope=HostScope()), context=document
+    ) == (XdmAtomic.integer(2),)
+
+
+def test_xsl_import_schema_follows_the_language_profile() -> None:
+    with pytest.raises(XsltStaticError, match=r"XTSE0010.*xsl:import-schema"):
+        XsltExpressionHost.compile((_declaration(INLINE_SCHEMA),), version="1.0")
+
+
+def test_top_level_xsl_accumulator_is_admitted_and_evaluable_in_xslt_3() -> None:
+    host = XsltExpressionHost.compile((_declaration(ACCUMULATOR),), version="3.0")
+    document = _document(b"<list><item/><item/></list>")
+    before = host.expression(
+        "accumulator-before('a:count')", scope=HostScope(namespaces={"a": MATH})
+    )
+    after = host.expression("accumulator-after('a:count')", scope=HostScope(namespaces={"a": MATH}))
+    session = host.session(document)
+
+    assert session.evaluate(before, context=document) == (XdmAtomic.integer(0),)
+    assert session.evaluate(after, context=document) == (XdmAtomic.integer(2),)
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+def test_xsl_accumulator_follows_the_language_profile(version: str) -> None:
+    with pytest.raises(XsltStaticError, match=r"XTSE0010.*xsl:accumulator"):
+        XsltExpressionHost.compile((_declaration(ACCUMULATOR),), version=version)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

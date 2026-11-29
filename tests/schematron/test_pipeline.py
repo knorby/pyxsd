@@ -835,7 +835,7 @@ def test_a_denied_nested_module_is_a_resource_denial(tmp_path: Path) -> None:
     [
         '<xsl:include href="missing.xsl"/>',
         '<xsl:key name="k"/>',
-        '<xsl:template match="/"/>',
+        '<xsl:attribute-set name="a"/>',
         "<xsl:include/>",
     ],
     ids=["missing-module", "invalid-key", "unsupported-declaration", "include-without-href"],

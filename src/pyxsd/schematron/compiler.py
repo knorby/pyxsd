@@ -12,8 +12,9 @@ Every query is compiled once through the internal
 :class:`~pyxsd.xslt.expression_host.XsltExpressionHost`.  Rule contexts are
 compiled as XSLT match patterns; every other query is a hosted expression.
 Top-level foreign XSLT declarations become one in-memory library module, so
-keys, stylesheet functions, global variables, and decimal formats behave as
-they do in a stylesheet.
+keys, stylesheet functions, global variables and parameters, decimal formats,
+accumulators, imported schemas, and templates behave as they do in a
+stylesheet, subject to the selected query binding's XSLT profile.
 
 A compile failure is not an instance verdict.  :class:`SchematronCompileError`
 carries the responsible source occurrence, and host static errors are wrapped
@@ -139,8 +140,13 @@ def compile_expanded(
     there is no fallback.
 
     Top-level ``xsl:*`` declaration elements are compiled into the host's
-    in-memory library module.  ``resource_policy`` authorizes the modules those
-    declarations import or include: a refused module read raises
+    in-memory library module.  The set is the 2025 query-language surface the
+    host genuinely implements: keys, functions, variables, parameters, decimal
+    formats, accumulators, imported schemas, templates, and the declarations
+    that compose the library.  A construct or profile the XSLT engine does not
+    implement fails with the engine's own static error.  ``resource_policy``
+    authorizes the modules those declarations import or include: a refused
+    module read raises
     :class:`~pyxsd.resource_policy.ResourcePolicyError` unchanged, while any
     other static failure of the declarations raises
     :class:`~pyxsd.schematron.errors.SchematronCompileError`.
