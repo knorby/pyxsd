@@ -47,6 +47,21 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   process-scoped cache for elementpath's regex translation, and one-pass
   `xsl:number` sibling counting.
 
+### Fixed
+
+- Temporal XDM map keys distinguish timezone presence consistently for map
+  construction, dynamic lookup, `map:put`, and `map:remove`, including values
+  supplied by elementpath with a UTC timezone.
+- Integer-only `floor($x div $y)` evaluation avoids a decimal round-trip, pure
+  integer arithmetic comparisons avoid generic sequence atomization, and regex
+  intersection with singleton character sets no longer enumerates the entire
+  non-matching Unicode range.
+- Repeated XPath evaluations within a transformation reuse non-closure parsed
+  expressions and resolved function-override symbols while keeping dynamic
+  callbacks and inline-function closure state evaluation-local.
+- `xsl:analyze-string` advances directly to the next match and preserves skipped
+  input as one non-matching run instead of retrying and appending per character.
+
 ## [1.4.0] - 2026-11-08
 
 ### Added

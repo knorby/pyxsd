@@ -171,8 +171,8 @@ def analyze_string(
 ) -> tuple[AnalyzedSubstring, ...]:
     """Partition *text* into matching and non-matching substrings.
 
-    This is the literal algorithm from XSLT 3.0 section 17.1.  A zero-length
-    match at a non-final position consumes one character into the following
+    Leftmost search skips a non-matching run in one operation.  A zero-length
+    match at a non-final position still consumes one character into the following
     non-matching substring so the scan always advances.
     """
     if not isinstance(regex, CompiledXPathRegex):
@@ -183,8 +183,11 @@ def analyze_string(
     position = 0
     non_matching: list[str] = []
     while True:
-        match = regex.match(text, position)
+        match = regex.pattern.search(text, position)
         if match is not None:
+            if match.start() > position:
+                non_matching.append(text[position : match.start()])
+                position = match.start()
             if non_matching:
                 result.append(AnalyzedSubstring(False, "".join(non_matching)))
                 non_matching.clear()
@@ -198,12 +201,11 @@ def analyze_string(
             non_matching.append(text[position])
             position += 1
             continue
-        if position == len(text):
-            if non_matching:
-                result.append(AnalyzedSubstring(False, "".join(non_matching)))
-            break
-        non_matching.append(text[position])
-        position += 1
+        if position < len(text):
+            non_matching.append(text[position:])
+        if non_matching:
+            result.append(AnalyzedSubstring(False, "".join(non_matching)))
+        break
     return tuple(result)
 
 

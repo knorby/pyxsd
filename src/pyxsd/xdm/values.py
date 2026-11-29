@@ -731,7 +731,16 @@ class XdmAtomic(XdmItem):
             return ("boolean", bool(self.value))
         if family == "qname":
             return ("qname", *_qname_key(self.value))
-        if family in {"temporal", "duration", "binary"}:
+        if family == "temporal":
+            value = self.value
+            if not isinstance(value, _xsd.XsdDataType):
+                lexical = self.lexical
+                if lexical.endswith("UTC"):
+                    lexical = f"{lexical[:-3]}Z"
+                constructor = cast(Callable[[str], Any], _CAST_DATATYPES[local])
+                value = constructor(lexical)
+            return ("xsd", _xsd.xsd_value_key(value))
+        if family in {"duration", "binary"}:
             if isinstance(self.value, _xsd.XsdDataType):
                 return ("xsd", _xsd.xsd_value_key(self.value))
             return ("value", local, self.value)

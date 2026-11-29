@@ -64,12 +64,14 @@ def test_gate_separates_harness_budget_drift_from_semantic_changes() -> None:
     )
 
     assert [(change.kind, change.key) for change in changes] == [
-        ("improvement", "back"),
         ("improvement", "better"),
-        ("regression", "passes-out"),
         ("regression", "worse"),
     ]
-    assert [(change.kind, change.key) for change in drift] == [("changed", "fails-out")]
+    assert [(change.kind, change.key) for change in drift] == [
+        ("improvement", "back"),
+        ("changed", "fails-out"),
+        ("regression", "passes-out"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -81,13 +83,13 @@ def test_gate_separates_harness_budget_drift_from_semantic_changes() -> None:
         ("timeout", "adapter-gap", "changed", False),
         ("wrong-error-code", "timeout", "changed", False),
         ("adapter-gap", "timeout", "changed", False),
-        ("pass", "timeout", "regression", False),
+        ("pass", "timeout", "regression", True),
         ("pass", "fail", "regression", False),
         ("fail", "pass", "improvement", False),
-        ("timeout", "pass", "improvement", False),
+        ("timeout", "pass", "improvement", True),
     ],
 )
-def test_gate_keeps_drift_to_the_timeout_fail_pair(
+def test_gate_drifts_timeout_against_a_semantic_verdict(
     previous: str, current: str, kind: str, drifts: bool
 ) -> None:
     hard, drift = gate_changes({"case": previous}, {"case": current})

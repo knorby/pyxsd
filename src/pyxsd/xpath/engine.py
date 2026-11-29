@@ -317,7 +317,15 @@ class _XdmMapValue(XPathMap):
         return str(key) if isinstance(key, UntypedAtomic) else key
 
     def __call__(self, *args: Any, context: Any = None) -> Any:
-        return super().__call__(self._call_key(args), context=context)
+        key = self._call_key(args)
+        holder = cast(Any, self.parser)._pyxsd_bridge_holder
+        bridge = holder.bridge
+        converted_key = cast(XdmAtomic, bridge.to_xdm_sequence(key)[0])
+        for existing, value in self.items(context):
+            converted_existing = cast(XdmAtomic, bridge.to_xdm_sequence(existing)[0])
+            if converted_existing.same_key(converted_key):
+                return value
+        return []
 
 
 class _XdmArrayValue(XPathArray):
@@ -1891,6 +1899,7 @@ class XPathEngine:
             return ()
 
         if cache is None:
+            bucket = None
             parser = _build_parser(
                 self._version,
                 compiled.static_context,
@@ -1925,7 +1934,11 @@ class XPathEngine:
         previous = (holder.bridge, holder.xpath_context, holder.overrides, holder.functions)
         holder.bridge = bridge
         holder.xpath_context = None
-        holder.overrides = _overrides_by_symbol(environment.function_overrides, parser)
+        holder.overrides = (
+            _overrides_by_symbol(environment.function_overrides, parser)
+            if bucket is None
+            else bucket.overrides_by_symbol(environment.function_overrides)
+        )
         holder.functions = environment.functions
         try:
             if compiled.continuation_plan is not None:
@@ -1935,7 +1948,12 @@ class XPathEngine:
                     return bridge.to_xdm_sequence(result)
 
             try:
-                result = parser.parse(compiled.source).evaluate(context)
+                root = (
+                    parser.parse(compiled.source)
+                    if bucket is None
+                    else bucket.parse(compiled.source)
+                )
+                result = root.evaluate(context)
                 return bridge.to_xdm_sequence(result)
             except LegacyNodeSetError as exc:
                 from pyxsd.xslt.errors import XsltDynamicError
@@ -2110,10 +2128,17 @@ class XPathParserCache:
         )
         holder = parser._pyxsd_bridge_holder
         assert holder is not None
-        _install_function_overrides(
-            parser, holder, _override_symbols(environment.function_overrides, parser)
+        override_names = tuple(environment.function_overrides)
+        override_symbols = _override_symbols(environment.function_overrides, parser)
+        _install_function_overrides(parser, holder, override_symbols)
+        bucket = _ParserBucket(
+            parser,
+            holder,
+            static_context,
+            key,
+            override_names,
+            override_symbols,
         )
-        bucket = _ParserBucket(parser, holder, static_context, key)
         self._buckets[key] = bucket
         self._buckets.move_to_end(key)
         self._built += 1
@@ -2141,10 +2166,23 @@ class XPathParserCache:
         return len(self._buckets)
 
 
-class _ParserBucket:
-    """One built parser plus the per-evaluation slots its callbacks read."""
+def _is_reusable_parse_tree(token: Any) -> bool:
+    """Inline function tokens retain closure variables when evaluated."""
+    return token.symbol != "function" and all(_is_reusable_parse_tree(child) for child in token)
 
-    __slots__ = ("holder", "key", "parser", "static_context")
+
+class _ParserBucket:
+    """One built parser, its parsed expressions, and per-evaluation callbacks."""
+
+    __slots__ = (
+        "_override_names",
+        "_parsed",
+        "_resolved_override_symbols",
+        "holder",
+        "key",
+        "parser",
+        "static_context",
+    )
 
     def __init__(
         self,
@@ -2152,11 +2190,47 @@ class _ParserBucket:
         holder: _BridgeHolder,
         static_context: XPathStaticContext,
         key: tuple[object, ...],
+        override_names: tuple[str, ...],
+        override_symbols: list[str],
     ) -> None:
         self.parser = parser
         self.holder = holder
         self.static_context = static_context
         self.key = key
+        self._override_names = override_names
+        self._resolved_override_symbols = tuple(override_symbols)
+        self._parsed: OrderedDict[str, Any] = OrderedDict()
+
+    def parse(self, source: str) -> Any:
+        """Reuse a parsed token tree within this invocation-local static bucket."""
+        cached = self._parsed.get(source)
+        if cached is not None:
+            self._parsed.move_to_end(source)
+            return cached
+        root = self.parser.parse(source)
+        if not _is_reusable_parse_tree(root):
+            return root
+        self._parsed[source] = root
+        self._parsed.move_to_end(source)
+        while len(self._parsed) > 256:
+            self._parsed.popitem(last=False)
+        return root
+
+    def overrides_by_symbol(self, function_overrides: Mapping[str, Any]) -> dict[str, Any]:
+        """Reuse stable symbol resolutions while retaining fresh dynamic callbacks."""
+        names = tuple(function_overrides)
+        if names != self._override_names:
+            self._resolved_override_symbols = tuple(
+                _override_symbols(function_overrides, self.parser)
+            )
+            self._override_names = names
+        return dict(
+            zip(
+                self._resolved_override_symbols,
+                function_overrides.values(),
+                strict=True,
+            )
+        )
 
 
 def _build_parser(
@@ -2555,6 +2629,26 @@ def _install_constructor_partial_application(parser: Any) -> None:
         )
 
 
+def _pure_numeric_expression(token: Any) -> bool:
+    """Whether a token tree cannot mutate the context or call external code."""
+    cached = getattr(token, "_pyxsd_pure_numeric", None)
+    if cached is not None:
+        return bool(cached)
+    symbol = token.symbol
+    if symbol == "$":
+        result = len(token) == 1 and token[0].symbol == "(name)"
+    elif symbol in {"(integer)", "(decimal)", "(float)"}:
+        result = len(token) == 0
+    elif symbol == "floor":
+        result = len(token) == 1 and _pure_numeric_expression(token[0])
+    elif symbol in {"+", "-", "*", "div", "idiv", "mod"}:
+        result = all(_pure_numeric_expression(child) for child in token)
+    else:
+        result = False
+    token._pyxsd_pure_numeric = result
+    return result
+
+
 def _install_comparison_string_atomization(parser: Any) -> None:
     """Compare two untyped atomic operands as strings in general comparisons.
 
@@ -2570,6 +2664,26 @@ def _install_comparison_string_atomization(parser: Any) -> None:
         for left, right in XPathToken.iter_comparison_data(self, context):
             yield continuation.comparison_operands(left, right)
 
+    def evaluate_numeric(base: Any, symbol: str) -> Callable[..., Any]:
+        operation = {
+            "=": operator.eq,
+            "!=": operator.ne,
+            "<": operator.lt,
+            ">": operator.gt,
+            "<=": operator.le,
+            ">=": operator.ge,
+        }[symbol]
+
+        def evaluate(self: Any, context: Any = None) -> Any:
+            if _pure_numeric_expression(self[0]) and _pure_numeric_expression(self[1]):
+                left = self[0].evaluate(context)
+                right = self[1].evaluate(context)
+                if type(left) is int and type(right) is int:
+                    return operation(left, right)
+            return base.evaluate(self, context)
+
+        return evaluate
+
     for symbol in ("=", "!=", "<", ">", "<=", ">="):
         base = parser.symbol_table[symbol]
         parser._register(
@@ -2582,6 +2696,7 @@ def _install_comparison_string_atomization(parser: Any) -> None:
             nargs=getattr(base, "nargs", (2, 2)),
             sequence_types=getattr(base, "sequence_types", ()),
             iter_comparison_data=iter_comparison_data,
+            evaluate=evaluate_numeric(base, symbol),
         )
 
 

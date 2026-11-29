@@ -613,6 +613,31 @@ def test_atomic_same_key_uses_xsd_value_space_lexical_variants():
     assert not _atomic(xsd.Date("2000-01-01")).same_key(_atomic(xsd.Date("2000-01-01Z")))
 
 
+@pytest.mark.parametrize(
+    ("datatype", "text"),
+    [
+        (ep.DateTime, "2020-01-02T03:04:05"),
+        (ep.Date, "2020-01-02"),
+        (ep.Time, "03:04:05"),
+        (ep.GregorianYear, "2020"),
+        (ep.GregorianYearMonth, "2020-01"),
+        (ep.GregorianMonthDay, "--01-02"),
+        (ep.GregorianMonth, "--01"),
+        (ep.GregorianDay, "---02"),
+    ],
+)
+def test_elementpath_temporal_map_keys_distinguish_timezone_presence(datatype, text):
+    unzoned = _atomic(datatype.fromstring(text))
+    zoned = _atomic(datatype.fromstring(f"{text}Z"))
+
+    assert unzoned != zoned
+    assert not unzoned.same_key(zoned)
+    mapping = XdmMap(((unzoned, as_xdm("unzoned")), (zoned, as_xdm("zoned"))))
+    assert mapping.size == 2
+    assert mapping.get(unzoned) == as_xdm("unzoned")
+    assert mapping.get(zoned) == as_xdm("zoned")
+
+
 def test_atomic_nan_detection_for_decimal_and_non_numeric_values():
     nan_decimal = XdmAtomic(Decimal("NaN"), f"{{{XSD}}}decimal")
     assert nan_decimal.same_key(XdmAtomic(Decimal("NaN"), f"{{{XSD}}}decimal"))

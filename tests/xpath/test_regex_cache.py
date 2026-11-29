@@ -26,6 +26,7 @@ import elementpath.regex
 import elementpath.regex.patterns
 import pytest
 from elementpath.regex import RegexError
+from elementpath.regex.unicode_subsets import UnicodeSubset
 
 from pyxsd.facets import compile_pattern
 from pyxsd.xdm import XdmAtomic
@@ -90,6 +91,53 @@ def test_install_patches_every_loaded_elementpath_binding() -> None:
         "lazy_quantifiers",
         "anchors",
     )
+
+
+def test_singleton_intersection_does_not_materialize_the_difference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Intersecting a large class with singletons never enumerates its complement."""
+    left = UnicodeSubset([(0, 128), (200, 300)])
+    right = UnicodeSubset([65, 66, 250, 1000])
+    expected = regex_cache._ORIGINAL_INTERSECTION_UPDATE(left.copy(), right.copy())
+    integer_left = UnicodeSubset([1, 65, 66, 1000])
+    integer_expected = regex_cache._ORIGINAL_INTERSECTION_UPDATE(integer_left.copy(), right.copy())
+    edge_left = UnicodeSubset([(65, 67)])
+    edge_right = UnicodeSubset([65, 66])
+    edge_expected = regex_cache._ORIGINAL_INTERSECTION_UPDATE(edge_left.copy(), edge_right.copy())
+
+    def unexpected_discard(self: UnicodeSubset, value: object) -> None:
+        raise AssertionError(f"the singleton fast path discarded {value!r}")
+
+    monkeypatch.setattr(UnicodeSubset, "discard", unexpected_discard)
+    actual = regex_cache._intersection_update(left, right)
+
+    assert actual is left
+    assert actual.codepoints == expected.codepoints == [(65, 67), 250]
+    integer_actual = regex_cache._intersection_update(integer_left, right)
+    assert integer_actual.codepoints == integer_expected.codepoints == [65, 66, 1000]
+    edge_actual = regex_cache._intersection_update(edge_left, edge_right)
+    assert edge_actual.codepoints == edge_expected.codepoints == [(65, 67)]
+    assert UnicodeSubset.__iand__ is regex_cache._intersection_update
+
+
+def test_non_singleton_intersection_uses_elementpaths_implementation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ranges and non-subset operands keep the substrate's original behavior."""
+    left = UnicodeSubset([(0, 128)])
+    right = UnicodeSubset([(65, 67)])
+    sentinel = object()
+    calls: list[tuple[UnicodeSubset, object]] = []
+
+    def original(self: UnicodeSubset, other: object) -> object:
+        calls.append((self, other))
+        return sentinel
+
+    monkeypatch.setattr(regex_cache, "_ORIGINAL_INTERSECTION_UPDATE", original)
+    assert regex_cache._intersection_update(left, right) is sentinel
+    assert regex_cache._intersection_update(left, "[ab]") is sentinel
+    assert calls == [(left, right), (left, "[ab]")]
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ import io
 from functools import partial
 
 import pytest
+from elementpath.xpath_tokens.base import XPathToken
 from tests.xslt.support import stylesheet as _stylesheet
 from tests.xslt.support import transform as _transform
 
@@ -104,6 +105,75 @@ def test_round_and_mod_argument_edges() -> None:
     assert text("-5.2 mod -2.0") == "-1.2"
     assert text("xs:float(5e0) mod xs:float(2e0)") == "1"
     assert text("(xs:float(5e0) mod xs:float(2e0)) instance of xs:float") == "true"
+
+
+def test_floor_division_is_exact_for_integer_variables_and_literals() -> None:
+    assert text("floor(7 div 2)") == "3"
+    assert text("floor(-7 div 2)") == "-4"
+    assert text("floor(7 div -2)") == "-4"
+    assert text("floor(100000000000000000000000000000000000001 div 3)") == (
+        "33333333333333333333333333333333333333"
+    )
+    assert text("for $x in (-7) return floor($x div 2)") == "-4"
+    assert text("for $x in (7) return floor($x div -2)") == "-4"
+    assert error_code("floor(1 div 0)") == "FOAR0001"
+    assert text("floor(5.5 div 2)") == "2"
+    assert text("floor(() div 2)") == ""
+    assert text("for $x in (5.5) return floor($x div 2)") == "2"
+    assert text("for $x in (2.5) return floor(5 div $x)") == "2"
+    assert error_code("for $x in (true()) return floor($x div 2)") == "XPTY0004"
+    assert error_code("for $x in (true()) return floor(5 div $x)") == "XPTY0004"
+
+
+def test_floor_integer_tokens_avoid_generic_atomization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = XPathToken.get_atomized_operand
+
+    def guarded(self: XPathToken, context: object):
+        if self.symbol in {"$", "(integer)"}:
+            raise AssertionError("integer floor division entered generic atomization")
+        return original(self, context)
+
+    monkeypatch.setattr(XPathToken, "get_atomized_operand", guarded)
+    assert text("for $x in (-7) return floor($x div 2)") == "-4"
+    monkeypatch.setattr(XPathToken, "get_atomized_operand", original)
+    assert text("for $x in (5.5) return floor($x div 2)") == "2"
+
+
+def test_pure_integer_comparison_avoids_generic_sequence_comparison(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(self: XPathToken, context: object):
+        raise AssertionError("pure integer comparison entered generic sequence comparison")
+
+    monkeypatch.setattr(XPathToken, "iter_comparison_data", unexpected)
+    assert text("for $x in (-7) return floor($x div 2) * 2 = $x") == "false"
+    assert text("every $x in (-7, -5) satisfies floor($x div 2) * 2 + 1 = $x") == "true"
+
+
+@pytest.mark.parametrize(
+    ("operator", "expected"),
+    [
+        ("=", "true"),
+        ("!=", "false"),
+        ("<", "false"),
+        ("<=", "true"),
+        (">", "false"),
+        (">=", "true"),
+    ],
+)
+def test_pure_integer_comparison_operators(operator: str, expected: str) -> None:
+    xml_operator = operator.replace("<", "&lt;")
+    assert text(f"floor(7 div 2) * 2 {xml_operator} 6") == expected
+
+
+def test_numeric_comparison_fallbacks_keep_generic_semantics() -> None:
+    assert text("floor(5.5 div 2) * 2 = 4") == "true"
+    assert text("floor(5e0 div 2) * 2 = 4") == "true"
+    assert text("for $x in (true()) return $x = true()") == "true"
+    assert text("for $x in (1 to 3) return count((1, 2)) = $x") == "false true false"
+    assert text("(1, 2) = 2") == "true"
 
 
 def test_round_atomizes_a_node_argument() -> None:

@@ -21,7 +21,9 @@ import hashlib
 import multiprocessing
 import os
 import signal
+import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -1291,13 +1293,34 @@ def case_budget(seconds: float | None):
         signal.signal(signal.SIGALRM, previous)
 
 
-def run_case(
+def _trace_slow_case(name: str, wall: float, cpu: float, outcome: str) -> None:
+    """Report one slow case when ``PYXSD_XSLT_TRACE_SLOW`` names a threshold.
+
+    The trace is diagnostic only: it changes no verdict, budget, or baseline,
+    and an unset, unparsable, or non-positive value disables it.
+    """
+    configured = os.environ.get("PYXSD_XSLT_TRACE_SLOW")
+    if not configured:
+        return
+    try:
+        threshold = float(configured)
+    except ValueError:
+        return
+    if threshold <= 0 or wall < threshold:
+        return
+    print(
+        f"[slow case] {name} wall={wall:.3f}s cpu={cpu:.3f}s outcome={outcome}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _run_case_bounded(
     case: TestCase,
     profile: SuiteProfile,
-    *,
-    timeout: float | None = None,
+    timeout: float | None,
 ) -> CaseResult:
-    """Run one case, classifying harness gaps and engine crashes honestly."""
+    """Execute one case under its budget, mapping every outcome to a verdict."""
     try:
         with case_budget(timeout):
             return run_cases(
@@ -1312,6 +1335,25 @@ def run_case(
         return CaseResult.timeout(case.name, detail=str(exc))
     except Exception as exc:  # the engine raising is a verdict, not a harness abort
         return CaseResult.failed(case.name, message=f"{type(exc).__name__}: {exc}")
+
+
+def run_case(
+    case: TestCase,
+    profile: SuiteProfile,
+    *,
+    timeout: float | None = None,
+) -> CaseResult:
+    """Run one case, classifying harness gaps and engine crashes honestly."""
+    wall_start = time.monotonic()
+    cpu_start = time.process_time()
+    result = _run_case_bounded(case, profile, timeout)
+    _trace_slow_case(
+        case.name,
+        time.monotonic() - wall_start,
+        time.process_time() - cpu_start,
+        result.outcome.value,
+    )
+    return result
 
 
 def run_suite(
