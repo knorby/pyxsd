@@ -316,9 +316,10 @@ def test_target_validation_failure_raises_with_the_fresh_report():
     assert excinfo.value.report is not source_document.report
 
 
-def test_message_producing_transform_requires_a_callback():
+@pytest.mark.parametrize("schemaless_target", [False, True], ids=["xsd", "schemaless"])
+def test_message_producing_transform_requires_a_callback(schemaless_target):
     sheet = _compiled(MESSAGE_BODY, **_MAPPER_OPTIONS)
-    adapter = sheet.as_transform(target_schema=_target_schema())
+    adapter = sheet.as_transform(target_schema=None if schemaless_target else _target_schema())
 
     with pytest.raises(AncillaryResultError, match="message"):
         _source_document().transform(adapter)

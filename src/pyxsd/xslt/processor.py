@@ -1112,7 +1112,7 @@ class CompiledStylesheet:
     def as_transform(
         self,
         *,
-        target_schema: Schema | RelaxNGSchema,
+        target_schema: Schema | RelaxNGSchema | None,
         on_result: Callable[[TransformationResult], None] | None = None,
     ) -> XsltDocumentTransform:
         """Expose this compiled stylesheet as a pyxsd document transform.
@@ -1123,18 +1123,20 @@ class CompiledStylesheet:
         the legacy root callables, so
         ``document.transform(sheet.as_transform(target_schema=schema))``
         runs the stylesheet with explicit document delivery over the
-        document's coherent captured XDM and returns a fresh document
-        bound directly from the principal result and validated against
-        *target_schema*, a compiled XSD or RELAX NG schema. Secondary
-        results and messages are ancillary output:
+        document's coherent XDM and returns a fresh document bound directly
+        from the principal result. A compiled XSD or RELAX NG *target_schema*
+        validates the result; pass ``None`` for a schemaless document with
+        lexical typing and a current empty report. Secondary results and
+        messages are ancillary output:
         the transform is rejected unless *on_result* receives the
         complete transformation result; the callback only observes.
 
         This method constructs the adapter only: conversion, validation,
         and result handling live in ``pyxsd.xslt.adapter``.
 
-        :raises TypeError: The target is not a compiled XSD or RELAX NG
-            schema, or *on_result* is neither a callable nor ``None``.
+        :raises TypeError: The target is neither a compiled XSD or RELAX NG
+            schema nor ``None``, or *on_result* is neither a callable nor
+            ``None``.
         """
         from pyxsd.xslt.adapter import XsltDocumentTransform
 

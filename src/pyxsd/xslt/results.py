@@ -365,30 +365,36 @@ class TransformationResult:
             return self.principal_entry
         return self.secondary[uri]
 
-    def to_document(self, schema: Schema | RelaxNGSchema, *, uri: str | None = None) -> Document:
-        """Bind one result directly to a compiled XSD or RELAX NG schema.
+    def to_document(
+        self, schema: Schema | RelaxNGSchema | None, *, uri: str | None = None
+    ) -> Document:
+        """Bind one result as a schema-bound or schemaless XML document.
 
         Omit *uri* for the principal result, or pass the exact absolute URI of
         a secondary result. The selected entry must have a delivered document
         tree or a single raw XDM document. Binding uses that tree directly
         and leaves all results and messages available. A RELAX NG target's
         captured XDM has no XSD occurrence annotations. Do not bind
-        concurrently or reentrantly to the same schema.
+        concurrently or reentrantly to the same schema. Pass ``None`` for a
+        fresh schemaless document with a current empty report and lexical
+        typing. Its untyped XDM view reflects the editable tree, which
+        omits comments and processing instructions.
 
         :raises KeyError: The secondary URI is unknown.
         :raises ResultShapeError: The selected entry is not a document tree,
             or the tree has no document element.
         :raises ~pyxsd.exceptions.ValidationError: The document fails validation.
             The exception carries the target validation report.
-        :raises TypeError: The schema is not a compiled XSD or RELAX NG schema.
+        :raises TypeError: The schema is neither a compiled XSD or RELAX NG
+            schema nor ``None``.
         """
         from pyxsd.relaxng import RelaxNGSchema
         from pyxsd.schema import Schema
         from pyxsd.xslt.adapter import _document_from_xdm, _document_tree
 
         entry = self._entry(uri)
-        if not isinstance(schema, (Schema, RelaxNGSchema)):
-            raise TypeError("schema must be a compiled pyxsd Schema or RelaxNGSchema")
+        if schema is not None and not isinstance(schema, (Schema, RelaxNGSchema)):
+            raise TypeError("schema must be a compiled pyxsd Schema, RelaxNGSchema, or None")
         document = _document_from_xdm(_document_tree(entry), schema)
         if not document.is_valid:
             raise ValidationError(

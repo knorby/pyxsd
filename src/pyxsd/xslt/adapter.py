@@ -21,8 +21,11 @@ from typing import TYPE_CHECKING
 
 from pyxsd.document_transform import AncillaryResultError
 from pyxsd.exceptions import ValidationError
+from pyxsd.namespaces import NamespaceContext
 from pyxsd.relaxng import RelaxNGSchema
 from pyxsd.schema import Schema
+from pyxsd.schemaless import SchemalessDocument, SchemalessElement
+from pyxsd.validation import ValidationReport
 from pyxsd.xdm.document import element_from_xdm
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xslt.extensions import XsltExtensions
@@ -51,15 +54,15 @@ class XsltDocumentTransform:
         stylesheet: CompiledStylesheet,
         *,
         extensions: XsltExtensions,
-        target_schema: Schema | RelaxNGSchema,
+        target_schema: Schema | RelaxNGSchema | None,
         on_result: Callable[[TransformationResult], None] | None = None,
     ) -> None:
         if not isinstance(stylesheet, CompiledStylesheet):
             raise TypeError("stylesheet must be a compiled XsltProcessor stylesheet")
         if not isinstance(extensions, XsltExtensions):
             raise TypeError("extensions must be the compiled artifact's XsltExtensions snapshot")
-        if not isinstance(target_schema, (Schema, RelaxNGSchema)):
-            raise TypeError("target_schema must be a compiled pyxsd Schema or RelaxNGSchema")
+        if target_schema is not None and not isinstance(target_schema, (Schema, RelaxNGSchema)):
+            raise TypeError("target_schema must be a compiled pyxsd Schema, RelaxNGSchema, or None")
         if on_result is not None and not callable(on_result):
             raise TypeError("on_result must be a callable or None")
         self._stylesheet = stylesheet
@@ -70,9 +73,10 @@ class XsltDocumentTransform:
     def transform_document(self, document: Document) -> Document:
         """Returns *document* transformed by the wired stylesheet.
 
-        The source document must carry a coherent captured XDM view
-        (parse with ``capture_xdm=True`` and make no later bound-tree
-        edits); the stylesheet runs over that view with explicit document
+        The source document must provide a coherent XDM view. For a
+        schema-bound source, parse with ``capture_xdm=True``. For an edited
+        schemaless source, use its :meth:`~pyxsd.schemaless.SchemalessDocument.revalidate`
+        result. The stylesheet runs over the XDM view with explicit document
         delivery, so a raw principal result that is not a document is
         rejected by the delivery boundary.  Secondary results and
         messages are ancillary output: the transform is rejected with
@@ -89,6 +93,9 @@ class XsltDocumentTransform:
         carrying that fresh report.  On success a fresh document with its
         own report, provenance, and captured XDM is returned. A RELAX NG
         target's captured XDM has no XSD occurrence annotations.
+        A ``None`` target returns a fresh schemaless document whose
+        editable lexical tree and untyped XDM view omit comments and
+        processing instructions.
         """
         result = self._stylesheet.transform(document, delivery="document")
         if result.secondary or result.messages:
@@ -105,7 +112,7 @@ class XsltDocumentTransform:
         return converted
 
     def _bind_principal(self, tree: XdmDocument) -> Document:
-        """Bind the delivered principal document to the target schema."""
+        """Bind the delivered principal document to the selected target."""
         return _document_from_xdm(tree, self._target_schema)
 
 
@@ -122,13 +129,20 @@ def _document_tree(entry: ResultEntry) -> XdmDocument:
     )
 
 
-def _document_from_xdm(tree: XdmDocument, target_schema: Schema | RelaxNGSchema) -> Document:
-    """Bind an XDM document to a target schema with a fresh captured XDM view."""
+def _document_from_xdm(tree: XdmDocument, target_schema: Schema | RelaxNGSchema | None) -> Document:
+    """Bind an XDM document to the selected target with a fresh XDM view."""
     root_element = tree.root_element
     if root_element is None:
         raise ResultShapeError(
             "the stylesheet's principal result has no document element; "
-            "it cannot be bound as a schema document"
+            "it cannot be bound as an XML document"
+        )
+    if target_schema is None:
+        namespaces = NamespaceContext()
+        element = element_from_xdm(root_element, namespaces)
+        root = SchemalessElement.from_etree(element, namespaces=namespaces)
+        return SchemalessDocument._from_caller_tree(
+            root, ValidationReport(diagnostics_complete=True)
         )
     element = element_from_xdm(root_element, target_schema.namespace_context)
     return target_schema.parse(element, capture_xdm=True)
