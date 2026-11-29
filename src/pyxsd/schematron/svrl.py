@@ -60,10 +60,9 @@ verdict.
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from typing import cast
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
 from pyxsd.locations import IssueLocation
@@ -89,6 +88,7 @@ from pyxsd.schematron.model import (
 )
 from pyxsd.validation import ValidationReport
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xsd_data_types import NCName
 
 __all__ = [
     "SVRL_NS",
@@ -105,7 +105,6 @@ SVRL_NS = "http://purl.oclc.org/dsdl/svrl"
 _SVRL_PREFIX = "svrl"
 _INDENT = "  "
 _FAILED_ASSERT = "failed_assert"
-_NMTOKEN = re.compile(r"^[\w.\-:]+$", re.UNICODE)
 
 
 class SchematronSerializationError(ValueError):
@@ -537,14 +536,27 @@ def _plan(
 
 
 def _resolved_phase(report: SchematronReport) -> str | None:
-    """Return the resolved phase identity, never a caller selector token."""
+    """Return the resolved phase identity, never a caller selector token.
+
+    ``@phase`` is an ``xsd:NMTOKEN`` and an authored phase identifier is an
+    ``xsd:ID`` (an NCName).  The XSD lexical check is XML NameChar-aware, so a
+    value Python's word-character class would accept, such as ``p²``, is
+    rejected before any output is returned; combining marks and connector
+    punctuation that XML permits remain valid.  ``#ALL``/``#DEFAULT`` and an
+    unresolved ``#ANY`` reach here as ``None`` and stay omitted.
+    """
     phase = report.resolved_phase
     if phase is None:
         return None
-    if not _NMTOKEN.match(phase):
+    try:
+        normalized: str | None = str(NCName(phase))
+    except TypeError:
+        normalized = None
+    if normalized != phase:
         raise SchematronSerializationError(
-            f"the resolved phase {phase!r} is not an xsd:NMTOKEN; a caller selector "
-            "such as #ANY or #ALL cannot be serialized as @phase"
+            f"the resolved phase {phase!r} is not an xsd:NMTOKEN (an authored phase "
+            "id is an xsd:NCName); a caller selector such as #ANY or #ALL cannot "
+            "be serialized as @phase"
         )
     return phase
 
@@ -890,7 +902,9 @@ def schematron_error_to_svrl(error: SchematronError) -> str:
       which the grammar permits only as the genuinely unknown address.
 
     ``@code`` is the preserved XSLT/XPath code when one exists.  The rendered
-    message is the single ``svrl:text`` child and is not reparsed.
+    message is escaped character content of the ``svrl:error`` element, not a
+    ``svrl:text`` child (the 2025 grammar does not admit one there), and it is
+    never reparsed.
     """
     if not isinstance(error, SchematronError):
         raise TypeError("schematron_error_to_svrl requires a SchematronError")
@@ -942,25 +956,25 @@ def _document_attribute(uri: str | None) -> str | None:
 
     The 2025 grammar types ``@document`` as ``xsd:anyURI``.  XSD 1.0 rejects a
     reference with an empty ``//`` authority, which includes the common
-    ``file:///path`` form.  A local file URI is therefore represented by its
-    percent-encoded absolute path, a legal relative URI reference that names
-    the same file; the native model and JSON keep the exact URI.  A document
-    without a URI still omits the optional attribute, and no other identity is
-    substituted.
+    ``file:///path`` form.  A local file URI is therefore represented by the
+    same already-percent-encoded path with only that empty authority removed
+    (``file:/tmp/a%20b.xml``), so a space stays ``%20`` rather than becoming
+    ``%2520``.  The candidate is accepted only when it is a legal anyURI; a
+    malformed file URI is omitted rather than rewritten into another identity.
+    Non-file references are returned unchanged when legal and are never
+    renamed to filesystem paths.  The native model and JSON keep the exact URI.
     """
     if uri is None:
         return None
-    if _anyuri(uri) is not None:
-        return uri
+    normalized = _anyuri(uri)
+    if normalized is not None:
+        return normalized
     try:
         parts = urlsplit(uri)
     except ValueError:
         return None
-    if parts.scheme == "file" and parts.path:
-        # ``quote`` percent-encodes every character the path grammar cannot
-        # carry, so the result is always a legal URI reference for a non-empty
-        # absolute path.
-        return quote(parts.path, safe="/:@&=+$,;!~*'()-._")
+    if parts.scheme == "file" and not parts.netloc and parts.path:
+        return _anyuri(f"file:{parts.path}")
     return None
 
 

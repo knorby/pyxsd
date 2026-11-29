@@ -83,7 +83,11 @@ class SchematronEvaluationError(SchematronError):
     bounded display text; they are ``None`` when no visited item was in force.
     ``visited_item`` is a display value, not a parsed message field: rewriting
     the rendered message can never change the structured identity.  The
-    explicit ``svrl:error`` serializer reads these attributes directly.
+    explicit ``svrl:error`` serializer reads ``document_uri``, ``location``,
+    and ``code`` directly.  ``outer_context`` and the visited fields are typed
+    native identity used to choose the authoritative location; SVRL has no
+    separate slots for them, so its one ``@location``/rich-text pair represents
+    that limit rather than duplicating or reparsing the identities.
     """
 
     def __init__(

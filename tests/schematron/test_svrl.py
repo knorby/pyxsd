@@ -12,11 +12,13 @@ import io
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
 from pyxsd.relaxng.schema import RelaxNGSchema
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.schematron import compile as compile_schematron
 from pyxsd.schematron import schematron_error_to_svrl
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import (
@@ -61,6 +63,20 @@ def _compile(body: str, *, attrs: str = "") -> CompiledSchema:
 
 def _instance(xml: bytes, *, document_uri: str | None = None) -> XdmDocument:
     return XdmDocument.parse(xml, document_uri=document_uri)
+
+
+def _file_reference(path: Path) -> str:
+    """The 2025-legal ``file:`` form of a path's already-encoded file URI."""
+    return "file:" + urlsplit(path.resolve().as_uri()).path
+
+
+def _assert_single_encoded_file_reference(document: str | None, path: Path) -> None:
+    expected = _file_reference(path)
+    assert document == expected
+    assert "%2520" not in expected
+    assert "%2525" not in expected
+    parts = urlsplit(expected)
+    assert Path(unquote(parts.path)).resolve() == path.resolve()
 
 
 def _report(
@@ -446,8 +462,10 @@ def test_svrl_records_subordinate_document_identity() -> None:
     _assert_svrl_conforms(report.to_svrl())
 
 
-def test_svrl_represents_a_file_document_uri_as_its_absolute_path(tmp_path: Path) -> None:
-    """A ``file:///`` URI has an empty authority and is not an XSD 1.0 anyURI."""
+def test_svrl_represents_a_file_document_uri_as_an_encoded_file_reference(
+    tmp_path: Path,
+) -> None:
+    """A ``file:///`` URI loses only its empty authority, never its encoding."""
     main = tmp_path / "main.xml"
     sub = tmp_path / "sub.xml"
     main.write_text("<root/>", encoding="utf-8")
@@ -467,10 +485,9 @@ def test_svrl_represents_a_file_document_uri_as_its_absolute_path(tmp_path: Path
     )
 
     root = _svrl(report)
-    assert [fired.get("document") for fired in _iterall(root, "fired-rule")] == [
-        main.resolve().as_posix(),
-        sub.resolve().as_posix(),
-    ]
+    documents = [fired.get("document") for fired in _iterall(root, "fired-rule")]
+    _assert_single_encoded_file_reference(documents[0], main)
+    _assert_single_encoded_file_reference(documents[1], sub)
     payload = json.loads(report.to_json())
     assert [rule["document_uri"] for rule in payload["fired_rules"]] == [
         main.resolve().as_uri(),
@@ -1373,7 +1390,9 @@ def test_error_to_svrl_rejects_a_non_schematron_error() -> None:
         schematron_error_to_svrl(ValueError("not native"))  # type: ignore[arg-type]
 
 
-def test_error_to_svrl_represents_a_file_uri_as_its_resolvable_path(tmp_path: Path) -> None:
+def test_error_to_svrl_represents_a_file_uri_as_an_encoded_file_reference(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "instance.xml"
     path.write_text("<root/>", encoding="utf-8")
     schema = _compile(
@@ -1391,7 +1410,7 @@ def test_error_to_svrl_represents_a_file_uri_as_its_resolvable_path(tmp_path: Pa
     assert error.document_uri == path.resolve().as_uri()
     serialized = schematron_error_to_svrl(error)
     _, element = _error_from(serialized)
-    assert element.get("document") == path.resolve().as_posix()
+    _assert_single_encoded_file_reference(element.get("document"), path)
     assert element.get("location") == "/root[1]"
     _assert_svrl_conforms(serialized)
 
@@ -1611,7 +1630,10 @@ def test_error_to_svrl_uses_the_outer_document_for_a_foreign_visited_item() -> N
     _assert_svrl_conforms(serialized)
 
 
-@pytest.mark.parametrize("uri", ["http://[bad]/x", "file://"])
+@pytest.mark.parametrize(
+    "uri",
+    ["http://[bad]/x", "file://", "file://[fe80::1%25eth0]/x"],
+)
 def test_svrl_omits_another_unrepresentable_document_uri(uri: str) -> None:
     schema = _compile(
         '<s:pattern id="p"><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:pattern>'
@@ -1623,4 +1645,129 @@ def test_svrl_omits_another_unrepresentable_document_uri(uri: str) -> None:
     root = _svrl(report)
     [fired] = _findall(root, "fired-rule")
     assert fired.get("document") is None
+    _assert_svrl_conforms(report.to_svrl())
+
+
+# -- fix round 1: file URI encoding and XSD name characters ------------------
+
+
+@pytest.mark.parametrize("name", ["a b#%.xml", "a b\u00fc#%.xml"])
+def test_public_validate_single_encodes_a_special_file_name(tmp_path: Path, name: str) -> None:
+    path = tmp_path / name
+    try:
+        path.write_text("<root/>", encoding="utf-8")
+    except UnicodeEncodeError:
+        pytest.skip("the filesystem encoding cannot represent this test name")
+
+    schema = compile_schematron(
+        _document(
+            """
+            <s:pattern id="p">
+              <s:rule context="/root"><s:assert id="a" test="true()">ok</s:assert></s:rule>
+            </s:pattern>
+            """
+        ).encode()
+    )
+    report = schema.validate(path)
+
+    [fired] = _findall(_svrl(report), "fired-rule")
+    _assert_single_encoded_file_reference(fired.get("document"), path)
+    assert json.loads(report.to_json())["fired_rules"][0]["document_uri"] == (
+        path.resolve().as_uri()
+    )
+    _assert_svrl_conforms(report.to_svrl())
+
+    failing = compile_schematron(
+        _document(
+            """
+            <s:pattern id="p">
+              <s:rule context="/root"><s:assert id="a" test="1 div 0"/></s:rule>
+            </s:pattern>
+            """,
+            attrs='queryBinding="xslt2"',
+        ).encode()
+    )
+    with pytest.raises(SchematronEvaluationError) as caught:
+        failing.validate(path)
+    serialized = schematron_error_to_svrl(caught.value)
+    _, element = _error_from(serialized)
+    _assert_single_encoded_file_reference(element.get("document"), path)
+    _assert_svrl_conforms(serialized)
+
+
+def test_svrl_preserves_already_encoded_non_ascii_file_paths() -> None:
+    uri = "file:///tmp/caf%C3%A9.xml"
+    instance = _instance(b"<root/>", document_uri=uri)
+
+    report = validate_xdm(
+        _compile(
+            '<s:pattern id="p"><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:pattern>'
+        ),
+        instance,
+    )
+    [fired] = _findall(_svrl(report), "fired-rule")
+    assert fired.get("document") == "file:/tmp/caf%C3%A9.xml"
+    _assert_svrl_conforms(report.to_svrl())
+
+    failing = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="1 div 0"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(failing, instance)
+    serialized = schematron_error_to_svrl(caught.value)
+    _, element = _error_from(serialized)
+    assert element.get("document") == "file:/tmp/caf%C3%A9.xml"
+    _assert_svrl_conforms(serialized)
+
+
+def test_svrl_2025_resolved_phase_uses_xml_name_characters() -> None:
+    schema, instance = _malformed_inputs()
+    for phase in ("p\u0301", "p\u203f"):
+        report = _manual_report(
+            schema=schema,
+            instance=instance,
+            active_patterns=(ActivePattern("p", None, instance.document_uri),),
+            fired_rules=(_fired(instance),),
+            outcomes=(_outcome(instance),),
+            resolved_phase=phase,
+        )
+        root = _svrl(report)
+        assert root.get("phase") == phase
+        _assert_svrl_conforms(report.to_svrl())
+
+
+@pytest.mark.parametrize("phase", ["p\u00b2", " p"])
+def test_svrl_2025_rejects_a_non_name_resolved_phase_before_output(phase: str) -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(_fired(instance),),
+        outcomes=(_outcome(instance),),
+        resolved_phase=phase,
+    )
+
+    with pytest.raises(SchematronSerializationError, match="NMTOKEN"):
+        report.to_svrl()
+
+
+def test_svrl_encodes_a_raw_space_in_an_unencoded_file_uri_once() -> None:
+    instance = _instance(b"<root/>", document_uri="file:///tmp/a b.xml")
+
+    report = validate_xdm(
+        _compile(
+            '<s:pattern id="p"><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:pattern>'
+        ),
+        instance,
+    )
+
+    [fired] = _findall(_svrl(report), "fired-rule")
+    assert fired.get("document") == "file:/tmp/a%20b.xml"
+    assert "%2520" not in report.to_svrl()
     _assert_svrl_conforms(report.to_svrl())
