@@ -315,6 +315,7 @@ def test_raw_instance_uses_an_explicit_resource_policy(tmp_path: Path) -> None:
 
     assert [outcome.check_id for outcome in report.outcomes] == ["root", "item"]
     assert policy.reads == [(source, None, "instance")]
+    assert policy.parses == [source]
     assert report.instance.source_name == source
 
 
@@ -328,6 +329,18 @@ def test_remote_instance_uses_an_explicit_resource_policy() -> None:
     assert report.instance.document_uri == url
     assert [outcome.check_id for outcome in report.outcomes] == ["root", "item"]
     assert policy.reads == [(url, None, "instance")]
+
+
+def test_resource_policy_parser_admission_applies_to_raw_instances(tmp_path: Path) -> None:
+    source = str(tmp_path / "virtual.xml")
+    policy = _Policy({source: b"<root>"})
+    schema = compile_schematron(SIMPLE_SCHEMA)
+
+    with pytest.raises(PyXSDError, match="not well-formed XML"):
+        schema.validate(source, resource_policy=policy)
+
+    assert policy.reads == [(source, None, "instance")]
+    assert policy.parses == [source]
 
 
 def test_remote_instance_is_denied_without_a_policy() -> None:

@@ -26,8 +26,10 @@ import io
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeGuard
+from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
+from pyxsd.namespaces import NamespaceContext
 from pyxsd.resource_policy import (
     ResourceData,
     ResourcePolicy,
@@ -250,6 +252,8 @@ def _parse_instance(
 ) -> XdmDocument:
     """Admit one raw instance and parse exactly those bytes into XDM."""
     data = _instance_data(source, resource_policy)
+    if resource_policy is not None:
+        _check_policy_parse(data, resource_policy)
     index = SourceIndex(data.source_id, data.content, policy=xml_policy, limits=xml_limits)
     document_uri = _document_uri(data.source_id)
     return XdmDocument.parse(
@@ -259,6 +263,21 @@ def _parse_instance(
         document_uri=document_uri,
         base_uri=document_uri,
     )
+
+
+def _check_policy_parse(data: ResourceData, resource_policy: ResourcePolicy) -> None:
+    """Let the trusted policy parse the admitted instance bytes.
+
+    Its returned tree is not used: native validation needs the source-complete
+    XDM tree built from the same bytes. The call applies the policy's own
+    declaration posture, exactly as schema admission does.
+    """
+    try:
+        resource_policy.parse(data, NamespaceContext())
+    except ET.ParseError as exc:
+        raise PyXSDError(
+            f"{data.source_id}: the Schematron instance is not well-formed XML: {exc}"
+        ) from exc
 
 
 def _instance_data(
