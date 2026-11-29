@@ -325,6 +325,7 @@ from pyxsd.xslt.serialization import Serializer
 from pyxsd.xslt.serialization.parameters import expand_qname_list
 
 if TYPE_CHECKING:
+    from pyxsd.relaxng import RelaxNGSchema
     from pyxsd.xslt.adapter import XsltDocumentTransform
 
 __all__ = [
@@ -1111,7 +1112,7 @@ class CompiledStylesheet:
     def as_transform(
         self,
         *,
-        target_schema: Schema,
+        target_schema: Schema | RelaxNGSchema,
         on_result: Callable[[TransformationResult], None] | None = None,
     ) -> XsltDocumentTransform:
         """Expose this compiled stylesheet as a pyxsd document transform.
@@ -1123,14 +1124,17 @@ class CompiledStylesheet:
         ``document.transform(sheet.as_transform(target_schema=schema))``
         runs the stylesheet with explicit document delivery over the
         document's coherent captured XDM and returns a fresh document
-        bound -- and required to validate -- against *target_schema*
-        directly from the principal result, with no serialization or
-        reparse.  Secondary results and messages are ancillary output:
+        bound directly from the principal result and validated against
+        *target_schema*, a compiled XSD or RELAX NG schema. Secondary
+        results and messages are ancillary output:
         the transform is rejected unless *on_result* receives the
         complete transformation result; the callback only observes.
 
         This method constructs the adapter only: conversion, validation,
         and result handling live in ``pyxsd.xslt.adapter``.
+
+        :raises TypeError: The target is not a compiled XSD or RELAX NG
+            schema, or *on_result* is neither a callable nor ``None``.
         """
         from pyxsd.xslt.adapter import XsltDocumentTransform
 

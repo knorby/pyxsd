@@ -619,6 +619,9 @@ class RelaxNGSchema:
 
         - ``capture_xdm`` retains the existing opt-in XDM meaning: the same
           source revision also becomes an unannotated XML-tree view.
+          A pre-parsed ``Element`` is captured structurally, without source
+          bytes or spans. Per-element bindings recorded in the schema's
+          namespace context are used for both validation and capture.
           ``RelaxNGDocument.revalidate`` replays this request against its
           reparsed clone, including after a transformed-root wrapper dropped
           the stale capture object, so the fresh document captures its own
@@ -949,11 +952,14 @@ class RelaxNGSchema:
                 xdm_source = CaptureSource.from_content(data.content, source_name=data.source_id)
         elif isinstance(source, ET.Element):
             tree = source
-            element_namespaces = None
-            if capture_xdm:
-                from pyxsd.xdm.document import CaptureSource
-
-                xdm_source = CaptureSource.from_input(source)
+            # Use only bindings recorded for this instance. bindings_for()
+            # alone can fall back to the grammar's root frame.
+            recorded = self.namespace_context._bindings
+            if source in recorded:
+                for element in tree.iter():
+                    namespace_context.record(element, recorded.get(element, {}))
+            else:
+                element_namespaces = None
         else:
             if capture_xdm:
                 from pyxsd.xdm.document import CaptureSource
@@ -1055,6 +1061,10 @@ class RelaxNGSchema:
                 root,
                 annotations=OccurrenceCapture(),
             )
+        elif capture_xdm and isinstance(source, ET.Element):
+            from pyxsd.xdm.document import _capture_element
+
+            xdm_capture = _capture_element(tree, root, element_namespaces)
         document = RelaxNGDocument(
             schema=self,
             root=root,

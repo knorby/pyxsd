@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from pyxsd.document_transform import AncillaryResultError
 from pyxsd.exceptions import ValidationError
+from pyxsd.relaxng import RelaxNGSchema
 from pyxsd.schema import Schema
 from pyxsd.xdm.document import element_from_xdm
 from pyxsd.xdm.nodes import XdmDocument
@@ -50,15 +51,15 @@ class XsltDocumentTransform:
         stylesheet: CompiledStylesheet,
         *,
         extensions: XsltExtensions,
-        target_schema: Schema,
+        target_schema: Schema | RelaxNGSchema,
         on_result: Callable[[TransformationResult], None] | None = None,
     ) -> None:
         if not isinstance(stylesheet, CompiledStylesheet):
             raise TypeError("stylesheet must be a compiled XsltProcessor stylesheet")
         if not isinstance(extensions, XsltExtensions):
             raise TypeError("extensions must be the compiled artifact's XsltExtensions snapshot")
-        if not isinstance(target_schema, Schema):
-            raise TypeError("target_schema must be a compiled pyxsd Schema")
+        if not isinstance(target_schema, (Schema, RelaxNGSchema)):
+            raise TypeError("target_schema must be a compiled pyxsd Schema or RelaxNGSchema")
         if on_result is not None and not callable(on_result):
             raise TypeError("on_result must be a callable or None")
         self._stylesheet = stylesheet
@@ -70,8 +71,8 @@ class XsltDocumentTransform:
         """Returns *document* transformed by the wired stylesheet.
 
         The source document must carry a coherent captured XDM view
-        (``Schema.parse(..., capture_xdm=True)`` and no later bound-tree
-        edit); the stylesheet runs over that view with explicit document
+        (parse with ``capture_xdm=True`` and make no later bound-tree
+        edits); the stylesheet runs over that view with explicit document
         delivery, so a raw principal result that is not a document is
         rejected by the delivery boundary.  Secondary results and
         messages are ancillary output: the transform is rejected with
@@ -81,12 +82,13 @@ class XsltDocumentTransform:
         before binding; its return value is ignored and an exception it
         raises aborts the transform.
 
-        The principal result is bound directly to the target schema --
-        structurally, with no serialization or reparse -- through
-        ``target_schema.parse(..., capture_xdm=True)`` and must validate:
+        The principal result is bound structurally to the compiled XSD or
+        RELAX NG target through ``target_schema.parse(..., capture_xdm=True)``
+        and must validate:
         a failing report raises :class:`~pyxsd.exceptions.ValidationError`
         carrying that fresh report.  On success a fresh document with its
-        own report, provenance, and captured XDM is returned.
+        own report, provenance, and captured XDM is returned. A RELAX NG
+        target's captured XDM has no XSD occurrence annotations.
         """
         result = self._stylesheet.transform(document, delivery="document")
         if result.secondary or result.messages:
@@ -120,7 +122,7 @@ def _document_tree(entry: ResultEntry) -> XdmDocument:
     )
 
 
-def _document_from_xdm(tree: XdmDocument, target_schema: Schema) -> Document:
+def _document_from_xdm(tree: XdmDocument, target_schema: Schema | RelaxNGSchema) -> Document:
     """Bind an XDM document to a target schema with a fresh captured XDM view."""
     root_element = tree.root_element
     if root_element is None:

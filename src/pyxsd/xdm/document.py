@@ -21,10 +21,11 @@ import hashlib
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
 from xml.etree import ElementTree as ET
 
-from pyxsd.namespaces import XSD_NS
+from pyxsd.namespaces import XML_NS, XSD_NS, NamespaceContext
 from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm.annotations import (
     UNTYPED,
@@ -33,11 +34,15 @@ from pyxsd.xdm.annotations import (
 )
 from pyxsd.xdm.errors import XdmInputError
 from pyxsd.xdm.nodes import (
+    _NAMESPACE_SEPARATOR,
     NodeKind,
     XdmAnnotation,
     XdmDocument,
     XdmNode,
+    _apply_xml_base,
+    _Builder,
     _document_uri_from_source,
+    _element_annotations,
     _read_source,
 )
 
@@ -222,6 +227,87 @@ def capture_document(
         signature=signature,
         nodes=nodes,
     )
+
+
+class _ElementCaptureDocument(XdmDocument):
+    """A structural capture with no original XML bytes to reparse."""
+
+
+class _ElementSourceIndex(SourceIndex):
+    """An index with no lexical bytes or spans for a trusted Element."""
+
+    def __init__(self, source_name: str) -> None:
+        self.source = source_name
+        self._content = b""
+        self._digest = hashlib.sha256(self._content).hexdigest()
+        self._spans = {}
+
+
+def _capture_element(
+    tree: ET.Element, root: Any, namespaces: NamespaceContext | None
+) -> CapturedXdmDocument:
+    """Ground an untyped capture directly from a trusted Element subtree."""
+    document = _ElementCaptureDocument(
+        source_name="<memory>",
+        source_index=_ElementSourceIndex("<memory>"),
+        document_uri=None,
+        base_uri=None,
+    )
+    builder = _Builder(document)
+    prefixes = count()
+
+    def name_for(name: str, frame: dict[str, str], *, attribute: bool = False) -> str:
+        if not name.startswith("{"):
+            return name
+        uri, local = name[1:].rsplit("}", 1)
+        prefix = next(
+            (
+                prefix
+                for prefix, bound in frame.items()
+                if bound == uri and (prefix or not attribute)
+            ),
+            None,
+        )
+        if prefix is None:
+            prefix = next(prefix for i in prefixes if (prefix := f"ns{i}") not in frame)
+            frame[prefix] = uri
+        return _NAMESPACE_SEPARATOR.join((uri, local, prefix))
+
+    def visit(element: ET.Element, inherited: dict[str, str]) -> None:
+        frame = (
+            dict(inherited)
+            if namespaces is None
+            else {prefix: uri for prefix, uri in namespaces.bindings_for(element).items() if uri}
+        )
+        frame["xml"] = XML_NS
+        name = name_for(element.tag, frame)
+        attributes = {
+            name_for(key, frame, attribute=True): value for key, value in element.attrib.items()
+        }
+        for prefix in sorted(inherited.keys() - frame.keys()):
+            builder.start_namespace_declaration(prefix, None)
+        for prefix, uri in frame.items():
+            if inherited.get(prefix) != uri:
+                builder.start_namespace_declaration(prefix, uri)
+        builder.start_element(name, attributes)
+        if element.text:
+            builder.characters(element.text)
+        for child in element:
+            if child.tag is ET.Comment:
+                builder.comment(child.text or "")
+            elif child.tag is ET.ProcessingInstruction:
+                target, _, data = (child.text or "").partition(" ")
+                builder.processing_instruction(target, data)
+            else:
+                visit(child, frame)
+            if child.tail:
+                builder.characters(child.tail)
+        builder.end_element(name)
+
+    visit(tree, {"xml": XML_NS})
+    document._finalize_document_order()
+    signature, nodes = _bound_snapshot(root)
+    return CapturedXdmDocument(document, root, signature, nodes)
 
 
 def _bound_snapshot(root: Any) -> tuple[tuple[_NodeState, ...], tuple[Any, ...]]:
@@ -491,7 +577,9 @@ def _validated_document(
 
 def _capture_source(
     source: Any, *, charge_input: Callable[[int], None] | None = None
-) -> CaptureSource:
+) -> CaptureSource | _ElementCaptureDocument:
+    if isinstance(source, _ElementCaptureDocument):
+        return source
     if isinstance(source, XdmDocument):
         return CaptureSource.from_content(
             source.source_index.content,
@@ -501,13 +589,21 @@ def _capture_source(
 
 
 def _grounded_copy(
-    captured: CaptureSource,
+    captured: CaptureSource | _ElementCaptureDocument,
     *,
     schema_pool: SchemaPool | None,
     document_uri: str | None,
     base_uri: str | None,
     source_name: str | None,
 ) -> XdmDocument:
+    if isinstance(captured, _ElementCaptureDocument):
+        return _copy_element_capture(
+            captured,
+            schema_pool=schema_pool,
+            document_uri=document_uri,
+            base_uri=base_uri,
+            source_name=source_name or captured.source_name,
+        )
     return XdmDocument.parse(
         captured.data,
         source_name=source_name or captured.source_name,
@@ -642,12 +738,20 @@ def _copy_subtree_annotations(origin: XdmNode, destination: XdmNode) -> None:
 
 
 def _untyped_copy(document: XdmDocument) -> XdmDocument:
-    """Parse a fresh untyped tree from the same original instance bytes.
+    """Ground a fresh untyped tree for the same captured revision.
 
     The caller's captured document is never mutated: two transformations of
     one ``Document`` must be able to use different annotation modes.
     """
     index = document.source_index
+    if isinstance(document, _ElementCaptureDocument):
+        return _copy_element_capture(
+            document,
+            schema_pool=document.schema_pool,
+            document_uri=document.document_uri,
+            base_uri=document.base_uri,
+            source_name=document.source_name,
+        )
     return XdmDocument.parse(
         index.content,
         source_name=document.source_name,
@@ -655,6 +759,60 @@ def _untyped_copy(document: XdmDocument) -> XdmDocument:
         base_uri=document.base_uri,
         schema_pool=document.schema_pool,
     )
+
+
+def _copy_element_capture(
+    source: _ElementCaptureDocument,
+    *,
+    schema_pool: SchemaPool | None,
+    document_uri: str | None,
+    base_uri: str | None,
+    source_name: str,
+) -> _ElementCaptureDocument:
+    """Copy a structural capture so annotation assessment cannot mutate it."""
+    document = _ElementCaptureDocument(
+        source_name=source_name,
+        source_index=_ElementSourceIndex(source_name),
+        document_uri=document_uri,
+        base_uri=base_uri if base_uri is not None else document_uri,
+        schema_pool=schema_pool,
+    )
+    stack: list[tuple[XdmNode, XdmNode]] = [(source, document)]
+
+    def copy_child(child: XdmNode, parent: XdmNode) -> XdmNode:
+        clone = copy.copy(child)
+        clone._parent = parent
+        clone._document = document
+        clone._document_uri = document.document_uri
+        clone._source_name = source_name
+        clone._source_index = document.source_index
+        if clone.kind is NodeKind.ELEMENT:
+            xml_base = clone.attribute(f"{{{XML_NS}}}base")
+            clone._base_uri = _apply_xml_base(
+                parent.base_uri, xml_base.string_value if xml_base is not None else None
+            )
+            attributes = {attr.name or "": attr.string_value for attr in clone.attributes}
+            clone._apply_occurrence_annotation(
+                _element_annotations(attributes, clone.in_scope_namespaces)
+            )
+        elif clone.kind is NodeKind.ATTRIBUTE:
+            clone._base_uri = parent.base_uri
+            id_kind = "ID" if clone.name == f"{{{XML_NS}}}id" else None
+            clone._apply_occurrence_annotation(XdmAnnotation(UNTYPED_ATOMIC, None, id_kind=id_kind))
+        elif clone.kind is not NodeKind.NAMESPACE:
+            clone._base_uri = parent.base_uri
+        stack.append((child, clone))
+        return clone
+
+    while stack:
+        original, parent = stack.pop()
+        parent._children = [copy_child(child, parent) for child in original.children]
+        parent._attributes = [copy_child(attr, parent) for attr in original.attributes]
+        parent._namespace_nodes = [copy_child(node, parent) for node in original.namespace_nodes]
+
+    document._root_element = document._children[0]
+    document._finalize_document_order()
+    return document
 
 
 def element_from_xdm(
