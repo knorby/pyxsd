@@ -469,13 +469,20 @@ def _malformed_inputs() -> tuple[CompiledSchema, XdmDocument]:
     return schema, instance
 
 
-def _fired(instance: XdmDocument, *, pattern_id: str = "p", rule_id: str = "r") -> FiredRule:
+def _fired(
+    instance: XdmDocument,
+    *,
+    pattern_id: str = "p",
+    rule_id: str = "r",
+    ordinal: int | None = None,
+) -> FiredRule:
     return FiredRule(
         pattern_id=pattern_id,
         rule_id=rule_id,
         context=instance,
         origin=None,
         document_uri=instance.document_uri,
+        pattern_ordinal=ordinal,
     )
 
 
@@ -487,6 +494,7 @@ def _outcome(
     check_id: str = "a",
     message: SchematronMessage | None = None,
     see: str | None = None,
+    ordinal: int | None = None,
 ) -> SchematronOutcome:
     return SchematronOutcome(
         kind="failed_assert",
@@ -500,6 +508,7 @@ def _outcome(
         message=message,
         subjects=(instance,),
         see=see,
+        pattern_ordinal=ordinal,
     )
 
 
@@ -529,11 +538,63 @@ def test_svrl_rejects_records_for_an_undeclared_active_pattern() -> None:
     report = _manual_report(
         schema=schema,
         instance=instance,
-        active_patterns=(ActivePattern("other", None, instance.document_uri),),
-        fired_rules=(_fired(instance),),
+        active_patterns=(ActivePattern("other", None, instance.document_uri, 1),),
+        fired_rules=(_fired(instance, ordinal=0),),
     )
 
     with pytest.raises(SchematronSerializationError, match="does not declare"):
+        report.to_svrl()
+
+
+def test_svrl_groups_hand_built_records_by_ordinal_never_by_pattern_id() -> None:
+    """Two identifier-less patterns on one document keep their own records."""
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        # The authored ids disagree with the ordinals on purpose: grouping by
+        # id would pair the first active pattern with the second rule.
+        active_patterns=(
+            ActivePattern("same", None, instance.document_uri, 1),
+            ActivePattern("same", None, instance.document_uri, 0),
+        ),
+        fired_rules=(
+            _fired(instance, rule_id="r0", ordinal=0),
+            _fired(instance, rule_id="r1", ordinal=1),
+        ),
+        outcomes=(
+            _outcome(instance, rule_id="r1", check_id="b", ordinal=1),
+            _outcome(instance, rule_id="r0", check_id="a", ordinal=0),
+        ),
+    )
+
+    serialized = report.to_svrl()
+    root = ET.fromstring(serialized)
+
+    assert [(child.tag, child.get("id")) for child in root] == [
+        (f"{{{SVRL}}}active-pattern", "same"),
+        (f"{{{SVRL}}}fired-rule", "r1"),
+        (f"{{{SVRL}}}failed-assert", "b"),
+        (f"{{{SVRL}}}active-pattern", "same"),
+        (f"{{{SVRL}}}fired-rule", "r0"),
+        (f"{{{SVRL}}}failed-assert", "a"),
+    ]
+    _assert_svrl_conforms(serialized)
+
+
+def test_svrl_rejects_indistinguishable_active_patterns() -> None:
+    """Records without an ordinal are one group per document, never merged silently."""
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(
+            ActivePattern(None, None, instance.document_uri),
+            ActivePattern(None, None, instance.document_uri),
+        ),
+    )
+
+    with pytest.raises(SchematronSerializationError, match="indistinguishable"):
         report.to_svrl()
 
 

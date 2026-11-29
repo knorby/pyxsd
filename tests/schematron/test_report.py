@@ -338,6 +338,7 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
     assert payload["active_patterns"] == [
         {
             "pattern_id": "p",
+            "pattern_ordinal": 0,
             "document_uri": "urn:test:main",
             "origin": payload["active_patterns"][0]["origin"],
         }
@@ -349,6 +350,7 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
 
     [fire] = payload["fired_rules"]
     assert fire["pattern_id"] == "p"
+    assert fire["pattern_ordinal"] == 0
     assert fire["rule_id"] == "rule"
     assert fire["document_uri"] == "urn:test:main"
     assert fire["context"] == "/root[1]/{urn:example}item[1]"
@@ -357,6 +359,7 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
     assert failed["kind"] == "failed_assert"
     assert failed["test"] == "false()"
     assert failed["pattern_id"] == "p"
+    assert failed["pattern_ordinal"] == 0
     assert failed["rule_id"] == "rule"
     assert failed["check_id"] == "a"
     assert failed["document_uri"] == "urn:test:main"

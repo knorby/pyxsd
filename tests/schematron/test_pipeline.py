@@ -16,7 +16,9 @@ network.
 from __future__ import annotations
 
 import io
+import json
 import socket
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from threading import Barrier
 from typing import Any
@@ -582,3 +584,101 @@ def test_the_shared_budget_never_counts_the_original_root_tree(tmp_path: Path) -
     )
 
     assert compile_schematron(root, limits=SchematronCompileLimits(max_expanded_elements=0))
+
+
+# -- anonymous patterns keep their native identity in SVRL -------------------
+
+
+_ANONYMOUS_SCHEMA = f"""<schema xmlns="{NS}">
+  <pattern>
+    <rule id="r1" context="/root/a"><assert id="a1" test="false()">one</assert></rule>
+    <rule id="r1b" context="/root/b"><report id="rep1" test="true()">one-report</report></rule>
+  </pattern>
+  <pattern>
+    <rule id="r2" context="/root/a"><assert id="a2" test="false()">two</assert></rule>
+  </pattern>
+</schema>"""
+
+
+def _svrl_plan(serialized: str) -> list[list[tuple[str, str | None, str | None]]]:
+    """Group SVRL root children under the active pattern that precedes them."""
+    plan: list[list[tuple[str, str | None, str | None]]] = []
+    for element in ET.fromstring(serialized):
+        tag = element.tag.rsplit("}", 1)[-1]
+        if tag == "active-pattern":
+            plan.append([])
+        elif tag.startswith("ns-prefix"):
+            continue
+        else:
+            where = element.get("context") or element.get("location")
+            plan[-1].append((tag, element.get("id"), where))
+    return plan
+
+
+def test_anonymous_patterns_pair_their_own_rules_and_outcomes_in_svrl() -> None:
+    report = compile_schematron(_ANONYMOUS_SCHEMA.encode()).validate(b"<root><a/><b/></root>")
+
+    assert [(outcome.check_id, outcome.rule_id) for outcome in report.outcomes] == [
+        ("a1", "r1"),
+        ("a2", "r2"),
+        ("rep1", "r1b"),
+    ]
+    assert [active.pattern_id for active in report.active_patterns] == [None, None]
+    assert [active.pattern_ordinal for active in report.active_patterns] == [0, 1]
+    assert [rule.pattern_ordinal for rule in report.fired_rules] == [0, 1, 0]
+    assert [outcome.pattern_ordinal for outcome in report.outcomes] == [0, 1, 0]
+
+    assert _svrl_plan(report.to_svrl()) == [
+        [
+            ("fired-rule", "r1", "/root[1]/a[1]"),
+            ("failed-assert", "a1", "/root[1]/a[1]"),
+            ("fired-rule", "r1b", "/root[1]/b[1]"),
+            ("successful-report", "rep1", "/root[1]/b[1]"),
+        ],
+        [("fired-rule", "r2", "/root[1]/a[1]"), ("failed-assert", "a2", "/root[1]/a[1]")],
+    ]
+    # Serialization groups a copy of the plan; the native production order
+    # and every native outcome are unchanged.
+    assert [outcome.check_id for outcome in report.outcomes] == ["a1", "a2", "rep1"]
+
+
+def test_an_anonymous_pattern_keeps_its_documents_apart_in_svrl(tmp_path: Path) -> None:
+    _write(tmp_path / "sub.xml", "<root><a/><b/></root>")
+    main = _write(tmp_path / "main.xml", "<root><a/><b/></root>")
+    schema = compile_schematron(
+        _schema(
+            "<pattern documents=\"('sub.xml')\">"
+            '<rule id="r" context="/root/a"><assert id="a" test="false()">x</assert></rule>'
+            "</pattern>",
+            attrs=' queryBinding="xslt2"',
+        ).encode()
+    )
+
+    report = schema.validate(main)
+
+    assert [active.pattern_ordinal for active in report.active_patterns] == [0, 0]
+    assert [active.document_uri for active in report.active_patterns] == [
+        main.resolve().as_uri(),
+        (tmp_path / "sub.xml").resolve().as_uri(),
+    ]
+    assert _svrl_plan(report.to_svrl()) == [
+        [("fired-rule", "r", "/root[1]/a[1]"), ("failed-assert", "a", "/root[1]/a[1]")],
+        [("fired-rule", "r", "/root[1]/a[1]"), ("failed-assert", "a", "/root[1]/a[1]")],
+    ]
+    assert [outcome.document_uri for outcome in report.outcomes] == [
+        main.resolve().as_uri(),
+        (tmp_path / "sub.xml").resolve().as_uri(),
+    ]
+
+
+def test_json_and_generic_issues_carry_the_pattern_ordinal() -> None:
+    report = compile_schematron(_ANONYMOUS_SCHEMA.encode()).validate(b"<root><a/><b/></root>")
+
+    payload = json.loads(report.to_json())
+    assert [active["pattern_ordinal"] for active in payload["active_patterns"]] == [0, 1]
+    assert [rule["pattern_ordinal"] for rule in payload["fired_rules"]] == [0, 1, 0]
+    assert [outcome["pattern_ordinal"] for outcome in payload["outcomes"]] == [0, 1, 0]
+    assert [
+        (issue.details or {}).get("pattern_ordinal")
+        for issue in report.to_validation_report().issues
+    ] == [0, 1, 0]

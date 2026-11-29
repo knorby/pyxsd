@@ -10,6 +10,13 @@ by pattern and then by the documents query's order.  Active patterns and fired
 rules are retained even when they produce no outcome, because a report describes
 what the schema did, not only what failed.
 
+Every record carries the ``pattern_ordinal`` of the pattern that produced it:
+the pattern's position in the compiled schema's pattern order. That ordinal,
+paired with the document URI, is the native identity that pairs an active
+pattern with its own fired rules and outcomes. The authored ``pattern_id`` is
+optional, so it never identifies a record: two identifier-less patterns stay
+distinct through their ordinals.
+
 The message classes are data containers.  The message stage fills them from a
 check's compiled message, its diagnostics, and its properties; serializers read
 the parts and their flattened text without reparsing anything.
@@ -230,11 +237,15 @@ class ActivePattern:
     be active when no phase restricts the pattern set.  ``origin`` is the
     pattern's schema occurrence, and ``document_uri`` is the URI of the
     instance document the pattern applied to, when it has one.
+    ``pattern_ordinal`` is the pattern's position in the compiled schema's
+    pattern order; one pattern applied to two documents yields two records
+    that share the ordinal and differ in ``document_uri``.
     """
 
     pattern_id: str | None
     origin: IssueLocation | None
     document_uri: str | None
+    pattern_ordinal: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,7 +254,9 @@ class FiredRule:
 
     A fired rule is retained even when every check passed or produced no
     report.  ``context`` is the matched instance node; node identity, not a
-    path string, distinguishes repeated firings.
+    path string, distinguishes repeated firings.  ``pattern_ordinal`` is the
+    producing pattern's position in the compiled schema's pattern order, the
+    identity it shares with its active-pattern record and outcomes.
     """
 
     pattern_id: str | None
@@ -251,6 +264,7 @@ class FiredRule:
     context: XdmNode
     origin: IssueLocation | None
     document_uri: str | None
+    pattern_ordinal: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +286,9 @@ class SchematronOutcome:
     order.  ``flags`` is the check's flag token list, inherited from the rule
     when the check declares none.  ``language``, ``role``, ``see``, ``fpi``,
     and ``icon`` are retained verbatim; no severity is inferred from a flag.
+    ``pattern_ordinal`` is the producing pattern's position in the compiled
+    schema's pattern order, the identity it shares with its active-pattern
+    record and fired rules.
     """
 
     kind: OutcomeKind
@@ -292,6 +309,7 @@ class SchematronOutcome:
     see: str | None = None
     fpi: str | None = None
     icon: str | None = None
+    pattern_ordinal: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "subjects", tuple(self.subjects))

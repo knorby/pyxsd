@@ -266,9 +266,13 @@ object-explicit JSON, and `to_validation_report()` emits generic issues. The
 JSON and generic payloads both preserve every subject's path and available byte
 span, and record the caller's `phase` selector unchanged.
 
-JSON and generic output, like SVRL, preserve the outcome kind, identifiers,
-flags, message parts, diagnostics, properties, and document identity. SVRL and
-JSON output contain no generator marker or library marker. Standard SVRL has a
+Each active pattern is paired with its own fired rules and outcomes through
+the pattern's position in the compiled schema, carried as `pattern_ordinal`,
+never through its optional `id`: identifier-less patterns on one document stay
+distinct and no identifier is invented for them. JSON and generic output, like
+SVRL, preserve the outcome kind, identifiers, flags, message parts,
+diagnostics, properties, document identity, and that ordinal. SVRL and JSON
+output contain no generator marker or library marker. Standard SVRL has a
 narrower standard representation: it emits only the `primary_subject` as
 `@location` and carries no source spans. It also omits `#ALL` and `#DEFAULT`
 selector tokens rather than preserving the caller's selector. A diagnostic

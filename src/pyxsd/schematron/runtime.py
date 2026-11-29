@@ -26,7 +26,9 @@ A pattern with ``@documents`` evaluates that query once at the supplied
 original instance root, loads each allowed subordinate document through the
 session's resource registry, and runs that pattern independently over the
 original instance and every subordinate document.  Active patterns, fired
-rules, and outcomes retain the identity of the document they describe.
+rules, and outcomes retain the identity of the document they describe and the
+ordinal of the pattern that produced them, so a serializer pairs records by
+pattern occurrence rather than by an optional authored identifier.
 
 A dynamic evaluation error, an unusable subject or document value, and a
 denied subordinate document abort validation as an operational error with the
@@ -162,6 +164,7 @@ def _validate(
         wanted = set(selected_patterns)
         active = tuple(pattern for pattern in schema.patterns if pattern.id in wanted)
     document_uri = primary.document_uri
+    ordinals = {id(pattern): ordinal for ordinal, pattern in enumerate(schema.patterns)}
 
     # Load every subordinate document before producing outcomes, so a denied
     # or unusable reference can never leave an earlier outcome as a verdict.
@@ -171,19 +174,15 @@ def _validate(
     )
     active_patterns_list: list[ActivePattern] = []
     for pattern, documents in documents_by_pattern:
-        active_patterns_list.append(
-            ActivePattern(
-                pattern_id=pattern.id,
-                origin=pattern.origin,
-                document_uri=document_uri,
-            )
-        )
-        for document in documents:
+        # The pattern runs over the original document and each subordinate one.
+        applied = (document_uri, *(document.document_uri for document in documents))
+        for applied_to in applied:
             active_patterns_list.append(
                 ActivePattern(
                     pattern_id=pattern.id,
                     origin=pattern.origin,
-                    document_uri=document.document_uri,
+                    document_uri=applied_to,
+                    pattern_ordinal=ordinals[id(pattern)],
                 )
             )
     active_patterns = tuple(active_patterns_list)
@@ -196,6 +195,7 @@ def _validate(
                 schema,
                 session,
                 pattern,
+                ordinals[id(pattern)],
                 candidate,
                 variables,
                 document_uri,
@@ -211,6 +211,7 @@ def _validate(
                     schema,
                     session,
                     pattern,
+                    ordinals[id(pattern)],
                     candidate,
                     variables,
                     document.document_uri,
@@ -415,6 +416,7 @@ def _scan_candidate(
     schema: CompiledSchema,
     session: XsltExpressionSession,
     pattern: CompiledPattern,
+    ordinal: int,
     candidate: XdmNode,
     variables: dict[str, XdmSequence],
     document_uri: str | None,
@@ -422,7 +424,11 @@ def _scan_candidate(
     fired_rules: list[FiredRule],
     outcomes: list[SchematronOutcome],
 ) -> None:
-    """Fire *pattern*'s first matching rule at *candidate* and record outcomes."""
+    """Fire *pattern*'s first matching rule at *candidate* and record outcomes.
+
+    ``ordinal`` is the pattern's position in the compiled schema's pattern
+    order; every record this firing produces carries it.
+    """
     session.take_step()
     rule = _matching_rule(session, pattern, candidate, variables)
     if rule is None:
@@ -434,6 +440,7 @@ def _scan_candidate(
             context=candidate,
             origin=rule.origin,
             document_uri=document_uri,
+            pattern_ordinal=ordinal,
         )
     )
     rule_variables = dict(variables)
@@ -456,6 +463,7 @@ def _scan_candidate(
             pattern,
             rule,
             document_uri,
+            ordinal,
         )
         if outcome is None:
             continue
@@ -472,6 +480,7 @@ def _check_outcome(
     pattern: CompiledPattern,
     rule: CompiledRule,
     document_uri: str | None,
+    ordinal: int,
 ) -> SchematronOutcome | None:
     """Emit an outcome when *check* fails an assertion or succeeds a report."""
     session.take_step()
@@ -543,6 +552,7 @@ def _check_outcome(
         see=check.see,
         fpi=check.fpi,
         icon=check.icon,
+        pattern_ordinal=ordinal,
     )
 
 

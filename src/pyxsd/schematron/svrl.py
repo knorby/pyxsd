@@ -5,6 +5,10 @@ fired rules, and outcomes are never inferred from a path string, reparsed from
 instance text, or reordered beyond the SVRL grouping that the standard
 requires: each native active-pattern record is an empty root child followed by
 its fired rules and their outcomes as root-level siblings, in production order.
+A record belongs to an active pattern through the pattern ordinal it carries
+and its document URI, never through the optional authored ``id``: several
+identifier-less patterns on one document therefore keep their own rules and
+outcomes, and no identifier is invented for them.
 
 SVRL uses a fixed ``svrl`` prefix unless a schema namespace already claims it.
 Element and attribute names in location paths use Clark notation, while foreign
@@ -131,6 +135,7 @@ def _outcome_fields(outcome: SchematronOutcome) -> dict[str, object]:
         "kind": outcome.kind,
         "test": outcome.test,
         "pattern_id": outcome.pattern_id,
+        "pattern_ordinal": outcome.pattern_ordinal,
         "rule_id": outcome.rule_id,
         "check_id": outcome.check_id,
         "document_uri": outcome.document_uri,
@@ -247,6 +252,7 @@ def serialize_json(report: SchematronReport) -> str:
         "active_patterns": [
             {
                 "pattern_id": pattern.pattern_id,
+                "pattern_ordinal": pattern.pattern_ordinal,
                 "document_uri": pattern.document_uri,
                 "origin": _location_payload(pattern.origin),
             }
@@ -255,6 +261,7 @@ def serialize_json(report: SchematronReport) -> str:
         "fired_rules": [
             {
                 "pattern_id": rule.pattern_id,
+                "pattern_ordinal": rule.pattern_ordinal,
                 "rule_id": rule.rule_id,
                 "document_uri": rule.document_uri,
                 "context": node_location_path(rule.context),
@@ -268,6 +275,11 @@ def serialize_json(report: SchematronReport) -> str:
 
 
 # -- SVRL ---------------------------------------------------------------------
+
+
+#: The native identity of one active pattern over one document: the pattern's
+#: position in the compiled schema's pattern order and the document's URI.
+_PatternKey = tuple[int | None, str | None]
 
 
 @dataclass
@@ -332,9 +344,16 @@ def _plan(
         )
     groups = _groups(report)
     planned: list[tuple[ActivePattern, tuple[_Firing, ...]]] = []
+    seen: set[_PatternKey] = set()
     for active in report.active_patterns:
-        group = groups.pop((active.pattern_id, active.document_uri), None)
-        planned.append((active, _plan_group(group)))
+        key = (active.pattern_ordinal, active.document_uri)
+        if key in seen:
+            raise SchematronSerializationError(
+                "active-pattern records are indistinguishable: two share the pattern "
+                f"ordinal {active.pattern_ordinal!r} over document {active.document_uri!r}"
+            )
+        seen.add(key)
+        planned.append((active, _plan_group(groups.pop(key, None))))
     if groups:
         keys = ", ".join(repr(key) for key in groups)
         raise SchematronSerializationError(
@@ -354,15 +373,19 @@ def _selected_phase(phase: str | None) -> str | None:
     return phase
 
 
-def _groups(report: SchematronReport) -> dict[tuple[str | None, str | None], _Group]:
-    """Group native records by the active pattern that owns them."""
-    groups: dict[tuple[str | None, str | None], _Group] = {}
+def _groups(report: SchematronReport) -> dict[_PatternKey, _Group]:
+    """Group native records by the active pattern that owns them.
+
+    The key is the producing pattern's ordinal with the document URI. The
+    authored ``id`` is not part of it: it is optional, so two patterns without
+    one would otherwise share a group and the first would consume every record.
+    """
+    groups: dict[_PatternKey, _Group] = {}
     for rule in report.fired_rules:
-        groups.setdefault((rule.pattern_id, rule.document_uri), _Group()).fired.append(rule)
+        groups.setdefault((rule.pattern_ordinal, rule.document_uri), _Group()).fired.append(rule)
     for outcome in report.outcomes:
-        groups.setdefault((outcome.pattern_id, outcome.document_uri), _Group()).outcomes.append(
-            outcome
-        )
+        key = (outcome.pattern_ordinal, outcome.document_uri)
+        groups.setdefault(key, _Group()).outcomes.append(outcome)
     return groups
 
 
