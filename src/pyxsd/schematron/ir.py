@@ -21,7 +21,10 @@ from pyxsd.namespaces import clark
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
 
 __all__ = [
+    "EXTENDS_NAME",
+    "INCLUDE_NAME",
     "LIBRARY_NAME",
+    "RULE_NAME",
     "SCHEMATRON_NS",
     "SCHEMA_NAME",
     "SourceElement",
@@ -33,6 +36,15 @@ SCHEMATRON_NS = "http://purl.oclc.org/dsdl/schematron"
 
 #: The accepted document root.
 SCHEMA_NAME = clark(SCHEMATRON_NS, "schema")
+
+#: The external-resource reference that splices a referenced element in place.
+INCLUDE_NAME = clark(SCHEMATRON_NS, "include")
+
+#: The rule extension that splices referenced rule contents without its wrapper.
+EXTENDS_NAME = clark(SCHEMATRON_NS, "extends")
+
+#: The rule element whose contents an external ``extends`` imports.
+RULE_NAME = clark(SCHEMATRON_NS, "rule")
 
 #: The ISO/IEC 19757-3:2025 library root, reserved for the later 2025 phase.
 LIBRARY_NAME = clark(SCHEMATRON_NS, "library")
@@ -51,6 +63,13 @@ class SourceElement:
     child nodes remain reachable through ``element``.  ``origin`` is the exact
     source occurrence of the original XDM element and is independent of any
     later base-URI or language fixup.
+
+    Include resolution keeps ``base_uri`` from the resource that supplied the
+    element, so references written inside it still resolve against their own
+    document.  It recomputes ``language`` from the splice point: a wrapper
+    spliced with no explicit ``xml:lang`` inherits the language of the
+    element that now contains it, while an explicit value (including an empty
+    reset) wins.  ``origin`` always names the original occurrence.
     """
 
     element: XdmNode

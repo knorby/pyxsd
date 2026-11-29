@@ -23,19 +23,26 @@ from pyxsd.locations import IssueLocation, PathStep, SourceTextSpan
 from pyxsd.namespaces import XML_NS, NamespaceContext, clark, parse_with_namespaces
 from pyxsd.relaxng.schema import RelaxNGSchema
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.resource_refs import classify_resource
 from pyxsd.schematron.errors import (
     SchematronCompileError,
     SchematronError,
     SchematronEvaluationError,
     SchematronLimitError,
 )
-from pyxsd.schematron.ir import SCHEMATRON_NS, SourceElement, SourceSchema
+from pyxsd.schematron.ir import (
+    EXTENDS_NAME,
+    INCLUDE_NAME,
+    SCHEMATRON_NS,
+    SourceElement,
+    SourceSchema,
+)
 from pyxsd.schematron.limits import (
     SchematronBudgetCounter,
     SchematronCompileLimits,
     SchematronValidationLimits,
 )
-from pyxsd.schematron.resources import load_schema_source
+from pyxsd.schematron.resources import load_schema_source, resolve_resources
 from pyxsd.xdm.nodes import NodeKind, XdmDocument
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xslt.runtime.frames import ExecutionLimits
@@ -491,3 +498,808 @@ def test_source_schema_exposes_immutable_wrappers() -> None:
     assert isinstance(schema.root.children, tuple)
     assert isinstance(schema.resources, tuple)
     assert all(isinstance(child, SourceElement) for child in schema.root.children)
+
+
+# --- Include / external-extends resource closure ---------------------------
+
+
+class FileSetPolicy:
+    """A policy over named in-memory resources.
+
+    The first ``deny_after`` reads succeed; later reads are refused without
+    touching a filesystem, so a resolver that bypasses the policy is caught.
+    """
+
+    def __init__(self, files: dict[str, bytes], *, deny_after: int | None = None) -> None:
+        self.files = {
+            name if classify_resource(name).kind != "local" else str(Path(name).resolve()): content
+            for name, content in files.items()
+        }
+        self.deny_after = deny_after
+        self.reads: list[tuple[str, str | None, str]] = []
+        self.parsed: list[str] = []
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        reference = classify_resource(source)
+        key = str(Path(source).resolve()) if reference.kind == "local" else source
+        self.reads.append((key, base, purpose))
+        if self.deny_after is not None and len(self.reads) > self.deny_after:
+            raise ResourcePolicyError(f"the nested resource {key!r} is denied")
+        try:
+            content = self.files[key]
+        except KeyError:
+            raise ResourcePolicyError(f"no such resource {key!r}") from None
+        return ResourceData(key, content)
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        self.parsed.append(data.source_id)
+        return parse_with_namespaces(io.BytesIO(data.content), context)
+
+
+def _write_xml(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _schema(body: str, *, attrs: str = "") -> str:
+    return f'<s:schema xmlns:s="{SCHEMATRON_NS}"{attrs}>{body}</s:schema>'
+
+
+def _pattern(identifier: str, body: str, *, attrs: str = "") -> str:
+    return f'<s:pattern xmlns:s="{SCHEMATRON_NS}" id="{identifier}"{attrs}>{body}</s:pattern>'
+
+
+def _assert(test: str, text: str, *, attrs: str = "") -> str:
+    return f'<s:assert xmlns:s="{SCHEMATRON_NS}" test="{test}"{attrs}>{text}</s:assert>'
+
+
+def _local_names(wrappers: tuple[SourceElement, ...]) -> tuple[str, ...]:
+    return tuple(wrapper.element.local_name for wrapper in wrappers)
+
+
+def _identifier(wrapper: SourceElement) -> str | None:
+    attribute = wrapper.element.attribute("id")
+    return None if attribute is None else attribute.string_value
+
+
+def test_resolve_without_references_preserves_the_source_schema() -> None:
+    source = _schema(
+        '<s:pattern id="p"><s:rule context="item"><s:assert test="@id">ok</s:assert></s:rule>'
+        "</s:pattern>",
+        attrs=' xml:lang="en"',
+    )
+    schema = load_schema_source(io.StringIO(source))
+
+    resolved = resolve_resources(schema)
+
+    assert resolved.root.element is schema.root.element
+    assert resolved.root.base_uri == schema.root.base_uri
+    assert resolved.root.language == "en"
+    assert resolved.root.origin == schema.root.origin
+    assert _local_names(resolved.root.children) == ("pattern",)
+    assert _identifier(resolved.root.children[0]) == "p"
+    assert resolved.resources == schema.resources
+
+
+def test_include_splices_the_referenced_element_in_place(tmp_path: Path) -> None:
+    included_path = _write_xml(
+        tmp_path / "parts" / "included.sch",
+        _pattern(
+            "included",
+            '<s:rule context="b"><s:assert test="@b">b</s:assert></s:rule>',
+            attrs=' xml:base="nested/"',
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="first"><s:rule context="a">'
+            '<s:assert test="@a">a</s:assert></s:rule></s:pattern>'
+            '<s:include href="parts/included.sch"/>'
+            '<s:pattern id="last"><s:rule context="z">'
+            '<s:assert test="@z">z</s:assert></s:rule></s:pattern>',
+            attrs=' xml:lang="en"',
+        ),
+    )
+
+    schema = load_schema_source(root_path)
+    resolved = resolve_resources(schema)
+
+    assert _local_names(resolved.root.children) == ("pattern", "pattern", "pattern")
+    assert all(child.element.name != INCLUDE_NAME for child in resolved.root.children)
+    assert tuple(_identifier(child) for child in resolved.root.children) == (
+        "first",
+        "included",
+        "last",
+    )
+    included = resolved.root.children[1]
+    assert included.origin is not None
+    assert included.origin.source == str(included_path.resolve())
+    assert included.base_uri == (included_path.parent / "nested").resolve().as_uri() + "/"
+    assert included.language == "en"
+
+    assert len(resolved.resources) == 2
+    assert resolved.resources[0] is schema.resources[0]
+    included_document = resolved.resources[1]
+    assert included.element is included_document.root_element
+    assert included_document.source_name == str(included_path.resolve())
+    assert included_document.document_uri == included_path.resolve().as_uri()
+    assert included_document.source_index.content == included_path.read_bytes()
+
+    rule = included.children[0]
+    assert rule.base_uri == included.base_uri
+    assert rule.language == "en"
+
+    # Resolution rebuilds wrappers only: the admitted XDM and source wrapper
+    # still contain the original include element.
+    assert any(child.element.name == INCLUDE_NAME for child in schema.root.children)
+
+
+def test_nested_include_resolves_against_its_containing_resource_and_xml_base(
+    tmp_path: Path,
+) -> None:
+    one_path = _write_xml(
+        tmp_path / "base" / "parts" / "one.sch",
+        _pattern(
+            "one",
+            '<s:rule context="x"><s:include href="two.sch"/></s:rule>',
+            attrs=' xml:base="deep/"',
+        ),
+    )
+    two_path = _write_xml(
+        tmp_path / "base" / "parts" / "deep" / "two.sch",
+        _assert("@ok", "nested"),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="parts/one.sch"/>', attrs=' xml:base="base/" xml:lang="en"'),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    pattern = resolved.root.children[0]
+    assert _identifier(pattern) == "one"
+    assert pattern.origin is not None and pattern.origin.source == str(one_path.resolve())
+    assert pattern.base_uri == (one_path.parent / "deep").resolve().as_uri() + "/"
+    assert pattern.language == "en"
+
+    rule = pattern.children[0]
+    assert rule.base_uri == pattern.base_uri
+    assert _local_names(rule.children) == ("assert",)
+    nested = rule.children[0]
+    assert nested.origin is not None and nested.origin.source == str(two_path.resolve())
+    assert nested.origin.path == (PathStep(clark(SCHEMATRON_NS, "assert"), 1),)
+    assert nested.element.attribute("test").string_value == "@ok"
+    assert nested.language == "en"
+    assert tuple(document.source_name for document in resolved.resources) == (
+        str(root_path.resolve()),
+        str(one_path.resolve()),
+        str(two_path.resolve()),
+    )
+
+
+def test_include_language_fixup_inherits_the_inclusion_point(tmp_path: Path) -> None:
+    _write_xml(
+        tmp_path / "plain.sch",
+        _pattern(
+            "plain",
+            '<s:rule context="a"><s:assert test="@a">a</s:assert></s:rule>',
+        ),
+    )
+    _write_xml(
+        tmp_path / "explicit.sch",
+        _pattern(
+            "explicit",
+            '<s:rule context="a"><s:assert test="@a">a</s:assert></s:rule>',
+            attrs=' xml:lang="it"',
+        ),
+    )
+    _write_xml(
+        tmp_path / "empty.sch",
+        _pattern(
+            "empty",
+            '<s:rule context="a"><s:assert test="@a">a</s:assert></s:rule>',
+            attrs=' xml:lang=""',
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:include href="plain.sch"/>'
+            '<s:include href="explicit.sch"/>'
+            '<s:include href="empty.sch"/>',
+            attrs=' xml:lang="en"',
+        ),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    plain, explicit, empty = resolved.root.children
+    assert plain.language == "en"
+    assert plain.children[0].language == "en"
+    assert plain.children[0].children[0].language == "en"
+    assert explicit.language == "it"
+    assert explicit.children[0].language == "it"
+    assert empty.language is None
+    assert empty.children[0].language is None
+    assert empty.children[0].children[0].language is None
+
+
+def test_external_extends_splices_rule_contents_without_the_rule_wrapper(
+    tmp_path: Path,
+) -> None:
+    shared_path = _write_xml(
+        tmp_path / "shared.sch",
+        f'<s:rule xmlns:s="{SCHEMATRON_NS}" id="shared" xml:lang="fr">'
+        '<s:let name="v" value="\'x\'"/>'
+        '<s:assert test="@shared">shared</s:assert>'
+        '<s:assert test="@de" xml:lang="de">de</s:assert>'
+        "</s:rule>",
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item" xml:lang="en">'
+            '<s:extends href="shared.sch#shared"/>'
+            '<s:assert test="@local">local</s:assert>'
+            "</s:rule></s:pattern>",
+        ),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    rule = resolved.root.children[0].children[0]
+    assert _local_names(rule.children) == ("let", "assert", "assert", "assert")
+    assert all(child.element.name != clark(SCHEMATRON_NS, "rule") for child in rule.children)
+
+    imported_let, imported_assert, german_assert, local_assert = rule.children
+    for imported in (imported_let, imported_assert, german_assert):
+        assert imported.origin is not None
+        assert imported.origin.source == str(shared_path.resolve())
+    assert imported_let.language == "en"
+    assert imported_assert.language == "en"
+    assert german_assert.language == "de"
+    assert local_assert.language == "en"
+    assert local_assert.origin is not None
+    assert local_assert.origin.source == str(root_path.resolve())
+
+    assert len(resolved.resources) == 2
+    assert resolved.resources[1].source_name == str(shared_path.resolve())
+    assert resolved.resources[1].root_element.local_name == "rule"
+
+
+def test_external_extends_contents_resolve_nested_includes(tmp_path: Path) -> None:
+    extra_path = _write_xml(tmp_path / "extra.sch", _assert("@extra", "extra"))
+    _write_xml(
+        tmp_path / "shared.sch",
+        f'<s:rule xmlns:s="{SCHEMATRON_NS}" id="shared">'
+        '<s:include href="extra.sch"/>'
+        '<s:assert test="@shared">shared</s:assert>'
+        "</s:rule>",
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:extends href="shared.sch#shared"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    rule = resolved.root.children[0].children[0]
+    assert _local_names(rule.children) == ("assert", "assert")
+    assert rule.children[0].origin is not None
+    assert rule.children[0].origin.source == str(extra_path.resolve())
+    assert rule.children[1].origin is not None
+    assert rule.children[1].origin.source == str((tmp_path / "shared.sch").resolve())
+
+
+def test_external_extends_without_fragment_uses_the_document_rule(tmp_path: Path) -> None:
+    shared_path = _write_xml(
+        tmp_path / "shared.sch",
+        f'<s:rule xmlns:s="{SCHEMATRON_NS}" id="only">'
+        '<s:assert test="@shared">shared</s:assert></s:rule>',
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:extends href="shared.sch"/>'
+            "</s:rule></s:pattern>",
+        ),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    rule = resolved.root.children[0].children[0]
+    assert _local_names(rule.children) == ("assert",)
+    assert rule.children[0].element.attribute("test").string_value == "@shared"
+    assert rule.children[0].origin is not None
+    assert rule.children[0].origin.source == str(shared_path.resolve())
+
+
+def test_include_fragments_select_elements_in_the_same_and_another_document(
+    tmp_path: Path,
+) -> None:
+    other_path = _write_xml(
+        tmp_path / "other.sch",
+        _schema(
+            '<other xmlns="urn:other" id="two"/>'
+            '<s:pattern id="one"><s:rule context="a">'
+            '<s:assert test="@a">a</s:assert></s:rule></s:pattern>'
+            '<s:pattern id="two"><s:rule context="b">'
+            '<s:assert test="@b">b</s:assert></s:rule></s:pattern>'
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="orig"><s:rule context="o">'
+            '<s:assert test="@o">o</s:assert></s:rule></s:pattern>'
+            '<s:include href="#orig"/>'
+            f'<s:include href="{other_path.name}#two"/>'
+        ),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("orig", "orig", "two")
+    first, second, external = resolved.root.children
+    assert second.element is first.element
+    assert second.origin == first.origin
+    assert first.children[0].element is second.children[0].element
+    assert external.origin is not None and external.origin.source == str(other_path.resolve())
+    assert len(resolved.resources) == 2
+
+
+def test_include_of_a_whole_schema_splices_its_contents_at_schema_position(
+    tmp_path: Path,
+) -> None:
+    whole_path = _write_xml(
+        tmp_path / "whole.sch",
+        _schema(
+            '<s:pattern id="inside"><s:rule context="a">'
+            '<s:assert test="@a">a</s:assert></s:rule></s:pattern>'
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="whole.sch"/>'),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    assert _local_names(resolved.root.children) == ("pattern",)
+    assert _identifier(resolved.root.children[0]) == "inside"
+    assert resolved.root.children[0].origin is not None
+    assert resolved.root.children[0].origin.source == str(whole_path.resolve())
+    assert len(resolved.resources) == 2
+
+
+def test_include_of_a_whole_schema_outside_schema_position_is_a_compile_error(
+    tmp_path: Path,
+) -> None:
+    _write_xml(
+        tmp_path / "whole.sch",
+        _schema('<s:pattern id="inside"><s:rule context="a"/></s:pattern>'),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:include href="whole.sch"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    with pytest.raises(SchematronCompileError, match="whole schema"):
+        resolve_resources(load_schema_source(root_path))
+
+
+def test_include_target_must_be_a_schematron_element(tmp_path: Path) -> None:
+    _write_xml(tmp_path / "foreign.sch", '<other xmlns="urn:other"/>')
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="foreign.sch"/>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="Schematron element"):
+        resolve_resources(load_schema_source(root_path))
+
+
+@pytest.mark.parametrize(
+    ("body", "fragment"),
+    [
+        ("<s:include/>", "href"),
+        ("<s:include href=''/>", "href"),
+        ("<s:include href='#'/>", "href"),
+        ("<s:extends href='#'/>", "resource"),
+    ],
+)
+def test_unusable_include_or_extends_is_a_compile_error(
+    tmp_path: Path, body: str, fragment: str
+) -> None:
+    root_path = _write_xml(tmp_path / f"{fragment}.sch", _schema(body))
+
+    with pytest.raises(SchematronCompileError, match=fragment):
+        resolve_resources(load_schema_source(root_path))
+
+
+def test_extends_with_both_rule_and_href_is_a_compile_error(tmp_path: Path) -> None:
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:extends rule="base" href="shared.sch"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    with pytest.raises(SchematronCompileError, match="both"):
+        resolve_resources(load_schema_source(root_path))
+
+
+def test_internal_extends_is_left_for_abstract_expansion() -> None:
+    source = _schema(
+        '<s:pattern id="p"><s:rule context="item"><s:extends rule="base"/></s:rule></s:pattern>'
+    )
+
+    resolved = resolve_resources(load_schema_source(io.StringIO(source)))
+
+    rule = resolved.root.children[0].children[0]
+    assert _local_names(rule.children) == ("extends",)
+    assert rule.children[0].element.name == EXTENDS_NAME
+
+
+def test_external_extends_target_must_be_a_rule(tmp_path: Path) -> None:
+    _write_xml(tmp_path / "shared.sch", _assert("@shared", "shared"))
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:extends href="shared.sch"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    with pytest.raises(SchematronCompileError, match="rule"):
+        resolve_resources(load_schema_source(root_path))
+
+
+def test_missing_include_fragment_is_a_compile_error(tmp_path: Path) -> None:
+    _write_xml(
+        tmp_path / "other.sch",
+        _schema('<s:pattern id="one"><s:rule context="a"/></s:pattern>'),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="other.sch#missing"/>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="missing"):
+        resolve_resources(load_schema_source(root_path))
+
+
+def test_missing_included_file_is_a_compile_error_with_include_location(
+    tmp_path: Path,
+) -> None:
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="absent.sch"/>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="could not be opened") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+
+
+def test_malformed_included_resource_is_a_compile_error(tmp_path: Path) -> None:
+    _write_xml(tmp_path / "broken.sch", _schema("<s:pattern>"))
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="broken.sch"/>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="well-formed") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+
+
+def test_remote_include_without_a_policy_is_a_resource_denial() -> None:
+    source = _schema('<s:include href="https://example.test/rules.sch"/>')
+
+    with pytest.raises(ResourcePolicyError, match="remote"):
+        resolve_resources(load_schema_source(io.StringIO(source)))
+
+
+def test_remote_include_from_a_local_schema_is_a_resource_denial(tmp_path: Path) -> None:
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="https://example.test/rules.sch"/>'),
+    )
+
+    with pytest.raises(ResourcePolicyError, match="remote"):
+        resolve_resources(load_schema_source(root_path))
+
+
+def test_remote_relative_include_uses_uri_semantics_through_the_policy() -> None:
+    root_url = "https://example.test/schemas/root.sch"
+    child_url = "https://example.test/schemas/child.sch"
+    policy = FileSetPolicy(
+        {
+            root_url: _schema('<s:include href="child.sch"/>').encode(),
+            child_url: _pattern("child", "").encode(),
+        }
+    )
+
+    schema = load_schema_source(root_url, resource_policy=policy)
+    resolved = resolve_resources(schema, resource_policy=policy)
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("child",)
+    assert [read[0] for read in policy.reads] == [root_url, child_url]
+    assert resolved.resources[1].source_name == child_url
+    assert resolved.resources[1].document_uri == child_url
+
+
+def test_direct_and_mutual_include_cycles_are_compile_errors(tmp_path: Path) -> None:
+    self_path = _write_xml(
+        tmp_path / "self.sch",
+        _schema('<s:include href="self.sch"/>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="cycle") as self_info:
+        resolve_resources(load_schema_source(self_path))
+    assert self_info.value.location is not None
+    assert self_info.value.location.source == str(self_path.resolve())
+
+    _write_xml(
+        tmp_path / "a.sch",
+        _schema('<s:include href="b.sch"/>'),
+    )
+    b_path = _write_xml(
+        tmp_path / "b.sch",
+        _schema('<s:include href="a.sch"/>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="cycle") as mutual_info:
+        resolve_resources(load_schema_source(tmp_path / "a.sch"))
+    assert mutual_info.value.location is not None
+    assert mutual_info.value.location.source == str(b_path.resolve())
+
+
+def test_same_document_fragment_cycle_is_detected_at_the_element(tmp_path: Path) -> None:
+    path = _write_xml(
+        tmp_path / "fragment.sch",
+        _schema('<s:pattern id="p"><s:include href="#p"/></s:pattern>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="cycle"):
+        resolve_resources(load_schema_source(path))
+
+
+def test_nested_reads_pass_through_the_policy_and_are_cached_by_identity(
+    tmp_path: Path,
+) -> None:
+    root_path = tmp_path / "root.sch"
+    left_path = tmp_path / "left.sch"
+    right_path = tmp_path / "right.sch"
+    common_path = tmp_path / "common.sch"
+    files = {
+        str(root_path): _schema(
+            '<s:include href="left.sch"/><s:include href="right.sch"/>'
+        ).encode(),
+        str(left_path): _pattern(
+            "left", '<s:rule context="l"><s:include href="common.sch"/></s:rule>'
+        ).encode(),
+        str(right_path): _pattern(
+            "right", '<s:rule context="r"><s:include href="common.sch"/></s:rule>'
+        ).encode(),
+        str(common_path): _assert("@c", "c").encode(),
+    }
+    policy = FileSetPolicy(files)
+
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+    resolved = resolve_resources(schema, resource_policy=policy)
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("left", "right")
+    left_assert = resolved.root.children[0].children[0].children[0]
+    right_assert = resolved.root.children[1].children[0].children[0]
+    assert left_assert.element is right_assert.element
+    assert left_assert.origin == right_assert.origin
+
+    canonical = [str(path.resolve()) for path in (root_path, left_path, common_path, right_path)]
+    assert [read[0] for read in policy.reads] == canonical
+    assert [read[2] for read in policy.reads] == ["schema"] * 4
+    assert all(read[1] is None for read in policy.reads)
+    assert tuple(document.source_name for document in resolved.resources) == tuple(canonical)
+
+
+def test_a_denying_policy_blocks_nested_reads_after_root_admission(tmp_path: Path) -> None:
+    root_path = tmp_path / "root.sch"
+    nested_path = tmp_path / "nested.sch"
+    policy = FileSetPolicy(
+        {
+            str(root_path): _schema('<s:include href="nested.sch"/>').encode(),
+            str(nested_path): _pattern("nested", "").encode(),
+        },
+        deny_after=1,
+    )
+
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+    assert len(policy.reads) == 1
+
+    with pytest.raises(ResourcePolicyError, match="denied"):
+        resolve_resources(schema, resource_policy=policy)
+    assert [read[0] for read in policy.reads] == [
+        str(root_path.resolve()),
+        str(nested_path.resolve()),
+    ]
+
+
+def test_policy_parse_failure_for_an_included_resource_is_a_compile_error(
+    tmp_path: Path,
+) -> None:
+    root_path = tmp_path / "root.sch"
+    nested_path = tmp_path / "nested.sch"
+    policy = FileSetPolicy(
+        {
+            str(root_path): _schema('<s:include href="nested.sch"/>').encode(),
+            str(nested_path): b"<s:schema",
+        }
+    )
+
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+    with pytest.raises(SchematronCompileError, match="well-formed") as info:
+        resolve_resources(schema, resource_policy=policy)
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+
+
+def test_resource_budget_counts_the_root_and_each_included_resource(tmp_path: Path) -> None:
+    plain_path = _write_xml(
+        tmp_path / "plain.sch",
+        _schema('<s:pattern id="p"><s:rule context="item"/></s:pattern>'),
+    )
+    include_path = _write_xml(
+        tmp_path / "include.sch",
+        _schema('<s:include href="plain.sch"/>'),
+    )
+
+    with pytest.raises(SchematronLimitError) as zero:
+        resolve_resources(
+            load_schema_source(plain_path),
+            limits=SchematronCompileLimits(max_resources=0),
+        )
+    assert (zero.value.budget, zero.value.configured, zero.value.observed) == (
+        "max_resources",
+        0,
+        1,
+    )
+
+    assert resolve_resources(
+        load_schema_source(plain_path),
+        limits=SchematronCompileLimits(max_resources=1),
+    )
+
+    with pytest.raises(SchematronLimitError) as over:
+        resolve_resources(
+            load_schema_source(include_path),
+            limits=SchematronCompileLimits(max_resources=1),
+        )
+    assert (over.value.budget, over.value.configured, over.value.observed) == (
+        "max_resources",
+        1,
+        2,
+    )
+    assert not isinstance(over.value, SchematronCompileError)
+
+    assert resolve_resources(
+        load_schema_source(include_path),
+        limits=SchematronCompileLimits(max_resources=2),
+    )
+
+
+def test_expanded_element_budget_counts_only_spliced_elements(tmp_path: Path) -> None:
+    plain_path = _write_xml(
+        tmp_path / "plain.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:assert test="@id">ok</s:assert></s:rule></s:pattern>'
+        ),
+    )
+    assert resolve_resources(
+        load_schema_source(plain_path),
+        limits=SchematronCompileLimits(max_expanded_elements=0),
+    )
+
+    _write_xml(
+        tmp_path / "included.sch",
+        _pattern(
+            "included",
+            '<s:rule context="b"><s:assert test="@b">b</s:assert></s:rule>',
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="included.sch"/>'),
+    )
+
+    with pytest.raises(SchematronLimitError) as over:
+        resolve_resources(
+            load_schema_source(root_path),
+            limits=SchematronCompileLimits(max_expanded_elements=2),
+        )
+    assert (over.value.budget, over.value.configured, over.value.observed) == (
+        "max_expanded_elements",
+        2,
+        3,
+    )
+    assert not isinstance(over.value, SchematronCompileError)
+
+    assert resolve_resources(
+        load_schema_source(root_path),
+        limits=SchematronCompileLimits(max_expanded_elements=3),
+    )
+
+    _write_xml(
+        tmp_path / "shared.sch",
+        f'<s:rule xmlns:s="{SCHEMATRON_NS}" id="shared">'
+        '<s:let name="v" value="\'x\'"/>'
+        '<s:assert test="@shared">shared</s:assert>'
+        "</s:rule>",
+    )
+    extends_path = _write_xml(
+        tmp_path / "extends.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:extends href="shared.sch#shared"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    with pytest.raises(SchematronLimitError) as extends_over:
+        resolve_resources(
+            load_schema_source(extends_path),
+            limits=SchematronCompileLimits(max_expanded_elements=1),
+        )
+    assert extends_over.value.observed == 2
+
+
+def test_resolving_an_already_resolved_schema_is_stable(tmp_path: Path) -> None:
+    included_path = _write_xml(
+        tmp_path / "included.sch",
+        _pattern(
+            "included",
+            '<s:rule context="b"><s:assert test="@b">b</s:assert></s:rule>',
+            attrs=' xml:lang="fr"',
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:include href="included.sch"/>'),
+    )
+
+    once = resolve_resources(load_schema_source(root_path))
+    twice = resolve_resources(once)
+
+    assert _local_names(once.root.children) == _local_names(twice.root.children)
+    assert tuple(_identifier(child) for child in once.root.children) == tuple(
+        _identifier(child) for child in twice.root.children
+    )
+    assert once.root.children[0].origin == twice.root.children[0].origin
+    assert once.root.children[0].language == twice.root.children[0].language == "fr"
+    assert once.root.children[0].base_uri == twice.root.children[0].base_uri
+    assert tuple(document.source_name for document in once.resources) == tuple(
+        document.source_name for document in twice.resources
+    )
+    assert len(once.resources) == 2
+    assert _identifier(once.root.children[0]) == "included"
+    assert twice.resources[1].source_name == str(included_path.resolve())

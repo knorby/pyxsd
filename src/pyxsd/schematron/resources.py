@@ -19,11 +19,15 @@ verdict.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
+from urllib.parse import urljoin, urlsplit
+from urllib.request import url2pathname
 from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
+from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.namespaces import XML_NS, NamespaceContext
 from pyxsd.resource_policy import (
     ResourceData,
@@ -38,14 +42,20 @@ from pyxsd.resource_refs import (
     classify_resource,
     require_local_reference,
     resolve_reference,
+    resource_base,
 )
 from pyxsd.schematron.errors import SchematronCompileError
 from pyxsd.schematron.ir import (
+    EXTENDS_NAME,
+    INCLUDE_NAME,
     LIBRARY_NAME,
+    RULE_NAME,
     SCHEMA_NAME,
+    SCHEMATRON_NS,
     SourceElement,
     SourceSchema,
 )
+from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronCompileLimits
 from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
@@ -53,6 +63,7 @@ from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 __all__ = [
     "ResourceSource",
     "load_schema_source",
+    "resolve_resources",
 ]
 
 #: The source forms a Schematron load accepts.  An already-built Element is
@@ -130,13 +141,19 @@ def _admit(source: ResourceSource, policy: ResourcePolicy | None) -> ResourceDat
     )
 
 
-def _check_policy_parse(data: ResourceData, policy: ResourcePolicy) -> None:
+def _check_policy_parse(
+    data: ResourceData,
+    policy: ResourcePolicy,
+    *,
+    location: IssueLocation | None = None,
+) -> None:
     """Let the trusted policy parse the admitted bytes before modeling them."""
     try:
         policy.parse(data, NamespaceContext())
     except ET.ParseError as exc:
         raise SchematronCompileError(
-            f"{data.source_id}: the Schematron schema is not well-formed XML: {exc}"
+            f"{data.source_id}: the Schematron schema is not well-formed XML: {exc}",
+            location=location,
         ) from exc
 
 
@@ -144,6 +161,8 @@ def _source_index(
     data: ResourceData,
     xml_policy: XmlParserPolicy | None,
     xml_limits: XmlLimits | None,
+    *,
+    location: IssueLocation | None = None,
 ) -> SourceIndex:
     """Index exactly the admitted bytes under the configured XML contract."""
     try:
@@ -152,7 +171,8 @@ def _source_index(
         raise
     except PyXSDError as exc:
         raise SchematronCompileError(
-            f"the Schematron schema is not well-formed XML: {exc}"
+            f"the Schematron schema is not well-formed XML: {exc}",
+            location=location,
         ) from exc
 
 
@@ -199,4 +219,392 @@ def _language(element: XdmNode) -> str | None:
         if attribute is not None:
             return attribute.string_value or None
         node = node.parent
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedResource:
+    """One admitted dependency and its fully wrapped source tree."""
+
+    identity: str
+    document: XdmDocument
+    root: SourceElement
+
+
+_TargetKey = tuple[PathStep, ...] | None
+
+
+class _ClosureResolver:
+    """Resolve one schema's include and external-extends closure.
+
+    The resolver keeps admitted documents by canonical identity, so a diamond
+    include reads and retains one document once while every splice still
+    produces its own immutable wrappers.  Cycles are checked against the
+    active resolution stack only, with the referenced element as part of the
+    identity, so the same document may supply two different fragments and a
+    same-document fragment reference is not mistaken for a cycle.
+    """
+
+    def __init__(
+        self,
+        schema: SourceSchema,
+        resource_policy: ResourcePolicy | None,
+        limits: SchematronCompileLimits | None,
+    ) -> None:
+        self._schema = schema
+        self._policy = resource_policy
+        self._counter = SchematronBudgetCounter("compile", limits)
+        self._documents: dict[str, _LoadedResource] = {}
+        self._resources: list[XdmDocument] = []
+        self._active: list[tuple[str, _TargetKey]] = []
+        root_document = schema.root.element.document
+        self._remember(root_document, schema.root)
+        for document in schema.resources:
+            if document is not root_document:
+                self._remember(document, _wrap_element(document.root_element))
+
+    def resolve(self) -> SourceSchema:
+        """Return the fully inlined schema with every origin retained."""
+        identity = _document_identity(self._schema.root.element.document)
+        self._active.append((identity, None))
+        try:
+            root = self._reframe(
+                self._schema.root,
+                inherited_language=self._schema.root.language,
+                charge=False,
+            )
+        finally:
+            self._active.pop()
+        return SourceSchema(root=root, resources=tuple(self._resources))
+
+    def _remember(self, document: XdmDocument, root: SourceElement) -> _LoadedResource:
+        identity = _document_identity(document)
+        self._counter.consume("max_resources")
+        loaded = _LoadedResource(identity, document, root)
+        self._documents[identity] = loaded
+        self._resources.append(document)
+        return loaded
+
+    def _reframe(
+        self,
+        wrapper: SourceElement,
+        *,
+        inherited_language: str | None,
+        charge: bool,
+    ) -> SourceElement:
+        if charge:
+            self._counter.consume("max_expanded_elements")
+        declared, language = _declared_language(wrapper)
+        if not declared:
+            language = inherited_language
+        children = self._expand_children(
+            wrapper.children,
+            context_language=language,
+            parent_name=_element_name(wrapper),
+            charge=charge,
+        )
+        return SourceElement(
+            element=wrapper.element,
+            base_uri=wrapper.base_uri,
+            language=language,
+            namespaces=wrapper.namespaces,
+            children=children,
+            origin=wrapper.origin,
+        )
+
+    def _expand_children(
+        self,
+        children: tuple[SourceElement, ...],
+        *,
+        context_language: str | None,
+        parent_name: str,
+        charge: bool,
+    ) -> tuple[SourceElement, ...]:
+        expanded: list[SourceElement] = []
+        for child in children:
+            name = child.element.name
+            if name == INCLUDE_NAME:
+                expanded.extend(
+                    self._expand_include(
+                        child,
+                        context_language=context_language,
+                        parent_name=parent_name,
+                    )
+                )
+            elif name == EXTENDS_NAME and child.element.attribute("href") is not None:
+                expanded.extend(self._expand_extends(child, context_language=context_language))
+            else:
+                expanded.append(
+                    self._reframe(
+                        child,
+                        inherited_language=context_language,
+                        charge=charge,
+                    )
+                )
+        return tuple(expanded)
+
+    def _expand_include(
+        self,
+        wrapper: SourceElement,
+        *,
+        context_language: str | None,
+        parent_name: str,
+    ) -> tuple[SourceElement, ...]:
+        href = _required_href(wrapper, "include")
+        location, fragment = _split_reference(href)
+        if not location and not fragment:
+            raise SchematronCompileError(
+                "a Schematron include must name a resource", location=wrapper.origin
+            )
+        loaded = self._load(location, base=_containing_base(wrapper), at=wrapper)
+        target = self._target(loaded, fragment, at=wrapper)
+        if not _element_name(target).startswith(f"{{{SCHEMATRON_NS}}}"):
+            raise SchematronCompileError(
+                "a Schematron include must target a Schematron element",
+                location=wrapper.origin,
+            )
+        if _element_name(target) == SCHEMA_NAME:
+            if parent_name != SCHEMA_NAME:
+                raise SchematronCompileError(
+                    "a whole schema cannot be included here; include a fragment instead",
+                    location=wrapper.origin,
+                )
+            self._enter(loaded.identity, None, wrapper)
+            try:
+                return self._expand_children(
+                    target.children,
+                    context_language=context_language,
+                    parent_name=SCHEMA_NAME,
+                    charge=True,
+                )
+            finally:
+                self._active.pop()
+        self._enter(loaded.identity, _target_key(target), wrapper)
+        try:
+            return (
+                self._reframe(
+                    target,
+                    inherited_language=context_language,
+                    charge=True,
+                ),
+            )
+        finally:
+            self._active.pop()
+
+    def _expand_extends(
+        self,
+        wrapper: SourceElement,
+        *,
+        context_language: str | None,
+    ) -> tuple[SourceElement, ...]:
+        href = _required_href(wrapper, "extends")
+        if wrapper.element.attribute("rule") is not None:
+            raise SchematronCompileError(
+                "a Schematron extends cannot use both rule and href",
+                location=wrapper.origin,
+            )
+        location, fragment = _split_reference(href)
+        if not location and not fragment:
+            raise SchematronCompileError(
+                "a Schematron extends must name a resource", location=wrapper.origin
+            )
+        loaded = self._load(location, base=_containing_base(wrapper), at=wrapper)
+        target = self._target(loaded, fragment, at=wrapper)
+        if _element_name(target) != RULE_NAME:
+            raise SchematronCompileError(
+                "an external Schematron extends must target a rule",
+                location=wrapper.origin,
+            )
+        self._enter(loaded.identity, _target_key(target), wrapper)
+        try:
+            return self._expand_children(
+                target.children,
+                context_language=context_language,
+                parent_name=RULE_NAME,
+                charge=True,
+            )
+        finally:
+            self._active.pop()
+
+    def _load(self, location: str, *, base: str, at: SourceElement) -> _LoadedResource:
+        if not location:
+            return self._documents[_document_identity(at.element.document)]
+        canonical = _resolve_href(location, base)
+        existing = self._documents.get(canonical)
+        if existing is not None:
+            return existing
+        data = self._read(canonical, at)
+        if self._policy is not None:
+            _check_policy_parse(data, self._policy, location=at.origin)
+        index = _source_index(data, None, None, location=at.origin)
+        document_uri = _document_uri(data.source_id)
+        document = XdmDocument.parse(
+            data.content,
+            source_index=index,
+            source_name=data.source_id,
+            document_uri=document_uri,
+            base_uri=document_uri,
+        )
+        loaded = _LoadedResource(canonical, document, _wrap_element(document.root_element))
+        self._documents[canonical] = loaded
+        self._resources.append(document)
+        return loaded
+
+    def _read(self, canonical: str, at: SourceElement) -> ResourceData:
+        self._counter.consume("max_resources")
+        if self._policy is not None:
+            return read_resource(canonical, self._policy, purpose="schema")
+        local = require_local_reference(canonical, purpose="schema")
+        try:
+            content = Path(local).read_bytes()
+        except OSError as exc:
+            raise SchematronCompileError(
+                f"the included Schematron resource could not be opened: {exc}",
+                location=at.origin,
+            ) from exc
+        return ResourceData(local, content)
+
+    def _target(
+        self,
+        loaded: _LoadedResource,
+        fragment: str,
+        *,
+        at: SourceElement,
+    ) -> SourceElement:
+        if not fragment:
+            return loaded.root
+        target = _find_by_id(loaded.root, fragment)
+        if target is None:
+            raise SchematronCompileError(
+                f"no Schematron element with id {fragment!r} was found in {loaded.identity}",
+                location=at.origin,
+            )
+        return target
+
+    def _enter(self, identity: str, target: _TargetKey, wrapper: SourceElement) -> None:
+        key = (identity, target)
+        if key in self._active:
+            raise SchematronCompileError(
+                f"a Schematron resource cycle was detected for {identity}",
+                location=wrapper.origin,
+            )
+        self._active.append(key)
+
+
+def resolve_resources(
+    schema: SourceSchema,
+    *,
+    resource_policy: ResourcePolicy | None = None,
+    limits: SchematronCompileLimits | None = None,
+) -> SourceSchema:
+    """Resolve ``sch:include`` and external ``sch:extends`` references.
+
+    ``schema`` is the immutable source model produced by
+    :func:`load_schema_source`.  The returned schema is standalone: every
+    included element is spliced in place and every external extends is
+    replaced by the referenced rule's contents.  Spliced wrappers retain the
+    XDM node, source origin, namespace context, and effective base URI from
+    the resource that supplied them, while their effective language reflects
+    the inclusion point.  ``resources`` names each admitted document once, in
+    depth-first load order.
+
+    ``resource_policy`` authorizes every nested read; admitting the root does
+    not authorize a dependency.  A denied nested read raises
+    :class:`~pyxsd.resource_policy.ResourcePolicyError`, an unresolved
+    reference or cycle raises
+    :class:`~pyxsd.schematron.errors.SchematronCompileError`, and an exhausted
+    budget raises :class:`~pyxsd.schematron.errors.SchematronLimitError`.
+
+    ``limits.max_resources`` counts the root and every newly retained
+    dependency.  ``limits.max_expanded_elements`` counts each element spliced
+    by an include or an external extends, including elements produced by a
+    nested expansion, but not the original root tree.
+    """
+    return _ClosureResolver(schema, resource_policy, limits).resolve()
+
+
+def _document_identity(document: XdmDocument) -> str:
+    """Return the canonical resource identity of one admitted document."""
+    identity = resource_base(document.source_name)
+    return identity if identity is not None else document.source_name
+
+
+def _element_name(wrapper: SourceElement) -> str:
+    """The expanded name of an element wrapper."""
+    return cast(str, wrapper.element.name)
+
+
+def _declared_language(wrapper: SourceElement) -> tuple[bool, str | None]:
+    """Return whether ``xml:lang`` is declared and its effective value."""
+    attribute = wrapper.element.attribute(f"{{{XML_NS}}}lang")
+    if attribute is None:
+        return False, None
+    return True, attribute.string_value or None
+
+
+def _containing_base(wrapper: SourceElement) -> str:
+    """The base a relative reference written on *wrapper* resolves against."""
+    if wrapper.base_uri is not None:
+        return wrapper.base_uri
+    return _document_identity(wrapper.element.document)
+
+
+def _split_reference(href: str) -> tuple[str, str]:
+    """Split one href into its resource location and optional fragment."""
+    location, _, fragment = href.partition("#")
+    return location, fragment
+
+
+def _resolve_href(location: str, base: str) -> str:
+    """Resolve one authored href to the canonical identity of its resource.
+
+    An effective XDM base URI is normally a ``file`` or remote URI, where RFC
+    3986 joining gives directory semantics for a trailing slash.  A canonical
+    local path is resolved with the shared reference helper, which keeps a
+    relative reference relative to the containing document.  A remote result
+    is retained as a URI so the policy, or the local-only denial, decides
+    whether it may be read.
+    """
+    parts = urlsplit(base)
+    if parts.scheme == "file" and not parts.netloc and not parts.query and not parts.fragment:
+        joined = urlsplit(urljoin(base, location))
+        if joined.scheme != "file" or joined.netloc or joined.query or joined.fragment:
+            raise ResourcePolicyError(
+                f"the schema reference {location!r} is remote; "
+                "remote loading needs a remote-capable resource policy"
+            )
+        return str(Path(url2pathname(joined.path)).resolve())
+    return resolve_reference(location, base=base)
+
+
+def _required_href(wrapper: SourceElement, kind: str) -> str:
+    """Return a non-empty href, or raise a compile error at the element."""
+    attribute = wrapper.element.attribute("href")
+    href = "" if attribute is None else attribute.string_value.strip()
+    if not href:
+        raise SchematronCompileError(
+            f"a Schematron {kind} requires a non-empty href", location=wrapper.origin
+        )
+    return href
+
+
+def _target_key(wrapper: SourceElement) -> _TargetKey:
+    """Identify one referenced element inside its resource for cycle checks."""
+    origin = wrapper.origin
+    return None if origin is None else origin.path
+
+
+def _find_by_id(root: SourceElement, identifier: str) -> SourceElement | None:
+    """Find the first Schematron element carrying *identifier* in document order."""
+    xml_id = f"{{{XML_NS}}}id"
+    stack = [root]
+    while stack:
+        wrapper = stack.pop()
+        element = wrapper.element
+        if _element_name(wrapper).startswith(f"{{{SCHEMATRON_NS}}}"):
+            for name in (xml_id, "id"):
+                attribute = element.attribute(name)
+                if attribute is not None and attribute.string_value == identifier:
+                    return wrapper
+        stack.extend(reversed(wrapper.children))
     return None
