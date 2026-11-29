@@ -38,9 +38,10 @@ identity-constraint, or default semantics.
 query-binding profiles. {doc}`schematron` documents the public API, report
 model, serializers, phases, resources, limits, and concurrency rules. Its
 [2025 support matrix](schematron.md#2025-support-matrix) is
-executed: every supported row runs a schema, document, native report, SVRL,
-and JSON case, and every rejected row names an exact typed compile error. The
-registry is `tests/schematron/dispositions-2025.toml`.
+executed: every normal-report supported row runs a schema, document, native
+report, SVRL, and JSON case, the explicit-error row exercises both
+grammar-valid error forms, and every rejected row names an exact typed compile
+error. The registry is `tests/schematron/dispositions-2025.toml`.
 
 ```{list-table}
 :header-rows: 1

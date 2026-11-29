@@ -58,7 +58,7 @@ status = "supported"
 capability = "sch:library as an include/extends definition source"
 standard = "ISO/IEC 19757-3:2025, 5.4.3"
 case = "_case_library_source"
-note = "A library is admitted by the loader for composition; the same public compile entry rejects a standalone library root."
+note = "A library is admitted by the loader as an include source and as the target of a top-level schema extends; the same public compile entry rejects a standalone library root."
 
 [[features]]
 id = "internal-extends"
@@ -90,7 +90,7 @@ status = "supported"
 capability = "Abstract pattern/group is-a with required and default params"
 standard = "ISO/IEC 19757-3:2025, 5.4.10 and 5.4.11"
 case = "_case_abstract_pattern"
-note = "A param with @value supplies a default; a param without @value is required. An omitted defaulted param keeps its default; only a missing required param fails. Concrete values override defaults, and the same-kind is-a restriction is enforced."
+note = "A param with @value supplies a default; a param without @value is required. An omitted defaulted param keeps its default; only a missing required param fails. Concrete pattern and group instances override defaults, and the same-kind is-a restriction is enforced."
 
 [[features]]
 id = "schema-param"

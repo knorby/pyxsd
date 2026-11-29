@@ -82,55 +82,55 @@ the table below is evidence, not a roadmap.
 <!-- support-matrix:start -->
 | Feature id | Capability | Status |
 | --- | --- | --- |
-| `edition-2025` | `schematronEdition="2025"` metadata | supported |
-| `binding-xslt` | XSLT 1.0 and XPath 1.0 profile | supported |
-| `binding-xslt2` | XSLT 2.0 and XPath 2.0 profile | supported |
-| `binding-xslt3` | XSLT 3.0 and XPath 3.1 profile | supported |
-| `hosted-xsl` | Top-level `xsl:*` declarations | supported |
-| `library-source` | `sch:library` as an include/extends source | supported |
-| `internal-extends` | Rule-level internal `sch:extends` | supported |
-| `top-level-extends` | Top-level external `sch:extends` | supported |
-| `rules-container` | `sch:rules` global and pattern-local abstract rules | supported |
-| `abstract-pattern` | Abstract pattern/group `is-a` with required/default params | supported |
-| `schema-param` | Schema-level `sch:param` defaults and API overrides | supported |
-| `typed-let` | Typed `sch:let/@as` variables | supported |
+| `edition-2025` | schematronEdition="2025" metadata | supported |
+| `binding-xslt` | XSLT 1.0 and XPath 1.0 query-binding profile | supported |
+| `binding-xslt2` | XSLT 2.0 and XPath 2.0 query-binding profile | supported |
+| `binding-xslt3` | XSLT 3.0 and XPath 3.1 query-binding profile | supported |
+| `hosted-xsl` | Top-level xsl:* declarations hosted natively | supported |
+| `library-source` | sch:library as an include/extends definition source | supported |
+| `internal-extends` | Rule-level internal sch:extends | supported |
+| `top-level-extends` | Top-level external sch:extends | supported |
+| `rules-container` | sch:rules global and pattern-local abstract rules | supported |
+| `abstract-pattern` | Abstract pattern/group is-a with required and default params | supported |
+| `schema-param` | Schema-level sch:param query fragments and API overrides | supported |
+| `typed-let` | Typed sch:let/@as variables | supported |
 | `dynamic-metadata` | Dynamic check, rule, diagnostic, and property metadata | supported |
 | `text-value-templates` | Text value templates in messages | supported |
-| `groups` | Independent `sch:group` rule sets | supported |
-| `visit-each` | `sch:rule/@visit-each` | supported |
-| `phase-when` | Dynamic `sch:phase/@when` and `#ANY` | supported |
-| `phase-from` | Partial validation with `sch:phase/@from` | supported |
-| `subordinate-documents` | `pattern/@documents` subordinate documents | supported |
+| `groups` | Independent sch:group rule sets | supported |
+| `visit-each` | sch:rule/@visit-each | supported |
+| `phase-when` | Dynamic sch:phase/@when and #ANY selection | supported |
+| `phase-from` | Partial validation with sch:phase/@from | supported |
+| `subordinate-documents` | pattern/@documents subordinate documents | supported |
 | `validity-and-generic` | Native verdict and generic issue projection | supported |
 | `svrl-2025` | Normal 2025 SVRL fields | supported |
-| `error-svrl` | Explicit root-level `svrl:error` | supported |
-| `firing-identity-json` | Per-firing identity in native, SVRL, and JSON | supported |
-| `file-uri` | File URI normalization for SVRL `@document` | supported |
+| `error-svrl` | Explicit root-level svrl:error serialization | supported |
+| `firing-identity-json` | Per-firing identity in native, SVRL, and JSON records | supported |
+| `file-uri` | File URI normalization for SVRL @document | supported |
 | `resources` | Compile and validation resource authority | supported |
 | `budgets` | Compile and validation budgets | supported |
 | `concurrency` | Session-local parameters under concurrent validation | supported |
-| `binding-xpath` | XPath 1.0-only binding | rejected |
-| `binding-xpath2` | XPath 2.0-only binding | rejected |
-| `binding-xpath3` | XPath 3.0-only binding | rejected |
-| `binding-xquery` | XQuery 1.0 binding | rejected |
-| `binding-xquery3` | XQuery 3.0 binding | rejected |
-| `binding-xquery30` | XQuery 3.0 alias binding | rejected |
-| `binding-xquery31` | XQuery 3.1 binding | rejected |
-| `binding-stx` | STX binding | rejected |
-| `binding-exslt` | EXSLT binding | rejected |
+| `binding-xpath` | XPath 1.0-only query binding | rejected |
+| `binding-xpath2` | XPath 2.0-only query binding | rejected |
+| `binding-xpath3` | XPath 3.0-only query binding | rejected |
+| `binding-xquery` | XQuery 1.0 query binding | rejected |
+| `binding-xquery3` | XQuery 3.0 query binding | rejected |
+| `binding-xquery30` | XQuery 3.0 alias query binding | rejected |
+| `binding-xquery31` | XQuery 3.1 query binding | rejected |
+| `binding-stx` | STX query binding | rejected |
+| `binding-exslt` | EXSLT query binding | rejected |
 | `binding-unknown` | Unknown query-binding token | rejected |
-| `binding-qt4` | QT4-era binding name | rejected |
-| `edition-unsupported` | Edition other than 2025 | rejected |
-| `library-standalone` | Standalone `sch:library` validation schema | rejected |
-| `group-in-phase` | `sch:group` inside `sch:phase` | rejected |
-| `group-nested` | `sch:group` inside a pattern or group | rejected |
-| `rules-misplaced` | `sch:rules` outside the schema/library level | rejected |
-| `concrete-param` | `sch:param` inside a concrete pattern | rejected |
-| `schema-param-as` | `sch:param/@as` on a schema parameter | rejected |
-| `typed-let-on-xslt` | Typed `sch:let/@as` under `xslt` | rejected |
-| `cross-kind-is-a` | Concrete pattern `is-a` an abstract group (or reverse) | rejected |
-| `name-in-diagnostic` | `sch:name` in a diagnostic message | rejected |
-| `library-extends-schema` | Library extending a `sch:schema` | rejected |
+| `binding-qt4` | QT4-era XQuery/XPath 4.0 binding name | rejected |
+| `edition-unsupported` | Any schematronEdition other than 2025 | rejected |
+| `library-standalone` | Standalone sch:library validation schema | rejected |
+| `group-in-phase` | sch:group declared inside sch:phase | rejected |
+| `group-nested` | sch:group nested in a pattern or group | rejected |
+| `rules-misplaced` | sch:rules container outside the schema or library level | rejected |
+| `concrete-param` | sch:param inside a concrete pattern or group | rejected |
+| `schema-param-as` | sch:param/@as on a schema-level parameter | rejected |
+| `typed-let-on-xslt` | Typed sch:let/@as under the xslt 1.0 profile | rejected |
+| `cross-kind-is-a` | Concrete pattern is-a an abstract group (or the reverse) | rejected |
+| `name-in-diagnostic` | sch:name inside a diagnostic message | rejected |
+| `library-extends-schema` | Library extending a sch:schema | rejected |
 | `message-comment` | XML comment in compiled message content | rejected |
 | `message-pi` | Processing instruction in compiled message content | rejected |
 <!-- support-matrix:end -->
@@ -317,12 +317,13 @@ variables are rejected under `xslt` because XSLT 1.0 defines no sequence
 types.
 
 Check `@flag`, `@role`, and `@severity` are literal when they contain no braces
-and are not exactly `$name`. An exact `$name` reference evaluates at the rule
-context, and any other value is an XSLT attribute value template, with escaped
-braces. The same forms apply to `rule/@flag`, `rule/@role`, diagnostic
-`@role`, and property `@role`. Resolved flags split into ordered whitespace
-tokens. The reserved `fatal`, `error`, `warning`, and `info` severities never
-change validity, the failed/report outcome kind, or generic issue severity.
+and their trimmed value is not an exact `$QName` reference. An exact `$name` or
+`$prefix:local` reference evaluates at the rule context, and any other value is
+an XSLT attribute value template, with escaped braces. The same forms apply to
+`rule/@flag`, `rule/@role`, diagnostic `@role`, and property `@role`. Resolved
+flags split into ordered whitespace tokens. The reserved `fatal`, `error`,
+`warning`, and `info` severities never change validity, the failed/report
+outcome kind, or generic issue severity.
 
 Under `xslt3`, message text supports text value templates with escaped braces,
 multiple expressions, variables, and `current()` at the rule focus. This
@@ -467,11 +468,13 @@ Non-file references are returned unchanged when legal.
 Standard SVRL has deliberate representational limits: it emits only the
 `primary_subject` as `@location` and carries no source spans; it omits
 `#ANY`, `#ALL`, and `#DEFAULT` pseudo-selectors instead of inventing a phase
-name; a constructed or foreign visited item contributes no invented path; and
-a normal report with no active pattern or group has no grammar-valid normal
-form, so `to_svrl()` raises `SchematronSerializationError` rather than emitting
-invalid or invented error XML. JSON and the native report still represent that
-valid empty active set.
+name; a constructed or foreign visited item contributes no invented path; a
+`value-of` or `name` node selected from a constructed temporary tree reports
+`instance_node: false` with null path, document URI, and span in JSON, and no
+serializer fabricates a location for it; and a normal report with no active
+pattern or group has no grammar-valid normal form, so `to_svrl()` raises
+`SchematronSerializationError` rather than emitting invalid or invented error
+XML. JSON and the native report still represent that valid empty active set.
 
 `schematron_error_to_svrl(error)` is the explicit path for a caught native
 error. It emits one root-level `svrl:error` with required `@document` and

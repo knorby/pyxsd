@@ -177,6 +177,8 @@ def test_serializer_guarantees_distinguish_json_generic_from_svrl() -> None:
     assert "emits only the `primary_subject` as `@location`" in flat
     assert "carries no source spans" in flat
     assert "omits `#ANY`, `#ALL`, and `#DEFAULT` pseudo-selectors" in flat
+    assert "`instance_node: false`" in flat
+    assert "constructed temporary tree" in flat
 
 
 def test_query_bindings_are_exact_and_unsupported_names_are_listed() -> None:
@@ -231,6 +233,8 @@ def test_page_documents_2025_typed_values_parameters_and_templates() -> None:
         "resolved_phase",
         "firing_id",
         "file:/tmp/a%20b.xml",
+        "$prefix:local",
+        "trimmed value",
     ):
         assert phrase in flat, phrase
 
@@ -248,10 +252,10 @@ def test_public_support_matrix_matches_the_executed_registry() -> None:
         assert identifier.startswith("`") and identifier.endswith("`")
         assert capability
         assert status in {"supported", "rejected"}
-        documented[identifier.strip("`")] = status
+        documented[identifier.strip("`")] = (capability, status)
 
     data = tomllib.loads(REGISTRY.read_text(encoding="utf-8"))
-    expected = {row["id"]: row["status"] for row in data["features"]}
+    expected = {row["id"]: (row["capability"], row["status"]) for row in data["features"]}
     assert documented == expected
 
 

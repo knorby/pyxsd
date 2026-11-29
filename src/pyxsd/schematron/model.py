@@ -201,7 +201,10 @@ class MessagePart:
     ``name``, ``attributes``, and ``children`` describe one markup element;
     literal text has no nodes or markup.  The rule driver's message expansion
     fills this model by evaluating compiled parts at the rule focus; serializers
-    read the parts and never reparse or invent content.
+    read the parts and never reparse or invent content.  A selected node from a
+    constructed temporary tree is not a validated instance node: JSON reports
+    ``instance_node: false`` with a null path, document URI, and span, and no
+    serializer fabricates a location for it.
     """
 
     text: str

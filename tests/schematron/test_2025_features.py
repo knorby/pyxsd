@@ -1,8 +1,9 @@
 """Executed ISO/IEC 19757-3:2025 feature matrix through the public API.
 
 Each supported row in ``dispositions-2025.toml`` names one case in this module.
-The case compiles a schema, validates a document, and asserts the native,
-SVRL, and JSON result.  The row id is the test id, so the registry, this
+A normal-report supported row compiles a schema, validates a document, and
+asserts the native, SVRL, and JSON result; the explicit-error row asserts both
+grammar-valid error forms.  The row id is the test id, so the registry, this
 module, and the public support matrix cannot drift without a failure.  Rejected
 rows name the exact operation and compile error that refuses a construct this
 processor deliberately does not implement.
@@ -255,6 +256,17 @@ def _case_library_source(tmp_path: Path) -> None:
 
     assert report.is_valid is False
     assert [outcome.check_id for outcome in report.outcomes] == ["lib"]
+
+    extended = tmp_path / "extended.sch"
+    extended.write_text(
+        f'<schema xmlns="{NS}"><extends href="shared.sch"/></schema>',
+        encoding="utf-8",
+    )
+    extended_report = _pipeline(extended, b'<root ok="yes"/>')
+    assert [pattern.pattern_id for pattern in extended_report.active_patterns] == ["shared"]
+    assert extended_report.outcomes == ()
+    assert extended_report.is_valid is True
+
     with pytest.raises(SchematronCompileError, match="not a standalone validation schema"):
         compile_schematron(library)
 
@@ -329,18 +341,35 @@ def _case_abstract_pattern(tmp_path: Path) -> None:
         '<pattern is-a="abs" id="overridden">'
         '<param name="ctx" value="other"/><param name="tag" value="&quot;ok&quot;"/>'
         "</pattern>"
+        '<group abstract="true" id="absg">'
+        '<param name="ctx" value="item"/>'
+        '<param name="tag"/>'
+        '<rule context="$ctx"><assert id="grouped-check" test="@id = $tag">bad group</assert></rule>'
+        "</group>"
+        '<group is-a="absg" id="grouped">'
+        '<param name="tag" value="&quot;ok&quot;"/>'
+        "</group>"
     )
     report = _pipeline(
         _schema(body),
         b'<root><item id="bad"/><other id="bad"/></root>',
     )
 
-    assert [pattern.pattern_id for pattern in report.active_patterns] == [
-        "defaulted",
-        "overridden",
+    assert [(pattern.pattern_id, pattern.kind) for pattern in report.active_patterns] == [
+        ("defaulted", "pattern"),
+        ("overridden", "pattern"),
+        ("grouped", "group"),
     ]
-    assert [outcome.check_id for outcome in report.outcomes] == ["a", "a"]
-    assert [outcome.context.local_name for outcome in report.outcomes] == ["item", "other"]
+    assert [outcome.check_id for outcome in report.outcomes] == [
+        "a",
+        "grouped-check",
+        "a",
+    ]
+    assert [outcome.context.local_name for outcome in report.outcomes] == [
+        "item",
+        "item",
+        "other",
+    ]
     assert report.is_valid is False
 
     with pytest.raises(SchematronCompileError, match="requires a value for parameter"):
@@ -1110,6 +1139,30 @@ def test_combined_phase_groups_visit_each_and_subordinates(tmp_path: Path) -> No
         "pattern",
         "group",
     ]
+
+
+def test_exact_prefixed_and_trimmed_metadata_references() -> None:
+    """Exact variable references are trimmed and may use a prefixed QName."""
+    report = _pipeline(
+        _schema(
+            '<ns prefix="p" uri="urn:meta"/>'
+            '<xsl:variable xmlns:p="urn:meta" name="p:roleValue" select="&quot;prefixed&quot;"/>'
+            '<pattern id="p"><rule context="/root">'
+            '<let name="pad" value="&quot;padded&quot;"/>'
+            '<assert id="trimmed" test="false()" role="  $pad  " flag="  $pad  " '
+            'severity="$pad"/>'
+            '<assert id="prefixed" test="false()" role="$p:roleValue"/>'
+            "</rule></pattern>",
+            attrs=f'xmlns:xsl="{XSLT}" queryBinding="xslt2"',
+        ),
+        b"<root/>",
+    )
+
+    trimmed, prefixed = report.outcomes
+    assert trimmed.role == "padded"
+    assert trimmed.flags == ("padded",)
+    assert trimmed.severity == "padded"
+    assert prefixed.role == "prefixed"
 
 
 # -- explicit rejections ------------------------------------------------------
