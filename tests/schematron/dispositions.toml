@@ -1,0 +1,49 @@
+# Adjudications for the pinned SchXslt specification corpus.
+#
+# Every entry names concrete cases. Feature entries are required for each
+# unsupported feature or query binding; they are never a blanket suite skip.
+# Validity and expectation entries record a standards-based correction to
+# upstream metadata that contradicts the ISO Schematron semantics or the
+# case's own input document. Canonical upstream files are never edited.
+
+[[dispositions]]
+id = "successful-report-native-validity"
+kind = "validity"
+feature = "successful-report-validity"
+expected_valid = true
+cases = [
+    "extends-baseuri-fixup",
+    "extends-recursive",
+    "include-baseuri-fixup",
+    "include-recursive",
+    "pattern-documents",
+    "rule-abstract",
+    "svrl-diagnostic",
+    "svrl-diagnostic-language",
+    "svrl-name-context",
+    "svrl-name-path",
+    "svrl-property",
+    "svrl-value-of",
+]
+standards = "ISO/IEC 19757-3:2025, 3.25 (valid): an instance is valid when every assertion test in the fired rules of the active patterns passes. A fired sch:report produces a successful report, not a failed assertion, so a schema whose fired rules contain no sch:assert leaves the instance valid; the upstream expectValid=\"false\" records its report-level outcome instead."
+reason = "The selected schema in each of these cases contains only sch:report checks in its resource closure. The native verdict follows clause 3.25 and the SVRL structure is checked separately."
+
+[[dispositions]]
+id = "svrl-value-of-context-focus"
+kind = "expectation"
+feature = "message-focus"
+cases = ["svrl-value-of"]
+upstream_expectation = "normalize-space(//svrl:successful-report) = 'Text content'"
+replacement_expectation = "normalize-space(//svrl:successful-report) = ''"
+standards = "ISO/IEC 19757-3:2025, 5.4.14: the required select query is evaluated with the rule context as focus. The rule context is /element; select=\"element\" asks for a child element named element, and the primary document has none. The standard SVRL text is therefore empty."
+reason = "The upstream expectation requires text that its own input and rule context cannot select. The replacement asserts the standard result without editing the canonical case."
+
+[[dispositions]]
+id = "svrl-name-path-context-focus"
+kind = "expectation"
+feature = "message-focus"
+cases = ["svrl-name-path"]
+upstream_expectation = "normalize-space(//svrl:successful-report) eq 'value'"
+replacement_expectation = "normalize-space(//svrl:successful-report) eq ''"
+standards = "ISO/IEC 19757-3:2025, 5.4.6: the optional path query is evaluated with the rule context as focus, and an empty selection produces an empty name. The rule context is /element in a document that declares no attribute, so @attribute selects nothing and the standard SVRL text is empty."
+reason = "The upstream expectation names a value that the case's document does not contain. The replacement asserts the standard result without editing the canonical case."
