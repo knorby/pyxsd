@@ -13,6 +13,7 @@ from types import MappingProxyType
 import pytest
 from tests.xslt.support import element_children as _element_children
 
+import pyxsd.xslt.adapter as xslt_adapter
 from pyxsd.exceptions import PyXSDError
 from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap
 from pyxsd.xdm.nodes import NodeKind, XdmDocument
@@ -39,6 +40,21 @@ def _error_code(exc: BaseException) -> str | None:
 
 def _factory() -> _NodeFactory:
     return _NodeFactory()
+
+
+def test_document_tree_prefers_delivered_tree_and_accepts_one_raw_document() -> None:
+    delivered = _document(b"<delivered/>")
+    raw = _document(b"<raw/>")
+    entry = ResultEntry(raw=(raw,), tree=delivered, output_uri=SECONDARY_URI)
+    assert xslt_adapter._document_tree(entry) is delivered
+    assert xslt_adapter._document_tree(ResultEntry(raw=(raw,))) is raw
+
+
+def test_document_tree_rejects_entries_without_a_document_view() -> None:
+    document = _document(b"<root/>")
+    for raw in ((), (RAW_MAP,), (document, document)):
+        with pytest.raises(ResultShapeError, match="not a document tree"):
+            xslt_adapter._document_tree(ResultEntry(raw=raw))
 
 
 def test_inferred_method_inspects_a_raw_document_element_and_is_case_sensitive() -> None:

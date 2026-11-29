@@ -26,7 +26,7 @@ from pyxsd.xdm.document import element_from_xdm
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xslt.extensions import XsltExtensions
 from pyxsd.xslt.processor import CompiledStylesheet
-from pyxsd.xslt.results import TransformationResult
+from pyxsd.xslt.results import ResultEntry, ResultShapeError, TransformationResult
 
 if TYPE_CHECKING:
     from pyxsd.document import Document
@@ -93,7 +93,7 @@ class XsltDocumentTransform:
             if self._on_result is None:
                 raise AncillaryResultError(_ancillary_message(result))
             self._on_result(result)
-        converted = self._bind_principal(result.principal_tree)
+        converted = self._bind_principal(_document_tree(result.principal_entry))
         if not converted.is_valid:
             raise ValidationError(
                 "the transformation result is not valid against the target schema: "
@@ -104,14 +104,32 @@ class XsltDocumentTransform:
 
     def _bind_principal(self, tree: XdmDocument) -> Document:
         """Bind the delivered principal document to the target schema."""
-        root_element = tree.root_element
-        if root_element is None:
-            raise PyXSDError(
-                "the stylesheet's principal result has no document element; "
-                "it cannot be bound as a schema document"
-            )
-        element = element_from_xdm(root_element, self._target_schema.namespace_context)
-        return self._target_schema.parse(element, capture_xdm=True)
+        return _document_from_xdm(tree, self._target_schema)
+
+
+def _document_tree(entry: ResultEntry) -> XdmDocument:
+    """Return the delivered document or the sole raw document without wrapping."""
+    if entry.tree is not None:
+        return entry.tree
+    raw = entry.raw
+    if len(raw) == 1 and isinstance(raw[0], XdmDocument):
+        return raw[0]
+    raise ResultShapeError(
+        "the principal result is not a document tree; request delivery='document', "
+        "honor a tree-building output method, or inspect the raw sequence"
+    )
+
+
+def _document_from_xdm(tree: XdmDocument, target_schema: Schema) -> Document:
+    """Bind an XDM document to a target schema with a fresh captured XDM view."""
+    root_element = tree.root_element
+    if root_element is None:
+        raise PyXSDError(
+            "the stylesheet's principal result has no document element; "
+            "it cannot be bound as a schema document"
+        )
+    element = element_from_xdm(root_element, target_schema.namespace_context)
+    return target_schema.parse(element, capture_xdm=True)
 
 
 def _ancillary_message(result: TransformationResult) -> str:
