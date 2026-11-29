@@ -1,16 +1,24 @@
-# Native Schematron support
+# Native ISO/IEC 19757-3:2025 Schematron support
 
 ```{eval-rst}
 .. meta::
-   :description: Compile and validate standalone ISO Schematron schemas with pyxsd, inspect native outcomes, serialize SVRL or JSON, and apply explicit resource, phase, limit, and concurrency rules.
+   :description: Compile and validate standalone ISO/IEC 19757-3:2025 Schematron schemas with the XSLT 1.0, 2.0, and 3.0 query-binding profiles, inspect native outcomes, serialize SVRL or JSON, and apply explicit resource, phase, limit, and concurrency rules.
 ```
 
-`pyxsd.schematron` is a native processor for standalone ISO Schematron
-schemas. It compiles a schema once, validates documents against the compiled
+`pyxsd.schematron` is a native processor for standalone ISO/IEC 19757-3:2025
+Schematron schemas using the XSLT 1.0, XSLT 2.0, and XSLT 3.0 query-binding
+profiles. It compiles a schema once, validates documents against the compiled
 schema, and returns a native report with typed outcomes, messages, diagnostics,
-properties, and document provenance. The same report serializes to ISO SVRL,
+properties, and document provenance. The same report serializes to 2025 SVRL,
 deterministic JSON, or the shared {class}`~pyxsd.validation.ValidationReport`
 used by the XSD and RELAX NG processors.
+
+XQuery and the QT4 XQuery/XPath test-suite bindings are not implemented and are
+rejected explicitly. This page describes the executed feature surface; it is
+not an ISO certification or a claim that an official 2025 conformance corpus
+has been passed. The pinned SchXslt corpus described by {doc}`supported`
+exercises the 2016-compatible core and many shared constructs; it is not a 2025
+conformance certification.
 
 ```{note}
 Schematron is a separate schema language with its own compiler and report
@@ -59,49 +67,112 @@ identifiers, the matched context node, `subjects`, structured message parts,
 diagnostics, properties, flags, language, role, link metadata, and the owning
 document URI.
 
-## Native outcomes and generic issues
+(schematron-2025-support-matrix)=
 
-The native `SchematronReport` distinguishes the two outcome kinds:
+## 2025 support matrix
 
-- `failed_assert` means an `sch:assert` test evaluated to false.
-- `successful_report` means an `sch:report` test evaluated to true.
+Each row is executed by `tests/schematron/test_2025_features.py` and recorded
+in `tests/schematron/dispositions-2025.toml`. A **supported** row runs its
+public schema/document operation and asserts the native, SVRL, or JSON result
+it defines; every normal-report row exercises all three. A **rejected** row
+executes the named operation and requires the exact typed compile error. The
+registry is closed: a missing case or an undocumented row fails the test, so
+the table below is evidence, not a roadmap.
 
-`is_valid` is true exactly when no assertion failed. Successful reports never
-invalidate an instance, and a schema whose fired rules contain only reports
-leaves its documents valid. Flag tokens are retained in order, while `role`,
-`see`, `fpi`, and `icon` strings are retained verbatim. No severity is inferred
-from a flag or from a 2025 `severity` value.
+<!-- support-matrix:start -->
+| Feature id | Capability | Status |
+| --- | --- | --- |
+| `edition-2025` | `schematronEdition="2025"` metadata | supported |
+| `binding-xslt` | XSLT 1.0 and XPath 1.0 profile | supported |
+| `binding-xslt2` | XSLT 2.0 and XPath 2.0 profile | supported |
+| `binding-xslt3` | XSLT 3.0 and XPath 3.1 profile | supported |
+| `hosted-xsl` | Top-level `xsl:*` declarations | supported |
+| `library-source` | `sch:library` as an include/extends source | supported |
+| `internal-extends` | Rule-level internal `sch:extends` | supported |
+| `top-level-extends` | Top-level external `sch:extends` | supported |
+| `rules-container` | `sch:rules` global and pattern-local abstract rules | supported |
+| `abstract-pattern` | Abstract pattern/group `is-a` with required/default params | supported |
+| `schema-param` | Schema-level `sch:param` defaults and API overrides | supported |
+| `typed-let` | Typed `sch:let/@as` variables | supported |
+| `dynamic-metadata` | Dynamic check, rule, diagnostic, and property metadata | supported |
+| `text-value-templates` | Text value templates in messages | supported |
+| `groups` | Independent `sch:group` rule sets | supported |
+| `visit-each` | `sch:rule/@visit-each` | supported |
+| `phase-when` | Dynamic `sch:phase/@when` and `#ANY` | supported |
+| `phase-from` | Partial validation with `sch:phase/@from` | supported |
+| `subordinate-documents` | `pattern/@documents` subordinate documents | supported |
+| `validity-and-generic` | Native verdict and generic issue projection | supported |
+| `svrl-2025` | Normal 2025 SVRL fields | supported |
+| `error-svrl` | Explicit root-level `svrl:error` | supported |
+| `firing-identity-json` | Per-firing identity in native, SVRL, and JSON | supported |
+| `file-uri` | File URI normalization for SVRL `@document` | supported |
+| `resources` | Compile and validation resource authority | supported |
+| `budgets` | Compile and validation budgets | supported |
+| `concurrency` | Session-local parameters under concurrent validation | supported |
+| `binding-xpath` | XPath 1.0-only binding | rejected |
+| `binding-xpath2` | XPath 2.0-only binding | rejected |
+| `binding-xpath3` | XPath 3.0-only binding | rejected |
+| `binding-xquery` | XQuery 1.0 binding | rejected |
+| `binding-xquery3` | XQuery 3.0 binding | rejected |
+| `binding-xquery30` | XQuery 3.0 alias binding | rejected |
+| `binding-xquery31` | XQuery 3.1 binding | rejected |
+| `binding-stx` | STX binding | rejected |
+| `binding-exslt` | EXSLT binding | rejected |
+| `binding-unknown` | Unknown query-binding token | rejected |
+| `binding-qt4` | QT4-era binding name | rejected |
+| `edition-unsupported` | Edition other than 2025 | rejected |
+| `library-standalone` | Standalone `sch:library` validation schema | rejected |
+| `group-in-phase` | `sch:group` inside `sch:phase` | rejected |
+| `group-nested` | `sch:group` inside a pattern or group | rejected |
+| `rules-misplaced` | `sch:rules` outside the schema/library level | rejected |
+| `concrete-param` | `sch:param` inside a concrete pattern | rejected |
+| `schema-param-as` | `sch:param/@as` on a schema parameter | rejected |
+| `typed-let-on-xslt` | Typed `sch:let/@as` under `xslt` | rejected |
+| `cross-kind-is-a` | Concrete pattern `is-a` an abstract group (or reverse) | rejected |
+| `name-in-diagnostic` | `sch:name` in a diagnostic message | rejected |
+| `library-extends-schema` | Library extending a `sch:schema` | rejected |
+| `message-comment` | XML comment in compiled message content | rejected |
+| `message-pi` | Processing instruction in compiled message content | rejected |
+<!-- support-matrix:end -->
 
-{py:meth}`~pyxsd.schematron.SchematronReport.to_validation_report` projects the
-same outcomes to generic issues:
+## A 2025 schema, phase, group, parameter, and visit-each example
 
-- a failed assertion becomes an error with code `schematron-failed-assert`;
-- a successful report becomes a warning with code
-  `schematron-successful-report`.
+```python
+from pyxsd.schematron import compile as compile_schematron
 
-The issue location points at the outcome's primary subject, while all subject
-nodes and the native identifiers, flags, messages, diagnostics, and properties
-remain in `details`.
+SCHEMA = b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron"
+    schematronEdition="2025" queryBinding="xslt2">
+  <param name="unit" value="'kg'"/>
+  <phase id="checked" when="/order/@check = 'yes'" from="/order/line">
+    <active pattern="totals"/>
+  </phase>
+  <group id="totals">
+    <rule context="/order/line" visit-each="(., 'audit')">
+      <assert id="positive" test="number(@qty) &gt; 0">
+        Quantity must be positive: <value-of select="concat(@qty, $unit)"/>.</assert>
+    </rule>
+    <rule context="/order/line">
+      <report id="zero-line" test="@qty = '0'">Zero-quantity line.</report>
+    </rule>
+  </group>
+</schema>"""
 
-Compilation, evaluation, and limit failures are not assertion failures and
-return no verdict: `SchematronCompileError` for an unusable schema,
-`SchematronEvaluationError` for a failed expression or subordinate document
-operation, and `SchematronLimitError` for an exhausted budget. Direct resource
-admission and XML parser-policy failures use the shared resource contract
-instead: a raw-instance policy or parser-limit failure, and a compile-time
-policy denial for the schema or a dependency, raise `ResourcePolicyError`, a
-separate `PyXSDError` branch rather than a `SchematronError` subclass. Only a
-subordinate `document()`, `doc()`, or `pattern/@documents` failure is wrapped
-as `SchematronEvaluationError`. That wrapping follows the read wherever it
-happens: a variable, a rule context, a check, a subject, the documents query,
-or a message, each with the responsible schema occurrence, and no partial
-report is returned. A policy's refusal of an XSLT module that top-level
-`xsl:include` or `xsl:import` declarations name is a compile-time denial and
-also raises `ResourcePolicyError`; every other static failure of those
-declarations raises `SchematronCompileError`. A malformed instance is a fatal
-parse error, not a successful validation report.
+report = compile_schematron(SCHEMA).validate(
+    b'<order check="yes"><line qty="0"/></order>', phase="#ANY"
+)
 
-## Accepted inputs
+assert report.resolved_phase == "checked"
+assert [outcome.kind for outcome in report.outcomes] == [
+    "failed_assert",
+    "failed_assert",
+    "successful_report",
+]
+assert report.failed_assertions[0].message.text.strip() == "Quantity must be positive: 0kg."
+assert "svrl:active-group" in report.to_svrl()
+assert '"resolved_phase": "checked"' in report.to_json()
+```
+
+## Accepted inputs and source admission
 
 `SchematronSchema.compile` accepts a path, bytes-like value, or readable
 stream. A remote schema or reference needs an authorizing `resource_policy`;
@@ -111,6 +182,13 @@ evidence. Without a resource policy, `xml_policy` and `xml_limits` govern the
 root and every include and external extends alike, so a dependency cannot
 exceed a depth, element, or byte bound the root satisfies or carry a
 declaration the parser policy forbids.
+
+The XML loader admits two Schematron source roots: `sch:schema` and
+`sch:library`. A library is a definition source for `sch:include` and
+top-level external `sch:extends`; a standalone `sch:library` validation root
+is rejected by the public compile entry with `SchematronCompileError` before
+resolving dependencies. This is a source-admission rule, not a parse failure:
+the same library bytes are valid when a schema includes them.
 
 `SchematronSchema.validate` accepts:
 
@@ -163,19 +241,277 @@ Captured documents are the bridge from a schema-aware XSD or RELAX NG document
 to Schematron validation without re-reading its source. Use
 `capture_xdm=True` on the producing parser; otherwise validation raises.
 
-## Phases
+## Schema and library composition
 
-`validate(..., phase=...)` selects the active patterns:
+`sch:include` splices a referenced element at its position. A rule-level
+internal `sch:extends/@rule` splices an abstract rule into the extending rule;
+a top-level external `sch:extends/@href` imports a schema or library's
+declarations. A library may include and extend other libraries; a schema may
+extend a schema or a library, while a library may extend only a library. The
+whole closure is admitted under the compile resource policy, each resource is
+read once by canonical identity, cycles fail, and the referenced declaration's
+language and base URI follow the declaration it came from.
 
-- `None` and `#DEFAULT` use the schema's `defaultPhase` when declared and
-  otherwise activate every pattern.
-- `#ALL` activates every pattern.
-- Any other value names a declared phase.
-- An unknown name raises `SchematronEvaluationError` with `stage="phase"`.
+`sch:rules` is a schema- or library-level container of abstract rule
+definitions shared by every pattern and group in the resolved closure. A
+pattern or group's own abstract rule of the same identifier shadows the
+container definition inside that pattern. Container identifiers, pattern
+identifiers, and concrete rule identifiers join one global XML-ID registry;
+pattern-local abstract rule identifiers remain a project lexical scope and may
+repeat across patterns without becoming global XML-IDs. That local-first
+lookup is a deliberate implementation choice, not a claim about an ambiguous
+part of the grammar.
 
-The report records the caller's selector in `report.phase`, while
-`active_patterns` records what actually ran. An identifier-less pattern can
-only be active when no phase restricts the pattern set.
+Abstract `sch:pattern` and `sch:group` definitions support `is-a`. A concrete
+pattern may instantiate only an abstract pattern, and a concrete group only an
+abstract group; same-kind `is-a` is a deliberate project constraint for
+reference-implementation parity and because the concrete element name decides
+independent-rule-group behavior while the grammar leaves cross-kind
+instantiation ambiguous. Abstract definitions declare `sch:param` replacements:
+
+- a `param` with `@value` supplies a default; a `param` without `@value` is
+  required;
+- a concrete `param` value overrides a default, and a concrete `param` without
+  a value takes the default;
+- clause 5.4.11's "corresponding names and counts" wording is treated as
+  admitting an omitted parameter that has a default; only a declaration
+  without a default is required. Unknown and duplicate concrete names still
+  fail.
+
+Substitution is lexical in query attributes only: pattern/group `documents`,
+rule `context`, `subject`, and `visit-each`, assert/report `test` and
+`subject`, let `value`, `value-of/@select`, and `name/@path`. Text content is
+never rewritten, whole parameter names match, and a replacement value is not
+scanned again.
+
+## Schema parameters, typed variables, and messages
+
+A top-level `sch:param` declares a schema parameter. Its `@name` is an
+unqualified NCName, unique across the resolved schema and library closure, and
+its required `@value` is a query fragment, not literal text. Defaults are
+evaluated at the primary instance root in lexical declaration order, so a later
+default may reference an earlier parameter, and every root, phase, pattern,
+rule, check, subject, `documents`, and message expression sees the declared
+names. The pinned final grammar defines no schema-parameter `@as`; one is a
+compile error.
+
+`SchematronSchema.validate(..., parameters=...)` is pyxsd's
+implementation-defined way to supply the standard's optional user value. An
+override replaces its declaration's default before any root or later variable
+runs, and is session-local: concurrent validations with different overrides
+never share values. A key must name a declared parameter. A value is a
+primitive, an XDM item, or a `list`/`tuple` sequence of those, passed through
+the host's XDM conversion and the active profile's item-kind check. A mapping,
+set, `None`, or other unsupported Python value raises
+`SchematronEvaluationError` with `stage="parameters"` instead of an ad-hoc
+string conversion.
+
+`sch:let/@as` declares a typed variable under `xslt2` and `xslt3`. The host
+compiles the sequence type once and every validation applies cardinality and
+item-type coercion; a failure is an operational error carrying the declaration
+and instance. A typed element-content variable binds the sequence constructor's
+own result as parentless value items: an element has no document wrapper and
+no parent, so `root($item) is $item` and `empty($item/parent::node())` hold.
+Untyped element content keeps its existing document-wrapper behavior. Typed
+variables are rejected under `xslt` because XSLT 1.0 defines no sequence
+types.
+
+Check `@flag`, `@role`, and `@severity` are literal when they contain no braces
+and are not exactly `$name`. An exact `$name` reference evaluates at the rule
+context, and any other value is an XSLT attribute value template, with escaped
+braces. The same forms apply to `rule/@flag`, `rule/@role`, diagnostic
+`@role`, and property `@role`. Resolved flags split into ordered whitespace
+tokens. The reserved `fatal`, `error`, `warning`, and `info` severities never
+change validity, the failed/report outcome kind, or generic issue severity.
+
+Under `xslt3`, message text supports text value templates with escaped braces,
+multiple expressions, variables, and `current()` at the rule focus. This
+implementation-defined option applies to check, diagnostic, and property
+messages, including text inside `emph`, `span`, `dir`, and foreign markup.
+Under `xslt` and `xslt2` braces remain literal and are never parsed as
+expressions. A dynamic message failure is an operational error with the
+message part's provenance.
+
+## Groups, rules, and visit-each
+
+An ordinary `sch:pattern` uses first-rule-wins: at one candidate node only the
+first matching rule fires. Every `sch:group` is independent and fires every
+matching rule, while an adjacent ordinary pattern still shadows its own later
+rules. An empty group remains active with no fired rules. Groups and patterns
+appear in authored order, and phases select either kind by its `id`.
+
+A 2025 `sch:rule/@visit-each` expression is evaluated exactly once at each
+outer matched rule node. Its items are visited in sequence order: the test,
+subject, messages, diagnostics, and properties of each check evaluate at the
+visited focus, and `current()` is that focus. The fired rule and every outcome
+still keep the outer matched node as `context`; each outcome also keeps its own
+visited item and zero-based ordinal. A visited instance node is the default
+subject and keeps its true path and byte span. An atomic item or a constructed
+temporary-tree node has no subject, path, or invented span, so `primary_subject`
+falls back to the real outer context. An empty visited sequence keeps the fired
+rule and produces no assertion or report outcome; no check is executed.
+
+## Phases and partial validation
+
+`validate(..., phase=...)` selects the active patterns and groups:
+
+- `None` and `#DEFAULT` use `defaultPhase` when declared and otherwise
+  activate every pattern.
+- `#ALL` activates every pattern and group without phase variables or a phase
+  `@from`.
+- `#ANY` scans only phases that declare `@when`, in document order, and stops
+  at the first true condition. A phase without `@when` is not a candidate.
+  When no condition is true, every pattern and group activates with no selected
+  phase; this is the standard all-active fallback, not an empty report.
+- Any other value names a declared phase and ignores that phase's own `@when`.
+  An unknown name raises `SchematronEvaluationError` with `stage="phase"`.
+
+A `@when` condition sees schema parameters and every schema-level root let at
+the original instance root, but no phase, pattern, or rule let. Phase
+variables and the pattern set are chosen only after selection. The report keeps
+the caller's selector in `phase` and the actually selected authored phase in
+`resolved_phase`; `#ANY` never writes a pseudo-selector into SVRL.
+
+A selected named or default phase may bound candidate roots with `@from`. The
+expression is evaluated at the supplied original instance, never at a rule
+focus, and selected nodes are intersected with any supplied validation subtree:
+an inside node is kept, an ancestor of the supplied node becomes that supplied
+node, and an unrelated node is dropped. Roots are deduplicated and visited in
+document order, so overlapping selections fire each node once by identity.
+`@from` bounds candidate traversal only; rules, lets, subjects, and messages
+may still navigate anywhere in the same document. A selected node from another
+document, a namespace node, or an atomic sequence is a typed operational error.
+An empty selection keeps the active-pattern record with an empty root tuple and
+performs no rule work. Subordinate documents admitted by `pattern/@documents`
+are never restricted by `@from`.
+
+The report records the effective roots on the original document's
+`ActivePattern.roots`: `None` when no `@from` applied, an empty tuple for an
+empty selection, and otherwise the deduplicated nodes.
+
+## Reports and validity
+
+The native `SchematronReport` distinguishes the two outcome kinds:
+
+- `failed_assert` means an `sch:assert` test evaluated to false.
+- `successful_report` means an `sch:report` test evaluated to true.
+
+`is_valid` is true exactly when no assertion failed. Successful reports never
+invalidate an instance, and a schema whose fired rules contain only reports
+leaves its documents valid. Flag tokens are retained in order, while `role`,
+`see`, `fpi`, and `icon` strings are retained verbatim. No severity is inferred
+from a flag, and a 2025 `severity` value is metadata only.
+
+{py:meth}`~pyxsd.schematron.SchematronReport.to_validation_report` projects the
+same outcomes to generic issues:
+
+- a failed assertion becomes an error with code `schematron-failed-assert`;
+- a successful report becomes a warning with code
+  `schematron-successful-report`.
+
+The issue location points at the outcome's primary subject, while all subject
+nodes and the native identifiers, flags, messages, diagnostics, and properties
+remain in `details`.
+
+Compilation, evaluation, and limit failures are not assertion failures and
+return no verdict: `SchematronCompileError` for an unusable schema,
+`SchematronEvaluationError` for a failed expression, parameter, or subordinate
+document operation, and `SchematronLimitError` for an exhausted budget. Direct
+resource admission and XML parser-policy failures use the shared resource
+contract instead: a raw-instance policy or parser-limit failure, and a
+compile-time policy denial for the schema or a dependency, raise
+`ResourcePolicyError`, a separate `PyXSDError` branch rather than a
+`SchematronError` subclass. Only a subordinate `document()`, `doc()`, or
+`pattern/@documents` failure is wrapped as `SchematronEvaluationError`. A
+malformed instance is a fatal parse error, not a successful validation report.
+
+## SVRL and JSON
+
+`report.to_svrl()` serializes ISO 2025 SVRL from the native report; no instance
+text is reparsed and no XSLT is run. `report.to_json()` emits deterministic,
+object-explicit JSON, and `to_validation_report()` emits generic issues.
+
+Normal 2025 SVRL contains:
+
+- a root with the schema `@title`, `@schemaVersion`, `@schematronEdition`, and
+  the resolved phase identity;
+- `svrl:active-pattern` for ordinary patterns and `svrl:active-group` for
+  groups, with grammar-defined `@id`, `@name` (the authored title), `@role`,
+  and `@documents` (the lexical documents query source, not the loaded URI);
+- `svrl:fired-rule` with `@id`, `@context`, `@visit-each`, `@role`, `@flag`,
+  and `@document`; `@document` is the outer context's owning instance document,
+  never a visited item or the primary document by default;
+- `svrl:failed-assert` and `svrl:successful-report` with `@test`, `@location`,
+  `@id`, `@role`, `@flag`, `@severity`, and nested `svrl:text`;
+- `svrl:diagnostic-reference` with its 2025 `@role`, and
+  `svrl:property-reference` with `@role` and `@scheme`; diagnostic language
+  stays on the nested text.
+
+Firing identity is a native value. Outcomes pair with their own fired rule by
+`firing_id`, so identifier-less group rules that fire at one node stay
+distinct. The native `firing_id`, rule flag/role, title/role/documents, and
+visited payload are serialized explicitly in JSON; SVRL carries the fields its
+grammar defines. JSON also states each outcome's pattern ordinal, document URI,
+context path, subjects with available byte spans, visited item with
+`{ordinal, path, document_uri, span, instance_node, value}`, diagnostics,
+properties, flags, and severity.
+
+Local file URIs need one normalization. XSD 1.0 `anyURI` rejects the common
+`file:///path` form because its authority is empty, so SVRL `@document` uses
+`file:` plus the already-percent-encoded path with only that empty authority
+removed (`file:/tmp/a%20b.xml`). A space stays `%20` and is never doubled to
+`%2520`; a malformed file URI is omitted rather than rewritten into another
+identity. The native model and JSON retain the exact `Path.as_uri()` value.
+Non-file references are returned unchanged when legal.
+
+Standard SVRL has deliberate representational limits: it emits only the
+`primary_subject` as `@location` and carries no source spans; it omits
+`#ANY`, `#ALL`, and `#DEFAULT` pseudo-selectors instead of inventing a phase
+name; a constructed or foreign visited item contributes no invented path; and
+a normal report with no active pattern or group has no grammar-valid normal
+form, so `to_svrl()` raises `SchematronSerializationError` rather than emitting
+invalid or invented error XML. JSON and the native report still represent that
+valid empty active set.
+
+`schematron_error_to_svrl(error)` is the explicit path for a caught native
+error. It emits one root-level `svrl:error` with required `@document` and
+`@location` taken from the error's typed fields (compile occurrence, instance
+location, or genuinely unknown empty values), optional `@code`, and the
+escaped rendered message as character content. Normal validation still raises;
+only this explicit call returns XML, and no error is converted into a report or
+a verdict. Errors are root-level only: the 2025 grammar also admits `error`
+inside an active set, but this API receives one error object and no active-set
+metadata, so it does not fabricate that position. A non-`SchematronError`
+argument raises `TypeError`.
+
+Serialization rejects a malformed native report or rich text that cannot be
+represented losslessly with `SchematronSerializationError`. Neither SVRL nor
+JSON contains a generator marker or library marker.
+
+## Query bindings and language profiles
+
+The effective binding is the authored `queryBinding`, unless
+`compile(..., query_binding=...)` overrides it. Binding names are matched
+case-insensitively. There is no fallback from one language to another.
+
+| Binding | Selected profile |
+| --- | --- |
+| `xslt` (default) | XSLT 1.0 and XPath 1.0 |
+| `xslt2` | XSLT 2.0 and XPath 2.0 |
+| `xslt3` | XSLT 3.0 and XPath 3.1 |
+
+The bindings `xpath`, `xpath2`, `xpath3`, `xquery`, `xquery3`, `xquery30`,
+`xquery31`, `stx`, and `exslt` are recognized and rejected with
+`SchematronCompileError`. Any other name, including a future QT4-era
+XQuery/XPath 4.0 name, is rejected as unknown. XQuery, XPath-only bindings, and
+schema-aware XPath bindings are not implemented. No unknown token is guessed or
+mapped to a supported profile.
+
+Top-level `xsl:*` declarations are compiled into the native host, where
+supported XSLT keys, functions, global variables, parameters, decimal formats,
+accumulators, imported schemas, templates, and declaration composition behave
+as they do in a stylesheet; unsupported declarations fail with their schema
+occurrence.
 
 ## Resources
 
@@ -230,129 +566,39 @@ succeeds, and the next unit raises `SchematronLimitError` with `stage`,
 report. `None` leaves that budget unlimited.
 
 One immutable `SchematronSchema` may be shared. Every validation opens its own
-expression session, variable scope, key indexes, document registry, and budget,
-so concurrent validations of distinct documents are supported. A fresh session
-per call also means a schema can be reused after a failed validation.
+expression session, variable scope, key indexes, document registry, parameters,
+and budget, so concurrent validations of distinct documents are supported.
+A fresh session per call also means a schema can be reused after a failed
+validation.
 
-## Query bindings and language profile
+## Deliberate scope limits
 
-The effective binding is the authored `queryBinding`, unless
-`compile(..., query_binding=...)` overrides it. Binding names are matched
-case-insensitively. There is no fallback from one language to another.
+- **No XQuery or QT4 claim.** Only the XSLT 1.0/2.0/3.0 query-binding profiles
+  are implemented. XQuery, XPath-only, STX, and EXSLT bindings are typed
+  compile errors; a QT4-era name is an unknown-binding compile error.
+- **No official 2025 certification.** The executed matrix above records
+  implemented behavior. The pinned SchXslt corpus is a separate 2016-compatible
+  regression corpus, not an official 2025 conformance suite, and passing it
+  establishes no ISO certification.
+- **No embedded, CLI, or MCP claim.** Embedded Schematron in XSD `appinfo` or
+  RELAX NG annotations, CLI commands, and MCP tools are outside this
+  standalone API.
+- **Abstract identifier scope.** Pattern-local abstract rule identifiers are a
+  project lexical scope that may shadow container definitions; concrete rule
+  and pattern identifiers join the global XML-ID registry. See the composition
+  section for the exact rule.
+- **Same-kind `is-a`.** Cross-kind pattern/group instantiation is rejected
+  rather than guessed, for reference-implementation parity and because the
+  grammar leaves the result ambiguous.
+- **Root-level errors only.** `schematron_error_to_svrl` cannot place an error
+  inside an active set because the API has no active-set metadata for a caught
+  error.
+- **Standard SVRL limits.** SVRL carries only the primary subject location, no
+  source spans, no pseudo-phase selector, and no normal zero-active-set form;
+  native and JSON reports retain the narrower details.
+- **Text value templates are `xslt3`-only.** Under `xslt` and `xslt2`, message
+  braces are literal; this implementation-defined option is not silently
+  enabled for other profiles.
 
-| Binding | Selected profile |
-| --- | --- |
-| `xslt` (default) | XSLT 1.0 and XPath 1.0 |
-| `xslt2` | XSLT 2.0 and XPath 2.0 |
-| `xslt3` | XSLT 3.0 and XPath 3.1 |
-
-The bindings `xpath`, `xpath2`, `xpath3`, `xquery`, `xquery3`, `xquery30`,
-`xquery31`, `stx`, and `exslt` are recognized and rejected with
-`SchematronCompileError`. Unknown names are rejected as unknown. XQuery is not
-implemented, and no XPath-only or schema-aware XPath binding is accepted.
-Top-level `xsl:*` declarations are compiled into the native host, where
-supported XSLT keys, functions, global variables, and decimal formats behave
-as they do in a stylesheet; unsupported declarations fail with their schema
-occurrence.
-
-The core implements the 2016-compatible standalone vocabulary, including
-`sch:include`, internal and external `sch:extends`, abstract patterns with
-`sch:param` values, abstract rules, phases, schema/pattern/rule variables,
-diagnostics, properties, `pattern/@documents`, and messages with `value-of`,
-`name`, `emph`, `span`, `dir`, and literal foreign markup. Comments and
-processing instructions in compiled message content cannot be represented in
-the native message model, so they are rejected with a compile error at their
-containing message element rather than silently dropped.
-
-## 2025 typed values, parameters, and templates
-
-`sch:let/@as` declares a typed variable under the `xslt2` and `xslt3`
-bindings. The host compiles the sequence type once and every validation
-coerces the evaluated value with it, including cardinality and item type; a
-failure is an operational error carrying the declaration and instance. A
-typed element-content variable binds the sequence constructor's own result,
-without the implicit document wrapper an untyped content variable has.
-Typed variables are rejected under `xslt` because XSLT 1.0 defines no
-sequence types.
-
-A top-level `sch:param` declares a schema parameter. Its `@name` is an
-unqualified NCName, unique across the resolved schema and library closure, and
-its required `@value` is a query fragment evaluated at the primary instance
-root. Defaults evaluate in lexical declaration order, so a later default may
-reference an earlier parameter, and every root, phase, pattern, rule, check,
-subject, `documents`, and message expression sees the declared names. The
-pinned final grammar defines no schema-parameter `@as`, so one is a compile
-error.
-
-`SchematronSchema.validate(..., parameters=...)` is pyxsd's
-implementation-defined way to supply the standard's optional user value. An
-override replaces its declaration's default before any root or later variable
-runs, and is session-local: concurrent validations with different overrides
-never share values. A key must name a declared parameter. A value is a
-primitive, XDM item, or sequence passed through the host's XDM conversion and
-the active profile's item-kind check; a `dict`, set, `None`, or other
-unsupported Python value raises `SchematronEvaluationError` with
-`stage="parameters"` instead of an ad-hoc string conversion.
-
-Check `@flag`, `@role`, and `@severity` are literal when they contain no braces
-and are not exactly `$name`. An exact `$name` reference evaluates at the rule
-context, and any other value is an XSLT attribute value template, with
-escaped braces. Resolved flags split into ordered whitespace tokens. The
-reserved `fatal`, `error`, `warning`, and `info` severities never change
-validity, the failed/report outcome kind, or generic issue severity.
-
-Under `xslt3`, message text supports text value templates with escaped braces,
-multiple expressions, variables, and `current()` at the rule focus. This
-implementation-defined option applies to check, diagnostic, and property
-messages, including text inside `emph`, `span`, `dir`, and foreign markup.
-Under `xslt` and `xslt2` braces remain literal and are never parsed as
-expressions. A dynamic message failure is an operational error with the
-message part's provenance.
-
-## SVRL and JSON
-
-`report.to_svrl()` serializes ISO SVRL from the native report; no instance text
-is reparsed and no XSLT is run. `report.to_json()` emits deterministic,
-object-explicit JSON, and `to_validation_report()` emits generic issues. The
-JSON and generic payloads both preserve every subject's path and available byte
-span, and record the caller's `phase` selector unchanged.
-
-Each active pattern is paired with its own fired rules and outcomes through
-the pattern's position in the compiled schema, carried as `pattern_ordinal`,
-never through its optional `id`: identifier-less patterns on one document stay
-distinct and no identifier is invented for them. JSON and generic output, like
-SVRL, preserve the outcome kind, identifiers, flags, message parts,
-diagnostics, properties, document identity, and that ordinal. SVRL and JSON
-output contain no generator marker or library marker. Standard SVRL has a
-narrower standard representation: it emits only the `primary_subject` as
-`@location` and carries no source spans. It also omits `#ALL` and `#DEFAULT`
-selector tokens rather than preserving the caller's selector. A diagnostic
-`role` stays in the native model and JSON but is omitted from
-`svrl:diagnostic-reference`, while diagnostic language moves to the nested
-`svrl:text`.
-
-Serialization rejects a malformed native report or rich text that cannot be
-represented losslessly with `SchematronSerializationError`.
-
-## Scope boundaries
-
-This page documents the standalone core checkpoint. Embedded Schematron in
-XSD `appinfo` or RELAX NG annotations, CLI commands, and MCP tools are not
-claimed here. Full ISO/IEC 19757-3:2025 completion is a follow-on phase; this
-core accepts `schematronEdition="2025"` as an edition value. Typed
-`sch:let/@as` variables, schema-level `sch:param` parameters with
-`validate(..., parameters=...)` overrides, dynamic `flag`/`role`/`severity`
-metadata, and `xslt3` message text value templates are implemented. The core
-still rejects the 2025 constructs it does not implement:
-
-- `sch:group` and `sch:rules` containers;
-- dynamic `sch:phase/@when` and partial `sch:phase/@from`;
-- `sch:rule/@visit-each`;
-- the 2025 `sch:library` root as a standalone validation schema (a library
-  remains admissible as a definition source for includes and external
-  extends).
-
-Those constructs raise `SchematronCompileError` with their source occurrence.
-The later 2025 phase will extend this page rather than treating the core as
-complete. See {doc}`supported` for the feature matrix and {doc}`validation`
+See {doc}`supported` for the repository-wide feature summary and {doc}`validation`
 for the shared generic issue model.

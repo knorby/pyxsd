@@ -250,7 +250,7 @@ def compile(
     xml_limits: XmlLimits | None = None,
     limits: SchematronCompileLimits | None = None,
 ) -> SchematronSchema:
-    """Compile one Schematron schema; shorthand for :meth:`SchematronSchema.compile`.
+    """Compile one Schematron schema; shorthand for ``SchematronSchema.compile``.
 
     Every argument has the same meaning as on the class method. The result is
     immutable and may serve concurrent validations of distinct documents.

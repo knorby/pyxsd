@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 PAGE = DOCS / "schematron.md"
+REGISTRY = ROOT / "tests" / "schematron" / "dispositions-2025.toml"
 DOC_REF = re.compile(r"\{doc\}`([^`]+)`")
 
 QUERY_BINDINGS = ("xslt", "xslt2", "xslt3")
@@ -31,7 +33,7 @@ UNSUPPORTED_BINDINGS = (
     "stx",
     "exslt",
 )
-UNSUPPORTED_2025 = (
+SUPPORTED_2025 = (
     "sch:group",
     "sch:rules",
     "sch:phase/@when",
@@ -90,14 +92,14 @@ def test_page_is_indexed_and_support_matrix_names_it() -> None:
     supported = " ".join((DOCS / "supported.md").read_text(encoding="utf-8").split())
     assert "## Schematron" in supported
     for phrase in (
-        "standalone ISO Schematron",
+        "standalone ISO/IEC 19757-3:2025 Schematron",
         "`xslt` (default",
         "`xslt2`",
         "`xslt3`",
         "SVRL",
         "JSON",
         "local-only",
-        "embedded",
+        "Embedded Schematron",
         "CLI",
         "MCP",
     ):
@@ -168,13 +170,13 @@ def test_resource_failure_taxonomy_is_explicit() -> None:
 
 def test_serializer_guarantees_distinguish_json_generic_from_svrl() -> None:
     flat = " ".join(page_text().split())
-    assert "JSON and generic payloads both preserve every subject's path" in flat
-    assert "available byte span" in flat
-    assert "record the caller's `phase` selector unchanged" in flat
+    assert "JSON and generic payloads both preserve every subject's path" not in flat
+    assert "JSON also states each outcome's pattern ordinal" in flat
+    assert "available byte spans" in flat
+    assert "The report keeps the caller's selector in `phase`" in flat
     assert "emits only the `primary_subject` as `@location`" in flat
     assert "carries no source spans" in flat
-    assert "omits `#ALL` and `#DEFAULT` selector tokens" in flat
-    assert "rather than preserving the caller's selector" in flat
+    assert "omits `#ANY`, `#ALL`, and `#DEFAULT` pseudo-selectors" in flat
 
 
 def test_query_bindings_are_exact_and_unsupported_names_are_listed() -> None:
@@ -196,14 +198,18 @@ def test_query_bindings_are_exact_and_unsupported_names_are_listed() -> None:
 def test_2025_constructs_and_non_core_scope_are_explicit() -> None:
     text = page_text()
     flat = " ".join(text.split())
-    for feature in UNSUPPORTED_2025:
+    for feature in SUPPORTED_2025:
         assert feature in text, feature
+    assert "supported" in text
+    assert "standalone `sch:library`" in flat
     assert "embedded" in flat.lower()
     assert "CLI" in text
     assert "MCP" in text
-    assert "not claim" in flat.lower() or "not claimed" in flat.lower()
-    assert "full 2025 conformance" not in flat.lower()
-    assert "2025 completion" in flat.lower() or "follow-on" in flat.lower()
+    assert "not an ISO certification" in flat
+    assert "not a 2025 conformance certification" in flat
+    assert "2016-compatible" in flat
+    assert "XQuery" in text
+    assert "QT4" in text
 
 
 def test_page_documents_2025_typed_values_parameters_and_templates() -> None:
@@ -218,8 +224,44 @@ def test_page_documents_2025_typed_values_parameters_and_templates() -> None:
         "role",
         "severity",
         "escaped braces",
+        "parentless value items",
+        "required",
+        "default",
+        "visit-each",
+        "resolved_phase",
+        "firing_id",
+        "file:/tmp/a%20b.xml",
     ):
         assert phrase in flat, phrase
+
+
+def test_public_support_matrix_matches_the_executed_registry() -> None:
+    text = page_text()
+    block = text.split("<!-- support-matrix:start -->", 1)[1].split(
+        "<!-- support-matrix:end -->", 1
+    )[0]
+    documented = {}
+    for line in block.splitlines():
+        if not line.startswith("| `"):
+            continue
+        identifier, capability, status = [cell.strip() for cell in line.strip("|").split("|")]
+        assert identifier.startswith("`") and identifier.endswith("`")
+        assert capability
+        assert status in {"supported", "rejected"}
+        documented[identifier.strip("`")] = status
+
+    data = tomllib.loads(REGISTRY.read_text(encoding="utf-8"))
+    expected = {row["id"]: row["status"] for row in data["features"]}
+    assert documented == expected
+
+
+def test_api_reference_links_the_schematron_surface() -> None:
+    api = (DOCS / "api.md").read_text(encoding="utf-8")
+    assert "## Schematron" in api
+    assert "schematron_error_to_svrl" in api
+    assert "SchematronSchema" in api
+    assert "2025" in api
+    assert "{doc}`schematron`" in api
 
 
 def test_page_has_no_xslt_replacement_or_library_marker_framing() -> None:

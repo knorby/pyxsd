@@ -4,10 +4,11 @@ pyxsd is an XSD 1.1 processor with an optional XSD 1.0 mode
 (`Schema.compile(xsd, xsd_version="1.0")` / `--xsd-version 1.0`; see
 {doc}`binding` and the version section below). It also includes a native
 RELAX NG 1.0 processor through `pyxsd.relaxng`; {doc}`relax-ng` is its
-capability reference. A standalone native ISO Schematron core is available
-through `pyxsd.schematron`; {doc}`schematron` is its capability reference. This
-page summarizes XSD coverage, the RELAX NG profile boundaries, and the
-Schematron core scope, and what is deliberately not supported.
+capability reference. A standalone native ISO/IEC 19757-3:2025 Schematron processor for the XSLT
+1.0/2.0/3.0 query-binding profiles is available through `pyxsd.schematron`;
+{doc}`schematron` is its capability reference. This page summarizes XSD
+coverage, the RELAX NG profile boundaries, and the Schematron scope, and what
+is deliberately not supported.
 
 The W3C XML Schema Test Suite (XSTS) measures agreement on catalogued schema
 and instance validity verdicts, not complete feature coverage or certification.
@@ -32,12 +33,14 @@ identity-constraint, or default semantics.
 
 ## Schematron
 
-The standalone ISO Schematron core reads XML `sch:schema` roots and
-validates instances without generating an XSLT validation stylesheet.
-{doc}`schematron` documents the public API, report model, serializers, phases,
-resources, limits, and concurrency rules. This matrix records the executed core
-checkpoint; embedded Schematron and full ISO/IEC 19757-3:2025 completion remain
-follow-on work.
+`pyxsd.schematron` is a native processor for standalone ISO/IEC
+19757-3:2025 Schematron schemas using the XSLT 1.0, 2.0, and 3.0
+query-binding profiles. {doc}`schematron` documents the public API, report
+model, serializers, phases, resources, limits, and concurrency rules. Its
+[2025 support matrix](schematron.md#2025-support-matrix) is
+executed: every supported row runs a schema, document, native report, SVRL,
+and JSON case, and every rejected row names an exact typed compile error. The
+registry is `tests/schematron/dispositions-2025.toml`.
 
 ```{list-table}
 :header-rows: 1
@@ -47,19 +50,25 @@ follow-on work.
   - Detail
 * - Compile and validate
   - supported
-  - Path, bytes, or stream schema sources; `sch:include`, internal and external `sch:extends`, abstract patterns with `sch:param` values, abstract rules, phases, variables, diagnostics, properties, and `pattern/@documents`.
-* - Query bindings
+  - Path, bytes, or stream schema sources; `sch:include`, internal and external `sch:extends`, `sch:library` sources, abstract patterns and groups with required/default `sch:param` values, `sch:rules` containers, phases, variables, diagnostics, properties, `pattern/@documents`, and `sch:param` schema parameters.
+* - XSLT query profiles
   - `xslt` (default), `xslt2`, `xslt3`
-  - Select XSLT/XPath 1.0, 2.0, and 3.0/3.1 profiles. `xpath`, `xpath2`, `xpath3`, `xquery`, `xquery3`, `xquery30`, `xquery31`, `stx`, and `exslt` are rejected; unknown names are rejected. No XQuery and no XPath-only or schema-aware XPath binding.
+  - Select XSLT/XPath 1.0, 2.0, and 3.0/3.1 profiles. `xpath`, `xpath2`, `xpath3`, `xquery`, `xquery3`, `xquery30`, `xquery31`, `stx`, and `exslt` are recognized and rejected. Unknown names, including QT4-era names, are rejected as unknown. No XQuery and no XPath-only or schema-aware XPath binding.
+* - 2025 constructs
+  - supported
+  - Typed `sch:let/@as` (xslt2/xslt3), schema-level `sch:param` defaults with `validate(..., parameters=...)` overrides and typed conversion, dynamic check/rule/diagnostic/property metadata, `xslt3` text value templates, independent `sch:group` rule sets, `sch:rule/@visit-each`, dynamic `sch:phase/@when` with `#ANY`, partial `sch:phase/@from`, and top-level/internal library composition. A standalone `sch:library` validation root is rejected; a library as an include/extends source is supported.
 * - Inputs
   - raw, XDM, captured document
   - Raw paths, bytes, and streams; XDM documents and subtrees unchanged; a common `Document` through its coherent `to_xdm()` tree only when captured with `capture_xdm=True`.
 * - Reports
-  - native, SVRL, JSON, generic
-  - `SchematronReport` with `failed_assert` and `successful_report` outcomes; ISO SVRL and deterministic JSON contain no generator or library marker; generic issues use `schematron-failed-assert` and `schematron-successful-report`.
+  - native, 2025 SVRL, JSON, generic
+  - `SchematronReport` with `failed_assert` and `successful_report` outcomes; ISO 2025 SVRL and deterministic JSON contain no generator or library marker; generic issues use `schematron-failed-assert` and `schematron-successful-report`.
 * - Validity
   - assertion-based
   - A successful report never invalidates an instance. Compilation, dynamic, resource, and limit failures raise typed errors and return no verdict.
+* - Explicit errors
+  - root-level SVRL
+  - `schematron_error_to_svrl` serializes one caught native error as a grammar-valid root-level `svrl:error`; normal validation still raises and errors never become reports.
 * - Resources
   - local-only by default
   - Compilation and validation accept independent `resource_policy` values. A compile policy is never reused for validation, and a remote read needs an explicit remote-capable policy such as `RemoteResourcePolicy`.
@@ -68,16 +77,16 @@ follow-on work.
   - `SchematronCompileLimits` bounds resources, expanded elements, and expressions; `SchematronValidationLimits` bounds retained outcomes and shared execution work. Exhaustion raises and never returns a partial report.
 * - Concurrency
   - distinct documents
-  - One immutable compiled schema opens a fresh expression session, variables, key indexes, document registry, and budget for every validation.
-* - 2025 constructs
-  - partial
-  - Supported: typed `sch:let/@as` (xslt2/xslt3), schema-level `sch:param` defaults with `validate(..., parameters=...)` overrides, dynamic check `severity`/`flag`/`role`, and xslt3 message text value templates. Still rejected: `sch:group`, `sch:rules`, `sch:phase/@when`, `sch:phase/@from`, `sch:rule/@visit-each`, and a standalone `sch:library` validation root (a library as a definition source is supported).
+  - One immutable compiled schema opens a fresh expression session, variables, key indexes, document registry, parameters, and budget for every validation.
 * - Embedded Schematron
   - unsupported
-  - XSD `appinfo` and RELAX NG annotation adapters are not part of this checkpoint.
+  - XSD `appinfo` and RELAX NG annotation adapters are not part of this standalone core.
 * - CLI and MCP
   - unsupported
   - No Schematron CLI command or MCP tool is claimed by this core.
+* - Certification
+  - not claimed
+  - The executed matrix and the separate pinned SchXslt regression corpus establish implemented behavior, not ISO/IEC 19757-3:2025 certification.
 ```
 
 ```{include} generated/xsts-headline.md

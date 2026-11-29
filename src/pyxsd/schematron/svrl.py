@@ -20,12 +20,13 @@ the loaded instance URI).  A fired rule carries its real outer context
 document location in ``@document``, its compiled ``@visit-each`` expression
 text, and its resolved rule flag/role.  XSD 1.0 rejects the common
 ``file:///path`` anyURI form because its authority is empty, so a local file
-URI is represented by its percent-encoded absolute path there; the native
-model and JSON keep the exact URI.  A failed assertion or successful report
-carries its dynamic severity, its token-list flags, and its rich text.  The
-root carries the schema's ``schematronEdition`` and the resolved phase
-identity; the caller's ``#ANY``/``#ALL``/``#DEFAULT`` selector is never
-serialized as a phase name.
+URI is represented by the same already-percent-encoded path with only that
+empty authority removed (``file:/path``); the native model and JSON keep the
+exact URI, and a malformed file URI is omitted rather than renamed.  A failed
+assertion or successful report carries its dynamic severity, its token-list
+flags, and its rich text.  The root carries the schema's
+``schematronEdition`` and the resolved phase identity; the caller's
+``#ANY``/``#ALL``/``#DEFAULT`` selector is never serialized as a phase name.
 
 SVRL uses a fixed ``svrl`` prefix unless a schema namespace already claims it.
 Element and attribute names in location paths use Clark notation, while foreign
