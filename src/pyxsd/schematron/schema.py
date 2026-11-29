@@ -149,10 +149,12 @@ class SchematronSchema:
 
         ``instance`` is a raw local path, bytes-like object, or readable
         stream, an XDM document or subtree, or a captured common ``Document``.
-        Raw input is parsed once under ``xml_policy``/``xml_limits`` (or the
-        supplied ``resource_policy``); XDM input passes through unchanged; a
-        common document contributes its coherent ``to_xdm()`` tree and is
-        never reparsed. Parser options are rejected for already-parsed input.
+        Raw input is read once and those admitted bytes are parsed separately
+        by the source index and the XDM builder, plus the supplied policy's
+        parser when one is present; every view describes the same revision.
+        XDM input passes through unchanged; a common document contributes its
+        coherent ``to_xdm()`` tree and is never reparsed. Parser options are
+        rejected for already-parsed input.
 
         ``phase`` selects the active patterns. ``None`` and ``#DEFAULT`` use
         the schema's ``defaultPhase`` when declared and otherwise activate

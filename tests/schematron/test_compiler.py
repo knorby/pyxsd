@@ -1264,7 +1264,6 @@ def test_message_value_of_name_and_markup_are_compiled() -> None:
           <s:assert test="true()">A <s:value-of select="@id"/> <s:name path="@name"/>
             <s:emph>E</s:emph><s:dir value="rtl">D</s:dir>
             <s:span class="c">S</s:span><e:b>B</e:b>
-            <!-- ignored -->
           </s:assert>
         </s:rule>
       </s:pattern>
@@ -1310,6 +1309,45 @@ def test_foreign_markup_is_copied_literally() -> None:
     assert isinstance(nested, CompiledMarkup)
     assert nested.name == f"{{{NS}}}value-of"
     assert nested.attributes == (("select", "'v'"),)
+
+
+@pytest.mark.parametrize(
+    ("misc", "label"),
+    [
+        ("<!--comment-->", "comment"),
+        ("<?pi data?>", "processing instruction"),
+    ],
+)
+def test_message_comments_and_processing_instructions_are_rejected(misc: str, label: str) -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        f"text {misc}"
+        "</s:assert></s:rule></s:pattern>"
+    )
+    source = _expand(body)
+    check = _element(source.root, ASSERT_NAME)
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(source)
+
+    assert label in str(info.value)
+    assert info.value.location == check.origin
+
+
+def test_foreign_literal_message_comments_are_rejected_with_origin() -> None:
+    body = (
+        '<s:pattern><s:rule context="/"><s:assert test="true()">'
+        "<e:b><!--comment--></e:b>"
+        "</s:assert></s:rule></s:pattern>"
+    )
+    source = _expand(body)
+    markup = _element(source.root, "{urn:example}b")
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(source)
+
+    assert "comment" in str(info.value)
+    assert info.value.location == markup.origin
 
 
 @pytest.mark.parametrize(

@@ -862,7 +862,10 @@ class _Compiler:
 
         A ``literal`` subtree is foreign markup: it and its descendants are
         copied as markup, so a same-named element inside it is never treated
-        as a compiled ``value-of`` or ``name``.
+        as a compiled ``value-of`` or ``name``.  The native message model has
+        no comment or processing-instruction part, so a literal comment or
+        processing instruction is rejected at its containing message element
+        instead of being dropped.
         """
         wrappers = {id(child.element): child for child in wrapper.children}
         parts: list[CompiledMessagePart] = []
@@ -870,8 +873,18 @@ class _Compiler:
             if node.kind is NodeKind.TEXT:
                 parts.append(CompiledText(node.string_value))
                 continue
-            if node.kind is not NodeKind.ELEMENT:
-                continue
+            if node.kind is NodeKind.COMMENT:
+                _fail(
+                    "a comment in Schematron message content cannot be preserved; "
+                    "remove it or move it outside the message",
+                    wrapper,
+                )
+            if node.kind is NodeKind.PROCESSING_INSTRUCTION:
+                _fail(
+                    "a processing instruction in Schematron message content cannot be "
+                    "preserved; remove it or move it outside the message",
+                    wrapper,
+                )
             child = wrappers[id(node)]
             if literal or child.element.namespace_uri != SCHEMATRON_NS:
                 parts.append(

@@ -541,14 +541,16 @@ def _split_reference(href: str) -> tuple[str, str]:
 
 
 def _resolve_href(location: str, base: str) -> str:
-    """Resolve one authored href to the canonical identity of its resource.
+    """Resolve one authored href against the base URI of its resource.
 
-    An effective XDM base URI is normally a ``file`` or remote URI, where RFC
-    3986 joining gives directory semantics for a trailing slash.  A canonical
-    local path is resolved with the shared reference helper, which keeps a
-    relative reference relative to the containing document.  A remote result
-    is retained as a URI so the policy, or the local-only denial, decides
-    whether it may be read.
+    The result is a resolved reference, not yet a policy-canonical identity:
+    the resource policy, when present, decides that identity when it reads the
+    reference.  An effective XDM base URI is normally a ``file`` or remote URI,
+    where RFC 3986 joining gives directory semantics for a trailing slash.  A
+    canonical local path is resolved with the shared reference helper, which
+    keeps a relative reference relative to the containing document.  A remote
+    result is retained as a URI so the policy, or the local-only denial,
+    decides whether it may be read.
     """
     parts = urlsplit(base)
     if parts.scheme == "file" and not parts.netloc and not parts.query and not parts.fragment:
