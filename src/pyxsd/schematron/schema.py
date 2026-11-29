@@ -201,9 +201,13 @@ class SchematronSchema:
 
         ``phase`` selects the active patterns. ``None`` and ``#DEFAULT`` use
         the schema's ``defaultPhase`` when declared and otherwise activate
-        every pattern; ``#ALL`` activates every pattern; any other value names
-        a declared phase. An unknown name raises
-        :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
+        every pattern; ``#ALL`` activates every pattern without phase variables
+        or a phase ``@from``; ``#ANY`` evaluates each 2025 ``phase/@when`` in
+        document order and selects the first true phase, or activates nothing
+        when none match; any other value names a declared phase and ignores
+        that phase's ``@when``. A selected named or default phase may bound its
+        candidate roots with ``@from`` per validated document. An unknown name
+        raises :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
         ``stage="phase"``.
 
         ``parameters`` supplies values for the compiled schema's top-level

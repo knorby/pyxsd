@@ -416,10 +416,6 @@ class _Compiler:
             _fail("a phase requires a non-empty id", wrapper)
         _require_ncname(identifier, wrapper, "phase id")
         self._validate_id(wrapper, definition=True)
-        if wrapper.attribute("when") is not None:
-            _unsupported("sch:phase/@when dynamic phases", wrapper)
-        if wrapper.attribute("from") is not None:
-            _unsupported("sch:phase/@from dynamic phases", wrapper)
         active: list[str] = []
         for child in wrapper.children:
             if child.element.namespace_uri != SCHEMATRON_NS:
@@ -951,15 +947,29 @@ class _Compiler:
         }
 
     def _compile_phase(self, wrapper: SourceElement, schema_names: set[str]) -> CompiledPhase:
-        """Compile one phase's lexical variables and active pattern table."""
+        """Compile one phase's conditions, lexical variables, and active table.
+
+        ``@when`` and ``@from`` see the schema parameters and the root
+        variables declared before this phase, exactly as a phase condition is
+        evaluated under the existing global scope.  Phase, pattern, and rule
+        variables are not visible: the phase's own lets are compiled after its
+        conditions, and no pattern has been compiled for this phase's scope.
+        """
         identifier = cast(str, wrapper.attribute("id"))
+        visible = frozenset(schema_names)
+        when = None
+        if wrapper.attribute("when") is not None:
+            when = self._expression(wrapper, "when", visible, f"phase {identifier!r} when")
+        from_ = None
+        if wrapper.attribute("from") is not None:
+            from_ = self._expression(wrapper, "from", visible, f"phase {identifier!r} from")
         lets: list[CompiledLet] = []
-        visible = set(schema_names)
+        phase_names = set(visible)
         for child in wrapper.children:
             if child.element.namespace_uri == SCHEMATRON_NS and _name(child) == LET_NAME:
-                compiled = self._compile_let(child, frozenset(visible))
+                compiled = self._compile_let(child, frozenset(phase_names))
                 lets.append(compiled)
-                visible.add(compiled.name)
+                phase_names.add(compiled.name)
         active = set(self._active[identifier])
         patterns = tuple(pattern_id for pattern_id in self._pattern_order if pattern_id in active)
         return CompiledPhase(
@@ -967,6 +977,8 @@ class _Compiler:
             patterns=patterns,
             lets=tuple(lets),
             origin=wrapper.origin,
+            when=when,
+            from_=from_,
         )
 
     def _compile_pattern(
@@ -1290,12 +1302,3 @@ def _require_ncname(value: str, wrapper: SourceElement, label: str) -> None:
 def _fail(message: str, wrapper: SourceElement) -> NoReturn:
     """Raise a compile error carrying the wrapper's source occurrence."""
     raise SchematronCompileError(message, location=wrapper.origin)
-
-
-def _unsupported(feature: str, wrapper: SourceElement) -> NoReturn:
-    """Reject one feature this 2016-compatible core does not implement."""
-    raise SchematronCompileError(
-        f"{feature} is an ISO/IEC 19757-3:2025 feature; this compiler core "
-        "implements the 2016-compatible language and rejects it explicitly",
-        location=wrapper.origin,
-    )

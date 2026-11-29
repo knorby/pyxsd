@@ -33,6 +33,7 @@ from pyxsd.schematron import (
 from pyxsd.schematron import (
     compile as compile_schematron,
 )
+from pyxsd.schematron.model import node_location_path
 from pyxsd.xdm.errors import XdmInputError
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
 from pyxsd.xml_policy import XmlLimits
@@ -304,6 +305,27 @@ def test_unknown_phase_is_a_typed_selection_error() -> None:
     assert e.value.stage == "phase"
     assert e.value.code is None
     assert e.value.cause is None
+
+
+def test_any_phase_is_accepted_by_the_public_facade() -> None:
+    schema = compile_schematron(
+        f"""<schema xmlns="{NS}" defaultPhase="fallback">
+  <phase id="fallback" when="false()"><active pattern="p1"/></phase>
+  <phase id="dynamic" when="/*/@mode = 'on'" from="/root/a"><active pattern="p2"/></phase>
+  <pattern id="p1"><rule context="/root"><assert id="a1" test="false()"/></rule></pattern>
+  <pattern id="p2"><rule context="b"><report id="a2" test="true()"/></rule></pattern>
+</schema>""".encode()
+    )
+
+    selected = schema.validate(b'<root mode="on"><a><b/></a></root>', phase="#ANY")
+    empty = schema.validate(b'<root mode="off"><a><b/></a></root>', phase="#ANY")
+
+    assert [outcome.check_id for outcome in selected.outcomes] == ["a2"]
+    assert selected.phase == "#ANY"
+    assert selected.active_patterns[0].roots is not None
+    assert node_location_path(selected.active_patterns[0].roots[0]) == "/root[1]/a[1]"
+    assert empty.outcomes == ()
+    assert empty.active_patterns == ()
 
 
 def test_raw_instance_uses_an_explicit_resource_policy(tmp_path: Path) -> None:

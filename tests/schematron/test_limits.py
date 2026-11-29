@@ -400,3 +400,113 @@ def test_visit_each_outcomes_are_charged_to_max_outcomes(
     else:
         report = schema.validate(instance, limits=limits)
         assert len(report.outcomes) == 2
+
+
+PHASE_WHEN_SCHEMA = (
+    f"""<schema xmlns="{NS}">
+  <phase id="never" when="false()"><active pattern="p"/></phase>
+  <phase id="also-never" when="false()"><active pattern="q"/></phase>
+  <pattern id="p"><rule context="/root"><report id="r" test="true()"/></rule></pattern>
+  <pattern id="q"><rule context="/root"><report id="qr" test="true()"/></rule></pattern>
+</schema>"""
+).encode()
+
+PHASE_FROM_SCHEMA = (
+    f"""<schema xmlns="{NS}">
+  <phase id="ph" from="/root"><active pattern="p"/></phase>
+  <pattern id="p"><rule context="b"><report id="r" test="true()"/></rule></pattern>
+</schema>"""
+).encode()
+
+PHASE_GROUP_SCHEMA = (
+    f"""<schema xmlns="{NS}">
+  <phase id="ph" from="/root/a"><active pattern="g"/></phase>
+  <group id="g">
+    <rule context="b"><report id="r1" test="true()"/></rule>
+    <rule context="b"><report id="r2" test="true()"/></rule>
+  </group>
+</schema>"""
+).encode()
+
+
+def test_phase_when_is_charged_to_max_steps() -> None:
+    schema = compile_schematron(PHASE_WHEN_SCHEMA)
+
+    with pytest.raises(SchematronLimitError) as caught:
+        schema.validate(
+            b"<root/>",
+            phase="#ANY",
+            limits=SchematronValidationLimits(execution=ExecutionLimits(max_steps=1)),
+        )
+
+    assert (caught.value.stage, caught.value.budget) == ("validate", "max_steps")
+    assert (caught.value.configured, caught.value.observed) == (1, 2)
+
+    report = schema.validate(
+        b"<root/>",
+        phase="#ANY",
+        limits=SchematronValidationLimits(execution=ExecutionLimits(max_steps=2)),
+    )
+    assert report.active_patterns == ()
+
+
+def test_phase_from_is_charged_to_max_steps() -> None:
+    schema = compile_schematron(PHASE_FROM_SCHEMA)
+    instance = XdmDocument.parse(b"<root/>")
+
+    with pytest.raises(SchematronLimitError) as caught:
+        schema.validate(
+            instance,
+            phase="ph",
+            limits=SchematronValidationLimits(execution=ExecutionLimits(max_steps=1)),
+        )
+
+    assert (caught.value.stage, caught.value.budget) == ("validate", "max_steps")
+    assert (caught.value.configured, caught.value.observed) == (1, 2)
+
+    report = schema.validate(
+        instance,
+        phase="ph",
+        limits=SchematronValidationLimits(execution=ExecutionLimits(max_steps=10)),
+    )
+    assert report.active_patterns[0].roots == (instance.root_element,)
+    assert report.outcomes == ()
+
+
+def test_from_group_outcomes_are_charged_to_max_outcomes() -> None:
+    schema = compile_schematron(PHASE_GROUP_SCHEMA)
+
+    with pytest.raises(SchematronLimitError) as caught:
+        schema.validate(
+            b"<root><a><b/></a></root>",
+            phase="ph",
+            limits=SchematronValidationLimits(max_outcomes=1),
+        )
+
+    assert (caught.value.stage, caught.value.budget) == ("validate", "max_outcomes")
+    assert (caught.value.configured, caught.value.observed) == (1, 2)
+
+
+def test_from_does_not_bypass_the_subordinate_document_budget(tmp_path: Path) -> None:
+    (tmp_path / "sub1.xml").write_text("<root><a/></root>", encoding="utf-8")
+    (tmp_path / "sub2.xml").write_text("<root><a/></root>", encoding="utf-8")
+    main = tmp_path / "main.xml"
+    main.write_text("<root><a/></root>", encoding="utf-8")
+    schema = compile_schematron(
+        f"""<schema xmlns="{NS}" queryBinding="xslt2">
+  <phase id="ph" from="/root/a"><active pattern="p"/></phase>
+  <pattern id="p" documents="('sub1.xml', 'sub2.xml')">
+    <rule context="a"><report id="r" test="true()"/></rule>
+  </pattern>
+</schema>""".encode()
+    )
+
+    with pytest.raises(SchematronLimitError) as caught:
+        schema.validate(
+            main,
+            phase="ph",
+            limits=SchematronValidationLimits(execution=ExecutionLimits(max_documents=1)),
+        )
+
+    assert (caught.value.stage, caught.value.budget) == ("validate", "max_documents")
+    assert (caught.value.configured, caught.value.observed) == (1, 2)

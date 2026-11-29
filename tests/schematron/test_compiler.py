@@ -769,8 +769,84 @@ def test_phase_requires_an_id() -> None:
     assert "id" in str(info.value)
 
 
-@pytest.mark.parametrize(("attribute", "value"), [("when", "true()"), ("from", "'x'")])
-def test_dynamic_phase_attributes_are_unsupported_2025_features(attribute: str, value: str) -> None:
+def test_phase_when_and_from_compile_as_hosted_expressions() -> None:
+    body = """
+      <s:let name="mode" value="/*/@mode"/>
+      <s:phase id="ph" when="$mode = 'on'" from="/root/a">
+        <s:active pattern="p1"/>
+      </s:phase>
+    """ + _two_patterns()
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    phase = compiled.phases["ph"]
+    assert isinstance(phase.when, HostedExpression)
+    assert phase.when.source == "$mode = 'on'"
+    assert isinstance(phase.from_, HostedExpression)
+    assert phase.from_.source == "/root/a"
+    assert phase.origin is not None
+    assert phase.when is not phase.from_
+
+
+def test_phase_without_dynamic_attributes_compiles_none() -> None:
+    compiled = _compile('<s:phase id="ph"><s:active pattern="p1"/></s:phase>' + _two_patterns())
+
+    phase = compiled.phases["ph"]
+    assert phase.when is None
+    assert phase.from_ is None
+
+
+def test_phase_when_and_from_see_parameters_and_preceding_root_lets() -> None:
+    body = """
+      <s:param name="mode" value="'a'"/>
+      <s:let name="early" value="$mode"/>
+      <s:phase id="ph" when="$early = 'a' and $mode = 'a'" from="/root/a[@id = $early]">
+        <s:active pattern="p1"/>
+      </s:phase>
+    """ + _two_patterns()
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    phase = compiled.phases["ph"]
+    assert isinstance(phase.when, HostedExpression)
+    assert isinstance(phase.from_, HostedExpression)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["$phase_only", "$pattern_only", "$rule_only", "$late"],
+)
+def test_phase_when_does_not_see_phase_pattern_rule_or_later_root_lets(
+    expression: str,
+) -> None:
+    body = f"""
+      <s:pattern id="p1">
+        <s:let name="pattern_only" value="'p'"/>
+        <s:rule context="/">
+          <s:let name="rule_only" value="'r'"/>
+          <s:assert test="true()">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+      <s:phase id="ph" when="{expression} = 'x'">
+        <s:let name="phase_only" value="'x'"/>
+        <s:active pattern="p1"/>
+      </s:phase>
+      <s:let name="late" value="'x'"/>
+      <s:pattern id="p2">
+        <s:rule context="/"><s:assert test="true()">two</s:assert></s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body, attrs='queryBinding="xslt2"')
+
+    assert expression in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1] == PathStep(PHASE_NAME, 1)
+
+
+@pytest.mark.parametrize(("attribute", "value"), [("when", "("), ("from", "1 +")])
+def test_invalid_phase_dynamic_expression_is_a_compile_error(attribute: str, value: str) -> None:
     body = f"""
       <s:phase id="ph" {attribute}="{value}">
         <s:active pattern="p1"/>
@@ -778,9 +854,8 @@ def test_dynamic_phase_attributes_are_unsupported_2025_features(attribute: str, 
     """ + _two_patterns()
 
     with pytest.raises(SchematronCompileError) as info:
-        _compile(body)
+        _compile(body, attrs='queryBinding="xslt2"')
 
-    assert "2025" in str(info.value)
     assert attribute in str(info.value)
     assert info.value.location is not None
     assert info.value.location.path[-1] == PathStep(PHASE_NAME, 1)
@@ -2343,36 +2418,6 @@ def test_a_residual_rules_container_fails_explicitly_without_expansion() -> None
 
     assert info.value.location is not None
     assert info.value.location.path[-1].name == RULES_NAME
-
-
-@pytest.mark.parametrize(
-    ("label", "body", "element"),
-    [
-        (
-            "phase when",
-            '<s:phase id="ph" when="true()"><s:active pattern="p1"/></s:phase>',
-            PHASE_NAME,
-        ),
-        (
-            "phase from",
-            '<s:phase id="ph" from="/"><s:active pattern="p1"/></s:phase>',
-            PHASE_NAME,
-        ),
-    ],
-)
-def test_unsupported_2025_constructs_fail_feature_specifically(
-    label: str, body: str, element: str
-) -> None:
-    if element == PHASE_NAME:
-        body += _two_patterns()
-
-    with pytest.raises(SchematronCompileError) as info:
-        _compile(body)
-
-    assert "2025" in str(info.value)
-    assert label.split()[0] in str(info.value)
-    assert info.value.location is not None
-    assert info.value.location.path[-1] == PathStep(element, 1)
 
 
 def test_rule_visit_each_reads_effective_attribute_overlays() -> None:

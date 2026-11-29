@@ -3,17 +3,21 @@
 One call opens one :class:`~pyxsd.xslt.expression_host.XsltExpressionSession`
 on the compiled schema's host, so every matcher, ``current()`` focus, loaded
 document, and execution budget belongs to that validation alone.  Schema
-parameters bind first, then variables are evaluated in lexical order:
-schema-level declarations, then the selected phase's declarations, then every
-pattern's declarations in schema order, then the matched rule's declarations at
-the matched node.  Each variable is coerced by its ``sch:let/@as`` sequence
-type when one is declared.  A typed content declaration binds detached
-literal-result elements and non-whitespace text, so its items have no document
-parent and its sequence type applies without an implicit document wrapper.
-Pattern variables are global for reference compatibility, so even a pattern
-inactive under the selected phase is evaluated.  Rule declarations may shadow
-an outer variable without leaking into another rule; root, phase, and pattern
-duplicates remain compile errors.
+parameters bind first, then a 2025 ``#ANY`` selection evaluates each phase's
+``@when`` at the original instance root with those parameters and the
+schema-level root variables that precede the phase.  Only a selected phase
+contributes phase declarations; ``#ALL``, an unrestricted default, and an
+unmatched ``#ANY`` contribute none.  Variables are then evaluated in lexical
+order: schema-level declarations, then the selected phase's declarations, then
+every pattern's declarations in schema order, then the matched rule's
+declarations at the matched node.  Each variable is coerced by its
+``sch:let/@as`` sequence type when one is declared.  A typed content
+declaration binds detached literal-result elements and non-whitespace text, so
+its items have no document parent and its sequence type applies without an
+implicit document wrapper.  Pattern variables are global for reference
+compatibility, so even a pattern inactive under the selected phase is
+evaluated.  Rule declarations may shadow an outer variable without leaking
+into another rule; root, phase, and pattern duplicates remain compile errors.
 
 Candidates are traversed explicitly rather than through an XPath query: the
 supplied document or subtree node, every element, every attribute of those
@@ -56,6 +60,19 @@ ordinal of the pattern that produced them, so a serializer pairs records by
 pattern occurrence rather than by an optional authored identifier.  Every
 matched rule in each document evaluates its own ``visit-each`` sequence.
 
+A selected named or ``#DEFAULT`` phase with a 2025 ``@from`` applies that
+root selection after every subordinate document is loaded.  The expression is
+evaluated once per target document in that document's global scope: the
+supplied original instance for the primary document and the document node for
+a subordinate.  Its nodes define candidate roots for that document only, and
+overlapping roots are traversed once by node identity.  A selected node outside
+the target document is a typed operational error, never a silent switch to
+another document.  ``from`` bounds candidate traversal only; XPath navigation
+from inside rules and variables may still reach the rest of the document.  An
+empty root set retains the active-pattern record and performs no candidate or
+rule work.  The native active-pattern record carries the selected roots for
+later serialization.
+
 A dynamic evaluation error, an unusable subject or document value, and a
 denied subordinate document abort validation as an operational error with the
 producing schema occurrence and the original failure preserved; no report is
@@ -80,6 +97,7 @@ from pyxsd.schematron.ir import (
     CompiledMetadata,
     CompiledParameter,
     CompiledPattern,
+    CompiledPhase,
     CompiledRule,
     CompiledSchema,
     SourceElement,
@@ -135,6 +153,22 @@ class _VisitedFocus:
     documents: frozenset[XdmDocument]
 
 
+@dataclass(frozen=True, slots=True)
+class _PhaseSelection:
+    """One validation's active phase selection.
+
+    ``phase`` is the authored phase selected by name, ``#DEFAULT`` through
+    ``defaultPhase``, or ``#ANY`` as its first true candidate.  It is ``None``
+    for ``#ALL``, an unrestricted default, and an unmatched ``#ANY``.
+    ``all_patterns`` distinguishes the two no-phase cases: true activates
+    every pattern with no phase variables or ``from`` roots, while false is an
+    unmatched ``#ANY`` and therefore activates nothing.
+    """
+
+    phase: CompiledPhase | None
+    all_patterns: bool
+
+
 def validate_xdm(
     schema: CompiledSchema,
     instance: XdmDocument | XdmNode,
@@ -155,10 +189,17 @@ def validate_xdm(
 
     ``phase`` selects the active patterns.  ``None`` and ``#DEFAULT`` use the
     schema's ``defaultPhase`` when one is declared and otherwise activate every
-    pattern; ``#ALL`` activates every pattern; any other value names a declared
-    phase and raises :class:`~pyxsd.schematron.errors.SchematronEvaluationError`
-    when no such phase exists.  A selected phase contributes its own variables;
-    ``#ALL`` and an unrestricted default contribute none.
+    pattern; ``#ALL`` activates every pattern without a phase or its variables.
+    ``#ANY`` evaluates each phase's 2025 ``@when`` in document order at
+    ``instance`` with the schema parameters and preceding root variables and
+    selects the first true one; no match returns a valid report with no active
+    patterns, fired rules, or outcomes, never a default or all-pattern
+    fallback.  Any other value names a declared phase and raises
+    :class:`~pyxsd.schematron.errors.SchematronEvaluationError` when no such
+    phase exists.  A named phase ignores its own ``@when``.  A selected named or
+    default phase contributes its own variables and its 2025 ``@from`` root
+    selection, applied separately to each validated document after subordinate
+    loads.  ``#ALL`` and an unrestricted default contribute neither.
 
     ``parameters`` supplies policy-free values for the schema's top-level
     ``sch:param`` declarations, pyxsd's implementation-defined override for the
@@ -190,9 +231,10 @@ def validate_xdm(
     compile-time policy is never reused, so ``None`` reaches only local files.
     ``limits.max_outcomes`` bounds retained outcomes as they are produced, and
     ``limits.execution`` bounds the shared expression host's work.
-    ``max_steps`` also charges this driver's candidate, rule, `visit-each`
-    expression, visited-item, test, and variable work, and ``max_documents``
-    counts every admitted subordinate load. An exhausted execution budget
+    ``max_steps`` also charges this driver's phase-condition, phase-root,
+    candidate, rule, `visit-each` expression, visited-item, test, and variable
+    work, and ``max_documents`` counts every admitted subordinate load. An
+    exhausted execution budget
     raises :class:`~pyxsd.schematron.errors.SchematronLimitError` with the
     exhausted field; it is not an instance verdict.
     """
@@ -233,25 +275,46 @@ def _validate(
     phase: str | None,
     parameters: Mapping[str, Any] | None,
 ) -> SchematronReport:
-    """Run one validation over an open session and its shared budget."""
-    selected_patterns, phase_lets = _phase_selection(schema, phase)
+    """Run one validation over an open session and its shared budget.
+
+    Parameters and schema-level root variables bind first, then dynamic phase
+    selection runs against the original instance root with those bindings.
+    Only a selected phase contributes phase variables; an unmatched ``#ANY``
+    returns a valid empty report immediately, before phase or pattern
+    variables and before any subordinate document load.
+    """
+    _validate_phase_selector(schema, phase)
 
     variables = _resolve_parameters(schema, session, instance, parameters)
     _evaluate_lets(schema, session, schema.root_lets, instance, variables)
-    _evaluate_lets(schema, session, phase_lets, instance, variables)
+    selection = _phase_selection(schema, phase, session, instance, variables)
+    if selection.phase is None and not selection.all_patterns:
+        return SchematronReport(
+            schema=schema,
+            instance=instance,
+            phase=phase,
+            active_patterns=(),
+            fired_rules=(),
+            outcomes=(),
+        )
+    if selection.phase is not None:
+        _evaluate_lets(schema, session, selection.phase.lets, instance, variables)
     for pattern in schema.patterns:
         _evaluate_lets(schema, session, pattern.lets, instance, variables, pattern=pattern)
 
-    if selected_patterns is None:
+    if selection.all_patterns:
         active = schema.patterns
     else:
-        wanted = set(selected_patterns)
+        assert selection.phase is not None
+        wanted = set(selection.phase.patterns)
         active = tuple(pattern for pattern in schema.patterns if pattern.id in wanted)
     document_uri = primary.document_uri
     ordinals = {id(pattern): ordinal for ordinal, pattern in enumerate(schema.patterns)}
 
     # Load every subordinate document before producing outcomes, so a denied
     # or unusable reference can never leave an earlier outcome as a verdict.
+    # A selected phase's @from applies after these loads, independently to the
+    # original document and to each admitted subordinate.
     documents_by_pattern = tuple(
         (pattern, _subordinate_documents(session, pattern, primary, instance, variables))
         for pattern in active
@@ -263,43 +326,156 @@ def _validate(
     instance_documents = {
         id(pattern): frozenset((primary, *documents)) for pattern, documents in documents_by_pattern
     }
+    from_expression = None if selection.phase is None else selection.phase.from_
+    roots_by_pattern: dict[int, tuple[tuple[XdmDocument, tuple[XdmNode, ...]], ...] | None] = {}
+    if from_expression is None:
+        for pattern, _documents in documents_by_pattern:
+            roots_by_pattern[id(pattern)] = None
+    else:
+        assert selection.phase is not None
+        roots_by_document: dict[int, tuple[XdmNode, ...]] = {}
+        for pattern, documents in documents_by_pattern:
+            per_document: list[tuple[XdmDocument, tuple[XdmNode, ...]]] = []
+            for document in (primary, *documents):
+                key = id(document)
+                if key not in roots_by_document:
+                    anchor: XdmNode = instance if document is primary else document
+                    roots_by_document[key] = _from_roots(
+                        selection.phase, session, document, anchor, variables
+                    )
+                per_document.append((document, roots_by_document[key]))
+            roots_by_pattern[id(pattern)] = tuple(per_document)
+
     active_patterns_list: list[ActivePattern] = []
     for pattern, documents in documents_by_pattern:
-        # The pattern runs over the original document and each subordinate one.
-        applied = (document_uri, *(document.document_uri for document in documents))
-        for applied_to in applied:
+        bounds = roots_by_pattern[id(pattern)]
+        if bounds is None:
+            # The pattern runs over the original document and each subordinate.
+            applied = (document_uri, *(document.document_uri for document in documents))
+            for applied_to in applied:
+                active_patterns_list.append(
+                    ActivePattern(
+                        pattern_id=pattern.id,
+                        origin=pattern.origin,
+                        document_uri=applied_to,
+                        pattern_ordinal=ordinals[id(pattern)],
+                        kind=pattern.kind,
+                    )
+                )
+            continue
+        for document, roots in bounds:
             active_patterns_list.append(
                 ActivePattern(
                     pattern_id=pattern.id,
                     origin=pattern.origin,
-                    document_uri=applied_to,
+                    document_uri=document.document_uri,
                     pattern_ordinal=ordinals[id(pattern)],
                     kind=pattern.kind,
+                    roots=roots,
                 )
             )
     active_patterns = tuple(active_patterns_list)
 
     fired_rules: list[FiredRule] = []
     outcomes: list[SchematronOutcome] = []
-    for candidate in _candidates(instance):
-        for pattern in active:
-            _scan_candidate(
-                schema,
-                session,
-                pattern,
-                ordinals[id(pattern)],
-                candidate,
-                variables,
-                document_uri,
-                instance_documents[id(pattern)],
-                counter,
-                fired_rules,
-                outcomes,
-            )
+    if from_expression is None:
+        for candidate in _candidates(instance):
+            for pattern in active:
+                _scan_candidate(
+                    schema,
+                    session,
+                    pattern,
+                    ordinals[id(pattern)],
+                    candidate,
+                    variables,
+                    document_uri,
+                    instance_documents[id(pattern)],
+                    counter,
+                    fired_rules,
+                    outcomes,
+                )
 
-    for pattern, documents in documents_by_pattern:
-        for document in documents:
-            for candidate in _candidates(document):
+        for pattern, documents in documents_by_pattern:
+            for document in documents:
+                for candidate in _candidates(document):
+                    _scan_candidate(
+                        schema,
+                        session,
+                        pattern,
+                        ordinals[id(pattern)],
+                        candidate,
+                        variables,
+                        document.document_uri,
+                        instance_documents[id(pattern)],
+                        counter,
+                        fired_rules,
+                        outcomes,
+                    )
+    else:
+        _scan_bounded_documents(
+            schema,
+            session,
+            documents_by_pattern,
+            roots_by_pattern,
+            instance_documents,
+            variables,
+            counter,
+            fired_rules,
+            outcomes,
+            ordinals,
+        )
+
+    return SchematronReport(
+        schema=schema,
+        instance=instance,
+        phase=phase,
+        active_patterns=active_patterns,
+        fired_rules=tuple(fired_rules),
+        outcomes=tuple(outcomes),
+    )
+
+
+def _scan_bounded_documents(
+    schema: CompiledSchema,
+    session: XsltExpressionSession,
+    documents_by_pattern: tuple[tuple[CompiledPattern, tuple[XdmDocument, ...]], ...],
+    roots_by_pattern: Mapping[int, tuple[tuple[XdmDocument, tuple[XdmNode, ...]], ...] | None],
+    instance_documents: Mapping[int, frozenset[XdmDocument]],
+    variables: dict[str, XdmSequence],
+    counter: SchematronBudgetCounter,
+    fired_rules: list[FiredRule],
+    outcomes: list[SchematronOutcome],
+    ordinals: Mapping[int, int],
+) -> None:
+    """Scan each document's selected roots once, then its applicable patterns.
+
+    Documents are visited in first-seen order: the original document first,
+    then each admitted subordinate in pattern and documents-query order.  A
+    document's roots are traversed once, deduplicated by node identity, and
+    every active pattern for that document sees the same candidate order.  An
+    empty root set performs no candidate or rule work but its active-pattern
+    records were already retained by the caller.
+    """
+    order: list[XdmDocument] = []
+    patterns_by_document: dict[int, list[CompiledPattern]] = {}
+    roots_by_document: dict[int, tuple[XdmNode, ...]] = {}
+    for pattern, _documents in documents_by_pattern:
+        bounds = roots_by_pattern[id(pattern)]
+        assert bounds is not None
+        for document, roots in bounds:
+            key = id(document)
+            if key not in patterns_by_document:
+                order.append(document)
+                patterns_by_document[key] = []
+                roots_by_document[key] = roots
+            patterns_by_document[key].append(pattern)
+
+    for document in order:
+        roots = roots_by_document[id(document)]
+        if not roots:
+            continue
+        for candidate in _root_candidates(roots):
+            for pattern in patterns_by_document[id(document)]:
                 _scan_candidate(
                     schema,
                     session,
@@ -314,37 +490,135 @@ def _validate(
                     outcomes,
                 )
 
-    return SchematronReport(
-        schema=schema,
-        instance=instance,
-        phase=phase,
-        active_patterns=active_patterns,
-        fired_rules=tuple(fired_rules),
-        outcomes=tuple(outcomes),
-    )
+
+def _root_candidates(roots: tuple[XdmNode, ...]) -> Iterator[XdmNode]:
+    """Yield the descendant-or-self of *roots* once, in document order.
+
+    Selected roots arrive deduplicated and sorted, but one root may be an
+    ancestor of another.  The identity set makes an overlapping candidate a
+    single visit, so a node reached through several roots fires according to
+    pattern or group shadowing instead of once per root.
+    """
+    seen: set[int] = set()
+    for root in roots:
+        for node in _candidates(root):
+            key = id(node)
+            if key in seen:
+                continue
+            seen.add(key)
+            yield node
+
+
+def _from_roots(
+    phase: CompiledPhase,
+    session: XsltExpressionSession,
+    document: XdmDocument,
+    anchor: XdmNode,
+    variables: dict[str, XdmSequence],
+) -> tuple[XdmNode, ...]:
+    """Evaluate one phase ``@from`` for *document* and return its roots.
+
+    *anchor* is the document's global-scope context: the supplied original
+    instance for the primary document and the document node for a subordinate.
+    Every selected item must be a node owned by *document*; an atomic item or
+    a node from a constructed, detached, or otherwise foreign tree is an
+    operational error, never a silently substituted document.  Repeated and
+    overlapping roots collapse by node identity and sort into document order.
+    """
+    assert phase.from_ is not None
+    session.take_step()
+    try:
+        selection = session.evaluate(phase.from_, context=anchor, variables=variables)
+    except (XsltError, ResourcePolicyError) as error:
+        _raise_operation("from", anchor, error, origin=phase.origin)
+    roots: dict[int, XdmNode] = {}
+    for item in selection:
+        if not isinstance(item, XdmNode):
+            _raise_operation(
+                "from",
+                anchor,
+                None,
+                origin=phase.origin,
+                detail=f"a from value must select nodes, not {type(item).__name__}",
+            )
+        if item.document is not document:
+            _raise_operation(
+                "from",
+                anchor,
+                None,
+                origin=phase.origin,
+                detail=(
+                    f"a from node belongs to document {item.document.document_uri!r}, "
+                    f"not the validated document {document.document_uri!r}"
+                ),
+            )
+        roots[id(item)] = item
+    return tuple(sorted(roots.values(), key=lambda node: node.document_order))
+
+
+def _validate_phase_selector(schema: CompiledSchema, phase: str | None) -> None:
+    """Reject an unknown authored phase before any parameter or variable runs.
+
+    ``#ANY`` joins ``#DEFAULT`` and ``#ALL`` as an accepted selector token; it
+    is resolved dynamically after root variables bind.  Every other value must
+    name a declared phase, preserving the typed early selection failure.
+    """
+    if phase is None or phase in ("#DEFAULT", "#ALL", "#ANY"):
+        return
+    if phase not in schema.phases:
+        raise SchematronEvaluationError(f"unknown Schematron phase {phase!r}", stage="phase")
 
 
 def _phase_selection(
-    schema: CompiledSchema, phase: str | None
-) -> tuple[tuple[str, ...] | None, tuple[CompiledLet, ...]]:
-    """Return the selected pattern identifiers and phase variables.
+    schema: CompiledSchema,
+    phase: str | None,
+    session: XsltExpressionSession,
+    instance: XdmNode,
+    variables: dict[str, XdmSequence],
+) -> _PhaseSelection:
+    """Resolve the active phase after parameters and root variables bind.
 
-    ``None`` as the identifier table means every pattern is active.  A phase
-    that is not selected contributes no variables; ``#ALL`` and a default with
-    no ``defaultPhase`` therefore leave every phase variable unbound.
+    ``#ALL`` and a default with no ``defaultPhase`` activate every pattern
+    without a phase or its variables.  ``#DEFAULT`` resolves only through the
+    authored ``defaultPhase`` and never scans phase conditions.  A named phase
+    ignores its ``@when`` guard.  ``#ANY`` scans phases in document order and
+    stops at the first true condition; no selected phase means no pattern is
+    active rather than an implicit default or all-pattern fallback.
     """
     if phase is None or phase == "#DEFAULT":
         name = schema.default_phase
         if name is None:
-            return None, ()
-        selected = schema.phases[name]
-        return selected.patterns, selected.lets
+            return _PhaseSelection(None, all_patterns=True)
+        return _PhaseSelection(schema.phases[name], all_patterns=False)
     if phase == "#ALL":
-        return None, ()
-    named = schema.phases.get(phase)
-    if named is None:
-        raise SchematronEvaluationError(f"unknown Schematron phase {phase!r}", stage="phase")
-    return named.patterns, named.lets
+        return _PhaseSelection(None, all_patterns=True)
+    if phase == "#ANY":
+        for candidate in schema.phases.values():
+            if _phase_condition(candidate, session, instance, variables):
+                return _PhaseSelection(candidate, all_patterns=False)
+        return _PhaseSelection(None, all_patterns=False)
+    return _PhaseSelection(schema.phases[phase], all_patterns=False)
+
+
+def _phase_condition(
+    phase: CompiledPhase,
+    session: XsltExpressionSession,
+    instance: XdmNode,
+    variables: dict[str, XdmSequence],
+) -> bool:
+    """Evaluate one 2025 ``phase/@when`` at the original instance root.
+
+    A missing condition is true.  The expression sees the schema parameters
+    and root variables but no phase, pattern, or rule variable.  Any dynamic
+    failure propagates as an operational error located at the phase.
+    """
+    if phase.when is None:
+        return True
+    session.take_step()
+    try:
+        return session.ebv(phase.when, context=instance, variables=variables)
+    except (XsltError, ResourcePolicyError) as error:
+        _raise_operation("when", instance, error, origin=phase.origin)
 
 
 def _execution_alarm(error: BaseException) -> XsltDynamicError | None:

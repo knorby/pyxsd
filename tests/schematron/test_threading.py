@@ -126,3 +126,57 @@ def test_schema_parameters_are_isolated_per_validation() -> None:
             wanted = f"value-{index}"
             assert message == f"{wanted}:{len(wanted)}"
             assert uri == f"urn:parameter:{index}"
+
+
+DYNAMIC_PHASE_SCHEMA = (
+    f"""<schema xmlns="{NS}" queryBinding="xslt2">
+  <phase id="a" when="/root/@kind = 'a'" from="/root/a"><active pattern="pa"/></phase>
+  <phase id="b" when="/root/@kind = 'b'" from="/root/b"><active pattern="pb"/></phase>
+  <pattern id="pa">
+    <rule context="a">
+      <report id="ra" test="true()"><value-of select="string(.)"/></report>
+    </rule>
+  </pattern>
+  <pattern id="pb">
+    <rule context="b">
+      <report id="rb" test="true()"><value-of select="string(.)"/></report>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+
+def test_dynamic_phase_and_root_selection_are_isolated_per_validation() -> None:
+    schema = compile_schematron(DYNAMIC_PHASE_SCHEMA)
+
+    for _ in range(ROUNDS):
+        barrier = Barrier(WORKERS, timeout=60)
+
+        def work(index: int, _barrier: Barrier = barrier) -> tuple[str, str, str]:
+            kind = "a" if index % 2 == 0 else "b"
+            value = f"{kind}-{index}"
+            document = XdmDocument.parse(
+                f'<root kind="{kind}"><a>{value}</a><b>{value}</b></root>'.encode(),
+                document_uri=f"urn:dynamic-phase:{index}",
+            )
+            _barrier.wait()
+            report = schema.validate(document, phase="#ANY")
+            again = schema.validate(document, phase="#ANY")
+            for current in (report, again):
+                assert [outcome.check_id for outcome in current.outcomes] == [f"r{kind}"]
+                assert current.outcomes[0].message is not None
+                assert current.outcomes[0].message.text == value
+                active = current.active_patterns
+                assert [pattern.pattern_id for pattern in active] == [f"p{kind}"]
+                assert active[0].roots is not None
+                assert len(active[0].roots) == 1
+                assert active[0].roots[0] is document.root_element.children[0 if kind == "a" else 1]
+                assert active[0].roots[0].document is document
+            return kind, value, document.document_uri or ""
+
+        results = run_workers(barrier, work)
+
+        for index, (kind, value, uri) in enumerate(results):
+            assert kind == ("a" if index % 2 == 0 else "b")
+            assert value == f"{kind}-{index}"
+            assert uri == f"urn:dynamic-phase:{index}"

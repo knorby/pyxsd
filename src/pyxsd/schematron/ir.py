@@ -458,12 +458,29 @@ class CompiledPhase:
     order, regardless of the order of the authored ``active`` references.
     ``lets`` are evaluated at the instance root after schema-level variables
     and before pattern variables whenever this phase is selected.
+
+    ``when`` is the compiled 2025 ``@when`` condition, evaluated as an
+    effective boolean value at the original primary instance root with the
+    schema parameters and preceding root variables.  A validation consults it
+    only when selecting a phase dynamically (``#ANY``); an explicitly named
+    phase and a ``#DEFAULT`` resolving to a declared ``defaultPhase`` never
+    evaluate it.  ``None`` means the condition is true.
+
+    ``from_`` is the compiled 2025 ``@from`` root selection, evaluated at each
+    validated document's global scope with the same parameters and variables.
+    It bounds the candidate roots of that document without restricting XPath
+    navigation from inside rules.  A validation uses it only when the phase
+    was selected by name or by ``#DEFAULT`` through ``defaultPhase``.
+    ``origin`` is the phase element's occurrence, which locates a static or
+    dynamic failure in either expression.
     """
 
     id: str
     patterns: tuple[str, ...]
     lets: tuple[CompiledLet, ...]
     origin: IssueLocation | None
+    when: HostedExpression | None = None
+    from_: HostedExpression | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -64,9 +64,10 @@ class SchematronEvaluationError(SchematronError):
     evaluated, ``schema_location`` the responsible rule, check, or variable
     declaration, and ``pattern_id``/``rule_id``/``check_id`` identify the
     producing definitions when the failure has them.  ``stage`` names the work
-    that failed (``"parameters"``, ``"let"``, ``"visit-each"``, ``"context"``,
-    ``"check"``, ``"subject"``, ``"message"``, ``"diagnostic"``, ``"property"``,
-    ``"flag"``, ``"role"``, ``"severity"``, or ``"documents"``),
+    that failed (``"parameters"``, ``"let"``, ``"visit-each"``, ``"phase"``,
+    ``"when"``, ``"from"``, ``"context"``, ``"check"``, ``"subject"``,
+    ``"message"``, ``"diagnostic"``, ``"property"``, ``"flag"``, ``"role"``,
+    ``"severity"``, or ``"documents"``),
     ``code`` preserves the original XSLT/XPath error code, and ``cause``
     retains the original exception.  A resource policy's refusal of a
     subordinate ``doc()``/``document()`` read is such a failure at any of

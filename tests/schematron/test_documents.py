@@ -20,6 +20,7 @@ from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import SchematronEvaluationError
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import SCHEMATRON_NS, CompiledSchema
+from pyxsd.schematron.model import node_location_path
 from pyxsd.schematron.resources import load_schema_source
 from pyxsd.schematron.runtime import validate_xdm
 from pyxsd.xdm.nodes import XdmDocument
@@ -408,3 +409,165 @@ def test_visit_each_runs_once_per_document_and_preserves_item_identity(
         assert outcome.subjects == (outcome.visited,)
         assert outcome.primary_subject.source_span() is not None
         assert outcome.primary_subject.document is outcome.visited.document
+
+
+def test_from_applies_per_document_and_empty_subordinate_selection_keeps_record(
+    tmp_path: Path,
+) -> None:
+    main = _write(tmp_path / "main.xml", "<root><a><b>main</b></a></root>")
+    sub = _write(tmp_path / "sub.xml", "<root><x/></root>")
+    schema = _compile(
+        """
+        <s:phase id="ph" from="/root/a"><s:active pattern="p"/></s:phase>
+        <s:pattern id="p" documents="'sub.xml'">
+          <s:rule context="b"><s:report id="r" test="true()">seen</s:report></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(main)
+
+    report = validate_xdm(schema, instance, phase="ph")
+
+    sub_document = next(
+        pattern
+        for pattern in report.active_patterns
+        if pattern.document_uri == sub.resolve().as_uri()
+    )
+    main_active, sub_active = report.active_patterns
+    assert main_active.document_uri == instance.document_uri
+    assert sub_active is sub_document
+    assert main_active.roots == (instance.root_element.children[0],)
+    assert sub_active.roots == ()
+    assert [(outcome.check_id, outcome.document_uri) for outcome in report.outcomes] == [
+        ("r", instance.document_uri)
+    ]
+    assert [rule.document_uri for rule in report.fired_rules] == [instance.document_uri]
+
+
+def test_shared_subordinate_from_roots_are_evaluated_once_and_reused(
+    tmp_path: Path,
+) -> None:
+    main = _write(tmp_path / "main.xml", "<root><a><b>main</b></a></root>")
+    sub = _write(tmp_path / "sub.xml", "<root><a><b>sub</b></a></root>")
+    schema = _compile(
+        """
+        <s:phase id="ph" from="/root/a"><s:active pattern="p1"/><s:active pattern="p2"/></s:phase>
+        <s:pattern id="p1" documents="'sub.xml'">
+          <s:rule context="b"><s:report id="r1" test="true()"/></s:rule>
+        </s:pattern>
+        <s:pattern id="p2" documents="'sub.xml'">
+          <s:rule context="b"><s:report id="r2" test="true()"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(main)
+
+    report = validate_xdm(schema, instance, phase="ph")
+
+    p1_main, p1_sub, p2_main, p2_sub = report.active_patterns
+    assert p1_main.roots == p2_main.roots
+    assert p1_sub.roots == p2_sub.roots
+    assert p1_main.roots is p2_main.roots
+    assert p1_sub.roots is p2_sub.roots
+    assert [root.document for root in p1_sub.roots or ()] == [p1_sub.roots[0].document]
+    assert [node_location_path(root) for root in p1_main.roots or ()] == ["/root[1]/a[1]"]
+    assert [node_location_path(root) for root in p1_sub.roots or ()] == ["/root[1]/a[1]"]
+    assert [outcome.check_id for outcome in report.outcomes] == ["r1", "r2", "r1", "r2"]
+    assert [outcome.document_uri for outcome in report.outcomes] == [
+        instance.document_uri,
+        instance.document_uri,
+        sub.resolve().as_uri(),
+        sub.resolve().as_uri(),
+    ]
+
+
+def test_any_from_empty_and_overlapping_roots_have_pinned_semantics(
+    tmp_path: Path,
+) -> None:
+    main = _write(
+        tmp_path / "main.xml",
+        '<root select="yes"><a><b id="m1"/></a><d><b id="m2"/></d></root>',
+    )
+    sub = _write(
+        tmp_path / "sub.xml",
+        '<root select="yes"><a><b id="s1"/></a><c><b id="s2"/></c></root>',
+    )
+    schema = _compile(
+        """
+        <s:phase id="dynamic" when="/*/@select = 'yes'"
+                 from="(/root/a | /root/a/b | /root/c)">
+          <s:active pattern="g"/>
+        </s:phase>
+        <s:group id="g" documents="'sub.xml'">
+          <s:rule id="r1" context="b"><s:report id="rep1" test="true()"/></s:rule>
+          <s:rule id="r2" context="b"><s:report id="rep2" test="true()"/></s:rule>
+        </s:group>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(main)
+
+    dynamic = validate_xdm(schema, instance, phase="#ANY")
+    everything = validate_xdm(schema, instance, phase="#ALL")
+
+    sub_document = next(
+        outcome.context.document
+        for outcome in dynamic.outcomes
+        if outcome.document_uri == sub.resolve().as_uri()
+    )
+    main_active, sub_active = dynamic.active_patterns
+    assert (main_active.pattern_id, sub_active.pattern_id) == ("g", "g")
+    assert main_active.document_uri == instance.document_uri
+    assert sub_active.document_uri == sub_document.document_uri
+    assert main_active.roots is not None
+    assert sub_active.roots is not None
+    assert [root.document for root in main_active.roots] == [instance, instance]
+    assert [root.document for root in sub_active.roots] == [
+        sub_document,
+        sub_document,
+        sub_document,
+    ]
+    assert [node_location_path(root) for root in main_active.roots] == [
+        "/root[1]/a[1]",
+        "/root[1]/a[1]/b[1]",
+    ]
+    assert [node_location_path(root) for root in sub_active.roots] == [
+        "/root[1]/a[1]",
+        "/root[1]/a[1]/b[1]",
+        "/root[1]/c[1]",
+    ]
+
+    contexts = [outcome.context for outcome in dynamic.outcomes]
+    assert len(contexts) == 6
+    by_id = {id(context): context for context in contexts}
+    assert [
+        (outcome.document_uri, node_location_path(outcome.context)) for outcome in dynamic.outcomes
+    ] == [
+        (instance.document_uri, "/root[1]/a[1]/b[1]"),
+        (instance.document_uri, "/root[1]/a[1]/b[1]"),
+        (sub_document.document_uri, "/root[1]/a[1]/b[1]"),
+        (sub_document.document_uri, "/root[1]/a[1]/b[1]"),
+        (sub_document.document_uri, "/root[1]/c[1]/b[1]"),
+        (sub_document.document_uri, "/root[1]/c[1]/b[1]"),
+    ]
+    assert [outcome.check_id for outcome in dynamic.outcomes] == [
+        "rep1",
+        "rep2",
+        "rep1",
+        "rep2",
+        "rep1",
+        "rep2",
+    ]
+    assert len(by_id) == 3
+    assert all(
+        node_location_path(outcome.context) != "/root[1]/d[1]/b[1]" for outcome in dynamic.outcomes
+    )
+
+    assert [pattern.pattern_id for pattern in everything.active_patterns] == ["g", "g"]
+    assert [pattern.roots for pattern in everything.active_patterns] == [None, None]
+    assert len(everything.outcomes) == 8
+    all_contexts = [outcome.context for outcome in everything.outcomes]
+    assert len({id(context) for context in all_contexts}) == 4
+    assert any(node_location_path(context) == "/root[1]/d[1]/b[1]" for context in all_contexts)

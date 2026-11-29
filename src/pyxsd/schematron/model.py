@@ -23,6 +23,11 @@ The message classes are data containers.  The message stage fills them from a
 check's compiled message, its diagnostics, and its properties; serializers read
 the parts and their flattened text without reparsing anything.
 
+A 2025 ``phase/@from`` narrows candidate traversal per document.  The native
+active-pattern record retains that document's selected roots, in document
+order and deduplicated by identity, while a record for a document with no
+selected roots keeps an empty tuple and its document identity.
+
 A 2025 ``visit-each`` firing keeps two identities.  The fired rule's ``context``
 and every outcome's ``context`` stay the outer matched rule node, while
 ``FiredRule.visited`` holds the whole evaluated sequence, and each outcome
@@ -252,6 +257,14 @@ class ActivePattern:
     ``pattern_ordinal`` is the container's position in the compiled schema's
     native order; one container applied to two documents yields two records
     that share the ordinal and differ in ``document_uri``.
+
+    ``roots`` records a selected 2025 ``phase/@from`` root set for this
+    document: ``None`` when no phase ``from`` applied, an empty tuple when the
+    selection was empty (the record stays because the pattern was still active
+    for the document), and otherwise the selected nodes in document order,
+    deduplicated by identity.  Every root belongs to the document named by
+    ``document_uri``; the native nodes therefore also carry document identity
+    for later serialization.
     """
 
     pattern_id: str | None
@@ -259,6 +272,11 @@ class ActivePattern:
     document_uri: str | None
     pattern_ordinal: int | None = None
     kind: PatternKind = "pattern"
+    roots: tuple[XdmNode, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.roots is not None:
+            object.__setattr__(self, "roots", tuple(self.roots))
 
 
 @dataclass(frozen=True, slots=True)
