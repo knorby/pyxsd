@@ -571,7 +571,7 @@ def test_phase_when_sees_schema_parameters_and_session_overrides() -> None:
     assert [outcome.check_id for outcome in default.outcomes] == ["r2"]
 
 
-def test_missing_when_is_true_and_explicit_selection_ignores_the_guard() -> None:
+def test_any_skips_phases_without_when_and_explicit_selection_ignores_the_guard() -> None:
     schema = _compile(
         """
         <s:phase id="open"><s:active pattern="p1"/></s:phase>
@@ -604,7 +604,10 @@ def test_missing_when_is_true_and_explicit_selection_ignores_the_guard() -> None
     assert [outcome.check_id for outcome in broken.outcomes] == ["r4"]
     assert [outcome.check_id for outcome in default.outcomes] == ["r2"]
     assert [outcome.check_id for outcome in default_token.outcomes] == ["r2"]
-    assert [outcome.check_id for outcome in dynamic.outcomes] == ["r1"]
+    assert [outcome.check_id for outcome in dynamic.outcomes] == ["r3"]
+    assert dynamic.phase == "#ANY"
+    assert dynamic.resolved_phase == "scanned"
+    assert explicit.resolved_phase == "guarded"
 
 
 def test_phase_when_dynamic_error_is_operational() -> None:
@@ -659,13 +662,33 @@ def test_any_selects_the_first_matching_phase_and_stops_evaluating() -> None:
     assert report.phase == "#ANY"
 
 
-def test_any_without_a_match_returns_a_valid_empty_report_without_lets() -> None:
+def test_any_without_a_match_activates_all_patterns_and_keeps_their_outcomes() -> None:
     schema = _compile(
         """
         <s:phase id="never" when="false()">
           <s:let name="phase_danger" value="1 div 0"/>
           <s:active pattern="p"/>
         </s:phase>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="false()"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), phase="#ANY")
+
+    assert [pattern.pattern_id for pattern in report.active_patterns] == ["p"]
+    assert [outcome.check_id for outcome in report.outcomes] == ["a"]
+    assert report.is_valid is False
+    assert report.phase == "#ANY"
+    assert report.resolved_phase is None
+
+
+def test_any_without_a_match_evaluates_all_pattern_lets() -> None:
+    schema = _compile(
+        """
+        <s:phase id="never" when="false()"><s:active pattern="p"/></s:phase>
         <s:pattern id="p">
           <s:let name="pattern_danger" value="1 div 0"/>
           <s:rule context="/"><s:report id="r" test="true()"/></s:rule>
@@ -674,16 +697,57 @@ def test_any_without_a_match_returns_a_valid_empty_report_without_lets() -> None
         attrs='queryBinding="xslt2"',
     )
 
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), phase="#ANY")
+
+    assert caught.value.stage == "let"
+    assert caught.value.code == "FOAR0001"
+
+
+def test_any_ignores_a_phase_without_when_before_a_true_condition() -> None:
+    schema = _compile(
+        """
+        <s:phase id="open"><s:active pattern="p1"/></s:phase>
+        <s:phase id="dynamic" when="true()"><s:active pattern="p2"/></s:phase>
+        <s:pattern id="p1">
+          <s:rule context="/"><s:report id="r1" test="true()"/></s:rule>
+        </s:pattern>
+        <s:pattern id="p2">
+          <s:rule context="/"><s:report id="r2" test="true()"/></s:rule>
+        </s:pattern>
+        """
+    )
+
     report = validate_xdm(schema, _instance(b"<root/>"), phase="#ANY")
 
-    assert report.active_patterns == ()
-    assert report.fired_rules == ()
-    assert report.outcomes == ()
-    assert report.is_valid is True
+    assert [pattern.pattern_id for pattern in report.active_patterns] == ["p2"]
+    assert [outcome.check_id for outcome in report.outcomes] == ["r2"]
+    assert report.resolved_phase == "dynamic"
+
+
+def test_any_with_all_phases_lacking_when_activates_every_pattern() -> None:
+    schema = _compile(
+        """
+        <s:phase id="first"><s:active pattern="p1"/></s:phase>
+        <s:phase id="second"><s:active pattern="p2"/></s:phase>
+        <s:pattern id="p1">
+          <s:rule context="/"><s:report id="r1" test="true()"/></s:rule>
+        </s:pattern>
+        <s:pattern id="p2">
+          <s:rule context="/"><s:report id="r2" test="true()"/></s:rule>
+        </s:pattern>
+        """
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), phase="#ANY")
+
+    assert [pattern.pattern_id for pattern in report.active_patterns] == ["p1", "p2"]
+    assert [outcome.check_id for outcome in report.outcomes] == ["r1", "r2"]
     assert report.phase == "#ANY"
+    assert report.resolved_phase is None
 
 
-def test_any_never_falls_back_to_default_or_all() -> None:
+def test_any_without_a_match_activates_all_patterns_not_only_the_default() -> None:
     schema = _compile(
         """
         <s:phase id="fallback" when="false()"><s:active pattern="p1"/></s:phase>
@@ -700,9 +764,9 @@ def test_any_never_falls_back_to_default_or_all() -> None:
     dynamic = validate_xdm(schema, _instance(b"<root/>"), phase="#ANY")
     everything = validate_xdm(schema, _instance(b"<root/>"), phase="#ALL")
 
-    assert dynamic.active_patterns == ()
-    assert dynamic.outcomes == ()
-    assert dynamic.is_valid is True
+    assert [pattern.pattern_id for pattern in dynamic.active_patterns] == ["p1", "p2"]
+    assert [outcome.check_id for outcome in dynamic.outcomes] == ["r1", "r2"]
+    assert dynamic.resolved_phase is None
     assert [outcome.check_id for outcome in everything.outcomes] == ["r1", "r2"]
 
 
@@ -729,6 +793,47 @@ def test_phase_from_limits_candidates_but_not_xpath_navigation() -> None:
     assert node_location_path(report.outcomes[0].primary_subject) == "/root[1]/c[1]"
     roots = report.active_patterns[0].roots
     assert roots == (instance.root_element.children[0],)
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected_roots", "expected_outcomes"),
+    [
+        ("/root/c", [], []),
+        ("/root", ["/root[1]/a[1]"], ["r"]),
+        ("/", ["/root[1]/a[1]"], ["r"]),
+        ("/root/a", ["/root[1]/a[1]"], ["r"]),
+        ("/root/a/b", ["/root[1]/a[1]/b[1]"], ["r"]),
+        (
+            "(/root | /root/a/b | /root/c | /root/a)",
+            ["/root[1]/a[1]", "/root[1]/a[1]/b[1]"],
+            ["r"],
+        ),
+    ],
+)
+def test_phase_from_roots_are_intersected_with_the_supplied_subtree(
+    expression: str, expected_roots: list[str], expected_outcomes: list[str]
+) -> None:
+    schema = _compile(
+        f"""
+        <s:phase id="ph" from="{expression}"><s:active pattern="p"/></s:phase>
+        <s:pattern id="p">
+          <s:rule context="b"><s:report id="r" test="true()"/></s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(b"<root><a><b/></a><c/></root>")
+    supplied = instance.root_element.children[0]
+
+    report = validate_xdm(schema, supplied, phase="ph")
+
+    roots = report.active_patterns[0].roots
+    assert roots is not None
+    assert [node_location_path(root) for root in roots] == expected_roots
+    assert all(root is supplied or root.document is instance for root in roots)
+    assert [outcome.check_id for outcome in report.outcomes] == expected_outcomes
+    if expected_outcomes:
+        assert report.outcomes[0].context.document is instance
+        assert report.outcomes[0].primary_subject.document is instance
 
 
 def test_phase_from_empty_selection_keeps_the_active_pattern_without_work() -> None:
@@ -846,6 +951,29 @@ def test_phase_from_dynamic_error_is_operational() -> None:
     assert caught.value.code == "FOAR0001"
     assert caught.value.schema_location is not None
     assert caught.value.schema_location.path[-1] == PathStep(PHASE_NAME, 1)
+
+
+def test_phase_from_rejects_namespace_nodes_as_validation_roots() -> None:
+    schema = _compile(
+        """
+        <s:phase id="ph" from="/root/namespace::*"><s:active pattern="p"/></s:phase>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="true()"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(
+            schema,
+            _instance(b'<root xmlns:e="urn:example"/>'),
+            phase="ph",
+        )
+
+    assert caught.value.stage == "from"
+    assert "namespace" in str(caught.value)
+    assert caught.value.cause is None
 
 
 def test_phase_from_rejects_a_foreign_document_with_typed_provenance() -> None:

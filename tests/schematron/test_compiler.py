@@ -812,13 +812,8 @@ def test_phase_when_and_from_see_parameters_and_preceding_root_lets() -> None:
     assert isinstance(phase.from_, HostedExpression)
 
 
-@pytest.mark.parametrize(
-    "expression",
-    ["$phase_only", "$pattern_only", "$rule_only", "$late"],
-)
-def test_phase_when_does_not_see_phase_pattern_rule_or_later_root_lets(
-    expression: str,
-) -> None:
+@pytest.mark.parametrize("expression", ["$phase_only", "$pattern_only", "$rule_only"])
+def test_phase_when_does_not_see_phase_pattern_or_rule_lets(expression: str) -> None:
     body = f"""
       <s:pattern id="p1">
         <s:let name="pattern_only" value="'p'"/>
@@ -831,7 +826,6 @@ def test_phase_when_does_not_see_phase_pattern_rule_or_later_root_lets(
         <s:let name="phase_only" value="'x'"/>
         <s:active pattern="p1"/>
       </s:phase>
-      <s:let name="late" value="'x'"/>
       <s:pattern id="p2">
         <s:rule context="/"><s:assert test="true()">two</s:assert></s:rule>
       </s:pattern>
@@ -843,6 +837,35 @@ def test_phase_when_does_not_see_phase_pattern_rule_or_later_root_lets(
     assert expression in str(info.value)
     assert info.value.location is not None
     assert info.value.location.path[-1] == PathStep(PHASE_NAME, 1)
+
+
+def test_phase_when_and_from_see_root_lets_declared_after_the_phase() -> None:
+    body = """
+      <s:phase id="ph" when="$late = 'x'" from="/root/a[@id = $late]">
+        <s:active pattern="p1"/>
+      </s:phase>
+      <s:let name="late" value="'x'"/>
+    """ + _two_patterns()
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    phase = compiled.phases["ph"]
+    assert isinstance(phase.when, HostedExpression)
+    assert isinstance(phase.from_, HostedExpression)
+
+
+def test_duplicate_root_lets_still_fail_before_phase_scoping() -> None:
+    body = """
+      <s:let name="dup" value="'one'"/>
+      <s:phase id="ph" when="$dup = 'one'"><s:active pattern="p1"/></s:phase>
+      <s:let name="dup" value="'two'"/>
+    """ + _two_patterns()
+
+    with pytest.raises(SchematronCompileError, match="duplicate variable") as info:
+        _compile(body, attrs='queryBinding="xslt2"')
+
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == LET_NAME
 
 
 @pytest.mark.parametrize(("attribute", "value"), [("when", "("), ("from", "1 +")])

@@ -411,7 +411,7 @@ def test_visit_each_runs_once_per_document_and_preserves_item_identity(
         assert outcome.primary_subject.document is outcome.visited.document
 
 
-def test_from_applies_per_document_and_empty_subordinate_selection_keeps_record(
+def test_from_applies_only_to_the_primary_document(
     tmp_path: Path,
 ) -> None:
     main = _write(tmp_path / "main.xml", "<root><a><b>main</b></a></root>")
@@ -438,14 +438,46 @@ def test_from_applies_per_document_and_empty_subordinate_selection_keeps_record(
     assert main_active.document_uri == instance.document_uri
     assert sub_active is sub_document
     assert main_active.roots == (instance.root_element.children[0],)
-    assert sub_active.roots == ()
+    assert sub_active.roots is None
     assert [(outcome.check_id, outcome.document_uri) for outcome in report.outcomes] == [
         ("r", instance.document_uri)
     ]
     assert [rule.document_uri for rule in report.fired_rules] == [instance.document_uri]
 
 
-def test_shared_subordinate_from_roots_are_evaluated_once_and_reused(
+def test_from_root_variable_bounds_primary_while_subordinate_stays_full(
+    tmp_path: Path,
+) -> None:
+    main = _write(tmp_path / "main.xml", "<root><a><b>main</b></a></root>")
+    sub = _write(tmp_path / "sub.xml", "<root><b>sub</b></root>")
+    schema = _compile(
+        """
+        <s:phase id="ph" from="$scope"><s:active pattern="p"/></s:phase>
+        <s:let name="scope" value="/root/a"/>
+        <s:pattern id="p" documents="'sub.xml'">
+          <s:rule context="b"><s:report id="r" test="true()">seen</s:report></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(main)
+
+    report = validate_xdm(schema, instance, phase="ph")
+
+    main_active, sub_active = report.active_patterns
+    assert main_active.roots == (instance.root_element.children[0],)
+    assert sub_active.roots is None
+    assert [(outcome.check_id, outcome.document_uri) for outcome in report.outcomes] == [
+        ("r", instance.document_uri),
+        ("r", sub.resolve().as_uri()),
+    ]
+    assert [outcome.context.document.document_uri for outcome in report.outcomes] == [
+        instance.document_uri,
+        sub.resolve().as_uri(),
+    ]
+
+
+def test_shared_subordinate_documents_stay_unrestricted_under_from(
     tmp_path: Path,
 ) -> None:
     main = _write(tmp_path / "main.xml", "<root><a><b>main</b></a></root>")
@@ -468,12 +500,10 @@ def test_shared_subordinate_from_roots_are_evaluated_once_and_reused(
 
     p1_main, p1_sub, p2_main, p2_sub = report.active_patterns
     assert p1_main.roots == p2_main.roots
-    assert p1_sub.roots == p2_sub.roots
     assert p1_main.roots is p2_main.roots
-    assert p1_sub.roots is p2_sub.roots
-    assert [root.document for root in p1_sub.roots or ()] == [p1_sub.roots[0].document]
+    assert p1_sub.roots is None
+    assert p2_sub.roots is None
     assert [node_location_path(root) for root in p1_main.roots or ()] == ["/root[1]/a[1]"]
-    assert [node_location_path(root) for root in p1_sub.roots or ()] == ["/root[1]/a[1]"]
     assert [outcome.check_id for outcome in report.outcomes] == ["r1", "r2", "r1", "r2"]
     assert [outcome.document_uri for outcome in report.outcomes] == [
         instance.document_uri,
@@ -522,21 +552,11 @@ def test_any_from_empty_and_overlapping_roots_have_pinned_semantics(
     assert main_active.document_uri == instance.document_uri
     assert sub_active.document_uri == sub_document.document_uri
     assert main_active.roots is not None
-    assert sub_active.roots is not None
+    assert sub_active.roots is None
     assert [root.document for root in main_active.roots] == [instance, instance]
-    assert [root.document for root in sub_active.roots] == [
-        sub_document,
-        sub_document,
-        sub_document,
-    ]
     assert [node_location_path(root) for root in main_active.roots] == [
         "/root[1]/a[1]",
         "/root[1]/a[1]/b[1]",
-    ]
-    assert [node_location_path(root) for root in sub_active.roots] == [
-        "/root[1]/a[1]",
-        "/root[1]/a[1]/b[1]",
-        "/root[1]/c[1]",
     ]
 
     contexts = [outcome.context for outcome in dynamic.outcomes]

@@ -858,6 +858,22 @@ class _Compiler:
         schema_names: set[str] = set(parameters)
         phase_names: set[str] = set()
         pattern_names: set[str] = set()
+        # A phase @when/@from is a dynamically evaluated schema-global query,
+        # so it sees every schema-level root variable, including one declared
+        # after the phase.  Root variable values still evaluate lexically, in
+        # schema order, at the original instance root.
+        root_scope = set(schema_names)
+        root_let_children = [
+            child
+            for child in self._root.children
+            if child.element.namespace_uri == SCHEMATRON_NS and _name(child) == LET_NAME
+        ]
+        for child in root_let_children:
+            name = cast(str, child.attribute("name"))
+            if name in root_scope:
+                _fail(f"duplicate variable name {name!r} in this lexical scope", child)
+            root_scope.add(name)
+        phase_scope = frozenset(root_scope)
         for child in self._root.children:
             if child.element.namespace_uri != SCHEMATRON_NS:
                 continue
@@ -867,7 +883,7 @@ class _Compiler:
                 root_lets.append(compiled)
                 schema_names.add(compiled.name)
             elif name == PHASE_NAME:
-                phase = self._compile_phase(child, schema_names)
+                phase = self._compile_phase(child, schema_names, phase_scope)
                 phases[phase.id] = phase
                 phase_names.update(let.name for let in phase.lets)
             elif name in (PATTERN_NAME, GROUP_NAME):
@@ -946,23 +962,30 @@ class _Compiler:
             for identifier, wrapper in self._property_wrappers.items()
         }
 
-    def _compile_phase(self, wrapper: SourceElement, schema_names: set[str]) -> CompiledPhase:
+    def _compile_phase(
+        self,
+        wrapper: SourceElement,
+        schema_names: set[str],
+        phase_scope: frozenset[str],
+    ) -> CompiledPhase:
         """Compile one phase's conditions, lexical variables, and active table.
 
-        ``@when`` and ``@from`` see the schema parameters and the root
-        variables declared before this phase, exactly as a phase condition is
-        evaluated under the existing global scope.  Phase, pattern, and rule
-        variables are not visible: the phase's own lets are compiled after its
-        conditions, and no pattern has been compiled for this phase's scope.
+        ``@when`` and ``@from`` see every schema parameter and schema-level
+        root variable, including a root variable declared later, because they
+        evaluate dynamically at the original instance root after every root
+        variable binds.  Phase, pattern, and rule variables are not visible.
+        Phase variables themselves keep the lexical schema scope: a phase let
+        sees the parameters and root variables declared before that phase, plus
+        earlier phase variables.
         """
         identifier = cast(str, wrapper.attribute("id"))
         visible = frozenset(schema_names)
         when = None
         if wrapper.attribute("when") is not None:
-            when = self._expression(wrapper, "when", visible, f"phase {identifier!r} when")
+            when = self._expression(wrapper, "when", phase_scope, f"phase {identifier!r} when")
         from_ = None
         if wrapper.attribute("from") is not None:
-            from_ = self._expression(wrapper, "from", visible, f"phase {identifier!r} from")
+            from_ = self._expression(wrapper, "from", phase_scope, f"phase {identifier!r} from")
         lets: list[CompiledLet] = []
         phase_names = set(visible)
         for child in wrapper.children:

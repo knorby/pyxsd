@@ -6,11 +6,12 @@ expander, and the serializers.  Validation returns one immutable
 candidate-major order: every active pattern or group attempts a candidate
 before the next candidate, and each fired rule emits its checks in authored
 order.  An ordinary pattern fires its first matching rule at a node; every
-matching rule of an independent 2025 group fires.  Outcomes from a container's
-subordinate documents follow that original traversal, grouped by container and
-then by the documents query's order.  Active patterns and groups and fired
-rules are retained even when they produce no outcome, because a report
-describes what the schema did, not only what failed.
+matching rule of an independent 2025 group fires.  Without a phase ``from``,
+outcomes from a container's subordinate documents follow that original
+traversal, grouped by container and then by the documents query's order; a
+bounded phase switches to the document-major order described below.  Active
+patterns and groups and fired rules are retained even when they produce no
+outcome, because a report describes what the schema did, not only what failed.
 
 Every record carries the ``pattern_ordinal`` of the container that produced it:
 the container's position in the compiled schema's native order. That ordinal,
@@ -23,10 +24,16 @@ The message classes are data containers.  The message stage fills them from a
 check's compiled message, its diagnostics, and its properties; serializers read
 the parts and their flattened text without reparsing anything.
 
-A 2025 ``phase/@from`` narrows candidate traversal per document.  The native
-active-pattern record retains that document's selected roots, in document
-order and deduplicated by identity, while a record for a document with no
-selected roots keeps an empty tuple and its document identity.
+A 2025 ``phase/@from`` narrows candidate traversal for the original document
+only; documents admitted through ``pattern/@documents`` remain unrestricted.
+The native active-pattern record for the original document retains the
+effective roots, in document order and deduplicated by identity, while an
+empty selection keeps an empty tuple and its document identity.  A bounded
+validation produces outcomes in document-major order: the original document's
+selected candidates first, then each distinct subordinate document in first
+seen order, and for every candidate the applicable patterns in native order.
+A validation without a phase ``from`` keeps the pre-existing candidate-major
+original traversal followed by subordinate passes grouped by container.
 
 A 2025 ``visit-each`` firing keeps two identities.  The fired rule's ``context``
 and every outcome's ``context`` stay the outer matched rule node, while
@@ -258,13 +265,15 @@ class ActivePattern:
     native order; one container applied to two documents yields two records
     that share the ordinal and differ in ``document_uri``.
 
-    ``roots`` records a selected 2025 ``phase/@from`` root set for this
-    document: ``None`` when no phase ``from`` applied, an empty tuple when the
-    selection was empty (the record stays because the pattern was still active
-    for the document), and otherwise the selected nodes in document order,
-    deduplicated by identity.  Every root belongs to the document named by
-    ``document_uri``; the native nodes therefore also carry document identity
-    for later serialization.
+    ``roots`` records an effective 2025 ``phase/@from`` root set for the
+    original document: ``None`` when no phase ``from`` applied or when this is
+    an admitted subordinate document, an empty tuple when the original
+    document's selection was empty (the record stays because the pattern was
+    still active), and otherwise the effective nodes in document order,
+    deduplicated by identity.  ``from`` never restricts a subordinate
+    document, so a subordinate record always carries ``None``.  Every selected
+    root belongs to the original document and lies within any supplied
+    validation subtree.
     """
 
     pattern_id: str | None
@@ -386,9 +395,13 @@ class SchematronReport:
 
     ``schema`` and ``instance`` are the inputs the report describes; they are
     excluded from equality and repr so a report compares by its own findings.
-    ``phase`` is the phase selector the caller supplied.  Outcomes retain
-    production order.  ``is_valid`` is true exactly when no assertion failed:
-    successful reports never invalidate an instance.
+    ``phase`` is the phase selector the caller supplied, including a dynamic
+    ``#ANY`` token.  ``resolved_phase`` is the native authored phase that
+    selection actually chose, or ``None`` when every pattern ran without a
+    selected phase.  Serializers may use the resolved identity; they do not
+    yet emit a 2025 resolved-phase field.  Outcomes retain production order.
+    ``is_valid`` is true exactly when no assertion failed: successful reports
+    never invalidate an instance.
     """
 
     schema: CompiledSchema = field(repr=False, compare=False)
@@ -397,6 +410,7 @@ class SchematronReport:
     active_patterns: tuple[ActivePattern, ...]
     fired_rules: tuple[FiredRule, ...]
     outcomes: tuple[SchematronOutcome, ...]
+    resolved_phase: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "active_patterns", tuple(self.active_patterns))

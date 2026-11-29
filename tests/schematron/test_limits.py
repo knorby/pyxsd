@@ -445,9 +445,10 @@ def test_phase_when_is_charged_to_max_steps() -> None:
     report = schema.validate(
         b"<root/>",
         phase="#ANY",
-        limits=SchematronValidationLimits(execution=ExecutionLimits(max_steps=2)),
+        limits=SchematronValidationLimits(execution=ExecutionLimits(max_steps=100)),
     )
-    assert report.active_patterns == ()
+    assert [pattern.pattern_id for pattern in report.active_patterns] == ["p", "q"]
+    assert [outcome.check_id for outcome in report.outcomes] == ["r", "qr"]
 
 
 def test_phase_from_is_charged_to_max_steps() -> None:

@@ -3,11 +3,12 @@
 One call opens one :class:`~pyxsd.xslt.expression_host.XsltExpressionSession`
 on the compiled schema's host, so every matcher, ``current()`` focus, loaded
 document, and execution budget belongs to that validation alone.  Schema
-parameters bind first, then a 2025 ``#ANY`` selection evaluates each phase's
-``@when`` at the original instance root with those parameters and the
-schema-level root variables that precede the phase.  Only a selected phase
-contributes phase declarations; ``#ALL``, an unrestricted default, and an
-unmatched ``#ANY`` contribute none.  Variables are then evaluated in lexical
+parameters bind first, then a 2025 ``#ANY`` selection evaluates each declared
+phase ``@when`` at the original instance root with those parameters and every
+schema-level root variable.  Only a selected phase contributes phase
+declarations.  ``#ALL``, an unrestricted default, and an unmatched ``#ANY``
+activate every pattern with no phase variables or ``from`` roots.  Variables
+are then evaluated in lexical
 order: schema-level declarations, then the selected phase's declarations, then
 every pattern's declarations in schema order, then the matched rule's
 declarations at the matched node.  Each variable is coerced by its
@@ -62,16 +63,18 @@ matched rule in each document evaluates its own ``visit-each`` sequence.
 
 A selected named or ``#DEFAULT`` phase with a 2025 ``@from`` applies that
 root selection after every subordinate document is loaded.  The expression is
-evaluated once per target document in that document's global scope: the
-supplied original instance for the primary document and the document node for
-a subordinate.  Its nodes define candidate roots for that document only, and
-overlapping roots are traversed once by node identity.  A selected node outside
-the target document is a typed operational error, never a silent switch to
-another document.  ``from`` bounds candidate traversal only; XPath navigation
-from inside rules and variables may still reach the rest of the document.  An
-empty root set retains the active-pattern record and performs no candidate or
-rule work.  The native active-pattern record carries the selected roots for
-later serialization.
+evaluated once at the supplied original instance root and only for that
+original document; documents admitted through ``pattern/@documents`` remain
+unrestricted.  Its nodes define candidate roots in the original document, and
+overlapping roots are traversed once by node identity.  The result is
+intersected with any supplied validation subtree: nodes inside the subtree are
+kept, an ancestor is replaced by the supplied node, and unrelated nodes are
+dropped.  A selected node from another document is a typed operational error.
+``from`` bounds candidate traversal only; XPath navigation from inside rules
+and variables may still reach the rest of the document.  An empty original
+root set retains the active-pattern record and performs no original-document
+work while subordinate documents still run.  The native active-pattern record
+carries the effective original roots for later serialization.
 
 A dynamic evaluation error, an unusable subject or document value, and a
 denied subordinate document abort validation as an operational error with the
@@ -160,9 +163,9 @@ class _PhaseSelection:
     ``phase`` is the authored phase selected by name, ``#DEFAULT`` through
     ``defaultPhase``, or ``#ANY`` as its first true candidate.  It is ``None``
     for ``#ALL``, an unrestricted default, and an unmatched ``#ANY``.
-    ``all_patterns`` distinguishes the two no-phase cases: true activates
-    every pattern with no phase variables or ``from`` roots, while false is an
-    unmatched ``#ANY`` and therefore activates nothing.
+    ``all_patterns`` is true in every no-phase case: all patterns activate
+    with no phase variables or ``from`` roots.  An unmatched ``#ANY`` therefore
+    falls back to the ISO all-patterns behavior, not an empty report.
     """
 
     phase: CompiledPhase | None
@@ -190,16 +193,19 @@ def validate_xdm(
     ``phase`` selects the active patterns.  ``None`` and ``#DEFAULT`` use the
     schema's ``defaultPhase`` when one is declared and otherwise activate every
     pattern; ``#ALL`` activates every pattern without a phase or its variables.
-    ``#ANY`` evaluates each phase's 2025 ``@when`` in document order at
-    ``instance`` with the schema parameters and preceding root variables and
-    selects the first true one; no match returns a valid report with no active
-    patterns, fired rules, or outcomes, never a default or all-pattern
-    fallback.  Any other value names a declared phase and raises
+    ``#ANY`` evaluates only declared ``phase/@when`` conditions in document
+    order at ``instance`` with every schema parameter and schema-level root
+    variable, and selects the first true one.  A phase without ``@when`` is not
+    a candidate.  When no condition is true, every pattern activates with no
+    phase, matching the standard's all-active fallback; the caller's
+    ``report.phase`` stays ``"#ANY"`` while ``report.resolved_phase`` is
+    ``None``.  Any other value names a declared phase and raises
     :class:`~pyxsd.schematron.errors.SchematronEvaluationError` when no such
     phase exists.  A named phase ignores its own ``@when``.  A selected named or
     default phase contributes its own variables and its 2025 ``@from`` root
-    selection, applied separately to each validated document after subordinate
-    loads.  ``#ALL`` and an unrestricted default contribute neither.
+    selection, applied once to the original document and intersected with any
+    supplied subtree.  Subordinate ``pattern/@documents`` documents remain
+    unrestricted.  ``#ALL`` and an unrestricted default contribute neither.
 
     ``parameters`` supplies policy-free values for the schema's top-level
     ``sch:param`` declarations, pyxsd's implementation-defined override for the
@@ -279,24 +285,16 @@ def _validate(
 
     Parameters and schema-level root variables bind first, then dynamic phase
     selection runs against the original instance root with those bindings.
-    Only a selected phase contributes phase variables; an unmatched ``#ANY``
-    returns a valid empty report immediately, before phase or pattern
-    variables and before any subordinate document load.
+    Only a selected phase contributes phase variables and a phase ``from``.
+    An unmatched ``#ANY`` selects no phase and therefore activates every
+    pattern, with every pattern's variables and document loads, exactly like
+    ``#ALL`` or a default without ``defaultPhase``.
     """
     _validate_phase_selector(schema, phase)
 
     variables = _resolve_parameters(schema, session, instance, parameters)
     _evaluate_lets(schema, session, schema.root_lets, instance, variables)
     selection = _phase_selection(schema, phase, session, instance, variables)
-    if selection.phase is None and not selection.all_patterns:
-        return SchematronReport(
-            schema=schema,
-            instance=instance,
-            phase=phase,
-            active_patterns=(),
-            fired_rules=(),
-            outcomes=(),
-        )
     if selection.phase is not None:
         _evaluate_lets(schema, session, selection.phase.lets, instance, variables)
     for pattern in schema.patterns:
@@ -313,8 +311,9 @@ def _validate(
 
     # Load every subordinate document before producing outcomes, so a denied
     # or unusable reference can never leave an earlier outcome as a verdict.
-    # A selected phase's @from applies after these loads, independently to the
-    # original document and to each admitted subordinate.
+    # A selected phase's @from applies after these loads and only to the
+    # original document; pattern/@documents subordinate documents stay
+    # unrestricted.
     documents_by_pattern = tuple(
         (pattern, _subordinate_documents(session, pattern, primary, instance, variables))
         for pattern in active
@@ -327,29 +326,14 @@ def _validate(
         id(pattern): frozenset((primary, *documents)) for pattern, documents in documents_by_pattern
     }
     from_expression = None if selection.phase is None else selection.phase.from_
-    roots_by_pattern: dict[int, tuple[tuple[XdmDocument, tuple[XdmNode, ...]], ...] | None] = {}
-    if from_expression is None:
-        for pattern, _documents in documents_by_pattern:
-            roots_by_pattern[id(pattern)] = None
-    else:
+    primary_roots: tuple[XdmNode, ...] | None = None
+    if from_expression is not None:
         assert selection.phase is not None
-        roots_by_document: dict[int, tuple[XdmNode, ...]] = {}
-        for pattern, documents in documents_by_pattern:
-            per_document: list[tuple[XdmDocument, tuple[XdmNode, ...]]] = []
-            for document in (primary, *documents):
-                key = id(document)
-                if key not in roots_by_document:
-                    anchor: XdmNode = instance if document is primary else document
-                    roots_by_document[key] = _from_roots(
-                        selection.phase, session, document, anchor, variables
-                    )
-                per_document.append((document, roots_by_document[key]))
-            roots_by_pattern[id(pattern)] = tuple(per_document)
+        primary_roots = _from_roots(selection.phase, session, instance, variables)
 
     active_patterns_list: list[ActivePattern] = []
     for pattern, documents in documents_by_pattern:
-        bounds = roots_by_pattern[id(pattern)]
-        if bounds is None:
+        if primary_roots is None:
             # The pattern runs over the original document and each subordinate.
             applied = (document_uri, *(document.document_uri for document in documents))
             for applied_to in applied:
@@ -363,7 +347,17 @@ def _validate(
                     )
                 )
             continue
-        for document, roots in bounds:
+        active_patterns_list.append(
+            ActivePattern(
+                pattern_id=pattern.id,
+                origin=pattern.origin,
+                document_uri=document_uri,
+                pattern_ordinal=ordinals[id(pattern)],
+                kind=pattern.kind,
+                roots=primary_roots,
+            )
+        )
+        for document in documents:
             active_patterns_list.append(
                 ActivePattern(
                     pattern_id=pattern.id,
@@ -371,14 +365,13 @@ def _validate(
                     document_uri=document.document_uri,
                     pattern_ordinal=ordinals[id(pattern)],
                     kind=pattern.kind,
-                    roots=roots,
                 )
             )
     active_patterns = tuple(active_patterns_list)
 
     fired_rules: list[FiredRule] = []
     outcomes: list[SchematronOutcome] = []
-    if from_expression is None:
+    if primary_roots is None:
         for candidate in _candidates(instance):
             for pattern in active:
                 _scan_candidate(
@@ -415,8 +408,9 @@ def _validate(
         _scan_bounded_documents(
             schema,
             session,
+            primary,
+            primary_roots,
             documents_by_pattern,
-            roots_by_pattern,
             instance_documents,
             variables,
             counter,
@@ -432,14 +426,16 @@ def _validate(
         active_patterns=active_patterns,
         fired_rules=tuple(fired_rules),
         outcomes=tuple(outcomes),
+        resolved_phase=None if selection.phase is None else selection.phase.id,
     )
 
 
 def _scan_bounded_documents(
     schema: CompiledSchema,
     session: XsltExpressionSession,
+    primary: XdmDocument,
+    primary_roots: tuple[XdmNode, ...],
     documents_by_pattern: tuple[tuple[CompiledPattern, tuple[XdmDocument, ...]], ...],
-    roots_by_pattern: Mapping[int, tuple[tuple[XdmDocument, tuple[XdmNode, ...]], ...] | None],
     instance_documents: Mapping[int, frozenset[XdmDocument]],
     variables: dict[str, XdmSequence],
     counter: SchematronBudgetCounter,
@@ -447,34 +443,35 @@ def _scan_bounded_documents(
     outcomes: list[SchematronOutcome],
     ordinals: Mapping[int, int],
 ) -> None:
-    """Scan each document's selected roots once, then its applicable patterns.
+    """Scan a bounded original document, then every subordinate whole.
 
-    Documents are visited in first-seen order: the original document first,
-    then each admitted subordinate in pattern and documents-query order.  A
-    document's roots are traversed once, deduplicated by node identity, and
-    every active pattern for that document sees the same candidate order.  An
-    empty root set performs no candidate or rule work but its active-pattern
-    records were already retained by the caller.
+    The original document's selected roots are traversed once, deduplicated by
+    node identity.  Documents are then visited in first-seen order: the
+    original first, then each admitted subordinate in pattern and
+    documents-query order.  Every subordinate uses whole-document traversal
+    because ``phase/@from`` never restricts a ``pattern/@documents`` document.
+    For each candidate the applicable patterns run in native order, making
+    this bounded mode document-major.  An empty original root set performs no
+    original-document work but subordinate documents still run.
     """
-    order: list[XdmDocument] = []
-    patterns_by_document: dict[int, list[CompiledPattern]] = {}
-    roots_by_document: dict[int, tuple[XdmNode, ...]] = {}
-    for pattern, _documents in documents_by_pattern:
-        bounds = roots_by_pattern[id(pattern)]
-        assert bounds is not None
-        for document, roots in bounds:
+    order: list[XdmDocument] = [primary]
+    patterns_by_document: dict[int, list[CompiledPattern]] = {
+        id(primary): [pattern for pattern, _documents in documents_by_pattern]
+    }
+    for pattern, documents in documents_by_pattern:
+        for document in documents:
             key = id(document)
             if key not in patterns_by_document:
                 order.append(document)
                 patterns_by_document[key] = []
-                roots_by_document[key] = roots
             patterns_by_document[key].append(pattern)
 
     for document in order:
-        roots = roots_by_document[id(document)]
-        if not roots:
+        roots = primary_roots if document is primary else None
+        if roots is not None and not roots:
             continue
-        for candidate in _root_candidates(roots):
+        candidates = _candidates(document) if roots is None else _root_candidates(roots)
+        for candidate in candidates:
             for pattern in patterns_by_document[id(document)]:
                 _scan_candidate(
                     schema,
@@ -512,39 +509,50 @@ def _root_candidates(roots: tuple[XdmNode, ...]) -> Iterator[XdmNode]:
 def _from_roots(
     phase: CompiledPhase,
     session: XsltExpressionSession,
-    document: XdmDocument,
-    anchor: XdmNode,
+    supplied: XdmNode,
     variables: dict[str, XdmSequence],
 ) -> tuple[XdmNode, ...]:
-    """Evaluate one phase ``@from`` for *document* and return its roots.
+    """Evaluate one phase ``@from`` at the supplied instance and bound its roots.
 
-    *anchor* is the document's global-scope context: the supplied original
-    instance for the primary document and the document node for a subordinate.
-    Every selected item must be a node owned by *document*; an atomic item or
-    a node from a constructed, detached, or otherwise foreign tree is an
-    operational error, never a silently substituted document.  Repeated and
-    overlapping roots collapse by node identity and sort into document order.
+    The expression runs once at *supplied*, the original validation root, and
+    its nodes must belong to that document.  The result is then intersected
+    with the supplied validation subtree: a selected node inside the subtree
+    is kept, an ancestor of the supplied node is replaced by the supplied node,
+    and an unrelated node is dropped.  This preserves the public subtree
+    contract instead of letting ``from`` escape it.  A selected atomic item, a
+    namespace node, or a node from a constructed, detached, or foreign tree is
+    an operational error.  Repeated and overlapping roots collapse by node
+    identity and sort into document order.
     """
     assert phase.from_ is not None
+    document = supplied.document
     session.take_step()
     try:
-        selection = session.evaluate(phase.from_, context=anchor, variables=variables)
+        selection = session.evaluate(phase.from_, context=supplied, variables=variables)
     except (XsltError, ResourcePolicyError) as error:
-        _raise_operation("from", anchor, error, origin=phase.origin)
+        _raise_operation("from", supplied, error, origin=phase.origin)
     roots: dict[int, XdmNode] = {}
     for item in selection:
         if not isinstance(item, XdmNode):
             _raise_operation(
                 "from",
-                anchor,
+                supplied,
                 None,
                 origin=phase.origin,
                 detail=f"a from value must select nodes, not {type(item).__name__}",
             )
+        if item.kind is NodeKind.NAMESPACE:
+            _raise_operation(
+                "from",
+                supplied,
+                None,
+                origin=phase.origin,
+                detail="a from value cannot select a namespace node as a validation root",
+            )
         if item.document is not document:
             _raise_operation(
                 "from",
-                anchor,
+                supplied,
                 None,
                 origin=phase.origin,
                 detail=(
@@ -552,8 +560,21 @@ def _from_roots(
                     f"not the validated document {document.document_uri!r}"
                 ),
             )
-        roots[id(item)] = item
+        if item is supplied or _is_descendant(item, supplied):
+            roots[id(item)] = item
+        elif _is_descendant(supplied, item):
+            roots[id(supplied)] = supplied
     return tuple(sorted(roots.values(), key=lambda node: node.document_order))
+
+
+def _is_descendant(node: XdmNode, ancestor: XdmNode) -> bool:
+    """Whether *node* is a strict descendant of *ancestor*."""
+    current = node.parent
+    while current is not None:
+        if current is ancestor:
+            return True
+        current = current.parent
+    return False
 
 
 def _validate_phase_selector(schema: CompiledSchema, phase: str | None) -> None:
@@ -581,9 +602,11 @@ def _phase_selection(
     ``#ALL`` and a default with no ``defaultPhase`` activate every pattern
     without a phase or its variables.  ``#DEFAULT`` resolves only through the
     authored ``defaultPhase`` and never scans phase conditions.  A named phase
-    ignores its ``@when`` guard.  ``#ANY`` scans phases in document order and
-    stops at the first true condition; no selected phase means no pattern is
-    active rather than an implicit default or all-pattern fallback.
+    ignores its ``@when`` guard.  ``#ANY`` scans only phases that declare
+    ``@when``, in document order, and stops at the first true condition.  A
+    phase without ``@when`` is not a candidate.  When no condition is true,
+    every pattern activates with no phase, matching ISO Schematron's all-active
+    fallback.
     """
     if phase is None or phase == "#DEFAULT":
         name = schema.default_phase
@@ -594,9 +617,11 @@ def _phase_selection(
         return _PhaseSelection(None, all_patterns=True)
     if phase == "#ANY":
         for candidate in schema.phases.values():
-            if _phase_condition(candidate, session, instance, variables):
+            if candidate.when is not None and _phase_condition(
+                candidate, session, instance, variables
+            ):
                 return _PhaseSelection(candidate, all_patterns=False)
-        return _PhaseSelection(None, all_patterns=False)
+        return _PhaseSelection(None, all_patterns=True)
     return _PhaseSelection(schema.phases[phase], all_patterns=False)
 
 
@@ -606,17 +631,18 @@ def _phase_condition(
     instance: XdmNode,
     variables: dict[str, XdmSequence],
 ) -> bool:
-    """Evaluate one 2025 ``phase/@when`` at the original instance root.
+    """Evaluate one declared 2025 ``phase/@when`` at the original instance root.
 
-    A missing condition is true.  The expression sees the schema parameters
-    and root variables but no phase, pattern, or rule variable.  Any dynamic
-    failure propagates as an operational error located at the phase.
+    Only phases with a ``when`` reach this helper.  The expression sees every
+    schema parameter and schema-level root variable but no phase, pattern, or
+    rule variable.  Any dynamic failure propagates as an operational error
+    located at the phase.
     """
-    if phase.when is None:
-        return True
+    expression = phase.when
+    assert expression is not None
     session.take_step()
     try:
-        return session.ebv(phase.when, context=instance, variables=variables)
+        return session.ebv(expression, context=instance, variables=variables)
     except (XsltError, ResourcePolicyError) as error:
         _raise_operation("when", instance, error, origin=phase.origin)
 

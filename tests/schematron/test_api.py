@@ -322,10 +322,13 @@ def test_any_phase_is_accepted_by_the_public_facade() -> None:
 
     assert [outcome.check_id for outcome in selected.outcomes] == ["a2"]
     assert selected.phase == "#ANY"
+    assert selected.resolved_phase == "dynamic"
     assert selected.active_patterns[0].roots is not None
     assert node_location_path(selected.active_patterns[0].roots[0]) == "/root[1]/a[1]"
-    assert empty.outcomes == ()
-    assert empty.active_patterns == ()
+    assert [pattern.pattern_id for pattern in empty.active_patterns] == ["p1", "p2"]
+    assert [outcome.check_id for outcome in empty.outcomes] == ["a1", "a2"]
+    assert empty.phase == "#ANY"
+    assert empty.resolved_phase is None
 
 
 def test_raw_instance_uses_an_explicit_resource_policy(tmp_path: Path) -> None:

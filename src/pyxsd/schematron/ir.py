@@ -460,19 +460,21 @@ class CompiledPhase:
     and before pattern variables whenever this phase is selected.
 
     ``when`` is the compiled 2025 ``@when`` condition, evaluated as an
-    effective boolean value at the original primary instance root with the
-    schema parameters and preceding root variables.  A validation consults it
+    effective boolean value at the original primary instance root with every
+    schema parameter and schema-level root variable.  A validation consults it
     only when selecting a phase dynamically (``#ANY``); an explicitly named
     phase and a ``#DEFAULT`` resolving to a declared ``defaultPhase`` never
-    evaluate it.  ``None`` means the condition is true.
+    evaluate it.  A phase without ``when`` is not a ``#ANY`` candidate at all;
+    when no declared ``when`` is true, every pattern is active.
 
-    ``from_`` is the compiled 2025 ``@from`` root selection, evaluated at each
-    validated document's global scope with the same parameters and variables.
-    It bounds the candidate roots of that document without restricting XPath
-    navigation from inside rules.  A validation uses it only when the phase
-    was selected by name or by ``#DEFAULT`` through ``defaultPhase``.
-    ``origin`` is the phase element's occurrence, which locates a static or
-    dynamic failure in either expression.
+    ``from_`` is the compiled 2025 ``@from`` root selection, evaluated once at
+    the supplied original instance root with the same parameters and
+    variables.  It bounds the original document's candidate roots without
+    restricting XPath navigation from inside rules, and it never applies to
+    documents admitted through ``pattern/@documents``.  A validation uses it
+    only when the phase was selected by name or by ``#DEFAULT`` through
+    ``defaultPhase``.  ``origin`` is the phase element's occurrence, which
+    locates a static or dynamic failure in either expression.
     """
 
     id: str
