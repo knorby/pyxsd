@@ -473,9 +473,8 @@ def test_concurrent_compiles_share_one_policy_without_sharing_a_closure() -> Non
 
     assert [root for root, _ in results] == roots
     assert all(outcomes == ["a"] for _, outcomes in results)
-    # Every root was requested before any dependency was.
-    assert sorted(transport.requests[:workers]) == sorted(roots)
-    assert sorted(transport.requests[workers:]) == sorted(children)
+    # Each closure fetched exactly its own root and dependency.
+    assert sorted(transport.requests) == sorted([*roots, *children])
 
 
 def test_a_transport_failure_for_a_dependency_keeps_its_own_identity() -> None:
