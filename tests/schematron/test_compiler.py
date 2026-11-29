@@ -3179,3 +3179,35 @@ def test_parameter_type_counts_toward_the_expression_budget(
     else:
         compiled = _compile(body, limits=limits)
         assert compiled.parameter_type is not None
+
+
+# -- 2025 active-pattern/group SVRL metadata --------------------------------
+
+
+def test_pattern_and_group_title_role_and_documents_source_compile() -> None:
+    body = """
+      <s:pattern id="p" role="main-role">
+        <s:title>Pattern Title</s:title>
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:group id="g" role="group-role" documents="'sub.xml'">
+        <s:title/>
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:group>
+      <s:group id="plain"/>
+    """
+
+    compiled = _compile(body)
+
+    pattern, group, plain = compiled.patterns
+    assert (pattern.title, pattern.role, pattern.documents_source) == (
+        "Pattern Title",
+        "main-role",
+        None,
+    )
+    assert (group.title, group.role, group.documents_source) == (
+        "",
+        "group-role",
+        "'sub.xml'",
+    )
+    assert (plain.title, plain.role, plain.documents_source) == (None, None, None)

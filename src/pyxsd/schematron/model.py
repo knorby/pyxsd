@@ -20,6 +20,13 @@ container with its own fired rules and outcomes. The authored ``pattern_id`` is
 optional, so it never identifies a record: two identifier-less containers stay
 distinct through their ordinals.
 
+Every firing also carries a report-unique ``firing_id``, and every outcome
+carries the identity of the firing that produced it. That is the exact pairing
+key for identifier-less group rules that fire at one node, where an ordinal
+plus context cannot tell two firings apart. A report also retains the instance
+documents it owned, primary first, so a serializer can distinguish a real
+instance node from a constructed temporary tree without guessing from a path.
+
 The message classes are data containers.  The message stage fills them from a
 check's compiled message, its diagnostics, and its properties; serializers read
 the parts and their flattened text without reparsing anything.
@@ -50,7 +57,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.schematron.ir import CompiledSchema, PatternKind
-from pyxsd.xdm.nodes import NodeKind, XdmNode
+from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xdm.values import XdmItem
 
 if TYPE_CHECKING:
@@ -274,6 +281,13 @@ class ActivePattern:
     document, so a subordinate record always carries ``None``.  Every selected
     root belongs to the original document and lies within any supplied
     validation subtree.
+
+    ``title``, ``role``, and ``documents_source`` are the compiled container
+    metadata the 2025 SVRL active-set attributes report: the authored title
+    (including an empty one), the authored role, and the lexical
+    ``@documents`` query source.  ``documents_source`` is not
+    ``document_uri``; it says what the container queried, while the record's
+    own ``document_uri`` says which document this run describes.
     """
 
     pattern_id: str | None
@@ -282,6 +296,9 @@ class ActivePattern:
     pattern_ordinal: int | None = None
     kind: PatternKind = "pattern"
     roots: tuple[XdmNode, ...] | None = None
+    title: str | None = None
+    role: str | None = None
+    documents_source: str | None = None
 
     def __post_init__(self) -> None:
         if self.roots is not None:
@@ -303,6 +320,13 @@ class FiredRule:
     The visited items never replace ``context``: the outer matched node remains
     the rule-selection identity, while each outcome also retains its own
     visited item.
+
+    ``firing_id`` is the runtime-assigned identity of this firing within its
+    report.  It is a native pairing key, never an authored identifier and never
+    a fabricated SVRL attribute; identifier-less group rules that fire at one
+    node stay distinct through it.  ``visit_each_source`` is the compiled
+    ``@visit-each`` expression text, ``flag`` its resolved rule flag token
+    list, and ``role`` its resolved rule role.
     """
 
     pattern_id: str | None
@@ -312,10 +336,15 @@ class FiredRule:
     document_uri: str | None
     pattern_ordinal: int | None = None
     visited: tuple[XdmItem, ...] | None = None
+    firing_id: int | None = None
+    visit_each_source: str | None = None
+    flag: tuple[str, ...] = ()
+    role: str | None = None
 
     def __post_init__(self) -> None:
         if self.visited is not None:
             object.__setattr__(self, "visited", tuple(self.visited))
+        object.__setattr__(self, "flag", tuple(self.flag))
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,6 +381,12 @@ class SchematronOutcome:
     supplies no subject and therefore no invented path or byte span.
     ``primary_subject`` still falls back to the real outer ``context`` in that
     case.
+
+    ``firing_id`` is the runtime-assigned identity of the firing that produced
+    this outcome, the same value carried by its :class:`FiredRule`.  It pairs
+    outcomes with their own firing even when several identifier-less group
+    rules fire at one node; it is never an authored identifier or an SVRL
+    attribute.
     """
 
     kind: OutcomeKind
@@ -376,6 +411,7 @@ class SchematronOutcome:
     severity: str | None = None
     visited: XdmItem | None = None
     visited_ordinal: int | None = None
+    firing_id: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "subjects", tuple(self.subjects))
@@ -398,10 +434,17 @@ class SchematronReport:
     ``phase`` is the phase selector the caller supplied, including a dynamic
     ``#ANY`` token.  ``resolved_phase`` is the native authored phase that
     selection actually chose, or ``None`` when every pattern ran without a
-    selected phase.  Serializers may use the resolved identity; they do not
-    yet emit a 2025 resolved-phase field.  Outcomes retain production order.
-    ``is_valid`` is true exactly when no assertion failed: successful reports
-    never invalidate an instance.
+    selected phase.  SVRL and JSON report the resolved identity; they never
+    serialize a pseudo-selector as a phase name.  Outcomes retain production
+    order.  ``is_valid`` is true exactly when no assertion failed: successful
+    reports never invalidate an instance.
+
+    ``documents`` holds every instance document this validation owned, in
+    first-seen order: the supplied primary document followed by each distinct
+    admitted subordinate document.  It is the native ownership set serializers
+    use to decide whether a message-part or visited node has a real instance
+    location; a constructed temporary tree or foreign document is not in it.
+    Like the inputs, it is excluded from equality and repr.
     """
 
     schema: CompiledSchema = field(repr=False, compare=False)
@@ -411,11 +454,13 @@ class SchematronReport:
     fired_rules: tuple[FiredRule, ...]
     outcomes: tuple[SchematronOutcome, ...]
     resolved_phase: str | None = None
+    documents: tuple[XdmDocument, ...] = field(default=(), repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "active_patterns", tuple(self.active_patterns))
         object.__setattr__(self, "fired_rules", tuple(self.fired_rules))
         object.__setattr__(self, "outcomes", tuple(self.outcomes))
+        object.__setattr__(self, "documents", tuple(self.documents))
 
     @property
     def failed_assertions(self) -> tuple[SchematronOutcome, ...]:
@@ -448,11 +493,13 @@ class SchematronReport:
         return validation_report(self)
 
     def to_svrl(self) -> str:
-        """Serialize this report as ISO SVRL.
+        """Serialize this report as ISO 2025 SVRL.
 
-        Serialization reads only the native active-pattern, fired-rule, and
+        Serialization reads only the native active-set, fired-rule, and
         outcome records.  No instance text is reparsed, no XSLT is run, and the
-        output contains no generator marker.
+        output contains no generator marker.  Firing identity pairs outcomes
+        with their own firing, and a document location is emitted only where
+        the grammar's anyURI type can represent it.
         """
         from pyxsd.schematron.svrl import serialize_svrl
 
@@ -461,10 +508,11 @@ class SchematronReport:
     def to_json(self) -> str:
         """Serialize this report as deterministic, object-explicit JSON.
 
-        The payload states the outcome kind, identifiers, flags, link
-        metadata, message parts, subject paths and spans, diagnostics,
-        properties, phase, document identity, and validity with plain JSON
-        values only.
+        The payload states the outcome kind, firing identity, identifiers,
+        flags, link metadata, message parts, subject paths and spans,
+        diagnostics, properties, the caller's phase selector, the resolved
+        phase identity, document identity, and validity with plain JSON values
+        only.
         """
         from pyxsd.schematron.svrl import serialize_json
 

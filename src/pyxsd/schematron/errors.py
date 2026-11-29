@@ -63,16 +63,27 @@ class SchematronEvaluationError(SchematronError):
     successful report.  ``location`` names the instance occurrence being
     evaluated, ``schema_location`` the responsible rule, check, or variable
     declaration, and ``pattern_id``/``rule_id``/``check_id`` identify the
-    producing definitions when the failure has them.  ``stage`` names the work
-    that failed (``"parameters"``, ``"let"``, ``"visit-each"``, ``"phase"``,
-    ``"when"``, ``"from"``, ``"context"``, ``"check"``, ``"subject"``,
-    ``"message"``, ``"diagnostic"``, ``"property"``, ``"flag"``, ``"role"``,
-    ``"severity"``, or ``"documents"``),
+    producing definitions when the failure has them.  ``document_uri`` is the
+    URI of the instance document that owns ``location``, or ``None`` when the
+    instance was parsed without one; it is never substituted from the primary
+    document when a visited subordinate supplied the location.  ``stage``
+    names the work that failed (``"parameters"``, ``"let"``, ``"visit-each"``,
+    ``"phase"``, ``"when"``, ``"from"``, ``"context"``, ``"check"``,
+    ``"subject"``, ``"message"``, ``"diagnostic"``, ``"property"``, ``"flag"``,
+    ``"role"``, ``"severity"``, or ``"documents"``),
     ``code`` preserves the original XSLT/XPath error code, and ``cause``
     retains the original exception.  A resource policy's refusal of a
     subordinate ``doc()``/``document()`` read is such a failure at any of
     those stages: ``cause`` is that ``ResourcePolicyError`` and ``code`` is
-    ``None``, because no XSLT or XPath error occurred.
+    ``None`` because no XSLT or XPath error occurred.
+
+    ``outer_context`` is the structured occurrence of the outer matched rule
+    context, independent of where ``location`` points.  ``visited_ordinal`` and
+    ``visited_item`` retain a 2025 ``@visit-each`` failure's item position and
+    bounded display text; they are ``None`` when no visited item was in force.
+    ``visited_item`` is a display value, not a parsed message field: rewriting
+    the rendered message can never change the structured identity.  The
+    explicit ``svrl:error`` serializer reads these attributes directly.
     """
 
     def __init__(
@@ -87,6 +98,10 @@ class SchematronEvaluationError(SchematronError):
         code: str | None = None,
         cause: BaseException | None = None,
         stage: str | None = None,
+        document_uri: str | None = None,
+        outer_context: IssueLocation | None = None,
+        visited_ordinal: int | None = None,
+        visited_item: str | None = None,
     ) -> None:
         super().__init__(message)
         self.location = location
@@ -97,6 +112,10 @@ class SchematronEvaluationError(SchematronError):
         self.code = code
         self.cause = cause
         self.stage = stage
+        self.document_uri = document_uri
+        self.outer_context = outer_context
+        self.visited_ordinal = visited_ordinal
+        self.visited_item = visited_item
 
 
 class SchematronLimitError(SchematronError):

@@ -3,38 +3,77 @@
 Every serializer reads the immutable native report directly.  Active patterns,
 fired rules, and outcomes are never inferred from a path string, reparsed from
 instance text, or reordered beyond the SVRL grouping that the standard
-requires: each native active-pattern record is an empty root child followed by
-its fired rules and their outcomes as root-level siblings, in production order.
-A record belongs to an active pattern through the pattern ordinal it carries
-and its document URI, never through the optional authored ``id``: several
-identifier-less patterns on one document therefore keep their own rules and
-outcomes, and no identifier is invented for them.
+requires: each native active-set record is an empty root child followed by its
+fired rules and their outcomes as root-level siblings, in production order.
+A record belongs to its active set through the pattern ordinal it carries and
+its document URI, never through the optional authored ``id``: several
+identifier-less containers on one document therefore keep their own rules and
+outcomes, and no identifier is invented for them.  Outcomes pair with a fired
+rule through the runtime's immutable ``firing_id``, not through list position,
+so identifier-less group rules that fire at one node stay distinct.
+
+The serializer emits the 2025 SVRL shape.  Ordinary patterns become
+``svrl:active-pattern`` and independent groups become ``svrl:active-group``;
+each carries the grammar-defined ``@id``, ``@name`` (the authored title),
+``@role``, and ``@documents`` (the lexical ``@documents`` query source, never
+the loaded instance URI).  A fired rule carries its real outer context
+document location in ``@document``, its compiled ``@visit-each`` expression
+text, and its resolved rule flag/role.  XSD 1.0 rejects the common
+``file:///path`` anyURI form because its authority is empty, so a local file
+URI is represented by its percent-encoded absolute path there; the native
+model and JSON keep the exact URI.  A failed assertion or successful report
+carries its dynamic severity, its token-list flags, and its rich text.  The
+root carries the schema's ``schematronEdition`` and the resolved phase
+identity; the caller's ``#ANY``/``#ALL``/``#DEFAULT`` selector is never
+serialized as a phase name.
 
 SVRL uses a fixed ``svrl`` prefix unless a schema namespace already claims it.
 Element and attribute names in location paths use Clark notation, while foreign
 rich-text markup receives deterministic ``nsN`` prefixes that avoid every
 declared prefix.  JSON and generic issues encode explicit fields and spans; no
-serializer writes an object ``repr``, a generator comment, or a library marker.
+serializer writes an object ``repr``, a generator comment, or a library
+marker.  A constructed temporary-tree node never contributes a synthetic path,
+document URI, or byte span: JSON states that explicitly and SVRL simply omits
+what the grammar cannot carry.  A foreign parsed document's node keeps its own
+real URI but gains no path or span it does not own as a validated instance.
 
-Standard SVRL cannot represent every native detail.  A diagnostic's ``role`` is
-therefore omitted from ``svrl:diagnostic-reference`` (the grammar permits only
-``@diagnostic``) while remaining in the native model and JSON.  Diagnostic
-language moves to the nested ``svrl:text``; property ``role``/``scheme`` remain
-on ``svrl:property-reference`` and its language moves to the nested text.
+Standard SVRL cannot represent every native detail.  A diagnostic's ``role``
+is emitted on ``svrl:diagnostic-reference`` because the 2025 grammar permits
+it, while diagnostic language moves to the nested ``svrl:text``; property
+``role``/``scheme`` remain on ``svrl:property-reference``.  A firing identity,
+role on an outcome attached to no active slot, and other native-only values
+remain in the native model and JSON.
 
 Malformed reports and rich content that cannot be represented losslessly raise
-:class:`SchematronSerializationError` before invalid SVRL is returned.
+:class:`SchematronSerializationError` before invalid SVRL is returned.  The
+2025 grammar admits zero active sets only in its error-only form, which normal
+validation never produces; a normal report with no active pattern or group
+therefore raises instead of emitting an unrepresentable document.
+
+:func:`schematron_error_to_svrl` is the explicit path for a caught native
+error: it emits a grammar-valid root-level ``svrl:error`` from the error's
+typed document/location/code fields.  Normal validation still raises, and no
+caught error is ever converted into a successful report or an instance
+verdict.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import cast
+from urllib.parse import quote, urlsplit
 from xml.sax.saxutils import escape
 
 from pyxsd.locations import IssueLocation
 from pyxsd.namespaces import XML_NS, namespace_of
+from pyxsd.relaxng.uris import normalize_uri_reference
+from pyxsd.schematron.errors import (
+    SchematronCompileError,
+    SchematronError,
+    SchematronEvaluationError,
+)
 from pyxsd.schematron.ir import SCHEMATRON_NS
 from pyxsd.schematron.model import (
     ActivePattern,
@@ -49,11 +88,12 @@ from pyxsd.schematron.model import (
     node_location_path,
 )
 from pyxsd.validation import ValidationReport
-from pyxsd.xdm.nodes import XdmNode
+from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 
 __all__ = [
     "SVRL_NS",
     "SchematronSerializationError",
+    "schematron_error_to_svrl",
     "serialize_json",
     "serialize_svrl",
     "validation_report",
@@ -65,15 +105,18 @@ SVRL_NS = "http://purl.oclc.org/dsdl/svrl"
 _SVRL_PREFIX = "svrl"
 _INDENT = "  "
 _FAILED_ASSERT = "failed_assert"
+_NMTOKEN = re.compile(r"^[\w.\-:]+$", re.UNICODE)
 
 
 class SchematronSerializationError(ValueError):
     """One native report or rich-text value has no lossless standard SVRL form.
 
     The serializer raises this before returning output for a report with no
-    active pattern, records for an undeclared active pattern, outcomes without
-    their firing rule, or message parts that the SVRL grammar cannot represent.
-    It also rejects characters forbidden by XML 1.0.
+    active pattern or group, records for an undeclared active set, outcomes
+    without their firing rule, ambiguous firings that carry no native identity,
+    a phase value that is not an ``xsd:NMTOKEN``, a malformed flag token list,
+    a subject outside every instance document, or message parts that the SVRL
+    grammar cannot represent.  It also rejects characters forbidden by XML 1.0.
     """
 
 
@@ -100,8 +143,10 @@ _SVRL_DIRECTION_ELEMENTS = {
 def validation_report(report: SchematronReport) -> ValidationReport:
     """Project *report* to one :class:`~pyxsd.validation.ValidationReport`."""
     projected = ValidationReport()
+    documents = _instance_documents(report)
     for outcome in report.outcomes:
-        details = _outcome_fields(outcome)
+        details = _outcome_fields(outcome, documents)
+        _require_subject_node(outcome.primary_subject, documents)
         details["phase"] = report.phase
         add = projected.add_error if outcome.kind == _FAILED_ASSERT else projected.add_warning
         add(
@@ -129,22 +174,38 @@ def _issue_message(outcome: SchematronOutcome) -> str:
 # -- explicit field payloads --------------------------------------------------
 
 
-def _outcome_fields(outcome: SchematronOutcome) -> dict[str, object]:
+def _instance_documents(report: SchematronReport) -> frozenset[XdmDocument]:
+    """Return the documents whose nodes may carry a real instance location.
+
+    A runtime report records every owned instance document.  A hand-built
+    report predates that field, so its primary document is the safe fallback;
+    a synthetic or foreign tree is never added implicitly.
+    """
+    if report.documents:
+        return frozenset(report.documents)
+    return frozenset((report.instance.document,))
+
+
+def _outcome_fields(
+    outcome: SchematronOutcome, documents: frozenset[XdmDocument]
+) -> dict[str, object]:
     """Return the explicit, JSON-safe fields of one outcome."""
     return {
         "kind": outcome.kind,
+        "firing_id": outcome.firing_id,
         "test": outcome.test,
         "pattern_id": outcome.pattern_id,
         "pattern_ordinal": outcome.pattern_ordinal,
         "rule_id": outcome.rule_id,
         "check_id": outcome.check_id,
-        "document_uri": outcome.document_uri,
+        "document_uri": outcome.context.owner_document_uri,
         "context": node_location_path(outcome.context),
         "origin": _location_payload(outcome.origin),
-        "message": _message_payload(outcome.message),
-        "subjects": [_subject_payload(node) for node in outcome.subjects],
-        "diagnostics": [_diagnostic_payload(item) for item in outcome.diagnostics],
-        "properties": [_property_payload(item) for item in outcome.properties],
+        "message": _message_payload(outcome.message, documents),
+        "subjects": [_subject_payload(node, documents) for node in outcome.subjects],
+        "visited": _visited_payload(outcome, documents),
+        "diagnostics": [_diagnostic_payload(item, documents) for item in outcome.diagnostics],
+        "properties": [_property_payload(item, documents) for item in outcome.properties],
         "flags": list(outcome.flags),
         "language": outcome.language,
         "role": outcome.role,
@@ -155,35 +216,122 @@ def _outcome_fields(outcome: SchematronOutcome) -> dict[str, object]:
     }
 
 
-def _message_payload(message: SchematronMessage | None) -> dict[str, object] | None:
+def _visited_payload(
+    outcome: SchematronOutcome, documents: frozenset[XdmDocument]
+) -> dict[str, object] | None:
+    """Return one ``visit-each`` item with only its own real location.
+
+    A node owned by a validated instance document keeps its path, document URI,
+    and span.  A constructed temporary tree, foreign ``doc()`` tree, or atomic
+    item keeps its native identity but no instance location; ``instance_node``
+    records that distinction explicitly.
+    """
+    if outcome.visited is None and outcome.visited_ordinal is None:
+        return None
+    item = outcome.visited
+    payload: dict[str, object] = {
+        "ordinal": outcome.visited_ordinal,
+        "path": None,
+        "document_uri": None,
+        "span": None,
+        "instance_node": False,
+        "value": None,
+    }
+    if isinstance(item, XdmNode):
+        if item.document in documents:
+            span = item.source_span()
+            payload.update(
+                {
+                    "path": node_location_path(item),
+                    "document_uri": item.owner_document_uri,
+                    "span": None if span is None else {"start": span.start, "end": span.end},
+                    "instance_node": True,
+                }
+            )
+        else:
+            # A foreign parsed tree is not a validated instance document, so
+            # it gets no path or span; its own document URI is still real and
+            # must not be replaced by the primary document's URI.
+            payload["document_uri"] = item.owner_document_uri
+        return payload
+    if item is not None:
+        value = getattr(item, "string_value", None)
+        if isinstance(value, str):
+            payload["value"] = value
+    return payload
+
+
+def _message_payload(
+    message: SchematronMessage | None, documents: frozenset[XdmDocument]
+) -> dict[str, object] | None:
     """Return one message as explicit text and part fields."""
     if message is None:
         return None
     return {
         "text": message.text,
-        "parts": [_part_payload(part) for part in message.parts],
+        "parts": [_part_payload(part, documents) for part in message.parts],
     }
 
 
-def _part_payload(part: MessagePart) -> dict[str, object]:
+def _part_payload(part: MessagePart, documents: frozenset[XdmDocument]) -> dict[str, object]:
     """Return one message part without object identity or Python syntax."""
     return {
         "text": part.text,
         "name": part.name,
         "attributes": [{"name": name, "value": value} for name, value in part.attributes],
-        "nodes": [
-            {
-                "path": node_location_path(node),
-                "document_uri": node.owner_document_uri,
-            }
-            for node in part.nodes
-        ],
-        "children": [_part_payload(child) for child in part.children],
+        "nodes": [_part_node_payload(node, documents) for node in part.nodes],
+        "children": [_part_payload(child, documents) for child in part.children],
     }
 
 
-def _subject_payload(node: XdmNode) -> dict[str, object]:
+def _part_node_payload(node: XdmNode, documents: frozenset[XdmDocument]) -> dict[str, object]:
+    """Return one selected message node, with no synthetic instance location.
+
+    Only a node owned by a validated instance document may report a path,
+    document URI, or span.  A node from ``analyze-string``/``fn:match``,
+    ``parse-xml``, an element constructor, or any other constructed tree keeps
+    its selected position but states ``instance_node: False``.
+    """
+    if node.document not in documents:
+        return {
+            "path": None,
+            "document_uri": None,
+            "span": None,
+            "instance_node": False,
+        }
+    span = node.source_span()
+    return {
+        "path": node_location_path(node),
+        "document_uri": node.owner_document_uri,
+        "span": None if span is None else {"start": span.start, "end": span.end},
+        "instance_node": True,
+    }
+
+
+def _require_subject_node(node: XdmNode, documents: frozenset[XdmDocument]) -> None:
+    """Reject a subject with no real instance-document location.
+
+    A parentless node cannot be addressed by :func:`node_location_path`; a
+    constructed temporary tree and an unowned document-without-URI have no
+    instance location either.  A foreign ``doc()`` node is real and keeps its
+    own URI.  The serializer raises a typed error instead of leaking an
+    ``AttributeError`` or fabricating a location.
+    """
+    if node.kind is not NodeKind.DOCUMENT and node.parent is None:
+        raise SchematronSerializationError(
+            "a subject node has no parent and cannot have an instance location"
+        )
+    if node.document in documents or node.owner_document_uri is not None:
+        return
+    raise SchematronSerializationError(
+        "a subject node is not owned by a validated instance document and has no "
+        "document URI; no path or span is fabricated"
+    )
+
+
+def _subject_payload(node: XdmNode, documents: frozenset[XdmDocument]) -> dict[str, object]:
     """Return one subject's path, document identity, and byte span."""
+    _require_subject_node(node, documents)
     span = node.source_span()
     return {
         "path": node_location_path(node),
@@ -192,22 +340,26 @@ def _subject_payload(node: XdmNode) -> dict[str, object]:
     }
 
 
-def _diagnostic_payload(diagnostic: DiagnosticMessage) -> dict[str, object]:
+def _diagnostic_payload(
+    diagnostic: DiagnosticMessage, documents: frozenset[XdmDocument]
+) -> dict[str, object]:
     """Return one resolved diagnostic's identifier, message, and metadata."""
     return {
         "id": diagnostic.id,
-        "message": _message_payload(diagnostic.message),
+        "message": _message_payload(diagnostic.message, documents),
         "language": diagnostic.language,
         "role": diagnostic.role,
         "origin": _location_payload(diagnostic.origin),
     }
 
 
-def _property_payload(property_value: PropertyMessage) -> dict[str, object]:
+def _property_payload(
+    property_value: PropertyMessage, documents: frozenset[XdmDocument]
+) -> dict[str, object]:
     """Return one resolved property's identifier, message, and metadata."""
     return {
         "id": property_value.id,
-        "message": _message_payload(property_value.message),
+        "message": _message_payload(property_value.message, documents),
         "language": property_value.language,
         "role": property_value.role,
         "scheme": property_value.scheme,
@@ -231,6 +383,7 @@ def _location_payload(location: IssueLocation | None) -> dict[str, object] | Non
 
 def serialize_json(report: SchematronReport) -> str:
     """Serialize *report* as deterministic JSON with explicit field names."""
+    documents = _instance_documents(report)
     payload: dict[str, object] = {
         "schema": {
             "query_binding": report.schema.query_binding,
@@ -238,12 +391,14 @@ def serialize_json(report: SchematronReport) -> str:
             "default_phase": report.schema.default_phase,
             "title": report.schema.title,
             "schema_version": report.schema.schema_version,
+            "schematron_edition": report.schema.schematronEdition,
             "namespaces": [
                 {"prefix": prefix, "uri": uri}
                 for prefix, uri in sorted(report.schema.namespaces.items())
             ],
         },
         "phase": report.phase,
+        "resolved_phase": report.resolved_phase,
         "document": {
             "document_uri": report.instance.owner_document_uri,
             "source": report.instance.document.source_name,
@@ -254,6 +409,10 @@ def serialize_json(report: SchematronReport) -> str:
             {
                 "pattern_id": pattern.pattern_id,
                 "pattern_ordinal": pattern.pattern_ordinal,
+                "kind": pattern.kind,
+                "title": pattern.title,
+                "role": pattern.role,
+                "documents_source": pattern.documents_source,
                 "document_uri": pattern.document_uri,
                 "origin": _location_payload(pattern.origin),
             }
@@ -264,13 +423,17 @@ def serialize_json(report: SchematronReport) -> str:
                 "pattern_id": rule.pattern_id,
                 "pattern_ordinal": rule.pattern_ordinal,
                 "rule_id": rule.rule_id,
-                "document_uri": rule.document_uri,
+                "firing_id": rule.firing_id,
+                "document_uri": rule.context.owner_document_uri,
                 "context": node_location_path(rule.context),
+                "visit_each_source": rule.visit_each_source,
+                "flag": list(rule.flag),
+                "role": rule.role,
                 "origin": _location_payload(rule.origin),
             }
             for rule in report.fired_rules
         ],
-        "outcomes": [_outcome_fields(outcome) for outcome in report.outcomes],
+        "outcomes": [_outcome_fields(outcome, documents) for outcome in report.outcomes],
     }
     return json.dumps(payload, ensure_ascii=True, allow_nan=False)
 
@@ -300,15 +463,17 @@ class _Firing:
 
 
 def serialize_svrl(report: SchematronReport) -> str:
-    """Serialize *report* as an ISO SVRL document."""
-    planned = _plan(report)
+    """Serialize *report* as an ISO 2025 SVRL document."""
+    documents = _instance_documents(report)
+    planned = _plan(report, documents)
     uri_prefix, bindings = _namespace_bindings(report)
     lines = ['<?xml version="1.0" encoding="UTF-8"?>']
     root_attributes = "".join(f' xmlns:{prefix}="{_attribute(uri)}"' for prefix, uri in bindings)
     root_attributes += _attributes(
         ("title", report.schema.title),
         ("schemaVersion", report.schema.schema_version),
-        ("phase", _selected_phase(report.phase)),
+        ("schematronEdition", report.schema.schematronEdition),
+        ("phase", _resolved_phase(report)),
     )
     lines.append(f"<{_SVRL_PREFIX}:schematron-output{root_attributes}>")
 
@@ -319,17 +484,18 @@ def serialize_svrl(report: SchematronReport) -> str:
         )
 
     for active, firings in planned:
+        tag = "active-group" if active.kind == "group" else "active-pattern"
         lines.append(
-            f"{_INDENT}<{_SVRL_PREFIX}:active-pattern"
-            f"{_attributes(('id', active.pattern_id), ('documents', active.document_uri))}/>"
+            f"{_INDENT}<{_SVRL_PREFIX}:{tag}"
+            f"{_attributes(('id', active.pattern_id), ('name', active.title), ('role', active.role), ('documents', active.documents_source))}/>"
         )
         for firing in firings:
             lines.append(
                 f"{_INDENT}<{_SVRL_PREFIX}:fired-rule"
-                f"{_attributes(('context', node_location_path(firing.rule.context)), ('id', firing.rule.rule_id), ('document', firing.rule.document_uri))}/>"
+                f"{_attributes(('context', node_location_path(firing.rule.context)), ('id', firing.rule.rule_id), ('visit-each', firing.rule.visit_each_source), ('role', firing.rule.role), ('flag', _flags(firing.rule.flag)), ('document', _document_attribute(firing.rule.context.owner_document_uri)))}/>"
             )
             for outcome in firing.outcomes:
-                _emit_outcome(outcome, lines, uri_prefix, _INDENT)
+                _emit_outcome(outcome, lines, uri_prefix, _INDENT, documents)
 
     lines.append(f"</{_SVRL_PREFIX}:schematron-output>")
     return "\n".join(lines) + "\n"
@@ -337,11 +503,14 @@ def serialize_svrl(report: SchematronReport) -> str:
 
 def _plan(
     report: SchematronReport,
+    documents: frozenset[XdmDocument],
 ) -> tuple[tuple[ActivePattern, tuple[_Firing, ...]], ...]:
     """Validate the native report shape and plan the standard SVRL hierarchy."""
     if not report.active_patterns:
         raise SchematronSerializationError(
-            "standard SVRL requires at least one active-pattern record"
+            "the 2025 SVRL grammar requires at least one active-pattern or "
+            "active-group in a normal report; the error-only root form is reserved "
+            "for explicit error serialization"
         )
     groups = _groups(report)
     planned: list[tuple[ActivePattern, tuple[_Firing, ...]]] = []
@@ -363,15 +532,34 @@ def _plan(
     for _, firings in planned:
         for firing in firings:
             for outcome in firing.outcomes:
-                _validate_outcome(outcome)
+                _validate_outcome(outcome, documents)
     return tuple(planned)
 
 
-def _selected_phase(phase: str | None) -> str | None:
-    """Return the SVRL ``phase`` value, omitting ``#`` selector tokens."""
-    if phase is None or phase.startswith("#"):
+def _resolved_phase(report: SchematronReport) -> str | None:
+    """Return the resolved phase identity, never a caller selector token."""
+    phase = report.resolved_phase
+    if phase is None:
         return None
+    if not _NMTOKEN.match(phase):
+        raise SchematronSerializationError(
+            f"the resolved phase {phase!r} is not an xsd:NMTOKEN; a caller selector "
+            "such as #ANY or #ALL cannot be serialized as @phase"
+        )
     return phase
+
+
+def _flags(flags: tuple[str, ...]) -> str | None:
+    """Render a 2025 token-list flag attribute and reject malformed tokens."""
+    if not flags:
+        return None
+    for token in flags:
+        if not token or any(character.isspace() for character in token):
+            raise SchematronSerializationError(
+                f"the flag token {token!r} is not one XML Schema token; the SVRL "
+                "flag attribute is a whitespace-separated token list"
+            )
+    return " ".join(flags)
 
 
 def _groups(report: SchematronReport) -> dict[_PatternKey, _Group]:
@@ -390,17 +578,37 @@ def _groups(report: SchematronReport) -> dict[_PatternKey, _Group]:
     return groups
 
 
+def _firing_key(record: FiredRule | SchematronOutcome) -> tuple[object, ...]:
+    """Return the native identity that pairs an outcome with its firing.
+
+    The runtime assigns ``firing_id`` per firing.  A hand-built record without
+    one falls back to the legacy outer-context and rule-id pair, which is
+    unambiguous only when it occurs once in the group.
+    """
+    if record.firing_id is not None:
+        return ("firing", record.firing_id)
+    return ("legacy", id(record.context), record.rule_id)
+
+
 def _plan_group(group: _Group | None) -> tuple[_Firing, ...]:
     """Pair a group's outcomes with their fired rules, or raise."""
     if group is None:
         return ()
-    by_fire: dict[tuple[int, str | None], list[SchematronOutcome]] = {}
+    keys = [_firing_key(rule) for rule in group.fired]
+    if len(set(keys)) != len(keys):
+        duplicate = next(key for key in keys if keys.count(key) > 1)
+        if duplicate[0] == "legacy":
+            raise SchematronSerializationError(
+                "two firings share one context and rule id but carry no firing "
+                "identity; identifier-less group rules cannot be paired by order"
+            )
+        raise SchematronSerializationError(
+            f"two fired rules share the firing identity {duplicate[1]!r}"
+        )
+    by_fire: dict[tuple[object, ...], list[SchematronOutcome]] = {}
     for outcome in group.outcomes:
-        by_fire.setdefault((id(outcome.context), outcome.rule_id), []).append(outcome)
-    planned = [
-        _Firing(rule, tuple(by_fire.pop((id(rule.context), rule.rule_id), ())))
-        for rule in group.fired
-    ]
+        by_fire.setdefault(_firing_key(outcome), []).append(outcome)
+    planned = [_Firing(rule, tuple(by_fire.pop(_firing_key(rule), ()))) for rule in group.fired]
     if by_fire:
         orphan = next(iter(by_fire.values()))[0]
         raise SchematronSerializationError(
@@ -410,13 +618,18 @@ def _plan_group(group: _Group | None) -> tuple[_Firing, ...]:
     return tuple(planned)
 
 
-def _validate_outcome(outcome: SchematronOutcome) -> None:
-    """Preflight every rich-text message attached to one outcome."""
+def _validate_outcome(outcome: SchematronOutcome, documents: frozenset[XdmDocument]) -> None:
+    """Preflight every rich-text message and subject attached to one outcome."""
     _validate_message(outcome.message)
     for diagnostic in outcome.diagnostics:
         _validate_message(diagnostic.message)
     for property_value in outcome.properties:
         _validate_message(property_value.message)
+    for subject in outcome.subjects:
+        _require_subject_node(subject, documents)
+    if not outcome.subjects:
+        _require_subject_node(outcome.context, documents)
+    _flags(outcome.flags)
 
 
 def _validate_message(message: SchematronMessage | None) -> None:
@@ -487,21 +700,24 @@ def _emit_outcome(
     lines: list[str],
     uri_prefix: dict[str, str],
     indent: str,
+    documents: frozenset[XdmDocument],
 ) -> None:
     """Emit one failed assertion or successful report and its references."""
     tag = "failed-assert" if outcome.kind == _FAILED_ASSERT else "successful-report"
+    _require_subject_node(outcome.primary_subject, documents)
     attributes = _attributes(
         ("test", outcome.test),
         ("location", node_location_path(outcome.primary_subject)),
         ("id", outcome.check_id),
         ("role", outcome.role),
-        ("flag", " ".join(outcome.flags) if outcome.flags else None),
+        ("flag", _flags(outcome.flags)),
+        ("severity", outcome.severity),
     )
     lines.append(f"{indent}<{_SVRL_PREFIX}:{tag}{attributes}>")
     for diagnostic in outcome.diagnostics:
         lines.append(
             f"{indent}{_INDENT}<{_SVRL_PREFIX}:diagnostic-reference"
-            f"{_attributes(('diagnostic', diagnostic.id))}>"
+            f"{_attributes(('diagnostic', diagnostic.id), ('role', diagnostic.role))}>"
             f"{_text_element(diagnostic.message, _language(diagnostic.language), uri_prefix)}"
             f"</{_SVRL_PREFIX}:diagnostic-reference>"
         )
@@ -651,6 +867,122 @@ def _collect_part_namespaces(part: MessagePart, needed: set[str]) -> None:
             needed.add(uri)
     for child in part.children:
         _collect_part_namespaces(child, needed)
+
+
+# -- explicit error serialization --------------------------------------------
+
+
+def schematron_error_to_svrl(error: SchematronError) -> str:
+    """Serialize one caught native error as a grammar-valid ``svrl:error``.
+
+    This is the only API that turns an operational failure into SVRL; normal
+    validation never catches an error into a report.  The result has the
+    error-only root form the 2025 grammar allows: one root-level
+    ``svrl:schematron-output`` with one ``svrl:error`` child.  Its required
+    ``@document`` and ``@location`` come from the error's typed fields, never
+    from its rendered message:
+
+    - a compile error uses its schema occurrence's source as the document and
+      that occurrence's element path as the location;
+    - an evaluation error uses its owning instance document location and
+      instance location;
+    - a limit error, or any error without an occurrence, uses empty values,
+      which the grammar permits only as the genuinely unknown address.
+
+    ``@code`` is the preserved XSLT/XPath code when one exists.  The rendered
+    message is the single ``svrl:text`` child and is not reparsed.
+    """
+    if not isinstance(error, SchematronError):
+        raise TypeError("schematron_error_to_svrl requires a SchematronError")
+    document, location, code = _error_address(error)
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>']
+    lines.append(f'<{_SVRL_PREFIX}:schematron-output xmlns:{_SVRL_PREFIX}="{SVRL_NS}">')
+    attributes = _attributes(
+        ("document", document),
+        ("location", location),
+        ("code", code),
+    )
+    text = str(error)
+    if text:
+        lines.append(
+            f"{_INDENT}<{_SVRL_PREFIX}:error{attributes}>{_text(text)}</{_SVRL_PREFIX}:error>"
+        )
+    else:
+        lines.append(f"{_INDENT}<{_SVRL_PREFIX}:error{attributes}/>")
+    lines.append(f"</{_SVRL_PREFIX}:schematron-output>")
+    return "\n".join(lines) + "\n"
+
+
+def _error_address(error: SchematronError) -> tuple[str, str, str | None]:
+    """Return the typed document, location, and code fields of one error."""
+    if isinstance(error, SchematronEvaluationError):
+        return (
+            _required_document_text(error.document_uri),
+            _location_text(error.location),
+            error.code,
+        )
+    if isinstance(error, SchematronCompileError):
+        location = error.location
+        if location is None:
+            return "", "", None
+        return _required_document_text(location.source), _location_text(location), None
+    return "", "", None
+
+
+def _anyuri(value: str) -> str | None:
+    """Return the normalized value when it is a legal XSD 1.0 anyURI."""
+    try:
+        return normalize_uri_reference(value)
+    except TypeError:
+        return None
+
+
+def _document_attribute(uri: str | None) -> str | None:
+    """Return an optional ``@document`` value in its representable form.
+
+    The 2025 grammar types ``@document`` as ``xsd:anyURI``.  XSD 1.0 rejects a
+    reference with an empty ``//`` authority, which includes the common
+    ``file:///path`` form.  A local file URI is therefore represented by its
+    percent-encoded absolute path, a legal relative URI reference that names
+    the same file; the native model and JSON keep the exact URI.  A document
+    without a URI still omits the optional attribute, and no other identity is
+    substituted.
+    """
+    if uri is None:
+        return None
+    if _anyuri(uri) is not None:
+        return uri
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return None
+    if parts.scheme == "file" and parts.path:
+        # ``quote`` percent-encodes every character the path grammar cannot
+        # carry, so the result is always a legal URI reference for a non-empty
+        # absolute path.
+        return quote(parts.path, safe="/:@&=+$,;!~*'()-._")
+    return None
+
+
+def _required_document_text(uri: str | None) -> str:
+    """Return a required ``svrl:error/@document`` value.
+
+    The optional form's representable value is used when one exists.  Any
+    other unrepresentable value falls back to the empty anyURI the grammar
+    permits.  No path or identity is invented for a document that has none.
+    """
+    if uri is None:
+        return ""
+    return _document_attribute(uri) or ""
+
+
+def _location_text(location: IssueLocation | None) -> str:
+    """Render one structured occurrence as a path, or ``""`` when unknown."""
+    if location is None:
+        return ""
+    path = "/".join(f"{step.name}[{step.index}]" for step in location.path)
+    rendered = f"/{path}" if path else "/"
+    return rendered if location.attribute is None else f"{rendered}/@{location.attribute}"
 
 
 # -- rendering helpers --------------------------------------------------------

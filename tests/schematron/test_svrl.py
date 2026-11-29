@@ -7,14 +7,24 @@ severity from a flag, and never adds a generator marker.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
 from pyxsd.relaxng.schema import RelaxNGSchema
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.schematron import schematron_error_to_svrl
 from pyxsd.schematron.compiler import compile_expanded
+from pyxsd.schematron.errors import (
+    SchematronCompileError,
+    SchematronError,
+    SchematronEvaluationError,
+    SchematronLimitError,
+)
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import SCHEMATRON_NS, CompiledSchema
 from pyxsd.schematron.model import (
@@ -33,7 +43,11 @@ from pyxsd.xdm.nodes import XdmDocument
 NS = SCHEMATRON_NS
 SVRL = "http://purl.oclc.org/dsdl/svrl"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
-_SVRL_FIXTURE = Path(__file__).parent / "fixtures" / "svrl.rnc"
+_FIXTURES = Path(__file__).parent / "fixtures"
+_SVRL_FIXTURE = _FIXTURES / "svrl-2025.rnc"
+_SVRL_SOURCE = _FIXTURES / "svrl-2025.SOURCE.md"
+_SVRL_LICENSE = _FIXTURES / "svrl-2025.LICENSE"
+_SVRL_SHA256 = "e32d196ba283fd72acd2dd51c8bf18f38d1bb921571cde8968f8fa3de5ce6ef3"
 
 
 def _document(body: str, *, attrs: str = "") -> str:
@@ -122,6 +136,22 @@ def _assert_svrl_conforms(serialized: str) -> None:
     assert not document.report.has_errors, [issue.format() for issue in document.report.errors]
 
 
+class _MemoryPolicy:
+    """A resource policy over named in-memory bytes."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        try:
+            return ResourceData(source, self.files[source])
+        except KeyError:
+            raise ResourcePolicyError(f"{source} is not an authorized resource") from None
+
+    def parse(self, data: ResourceData, context: object) -> ET.Element:
+        return ET.fromstring(data.content)
+
+
 def _manual_report(
     *,
     schema: CompiledSchema,
@@ -129,14 +159,17 @@ def _manual_report(
     active_patterns: tuple[ActivePattern, ...] = (),
     fired_rules: tuple[FiredRule, ...] = (),
     outcomes: tuple[SchematronOutcome, ...] = (),
+    phase: str | None = None,
+    resolved_phase: str | None = None,
 ) -> SchematronReport:
     return SchematronReport(
         schema=schema,
         instance=instance,
-        phase=None,
+        phase=phase,
         active_patterns=active_patterns,
         fired_rules=fired_rules,
         outcomes=outcomes,
+        resolved_phase=resolved_phase,
     )
 
 
@@ -163,7 +196,7 @@ def test_svrl_root_carries_schema_namespaces_and_document_identity() -> None:
 
     [active] = _findall(root, "active-pattern")
     assert active.get("id") == "p"
-    assert active.get("documents") == "urn:test:main"
+    assert active.get("documents") is None
     assert list(active) == []
     assert [child.tag for child in root] == [
         f"{{{SVRL}}}ns-prefix-in-attribute-values",
@@ -320,7 +353,7 @@ def test_svrl_diagnostics_and_properties_keep_reference_metadata() -> None:
     [diagnostic] = _findall(failed, "diagnostic-reference")
     assert diagnostic.get("diagnostic") == "d"
     assert diagnostic.get(f"{{{XML_NS}}}lang") is None
-    assert diagnostic.get("role") is None
+    assert diagnostic.get("role") == "diag"
     diagnostic_text = _find(diagnostic, "text")
     assert diagnostic_text.get(f"{{{XML_NS}}}lang") == "en"
     assert diagnostic_text.text == "diag c1"
@@ -384,7 +417,37 @@ def test_svrl_locations_cover_root_comments_and_processing_instructions() -> Non
         assert fired.get("document") is None
 
 
-def test_svrl_records_subordinate_document_identity(tmp_path: Path) -> None:
+def test_svrl_records_subordinate_document_identity() -> None:
+    sub_uri = "https://example.test/sub.xml"
+    report = validate_xdm(
+        _compile(
+            f"""
+            <s:pattern id="p" documents="'{sub_uri}'">
+              <s:rule id="r" context="/root">
+                <s:assert id="a" test="false()">bad</s:assert>
+              </s:rule>
+            </s:pattern>
+            """,
+            attrs='queryBinding="xslt2"',
+        ),
+        XdmDocument.parse(b"<root/>", document_uri="urn:test:main"),
+        resource_policy=_MemoryPolicy({sub_uri: b"<root/>"}),
+    )
+    root = _svrl(report)
+
+    assert [active.get("documents") for active in _findall(root, "active-pattern")] == [
+        f"'{sub_uri}'",
+        f"'{sub_uri}'",
+    ]
+    assert [fired.get("document") for fired in _iterall(root, "fired-rule")] == [
+        "urn:test:main",
+        sub_uri,
+    ]
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_represents_a_file_document_uri_as_its_absolute_path(tmp_path: Path) -> None:
+    """A ``file:///`` URI has an empty authority and is not an XSD 1.0 anyURI."""
     main = tmp_path / "main.xml"
     sub = tmp_path / "sub.xml"
     main.write_text("<root/>", encoding="utf-8")
@@ -402,11 +465,18 @@ def test_svrl_records_subordinate_document_identity(tmp_path: Path) -> None:
         ),
         XdmDocument.parse(main),
     )
-    root = _svrl(report)
 
-    expected = [main.resolve().as_uri(), sub.resolve().as_uri()]
-    assert [active.get("documents") for active in _findall(root, "active-pattern")] == expected
-    assert [fired.get("document") for fired in _iterall(root, "fired-rule")] == expected
+    root = _svrl(report)
+    assert [fired.get("document") for fired in _iterall(root, "fired-rule")] == [
+        main.resolve().as_posix(),
+        sub.resolve().as_posix(),
+    ]
+    payload = json.loads(report.to_json())
+    assert [rule["document_uri"] for rule in payload["fired_rules"]] == [
+        main.resolve().as_uri(),
+        sub.resolve().as_uri(),
+    ]
+    _assert_svrl_conforms(report.to_svrl())
 
 
 # -- prefix handling and malformed records -----------------------------------
@@ -473,16 +543,19 @@ def _fired(
     instance: XdmDocument,
     *,
     pattern_id: str = "p",
-    rule_id: str = "r",
+    rule_id: str | None = "r",
     ordinal: int | None = None,
+    firing_id: int | None = None,
+    context: XdmDocument | None = None,
 ) -> FiredRule:
     return FiredRule(
         pattern_id=pattern_id,
         rule_id=rule_id,
-        context=instance,
+        context=context if context is not None else instance,
         origin=None,
         document_uri=instance.document_uri,
         pattern_ordinal=ordinal,
+        firing_id=firing_id,
     )
 
 
@@ -490,11 +563,14 @@ def _outcome(
     instance: XdmDocument,
     *,
     pattern_id: str = "p",
-    rule_id: str = "r",
+    rule_id: str | None = "r",
     check_id: str = "a",
     message: SchematronMessage | None = None,
     see: str | None = None,
     ordinal: int | None = None,
+    firing_id: int | None = None,
+    flags: tuple[str, ...] = (),
+    subjects: tuple[object, ...] | None = None,
 ) -> SchematronOutcome:
     return SchematronOutcome(
         kind="failed_assert",
@@ -506,9 +582,11 @@ def _outcome(
         origin=None,
         document_uri=instance.document_uri,
         message=message,
-        subjects=(instance,),
+        subjects=(instance,) if subjects is None else subjects,  # type: ignore[arg-type]
         see=see,
         pattern_ordinal=ordinal,
+        firing_id=firing_id,
+        flags=flags,
     )
 
 
@@ -728,3 +806,821 @@ def test_svrl_rejects_characters_forbidden_by_xml_10(
 ) -> None:
     with pytest.raises(SchematronSerializationError, match=r"XML 1\.0"):
         _message_report(message, see=see).to_svrl()
+
+
+# -- pinned 2025 grammar and 2025 native metadata ----------------------------
+
+
+def test_pinned_2025_svrl_grammar_matches_hash_and_provenance() -> None:
+    data = _SVRL_FIXTURE.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == _SVRL_SHA256
+    assert "Copyright © ISO/IEC 2024" in data[:600].decode("utf-8")
+
+    source = _SVRL_SOURCE.read_text(encoding="utf-8")
+    assert _SVRL_SHA256 in source
+    assert "f12483d056f97feac7630dea1949449d72741271" in source
+    assert "svrl.rnc" in source
+
+    license_text = _SVRL_LICENSE.read_text(encoding="utf-8")
+    assert "Copyright © ISO/IEC 2024" in license_text
+    assert "THIS SCHEMA HAS BEEN MODIFIED" in license_text
+
+
+def test_svrl_2025_active_group_carries_title_role_documents_and_rule_metadata() -> None:
+    main_uri = "urn:test:main"
+    sub_uri = "https://example.test/sub.xml"
+    schema = _compile(
+        f"""
+        <s:group id="g" role="group-role" documents="'{sub_uri}'">
+          <s:title>Group Title</s:title>
+          <s:rule id="r" context="/root" role="rule-role" flag="rule-flag">
+            <s:assert id="a" test="false()" severity="fatal" flag="one two"
+                role="check-role">bad</s:assert>
+          </s:rule>
+        </s:group>
+        """,
+        attrs='queryBinding="xslt2" schematronEdition="2025"',
+    )
+    instance = XdmDocument.parse(b"<root><name>x</name></root>", document_uri=main_uri)
+    policy = _MemoryPolicy({sub_uri: b"<root><name>y</name></root>"})
+    report = validate_xdm(schema, instance, resource_policy=policy)
+
+    root = _svrl(report)
+    assert root.get("schematronEdition") == "2025"
+    assert _findall(root, "active-pattern") == []
+    groups = _findall(root, "active-group")
+    assert [
+        (group.get("id"), group.get("name"), group.get("role"), group.get("documents"))
+        for group in groups
+    ] == [
+        ("g", "Group Title", "group-role", f"'{sub_uri}'"),
+        ("g", "Group Title", "group-role", f"'{sub_uri}'"),
+    ]
+
+    fired = _iterall(root, "fired-rule")
+    assert [rule.get("document") for rule in fired] == [main_uri, sub_uri]
+    assert [(rule.get("role"), rule.get("flag")) for rule in fired] == [
+        ("rule-role", "rule-flag"),
+        ("rule-role", "rule-flag"),
+    ]
+
+    failed = _findall(root, "failed-assert")
+    assert [assertion.get("severity") for assertion in failed] == ["fatal", "fatal"]
+    assert [assertion.get("flag") for assertion in failed] == ["one two", "one two"]
+    assert [assertion.get("role") for assertion in failed] == ["check-role", "check-role"]
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_2025_pattern_title_role_and_absent_documents() -> None:
+    report = _report(
+        b"<root/>",
+        """
+        <s:pattern id="p" role="main-role">
+          <s:title>Pattern Title</s:title>
+          <s:rule context="/">
+            <s:assert test="true()">ok</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='schematronEdition="2025"',
+    )
+
+    root = _svrl(report)
+    [active] = _findall(root, "active-pattern")
+    assert active.get("name") == "Pattern Title"
+    assert active.get("role") == "main-role"
+    assert active.get("documents") is None
+    assert root.get("schematronEdition") == "2025"
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_2025_visit_each_keeps_outer_rule_and_visited_item_identity() -> None:
+    report = _report(
+        b"<root><item>a</item><item>b</item></root>",
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="item">
+            <s:assert id="a" test=". = 'a'">no</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    [outcome] = report.outcomes
+    assert outcome.visited_ordinal == 1
+    root = _svrl(report)
+    [fired] = _findall(root, "fired-rule")
+    assert fired.get("context") == "/root[1]"
+    assert fired.get("visit-each") == "item"
+    assert fired.get("document") == "urn:test:main"
+    [failed] = _findall(root, "failed-assert")
+    assert failed.get("location") == "/root[1]/item[2]"
+
+    payload = json.loads(report.to_json())["outcomes"][0]
+    assert payload["firing_id"] == outcome.firing_id
+    assert {
+        key: payload["visited"][key]
+        for key in ("ordinal", "path", "document_uri", "instance_node", "value")
+    } == {
+        "ordinal": 1,
+        "path": "/root[1]/item[2]",
+        "document_uri": "urn:test:main",
+        "instance_node": True,
+        "value": None,
+    }
+    assert payload["visited"]["span"] is not None
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_2025_resolved_phase_replaces_the_selector_token() -> None:
+    body = """
+        <s:phase id="dynamic" when="true()"><s:active pattern="p"/></s:phase>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+        </s:pattern>
+    """
+    selected = _report(b"<root/>", body, phase="#ANY")
+    assert selected.phase == "#ANY"
+    assert selected.resolved_phase == "dynamic"
+    assert _svrl(selected).get("phase") == "dynamic"
+    payload = json.loads(selected.to_json())
+    assert payload["phase"] == "#ANY"
+    assert payload["resolved_phase"] == "dynamic"
+
+    unmatched = _report(b"<root/>", body.replace('when="true()"', 'when="false()"'), phase="#ANY")
+    assert unmatched.resolved_phase is None
+    assert _svrl(unmatched).get("phase") is None
+    assert json.loads(unmatched.to_json())["resolved_phase"] is None
+
+    default = _report(
+        b"<root/>",
+        body,
+        attrs='defaultPhase="dynamic"',
+    )
+    assert default.resolved_phase == "dynamic"
+    assert _svrl(default).get("phase") == "dynamic"
+
+
+def test_svrl_2025_zero_fired_rules_keeps_the_active_group() -> None:
+    report = _report(
+        b"<root/>",
+        """
+        <s:group id="g">
+          <s:rule context="/missing"><s:assert test="false()">never</s:assert></s:rule>
+        </s:group>
+        """,
+    )
+
+    root = _svrl(report)
+    [active] = _findall(root, "active-group")
+    assert active.get("id") == "g"
+    assert _findall(root, "fired-rule") == []
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_2025_identifierless_group_rules_at_one_node_pair_exactly() -> None:
+    report = _report(
+        b"<root/>",
+        """
+        <s:group id="g">
+          <s:rule context="/root"><s:assert id="a" test="false()">a</s:assert></s:rule>
+          <s:rule context="/root"><s:assert id="b" test="false()">b</s:assert></s:rule>
+        </s:group>
+        """,
+    )
+
+    assert [rule.firing_id for rule in report.fired_rules] == [0, 1]
+    assert [outcome.firing_id for outcome in report.outcomes] == [0, 1]
+    assert len(report.fired_rules) == 2
+
+    root = _svrl(report)
+    assert [(child.tag.rsplit("}", 1)[-1], child.get("id")) for child in root] == [
+        ("active-group", "g"),
+        ("fired-rule", None),
+        ("failed-assert", "a"),
+        ("fired-rule", None),
+        ("failed-assert", "b"),
+    ]
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_2025_manual_firings_pair_by_identity_never_by_list_order() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(
+            _fired(instance, rule_id=None, firing_id=1),
+            _fired(instance, rule_id=None, firing_id=0),
+        ),
+        outcomes=(
+            _outcome(instance, rule_id=None, check_id="b", firing_id=1),
+            _outcome(instance, rule_id=None, check_id="a", firing_id=0),
+        ),
+    )
+
+    root = _svrl(report)
+    assert [child.tag.rsplit("}", 1)[-1] for child in root] == [
+        "active-pattern",
+        "fired-rule",
+        "failed-assert",
+        "fired-rule",
+        "failed-assert",
+    ]
+    assert [child.get("id") for child in root] == ["p", None, "b", None, "a"]
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_2025_rejects_ambiguous_firings_without_identity() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(
+            _fired(instance, rule_id=None),
+            _fired(instance, rule_id=None),
+        ),
+    )
+
+    with pytest.raises(SchematronSerializationError, match="firing identity"):
+        report.to_svrl()
+
+
+def test_svrl_2025_rejects_a_pseudo_selector_as_the_resolved_phase() -> None:
+    schema, instance = _malformed_inputs()
+    report = SchematronReport(
+        schema=schema,
+        instance=instance,
+        phase="#ANY",
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(_fired(instance),),
+        outcomes=(_outcome(instance),),
+        resolved_phase="#ANY",
+    )
+
+    with pytest.raises(SchematronSerializationError, match="NMTOKEN"):
+        report.to_svrl()
+
+
+def test_svrl_2025_rejects_an_empty_flag_token() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(_fired(instance),),
+        outcomes=(_outcome(instance, flags=("",)),),
+    )
+
+    with pytest.raises(SchematronSerializationError, match="flag"):
+        report.to_svrl()
+
+
+# -- constructed trees, foreign subjects, and zero active patterns -----------
+
+
+_CONSTRUCTED_MESSAGES = (
+    "analyze-string('abc', 'b')/*",
+    "parse-xml('&lt;x&gt;&lt;y/&gt;&lt;/x&gt;')/*",
+)
+
+
+@pytest.mark.parametrize("expression", _CONSTRUCTED_MESSAGES)
+def test_svrl_2025_message_part_nodes_from_constructed_trees_have_no_location(
+    expression: str,
+) -> None:
+    report = _report(
+        b"<root/>",
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="{expression}">
+            <s:assert id="a" test="false()"><s:value-of select="."/></s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    outcomes = json.loads(report.to_json())["outcomes"]
+    nodes = [
+        node
+        for outcome in outcomes
+        for part in outcome["message"]["parts"]
+        for node in part["nodes"]
+    ]
+    assert nodes
+    assert all(
+        node
+        == {
+            "path": None,
+            "document_uri": None,
+            "span": None,
+            "instance_node": False,
+        }
+        for node in nodes
+    )
+    serialized = report.to_svrl()
+    assert "<memory>" not in serialized
+    assert "<result>" not in serialized
+    _assert_svrl_conforms(serialized)
+
+
+@pytest.mark.parametrize("subject", ["parse-xml('&lt;x/&gt;')", "parse-xml('&lt;x/&gt;')/*"])
+def test_svrl_2025_rejects_a_synthetic_explicit_subject(subject: str) -> None:
+    report = _report(
+        b"<root/>",
+        f"""
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="false()" subject="{subject}">bad</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    with pytest.raises(SchematronSerializationError, match="instance document"):
+        report.to_svrl()
+    with pytest.raises(SchematronSerializationError, match="instance document"):
+        report.to_json()
+    with pytest.raises(SchematronSerializationError, match="instance document"):
+        report.to_validation_report()
+
+
+def test_svrl_2025_foreign_subject_keeps_its_own_document_not_the_primary() -> None:
+    main_uri = "urn:test:main"
+    sub_uri = "https://example.test/sub.xml"
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="false()" subject="doc('{sub_uri}')/root">bad</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(b"<root><name>x</name></root>", document_uri=main_uri)
+    policy = _MemoryPolicy({sub_uri: b"<root><name>y</name></root>"})
+    report = validate_xdm(schema, instance, resource_policy=policy)
+
+    [subject] = json.loads(report.to_json())["outcomes"][0]["subjects"]
+    assert subject["document_uri"] == sub_uri
+    assert subject["path"] == "/root[1]"
+    assert subject["span"] is not None
+
+    root = _svrl(report)
+    [fired] = _findall(root, "fired-rule")
+    assert fired.get("document") == main_uri
+    [failed] = _findall(root, "failed-assert")
+    assert failed.get("location") == "/root[1]"
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_zero_active_phase_does_not_evaluate_from_and_has_no_normal_svrl() -> None:
+    schema = _compile(
+        """
+        <s:phase id="empty" from="1 div 0"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert test="false()">unused</s:assert></s:rule>
+        </s:pattern>
+        """
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), phase="empty")
+
+    assert report.active_patterns == ()
+    assert report.fired_rules == ()
+    assert report.outcomes == ()
+    assert report.resolved_phase == "empty"
+    with pytest.raises(
+        SchematronSerializationError, match="2025 SVRL grammar requires at least one"
+    ):
+        report.to_svrl()
+
+
+# -- explicit error serialization --------------------------------------------
+
+
+def _error_from(serialized: str) -> tuple[ET.Element, ET.Element]:
+    root = ET.fromstring(serialized)
+    assert root.tag == f"{{{SVRL}}}schematron-output"
+    [error] = _findall(root, "error")
+    assert _findall(root, "failed-assert") == []
+    assert _findall(root, "successful-report") == []
+    return root, error
+
+
+def _location_text(location: object) -> str:
+    assert hasattr(location, "path")
+    path = "/".join(f"{step.name}[{step.index}]" for step in location.path)  # type: ignore[attr-defined]
+    rendered = f"/{path}" if path else "/"
+    attribute = getattr(location, "attribute", None)
+    return rendered if attribute is None else f"{rendered}/@{attribute}"
+
+
+def test_error_to_svrl_represents_a_compile_error_at_its_source_location(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "schema.sch"
+    path.write_text(
+        f"""<s:schema xmlns:s="{NS}">
+          <s:pattern id="p">
+            <s:rule context="/"><s:assert id="a" test="1 +">bad</s:assert></s:rule>
+          </s:pattern>
+        </s:schema>""",
+        encoding="utf-8",
+    )
+    with pytest.raises(SchematronCompileError) as caught:
+        compile_expanded(expand_abstract(load_schema_source(path)))
+    error = caught.value
+    assert error.location is not None
+
+    serialized = schematron_error_to_svrl(error)
+    _, element = _error_from(serialized)
+    assert element.get("document") == error.location.source
+    assert element.get("location") == _location_text(error.location)
+    assert element.get("code") is None
+    assert element.text == str(error)
+    _assert_svrl_conforms(serialized)
+
+
+def test_error_to_svrl_keeps_typed_outer_and_visited_identity() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="item">
+            <s:assert id="a" test="if (count(preceding-sibling::item) = 1) then 1 div 0 else 1"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+    instance = XdmDocument.parse(
+        b"<root><item/><item/></root>",
+        document_uri="urn:test:main",
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+    error = caught.value
+
+    assert error.stage == "check"
+    assert error.visited_ordinal == 1
+    assert error.visited_item is not None
+    assert "item" in error.visited_item
+    assert error.outer_context is not None
+    assert _location_text(error.outer_context) == "/root[1]"
+    assert error.location is not None
+    assert _location_text(error.location) == "/root[1]/item[2]"
+    assert error.document_uri == "urn:test:main"
+    assert error.code is not None
+
+    serialized = schematron_error_to_svrl(error)
+    _, element = _error_from(serialized)
+    assert element.get("document") == "urn:test:main"
+    assert element.get("location") == "/root[1]/item[2]"
+    assert element.get("code") == error.code
+    assert element.text == str(error)
+    _assert_svrl_conforms(serialized)
+
+
+@pytest.mark.parametrize("expression", _CONSTRUCTED_MESSAGES)
+def test_error_to_svrl_uses_the_outer_location_for_a_synthetic_visited_item(
+    expression: str,
+) -> None:
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="{expression}">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+    error = caught.value
+
+    assert error.visited_ordinal == 0
+    assert error.visited_item == "a synthetic node"
+    assert error.outer_context is not None
+    assert _location_text(error.location) == "/root[1]"
+    assert error.document_uri is None
+
+    serialized = schematron_error_to_svrl(error)
+    _, element = _error_from(serialized)
+    assert element.get("document") == ""
+    assert element.get("location") == "/root[1]"
+    _assert_svrl_conforms(serialized)
+
+
+def test_error_to_svrl_represents_pattern_rule_attached_and_unknown_locations() -> None:
+    attached = SchematronEvaluationError(
+        "operational error during check",
+        location=None,
+        pattern_id="p",
+        rule_id="r",
+        check_id="a",
+        code="XPTY0004",
+        stage="check",
+    )
+    serialized = schematron_error_to_svrl(attached)
+    _, element = _error_from(serialized)
+    assert element.get("document") == ""
+    assert element.get("location") == ""
+    assert element.get("code") == "XPTY0004"
+    assert element.text == "operational error during check"
+    _assert_svrl_conforms(serialized)
+
+
+def test_error_to_svrl_represents_a_limit_error_without_a_document() -> None:
+    error = SchematronLimitError("validate", "max_steps", 10, 11)
+
+    serialized = schematron_error_to_svrl(error)
+    _, element = _error_from(serialized)
+    assert element.get("document") == ""
+    assert element.get("location") == ""
+    assert element.get("code") is None
+    assert element.text == str(error)
+    _assert_svrl_conforms(serialized)
+
+
+def test_error_to_svrl_preserves_escaping_and_is_deterministic() -> None:
+    error = SchematronEvaluationError(
+        'bad <text> & "quote"\tand\nnewline',
+        location=None,
+        code='code<&"',
+        stage="check",
+    )
+
+    serialized = schematron_error_to_svrl(error)
+    assert serialized == schematron_error_to_svrl(error)
+    assert '<text> & "quote"' not in serialized
+    _assert_svrl_conforms(serialized)
+    _, element = _error_from(serialized)
+    assert element.get("code") == 'code<&"'
+    assert element.text == str(error)
+
+
+def test_error_to_svrl_rejects_a_non_schematron_error() -> None:
+    with pytest.raises(TypeError):
+        schematron_error_to_svrl(ValueError("not native"))  # type: ignore[arg-type]
+
+
+def test_error_to_svrl_represents_a_file_uri_as_its_resolvable_path(tmp_path: Path) -> None:
+    path = tmp_path / "instance.xml"
+    path.write_text("<root/>", encoding="utf-8")
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/root"><s:assert id="a" test="1 div 0"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, XdmDocument.parse(path))
+    error = caught.value
+
+    assert error.document_uri == path.resolve().as_uri()
+    serialized = schematron_error_to_svrl(error)
+    _, element = _error_from(serialized)
+    assert element.get("document") == path.resolve().as_posix()
+    assert element.get("location") == "/root[1]"
+    _assert_svrl_conforms(serialized)
+
+
+def test_evaluation_error_pickles_with_its_new_typed_fields() -> None:
+    import pickle
+
+    error = SchematronEvaluationError(
+        "boom",
+        location=None,
+        schema_location=None,
+        pattern_id="p",
+        rule_id="r",
+        check_id="a",
+        code="XPTY0004",
+        stage="check",
+        document_uri="urn:test:main",
+        outer_context=None,
+        visited_ordinal=2,
+        visited_item="XdmAtomic value",
+    )
+
+    restored = pickle.loads(pickle.dumps(error))
+
+    assert isinstance(restored, SchematronEvaluationError)
+    assert str(restored) == str(error)
+    assert restored.pattern_id == "p"
+    assert restored.code == "XPTY0004"
+    assert restored.document_uri == "urn:test:main"
+    assert restored.visited_ordinal == 2
+    assert restored.visited_item == "XdmAtomic value"
+
+
+@pytest.mark.parametrize(
+    ("expression", "value"),
+    [("(3, 'x')", "3"), ("map{}", None)],
+)
+def test_json_visited_atomic_items_have_no_instance_location(
+    expression: str, value: str | None
+) -> None:
+    report = _report(
+        b"<root/>",
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="{expression}">
+            <s:assert id="a" test="false()">no</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    outcome = report.outcomes[0]
+    visited = json.loads(report.to_json())["outcomes"][0]["visited"]
+    assert visited["ordinal"] == 0
+    assert visited["path"] is None
+    assert visited["document_uri"] is None
+    assert visited["span"] is None
+    assert visited["instance_node"] is False
+    assert visited["value"] == value
+    assert outcome.visited is not None
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_svrl_2025_rejects_a_parentless_explicit_subject() -> None:
+    report = _report(
+        b"<root/>",
+        """
+        <s:let name="made" as="element()"><x/></s:let>
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="false()" subject="$made">bad</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronSerializationError, match="no parent"):
+        report.to_svrl()
+
+
+def test_svrl_2025_rejects_a_duplicate_firing_identity() -> None:
+    schema, instance = _malformed_inputs()
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(
+            _fired(instance, rule_id="r1", firing_id=3),
+            _fired(instance, rule_id="r2", firing_id=3),
+        ),
+    )
+
+    with pytest.raises(SchematronSerializationError, match="share the firing identity 3"):
+        report.to_svrl()
+
+
+def test_error_to_svrl_represents_an_empty_message_and_a_generic_error() -> None:
+    empty = schematron_error_to_svrl(SchematronCompileError("no occurrence", location=None))
+    _, compile_element = _error_from(empty)
+    assert compile_element.get("document") == ""
+    assert compile_element.get("location") == ""
+    _assert_svrl_conforms(empty)
+
+    empty = schematron_error_to_svrl(SchematronEvaluationError(""))
+    _, empty_element = _error_from(empty)
+    assert empty_element.get("document") == ""
+    assert empty_element.get("location") == ""
+    assert empty_element.text is None
+    _assert_svrl_conforms(empty)
+
+    generic = schematron_error_to_svrl(SchematronError("generic failure"))
+    _, generic_element = _error_from(generic)
+    assert generic_element.get("document") == ""
+    assert generic_element.get("location") == ""
+    assert generic_element.get("code") is None
+    assert generic_element.text == "generic failure"
+    _assert_svrl_conforms(generic)
+
+
+def test_json_records_a_hand_built_visited_ordinal_without_an_item() -> None:
+    schema, instance = _malformed_inputs()
+    outcome = SchematronOutcome(
+        kind="failed_assert",
+        test="false()",
+        context=instance,
+        pattern_id="p",
+        rule_id="r",
+        check_id="a",
+        origin=None,
+        document_uri=instance.document_uri,
+        subjects=(instance,),
+        visited_ordinal=0,
+        firing_id=0,
+    )
+    report = _manual_report(
+        schema=schema,
+        instance=instance,
+        active_patterns=(ActivePattern("p", None, instance.document_uri),),
+        fired_rules=(_fired(instance, firing_id=0),),
+        outcomes=(outcome,),
+    )
+
+    visited = json.loads(report.to_json())["outcomes"][0]["visited"]
+    assert visited == {
+        "ordinal": 0,
+        "path": None,
+        "document_uri": None,
+        "span": None,
+        "instance_node": False,
+        "value": None,
+    }
+
+
+def test_json_foreign_visited_item_keeps_its_own_document_not_the_primary() -> None:
+    sub_uri = "https://example.test/sub.xml"
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="doc('{sub_uri}')/root">
+            <s:assert id="a" test="false()">no</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(b"<root/>", document_uri="urn:test:main")
+    policy = _MemoryPolicy({sub_uri: b"<root/>"})
+    report = validate_xdm(schema, instance, resource_policy=policy)
+
+    [outcome] = report.outcomes
+    assert outcome.subjects == ()
+    visited = json.loads(report.to_json())["outcomes"][0]["visited"]
+    assert visited["ordinal"] == 0
+    assert visited["path"] is None
+    assert visited["document_uri"] == sub_uri
+    assert visited["span"] is None
+    assert visited["instance_node"] is False
+
+    root = _svrl(report)
+    [fired] = _findall(root, "fired-rule")
+    assert fired.get("document") == "urn:test:main"
+    [failed] = _findall(root, "failed-assert")
+    assert failed.get("location") == "/root[1]"
+    _assert_svrl_conforms(report.to_svrl())
+
+
+def test_error_to_svrl_uses_the_outer_document_for_a_foreign_visited_item() -> None:
+    sub_uri = "https://example.test/sub.xml"
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="doc('{sub_uri}')/root">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(b"<root/>", document_uri="urn:test:main")
+    policy = _MemoryPolicy({sub_uri: b"<root/>"})
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance, resource_policy=policy)
+    error = caught.value
+
+    assert error.visited_ordinal == 0
+    assert error.document_uri == "urn:test:main"
+    assert error.location is not None
+    assert _location_text(error.location) == "/root[1]"
+
+    serialized = schematron_error_to_svrl(error)
+    _, element = _error_from(serialized)
+    assert element.get("document") == "urn:test:main"
+    assert element.get("location") == "/root[1]"
+    _assert_svrl_conforms(serialized)
+
+
+@pytest.mark.parametrize("uri", ["http://[bad]/x", "file://"])
+def test_svrl_omits_another_unrepresentable_document_uri(uri: str) -> None:
+    schema = _compile(
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:pattern>'
+    )
+    instance = _instance(b"<root/>", document_uri=uri)
+
+    report = validate_xdm(schema, instance)
+
+    root = _svrl(report)
+    [fired] = _findall(root, "fired-rule")
+    assert fired.get("document") is None
+    _assert_svrl_conforms(report.to_svrl())

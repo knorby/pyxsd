@@ -509,6 +509,7 @@ def test_public_facade_exports_supported_names() -> None:
         "SchematronSerializationError",
         "SchematronValidationLimits",
         "compile",
+        "schematron_error_to_svrl",
     }
 
     assert set(schematron.__all__) == expected
@@ -569,3 +570,35 @@ def test_validate_rejects_non_mapping_schema_parameters() -> None:
 
     with pytest.raises(TypeError, match="mapping"):
         schema.validate(b"<root/>", parameters=["wanted"])  # type: ignore[arg-type]
+
+
+def test_public_error_svrl_serializer_and_2025_report_metadata() -> None:
+    import pyxsd.schematron as schematron
+
+    assert "schematron_error_to_svrl" in schematron.__all__
+    error = SchematronEvaluationError(
+        "operational error",
+        pattern_id="p",
+        rule_id="r",
+        check_id="a",
+        code="XPTY0004",
+        stage="check",
+    )
+    serialized = schematron.schematron_error_to_svrl(error)
+    root = ET.fromstring(serialized)
+    [element] = root.findall("{http://purl.oclc.org/dsdl/svrl}error")
+    assert element.get("document") == ""
+    assert element.get("location") == ""
+    assert element.get("code") == "XPTY0004"
+
+    schema = compile_schematron(
+        f"""<schema xmlns="{NS}" schematronEdition="2025">
+  <phase id="chosen"><active pattern="p"/></phase>
+  <pattern id="p"><rule context="/root"><assert test="true()">ok</assert></rule></pattern>
+</schema>""".encode()
+    )
+    report = schema.validate(b"<root/>", phase="chosen")
+    assert report.resolved_phase == "chosen"
+    assert report.documents
+    assert report.to_svrl().count('schematronEdition="2025"') == 1
+    assert 'phase="chosen"' in report.to_svrl()

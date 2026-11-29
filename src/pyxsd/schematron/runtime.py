@@ -58,8 +58,12 @@ session's resource registry, and runs that pattern independently over the
 original instance and every subordinate document.  Active patterns, fired
 rules, and outcomes retain the identity of the document they describe and the
 ordinal of the pattern that produced them, so a serializer pairs records by
-pattern occurrence rather than by an optional authored identifier.  Every
-matched rule in each document evaluates its own ``visit-each`` sequence.
+pattern occurrence rather than by an optional authored identifier.  Each
+firing also receives a report-unique ``firing_id``, and the report retains the
+instance documents it owned, primary first; identifier-less group firings at
+one node and constructed temporary trees therefore stay distinguishable
+without inspecting rendered text.  Every matched rule in each document
+evaluates its own ``visit-each`` sequence.
 
 A selected named or ``#DEFAULT`` phase with a 2025 ``@from`` applies that
 root selection after every subordinate document is loaded.  The expression is
@@ -327,7 +331,7 @@ def _validate(
     }
     from_expression = None if selection.phase is None else selection.phase.from_
     primary_roots: tuple[XdmNode, ...] | None = None
-    if from_expression is not None:
+    if from_expression is not None and active:
         assert selection.phase is not None
         primary_roots = _from_roots(selection.phase, session, instance, variables)
 
@@ -344,6 +348,9 @@ def _validate(
                         document_uri=applied_to,
                         pattern_ordinal=ordinals[id(pattern)],
                         kind=pattern.kind,
+                        title=pattern.title,
+                        role=pattern.role,
+                        documents_source=pattern.documents_source,
                     )
                 )
             continue
@@ -355,6 +362,9 @@ def _validate(
                 pattern_ordinal=ordinals[id(pattern)],
                 kind=pattern.kind,
                 roots=primary_roots,
+                title=pattern.title,
+                role=pattern.role,
+                documents_source=pattern.documents_source,
             )
         )
         for document in documents:
@@ -365,9 +375,20 @@ def _validate(
                     document_uri=document.document_uri,
                     pattern_ordinal=ordinals[id(pattern)],
                     kind=pattern.kind,
+                    title=pattern.title,
+                    role=pattern.role,
+                    documents_source=pattern.documents_source,
                 )
             )
     active_patterns = tuple(active_patterns_list)
+
+    validated_documents: list[XdmDocument] = [primary]
+    owned = {id(primary)}
+    for _, documents in documents_by_pattern:
+        for document in documents:
+            if id(document) not in owned:
+                owned.add(id(document))
+                validated_documents.append(document)
 
     fired_rules: list[FiredRule] = []
     outcomes: list[SchematronOutcome] = []
@@ -427,6 +448,7 @@ def _validate(
         fired_rules=tuple(fired_rules),
         outcomes=tuple(outcomes),
         resolved_phase=None if selection.phase is None else selection.phase.id,
+        documents=tuple(validated_documents),
     )
 
 
@@ -1174,6 +1196,7 @@ def _fire_rule(
             _raise_evaluation(
                 "visit-each", candidate, error, origin=rule.origin, pattern=pattern, rule=rule
             )
+    firing_id = len(fired_rules)
     fired_rules.append(
         FiredRule(
             pattern_id=pattern.id,
@@ -1183,6 +1206,10 @@ def _fire_rule(
             document_uri=document_uri,
             pattern_ordinal=ordinal,
             visited=visited,
+            firing_id=firing_id,
+            visit_each_source=None if rule.visit_each is None else rule.visit_each.source,
+            flag=() if rule_flag is None else tuple(rule_flag.split()),
+            role=rule_role,
         )
     )
     if visited is None:
@@ -1196,6 +1223,7 @@ def _fire_rule(
             pattern,
             document_uri,
             ordinal,
+            firing_id,
             rule_flag,
             rule_role,
             counter,
@@ -1219,6 +1247,7 @@ def _fire_rule(
             pattern,
             document_uri,
             ordinal,
+            firing_id,
             rule_flag,
             rule_role,
             counter,
@@ -1236,6 +1265,7 @@ def _fire_checks(
     pattern: CompiledPattern,
     document_uri: str | None,
     ordinal: int,
+    firing_id: int,
     rule_flag: str | None,
     rule_role: str | None,
     counter: SchematronBudgetCounter,
@@ -1254,6 +1284,7 @@ def _fire_checks(
             rule,
             document_uri,
             ordinal,
+            firing_id,
             rule_flag,
             rule_role,
         )
@@ -1274,6 +1305,7 @@ def _check_outcome(
     rule: CompiledRule,
     document_uri: str | None,
     ordinal: int,
+    firing_id: int,
     rule_flag: str | None,
     rule_role: str | None,
 ) -> SchematronOutcome | None:
@@ -1403,6 +1435,7 @@ def _check_outcome(
         pattern_ordinal=ordinal,
         visited=None if focus is None else focus.item,
         visited_ordinal=None if focus is None else focus.ordinal,
+        firing_id=firing_id,
     )
 
 
@@ -1537,16 +1570,19 @@ def _evaluation_context(context: XdmNode, focus: _VisitedFocus | None) -> XdmIte
     return context if focus is None else focus.item
 
 
-def _failure_location(context: XdmNode, focus: _VisitedFocus | None) -> IssueLocation | None:
-    """Return the structured instance occurrence for one operational failure.
+def _failure_address(
+    context: XdmNode, focus: _VisitedFocus | None
+) -> tuple[IssueLocation | None, str | None]:
+    """Return the structured occurrence and owning document for one failure.
 
-    An addressable visited node supplies its own occurrence.  Elements and
-    attributes use their source location directly; a text, comment,
-    processing-instruction, or document node has no ``source_location`` of its
-    own, so its real instance path is rendered by the native issue-location
-    helper.  Every non-addressable visited item, including a constructed
-    temporary tree node, falls back to the outer rule context; the visited
-    identity stays on the native records for Task 8.
+    An addressable visited node supplies its own occurrence and document URI.
+    Elements and attributes use their source location directly; a text,
+    comment, processing-instruction, or document node has no
+    ``source_location`` of its own, so its real instance path is rendered by
+    the native issue-location helper.  Every non-addressable visited item,
+    including a constructed temporary tree node, falls back to the outer rule
+    context and that context's own document URI; the visited identity stays on
+    the native error fields.
     """
     if (
         focus is not None
@@ -1554,8 +1590,10 @@ def _failure_location(context: XdmNode, focus: _VisitedFocus | None) -> IssueLoc
         and _is_addressable(focus.item, focus.documents)
     ):
         location = focus.item.source_location()
-        return location if location is not None else _node_issue_location(focus.item)
-    return context.source_location()
+        if location is None:
+            location = _node_issue_location(focus.item)
+        return location, focus.item.owner_document_uri
+    return context.source_location(), context.owner_document_uri
 
 
 def _raise_message_error(
@@ -1634,7 +1672,8 @@ def _raise_operation(
     pattern_id = None if pattern is None else pattern.id
     rule_id = None if rule is None else rule.id
     check_id = None if check is None else check.id
-    location = _failure_location(context, focus)
+    location, document_uri = _failure_address(context, focus)
+    outer = context.source_location()
     reason = detail if detail is not None else ("" if error is None else str(error))
     visit = ""
     if focus is not None:
@@ -1660,6 +1699,10 @@ def _raise_operation(
         code=error.code if isinstance(error, XsltError) else None,
         cause=error,
         stage=stage,
+        document_uri=document_uri,
+        outer_context=outer,
+        visited_ordinal=None if focus is None else focus.ordinal,
+        visited_item=None if focus is None else _describe_item(focus),
     ) from error
 
 

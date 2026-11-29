@@ -3159,3 +3159,115 @@ def test_visit_each_long_atomic_error_message_is_bounded() -> None:
     assert "XdmAtomic " + "x" * 77 + "..." in message
     assert "x" * 78 not in message
     assert value not in message
+
+
+# -- 2025 report identity, metadata, and document ownership ------------------
+
+
+def test_group_firings_get_unique_identities_and_their_own_rule_metadata() -> None:
+    schema = _compile(
+        """
+        <s:group id="g">
+          <s:rule context="/root" flag="first-flag" role="first-role">
+            <s:assert id="a" test="false()">a</s:assert>
+          </s:rule>
+          <s:rule context="/root">
+            <s:assert id="b" test="false()">b</s:assert>
+          </s:rule>
+        </s:group>
+        """
+    )
+    instance = _instance(b"<root/>")
+
+    report = validate_xdm(schema, instance)
+
+    assert [rule.firing_id for rule in report.fired_rules] == [0, 1]
+    assert [outcome.firing_id for outcome in report.outcomes] == [0, 1]
+    assert len({rule.firing_id for rule in report.fired_rules}) == 2
+    first, second = report.fired_rules
+    assert (first.flag, first.role) == (("first-flag",), "first-role")
+    assert (second.flag, second.role) == ((), None)
+    assert report.outcomes[0].firing_id == first.firing_id
+    assert report.outcomes[1].firing_id == second.firing_id
+
+
+def test_fired_rule_retains_visit_each_source_and_rule_metadata() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root" visit-each="item" flag="rf" role="rr">
+            <s:assert id="a" test=". = 'a'">no</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+    instance = _instance(b"<root><item>a</item><item>b</item></root>")
+
+    report = validate_xdm(schema, instance)
+
+    [rule] = report.fired_rules
+    assert rule.visit_each_source == "item"
+    assert (rule.flag, rule.role) == (("rf",), "rr")
+    assert [outcome.visited_ordinal for outcome in report.outcomes] == [1]
+    assert report.outcomes[0].firing_id == rule.firing_id
+
+
+def test_report_retains_the_instance_documents_that_own_its_records(tmp_path: Path) -> None:
+    main = tmp_path / "main.xml"
+    main.write_text("<root/>", encoding="utf-8")
+    sub = tmp_path / "sub.xml"
+    sub.write_text("<root/>", encoding="utf-8")
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="'sub.xml'">
+          <s:rule context="/root"><s:assert test="true()">ok</s:assert></s:rule>
+        </s:pattern>
+        """
+    )
+    instance = XdmDocument.parse(main)
+
+    report = validate_xdm(schema, instance)
+
+    assert report.documents[0] is instance.document
+    assert [document.document_uri for document in report.documents] == [
+        main.resolve().as_uri(),
+        sub.resolve().as_uri(),
+    ]
+    subordinate_context = next(
+        rule.context for rule in report.fired_rules if rule.document_uri == sub.resolve().as_uri()
+    )
+    assert subordinate_context.document is report.documents[1]
+
+
+def test_single_document_report_owns_only_the_primary_document() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(b"<root/>")
+
+    report = validate_xdm(schema, instance)
+
+    assert report.documents == (instance.document,)
+
+
+def test_zero_active_phase_skips_its_from_expression() -> None:
+    schema = _compile(
+        """
+        <s:phase id="empty" from="1 div 0"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert test="false()">unused</s:assert></s:rule>
+        </s:pattern>
+        """
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), phase="empty")
+
+    assert report.active_patterns == ()
+    assert report.fired_rules == ()
+    assert report.outcomes == ()
+    assert report.resolved_phase == "empty"

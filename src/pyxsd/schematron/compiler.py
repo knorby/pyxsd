@@ -1032,6 +1032,11 @@ class _Compiler:
             documents = self._expression(
                 wrapper, "documents", frozenset(visible), "pattern documents"
             )
+        title = None
+        for child in wrapper.children:
+            if child.element.namespace_uri == SCHEMATRON_NS and _name(child) == TITLE_NAME:
+                title = child.element.string_value
+                break
         return CompiledPattern(
             id=wrapper.attribute("id"),
             documents=documents,
@@ -1039,6 +1044,9 @@ class _Compiler:
             rules=tuple(rules),
             origin=wrapper.origin,
             kind=kind,
+            title=title,
+            role=wrapper.attribute("role"),
+            documents_source=None if documents is None else documents.source,
         )
 
     def _compile_rule(self, wrapper: SourceElement, global_visible: frozenset[str]) -> CompiledRule:

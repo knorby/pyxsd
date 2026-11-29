@@ -6,7 +6,9 @@ of instances with :meth:`~pyxsd.schematron.SchematronSchema.validate`. The
 resulting :class:`~pyxsd.schematron.SchematronReport` is the native contract:
 ordered outcomes with XDM node identity, rich messages, diagnostics,
 properties, and document provenance. It serializes to ISO SVRL, deterministic
-JSON, or a generic :class:`~pyxsd.validation.ValidationReport`.
+JSON, or a generic :class:`~pyxsd.validation.ValidationReport`. Validation never
+converts an operational failure into a report; a caught native error is
+serialized explicitly with :func:`schematron_error_to_svrl`.
 
 Resource access is explicit. Compilation and validation each accept their own
 :class:`~pyxsd.resource_policy.ResourcePolicy`, and validation without one
@@ -34,7 +36,7 @@ from pyxsd.schematron.model import (
     SchematronReport,
 )
 from pyxsd.schematron.schema import SchematronSchema, compile
-from pyxsd.schematron.svrl import SchematronSerializationError
+from pyxsd.schematron.svrl import SchematronSerializationError, schematron_error_to_svrl
 
 __all__ = [
     "ActivePattern",
@@ -55,4 +57,5 @@ __all__ = [
     "SchematronSerializationError",
     "SchematronValidationLimits",
     "compile",
+    "schematron_error_to_svrl",
 ]

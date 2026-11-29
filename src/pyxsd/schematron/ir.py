@@ -440,6 +440,14 @@ class CompiledPattern:
     2025 independent rule group.  An ordinary pattern keeps per-pattern
     first-rule-wins matching at a node; every matching rule of a group fires
     independently.  The default keeps the pre-group constructor call shape.
+
+    ``title`` is the container's first direct ``sch:title`` string value,
+    including an explicitly empty one, or ``None`` when it has no title.
+    ``role`` is the authored ``@role`` string.  ``documents_source`` is the
+    lexical ``@documents`` query source when the container declares one, even
+    when that query selects no documents; it is not the loaded document URI.
+    The three are metadata for the 2025 ``svrl:active-pattern`` and
+    ``svrl:active-group`` attributes; they never affect rule matching.
     """
 
     id: str | None
@@ -448,6 +456,9 @@ class CompiledPattern:
     rules: tuple[CompiledRule, ...]
     origin: IssueLocation | None
     kind: PatternKind = "pattern"
+    title: str | None = None
+    role: str | None = None
+    documents_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

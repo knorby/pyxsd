@@ -327,6 +327,7 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
         "default_phase": None,
         "title": None,
         "schema_version": None,
+        "schematron_edition": None,
         "namespaces": [{"prefix": "e", "uri": "urn:example"}],
     }
     assert payload["document"] == {
@@ -339,6 +340,10 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
         {
             "pattern_id": "p",
             "pattern_ordinal": 0,
+            "kind": "pattern",
+            "title": None,
+            "role": None,
+            "documents_source": None,
             "document_uri": "urn:test:main",
             "origin": payload["active_patterns"][0]["origin"],
         }
