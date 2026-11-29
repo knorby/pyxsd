@@ -415,6 +415,28 @@ def test_one_policy_gives_sequential_compiles_separate_closures() -> None:
     assert transport.requests == [first, child, second, child]
 
 
+class _GatedTransport(_Transport):
+    """Hold every worker at its root fetch until all of them have arrived.
+
+    Without the gate a shared closure could pass by luck: each root read of
+    the built-in policy's fallback closure resets it, so a compile that
+    finishes before the next root read never sees another compile's reads.
+    Releasing every root fetch together puts all eight children after all
+    eight roots, which one shared closure cannot admit under a two-resource
+    budget.
+    """
+
+    def __init__(self, responses: dict[str, Any], gate: Barrier, roots: frozenset[str]) -> None:
+        super().__init__(responses)
+        self._gate = gate
+        self._roots = roots
+
+    def fetch(self, url: str, *, limits: RemoteLimits) -> RemoteResponse:
+        if url in self._roots:
+            self._gate.wait()
+        return super().fetch(url, limits=limits)
+
+
 def test_concurrent_compiles_share_one_policy_without_sharing_a_closure() -> None:
     workers = 8
     roots = [f"https://a.example/one-{index}/root.sch" for index in range(workers)]
@@ -429,22 +451,31 @@ def test_concurrent_compiles_share_one_policy_without_sharing_a_closure() -> Non
     )
     # Each closure is exactly two resources and exactly its own two bodies.
     body = len(root_docs[roots[0]]) + len(_pattern("remote", _rule("a")))
+    gate = Barrier(workers, timeout=60)
+    transport = _GatedTransport(responses, gate, frozenset(roots))
     policy = _remote(
-        _Transport(responses),
-        limits=RemoteLimits(resources=2, response_bytes=body, closure_bytes=body),
+        transport, limits=RemoteLimits(resources=2, response_bytes=body, closure_bytes=body)
     )
     barrier = Barrier(workers, timeout=60)
 
     def work(index: int, _barrier: Barrier = barrier) -> tuple[str, list[str]]:
-        _barrier.wait()
-        schema = compile_schematron(roots[index], resource_policy=policy)
-        report = schema.validate(b"<root/>")
-        return roots[index], [outcome.check_id for outcome in report.outcomes]
+        try:
+            _barrier.wait()
+            schema = compile_schematron(roots[index], resource_policy=policy)
+            report = schema.validate(b"<root/>")
+            return roots[index], [outcome.check_id for outcome in report.outcomes]
+        except BaseException:
+            # A peer must not wait at the gate for a worker that never arrives.
+            gate.abort()
+            raise
 
     results = run_workers(barrier, work)
 
     assert [root for root, _ in results] == roots
     assert all(outcomes == ["a"] for _, outcomes in results)
+    # Every root was requested before any dependency was.
+    assert sorted(transport.requests[:workers]) == sorted(roots)
+    assert sorted(transport.requests[workers:]) == sorted(children)
 
 
 def test_a_transport_failure_for_a_dependency_keeps_its_own_identity() -> None:
