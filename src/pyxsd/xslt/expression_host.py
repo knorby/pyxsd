@@ -594,7 +594,10 @@ class XsltExpressionHost:
         be supplied. The check happens once per session, before any expression
         or global is evaluated, so unknown names, duplicate expanded names,
         static declarations, and missing required values never reach a
-        validation.
+        validation. Under XSLT 3.0 an ``xsl:param`` with a declared sequence
+        type that does not admit the empty sequence and has no default is
+        implicitly mandatory; XSLT 2.0 defines no such requirement, so the same
+        declaration stays optional there.
         """
         if parameters is None:
             parameters = {}
@@ -629,8 +632,11 @@ class XsltExpressionHost:
                 and expanded not in bindings
                 and (
                     signature.required
-                    or _is_implicitly_mandatory(
-                        component, cast(CompiledSequenceType, signature.sequence_type)
+                    or (
+                        self.version == "3.0"
+                        and _is_implicitly_mandatory(
+                            component, cast(CompiledSequenceType, signature.sequence_type)
+                        )
                     )
                 )
             ):
@@ -812,12 +818,13 @@ def _is_static_parameter(component: Component) -> bool:
 
 
 def _is_implicitly_mandatory(component: Component, sequence_type: CompiledSequenceType) -> bool:
-    """Whether an ``xsl:param`` has no default and cannot bind the empty sequence.
+    """Whether an XSLT 3.0 ``xsl:param`` has no default and rejects the empty sequence.
 
     XSLT 3.0 section 9.2.2 makes such a parameter mandatory even without
-    ``required="yes"``.  A declared sequence type that admits the empty
-    sequence, or a select expression or sequence constructor that supplies a
-    default, keeps the parameter optional.
+    ``required="yes"``.  XSLT 2.0 defines no equivalent rule, so the caller
+    consults this helper only under the 3.0 profile.  A declared sequence type
+    that admits the empty sequence, or a select expression or sequence
+    constructor that supplies a default, keeps the parameter optional.
     """
     if component.declaration.attribute("select") is not None or component.body.children:
         return False

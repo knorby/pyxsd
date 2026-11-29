@@ -2048,3 +2048,18 @@ def test_sequence_type_coercion_strict_uses_function_conversion_only() -> None:
     assert session.coerce(XdmAtomic.untyped_atomic("3"), integer, strict=True) == (
         XdmAtomic.integer(3),
     )
+
+
+def test_the_implicitly_mandatory_rule_applies_only_under_xslt_3() -> None:
+    document = _document()
+    declaration = _declaration(
+        f'<xsl:param xmlns:xsl="{XSLT}" xmlns:xs="{XSD}" name="n" as="xs:integer"/>'.encode()
+    )
+    xslt2 = XsltExpressionHost.compile((declaration,), version="2.0")
+
+    # XSLT 2.0 defines no implicitly mandatory parameter, so a session opens
+    # without a supplied value instead of failing with XTDE0050.
+    session = xslt2.session(document)
+    with pytest.raises(XsltError) as failure:
+        session.evaluate(_host_expression(xslt2, "$n"), context=document)
+    assert failure.value.code == "XTTE0590"

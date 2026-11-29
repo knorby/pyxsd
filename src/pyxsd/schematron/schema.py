@@ -183,6 +183,7 @@ class SchematronSchema:
         *,
         phase: str | None = None,
         parameters: Mapping[str, Any] | None = None,
+        stylesheet_parameters: Mapping[str, Any] | None = None,
         resource_policy: ResourcePolicy | None = None,
         xml_policy: XmlParserPolicy | None = None,
         xml_limits: XmlLimits | None = None,
@@ -223,6 +224,20 @@ class SchematronSchema:
         ``stage="parameters"``. Overrides are session-local and never mutate
         the compiled schema; omitted parameters keep their evaluated defaults.
 
+        ``stylesheet_parameters`` supplies values for the schema's top-level
+        library ``xsl:param`` declarations, a separate channel from
+        ``parameters`` because a schema parameter and an ``xsl:param`` can
+        share a lexical name. Keys are the host's Clark-name, EQName, or
+        lexical-QName parameter names; values pass through the host's XDM
+        conversion and each declaration's ``@as`` type. An undeclared or
+        static name, a duplicate expanded name, a failed conversion, or a
+        missing required parameter (including an XSLT 3.0 typed parameter with
+        no default) raises
+        :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
+        ``stage="parameters"``. Omitted defaulted parameters keep their
+        declared default, and XSLT 2.0 does not apply the XSLT 3.0
+        implicit-mandatory rule. Bindings are session-local.
+
         ``resource_policy`` authorizes raw instances and every subordinate
         ``document()``/``doc()``/``pattern/@documents`` read. Compilation
         authority is never reused, so ``None`` reaches only local files.
@@ -236,6 +251,7 @@ class SchematronSchema:
             _instance_xdm(instance, resource_policy, xml_policy, xml_limits),
             phase=phase,
             parameters=parameters,
+            stylesheet_parameters=stylesheet_parameters,
             resource_policy=resource_policy,
             limits=limits,
         )

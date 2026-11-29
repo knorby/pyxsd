@@ -182,6 +182,7 @@ def validate_xdm(
     *,
     phase: str | None = None,
     parameters: Mapping[str, Any] | None = None,
+    stylesheet_parameters: Mapping[str, Any] | None = None,
     resource_policy: ResourcePolicy | None = None,
     limits: SchematronValidationLimits | None = None,
 ) -> SchematronReport:
@@ -222,6 +223,18 @@ def validate_xdm(
     order at ``instance`` before any schema, phase, pattern, or rule variable,
     and each override replaces its declaration's default in that order.
 
+    ``stylesheet_parameters`` is the separate channel for top-level library
+    ``xsl:param`` declarations.  A key is a Clark name, an EQName, or a lexical
+    QName resolved by the library's namespaces; a value follows the host's
+    conversion and the declaration's ``@as`` type.  A name that is undeclared,
+    duplicated, static, or required and missing raises
+    :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
+    ``stage="parameters"`` and the host error as its cause; under XSLT 3.0 a
+    typed parameter with no default is required, while XSLT 2.0 keeps it
+    optional.  The two channels stay separate because a schema parameter name
+    and an ``xsl:param`` expanded name can collide, and each has its own
+    declaration and type.
+
     A rule's 2025 ``@visit-each`` expression evaluates once at the outer
     matched context after the rule's lets.  Every returned item then becomes
     the assertion focus, in sequence order and with duplicates preserved; an
@@ -258,13 +271,25 @@ def validate_xdm(
         raise TypeError("limits must be a SchematronValidationLimits value or None")
     if parameters is not None and not isinstance(parameters, Mapping):
         raise TypeError("parameters must be a mapping or None")
+    if stylesheet_parameters is not None and not isinstance(stylesheet_parameters, Mapping):
+        raise TypeError("stylesheet_parameters must be a mapping or None")
     primary = instance if isinstance(instance, XdmDocument) else instance.document
-    session = schema.host.session(
-        primary,
-        resource_policy=resource_policy,
-        limits=limits.execution,
-        inherit_policy=False,
-    )
+    try:
+        session = schema.host.session(
+            primary,
+            resource_policy=resource_policy,
+            limits=limits.execution,
+            inherit_policy=False,
+            parameters=stylesheet_parameters,
+        )
+    except (XsltError, ValueError, TypeError) as error:
+        raise SchematronEvaluationError(
+            f"invalid or unsatisfied top-level XSLT parameters for this validation: {error}",
+            document_uri=primary.document_uri,
+            code=error.code if isinstance(error, XsltError) else None,
+            cause=error,
+            stage="parameters",
+        ) from error
     counter = SchematronBudgetCounter("validate", limits)
     try:
         return _validate(schema, instance, primary, session, counter, phase, parameters)

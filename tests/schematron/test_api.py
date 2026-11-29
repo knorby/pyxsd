@@ -602,3 +602,112 @@ def test_public_error_svrl_serializer_and_2025_report_metadata() -> None:
     assert report.documents
     assert report.to_svrl().count('schematronEdition="2025"') == 1
     assert 'phase="chosen"' in report.to_svrl()
+
+
+STYLESHEET_PARAMETER_SCHEMA = (
+    f"""<schema xmlns="{NS}" xmlns:xsl="{XSLT}" xmlns:xs="{XSD}"
+        xmlns:hx="urn:hx" queryBinding="xslt3">
+  <xsl:param name="requiredOne" required="yes"/>
+  <xsl:param name="defaulted" select="'fallback'"/>
+  <xsl:param name="typed" as="xs:integer"/>
+  <xsl:param name="typedDefault" as="xs:integer" select="41"/>
+  <xsl:param name="shadow"/>
+  <xsl:function name="hx:shadow"><xsl:sequence select="$shadow"/></xsl:function>
+  <ns prefix="hx" uri="urn:hx"/>
+  <param name="shadow" value="'schema'"/>
+  <pattern id="p">
+    <rule context="/root">
+      <assert id="required" test="$requiredOne = 'hello'"/>
+      <assert id="defaulted" test="$defaulted = 'fallback'"/>
+      <assert id="typed" test="$typed = 5"/>
+      <assert id="typed-default" test="$typedDefault = 41"/>
+      <assert id="schema-shadow" test="$shadow = 'schema'"/>
+      <assert id="stylesheet-shadow" test="hx:shadow() = 'xslt'"/>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+
+def test_stylesheet_parameters_bind_supplied_defaulted_typed_and_colliding_names() -> None:
+    schema = compile_schematron(STYLESHEET_PARAMETER_SCHEMA)
+
+    report = schema.validate(
+        b"<root/>",
+        stylesheet_parameters={"requiredOne": "hello", "typed": 5, "shadow": "xslt"},
+    )
+
+    assert report.is_valid is True
+    assert [outcome.check_id for outcome in report.outcomes] == []
+
+
+def test_a_missing_required_stylesheet_parameter_is_a_typed_parameter_error() -> None:
+    schema = compile_schematron(STYLESHEET_PARAMETER_SCHEMA)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(
+            XdmDocument.parse(b"<root/>", document_uri="urn:instance"),
+            stylesheet_parameters={"typed": 5, "shadow": "xslt"},
+        )
+
+    assert caught.value.stage == "parameters"
+    assert caught.value.code == "XTDE0050"
+    assert caught.value.document_uri == "urn:instance"
+    assert caught.value.cause is not None
+    assert "requiredOne" in str(caught.value)
+
+
+def test_a_typed_stylesheet_parameter_is_implicitly_mandatory_under_xslt3() -> None:
+    schema = compile_schematron(STYLESHEET_PARAMETER_SCHEMA)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(
+            b"<root/>",
+            stylesheet_parameters={"requiredOne": "hello", "shadow": "xslt"},
+        )
+
+    assert caught.value.stage == "parameters"
+    assert caught.value.code == "XTDE0050"
+
+
+def test_an_invalid_stylesheet_parameter_value_keeps_its_conversion_code() -> None:
+    schema = compile_schematron(STYLESHEET_PARAMETER_SCHEMA)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(
+            b"<root/>",
+            stylesheet_parameters={
+                "requiredOne": "hello",
+                "typed": "not-a-number",
+                "shadow": "xslt",
+            },
+        )
+
+    assert caught.value.stage == "parameters"
+    assert caught.value.code == "XTTE0590"
+    assert "typed" in str(caught.value)
+
+
+def test_unknown_stylesheet_parameters_are_typed_parameter_errors() -> None:
+    schema = compile_schematron(STYLESHEET_PARAMETER_SCHEMA)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(
+            b"<root/>",
+            stylesheet_parameters={
+                "requiredOne": "hello",
+                "typed": 5,
+                "shadow": "xslt",
+                "missing": 1,
+            },
+        )
+
+    assert caught.value.stage == "parameters"
+    assert "missing" in str(caught.value)
+
+
+def test_stylesheet_parameters_must_be_a_mapping() -> None:
+    schema = compile_schematron(STYLESHEET_PARAMETER_SCHEMA)
+
+    with pytest.raises(TypeError, match="stylesheet_parameters"):
+        schema.validate(b"<root/>", stylesheet_parameters=["typed"])  # type: ignore[arg-type]
