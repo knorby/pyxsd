@@ -18,11 +18,14 @@ the parts and their flattened text without reparsing anything.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
-from pyxsd.locations import IssueLocation
+from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.schematron.ir import CompiledSchema
-from pyxsd.xdm.nodes import XdmNode
+from pyxsd.xdm.nodes import NodeKind, XdmNode
+
+if TYPE_CHECKING:
+    from pyxsd.validation import ValidationReport
 
 __all__ = [
     "ActivePattern",
@@ -38,6 +41,119 @@ __all__ = [
 
 #: The two outcome kinds the base driver produces.
 OutcomeKind = Literal["failed_assert", "successful_report"]
+
+
+def node_location_path(node: XdmNode) -> str:
+    """Return a deterministic location path for one XDM node.
+
+    Element and attribute names use Clark notation (``{uri}local``) so the
+    result never depends on an authored prefix.  Element steps always carry a
+    one-based position among same-expanded-name siblings; attributes are
+    unique within their element, so they carry no position.  The document node
+    is ``/``.  Comments, processing instructions, text nodes, and namespace
+    nodes use their XPath node test with a same-kind position where one
+    applies.
+
+    The path describes a node inside one XDM tree.  Callers pair it with the
+    node's document URI (``owner_document_uri``) when emitting a report.
+    """
+    if node.kind is NodeKind.DOCUMENT:
+        return "/"
+    if node.kind is NodeKind.ATTRIBUTE:
+        parent = cast(XdmNode, node.parent)
+        return f"{_render_element_path(parent)}/@{cast(str, node.name)}"
+    if node.kind is NodeKind.ELEMENT:
+        return _render_element_path(node)
+    parent = cast(XdmNode, node.parent)
+    parent_path = "/" if parent.kind is NodeKind.DOCUMENT else _render_element_path(parent)
+    test = _node_test(node)
+    return f"{parent_path}{test}" if parent_path.endswith("/") else f"{parent_path}/{test}"
+
+
+def _render_element_path(element: XdmNode) -> str:
+    """Render the absolute element path from the document node."""
+    steps = [f"{step.name}[{step.index}]" for step in _element_steps(element)]
+    return "/" + "/".join(steps)
+
+
+def _element_steps(element: XdmNode) -> tuple[PathStep, ...]:
+    """Return the expanded element steps from the document node to *element*."""
+    steps: list[PathStep] = []
+    current: XdmNode | None = element
+    while current is not None and current.kind is not NodeKind.DOCUMENT:
+        steps.append(PathStep(cast(str, current.name), _sibling_index(current)))
+        current = current.parent
+    steps.reverse()
+    return tuple(steps)
+
+
+def _sibling_index(node: XdmNode) -> int:
+    """Return the one-based position among same-kind, same-name siblings."""
+    parent = cast(XdmNode, node.parent)
+    matching = [sibling for sibling in parent.children if _same_location_sibling(sibling, node)]
+    return matching.index(node) + 1
+
+
+def _same_location_sibling(candidate: XdmNode, node: XdmNode) -> bool:
+    """Whether two child nodes share the location step's distinguishing test."""
+    if candidate.kind is not node.kind:
+        return False
+    if node.kind is NodeKind.ELEMENT:
+        return candidate.name == node.name
+    if node.kind is NodeKind.PROCESSING_INSTRUCTION:
+        return candidate.target == node.target
+    return True
+
+
+def _namespace_step(node: XdmNode) -> str:
+    """Return the XPath namespace step for one namespace node."""
+    prefix = node.prefix
+    return f"namespace::{prefix}" if prefix else "namespace::*"
+
+
+def _node_test(node: XdmNode) -> str:
+    """Return the XPath node test for a non-element, non-attribute node."""
+    if node.kind is NodeKind.COMMENT:
+        return f"comment()[{_sibling_index(node)}]"
+    if node.kind is NodeKind.PROCESSING_INSTRUCTION:
+        return f"processing-instruction('{cast(str, node.target)}')[{_sibling_index(node)}]"
+    if node.kind is NodeKind.TEXT:
+        return f"text()[{_sibling_index(node)}]"
+    return _namespace_step(node)
+
+
+def _node_issue_location(node: XdmNode) -> IssueLocation:
+    """Return the generic issue location for one instance node.
+
+    Elements and attributes keep their expanded path steps.  Nodes that an
+    :class:`~pyxsd.locations.IssueLocation` has no dedicated form for use a
+    synthetic step name (``#comment``, ``?target``, ``#text``, or
+    ``namespace::prefix``).  ``source`` is the owning document's source name,
+    matching :meth:`~pyxsd.xdm.nodes.XdmNode.source_location`; the document URI
+    remains available through the outcome payload.
+    """
+    source = node.document.source_name
+    if node.kind is NodeKind.ATTRIBUTE:
+        parent = cast(XdmNode, node.parent)
+        return IssueLocation(source, _element_steps(parent), cast(str, node.name))
+    if node.kind is NodeKind.ELEMENT:
+        return IssueLocation(source, _element_steps(node))
+    if node.kind is NodeKind.DOCUMENT:
+        return IssueLocation(source, ())
+    parent = cast(XdmNode, node.parent)
+    index = 1 if node.kind is NodeKind.NAMESPACE else _sibling_index(node)
+    return IssueLocation(source, (*_element_steps(parent), PathStep(_issue_step(node), index)))
+
+
+def _issue_step(node: XdmNode) -> str:
+    """Return the synthetic issue path step name for a non-element node."""
+    if node.kind is NodeKind.COMMENT:
+        return "#comment"
+    if node.kind is NodeKind.PROCESSING_INSTRUCTION:
+        return f"?{cast(str, node.target)}"
+    if node.kind is NodeKind.TEXT:
+        return "#text"
+    return _namespace_step(node)
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,3 +342,41 @@ class SchematronReport:
     def is_valid(self) -> bool:
         """Whether the instance has no failed assertion."""
         return not self.failed_assertions
+
+    def to_validation_report(self) -> ValidationReport:
+        """Project failed assertions and successful reports to generic issues.
+
+        A failed assertion becomes an error with code
+        ``schematron-failed-assert`` and a successful report becomes a warning
+        with code ``schematron-successful-report``.  The outcome kind alone
+        selects the severity; ``flag`` values never do.  Each issue points at
+        the outcome's primary subject and carries the native identifiers,
+        flags, metadata, message, all subjects, diagnostics, and properties in
+        its ``details``.
+        """
+        from pyxsd.schematron.svrl import validation_report
+
+        return validation_report(self)
+
+    def to_svrl(self) -> str:
+        """Serialize this report as ISO SVRL.
+
+        Serialization reads only the native active-pattern, fired-rule, and
+        outcome records.  No instance text is reparsed, no XSLT is run, and the
+        output contains no generator marker.
+        """
+        from pyxsd.schematron.svrl import serialize_svrl
+
+        return serialize_svrl(self)
+
+    def to_json(self) -> str:
+        """Serialize this report as deterministic, object-explicit JSON.
+
+        The payload states the outcome kind, identifiers, flags, link
+        metadata, message parts, subject paths and spans, diagnostics,
+        properties, phase, document identity, and validity with plain JSON
+        values only.
+        """
+        from pyxsd.schematron.svrl import serialize_json
+
+        return serialize_json(self)
