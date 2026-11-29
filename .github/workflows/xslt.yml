@@ -5,6 +5,8 @@ name: xslt
 # and 1.0 jobs construct their native XsltProcessor identities, so a profile's
 # verdicts never describe a version attribute on the 3.0 engine.  Every case runs
 # in exactly one shard; the jobs share the pinned corpus but never share a baseline.
+# The opt-in slow-case trace is set to the five-second budget and its output is
+# teed, so slow cases stay visible in a green run; it never changes a verdict.
 on:
   workflow_dispatch:
   pull_request:
@@ -67,14 +69,14 @@ jobs:
         run: uv run python tests/report_xslt.py --profile xslt30 --check --json > xslt-report-xslt30.json
 
       - name: Run the XSLT 3.0 conformance suite
-        run: uv run pytest tests/test_xslt_suite.py -q
+        run: uv run pytest tests/test_xslt_suite.py -q --capture=tee-sys
         env:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt30
           PYXSD_XSLT_TIMEOUT: "5"
           PYXSD_XSLT_JOBS: "1"
           PYXSD_XSLT_SHARD: "${{ matrix.shard }}/4"
-          PYXSD_XSLT_TRACE_SLOW: "1"
+          PYXSD_XSLT_TRACE_SLOW: "5"
 
       - name: Upload the XSLT 3.0 report
         if: always()
@@ -125,13 +127,14 @@ jobs:
         run: uv run python tests/report_xslt.py --profile xslt20 --check --json > xslt-report-xslt20.json
 
       - name: Run the native XSLT 2.0 conformance suite
-        run: uv run pytest tests/test_xslt_suite.py -q
+        run: uv run pytest tests/test_xslt_suite.py -q --capture=tee-sys
         env:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt20
           PYXSD_XSLT_TIMEOUT: "5"
           PYXSD_XSLT_JOBS: "1"
           PYXSD_XSLT_SHARD: "${{ matrix.shard }}/4"
+          PYXSD_XSLT_TRACE_SLOW: "5"
 
       - name: Upload the XSLT 2.0 report
         if: always()
@@ -182,13 +185,14 @@ jobs:
         run: uv run python tests/report_xslt.py --profile xslt10 --check --json > xslt-report-xslt10.json
 
       - name: Run the native XSLT 1.0 conformance suite
-        run: uv run pytest tests/test_xslt_suite.py -q
+        run: uv run pytest tests/test_xslt_suite.py -q --capture=tee-sys
         env:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt10
           PYXSD_XSLT_TIMEOUT: "5"
           PYXSD_XSLT_JOBS: "1"
           PYXSD_XSLT_SHARD: "${{ matrix.shard }}/4"
+          PYXSD_XSLT_TRACE_SLOW: "5"
 
       - name: Upload the XSLT 1.0 report
         if: always()

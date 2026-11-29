@@ -24,6 +24,11 @@ pass or failure, so that pair is reported without failing the gate.  A timeout
 turning into ``wrong-error-code`` or ``adapter-gap``, and added or removed
 cases, remain strict; a baseline recorded under a different budget is refused
 before any verdict is compared.
+
+Raising the budget was measured before being rejected: 120 seconds resolved 12
+of the 24 recorded timeout rows, exposed 2 failures, and left 10 rows / 6 cases
+unresolved.  The five-second budget stays because the extra time resolves too
+little for its cost; CI marks every case that reaches it.
 """
 
 from __future__ import annotations

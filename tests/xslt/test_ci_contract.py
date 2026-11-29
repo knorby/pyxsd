@@ -672,6 +672,8 @@ def test_workflow_runs_each_profile_with_the_pinned_corpus() -> None:
         assert gates[0]["env"]["PYXSD_XSLT_TIMEOUT"] == "5"
         assert gates[0]["env"]["PYXSD_XSLT_JOBS"] == "1"
         assert gates[0]["env"]["PYXSD_XSLT_SHARD"] == "${{ matrix.shard }}/4"
+        assert gates[0]["env"]["PYXSD_XSLT_TRACE_SLOW"] == "5"
+        assert "--capture=tee-sys" in gates[0]["run"]
         assert any(
             "${{ matrix.shard }}" in step.get("with", {}).get("name", "")
             for step in steps
