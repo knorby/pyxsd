@@ -10,9 +10,10 @@ one :class:`~pyxsd.source_spans.SourceIndex` and one XDM document, so
 well-formedness, structural budgets, and the source model all describe the same
 revision.
 
-Only a ``schema`` root in the ISO Schematron namespace is accepted by this
-core.  The 2025 ``library`` root is rejected explicitly; the later 2025 phase
-enables it.  A malformed or unsupported source raises
+Only a ``schema`` or ``library`` root in the ISO Schematron namespace is
+accepted by this loader.  A ``library`` is admitted as a source for later
+inclusion, not as a standalone validation schema; compilation rejects it
+explicitly with that distinction.  A malformed or unsupported source raises
 :class:`~pyxsd.schematron.errors.SchematronCompileError`, never an instance
 verdict.
 """
@@ -96,9 +97,10 @@ def load_schema_source(
       combination is rejected before any input is read, exactly as
       :meth:`pyxsd.relaxng.schema.RelaxNGSchema.compile` rejects it.
 
-    The source must be well-formed XML whose root is a ``schema`` element in
-    :data:`~pyxsd.schematron.ir.SCHEMATRON_NS`.  A malformed document, another
-    root, and the reserved 2025 ``library`` root raise
+    The source must be well-formed XML whose root is a ``schema`` or
+    ``library`` element in :data:`~pyxsd.schematron.ir.SCHEMATRON_NS`.  A
+    library is admitted so later stages can include its fragments; it is not a
+    standalone validation schema.  A malformed document or another root raises
     :class:`~pyxsd.schematron.errors.SchematronCompileError`.  A refused
     read, parser-policy denial, or structural XML budget raises
     :class:`~pyxsd.resource_policy.ResourcePolicyError`.
@@ -116,7 +118,7 @@ def load_schema_source(
         document_uri=document_uri,
         base_uri=document_uri,
     )
-    root = _require_schema_root(document)
+    root = _require_supported_root(document)
     return SourceSchema(root=_wrap_element(root), resources=(document,))
 
 
@@ -186,16 +188,16 @@ def _document_uri(source_id: str) -> str | None:
     return Path(source_id).resolve().as_uri()
 
 
-def _require_schema_root(document: XdmDocument) -> XdmNode:
-    """Return the accepted schema root or reject the document explicitly."""
+def _require_supported_root(document: XdmDocument) -> XdmNode:
+    """Return an admitted schema or library root, or reject the document."""
     root = document.root_element
-    if root.name == SCHEMA_NAME:
+    if root.name in (SCHEMA_NAME, LIBRARY_NAME):
         return root
-    if root.name == LIBRARY_NAME:
-        message = "the ISO Schematron 2025 library root is not supported yet"
-    else:
-        message = f"expected a Schematron schema root ({SCHEMA_NAME}), found {root.name!r}"
-    raise SchematronCompileError(message, location=root.source_location())
+    raise SchematronCompileError(
+        "expected a Schematron schema or library root "
+        f"({SCHEMA_NAME} or {LIBRARY_NAME}), found {root.name!r}",
+        location=root.source_location(),
+    )
 
 
 def _wrap_element(element: XdmNode) -> SourceElement:

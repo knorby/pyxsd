@@ -17,6 +17,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
+from pyxsd.locations import PathStep
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
 from pyxsd.resource_policy import ResourceData, ResourcePolicy, ResourcePolicyError
 from pyxsd.schematron.compiler import compile_expanded
@@ -24,8 +25,15 @@ from pyxsd.schematron.errors import SchematronCompileError, SchematronLimitError
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import (
     ASSERT_NAME,
+    GROUP_NAME,
+    LET_NAME,
+    LIBRARY_NAME,
+    PARAM_NAME,
     PATTERN_NAME,
+    PHASE_NAME,
+    REPORT_NAME,
     RULE_NAME,
+    RULES_NAME,
     SCHEMATRON_NS,
     CompiledCheck,
     CompiledDiagnostic,
@@ -42,6 +50,7 @@ from pyxsd.schematron.ir import (
 )
 from pyxsd.schematron.limits import SchematronCompileLimits
 from pyxsd.schematron.resources import load_schema_source, resolve_resources
+from pyxsd.schematron.schema import SchematronSchema
 from pyxsd.xslt.errors import XsltStaticError
 from pyxsd.xslt.expression_host import (
     HostedExpression,
@@ -212,6 +221,25 @@ def test_declared_2025_edition_is_accepted() -> None:
     compiled = _compile(attrs='schematronEdition="2025"')
 
     assert compiled.query_binding == "xslt"
+    assert compiled.schematronEdition == "2025"
+
+
+def test_schematron_edition_is_absent_or_round_trips() -> None:
+    assert _compile().schematronEdition is None
+    assert _compile(attrs='schematronEdition="2025"').schematronEdition == "2025"
+
+
+def test_schematron_edition_is_read_through_effective_attribute_overlays() -> None:
+    source = _source(BASIC)
+    assert source.root.element.attribute("schematronEdition") is None
+    overlaid = SourceSchema(
+        root=replace(source.root, attribute_overrides={"schematronEdition": "2025"}),
+        resources=source.resources,
+    )
+
+    compiled = compile_expanded(expand_abstract(overlaid))
+
+    assert compiled.schematronEdition == "2025"
 
 
 def test_unknown_schematron_edition_is_rejected() -> None:
@@ -220,6 +248,23 @@ def test_unknown_schematron_edition_is_rejected() -> None:
 
     assert "edition" in str(info.value)
     assert "2016" in str(info.value)
+
+
+def test_a_library_root_is_not_a_standalone_validation_schema() -> None:
+    source = f"""<s:library xmlns:s="{NS}">
+      <s:pattern id="p">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:pattern>
+    </s:library>"""
+
+    with pytest.raises(SchematronCompileError) as info:
+        SchematronSchema.compile(io.StringIO(source))
+
+    error = info.value
+    assert "library" in str(error)
+    assert "standalone validation schema" in str(error)
+    assert error.location is not None
+    assert error.location.path == (PathStep(LIBRARY_NAME, 1),)
 
 
 # -- namespaces ---------------------------------------------------------------
@@ -664,6 +709,8 @@ def test_dynamic_phase_attributes_are_unsupported_2025_features(attribute: str, 
 
     assert "2025" in str(info.value)
     assert attribute in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1] == PathStep(PHASE_NAME, 1)
 
 
 # -- identifiers and references -----------------------------------------------
@@ -1760,6 +1807,7 @@ def test_compiled_definitions_are_immutable() -> None:
         "default_phase",
         "title",
         "schema_version",
+        "schematronEdition",
         "phases",
         "patterns",
         "root_lets",
@@ -1900,33 +1948,75 @@ def test_value_of_requires_a_select_attribute() -> None:
 
 
 @pytest.mark.parametrize(
-    ("label", "body"),
+    ("label", "body", "element"),
     [
         (
             "group",
             '<s:group><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:group>',
+            GROUP_NAME,
         ),
         (
             "rules",
             '<s:rules><s:rule abstract="true" id="a"><s:assert test="true()">ok</s:assert></s:rule></s:rules>',
+            RULES_NAME,
         ),
         (
             "visit-each",
             '<s:pattern><s:rule context="/" visit-each="."><s:assert test="true()">ok</s:assert></s:rule></s:pattern>',
+            RULE_NAME,
         ),
         (
             "severity",
             '<s:pattern><s:rule context="/"><s:assert test="true()" severity="warning">ok</s:assert></s:rule></s:pattern>',
+            ASSERT_NAME,
         ),
-        ("param", '<s:param name="external" value="1"/>'),
+        (
+            "report severity",
+            '<s:pattern><s:rule context="/"><s:report test="true()" severity="info">ok</s:report></s:rule></s:pattern>',
+            REPORT_NAME,
+        ),
+        ("param", '<s:param name="external" value="1"/>', PARAM_NAME),
+        ("typed let", '<s:let name="v" value="1" as="xs:string"/>', LET_NAME),
+        (
+            "phase when",
+            '<s:phase id="ph" when="true()"><s:active pattern="p1"/></s:phase>',
+            PHASE_NAME,
+        ),
+        (
+            "phase from",
+            '<s:phase id="ph" from="/"><s:active pattern="p1"/></s:phase>',
+            PHASE_NAME,
+        ),
     ],
 )
-def test_unsupported_2025_constructs_fail_feature_specifically(label: str, body: str) -> None:
+def test_unsupported_2025_constructs_fail_feature_specifically(
+    label: str, body: str, element: str
+) -> None:
+    if element is PHASE_NAME:
+        body += _two_patterns()
+
     with pytest.raises(SchematronCompileError) as info:
         _compile(body)
 
     assert "2025" in str(info.value)
-    assert label in str(info.value)
+    assert label.split()[0] in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1] == PathStep(element, 1)
+
+
+def test_unsupported_2025_constructs_read_effective_attribute_overlays() -> None:
+    source = _source()
+    rule = _element(source.root, RULE_NAME)
+    overlaid_rule = replace(rule, attribute_overrides={"visit-each": "."})
+    overlaid_root = _replace_wrapper(source.root, rule, overlaid_rule)
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(expand_abstract(SourceSchema(overlaid_root, source.resources)))
+
+    assert "2025" in str(info.value)
+    assert "visit-each" in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == RULE_NAME
 
 
 def test_diagnostics_foreign_children_are_ignored() -> None:

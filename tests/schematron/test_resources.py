@@ -31,8 +31,16 @@ from pyxsd.schematron.errors import (
     SchematronLimitError,
 )
 from pyxsd.schematron.ir import (
+    ASSERT_NAME,
     EXTENDS_NAME,
+    GROUP_NAME,
     INCLUDE_NAME,
+    LET_NAME,
+    PARAM_NAME,
+    PATTERN_NAME,
+    PHASE_NAME,
+    REPORT_NAME,
+    RULES_NAME,
     SCHEMATRON_NS,
     SourceElement,
     SourceSchema,
@@ -68,6 +76,59 @@ MINIMAL = f'<schema xmlns="{SCHEMATRON_NS}"><pattern/></schema>'
 
 ROOT_NAME = clark(SCHEMATRON_NS, "schema")
 LIBRARY_NAME = clark(SCHEMATRON_NS, "library")
+
+_GRAMMAR_2025 = Path(__file__).parent / "fixtures" / "schematron-2025.rnc"
+_GRAMMAR_2025_LICENSE = Path(__file__).parent / "fixtures" / "schematron-2025.LICENSE"
+_GRAMMAR_2025_SOURCE = Path(__file__).parent / "fixtures" / "schematron-2025.SOURCE.md"
+_GRAMMAR_2025_SHA256 = "8ddfb4721602b4e3996b61e5414c61b69304f620998d83f3ed20cc4af05b76d5"
+
+RECOGNITION_SCHEMA = f"""<?xml version="1.0"?>
+<s:schema xmlns:s="{SCHEMATRON_NS}"
+          xmlns:e="urn:example"
+          schematronEdition="2025">
+  <s:title>2025 constructs</s:title>
+  <s:ns prefix="e" uri="urn:example"/>
+  <s:p>A paragraph.</s:p>
+  <s:param name="external" value="1"/>
+  <s:let name="v" as="xs:string" value="'x'"/>
+  <s:phase id="ph" when="true()" from="/">
+    <s:active pattern="p"/>
+  </s:phase>
+  <s:rules id="defs">
+    <s:rule abstract="true" id="base">
+      <s:assert test="true()">base</s:assert>
+    </s:rule>
+  </s:rules>
+  <s:group id="grp">
+    <s:rule context="/">
+      <s:report test="true()" severity="info">reported</s:report>
+    </s:rule>
+  </s:group>
+  <s:pattern id="p">
+    <s:rule context="/" visit-each=".">
+      <s:assert test="true()" severity="warning">ok</s:assert>
+    </s:rule>
+  </s:pattern>
+</s:schema>
+"""
+
+LIBRARY = f"""<?xml version="1.0"?>
+<s:library xmlns:s="{SCHEMATRON_NS}"
+           xmlns:e="urn:example"
+           xml:lang="en">
+  <s:title>Shared definitions</s:title>
+  <s:rules id="defs">
+    <s:rule abstract="true" id="base">
+      <s:assert test="@id">ok</s:assert>
+    </s:rule>
+  </s:rules>
+  <s:pattern id="shared">
+    <s:rule context="e:item">
+      <s:assert test="@id">ok</s:assert>
+    </s:rule>
+  </s:pattern>
+</s:library>
+"""
 
 
 class NamedStream(io.BytesIO):
@@ -268,13 +329,8 @@ def test_malformed_xml_is_a_compile_error_with_provenance() -> None:
 @pytest.mark.parametrize(
     ("source", "name", "fragment"),
     [
-        ("<root/>", "root", "expected a Schematron schema root"),
+        ("<root/>", "root", "expected a Schematron schema"),
         ('<schema xmlns="urn:other"/>', clark("urn:other", "schema"), "expected a Schematron"),
-        (
-            f'<library xmlns="{SCHEMATRON_NS}"/>',
-            LIBRARY_NAME,
-            "2025 library root is not supported",
-        ),
     ],
 )
 def test_unsupported_root_is_a_compile_error_with_location(
@@ -287,6 +343,134 @@ def test_unsupported_root_is_a_compile_error_with_location(
     assert error.location == IssueLocation("<memory>", (PathStep(name, 1),))
     assert fragment in str(error)
     assert str(error).startswith("<memory>: ")
+
+
+# -- Pinned ISO/IEC 19757-3:2025 grammar -------------------------------------
+
+
+def test_pinned_2025_grammar_matches_the_upstream_digest() -> None:
+    assert hashlib.sha256(_GRAMMAR_2025.read_bytes()).hexdigest() == _GRAMMAR_2025_SHA256
+
+
+def test_pinned_2025_grammar_provenance_records_the_upstream_revision() -> None:
+    source = _GRAMMAR_2025_SOURCE.read_text(encoding="utf-8")
+    license_text = _GRAMMAR_2025_LICENSE.read_text(encoding="utf-8")
+
+    assert "https://github.com/Schematron/schema.git" in source
+    assert "f12483d056f97feac7630dea1949449d72741271" in source
+    assert _GRAMMAR_2025_SHA256 in source
+    assert "unofficial working copy" in source
+    assert "Permission is hereby granted" in license_text
+
+
+def test_pinned_2025_grammar_validates_a_schema_and_a_library_offline() -> None:
+    grammar = RelaxNGSchema.compile(_GRAMMAR_2025)
+
+    for label, source in (("schema", RECOGNITION_SCHEMA), ("library", LIBRARY)):
+        document = grammar.parse(io.StringIO(source), typed=False)
+        assert not document.report.has_errors, (
+            label,
+            [issue.format() for issue in document.report.errors],
+        )
+
+
+def test_pinned_2025_grammar_rejects_an_unknown_schematron_element() -> None:
+    grammar = RelaxNGSchema.compile(_GRAMMAR_2025)
+
+    document = grammar.parse(
+        io.StringIO(f'<schema xmlns="{SCHEMATRON_NS}"><bogus/></schema>'),
+        typed=False,
+    )
+
+    assert document.report.has_errors
+
+
+def test_library_root_is_admitted_for_later_inclusion(tmp_path: Path) -> None:
+    path = tmp_path / "library.sch"
+    path.write_text(LIBRARY, encoding="utf-8")
+
+    schema = load_schema_source(path)
+
+    root = schema.root
+    assert root.element.name == LIBRARY_NAME
+    assert root.origin == IssueLocation(str(path), (PathStep(LIBRARY_NAME, 1),))
+    assert root.language == "en"
+    assert [child.element.local_name for child in root.children] == ["title", "rules", "pattern"]
+    assert schema.resources[0].source_index.content == path.read_bytes()
+
+
+def test_foreign_content_of_a_library_is_preserved_for_later_use() -> None:
+    note = clark("urn:foreign", "note")
+    child = clark("urn:foreign", "child")
+    source = (
+        f'<library xmlns="{SCHEMATRON_NS}" xmlns:f="urn:foreign">'
+        '<f:note id="n"><f:child/></f:note></library>'
+    )
+
+    schema = load_schema_source(io.StringIO(source))
+
+    wrapper = schema.root.children[0]
+    assert wrapper.element.name == note
+    assert wrapper.origin == IssueLocation(
+        "<memory>", (PathStep(LIBRARY_NAME, 1), PathStep(note, 1))
+    )
+    assert wrapper.children[0].element.name == child
+
+
+def test_a_library_document_can_supply_an_included_fragment(tmp_path: Path) -> None:
+    library_path = tmp_path / "library.sch"
+    library_path.write_text(LIBRARY, encoding="utf-8")
+    root_path = tmp_path / "root.sch"
+    root_path.write_text(_schema('<s:include href="library.sch#shared"/>'), encoding="utf-8")
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("shared",)
+    included = resolved.root.children[0]
+    assert included.origin is not None
+    assert included.origin.source == str(library_path.resolve())
+
+
+def test_source_model_recognizes_2025_constructs_with_their_origins() -> None:
+    schema = load_schema_source(io.StringIO(RECOGNITION_SCHEMA))
+    title, ns, paragraph, param, let, phase, rules, group, pattern = schema.root.children
+    root_step = PathStep(ROOT_NAME, 1)
+
+    assert title.element.local_name == "title"
+    assert ns.element.local_name == "ns"
+    assert paragraph.element.local_name == "p"
+
+    assert param.element.name == PARAM_NAME
+    assert (param.attribute("name"), param.attribute("value")) == ("external", "1")
+    assert param.origin == IssueLocation("<memory>", (root_step, PathStep(PARAM_NAME, 1)))
+
+    assert let.element.name == LET_NAME
+    assert let.attribute("as") == "xs:string"
+    assert let.origin == IssueLocation("<memory>", (root_step, PathStep(LET_NAME, 1)))
+
+    assert phase.element.name == PHASE_NAME
+    assert (phase.attribute("when"), phase.attribute("from")) == ("true()", "/")
+    assert phase.origin == IssueLocation("<memory>", (root_step, PathStep(PHASE_NAME, 1)))
+
+    assert rules.element.name == RULES_NAME
+    assert rules.origin == IssueLocation("<memory>", (root_step, PathStep(RULES_NAME, 1)))
+
+    assert group.element.name == GROUP_NAME
+    assert group.origin == IssueLocation("<memory>", (root_step, PathStep(GROUP_NAME, 1)))
+    group_report = group.children[0].children[0]
+    assert group_report.element.name == REPORT_NAME
+    assert group_report.attribute("severity") == "info"
+
+    assert pattern.element.name == PATTERN_NAME
+    rule = pattern.children[0]
+    assert rule.attribute("visit-each") == "."
+    assert rule.origin == IssueLocation(
+        "<memory>",
+        (root_step, PathStep(PATTERN_NAME, 1), PathStep(clark(SCHEMATRON_NS, "rule"), 1)),
+    )
+    assertion = rule.children[0]
+    assert assertion.element.name == ASSERT_NAME
+    assert assertion.attribute("severity") == "warning"
 
 
 def test_missing_schema_file_is_a_compile_error(tmp_path: Path) -> None:

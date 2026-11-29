@@ -51,6 +51,7 @@ from pyxsd.schematron.ir import (
     GROUP_NAME,
     INCLUDE_NAME,
     LET_NAME,
+    LIBRARY_NAME,
     NAME_NAME,
     NS_NAME,
     P_NAME,
@@ -156,7 +157,13 @@ def compile_expanded(
 
     The result is immutable and holds no per-instance state.  A validation
     opens a fresh session on :attr:`CompiledSchema.host`.
+
+    ``schema`` must have a ``sch:schema`` root.  A ``sch:library`` source is
+    admitted for inclusion but is not a standalone validation schema, so it
+    raises :class:`~pyxsd.schematron.errors.SchematronCompileError` with the
+    library's occurrence.
     """
+    _require_validation_root(schema.root)
     counter = _stage_counter(limits, counter, "compile")
     return _Compiler(schema, query_binding, resource_policy, counter).compile()
 
@@ -722,6 +729,7 @@ class _Compiler:
             default_phase=self._root.attribute("defaultPhase"),
             title=self._schema_title(),
             schema_version=self._root.attribute("schemaVersion"),
+            schematronEdition=self._root.attribute("schematronEdition"),
             phases=phases,
             patterns=tuple(patterns),
             root_lets=tuple(root_lets),
@@ -1056,3 +1064,13 @@ def _unsupported(feature: str, wrapper: SourceElement) -> NoReturn:
         "implements the 2016-compatible language and rejects it explicitly",
         location=wrapper.origin,
     )
+
+
+def _require_validation_root(root: SourceElement) -> None:
+    """Reject a library root: it supplies definitions but validates nothing."""
+    if root.element.name == LIBRARY_NAME:
+        raise SchematronCompileError(
+            "a Schematron library is not a standalone validation schema; "
+            "include its definitions from a sch:schema",
+            location=root.origin,
+        )

@@ -421,6 +421,8 @@ class CompiledSchema:
     including an explicitly empty value, or ``None`` when the schema has no
     title.  ``schema_version`` is the authored ``schemaVersion`` attribute,
     including an explicitly empty value, or ``None`` when it is absent.
+    ``schematronEdition`` is the authored ``schematronEdition`` attribute, or
+    ``None`` when it is absent; the only accepted value is ``"2025"``.
     ``root_lets`` are schema-level variables; pattern-level variables remain
     on their patterns.  A validator evaluates root lets, then the selected
     phase's lets, then every pattern's lets in lexical order, before matching
@@ -432,6 +434,7 @@ class CompiledSchema:
     default_phase: str | None
     title: str | None
     schema_version: str | None
+    schematronEdition: str | None
     phases: Mapping[str, CompiledPhase]
     patterns: tuple[CompiledPattern, ...]
     root_lets: tuple[CompiledLet, ...]
