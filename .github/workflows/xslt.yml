@@ -1,10 +1,10 @@
 name: xslt
 
-# Two deterministic shards per language profile, each on every supported Python
-# version.  The 3.0 jobs measure the default processor; the 2.0 and 1.0 jobs
-# construct their native XsltProcessor identities, so a profile's verdicts never
-# describe a version attribute on the 3.0 engine.  Every case runs in exactly one
-# shard; the jobs share the pinned xslt30-test checkout but never share a baseline.
+# Four deterministic single-worker shards per language profile, each on every
+# supported Python version.  The 3.0 jobs measure the default processor; the 2.0
+# and 1.0 jobs construct their native XsltProcessor identities, so a profile's
+# verdicts never describe a version attribute on the 3.0 engine.  Every case runs
+# in exactly one shard; the jobs share the pinned corpus but never share a baseline.
 on:
   workflow_dispatch:
   pull_request:
@@ -26,8 +26,8 @@ permissions:
 jobs:
   xslt30:
     runs-on: ubuntu-latest
-    # Two workers per shard keep descheduled wall time below the unchanged
-    # five-second per-case budget; every case has one deterministic owner.
+    # One worker per shard removes descheduled wall-time contention while
+    # preserving the unchanged five-second per-case budget and complete coverage.
     timeout-minutes: 10
     concurrency:
       group: xslt-xslt30-${{ github.ref }}-${{ matrix.python-version }}-${{ matrix.shard }}
@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ["1", "2"]
+        shard: ["1", "2", "3", "4"]
     steps:
       - uses: actions/checkout@v7
 
@@ -72,8 +72,8 @@ jobs:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt30
           PYXSD_XSLT_TIMEOUT: "5"
-          PYXSD_XSLT_JOBS: "2"
-          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/2"
+          PYXSD_XSLT_JOBS: "1"
+          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/4"
 
       - name: Upload the XSLT 3.0 report
         if: always()
@@ -93,7 +93,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ["1", "2"]
+        shard: ["1", "2", "3", "4"]
     steps:
       - uses: actions/checkout@v7
 
@@ -129,8 +129,8 @@ jobs:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt20
           PYXSD_XSLT_TIMEOUT: "5"
-          PYXSD_XSLT_JOBS: "2"
-          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/2"
+          PYXSD_XSLT_JOBS: "1"
+          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/4"
 
       - name: Upload the XSLT 2.0 report
         if: always()
@@ -150,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        shard: ["1", "2"]
+        shard: ["1", "2", "3", "4"]
     steps:
       - uses: actions/checkout@v7
 
@@ -186,8 +186,8 @@ jobs:
           PYXSD_RUN_XSLT: "1"
           PYXSD_XSLT_PROFILE: xslt10
           PYXSD_XSLT_TIMEOUT: "5"
-          PYXSD_XSLT_JOBS: "2"
-          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/2"
+          PYXSD_XSLT_JOBS: "1"
+          PYXSD_XSLT_SHARD: "${{ matrix.shard }}/4"
 
       - name: Upload the XSLT 1.0 report
         if: always()

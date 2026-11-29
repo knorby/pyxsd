@@ -32,6 +32,19 @@ def test_two_shards_are_disjoint_complete_and_stable() -> None:
 
 
 @requires_corpus
+def test_four_shards_are_disjoint_complete_and_stable() -> None:
+    catalog = load_catalog(CORPUS)
+    for profile in SUITE_PROFILES.values():
+        selected = select_cases(catalog, profile.feature_profile)
+        shards = [shard_cases(selected, f"{index}/4") for index in range(1, 5)]
+
+        assert shards == [selected[index::4] for index in range(4)]
+        assert sum(map(len, shards)) == len(selected)
+        assert len({case.name for shard in shards for case in shard}) == len(selected)
+        assert shards == [shard_cases(selected, f"{index}/4") for index in range(1, 5)]
+
+
+@requires_corpus
 def test_default_shard_runs_every_case() -> None:
     catalog = load_catalog(CORPUS)
     selected = select_cases(catalog, SUITE_PROFILES["xslt10"].feature_profile)

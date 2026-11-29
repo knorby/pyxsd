@@ -650,7 +650,7 @@ def test_workflow_runs_each_profile_with_the_pinned_corpus() -> None:
             "3.14",
             "3.15",
         ]
-        assert job["strategy"]["matrix"]["shard"] == ["1", "2"]
+        assert job["strategy"]["matrix"]["shard"] == ["1", "2", "3", "4"]
         assert job["timeout-minutes"] == 10
         steps = workflow_steps(job)
         assert any(step.get("uses", "").startswith("actions/checkout@") for step in steps)
@@ -670,8 +670,8 @@ def test_workflow_runs_each_profile_with_the_pinned_corpus() -> None:
         assert gates[0]["env"]["PYXSD_RUN_XSLT"] == "1"
         assert gates[0]["env"]["PYXSD_XSLT_PROFILE"] == name
         assert gates[0]["env"]["PYXSD_XSLT_TIMEOUT"] == "5"
-        assert gates[0]["env"]["PYXSD_XSLT_JOBS"] == "2"
-        assert gates[0]["env"]["PYXSD_XSLT_SHARD"] == "${{ matrix.shard }}/2"
+        assert gates[0]["env"]["PYXSD_XSLT_JOBS"] == "1"
+        assert gates[0]["env"]["PYXSD_XSLT_SHARD"] == "${{ matrix.shard }}/4"
         assert any(
             "${{ matrix.shard }}" in step.get("with", {}).get("name", "")
             for step in steps
