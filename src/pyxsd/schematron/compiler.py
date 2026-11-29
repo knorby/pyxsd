@@ -90,6 +90,7 @@ from pyxsd.schematron.ir import (
     CompiledTemplateText,
     CompiledText,
     CompiledValueOf,
+    PatternKind,
     SourceElement,
     SourceSchema,
 )
@@ -162,9 +163,9 @@ def compile_expanded(
     other static failure of the declarations raises
     :class:`~pyxsd.schematron.errors.SchematronCompileError`.
 
-    ``limits.max_expressions`` counts every compiled rule context, pattern
-    ``documents`` query, variable value, check test and subject, and message
-    ``value-of``/``name`` path.  A limit failure raises
+    ``limits.max_expressions`` counts every compiled rule context, pattern or
+    group ``documents`` query, variable value, check test and subject, and
+    message ``value-of``/``name`` path.  A limit failure raises
     :class:`~pyxsd.schematron.errors.SchematronLimitError`.
 
     ``counter`` is the compile-stage counter the preceding resolution and
@@ -292,7 +293,7 @@ class _Compiler:
                 self._validate_let(child)
             elif name == PHASE_NAME:
                 self._validate_phase(child)
-            elif name == PATTERN_NAME:
+            elif name in (PATTERN_NAME, GROUP_NAME):
                 self._validate_pattern(child)
             elif name == DIAGNOSTICS_NAME:
                 if diagnostics_seen:
@@ -306,8 +307,6 @@ class _Compiler:
                 properties_seen = True
                 self._has_properties = True
                 self._validate_properties(child)
-            elif name == GROUP_NAME:
-                _unsupported("sch:group", child)
             elif name == RULES_NAME:
                 _fail("an unresolved sch:rules container remained in the expanded schema", child)
             elif name == PARAM_NAME:
@@ -436,7 +435,7 @@ class _Compiler:
             elif name in (TITLE_NAME, P_NAME):
                 self._validate_id(child)
             elif name == GROUP_NAME:
-                _unsupported("sch:group", child)
+                _fail("a sch:group element is not allowed in a phase", child)
             elif name == RULES_NAME:
                 _fail(
                     "a sch:rules container is only allowed at the schema or library level",
@@ -450,16 +449,17 @@ class _Compiler:
         self._active[identifier] = tuple(active)
 
     def _validate_pattern(self, wrapper: SourceElement) -> None:
-        """Validate one concrete pattern after abstract expansion."""
+        """Validate one concrete pattern or group after abstract expansion."""
+        kind = "group" if _name(wrapper) == GROUP_NAME else "pattern"
         identifier = wrapper.attribute("id")
         if identifier is not None:
             self._validate_id(wrapper, definition=True)
             self._pattern_ids[identifier] = wrapper
             self._pattern_order.append(identifier)
         if wrapper.attribute("abstract") == "true":
-            _fail("an abstract pattern remained in the expanded schema", wrapper)
+            _fail(f"an abstract {kind} remained in the expanded schema", wrapper)
         if wrapper.attribute("is-a") is not None:
-            _fail("an unresolved pattern is-a reference remained in the expanded schema", wrapper)
+            _fail(f"an unresolved {kind} is-a reference remained in the expanded schema", wrapper)
         for child in wrapper.children:
             if child.element.namespace_uri != SCHEMATRON_NS:
                 continue
@@ -471,20 +471,20 @@ class _Compiler:
             elif name in (TITLE_NAME, P_NAME):
                 self._validate_id(child)
             elif name == PARAM_NAME:
-                _fail("a concrete pattern may not contain sch:param", child)
+                _fail(f"a concrete {kind} may not contain sch:param", child)
             elif name == GROUP_NAME:
-                _unsupported("sch:group", child)
+                _fail("a sch:group element is not allowed inside a pattern or group", child)
             elif name == RULES_NAME:
                 _fail(
                     "a sch:rules container is only allowed at the schema or library level",
                     child,
                 )
             elif name == INCLUDE_NAME:
-                _fail("an unresolved sch:include remained in a pattern", child)
+                _fail(f"an unresolved sch:include remained in a {kind}", child)
             elif name == EXTENDS_NAME:
-                _fail("an unresolved sch:extends remained in a pattern", child)
+                _fail(f"an unresolved sch:extends remained in a {kind}", child)
             else:
-                _fail(f"unknown Schematron element sch:{_local(child)} in a pattern", child)
+                _fail(f"unknown Schematron element sch:{_local(child)} in a {kind}", child)
         self._patterns.append(wrapper)
 
     def _validate_rule(self, wrapper: SourceElement) -> None:
@@ -611,7 +611,8 @@ class _Compiler:
             for reference in active:
                 if reference not in self._pattern_ids:
                     _fail(
-                        f"the active phase reference {reference!r} does not name a pattern",
+                        f"the active phase reference {reference!r} does not name a "
+                        "pattern or group",
                         self._phases[phase],
                     )
         default_phase = self._root.attribute("defaultPhase")
@@ -874,7 +875,7 @@ class _Compiler:
                 phase = self._compile_phase(child, schema_names)
                 phases[phase.id] = phase
                 phase_names.update(let.name for let in phase.lets)
-            elif name == PATTERN_NAME:
+            elif name in (PATTERN_NAME, GROUP_NAME):
                 patterns.append(
                     self._compile_pattern(child, schema_names, phase_names, pattern_names)
                 )
@@ -976,7 +977,8 @@ class _Compiler:
         phase_names: set[str],
         pattern_names: set[str],
     ) -> CompiledPattern:
-        """Compile one pattern, its global variables, and its rules."""
+        """Compile one pattern or group, its global variables, and its rules."""
+        kind: PatternKind = "group" if _name(wrapper) == GROUP_NAME else "pattern"
         visible = set(schema_names) | set(phase_names) | set(pattern_names)
         lets: list[CompiledLet] = []
         rules: list[CompiledRule] = []
@@ -1002,6 +1004,7 @@ class _Compiler:
             lets=tuple(lets),
             rules=tuple(rules),
             origin=wrapper.origin,
+            kind=kind,
         )
 
     def _compile_rule(self, wrapper: SourceElement, global_visible: frozenset[str]) -> CompiledRule:

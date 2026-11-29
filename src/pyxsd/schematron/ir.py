@@ -84,6 +84,7 @@ __all__ = [
     "CompiledTemplateText",
     "CompiledText",
     "CompiledValueOf",
+    "PatternKind",
     "SourceElement",
     "SourceSchema",
 ]
@@ -414,15 +415,25 @@ class CompiledRule:
     flag: CompiledMetadata | None
 
 
+#: The two rule containers in native schema order: an ordinary pattern and an
+#: ISO/IEC 19757-3:2025 independent rule group.
+PatternKind = Literal["pattern", "group"]
+
+
 @dataclass(frozen=True, slots=True)
 class CompiledPattern:
-    """One concrete pattern in lexical schema order.
+    """One concrete pattern or group in lexical schema order.
 
     ``documents`` is the compiled subordinate-document query evaluated at the
-    original instance root.  ``lets`` are pattern-level variables; they are
+    original instance root.  ``lets`` are container-level variables; they are
     global in the 2016-compatible core and therefore visible to later
-    patterns as well as to every rule of this pattern.  A validator evaluates
-    them at the instance root in schema pattern order.
+    containers as well as to every rule of this container.  A validator
+    evaluates them at the instance root in schema order.
+
+    ``kind`` is ``"pattern"`` for an ordinary pattern and ``"group"`` for a
+    2025 independent rule group.  An ordinary pattern keeps per-pattern
+    first-rule-wins matching at a node; every matching rule of a group fires
+    independently.  The default keeps the pre-group constructor call shape.
     """
 
     id: str | None
@@ -430,6 +441,7 @@ class CompiledPattern:
     lets: tuple[CompiledLet, ...]
     rules: tuple[CompiledRule, ...]
     origin: IssueLocation | None
+    kind: PatternKind = "pattern"
 
 
 @dataclass(frozen=True, slots=True)

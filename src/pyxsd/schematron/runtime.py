@@ -19,8 +19,11 @@ Candidates are traversed explicitly rather than through an XPath query: the
 supplied document or subtree node, every element, every attribute of those
 elements, and every text, comment, and processing-instruction child.  An
 attribute is a candidate of its own and is never treated as an element child.
-For each pattern, the first matching rule in lexical order wins at a node;
-different patterns fire independently at the same node.
+For each ordinary pattern, the first matching rule in lexical order wins at a
+node; different patterns fire independently at the same node.  A 2025
+independent rule group instead fires every matching rule in lexical order at
+that node, so one node may produce several firings in one group, and a group
+never shadows another group or an ordinary pattern.
 
 A false assertion emits a ``failed_assert`` outcome and a true report emits a
 ``successful_report`` outcome.  Successful reports never invalidate an
@@ -215,6 +218,7 @@ def _validate(
                     origin=pattern.origin,
                     document_uri=applied_to,
                     pattern_ordinal=ordinals[id(pattern)],
+                    kind=pattern.kind,
                 )
             )
     active_patterns = tuple(active_patterns_list)
@@ -648,13 +652,14 @@ def _subordinate_documents(
     return tuple(documents)
 
 
-def _matching_rule(
+def _rule_matches(
     session: XsltExpressionSession,
     pattern: CompiledPattern,
+    rule: CompiledRule,
     candidate: XdmNode,
     variables: dict[str, XdmSequence],
-) -> CompiledRule | None:
-    """Return the first rule in *pattern* that matches *candidate*.
+) -> bool:
+    """Whether one rule's context matches *candidate*.
 
     Rule contexts see global, phase, and pattern variables but not any rule's
     own variables.  Pattern matching follows XSLT's matching rule that a
@@ -663,22 +668,43 @@ def _matching_rule(
     refusal of a document a predicate loads. Each is reported as an
     operational validation failure with the rule's provenance.
     """
+    session.take_step()
+    try:
+        return session.matches(rule.context, candidate=candidate, variables=variables)
+    except (XsltError, ResourcePolicyError) as error:
+        _raise_evaluation(
+            "context",
+            candidate,
+            error,
+            origin=rule.origin,
+            pattern=pattern,
+            rule=rule,
+        )
+
+
+def _matching_rule(
+    session: XsltExpressionSession,
+    pattern: CompiledPattern,
+    candidate: XdmNode,
+    variables: dict[str, XdmSequence],
+) -> CompiledRule | None:
+    """Return the first rule in *pattern* that matches *candidate*."""
     for rule in pattern.rules:
-        session.take_step()
-        try:
-            matched = session.matches(rule.context, candidate=candidate, variables=variables)
-        except (XsltError, ResourcePolicyError) as error:
-            _raise_evaluation(
-                "context",
-                candidate,
-                error,
-                origin=rule.origin,
-                pattern=pattern,
-                rule=rule,
-            )
-        if matched:
+        if _rule_matches(session, pattern, rule, candidate, variables):
             return rule
     return None
+
+
+def _matching_rules(
+    session: XsltExpressionSession,
+    pattern: CompiledPattern,
+    candidate: XdmNode,
+    variables: dict[str, XdmSequence],
+) -> Iterator[CompiledRule]:
+    """Yield every rule in *pattern* that matches *candidate*, in lexical order."""
+    for rule in pattern.rules:
+        if _rule_matches(session, pattern, rule, candidate, variables):
+            yield rule
 
 
 def _scan_candidate(
@@ -693,15 +719,49 @@ def _scan_candidate(
     fired_rules: list[FiredRule],
     outcomes: list[SchematronOutcome],
 ) -> None:
-    """Fire *pattern*'s first matching rule at *candidate* and record outcomes.
+    """Fire the rules of *pattern* that match *candidate* and record outcomes.
 
-    ``ordinal`` is the pattern's position in the compiled schema's pattern
-    order; every record this firing produces carries it.
+    An ordinary pattern fires only its first matching rule.  A 2025 group
+    fires every matching rule independently, in lexical rule order.
+    ``ordinal`` is the container's position in the compiled schema's native
+    order; every record a firing produces carries it.
     """
     session.take_step()
-    rule = _matching_rule(session, pattern, candidate, variables)
-    if rule is None:
-        return
+    if pattern.kind == "group":
+        rules: Iterable[CompiledRule] = _matching_rules(session, pattern, candidate, variables)
+    else:
+        rule = _matching_rule(session, pattern, candidate, variables)
+        rules = () if rule is None else (rule,)
+    for rule in rules:
+        _fire_rule(
+            schema,
+            session,
+            pattern,
+            ordinal,
+            rule,
+            candidate,
+            variables,
+            document_uri,
+            counter,
+            fired_rules,
+            outcomes,
+        )
+
+
+def _fire_rule(
+    schema: CompiledSchema,
+    session: XsltExpressionSession,
+    pattern: CompiledPattern,
+    ordinal: int,
+    rule: CompiledRule,
+    candidate: XdmNode,
+    variables: dict[str, XdmSequence],
+    document_uri: str | None,
+    counter: SchematronBudgetCounter,
+    fired_rules: list[FiredRule],
+    outcomes: list[SchematronOutcome],
+) -> None:
+    """Record one matched rule and evaluate its lets, metadata, and checks."""
     fired_rules.append(
         FiredRule(
             pattern_id=pattern.id,

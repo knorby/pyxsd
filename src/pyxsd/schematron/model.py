@@ -3,18 +3,20 @@
 The native model is the stable surface between the rule driver, the message
 expander, and the serializers.  Validation returns one immutable
 :class:`SchematronReport`.  Original-instance outcomes are produced in
-candidate-major order: every active pattern attempts a candidate before the next
-candidate, and each fired rule emits its checks in authored order.  Outcomes
-from a pattern's subordinate documents follow that original traversal, grouped
-by pattern and then by the documents query's order.  Active patterns and fired
-rules are retained even when they produce no outcome, because a report describes
-what the schema did, not only what failed.
+candidate-major order: every active pattern or group attempts a candidate
+before the next candidate, and each fired rule emits its checks in authored
+order.  An ordinary pattern fires its first matching rule at a node; every
+matching rule of an independent 2025 group fires.  Outcomes from a container's
+subordinate documents follow that original traversal, grouped by container and
+then by the documents query's order.  Active patterns and groups and fired
+rules are retained even when they produce no outcome, because a report
+describes what the schema did, not only what failed.
 
-Every record carries the ``pattern_ordinal`` of the pattern that produced it:
-the pattern's position in the compiled schema's pattern order. That ordinal,
+Every record carries the ``pattern_ordinal`` of the container that produced it:
+the container's position in the compiled schema's native order. That ordinal,
 paired with the document URI, is the native identity that pairs an active
-pattern with its own fired rules and outcomes. The authored ``pattern_id`` is
-optional, so it never identifies a record: two identifier-less patterns stay
+container with its own fired rules and outcomes. The authored ``pattern_id`` is
+optional, so it never identifies a record: two identifier-less containers stay
 distinct through their ordinals.
 
 The message classes are data containers.  The message stage fills them from a
@@ -28,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
 
 from pyxsd.locations import IssueLocation, PathStep
-from pyxsd.schematron.ir import CompiledSchema
+from pyxsd.schematron.ir import CompiledSchema, PatternKind
 from pyxsd.xdm.nodes import NodeKind, XdmNode
 
 if TYPE_CHECKING:
@@ -231,14 +233,16 @@ class PropertyMessage:
 
 @dataclass(frozen=True, slots=True)
 class ActivePattern:
-    """One pattern that was active for one document.
+    """One pattern or group that was active for one document.
 
-    ``pattern_id`` is ``None`` for an identifier-less pattern, which can only
-    be active when no phase restricts the pattern set.  ``origin`` is the
-    pattern's schema occurrence, and ``document_uri`` is the URI of the
-    instance document the pattern applied to, when it has one.
-    ``pattern_ordinal`` is the pattern's position in the compiled schema's
-    pattern order; one pattern applied to two documents yields two records
+    ``pattern_id`` is ``None`` for an identifier-less container, which can only
+    be active when no phase restricts the active set.  ``origin`` is the
+    container's schema occurrence, and ``document_uri`` is the URI of the
+    instance document it applied to, when it has one.  ``kind`` distinguishes
+    an ordinary pattern from a 2025 independent rule group; it defaults to
+    ``"pattern"`` for a pre-group constructor call shape.
+    ``pattern_ordinal`` is the container's position in the compiled schema's
+    native order; one container applied to two documents yields two records
     that share the ordinal and differ in ``document_uri``.
     """
 
@@ -246,6 +250,7 @@ class ActivePattern:
     origin: IssueLocation | None
     document_uri: str | None
     pattern_ordinal: int | None = None
+    kind: PatternKind = "pattern"
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,8 +260,8 @@ class FiredRule:
     A fired rule is retained even when every check passed or produced no
     report.  ``context`` is the matched instance node; node identity, not a
     path string, distinguishes repeated firings.  ``pattern_ordinal`` is the
-    producing pattern's position in the compiled schema's pattern order, the
-    identity it shares with its active-pattern record and outcomes.
+    producing pattern or group's position in the compiled schema's native
+    order, the identity it shares with its active-pattern record and outcomes.
     """
 
     pattern_id: str | None
@@ -288,9 +293,9 @@ class SchematronOutcome:
     ``see``, ``fpi``, and ``icon`` are retained as resolved strings; no
     severity is inferred from a flag, and a 2025 ``severity`` never changes the
     outcome kind, validity, or generic issue severity.
-    ``pattern_ordinal`` is the producing pattern's position in the compiled
-    schema's pattern order, the identity it shares with its active-pattern
-    record and fired rules.
+    ``pattern_ordinal`` is the producing pattern or group's position in the
+    compiled schema's native order, the identity it shares with its
+    active-pattern record and fired rules.
     """
 
     kind: OutcomeKind

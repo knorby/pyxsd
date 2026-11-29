@@ -25,7 +25,6 @@ from pyxsd.schematron.errors import SchematronCompileError, SchematronLimitError
 from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import (
     ASSERT_NAME,
-    GROUP_NAME,
     LET_NAME,
     LIBRARY_NAME,
     PARAM_NAME,
@@ -2113,6 +2112,174 @@ def test_an_abstract_parameter_default_is_applied_before_queries_compile() -> No
     assert rule.checks[0].test.source == "@id"
 
 
+def test_groups_and_patterns_compile_in_native_order_with_kind() -> None:
+    body = """
+      <s:pattern id="p1">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:group id="g1" role="warning">
+        <s:title>Group</s:title>
+        <s:p>Paragraph</s:p>
+        <s:rule id="g1a" context="item"><s:assert test="false()"/></s:rule>
+        <s:rule id="g1b" context="item"><s:assert test="false()"/></s:rule>
+      </s:group>
+      <s:pattern id="p2">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:group id="empty"/>
+    """
+
+    compiled = _compile(body)
+
+    assert [(pattern.id, pattern.kind) for pattern in compiled.patterns] == [
+        ("p1", "pattern"),
+        ("g1", "group"),
+        ("p2", "pattern"),
+        ("empty", "group"),
+    ]
+    group = compiled.patterns[1]
+    assert group.origin is not None
+    assert [rule.id for rule in group.rules] == ["g1a", "g1b"]
+    assert compiled.patterns[3].rules == ()
+
+
+def test_group_documents_compile_on_the_group() -> None:
+    body = """
+      <s:group id="g" documents="'sub.xml'">
+        <s:rule context="item"><s:assert test="false()"/></s:rule>
+      </s:group>
+    """
+
+    compiled = _compile(body)
+
+    documents = compiled.patterns[0].documents
+    assert compiled.patterns[0].kind == "group"
+    assert documents is not None
+    assert documents.source == "'sub.xml'"
+
+
+def test_phase_selects_groups_and_patterns_in_native_order() -> None:
+    body = """
+      <s:phase id="ph">
+        <s:active pattern="g2"/>
+        <s:active pattern="p"/>
+        <s:active pattern="g1"/>
+      </s:phase>
+      <s:group id="g1">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:group>
+      <s:pattern id="p">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:group id="g2">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:group>
+    """
+
+    compiled = _compile(body)
+
+    assert compiled.phases["ph"].patterns == ("g1", "p", "g2")
+
+
+def test_abstract_group_expands_a_concrete_is_a_group() -> None:
+    body = """
+      <s:group abstract="true" id="base">
+        <s:param name="context" value="item"/>
+        <s:param name="doc" value="'sub.xml'"/>
+        <s:let name="mark" value="'base'"/>
+        <s:rule context="$context">
+          <s:assert test="$mark = 'base'"/>
+        </s:rule>
+      </s:group>
+      <s:group is-a="base" id="instance" documents="$doc"/>
+    """
+
+    compiled = _compile(body)
+
+    assert [(pattern.id, pattern.kind) for pattern in compiled.patterns] == [("instance", "group")]
+    instance = compiled.patterns[0]
+    assert [let.name for let in instance.lets] == ["mark"]
+    assert instance.documents is not None
+    assert instance.documents.source == "'sub.xml'"
+    assert instance.rules[0].context.source == "item"
+    assert instance.rules[0].checks[0].test.source == "$mark = 'base'"
+
+
+@pytest.mark.parametrize(
+    ("definition", "instance"),
+    [
+        (
+            '<s:pattern abstract="true" id="base"><s:rule context="/">'
+            '<s:assert test="true()">ok</s:assert></s:rule></s:pattern>',
+            '<s:group is-a="base" id="instance"/>',
+        ),
+        (
+            '<s:group abstract="true" id="base"><s:rule context="/">'
+            '<s:assert test="true()">ok</s:assert></s:rule></s:group>',
+            '<s:pattern is-a="base" id="instance"/>',
+        ),
+    ],
+)
+def test_is_a_must_name_an_abstract_of_the_concrete_kind(definition: str, instance: str) -> None:
+    with pytest.raises(SchematronCompileError, match="same kind"):
+        _compile(definition + instance)
+
+
+def test_a_group_and_pattern_share_the_definition_id_namespace() -> None:
+    body = """
+      <s:pattern id="same">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:group id="same">
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:group>
+    """
+
+    with pytest.raises(SchematronCompileError, match="duplicate") as info:
+        _compile(body)
+
+    assert "same" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("child", "label"),
+    [
+        ("<s:group/>", "group"),
+        ('<s:param name="x" value="1"/>', "param"),
+    ],
+)
+def test_concrete_group_rejects_nested_group_and_param(child: str, label: str) -> None:
+    body = f"""
+      <s:group id="g">
+        {child}
+        <s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>
+      </s:group>
+    """
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body)
+
+    assert label in str(info.value)
+
+
+def test_group_include_and_internal_extends_expand_in_place(tmp_path: Path) -> None:
+    (tmp_path / "group.sch").write_text(
+        f'<s:group xmlns:s="{NS}" id="included">'
+        '<s:rule abstract="true" id="base"><s:assert id="shared" test="@id"/></s:rule>'
+        '<s:rule id="concrete" context="item"><s:extends rule="base"/></s:rule>'
+        "</s:group>",
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.sch"
+    root.write_text(_document('<s:include href="group.sch"/>'), encoding="utf-8")
+
+    compiled = compile_expanded(expand_abstract(_resolved_schema(root)))
+
+    assert [(pattern.id, pattern.kind) for pattern in compiled.patterns] == [("included", "group")]
+    assert [rule.id for rule in compiled.patterns[0].rules] == ["concrete"]
+    assert compiled.patterns[0].rules[0].checks[0].id == "shared"
+
+
 def test_a_residual_rules_container_fails_explicitly_without_expansion() -> None:
     body = (
         '<s:rules><s:rule abstract="true" id="base">'
@@ -2129,11 +2296,6 @@ def test_a_residual_rules_container_fails_explicitly_without_expansion() -> None
 @pytest.mark.parametrize(
     ("label", "body", "element"),
     [
-        (
-            "group",
-            '<s:group><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:group>',
-            GROUP_NAME,
-        ),
         (
             "visit-each",
             '<s:pattern><s:rule context="/" visit-each="."><s:assert test="true()">ok</s:assert></s:rule></s:pattern>',

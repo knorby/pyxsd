@@ -11,6 +11,7 @@ provenance instead of producing a verdict.
 from __future__ import annotations
 
 import io
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -216,6 +217,229 @@ def test_candidate_node_kinds() -> None:
     assert attribute is instance.root_element.attribute("attr")
     assert attribute not in instance.root_element.children
     assert report.outcomes[5].context.string_value == "text"
+
+
+def test_group_fires_every_matching_rule_without_cross_group_shadowing() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="ordinary">
+          <s:rule id="first" context="item">
+            <s:assert id="ordinary-first" test="false()"/>
+          </s:rule>
+          <s:rule id="shadowed" context="item">
+            <s:assert id="ordinary-shadowed" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        <s:group id="g1">
+          <s:rule id="g1a" context="item"><s:assert id="g1a-check" test="false()"/></s:rule>
+          <s:rule id="g1b" context="item"><s:assert id="g1b-check" test="false()"/></s:rule>
+        </s:group>
+        <s:group id="g2">
+          <s:rule id="g2a" context="item"><s:assert id="g2a-check" test="false()"/></s:rule>
+        </s:group>
+        <s:group id="empty"/>
+        """
+    )
+    instance = _instance(b"<root><item/></root>")
+    item = instance.root_element.children[0]
+
+    report = validate_xdm(schema, instance)
+
+    assert [(pattern.pattern_id, pattern.kind) for pattern in report.active_patterns] == [
+        ("ordinary", "pattern"),
+        ("g1", "group"),
+        ("g2", "group"),
+        ("empty", "group"),
+    ]
+    assert [
+        (outcome.pattern_id, outcome.rule_id, outcome.check_id) for outcome in report.outcomes
+    ] == [
+        ("ordinary", "first", "ordinary-first"),
+        ("g1", "g1a", "g1a-check"),
+        ("g1", "g1b", "g1b-check"),
+        ("g2", "g2a", "g2a-check"),
+    ]
+    assert [rule.rule_id for rule in report.fired_rules] == ["first", "g1a", "g1b", "g2a"]
+    assert all(rule.context is item for rule in report.fired_rules)
+    assert all(outcome.context is item for outcome in report.outcomes)
+
+
+def test_group_outcomes_are_candidate_major_then_lexical_rule_order() -> None:
+    schema = _compile(
+        """
+        <s:group id="g">
+          <s:rule id="a" context="item"><s:assert id="a-check" test="false()"/></s:rule>
+          <s:rule id="b" context="item"><s:assert id="b-check" test="false()"/></s:rule>
+        </s:group>
+        <s:pattern id="ordinary">
+          <s:rule id="c" context="item"><s:assert id="c-check" test="false()"/></s:rule>
+          <s:rule id="shadowed" context="item">
+            <s:assert id="shadowed-check" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(b"<root><item/><item/></root>")
+    first, second = instance.root_element.children
+
+    report = validate_xdm(schema, instance)
+
+    assert [outcome.check_id for outcome in report.outcomes] == [
+        "a-check",
+        "b-check",
+        "c-check",
+        "a-check",
+        "b-check",
+        "c-check",
+    ]
+    assert [outcome.context for outcome in report.outcomes] == [
+        first,
+        first,
+        first,
+        second,
+        second,
+        second,
+    ]
+    assert [rule.rule_id for rule in report.fired_rules] == ["a", "b", "c", "a", "b", "c"]
+
+
+def test_group_rules_match_attributes_comments_and_processing_instructions() -> None:
+    schema = _compile(
+        """
+        <s:group id="nodes">
+          <s:rule id="attr" context="@id"><s:assert id="attr-check" test="false()"/></s:rule>
+          <s:rule id="comment" context="comment()">
+            <s:assert id="comment-check" test="false()"/>
+          </s:rule>
+          <s:rule id="pi" context="processing-instruction('pi')">
+            <s:assert id="pi-check" test="false()"/>
+          </s:rule>
+        </s:group>
+        <s:pattern id="ordinary">
+          <s:rule id="ordinary-attr" context="@id">
+            <s:assert id="ordinary-attr-check" test="false()"/>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+    instance = _instance(b'<?pi data?><!--c--><root id="v"/>')
+
+    report = validate_xdm(schema, instance)
+
+    assert [(outcome.check_id, outcome.context.kind) for outcome in report.outcomes] == [
+        ("pi-check", NodeKind.PROCESSING_INSTRUCTION),
+        ("comment-check", NodeKind.COMMENT),
+        ("attr-check", NodeKind.ATTRIBUTE),
+        ("ordinary-attr-check", NodeKind.ATTRIBUTE),
+    ]
+    assert report.outcomes[0].context is instance.children[0]
+    assert report.outcomes[1].context is instance.children[1]
+    assert report.outcomes[2].context is instance.root_element.attribute("id")
+    assert report.outcomes[3].context is instance.root_element.attribute("id")
+
+
+def test_group_ids_participate_in_phase_selection() -> None:
+    schema = _compile(
+        """
+        <s:phase id="ph">
+          <s:active pattern="g"/>
+          <s:active pattern="p"/>
+          <s:active pattern="empty"/>
+        </s:phase>
+        <s:pattern id="p">
+          <s:rule id="p-rule" context="/"><s:assert id="p-check" test="false()"/></s:rule>
+        </s:pattern>
+        <s:group id="g">
+          <s:rule id="g-rule" context="/"><s:assert id="g-check" test="false()"/></s:rule>
+        </s:group>
+        <s:group id="empty"/>
+        <s:group id="unselected">
+          <s:rule id="x" context="/"><s:assert id="x-check" test="false()"/></s:rule>
+        </s:group>
+        """,
+        attrs='defaultPhase="ph"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"))
+
+    assert [(pattern.pattern_id, pattern.kind) for pattern in report.active_patterns] == [
+        ("p", "pattern"),
+        ("g", "group"),
+        ("empty", "group"),
+    ]
+    assert [(outcome.pattern_id, outcome.check_id) for outcome in report.outcomes] == [
+        ("p", "p-check"),
+        ("g", "g-check"),
+    ]
+
+
+def test_group_lets_are_global_and_each_matching_rule_keeps_its_own_lets() -> None:
+    schema = _compile(
+        """
+        <s:group id="g">
+          <s:let name="shared" value="'group'"/>
+          <s:rule id="a" context="item">
+            <s:let name="local" value="'a'"/>
+            <s:report id="ra" test="$shared = 'group' and $local = 'a'">a</s:report>
+          </s:rule>
+          <s:rule id="b" context="item">
+            <s:let name="local" value="'b'"/>
+            <s:report id="rb" test="$shared = 'group' and $local = 'b'">b</s:report>
+          </s:rule>
+        </s:group>
+        <s:pattern id="later">
+          <s:rule id="uses-group-let" context="item">
+            <s:report id="rl" test="$shared = 'group'">later</s:report>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+
+    report = validate_xdm(schema, _instance(b"<root><item/></root>"))
+
+    assert [outcome.check_id for outcome in report.outcomes] == ["ra", "rb", "rl"]
+    assert [rule.rule_id for rule in report.fired_rules] == ["a", "b", "uses-group-let"]
+
+
+def test_group_rules_fire_per_document_without_node_identity_collisions(
+    tmp_path: Path,
+) -> None:
+    main = tmp_path / "main.xml"
+    main.write_text("<root><item/></root>", encoding="utf-8")
+    sub = tmp_path / "sub.xml"
+    sub.write_text("<root><item/></root>", encoding="utf-8")
+    instance = XdmDocument.parse(main)
+    schema = _compile(
+        """
+        <s:group id="g" documents="'sub.xml'">
+          <s:rule id="one" context="item"><s:assert id="one-check" test="false()"/></s:rule>
+          <s:rule id="two" context="item"><s:assert id="two-check" test="false()"/></s:rule>
+        </s:group>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, instance)
+
+    sub_uri = sub.resolve().as_uri()
+    assert [pattern.document_uri for pattern in report.active_patterns] == [
+        instance.document_uri,
+        sub_uri,
+    ]
+    assert [pattern.kind for pattern in report.active_patterns] == ["group", "group"]
+    assert [(rule.document_uri, rule.rule_id) for rule in report.fired_rules] == [
+        (instance.document_uri, "one"),
+        (instance.document_uri, "two"),
+        (sub_uri, "one"),
+        (sub_uri, "two"),
+    ]
+    assert len({id(rule.context) for rule in report.fired_rules}) == 2
+    assert [outcome.document_uri for outcome in report.outcomes] == [
+        instance.document_uri,
+        instance.document_uri,
+        sub_uri,
+        sub_uri,
+    ]
 
 
 def test_xdm_node_subtree_uses_supplied_root_for_lets() -> None:

@@ -8,11 +8,16 @@ internal ``extends`` placeholders.  Only immutable
 admitted XDM tree is never mutated, no XML is reparsed, and the resolved
 resource tuple is forwarded unchanged.
 
-A ``rules`` container is a definition namespace shared by every pattern in the
-schema, including definitions that came from an imported library.  A pattern's
-own abstract rules are resolved before that shared namespace, so an in-pattern
-definition can shadow a container definition.  Duplicate definitions in the
-shared namespace fail with both source origins.
+A ``rules`` container is a definition namespace shared by every pattern and
+group in the schema, including definitions that came from an imported library.
+A container's own abstract rules are resolved before that shared namespace, so
+an in-container definition can shadow a container definition.  Duplicate
+definitions in the shared namespace fail with both source origins.
+
+Patterns and 2025 ``group`` containers share the abstract-definition namespace:
+an abstract definition and its concrete ``is-a`` instance must be the same kind,
+and the expanded result keeps the concrete element's name so later stages can
+retain the independent-rule-group distinction.
 
 Parameters are lexical.  An abstract pattern may declare ``param`` elements:
 one without ``value`` is required at ``is-a`` expansion, and one with ``value``
@@ -46,6 +51,7 @@ from pyxsd.schematron.errors import SchematronCompileError
 from pyxsd.schematron.ir import (
     ASSERT_NAME,
     EXTENDS_NAME,
+    GROUP_NAME,
     LET_NAME,
     NAME_NAME,
     P_NAME,
@@ -76,6 +82,7 @@ _PARAMETER_NAME = re.compile(_NCNAME)
 #: The attribute values that carry query expressions on each element.
 _QUERY_ATTRIBUTES: dict[str, tuple[str, ...]] = {
     PATTERN_NAME: ("documents",),
+    GROUP_NAME: ("documents",),
     RULE_NAME: ("context", "subject"),
     ASSERT_NAME: ("test", "subject"),
     REPORT_NAME: ("test", "subject"),
@@ -96,16 +103,16 @@ def expand_abstract(
     ``schema`` is the resolved source model returned by
     :func:`~pyxsd.schematron.resources.resolve_resources`; callers that pass an
     unresolved tree remain responsible for include and external-extends
-    closure.  The result has no abstract ``pattern`` or ``rule`` definitions,
-    no ``rules`` definition container, no ``pattern/@is-a`` instance, and no
-    internal ``rule/@extends`` placeholder.  Abstract-rule children are
-    spliced where the extension appeared, keeping their exact XDM node and
-    source origin, while the concrete rule keeps its own origin.  A ``rules``
-    container definition is available to every pattern; a pattern-local
-    definition of the same identifier takes precedence.  A concrete pattern is
-    a copy of its abstract definition with the instance ``id`` and
-    ``documents`` taking precedence and parameters substituted in every query
-    attribute.
+    closure.  The result has no abstract ``pattern``, ``group``, or ``rule``
+    definitions, no ``rules`` definition container, no pattern or group
+    ``@is-a`` instance, and no internal ``rule/@extends`` placeholder.
+    Abstract-rule children are spliced where the extension appeared, keeping
+    their exact XDM node and source origin, while the concrete rule keeps its
+    own origin.  A ``rules`` container definition is available to every pattern
+    and group; a container-local definition of the same identifier takes
+    precedence.  A concrete pattern or group is a copy of its same-kind
+    abstract definition with the instance ``id`` and ``documents`` taking
+    precedence and parameters substituted in every query attribute.
 
     A parameter declaration without ``value`` is required; one with ``value``
     supplies a default.  A concrete value overrides a default, and a concrete
@@ -152,7 +159,7 @@ class _Expander:
             name = _name(child)
             if name == RULES_NAME:
                 continue
-            if name != PATTERN_NAME:
+            if name not in (PATTERN_NAME, GROUP_NAME):
                 children.append(child)
                 continue
             expanded = self._expand_pattern(child)
@@ -169,7 +176,7 @@ class _Expander:
         containers: list[SourceElement] = []
         for child in root.children:
             name = _name(child)
-            if name == PATTERN_NAME:
+            if name in (PATTERN_NAME, GROUP_NAME):
                 patterns.append(child)
                 self._index_pattern(child)
             elif name == RULES_NAME:
@@ -187,18 +194,19 @@ class _Expander:
                     self._validate_extends(rule, {})
 
     def _index_pattern(self, pattern: SourceElement) -> None:
-        """Validate one pattern's identifier and abstract declaration."""
+        """Validate one pattern or group's identifier and abstract declaration."""
+        kind = _local_name(_name(pattern))
         identifier = pattern.attribute("id")
         abstract = _is_abstract(pattern)
         is_a = pattern.attribute("is-a")
         if abstract and is_a is not None:
             raise SchematronCompileError(
-                "an abstract pattern cannot also use is-a",
+                f"an abstract {kind} cannot also use is-a",
                 location=pattern.origin,
             )
         if abstract and not identifier:
             raise SchematronCompileError(
-                "an abstract pattern requires a non-empty id",
+                f"an abstract {kind} requires a non-empty id",
                 location=pattern.origin,
             )
         if identifier is not None:
@@ -348,7 +356,8 @@ class _Expander:
         return target_id, target, scope
 
     def _expand_pattern(self, pattern: SourceElement) -> SourceElement | None:
-        """Return the concrete replacement for *pattern*, or drop a definition."""
+        """Return the concrete replacement for a pattern or group, or drop a definition."""
+        kind = _local_name(_name(pattern))
         if _is_abstract(pattern):
             return None
         is_a = pattern.attribute("is-a")
@@ -356,24 +365,31 @@ class _Expander:
             return self._expand_concrete_pattern(pattern)
         if not is_a:
             raise SchematronCompileError(
-                "a pattern requires a non-empty is-a reference",
+                f"a {kind} requires a non-empty is-a reference",
                 location=pattern.origin,
             )
         definition = self._patterns.get(is_a)
         if definition is None:
             raise SchematronCompileError(
-                f"no abstract pattern with id {is_a!r} was found",
+                f"no abstract {kind} with id {is_a!r} was found",
+                location=pattern.origin,
+            )
+        definition_kind = _local_name(_name(definition))
+        if kind != definition_kind:
+            raise SchematronCompileError(
+                f"a concrete {kind} is-a reference must name an abstract of the "
+                f"same kind; {is_a!r} is a {definition_kind}",
                 location=pattern.origin,
             )
         if not _is_abstract(definition):
             raise SchematronCompileError(
-                f"the pattern {is_a!r} is not abstract",
+                f"the {kind} {is_a!r} is not abstract",
                 location=pattern.origin,
             )
         return self._instantiate(pattern, definition)
 
     def _expand_concrete_pattern(self, pattern: SourceElement) -> SourceElement:
-        """Remove abstract rules and expand extends in a concrete pattern."""
+        """Remove abstract rules and expand extends in a concrete pattern or group."""
         index = self._rule_indexes[id(pattern)]
         children: list[SourceElement] = []
         for child in pattern.children:
