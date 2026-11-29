@@ -41,7 +41,7 @@ from typing import NoReturn, cast
 
 from pyxsd.locations import IssueLocation
 from pyxsd.resource_policy import ResourcePolicy, ResourcePolicyError
-from pyxsd.schematron.errors import SchematronEvaluationError
+from pyxsd.schematron.errors import SchematronEvaluationError, SchematronLimitError
 from pyxsd.schematron.ir import (
     CompiledCheck,
     CompiledLet,
@@ -66,7 +66,7 @@ from pyxsd.schematron.model import (
 from pyxsd.xdm import XdmSequence
 from pyxsd.xdm.legacy import ResultTreeFragment
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
-from pyxsd.xslt.errors import XsltError
+from pyxsd.xslt.errors import IMPLEMENTATION_BUDGET_CODE, XsltDynamicError, XsltError
 from pyxsd.xslt.expression_host import XsltExpressionSession
 from pyxsd.xslt.runtime.builder import build_result_tree
 
@@ -103,12 +103,15 @@ def validate_xdm(
     then executed over the original instance and each distinct subordinate
     document.
 
-    ``resource_policy`` authorizes documents this validation loads.
+    ``resource_policy`` authorizes documents this validation loads; a schema's
+    compile-time policy is never reused, so ``None`` reaches only local files.
     ``limits.max_outcomes`` bounds retained outcomes as they are produced, and
-    ``limits.execution`` bounds the expression host's work.  An exhausted
-    ``max_outcomes`` raises
-    :class:`~pyxsd.schematron.errors.SchematronLimitError`; it is not an
-    instance verdict.
+    ``limits.execution`` bounds the shared expression host's work.
+    ``max_steps`` also charges this driver's candidate, rule, test, and
+    variable work, and ``max_documents`` counts every admitted subordinate
+    load. An exhausted execution budget raises
+    :class:`~pyxsd.schematron.errors.SchematronLimitError` with the exhausted
+    field; it is not an instance verdict.
     """
     if not isinstance(schema, CompiledSchema):
         raise TypeError("schema must be a CompiledSchema")
@@ -123,8 +126,28 @@ def validate_xdm(
         primary,
         resource_policy=resource_policy,
         limits=limits.execution,
+        inherit_policy=False,
     )
     counter = SchematronBudgetCounter("validate", limits)
+    try:
+        return _validate(schema, instance, primary, session, counter, phase)
+    except (SchematronEvaluationError, XsltDynamicError) as error:
+        exhausted = session.budget_exhaustion()
+        if _execution_alarm(error) is not None and exhausted is not None:
+            field, configured, observed = exhausted
+            raise SchematronLimitError("validate", field, configured, observed) from error
+        raise
+
+
+def _validate(
+    schema: CompiledSchema,
+    instance: XdmDocument | XdmNode,
+    primary: XdmDocument,
+    session: XsltExpressionSession,
+    counter: SchematronBudgetCounter,
+    phase: str | None,
+) -> SchematronReport:
+    """Run one validation over an open session and its shared budget."""
     selected_patterns, phase_lets = _phase_selection(schema, phase)
 
     variables: dict[str, XdmSequence] = {}
@@ -225,8 +248,23 @@ def _phase_selection(
         return None, ()
     named = schema.phases.get(phase)
     if named is None:
-        raise SchematronEvaluationError(f"unknown Schematron phase {phase!r}")
+        raise SchematronEvaluationError(f"unknown Schematron phase {phase!r}", stage="phase")
     return named.patterns, named.lets
+
+
+def _execution_alarm(error: BaseException) -> XsltDynamicError | None:
+    """Return the execution-budget alarm behind *error*, when one is present.
+
+    A driver charge raises the alarm directly; engine work inside an
+    expression or document load is first wrapped as an operational error with
+    the alarm as its cause.
+    """
+    if isinstance(error, XsltDynamicError) and error.code == IMPLEMENTATION_BUDGET_CODE:
+        return error
+    cause = getattr(error, "cause", None)
+    if isinstance(cause, XsltDynamicError) and cause.code == IMPLEMENTATION_BUDGET_CODE:
+        return cause
+    return None
 
 
 def _evaluate_lets(
@@ -241,6 +279,7 @@ def _evaluate_lets(
 ) -> None:
     """Evaluate *lets* in order, extending *variables* with each value."""
     for let in lets:
+        session.take_step()
         if let.value is not None:
             try:
                 value = session.evaluate(let.value, context=context, variables=variables)
@@ -355,6 +394,7 @@ def _matching_rule(
     operational validation failures with the rule's provenance.
     """
     for rule in pattern.rules:
+        session.take_step()
         try:
             matched = session.matches(rule.context, candidate=candidate, variables=variables)
         except XsltError as error:
@@ -383,6 +423,7 @@ def _scan_candidate(
     outcomes: list[SchematronOutcome],
 ) -> None:
     """Fire *pattern*'s first matching rule at *candidate* and record outcomes."""
+    session.take_step()
     rule = _matching_rule(session, pattern, candidate, variables)
     if rule is None:
         return
@@ -433,6 +474,7 @@ def _check_outcome(
     document_uri: str | None,
 ) -> SchematronOutcome | None:
     """Emit an outcome when *check* fails an assertion or succeeds a report."""
+    session.take_step()
     try:
         holds = session.ebv(check.test, context=context, variables=variables)
     except XsltError as error:

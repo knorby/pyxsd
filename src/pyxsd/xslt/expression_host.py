@@ -67,7 +67,7 @@ from pyxsd.xslt.processor import (
     _InvocationOptions,
 )
 from pyxsd.xslt.runtime.context import EvaluationContext
-from pyxsd.xslt.runtime.frames import ExecutionBudget, ExecutionLimits
+from pyxsd.xslt.runtime.frames import ExecutionBudget, ExecutionLimits, resource_error
 from pyxsd.xslt.runtime.instructions import _effective_boolean
 from pyxsd.xslt.runtime.resources import (
     _UNSET,
@@ -283,6 +283,7 @@ class XsltExpressionHost:
         *,
         resource_policy: ResourcePolicy | None = None,
         limits: ExecutionLimits | None = None,
+        inherit_policy: bool = True,
     ) -> XsltExpressionSession:
         """Open one evaluation session over the *primary* document.
 
@@ -295,17 +296,27 @@ class XsltExpressionHost:
         ``limits`` bounds the session's work and ``None`` leaves the XSLT
         defaults in effect. A ``resource_policy`` authorizes the documents
         this session loads and replaces the host's policy for this session;
-        ``None`` keeps the host's policy.
+        ``None`` keeps the host's policy. ``inherit_policy=False`` also drops
+        the host's policy when no session policy is supplied, so the session
+        reaches only local files. A host language that validates a later
+        request uses it to prevent compile-time authority from authorizing
+        validation-time reads.
         """
         if not isinstance(primary, XdmDocument):
             raise TypeError("the primary document must be an XdmDocument")
         stylesheet = self._stylesheet
-        if resource_policy is not None:
+        if resource_policy is not None or not inherit_policy:
             # One processor snapshot carries the session's policy, so every
-            # resource decision the invocation makes reads it.
+            # resource decision the invocation makes reads it. A host policy
+            # admits remote documents through its separate remote slot, so an
+            # explicit session policy fills both and an absent one clears both.
             stylesheet = replace(
                 stylesheet,
-                processor=replace(stylesheet.processor, resource_policy=resource_policy),
+                processor=replace(
+                    stylesheet.processor,
+                    resource_policy=resource_policy,
+                    remote_resource_policy=resource_policy,
+                ),
             )
         # Nothing executes this entry. Any entry except a mode's makes the
         # invocation select accumulators from the global context item.
@@ -767,6 +778,30 @@ class XsltExpressionSession:
             shadowed=pattern.locals,
         )
         return self._matcher(pattern).matches(candidate, environment)
+
+    def take_step(self) -> None:
+        """Charge one unit of host-language driver work to the execution budget.
+
+        The ledger is the same one hosted expressions, pattern matches, and
+        document loads use, so a host language that walks its own candidates
+        can charge each visit here instead of leaving that work unbounded. An
+        exhausted ``max_steps`` raises the standard uncatchable
+        :class:`~pyxsd.xslt.errors.XsltDynamicError` with code
+        ``PYXSD-XSLT-001``.
+        """
+        budget = self._invocation.budget
+        if not budget.take_step():
+            raise resource_error(budget.exhaustion("step", "max_steps", budget.steps + 1))
+
+    def budget_exhaustion(self) -> tuple[str, int, int] | None:
+        """The limit field this session's last refused charge belongs to.
+
+        The value is ``(field, configured, observed)``, matching the runtime
+        ledger's own accounting, or ``None`` when no charge was refused. A host
+        language uses it to report a typed limit failure for an alarm the
+        engine raised inside an expression or document load.
+        """
+        return self._invocation.budget.last_exhaustion
 
     def load_document(self, uri: str, *, base_uri: str | None = None) -> XdmDocument:
         """Return the document that *uri* identifies in this session.

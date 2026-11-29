@@ -120,6 +120,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.relaxng",
         "pyxsd.resource_policy",
         "pyxsd.schemaless",
+        "pyxsd.schematron",
         "pyxsd.stubs",
         "pyxsd.transforms",
         "pyxsd.validation",

@@ -1,0 +1,294 @@
+"""Public facade for standalone ISO Schematron compilation and validation.
+
+One :class:`SchematronSchema` holds the immutable compiled schema produced by
+the source-load, resource-closure, abstract-expansion, and compilation stages.
+It may be shared: every :meth:`SchematronSchema.validate` call opens its own
+expression session, variables, document registry, and execution budget, so no
+per-instance state or parser posture crosses validations.
+
+Raw schema and instance sources are admitted once through the supplied
+:class:`~pyxsd.resource_policy.ResourcePolicy` or XML parser policy. An
+already-built XDM document or node is used unchanged, and a captured common
+:class:`~pyxsd.document.Document` contributes exactly its coherent
+:meth:`~pyxsd.document.Document.to_xdm` tree. A document without a capture, or
+with a replaced root or edited bound tree, raises
+:class:`~pyxsd.xdm.errors.XdmInputError`; its raw source is never reparsed.
+
+A compile-time resource policy authorizes schema includes, external extends,
+and imported XSLT declarations. It is not validation authority: a validation
+without an explicit ``resource_policy`` reads only local files, so callers
+grant instance and subordinate-document access per validation.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING, TypeGuard
+
+from pyxsd.exceptions import PyXSDError
+from pyxsd.resource_policy import (
+    ResourceData,
+    ResourcePolicy,
+    read_resource,
+    reject_parser_override,
+    source_identifier,
+)
+from pyxsd.resource_refs import (
+    MEMORY_SOURCE,
+    classify_resource,
+    require_local_reference,
+    resolve_reference,
+)
+from pyxsd.schematron.compiler import compile_expanded
+from pyxsd.schematron.expand import expand_abstract
+from pyxsd.schematron.ir import CompiledSchema
+from pyxsd.schematron.limits import SchematronCompileLimits, SchematronValidationLimits
+from pyxsd.schematron.model import SchematronReport
+from pyxsd.schematron.resources import (
+    ResourceSource,
+    load_schema_source,
+    resolve_resources,
+)
+from pyxsd.schematron.runtime import validate_xdm
+from pyxsd.source_spans import SourceIndex
+from pyxsd.xdm.nodes import XdmDocument, XdmNode
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
+
+if TYPE_CHECKING:
+    from pyxsd.document import Document
+
+__all__ = ["SchematronSchema", "compile"]
+
+#: A raw schema or instance input: a path-like, bytes-like, or readable stream.
+SchematronSource = ResourceSource | bytes | bytearray | memoryview
+
+#: The raw input kinds a caller may supply without a resource policy.
+_RAW_INPUTS = (str, os.PathLike, bytes, bytearray, memoryview)
+
+
+class SchematronSchema:
+    """One immutable compiled Schematron schema, safe to share.
+
+    Construct one with :meth:`compile` or the module-level
+    :func:`~pyxsd.schematron.compile`. The object stores no per-instance
+    resources or budgets; a validation receives fresh state.
+    """
+
+    __slots__ = ("_compiled",)
+
+    def __init__(self, compiled: CompiledSchema) -> None:
+        if not isinstance(compiled, CompiledSchema):
+            raise TypeError("compiled must be a CompiledSchema")
+        self._compiled = compiled
+
+    @classmethod
+    def compile(
+        cls,
+        source: SchematronSource,
+        *,
+        query_binding: str | None = None,
+        resource_policy: ResourcePolicy | None = None,
+        xml_policy: XmlParserPolicy | None = None,
+        xml_limits: XmlLimits | None = None,
+        limits: SchematronCompileLimits | None = None,
+    ) -> SchematronSchema:
+        """Load, resolve, expand, and compile one Schematron schema.
+
+        ``source`` is a local path, bytes-like object, or readable text/binary
+        stream. A remote reference requires an authorizing ``resource_policy``;
+        without one it is a policy denial rather than a filesystem path.
+
+        ``resource_policy`` owns reading and parsing the schema and every
+        include, external extends, and XSLT module it names. ``xml_policy`` and
+        ``xml_limits`` configure parsing only when no resource policy is
+        supplied; combining them is rejected before any input is read.
+
+        ``query_binding`` overrides the authored ``@queryBinding``. ``limits``
+        bounds resource closure, expansion, and expression compilation.
+        Compile failures raise :class:`~pyxsd.schematron.errors.SchematronError`
+        subclasses with the responsible source occurrence where one exists.
+        """
+        if not _is_raw_input(source):
+            raise TypeError("source must be a path, bytes, or stream")
+        admitted: ResourceSource
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            admitted = io.BytesIO(bytes(source))
+        else:
+            admitted = source
+        loaded = load_schema_source(
+            admitted,
+            resource_policy=resource_policy,
+            xml_policy=xml_policy,
+            xml_limits=xml_limits,
+        )
+        resolved = resolve_resources(loaded, resource_policy=resource_policy, limits=limits)
+        expanded = expand_abstract(resolved, limits=limits)
+        compiled = compile_expanded(
+            expanded,
+            query_binding=query_binding,
+            resource_policy=resource_policy,
+            limits=limits,
+        )
+        return cls(compiled)
+
+    def validate(
+        self,
+        instance: SchematronSource | XdmDocument | XdmNode | Document,
+        *,
+        phase: str | None = None,
+        resource_policy: ResourcePolicy | None = None,
+        xml_policy: XmlParserPolicy | None = None,
+        xml_limits: XmlLimits | None = None,
+        limits: SchematronValidationLimits | None = None,
+    ) -> SchematronReport:
+        """Validate one instance against this compiled schema.
+
+        ``instance`` is a raw local path, bytes-like object, or readable
+        stream, an XDM document or subtree, or a captured common ``Document``.
+        Raw input is parsed once under ``xml_policy``/``xml_limits`` (or the
+        supplied ``resource_policy``); XDM input passes through unchanged; a
+        common document contributes its coherent ``to_xdm()`` tree and is
+        never reparsed. Parser options are rejected for already-parsed input.
+
+        ``phase`` selects the active patterns. ``None`` and ``#DEFAULT`` use
+        the schema's ``defaultPhase`` when declared and otherwise activate
+        every pattern; ``#ALL`` activates every pattern; any other value names
+        a declared phase. An unknown name raises
+        :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
+        ``stage="phase"``.
+
+        ``resource_policy`` authorizes raw instances and every subordinate
+        ``document()``/``doc()``/``pattern/@documents`` read. Compilation
+        authority is never reused, so ``None`` reaches only local files.
+        ``limits`` bounds retained outcomes and shared execution work; an
+        exhausted limit raises
+        :class:`~pyxsd.schematron.errors.SchematronLimitError` and never
+        returns a partial report.
+        """
+        return validate_xdm(
+            self._compiled,
+            _instance_xdm(instance, resource_policy, xml_policy, xml_limits),
+            phase=phase,
+            resource_policy=resource_policy,
+            limits=limits,
+        )
+
+
+def compile(
+    source: SchematronSource,
+    *,
+    query_binding: str | None = None,
+    resource_policy: ResourcePolicy | None = None,
+    xml_policy: XmlParserPolicy | None = None,
+    xml_limits: XmlLimits | None = None,
+    limits: SchematronCompileLimits | None = None,
+) -> SchematronSchema:
+    """Compile one Schematron schema; shorthand for :meth:`SchematronSchema.compile`.
+
+    Every argument has the same meaning as on the class method. The result is
+    immutable and may serve concurrent validations of distinct documents.
+    """
+    return SchematronSchema.compile(
+        source,
+        query_binding=query_binding,
+        resource_policy=resource_policy,
+        xml_policy=xml_policy,
+        xml_limits=xml_limits,
+        limits=limits,
+    )
+
+
+def _instance_xdm(
+    instance: SchematronSource | XdmDocument | XdmNode | Document,
+    resource_policy: ResourcePolicy | None,
+    xml_policy: XmlParserPolicy | None,
+    xml_limits: XmlLimits | None,
+) -> XdmDocument | XdmNode:
+    """Return the XDM tree one validation describes, without reparsing XDM."""
+    reject_parser_override(resource_policy, xml_policy, xml_limits)
+    if isinstance(instance, XdmNode):
+        _reject_parser_options(xml_policy, xml_limits)
+        return instance
+    if _is_document(instance):
+        _reject_parser_options(xml_policy, xml_limits)
+        return instance.to_xdm()
+    if not _is_raw_input(instance):
+        raise TypeError("instance must be a path, bytes, stream, XdmDocument, XdmNode, or Document")
+    return _parse_instance(instance, resource_policy, xml_policy, xml_limits)
+
+
+def _is_document(value: object) -> TypeGuard[Document]:
+    """Whether *value* is a common captured document of any schema family."""
+    from pyxsd.document import Document
+
+    return isinstance(value, Document)
+
+
+def _reject_parser_options(
+    xml_policy: XmlParserPolicy | None, xml_limits: XmlLimits | None
+) -> None:
+    """Refuse parser options when the supplied input is already parsed."""
+    if xml_policy is not None or xml_limits is not None:
+        raise ValueError(
+            "xml_policy and xml_limits configure raw instance parsing; "
+            "a supplied XDM document or common Document is already parsed"
+        )
+
+
+def _is_raw_input(value: object) -> TypeGuard[SchematronSource]:
+    """Whether *value* is a path-like, bytes-like, or readable stream input."""
+    return isinstance(value, _RAW_INPUTS) or callable(getattr(value, "read", None))
+
+
+def _parse_instance(
+    source: SchematronSource,
+    resource_policy: ResourcePolicy | None,
+    xml_policy: XmlParserPolicy | None,
+    xml_limits: XmlLimits | None,
+) -> XdmDocument:
+    """Admit one raw instance and parse exactly those bytes into XDM."""
+    data = _instance_data(source, resource_policy)
+    index = SourceIndex(data.source_id, data.content, policy=xml_policy, limits=xml_limits)
+    document_uri = _document_uri(data.source_id)
+    return XdmDocument.parse(
+        data.content,
+        source_index=index,
+        source_name=data.source_id,
+        document_uri=document_uri,
+        base_uri=document_uri,
+    )
+
+
+def _instance_data(
+    source: SchematronSource, resource_policy: ResourcePolicy | None
+) -> ResourceData:
+    """Read one raw instance once through its authorized path."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return ResourceData(MEMORY_SOURCE, bytes(source))
+    if resource_policy is not None:
+        return read_resource(source, resource_policy, purpose="instance")
+    if isinstance(source, (str, os.PathLike)):
+        requested = os.fspath(source)
+        local = require_local_reference(resolve_reference(requested, base=None), purpose="instance")
+        try:
+            content = Path(local).read_bytes()
+        except OSError as exc:
+            raise PyXSDError(f"the Schematron instance could not be opened: {exc}") from exc
+        return ResourceData(requested, content)
+    name = source_identifier(source)
+    payload = source.read()
+    return ResourceData(
+        name if name is not None else MEMORY_SOURCE,
+        payload.encode("utf-8") if isinstance(payload, str) else payload,
+    )
+
+
+def _document_uri(source_id: str) -> str | None:
+    """The document URI implied by one canonical source name, when it has one."""
+    if source_id.startswith("<"):
+        return None
+    if classify_resource(source_id).kind == "remote":
+        return source_id
+    return Path(source_id).resolve().as_uri()

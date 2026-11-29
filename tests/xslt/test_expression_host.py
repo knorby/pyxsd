@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 from threading import Barrier
 from typing import Any
 
@@ -1383,3 +1384,55 @@ def test_concurrent_sessions_keep_separate_keys_and_globals() -> None:
     for index, (early, late) in enumerate(run_workers(barrier, work)):
         expected = (XdmAtomic.string(f"item{index % 2}"), XdmAtomic.integer(1))
         assert early == late == expected
+
+
+def test_session_steps_share_the_execution_budget() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    document = _document()
+    session = host.session(document)
+
+    session.take_step()
+    assert session.budget_exhaustion() is None
+
+    tight = host.session(document, limits=ExecutionLimits(max_steps=1))
+    tight.take_step()
+    with pytest.raises(XsltDynamicError) as caught:
+        tight.take_step()
+
+    assert caught.value.code == IMPLEMENTATION_BUDGET_CODE
+    assert tight.budget_exhaustion() == ("max_steps", 1, 2)
+    # A fresh session starts a fresh ledger over the same compiled handles.
+    fresh = host.session(document, limits=ExecutionLimits(max_steps=1))
+    fresh.take_step()
+    assert fresh.budget_exhaustion() is None
+
+
+def test_session_without_policy_inheritance_is_local_only(tmp_path: Path) -> None:
+    local = tmp_path / "local.xml"
+    local.write_text("<local/>", encoding="utf-8")
+    policy = _MemoryPolicy({LOOKUP: b"<lookup>host</lookup>"})
+    host = XsltExpressionHost.compile(version="3.0", resource_policy=policy)
+    document = _document()
+    remote = host.expression(f"doc('{LOOKUP}')", scope=HostScope())
+    on_disk = host.expression(f"doc('{local.as_uri()}')/*/name()", scope=HostScope())
+    session = host.session(document, inherit_policy=False)
+
+    assert session.evaluate(on_disk, context=document)[0].string_value == "local"
+    with pytest.raises(XsltDynamicError, match=r"\[FODC0002\]"):
+        session.evaluate(remote, context=document)
+    # The compile-time policy is never consulted by a later validation.
+    assert policy.reads == []
+    assert policy.purposes() == []
+
+
+def test_session_policy_authorizes_remote_documents() -> None:
+    document_name = "https://example.test/document.xml"
+    policy = _MemoryPolicy({document_name: b"<remote/>"})
+    host = XsltExpressionHost.compile(version="3.0")
+    document = _document()
+    expression = host.expression(f"doc('{document_name}')/*/name()", scope=HostScope())
+
+    session = host.session(document, resource_policy=policy)
+
+    assert session.evaluate(expression, context=document)[0].string_value == "remote"
+    assert policy.reads == [(document_name, None, "instance")]

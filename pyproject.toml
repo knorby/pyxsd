@@ -199,6 +199,7 @@ module = [
     "pyxsd.source_spans",
     "pyxsd.remote",
     "pyxsd.resource_refs",
+    "pyxsd.schematron.*",
     "pyxsd.mcp.*",
     "pyxsd.writers.*",
     "pyxsd.transforms.*",

@@ -1,0 +1,86 @@
+"""One compiled Schematron schema validates distinct documents concurrently.
+
+The compiled host and every compiled query are immutable and shared, while a
+validation owns its session, variables, key indexes, documents, and budget.
+Workers release together on a barrier; a failing worker aborts it so peers do
+not hang.  Each report must describe only its own document: outcomes, message
+values from ``current()``, and ``key()`` lookups never cross documents.
+"""
+
+from __future__ import annotations
+
+from threading import Barrier
+
+from tests.xslt.support import run_workers
+
+from pyxsd.schematron import compile as compile_schematron
+from pyxsd.xdm.nodes import XdmDocument
+
+NS = "http://purl.oclc.org/dsdl/schematron"
+XSLT = "http://www.w3.org/1999/XSL/Transform"
+
+SCHEMA = (
+    f"""<schema xmlns="{NS}" xmlns:xsl="{XSLT}" queryBinding="xslt2">
+  <xsl:key name="byCode" match="item" use="@code"/>
+  <pattern id="p">
+    <let name="wanted" value="/root/@wanted"/>
+    <rule context="/root/item">
+      <assert id="match" test="@code = $wanted">not the wanted code</assert>
+      <assert id="keyed" test="key('byCode', @code)[1] is current()">key crossed documents</assert>
+      <report id="seen" test="true()"><value-of select="current()/@code"/></report>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+WORKERS = 8
+ROUNDS = 3
+
+
+def _document(index: int) -> tuple[XdmDocument, str, str]:
+    wanted = f"code-{index}"
+    other = f"other-{index}"
+    uri = f"urn:instance:{index}"
+    document = XdmDocument.parse(
+        f'<root wanted="{wanted}"><item code="{wanted}"/><item code="{other}"/></root>'.encode(),
+        document_uri=uri,
+    )
+    return document, wanted, other
+
+
+def test_one_schema_validates_documents_concurrently() -> None:
+    schema = compile_schematron(SCHEMA)
+
+    for _ in range(ROUNDS):
+        barrier = Barrier(WORKERS, timeout=60)
+
+        def work(index: int, _barrier: Barrier = barrier) -> tuple[str, str, str, list[str]]:
+            document, wanted, other = _document(index)
+            _barrier.wait()
+            report = schema.validate(document)
+            # A second validation in the same worker proves each call opens
+            # fresh state rather than reusing the first validation's session.
+            again = schema.validate(document)
+            failed = [outcome for outcome in report.outcomes if outcome.kind == "failed_assert"]
+            messages = [
+                outcome.message.text
+                for outcome in report.outcomes
+                if outcome.kind == "successful_report" and outcome.message is not None
+            ]
+            assert [outcome.check_id for outcome in failed] == ["match"]
+            assert failed[0].context is document.root_element.children[1]
+            assert failed[0].document_uri == f"urn:instance:{index}"
+            assert all(
+                outcome.document_uri == f"urn:instance:{index}" for outcome in report.outcomes
+            )
+            assert [(outcome.kind, outcome.check_id) for outcome in again.outcomes] == [
+                (outcome.kind, outcome.check_id) for outcome in report.outcomes
+            ]
+            return wanted, other, f"urn:instance:{index}", messages
+
+        results = run_workers(barrier, work)
+
+        for index, (wanted, other, uri, messages) in enumerate(results):
+            assert uri == f"urn:instance:{index}"
+            assert sorted(messages) == sorted([wanted, other])
+            assert all(message in {wanted, other} for message in messages)
