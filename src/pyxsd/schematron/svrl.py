@@ -89,6 +89,7 @@ from pyxsd.schematron.model import (
 )
 from pyxsd.validation import ValidationReport
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xdm.values import XdmItem
 from pyxsd.xsd_data_types import NCName
 
 __all__ = [
@@ -216,6 +217,33 @@ def _outcome_fields(
     }
 
 
+#: The maximum number of ``phase/@from`` roots JSON describes per record.
+#: The native record keeps every root for traversal; the projection is bounded.
+_ROOTS_PREVIEW_LIMIT = 20
+
+
+def _roots_payload(roots: tuple[XdmNode, ...] | None) -> list[dict[str, object]] | None:
+    """Return bounded ``phase/@from`` root metadata for JSON.
+
+    ``None`` keeps the distinction between "no ``from`` applied" and an empty
+    selection.  At most :data:`_ROOTS_PREVIEW_LIMIT` roots are described; the
+    caller also reports the real count and whether the preview is truncated.
+    """
+    if roots is None:
+        return None
+    payload: list[dict[str, object]] = []
+    for node in roots[:_ROOTS_PREVIEW_LIMIT]:
+        span = node.source_span()
+        payload.append(
+            {
+                "path": node_location_path(node),
+                "document_uri": node.owner_document_uri,
+                "span": None if span is None else {"start": span.start, "end": span.end},
+            }
+        )
+    return payload
+
+
 def _visited_payload(
     outcome: SchematronOutcome, documents: frozenset[XdmDocument]
 ) -> dict[str, object] | None:
@@ -228,9 +256,15 @@ def _visited_payload(
     """
     if outcome.visited is None and outcome.visited_ordinal is None:
         return None
-    item = outcome.visited
+    return _visited_item_payload(outcome.visited, outcome.visited_ordinal, documents)
+
+
+def _visited_item_payload(
+    item: XdmItem | None, ordinal: int | None, documents: frozenset[XdmDocument]
+) -> dict[str, object]:
+    """Return one native visited item's bounded, explicit fields."""
     payload: dict[str, object] = {
-        "ordinal": outcome.visited_ordinal,
+        "ordinal": ordinal,
         "path": None,
         "document_uri": None,
         "span": None,
@@ -285,17 +319,20 @@ def _part_payload(part: MessagePart, documents: frozenset[XdmDocument]) -> dict[
 
 
 def _part_node_payload(node: XdmNode, documents: frozenset[XdmDocument]) -> dict[str, object]:
-    """Return one selected message node, with no synthetic instance location.
+    """Return one selected message node with only the location it really owns.
 
     Only a node owned by a validated instance document may report a path,
-    document URI, or span.  A node from ``analyze-string``/``fn:match``,
+    instance location, or span.  A node from ``analyze-string``/``fn:match``,
     ``parse-xml``, an element constructor, or any other constructed tree keeps
-    its selected position but states ``instance_node: False``.
+    its selected position but states ``instance_node: False``.  A foreign
+    parsed document's node owns its real document URI, so that URI is kept even
+    though the node is not a validated instance and has no instance path or
+    span; a constructed temporary tree has no URI and reports ``None``.
     """
     if node.document not in documents:
         return {
             "path": None,
-            "document_uri": None,
+            "document_uri": node.owner_document_uri,
             "span": None,
             "instance_node": False,
         }
@@ -405,6 +442,10 @@ def serialize_json(report: SchematronReport) -> str:
             "path": node_location_path(report.instance),
         },
         "valid": report.is_valid,
+        "documents": [
+            {"document_uri": document.document_uri, "source": document.source_name}
+            for document in report.documents
+        ],
         "active_patterns": [
             {
                 "pattern_id": pattern.pattern_id,
@@ -414,6 +455,11 @@ def serialize_json(report: SchematronReport) -> str:
                 "role": pattern.role,
                 "documents_source": pattern.documents_source,
                 "document_uri": pattern.document_uri,
+                "roots": _roots_payload(pattern.roots),
+                "roots_count": None if pattern.roots is None else len(pattern.roots),
+                "roots_truncated": (
+                    pattern.roots is not None and len(pattern.roots) > _ROOTS_PREVIEW_LIMIT
+                ),
                 "origin": _location_payload(pattern.origin),
             }
             for pattern in report.active_patterns
@@ -427,6 +473,15 @@ def serialize_json(report: SchematronReport) -> str:
                 "document_uri": rule.context.owner_document_uri,
                 "context": node_location_path(rule.context),
                 "visit_each_source": rule.visit_each_source,
+                "visited_count": rule.visited_count,
+                "visited_preview": [
+                    _visited_item_payload(item, ordinal, documents)
+                    for ordinal, item in enumerate(rule.visited_preview)
+                ],
+                "visited_truncated": (
+                    rule.visited_count is not None
+                    and rule.visited_count > len(rule.visited_preview)
+                ),
                 "flag": list(rule.flag),
                 "role": rule.role,
                 "origin": _location_payload(rule.origin),

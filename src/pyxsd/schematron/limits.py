@@ -61,17 +61,29 @@ class SchematronCompileLimits:
 class SchematronValidationLimits:
     """Optional budgets for one validation invocation.
 
-    ``max_outcomes`` bounds retained outcomes; ``execution`` carries the
-    XSLT execution budgets used by the expression host.  A zero
-    ``max_outcomes`` retains no outcome and therefore raises on the first
-    produced outcome.
+    ``max_outcomes`` bounds retained outcomes; ``max_sequence_items`` bounds
+    any single sequence the driver materializes or retains, in particular a
+    ``rule/@visit-each`` result and a schema-parameter default.  The check
+    happens on the returned sequence's length before the driver traverses,
+    charges per-item work for, or previews it, so a large selection raises
+    without multiplying work per item or retaining the sequence.  The XPath
+    engine still materializes one dispatch's result; ``execution.max_steps``
+    cannot interrupt work inside that dispatch, so ``max_sequence_items`` is
+    the sequence-size bound, not ``max_steps``.
+
+    ``execution`` carries the XSLT execution budgets used by the expression
+    host.  A zero ``max_outcomes`` retains no outcome and therefore raises on
+    the first produced outcome; a zero ``max_sequence_items`` rejects any
+    non-empty sequence.
     """
 
     max_outcomes: int | None = None
+    max_sequence_items: int | None = None
     execution: ExecutionLimits = field(default_factory=ExecutionLimits)
 
     def __post_init__(self) -> None:
         _validate_budget("max_outcomes", self.max_outcomes)
+        _validate_budget("max_sequence_items", self.max_sequence_items)
         if not isinstance(self.execution, ExecutionLimits):
             raise TypeError("Schematron validation execution must be an ExecutionLimits value")
 

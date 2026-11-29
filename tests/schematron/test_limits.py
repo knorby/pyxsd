@@ -373,7 +373,8 @@ def test_visit_each_items_are_charged_to_max_steps(
         assert caught.value.observed == observed
     else:
         report = schema.validate(instance, limits=limits)
-        assert report.fired_rules[0].visited == ()
+        assert report.fired_rules[0].visited_count == 0
+        assert report.fired_rules[0].visited_preview == ()
         assert report.outcomes == ()
 
 
@@ -511,3 +512,69 @@ def test_from_does_not_bypass_the_subordinate_document_budget(tmp_path: Path) ->
 
     assert (caught.value.stage, caught.value.budget) == ("validate", "max_documents")
     assert (caught.value.configured, caught.value.observed) == (1, 2)
+
+
+SEQUENCE_SCHEMA = (
+    f"""<schema xmlns="{NS}" queryBinding="xslt2">
+  <pattern id="p">
+    <rule context="/root" visit-each="1 to 10000">
+      <report id="r" test="true()"/>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+
+def test_a_large_visit_each_is_bounded_before_any_item_work() -> None:
+    schema = compile_schematron(SEQUENCE_SCHEMA)
+
+    # max_outcomes=0 would fail on the first item if the driver traversed the
+    # sequence; the sequence bound must fire first, before per-item checks.
+    limits = SchematronValidationLimits(max_outcomes=0, max_sequence_items=5)
+    with pytest.raises(SchematronLimitError) as caught:
+        schema.validate(b"<root/>", limits=limits)
+
+    assert (caught.value.stage, caught.value.budget) == ("validate", "max_sequence_items")
+    assert (caught.value.configured, caught.value.observed) == (5, 10000)
+
+
+def test_a_visit_each_preview_is_bounded_without_a_limit() -> None:
+    from pyxsd.schematron.model import VISITED_PREVIEW_LIMIT
+
+    schema = compile_schematron(SEQUENCE_SCHEMA.replace(b"10000", b"25"))
+
+    report = schema.validate(b"<root/>")
+
+    fired = report.fired_rules[0]
+    assert fired.visited_count == 25
+    assert len(fired.visited_preview) == VISITED_PREVIEW_LIMIT
+    assert [outcome.visited_ordinal for outcome in report.outcomes] == list(range(25))
+
+    payload = __import__("json").loads(report.to_json())
+    fired_json = payload["fired_rules"][0]
+    assert fired_json["visited_count"] == 25
+    assert len(fired_json["visited_preview"]) == VISITED_PREVIEW_LIMIT
+    assert fired_json["visited_truncated"] is True
+
+
+PARAMETER_SEQUENCE_SCHEMA = (
+    f"""<schema xmlns="{NS}" queryBinding="xslt2">
+  <param name="all" value="1 to 10000"/>
+  <pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>
+</schema>"""
+).encode()
+
+
+def test_a_schema_parameter_default_sequence_is_bounded() -> None:
+    schema = compile_schematron(PARAMETER_SEQUENCE_SCHEMA)
+
+    with pytest.raises(SchematronLimitError) as caught:
+        schema.validate(b"<root/>", limits=SchematronValidationLimits(max_sequence_items=5))
+
+    assert (caught.value.stage, caught.value.budget) == ("validate", "max_sequence_items")
+    assert (caught.value.configured, caught.value.observed) == (5, 10000)
+
+
+def test_max_sequence_items_validates_its_configuration() -> None:
+    with pytest.raises(ValueError, match="max_sequence_items"):
+        SchematronValidationLimits(max_sequence_items=-1)  # type: ignore[arg-type]

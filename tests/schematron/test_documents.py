@@ -385,13 +385,15 @@ def test_visit_each_runs_once_per_document_and_preserves_item_identity(
     main_fired, sub_fired = report.fired_rules
     assert main_fired.document_uri == report.instance.document_uri
     assert sub_fired.document_uri == sub_uri
-    assert [item.string_value for item in main_fired.visited or ()] == [
+    assert main_fired.visited_count == 2
+    assert [item.string_value for item in main_fired.visited_preview] == [
         "main one",
         "main two",
     ]
-    assert [item.string_value for item in sub_fired.visited or ()] == ["sub one"]
-    assert {id(item) for item in main_fired.visited or ()} & {
-        id(item) for item in sub_fired.visited or ()
+    assert sub_fired.visited_count == 1
+    assert [item.string_value for item in sub_fired.visited_preview] == ["sub one"]
+    assert {id(item) for item in main_fired.visited_preview} & {
+        id(item) for item in sub_fired.visited_preview
     } == set()
 
     assert [outcome.document_uri for outcome in report.outcomes] == [

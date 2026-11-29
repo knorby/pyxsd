@@ -345,6 +345,9 @@ def test_json_encodes_every_native_field_without_object_reprs() -> None:
             "role": None,
             "documents_source": None,
             "document_uri": "urn:test:main",
+            "roots": None,
+            "roots_count": None,
+            "roots_truncated": False,
             "origin": payload["active_patterns"][0]["origin"],
         }
     ]

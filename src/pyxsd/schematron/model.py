@@ -43,11 +43,13 @@ A validation without a phase ``from`` keeps the pre-existing candidate-major
 original traversal followed by subordinate passes grouped by container.
 
 A 2025 ``visit-each`` firing keeps two identities.  The fired rule's ``context``
-and every outcome's ``context`` stay the outer matched rule node, while
-``FiredRule.visited`` holds the whole evaluated sequence, and each outcome
-carries its own ``visited`` item plus zero-based ``visited_ordinal``.  A visited
-instance node may act as the default subject; atomic and synthetic items never
-acquire an invented node path or byte span.
+and every outcome's ``context`` stay the outer matched rule node, while each
+outcome carries its own ``visited`` item plus zero-based ``visited_ordinal``.
+The firing itself retains only the item count and a bounded preview, so a huge
+sequence is never duplicated into the report; serializers emit that count and
+preview and mark a truncated payload.  A visited instance node may act as the
+default subject; atomic and synthetic items never acquire an invented node path
+or byte span.
 """
 
 from __future__ import annotations
@@ -64,6 +66,7 @@ if TYPE_CHECKING:
     from pyxsd.validation import ValidationReport
 
 __all__ = [
+    "VISITED_PREVIEW_LIMIT",
     "ActivePattern",
     "DiagnosticMessage",
     "FiredRule",
@@ -77,6 +80,11 @@ __all__ = [
 
 #: The two outcome kinds the base driver produces.
 OutcomeKind = Literal["failed_assert", "successful_report"]
+
+#: How many ``visit-each`` items a firing keeps as native preview metadata.
+#: The full sequence is never retained: a report stores the item count and at
+#: most this many leading items, so a large sequence cannot grow the report.
+VISITED_PREVIEW_LIMIT = 10
 
 
 def node_location_path(node: XdmNode) -> str:
@@ -317,12 +325,15 @@ class FiredRule:
     path string, distinguishes repeated firings.  ``pattern_ordinal`` is the
     producing pattern or group's position in the compiled schema's native
     order, the identity it shares with its active-pattern record and outcomes.
-    ``visited`` is the evaluated 2025 ``@visit-each`` sequence for this firing:
-    ``None`` when the rule has no ``@visit-each``, an empty tuple when the
-    expression selected nothing, and the items in sequence order otherwise.
-    The visited items never replace ``context``: the outer matched node remains
-    the rule-selection identity, while each outcome also retains its own
-    visited item.
+    ``visited_count`` is the number of items the 2025 ``@visit-each``
+    expression selected: ``None`` when the rule has no ``@visit-each``, ``0``
+    when it selected nothing, and the sequence length otherwise.
+    ``visited_preview`` is at most :data:`VISITED_PREVIEW_LIMIT` leading items,
+    so a firing never retains an unbounded sequence; each outcome still keeps
+    its own visited item.  The preview preserves native identity for the
+    serializer, it is not a second copy of the result.  The visited items never
+    replace ``context``: the outer matched node remains the rule-selection
+    identity, while each outcome also retains its own visited item.
 
     ``firing_id`` is the runtime-assigned identity of this firing within its
     report.  It is a native pairing key, never an authored identifier and never
@@ -338,15 +349,15 @@ class FiredRule:
     origin: IssueLocation | None
     document_uri: str | None
     pattern_ordinal: int | None = None
-    visited: tuple[XdmItem, ...] | None = None
+    visited_count: int | None = None
+    visited_preview: tuple[XdmItem, ...] = ()
     firing_id: int | None = None
     visit_each_source: str | None = None
     flag: tuple[str, ...] = ()
     role: str | None = None
 
     def __post_init__(self) -> None:
-        if self.visited is not None:
-            object.__setattr__(self, "visited", tuple(self.visited))
+        object.__setattr__(self, "visited_preview", tuple(self.visited_preview))
         object.__setattr__(self, "flag", tuple(self.flag))
 
 

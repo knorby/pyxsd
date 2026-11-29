@@ -43,8 +43,9 @@ the rule's checks: the test, message, explicit subjects, diagnostics,
 properties, and check-level dynamic metadata all evaluate at that item, with
 ``current()`` tied to it.  Rule lets are not re-evaluated and rule-level
 dynamic metadata stays at the outer context.  The fired record keeps the outer
-context and the whole visited sequence, and each outcome keeps its item and
-zero-based ordinal, so the two identities never collapse.  A visited node from
+context, the item count, and a bounded leading preview, and each outcome keeps
+its item and zero-based ordinal, so the two identities never collapse and no
+firing retains the whole sequence.  A visited node from
 one of the validated instance documents (the primary document or an admitted
 ``pattern/@documents`` subordinate) is the default subject and keeps its true
 path and span; an atomic item, a constructed temporary tree, a foreign
@@ -118,6 +119,7 @@ from pyxsd.schematron.messages import (
     resolve_properties,
 )
 from pyxsd.schematron.model import (
+    VISITED_PREVIEW_LIMIT,
     ActivePattern,
     FiredRule,
     OutcomeKind,
@@ -252,14 +254,17 @@ def validate_xdm(
 
     ``resource_policy`` authorizes documents this validation loads; a schema's
     compile-time policy is never reused, so ``None`` reaches only local files.
-    ``limits.max_outcomes`` bounds retained outcomes as they are produced, and
-    ``limits.execution`` bounds the shared expression host's work.
+    ``limits.max_outcomes`` bounds retained outcomes as they are produced,
+    ``limits.max_sequence_items`` bounds one ``visit-each`` or
+    schema-parameter-default sequence before this driver traverses or retains
+    it, and ``limits.execution`` bounds the shared expression host's work.
     ``max_steps`` also charges this driver's phase-condition, phase-root,
     candidate, rule, `visit-each` expression, visited-item, test, and variable
-    work, and ``max_documents`` counts every admitted subordinate load. An
-    exhausted execution budget
-    raises :class:`~pyxsd.schematron.errors.SchematronLimitError` with the
-    exhausted field; it is not an instance verdict.
+    work, and ``max_documents`` counts every admitted subordinate load.  The
+    XPath engine materializes one dispatch's result before any driver charge,
+    so ``max_steps`` alone is not a sequence-size bound. An exhausted execution
+    budget raises :class:`~pyxsd.schematron.errors.SchematronLimitError` with
+    the exhausted field; it is not an instance verdict.
     """
     if not isinstance(schema, CompiledSchema):
         raise TypeError("schema must be a CompiledSchema")
@@ -321,7 +326,7 @@ def _validate(
     """
     _validate_phase_selector(schema, phase)
 
-    variables = _resolve_parameters(schema, session, instance, parameters)
+    variables = _resolve_parameters(schema, session, instance, parameters, counter)
     _evaluate_lets(schema, session, schema.root_lets, instance, variables)
     selection = _phase_selection(schema, phase, session, instance, variables)
     if selection.phase is not None:
@@ -714,6 +719,7 @@ def _resolve_parameters(
     session: XsltExpressionSession,
     context: XdmNode,
     supplied: Mapping[str, Any] | None,
+    counter: SchematronBudgetCounter,
 ) -> dict[str, XdmSequence]:
     """Bind every schema parameter for this validation.
 
@@ -721,7 +727,9 @@ def _resolve_parameters(
     any default runs.  Parameters then bind in lexical order at *context*, so
     a default sees earlier parameters and an override replaces its own
     declaration's default at that same position.  Every value is validation
-    local; nothing is retained on the compiled schema.
+    local; nothing is retained on the compiled schema.  A default that
+    materializes a large sequence is bounded by ``max_sequence_items`` before
+    the value is stored for the rest of the validation.
     """
     overrides: dict[str, Any] = {}
     if supplied is not None:
@@ -759,6 +767,7 @@ def _resolve_parameters(
             )
         except (XsltError, ResourcePolicyError) as error:
             _raise_operation("parameters", context, error, origin=definition.origin)
+        counter.observe("max_sequence_items", len(values[definition.name]))
     return values
 
 
@@ -1210,17 +1219,19 @@ def _fire_rule(
         pattern,
         rule,
     )
-    visited: tuple[XdmItem, ...] | None = None
+    visited: XdmSequence | None = None
     if rule.visit_each is not None:
         session.take_step()
         try:
-            visited = tuple(
-                session.evaluate(rule.visit_each, context=candidate, variables=rule_variables)
-            )
+            visited = session.evaluate(rule.visit_each, context=candidate, variables=rule_variables)
         except (XsltError, ResourcePolicyError) as error:
             _raise_evaluation(
                 "visit-each", candidate, error, origin=rule.origin, pattern=pattern, rule=rule
             )
+        # Bound one dispatch's result before this driver charges per-item work
+        # or retains a preview.  The engine has already produced its sequence,
+        # so this is the sequence-size bound, not a mid-dispatch interruption.
+        counter.observe("max_sequence_items", len(visited))
     firing_id = len(fired_rules)
     fired_rules.append(
         FiredRule(
@@ -1230,7 +1241,8 @@ def _fire_rule(
             origin=rule.origin,
             document_uri=document_uri,
             pattern_ordinal=ordinal,
-            visited=visited,
+            visited_count=None if visited is None else len(visited),
+            visited_preview=() if visited is None else visited[:VISITED_PREVIEW_LIMIT],
             firing_id=firing_id,
             visit_each_source=None if rule.visit_each is None else rule.visit_each.source,
             flag=() if rule_flag is None else tuple(rule_flag.split()),

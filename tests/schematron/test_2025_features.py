@@ -568,8 +568,9 @@ def _case_visit_each(tmp_path: Path) -> None:
 
     assert fired.context is root
     assert fired.visit_each_source == "(item, 3)"
-    assert fired.visited is not None and fired.visited[0] is item
-    assert isinstance(fired.visited[1], XdmAtomic)
+    assert fired.visited_count == 2
+    assert fired.visited_preview[0] is item
+    assert isinstance(fired.visited_preview[1], XdmAtomic)
 
     assert node_outcome.context is root
     assert node_outcome.visited is item

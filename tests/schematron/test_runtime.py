@@ -2561,7 +2561,8 @@ def test_visit_each_evaluates_each_item_in_sequence_order_with_visited_focus() -
     assert len(report.fired_rules) == 1
     fired = report.fired_rules[0]
     assert fired.context is root
-    assert fired.visited == (first, second)
+    assert fired.visited_count == 2
+    assert fired.visited_preview == (first, second)
     assert [outcome.kind for outcome in report.outcomes] == [
         "failed_assert",
         "successful_report",
@@ -2599,7 +2600,8 @@ def test_visit_each_empty_sequence_keeps_the_fired_rule_without_outcomes() -> No
     assert len(report.fired_rules) == 1
     fired = report.fired_rules[0]
     assert fired.context is instance.root_element
-    assert fired.visited == ()
+    assert fired.visited_count == 0
+    assert fired.visited_preview == ()
 
 
 def test_visit_each_retains_outer_rule_and_visited_item_provenance() -> None:
@@ -2621,9 +2623,9 @@ def test_visit_each_retains_outer_rule_and_visited_item_provenance() -> None:
 
     fired = report.fired_rules[0]
     assert fired.context is root
-    assert fired.visited is not None
-    assert fired.visited[0] is item
-    assert isinstance(fired.visited[1], XdmAtomic)
+    assert fired.visited_count == 2
+    assert fired.visited_preview[0] is item
+    assert isinstance(fired.visited_preview[1], XdmAtomic)
     node_outcome, atomic_outcome = report.outcomes
 
     # Both outcomes retain the outer matched rule context.
@@ -2631,7 +2633,7 @@ def test_visit_each_retains_outer_rule_and_visited_item_provenance() -> None:
     assert atomic_outcome.context is root
     assert node_outcome.visited is item
     assert node_outcome.visited_ordinal == 0
-    assert atomic_outcome.visited is fired.visited[1]
+    assert atomic_outcome.visited is fired.visited_preview[1]
     assert atomic_outcome.visited_ordinal == 1
 
     # A visited node is the default subject and carries its true byte span.
@@ -2698,7 +2700,8 @@ def test_visit_each_preserves_atomic_values_and_duplicate_nodes() -> None:
     assert string.subjects == ()
 
     node_report = validate_xdm(node_schema, instance)
-    assert node_report.fired_rules[0].visited == (item, item)
+    assert node_report.fired_rules[0].visited_count == 2
+    assert node_report.fired_rules[0].visited_preview == (item, item)
     assert [outcome.visited_ordinal for outcome in node_report.outcomes] == [0, 1]
     assert [outcome.visited for outcome in node_report.outcomes] == [item, item]
     assert [outcome.subjects for outcome in node_report.outcomes] == [(item,), (item,)]
@@ -2844,7 +2847,8 @@ def test_visit_each_does_not_change_outer_rule_selection() -> None:
 
     selected = validate_xdm(schema, instance, phase="ph")
     assert [fired.rule_id for fired in selected.fired_rules] == ["shadow", "shadow"]
-    assert all(fired.visited == () for fired in selected.fired_rules)
+    assert all(fired.visited_count == 0 for fired in selected.fired_rules)
+    assert all(fired.visited_preview == () for fired in selected.fired_rules)
     assert selected.outcomes == ()
 
     report = validate_xdm(schema, instance, phase="#ALL")
@@ -2854,7 +2858,7 @@ def test_visit_each_does_not_change_outer_rule_selection() -> None:
         "shadow",
         "shadow",
     ]
-    assert [fired.visited for fired in report.fired_rules[:2]] == [
+    assert [fired.visited_preview for fired in report.fired_rules[:2]] == [
         tuple(instance.root_element.children),
         tuple(instance.root_element.children),
     ]
