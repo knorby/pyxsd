@@ -148,6 +148,7 @@ def _outcome_fields(outcome: SchematronOutcome) -> dict[str, object]:
         "flags": list(outcome.flags),
         "language": outcome.language,
         "role": outcome.role,
+        "severity": outcome.severity,
         "see": outcome.see,
         "fpi": outcome.fpi,
         "icon": outcome.icon,

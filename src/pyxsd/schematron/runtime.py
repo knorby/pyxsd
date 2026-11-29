@@ -7,10 +7,13 @@ parameters bind first, then variables are evaluated in lexical order:
 schema-level declarations, then the selected phase's declarations, then every
 pattern's declarations in schema order, then the matched rule's declarations at
 the matched node.  Each variable is coerced by its ``sch:let/@as`` sequence
-type when one is declared.  Pattern variables are global for reference
-compatibility, so even a pattern inactive under the selected phase is
-evaluated.  Rule declarations may shadow an outer variable without leaking
-into another rule.
+type when one is declared.  A typed content declaration binds detached
+literal-result elements and non-whitespace text, so its items have no document
+parent and its sequence type applies without an implicit document wrapper.
+Pattern variables are global for reference compatibility, so even a pattern
+inactive under the selected phase is evaluated.  Rule declarations may shadow
+an outer variable without leaking into another rule; root, phase, and pattern
+duplicates remain compile errors.
 
 Candidates are traversed explicitly rather than through an XPath query: the
 supplied document or subtree node, every element, every attribute of those
@@ -44,7 +47,7 @@ raw instance keeps the bare :class:`~pyxsd.resource_policy.ResourcePolicyError`.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, NoReturn, cast
 
 from pyxsd.locations import IssueLocation
@@ -58,11 +61,13 @@ from pyxsd.schematron.ir import (
     CompiledPattern,
     CompiledRule,
     CompiledSchema,
+    SourceElement,
 )
 from pyxsd.schematron.limits import SchematronBudgetCounter, SchematronValidationLimits
 from pyxsd.schematron.messages import (
     MessageExpansionError,
     evaluate_message,
+    evaluate_metadata,
     resolve_diagnostics,
     resolve_properties,
 )
@@ -82,7 +87,7 @@ from pyxsd.xslt.expression_host import (
     HostScope,
     XsltExpressionSession,
 )
-from pyxsd.xslt.runtime.builder import build_result_tree
+from pyxsd.xslt.runtime.builder import AttributeName, _NodeFactory, build_result_tree
 
 __all__ = ["validate_xdm"]
 
@@ -322,9 +327,13 @@ def _resolve_parameters(
             overrides[name] = supplied[name]
     converted: dict[str, XdmSequence] = {}
     if overrides:
-        item_type = schema.host.sequence_type(
-            "item()*", scope=HostScope(namespaces=schema.namespaces)
-        )
+        item_type = schema.parameter_type
+        if item_type is None:
+            # Compatibility for a hand-built CompiledSchema: the compiler
+            # caches this handle, so a normal schema never recompiles it here.
+            item_type = schema.host.sequence_type(
+                "item()*", scope=HostScope(namespaces=schema.namespaces)
+            )
         converted = {
             name: _parameter_override(schema.parameters[name], value, session, item_type, context)
             for name, value in overrides.items()
@@ -347,18 +356,24 @@ def _resolve_parameters(
 def _unsupported_parameter_value(value: Any) -> bool:
     """Whether a supplied parameter value uses an unsupported Python shape.
 
-    Primitives, XDM items, and sequences of those cross the seam through
-    :func:`pyxsd.xdm.as_xdm`.  A mapping, set, or ``None`` has no unambiguous
-    XDM value here, and a JSON/YAML object is never silently stringified, so
-    each is rejected at any depth of a Python sequence.
+    Primitives, XDM items, and ``list``/``tuple`` sequences of those cross the
+    seam through :func:`pyxsd.xdm.as_xdm`.  A mapping, set, or ``None`` has no
+    unambiguous XDM value here, and a JSON/YAML object is never silently
+    stringified, so each is rejected at any depth of a Python sequence.  An
+    arbitrary iterable or generator is not a documented sequence shape and is
+    rejected rather than partially consumed.
     """
     if isinstance(value, XdmItem):
         return False
     if value is None or isinstance(value, (Mapping, set, frozenset)):
         return True
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
+        return False
     if isinstance(value, (list, tuple)):
         return any(_unsupported_parameter_value(item) for item in value)
-    return False
+    # Arbitrary iterables, generators included, are not a documented sequence
+    # shape and could hide a mapping deeper than a one-pass check can see.
+    return isinstance(value, Iterable)
 
 
 def _parameter_override(
@@ -429,7 +444,11 @@ def _evaluate_lets(
         if let.as_type is not None:
             try:
                 value = session.coerce(
-                    value, let.as_type, label=f"variable {let.name!r}", code="XTTE0570"
+                    value,
+                    let.as_type,
+                    label=f"variable {let.name!r}",
+                    code="XTTE0570",
+                    strict=True,
                 )
             except (XsltError, ResourcePolicyError) as error:
                 _raise_evaluation(
@@ -448,19 +467,118 @@ def _content_value(schema: CompiledSchema, let: CompiledLet) -> XdmSequence:
 
     Untyped XSLT 1.0 content becomes a result tree fragment and untyped later
     content a document node.  A typed declaration binds the sequence
-    constructor's own items instead, so its declared type and cardinality apply
-    to those items and not to an implicit document wrapper.  The declaration's
-    children are copied into a new tree, so top-level text, elements, comments,
-    and processing instructions all survive and evaluation never mutates the
-    compiled schema or its source.
+    constructor's own value items instead: detached literal-result elements and
+    non-whitespace text, with stylesheet comments and processing instructions
+    ignored as XSLT does.  The declaration's children are copied into a new
+    tree, so evaluation never mutates the compiled schema or its source.
     """
-    parent = cast(XdmNode, let.content[0].element.parent)
-    document = build_result_tree(parent.children, base_uri=let.content[0].base_uri)
+    parent = cast(XdmNode, let.content_parent)
     if let.as_type is not None:
-        return tuple(document.children)
+        return _typed_content_value(let, parent)
+    document = build_result_tree(parent.children, base_uri=parent.base_uri)
     if schema.xslt_version == "1.0":
         return (ResultTreeFragment(document),)
     return (document,)
+
+
+#: The XML namespace's ``space`` attribute.
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+def _typed_content_value(let: CompiledLet, parent: XdmNode) -> XdmSequence:
+    """Build a typed content variable's sequence-constructor value.
+
+    Direct stylesheet whitespace-only text, comments, and processing
+    instructions are not value items.  Each foreign element is a detached
+    literal-result element, so it has no document parent and ``root($item) is
+    $item`` holds, matching the XSLT engine's typed ``xsl:variable`` path.
+    """
+    wrappers = {id(wrapper.element): wrapper for wrapper in let.content}
+    preserve = _space_preserved(parent)
+    items: list[XdmItem] = []
+    for node in parent.children:
+        if node.kind is NodeKind.TEXT:
+            if preserve or node.string_value.strip():
+                items.append(_detached_text(node.string_value, node.base_uri))
+            continue
+        if node.kind is not NodeKind.ELEMENT:
+            continue
+        items.append(_detached_element(wrappers[id(node)], preserve))
+    return tuple(items)
+
+
+def _space_preserved(node: XdmNode) -> bool:
+    """Whether the nearest ``xml:space`` declaration preserves whitespace."""
+    current: XdmNode | None = node
+    while current is not None and current.kind is NodeKind.ELEMENT:
+        setting = current.attribute(_XML_SPACE)
+        if setting is not None:
+            return setting.string_value.strip() == "preserve"
+        current = current.parent
+    return False
+
+
+def _detached_text(value: str, base_uri: str | None) -> XdmNode:
+    """Construct one parentless text value item."""
+    return _NodeFactory(base_uri=base_uri).text(value, base_uri=base_uri)
+
+
+def _detached_element(wrapper: SourceElement, preserve: bool) -> XdmNode:
+    """Construct one detached literal-result element and its value content."""
+    factory = _NodeFactory(base_uri=wrapper.base_uri)
+    return _build_detached_element(factory, wrapper, preserve, root=True)
+
+
+def _build_detached_element(
+    factory: _NodeFactory, wrapper: SourceElement, preserve: bool, *, root: bool
+) -> XdmNode:
+    """Build one literal element inside *factory*, finalizing only a root."""
+    setting = wrapper.attribute(_XML_SPACE)
+    element_preserve = preserve if setting is None else setting.strip() == "preserve"
+    element = factory.element(
+        cast(str, wrapper.element.name),
+        attributes=_literal_attributes(wrapper),
+        namespaces=dict(wrapper.namespaces),
+        base_uri=wrapper.base_uri,
+        prefix=wrapper.element.prefix or "",
+    )
+    wrappers = {id(child.element): child for child in wrapper.children}
+    text: list[str] = []
+
+    def flush_text() -> None:
+        if text:
+            node = factory.text("".join(text), base_uri=wrapper.base_uri)
+            factory.attach_node(element, node)
+            text.clear()
+
+    for node in wrapper.element.children:
+        if node.kind is NodeKind.TEXT:
+            if element_preserve or node.string_value.strip():
+                text.append(node.string_value)
+            continue
+        if node.kind is not NodeKind.ELEMENT:
+            continue
+        flush_text()
+        factory.attach_node(
+            element,
+            _build_detached_element(factory, wrappers[id(node)], element_preserve, root=False),
+        )
+    flush_text()
+    if root:
+        factory.finalize_root(element)
+    return element
+
+
+def _literal_attributes(wrapper: SourceElement) -> tuple[tuple[AttributeName, str], ...]:
+    """Return one literal element's attributes with their lexical prefixes.
+
+    Foreign let content is never an abstract-expansion target, so its own
+    attribute nodes are the complete set and no overlay can change them.
+    """
+    return tuple(
+        (AttributeName(cast(str, attribute.name), attribute.prefix or ""), attribute.string_value)
+        for attribute in wrapper.element.attributes
+    )
 
 
 def _candidates(node: XdmNode) -> Iterator[XdmNode]:
@@ -604,6 +722,26 @@ def _scan_candidate(
         pattern=pattern,
         rule=rule,
     )
+    rule_flag = _metadata_value(
+        rule.flag,
+        session,
+        candidate,
+        rule_variables,
+        "flag",
+        rule.origin,
+        pattern,
+        rule,
+    )
+    rule_role = _metadata_value(
+        rule.role,
+        session,
+        candidate,
+        rule_variables,
+        "role",
+        rule.origin,
+        pattern,
+        rule,
+    )
     for check in rule.checks:
         outcome = _check_outcome(
             schema,
@@ -615,6 +753,8 @@ def _scan_candidate(
             rule,
             document_uri,
             ordinal,
+            rule_flag,
+            rule_role,
         )
         if outcome is None:
             continue
@@ -632,6 +772,8 @@ def _check_outcome(
     rule: CompiledRule,
     document_uri: str | None,
     ordinal: int,
+    rule_flag: str | None,
+    rule_role: str | None,
 ) -> SchematronOutcome | None:
     """Emit an outcome when *check* fails an assertion or succeeds a report."""
     session.take_step()
@@ -683,17 +825,41 @@ def _check_outcome(
         _raise_message_error("property", context, error, pattern, rule, check)
 
     flag = _metadata_value(
-        check.flag, schema, session, context, variables, "flag", pattern, rule, check
+        check.flag,
+        session,
+        context,
+        variables,
+        "flag",
+        check.origin,
+        pattern,
+        rule,
+        check,
     )
     if flag is None:
-        flag = rule.flag
+        flag = rule_flag
     role = _metadata_value(
-        check.role, schema, session, context, variables, "role", pattern, rule, check
+        check.role,
+        session,
+        context,
+        variables,
+        "role",
+        check.origin,
+        pattern,
+        rule,
+        check,
     )
     if role is None:
-        role = rule.role
+        role = rule_role
     severity = _metadata_value(
-        check.severity, schema, session, context, variables, "severity", pattern, rule, check
+        check.severity,
+        session,
+        context,
+        variables,
+        "severity",
+        check.origin,
+        pattern,
+        rule,
+        check,
     )
     return SchematronOutcome(
         kind=kind,
@@ -721,72 +887,40 @@ def _check_outcome(
 
 def _metadata_value(
     value: CompiledMetadata | None,
-    schema: CompiledSchema,
     session: XsltExpressionSession,
     context: XdmNode,
     variables: Mapping[str, XdmSequence],
     stage: str,
+    origin: IssueLocation | None,
     pattern: CompiledPattern,
     rule: CompiledRule,
-    check: CompiledCheck,
+    check: CompiledCheck | None = None,
 ) -> str | None:
-    """Resolve one compiled check metadata value at the rule context.
+    """Resolve one compiled metadata value at the owning context.
 
-    A literal returns unchanged.  An exact ``$name`` reference evaluates as an
-    expression and converts its sequence under the schema's XSLT string rules.
-    Any other value is an attribute value template evaluated by the host.
+    The messages layer evaluates every dynamic form through the same hosted
+    attribute value template path and raises :class:`MessageExpansionError`
+    with the owning declaration's occurrence.
     """
-    if value is None:
-        return None
-    if value.literal is not None:
-        return value.literal
-    if value.expression is not None:
-        try:
-            sequence = session.evaluate(value.expression, context=context, variables=variables)
-        except (XsltError, ResourcePolicyError) as error:
-            _raise_evaluation(
-                stage, context, error, origin=check.origin, pattern=pattern, rule=rule, check=check
-            )
-        return _metadata_string(sequence, schema.xslt_version, context, stage, pattern, rule, check)
-    assert value.template is not None
     try:
-        return session.evaluate_template(value.template, context=context, variables=variables)
-    except (XsltError, ResourcePolicyError) as error:
-        _raise_evaluation(
-            stage, context, error, origin=check.origin, pattern=pattern, rule=rule, check=check
+        return evaluate_metadata(
+            value,
+            session=session,
+            context=context,
+            variables=variables,
+            origin=origin,
         )
-
-
-def _metadata_string(
-    sequence: XdmSequence,
-    version: str,
-    context: XdmNode,
-    stage: str,
-    pattern: CompiledPattern,
-    rule: CompiledRule,
-    check: CompiledCheck,
-) -> str:
-    """Convert a direct variable's sequence as an XSLT attribute value does."""
-    values: list[str] = []
-    for item in sequence:
-        text = getattr(item, "string_value", None)
-        if not isinstance(text, str):
-            error = XsltError("a metadata value has no string value", code="FOTY0014")
-            _raise_evaluation(
-                stage,
-                context,
-                error,
-                origin=check.origin,
-                pattern=pattern,
-                rule=rule,
-                check=check,
-            )
-        values.append(text)
-    if not values:
-        return ""
-    if version == "1.0":
-        return values[0]
-    return " ".join(values)
+    except MessageExpansionError as error:
+        _raise_operation(
+            stage,
+            context,
+            error.cause,
+            origin=error.origin if error.origin is not None else origin,
+            pattern=pattern,
+            rule=rule,
+            check=check,
+            detail=str(error),
+        )
 
 
 def _subjects(

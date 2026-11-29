@@ -30,6 +30,7 @@ from pyxsd.schematron.ir import (
     CompiledDiagnostic,
     CompiledMarkup,
     CompiledMessagePart,
+    CompiledMetadata,
     CompiledName,
     CompiledProperty,
     CompiledSchema,
@@ -55,6 +56,7 @@ from pyxsd.xslt.expression_host import (
 __all__ = [
     "MessageExpansionError",
     "evaluate_message",
+    "evaluate_metadata",
     "resolve_diagnostics",
     "resolve_properties",
 ]
@@ -98,6 +100,34 @@ def evaluate_message(
             version=version,
         )
     )
+
+
+def evaluate_metadata(
+    value: CompiledMetadata | None,
+    *,
+    session: XsltExpressionSession,
+    context: XdmNode,
+    variables: Mapping[str, XdmSequence],
+    origin: IssueLocation | None,
+) -> str | None:
+    """Resolve one dynamic ``flag``, ``role``, or ``severity`` value.
+
+    A literal returns unchanged; every dynamic form was compiled as one
+    hosted attribute value template, including an authored exact ``$name``
+    reference, so variable sequences, arrays, nodes, and errors follow one
+    XSLT conversion path.  A failure raises :class:`MessageExpansionError`
+    with the owning declaration's occurrence.
+    """
+    if value is None:
+        return None
+    if value.literal is not None:
+        return value.literal
+    template = value.template
+    assert template is not None
+    try:
+        return session.evaluate_template(template, context=context, variables=variables)
+    except (XsltError, ResourcePolicyError) as error:
+        raise MessageExpansionError(str(error), origin=origin, cause=error) from error
 
 
 def resolve_diagnostics(
@@ -162,7 +192,13 @@ def _diagnostic(
         ),
         origin=diagnostic.origin,
         language=diagnostic.language,
-        role=diagnostic.role,
+        role=evaluate_metadata(
+            diagnostic.role,
+            session=session,
+            context=context,
+            variables=variables,
+            origin=diagnostic.origin,
+        ),
     )
 
 
@@ -186,7 +222,13 @@ def _property(
         ),
         origin=property_value.origin,
         language=property_value.language,
-        role=property_value.role,
+        role=evaluate_metadata(
+            property_value.role,
+            session=session,
+            context=context,
+            variables=variables,
+            origin=property_value.origin,
+        ),
         scheme=property_value.scheme,
     )
 

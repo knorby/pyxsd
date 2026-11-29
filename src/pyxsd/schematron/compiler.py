@@ -370,9 +370,13 @@ class _Compiler:
             )
         value = wrapper.attribute("value")
         content = wrapper.children
-        if value is not None and content:
+        has_text = any(
+            node.kind is NodeKind.TEXT and node.string_value.strip()
+            for node in wrapper.element.children
+        )
+        if value is not None and (content or has_text):
             _fail("a let with a value attribute must not also have element content", wrapper)
-        if value is None and not content:
+        if value is None and not content and not has_text:
             _fail("a let requires a value attribute or foreign element content", wrapper)
         for child in content:
             if child.element.namespace_uri == SCHEMATRON_NS:
@@ -780,12 +784,12 @@ class _Compiler:
         if source is None:
             return None
         trimmed = source.strip()
-        if trimmed.startswith("$") and is_ncname(trimmed[1:]):
-            return CompiledMetadata(
-                literal=None,
-                expression=self._expression(wrapper, attribute, visible, label),
-            )
-        if "{" not in source and "}" not in source:
+        if _is_variable_reference(trimmed):
+            # An exact $QName reference uses the same hosted AVT conversion as
+            # any other dynamic value, so both forms share sequence, array,
+            # node, and error-code semantics.
+            source = f"{{{trimmed}}}"
+        elif "{" not in source and "}" not in source:
             return CompiledMetadata(literal=source)
         assert self._host is not None
         self._counter.consume("max_expressions")
@@ -849,6 +853,7 @@ class _Compiler:
         decides which defaults may reference another parameter.
         """
         parameters = self._compile_parameters()
+        parameter_type = self._compile_parameter_type(bool(parameters))
         diagnostics = self._compile_diagnostics()
         properties = self._compile_properties()
         root_lets: list[CompiledLet] = []
@@ -888,6 +893,18 @@ class _Compiler:
             diagnostics=diagnostics,
             properties=properties,
             parameters=parameters,
+            parameter_type=parameter_type,
+        )
+
+    def _compile_parameter_type(self, needed: bool) -> HostedSequenceType | None:
+        """Compile the one sequence type every parameter override converts through."""
+        if not needed:
+            return None
+        assert self._host is not None
+        self._counter.consume("max_expressions")
+        return self._host.sequence_type(
+            "item()*",
+            scope=HostScope(namespaces=self._namespaces, base_uri=self._root.base_uri),
         )
 
     def _compile_parameters(self) -> dict[str, CompiledParameter]:
@@ -913,7 +930,7 @@ class _Compiler:
                 message=self._compile_message(wrapper, visible),
                 origin=wrapper.origin,
                 language=wrapper.language,
-                role=wrapper.attribute("role"),
+                role=self._metadata(wrapper, "role", visible, "diagnostic role"),
             )
             for identifier, wrapper in self._diagnostic_wrappers.items()
         }
@@ -927,7 +944,7 @@ class _Compiler:
                 message=self._compile_message(wrapper, visible),
                 origin=wrapper.origin,
                 language=wrapper.language,
-                role=wrapper.attribute("role"),
+                role=self._metadata(wrapper, "role", visible, "property role"),
                 scheme=wrapper.attribute("scheme"),
             )
             for identifier, wrapper in self._property_wrappers.items()
@@ -1017,8 +1034,8 @@ class _Compiler:
             lets=tuple(lets),
             checks=tuple(checks),
             origin=wrapper.origin,
-            role=wrapper.attribute("role"),
-            flag=wrapper.attribute("flag"),
+            role=self._metadata(wrapper, "role", frozenset(visible), "rule role"),
+            flag=self._metadata(wrapper, "flag", frozenset(visible), "rule flag"),
         )
 
     def _compile_check(self, wrapper: SourceElement, visible: frozenset[str]) -> CompiledCheck:
@@ -1081,6 +1098,7 @@ class _Compiler:
             content=content,
             origin=wrapper.origin,
             as_type=as_type,
+            content_parent=wrapper.element if value is None else None,
         )
 
     def _compile_message(
@@ -1242,6 +1260,17 @@ def _name(wrapper: SourceElement) -> str:
 def _local(wrapper: SourceElement) -> str:
     """Return one wrapper's local element name for diagnostics."""
     return cast(str, wrapper.element.local_name)
+
+
+def _is_variable_reference(source: str) -> bool:
+    """Whether *source* is exactly one lexical XPath variable reference."""
+    if not source.startswith("$"):
+        return False
+    name = source[1:]
+    prefix, separator, local = name.partition(":")
+    if separator:
+        return bool(prefix) and is_ncname(prefix) and bool(local) and is_ncname(local)
+    return bool(name) and is_ncname(name)
 
 
 def _require_ncname(value: str, wrapper: SourceElement, label: str) -> None:

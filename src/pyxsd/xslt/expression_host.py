@@ -1130,6 +1130,7 @@ class XsltExpressionSession:
         *,
         label: str = "value",
         code: str = "XTTE0570",
+        strict: bool = False,
     ) -> XdmSequence:
         """Convert *value* to the sequence type *sequence_type*.
 
@@ -1140,7 +1141,10 @@ class XsltExpressionSession:
 
         *label* names the value in a failure message and *code* selects the
         XSLT error code, ``XTTE0570`` for a variable by default and
-        ``XTTE0590`` for a parameter. A type or cardinality failure raises
+        ``XTTE0590`` for a parameter. *strict* selects the processor's
+        function-conversion-only atomic path: an untyped value may be cast, but
+        an already-typed string or boolean is not lexically cast into another
+        type. A type or cardinality failure raises
         :class:`~pyxsd.xslt.errors.XsltError` with that code, carrying the
         handle's source location when one was supplied. The active language
         profile's XDM 2.0 item-kind check applies to the converted value, as it
@@ -1157,6 +1161,7 @@ class XsltExpressionSession:
                 code=code,
                 label=label,
                 package_name=self._package_name,
+                strict=strict,
             )
         except XsltError as error:
             location = sequence_type.location

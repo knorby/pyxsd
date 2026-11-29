@@ -7578,6 +7578,7 @@ class _Invocation(Transformation):
         label: str,
         package_name: str | None = None,
         clear_output_escaping: bool = False,
+        strict: bool = False,
     ) -> XdmSequence:
         """Apply one compiled sequence type through the invocation's coercion."""
         if sequence_type is None:
@@ -7588,6 +7589,7 @@ class _Invocation(Transformation):
             code=code,
             label=label,
             schema_pool=self._package_schema_pool(package_name),
+            strict=strict,
         )
         if clear_output_escaping:
             return _without_disable_output_escaping(coerced)

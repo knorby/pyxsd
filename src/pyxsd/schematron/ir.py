@@ -261,6 +261,9 @@ class CompiledLet:
     ``as_type`` is the hosted sequence type an XSLT 2.0/3.0 ``let/@as``
     declares; a validation coerces the evaluated value with it before binding
     the variable.  It is ``None`` for an untyped declaration.
+    ``content_parent`` is the ``let`` element whose children supply a content
+    value, including text-only content that ``content`` (element wrappers)
+    cannot represent.
     """
 
     name: str
@@ -268,6 +271,7 @@ class CompiledLet:
     content: tuple[SourceElement, ...]
     origin: IssueLocation | None
     as_type: HostedSequenceType | None = None
+    content_parent: XdmNode | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,17 +312,17 @@ class CompiledTemplateText:
 
 @dataclass(frozen=True, slots=True)
 class CompiledMetadata:
-    """One check ``@flag``, ``@role``, or ``@severity`` value.
+    """One dynamic ``@flag``, ``@role``, or ``@severity`` value.
 
-    Exactly one member carries the authored form: ``literal`` for text with
-    no braces and no exact variable reference, ``expression`` for an exact
-    ``$name`` reference, and ``template`` for any other XSLT attribute value
-    template.  A validation resolves the member to one string at the rule
-    context.
+    ``literal`` carries a value that is neither a variable reference nor an
+    attribute value template.  ``template`` carries every dynamic form,
+    including an authored exact ``$name`` reference compiled as the equivalent
+    ``{$name}`` attribute value template.  A validation resolves the member to
+    one string at the context the owning rule, check, diagnostic, or property
+    declares.
     """
 
     literal: str | None
-    expression: HostedExpression | None = None
     template: HostedAttributeValueTemplate | None = None
 
 
@@ -406,8 +410,8 @@ class CompiledRule:
     lets: tuple[CompiledLet, ...]
     checks: tuple[CompiledCheck, ...]
     origin: IssueLocation | None
-    role: str | None
-    flag: str | None
+    role: CompiledMetadata | None
+    flag: CompiledMetadata | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,7 +456,7 @@ class CompiledDiagnostic:
     message: tuple[CompiledMessagePart, ...]
     origin: IssueLocation | None
     language: str | None
-    role: str | None
+    role: CompiledMetadata | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,7 +467,7 @@ class CompiledProperty:
     message: tuple[CompiledMessagePart, ...]
     origin: IssueLocation | None
     language: str | None
-    role: str | None
+    role: CompiledMetadata | None
     scheme: str | None
 
 
@@ -490,7 +494,9 @@ class CompiledSchema:
     lets, then the selected phase's lets, then every pattern's lets in lexical
     order, before matching rules.  ``parameters`` holds the schema-level
     external parameter declarations in lexical order; a validation supplies
-    optional session-local overrides for them.
+    optional session-local overrides for them.  ``parameter_type`` is the
+    cached hosted ``item()*`` sequence type those overrides are converted
+    through; it is compiled once with the schema.
     """
 
     query_binding: str
@@ -507,6 +513,7 @@ class CompiledSchema:
     diagnostics: Mapping[str, CompiledDiagnostic]
     properties: Mapping[str, CompiledProperty]
     parameters: Mapping[str, CompiledParameter] = field(default_factory=dict)
+    parameter_type: HostedSequenceType | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "phases", MappingProxyType(dict(self.phases)))

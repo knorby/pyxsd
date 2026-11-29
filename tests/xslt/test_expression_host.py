@@ -2031,3 +2031,20 @@ def test_session_policy_authorizes_remote_documents() -> None:
 
     assert session.evaluate(expression, context=document)[0].string_value == "remote"
     assert policy.reads == [(document_name, None, "instance")]
+
+
+def test_sequence_type_coercion_strict_uses_function_conversion_only() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    scope = HostScope()
+    session = host.session(_document())
+    integer = host.sequence_type("xs:integer", scope=scope)
+    boolean = host.sequence_type("xs:boolean", scope=scope)
+
+    for value, sequence_type in (("3", integer), ("true", boolean)):
+        with pytest.raises(XsltError) as caught:
+            session.coerce(value, sequence_type, label="variable 'n'", strict=True)
+        assert caught.value.code == "XTTE0570"
+
+    assert session.coerce(XdmAtomic.untyped_atomic("3"), integer, strict=True) == (
+        XdmAtomic.integer(3),
+    )

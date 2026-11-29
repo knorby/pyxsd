@@ -1797,7 +1797,8 @@ def test_check_metadata_is_retained() -> None:
 
     rule = compiled.patterns[0].rules[0]
     check = rule.checks[0]
-    assert (rule.role, rule.flag) == ("rule-role", "rule-flag")
+    assert rule.role == CompiledMetadata(literal="rule-role")
+    assert rule.flag == CompiledMetadata(literal="rule-flag")
     assert check.role == CompiledMetadata(literal="role")
     assert check.flag == CompiledMetadata(literal="flag")
     assert check.severity is None
@@ -1911,6 +1912,7 @@ def test_compiled_definitions_are_immutable() -> None:
         "diagnostics",
         "properties",
         "parameters",
+        "parameter_type",
     )
 
 
@@ -2674,8 +2676,8 @@ def test_dynamic_metadata_compiles_variable_and_avt_handles() -> None:
 
     check = compiled.patterns[0].rules[0].checks[0]
     assert check.role is not None and check.role.literal is None
-    assert isinstance(check.role.expression, HostedExpression)
-    assert check.role.expression.source == "$roleVar"
+    assert isinstance(check.role.template, HostedAttributeValueTemplate)
+    assert check.role.template.source == "{$roleVar}"
     assert check.flag is not None and check.flag.literal is None
     assert isinstance(check.flag.template, HostedAttributeValueTemplate)
     assert check.severity is not None and check.severity.literal is None
@@ -2819,3 +2821,86 @@ def test_schema_parameter_names_are_unique_across_the_library_closure(
     assert "rate" in str(info.value)
     assert info.value.location is not None
     assert info.value.location.source == str(root.resolve())
+
+
+def test_rule_diagnostic_and_property_metadata_compile_dynamic_forms() -> None:
+    body = """
+      <s:let name="outer" value="'outer'"/>
+      <s:diagnostics>
+        <s:diagnostic id="d" role="$outer">diag</s:diagnostic>
+      </s:diagnostics>
+      <s:properties>
+        <s:property id="prop" role="{concat('p-', $outer)}">prop</s:property>
+      </s:properties>
+      <s:pattern id="p">
+        <s:rule id="r" context="/" flag="$outer" role="r-{$outer}">
+          <s:assert test="true()"/>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    rule = compiled.patterns[0].rules[0]
+    assert rule.flag is not None and isinstance(rule.flag.template, HostedAttributeValueTemplate)
+    assert rule.flag.template.source == "{$outer}"
+    assert rule.role is not None and isinstance(rule.role.template, HostedAttributeValueTemplate)
+    assert compiled.diagnostics["d"].role is not None
+    assert isinstance(compiled.diagnostics["d"].role.template, HostedAttributeValueTemplate)
+    assert compiled.properties["prop"].role is not None
+    assert isinstance(compiled.properties["prop"].role.template, HostedAttributeValueTemplate)
+
+
+def test_prefixed_exact_metadata_reference_is_compiled_as_a_qname() -> None:
+    body = """
+      <s:ns prefix="p" uri="urn:vars"/>
+      <xsl:variable xmlns:p="urn:vars" name="p:roleValue" select="'owner'"/>
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert id="a" test="true()" role="$p:roleValue"/>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    role = compiled.patterns[0].rules[0].checks[0].role
+    assert role is not None
+    assert role.template is not None
+    assert role.template.source == "{$p:roleValue}"
+
+
+def test_unresolved_prefixed_metadata_reference_is_static_not_literal() -> None:
+    body = """
+      <s:ns prefix="p" uri="urn:vars"/>
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert id="a" test="true()" role="$p:missing"/>
+        </s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body, attrs='queryBinding="xslt2"')
+
+    assert "p:missing" in str(info.value)
+    assert info.value.location is not None
+
+
+@pytest.mark.parametrize(
+    ("max_expressions", "raises"),
+    [(3, True), (4, False)],
+)
+def test_parameter_type_counts_toward_the_expression_budget(
+    max_expressions: int, raises: bool
+) -> None:
+    body = '<s:param name="value" value="1"/>' + BASIC
+    limits = SchematronCompileLimits(max_expressions=max_expressions)
+
+    if raises:
+        with pytest.raises(SchematronLimitError) as info:
+            _compile(body, limits=limits)
+        assert info.value.budget == "max_expressions"
+    else:
+        compiled = _compile(body, limits=limits)
+        assert compiled.parameter_type is not None
