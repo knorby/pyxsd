@@ -152,12 +152,40 @@ def test_page_states_successful_reports_do_not_invalidate_or_raise() -> None:
     assert "successful reports never invalidate" in flat.lower()
     assert "not assertion failures" in flat.lower() or "not an assertion failure" in flat.lower()
     assert "generator marker" in flat.lower() or "library marker" in flat.lower()
+    assert "Flag tokens are retained in order" in flat
+    assert "`role`, `see`, `fpi`, and `icon` strings are retained verbatim" in flat
+
+
+def test_resource_failure_taxonomy_is_explicit() -> None:
+    flat = " ".join(page_text().split())
+    assert "Direct resource admission and XML parser-policy failures" in flat
+    assert "raw-instance policy or parser-limit failure" in flat
+    assert "compile-time policy denial for the schema or a dependency" in flat
+    assert "raise `ResourcePolicyError`, a separate `PyXSDError` branch" in flat
+    assert "rather than a `SchematronError` subclass" in flat
+    assert (
+        "Only a subordinate `document()`, `doc()`, or `pattern/@documents` failure is "
+        "wrapped as `SchematronEvaluationError`."
+    ) in flat
+
+
+def test_serializer_guarantees_distinguish_json_generic_from_svrl() -> None:
+    flat = " ".join(page_text().split())
+    assert "JSON and generic payloads both preserve every subject's path" in flat
+    assert "available byte span" in flat
+    assert "record the caller's `phase` selector unchanged" in flat
+    assert "emits only the `primary_subject` as `@location`" in flat
+    assert "carries no source spans" in flat
+    assert "omits `#ALL` and `#DEFAULT` selector tokens" in flat
+    assert "rather than preserving the caller's selector" in flat
 
 
 def test_query_bindings_are_exact_and_unsupported_names_are_listed() -> None:
     text = page_text()
-    for binding in QUERY_BINDINGS:
-        assert f"`{binding}`" in text, binding
+    table = text.split("| Binding | Selected profile |", 1)[1].split("\n\n", 1)[0]
+    rows = [line.split("`")[1] for line in table.splitlines() if line.startswith("| `")]
+    assert rows == list(QUERY_BINDINGS)
+    assert "| `xslt` (default) |" in table
     assert "XSLT 1.0" in text
     assert "XSLT 2.0" in text
     assert "XSLT 3.0" in text

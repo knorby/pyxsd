@@ -68,9 +68,9 @@ The native `SchematronReport` distinguishes the two outcome kinds:
 
 `is_valid` is true exactly when no assertion failed. Successful reports never
 invalidate an instance, and a schema whose fired rules contain only reports
-leaves its documents valid. `flag`, `role`, `see`, `fpi`, and `icon` values are
-retained verbatim; no severity is inferred from a flag or from a 2025
-`severity` value.
+leaves its documents valid. Flag tokens are retained in order, while `role`,
+`see`, `fpi`, and `icon` strings are retained verbatim. No severity is inferred
+from a flag or from a 2025 `severity` value.
 
 {py:meth}`~pyxsd.schematron.SchematronReport.to_validation_report` projects the
 same outcomes to generic issues:
@@ -83,12 +83,17 @@ The issue location points at the outcome's primary subject, while all subject
 nodes and the native identifiers, flags, messages, diagnostics, and properties
 remain in `details`.
 
-Compilation, evaluation, resource, and limit failures are not assertion
-failures. They raise a `SchematronError` subclass and return no verdict:
-`SchematronCompileError` for an unusable schema, `SchematronEvaluationError`
-for a failed expression or resource operation, and `SchematronLimitError` for
-an exhausted budget. A malformed instance is a fatal parse error, not a
-successful validation report.
+Compilation, evaluation, and limit failures are not assertion failures and
+return no verdict: `SchematronCompileError` for an unusable schema,
+`SchematronEvaluationError` for a failed expression or subordinate document
+operation, and `SchematronLimitError` for an exhausted budget. Direct resource
+admission and XML parser-policy failures use the shared resource contract
+instead: a raw-instance policy or parser-limit failure, and a compile-time
+policy denial for the schema or a dependency, raise `ResourcePolicyError`, a
+separate `PyXSDError` branch rather than a `SchematronError` subclass. Only a
+subordinate `document()`, `doc()`, or `pattern/@documents` failure is wrapped
+as `SchematronEvaluationError`. A malformed instance is a fatal parse error,
+not a successful validation report.
 
 ## Accepted inputs
 
@@ -248,10 +253,16 @@ containing message element rather than silently dropped.
 
 `report.to_svrl()` serializes ISO SVRL from the native report; no instance text
 is reparsed and no XSLT is run. `report.to_json()` emits deterministic,
-object-explicit JSON. Both preserve the outcome kind, identifiers, flags,
-message parts, subject paths and spans, diagnostics, properties, phase, and
-document identity. SVRL and JSON output contain no generator marker or library
-marker. Standard SVRL cannot represent every native detail: a diagnostic
+object-explicit JSON, and `to_validation_report()` emits generic issues. The
+JSON and generic payloads both preserve every subject's path and available byte
+span, and record the caller's `phase` selector unchanged.
+
+JSON and generic output, like SVRL, preserve the outcome kind, identifiers,
+flags, message parts, diagnostics, properties, and document identity. SVRL and
+JSON output contain no generator marker or library marker. Standard SVRL has a
+narrower standard representation: it emits only the `primary_subject` as
+`@location` and carries no source spans. It also omits `#ALL` and `#DEFAULT`
+selector tokens rather than preserving the caller's selector. A diagnostic
 `role` stays in the native model and JSON but is omitted from
 `svrl:diagnostic-reference`, while diagnostic language moves to the nested
 `svrl:text`.
