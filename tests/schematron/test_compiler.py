@@ -1972,6 +1972,87 @@ def test_value_of_requires_a_select_attribute() -> None:
 # -- feature gates ------------------------------------------------------------
 
 
+def test_a_rules_container_supplies_definitions_across_patterns() -> None:
+    body = """
+      <s:rules>
+        <s:rule abstract="true" id="base">
+          <s:assert test="@id">ok</s:assert>
+        </s:rule>
+      </s:rules>
+      <s:pattern id="a">
+        <s:rule context="item"><s:extends rule="base"/></s:rule>
+      </s:pattern>
+      <s:pattern id="b">
+        <s:rule context="other"><s:extends rule="base"/></s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body)
+
+    assert [pattern.id for pattern in compiled.patterns] == ["a", "b"]
+    assert [pattern.rules[0].checks[0].test.source for pattern in compiled.patterns] == [
+        "@id",
+        "@id",
+    ]
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        '<s:extends href="lib.sch"/>',
+        '<s:include href="lib.sch"/>',
+    ],
+)
+def test_a_library_supplies_definitions_through_its_root(tmp_path: Path, reference: str) -> None:
+    library_path = tmp_path / "lib.sch"
+    library_path.write_text(
+        f'<s:library xmlns:s="{NS}"><s:pattern id="shared">'
+        '<s:rule context="item"><s:assert test="@id">ok</s:assert></s:rule>'
+        "</s:pattern></s:library>",
+        encoding="utf-8",
+    )
+    root_path = tmp_path / "root.sch"
+    root_path.write_text(
+        f'<s:schema xmlns:s="{NS}">{reference}</s:schema>',
+        encoding="utf-8",
+    )
+
+    compiled = compile_expanded(expand_abstract(_resolved_schema(root_path)))
+
+    assert [pattern.id for pattern in compiled.patterns] == ["shared"]
+    assert compiled.patterns[0].origin is not None
+    assert compiled.patterns[0].origin.source == str(library_path.resolve())
+
+
+def test_an_abstract_parameter_default_is_applied_before_queries_compile() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance"/>
+    """
+
+    compiled = _compile(body)
+
+    rule = compiled.patterns[0].rules[0]
+    assert rule.context.source == "item"
+    assert rule.checks[0].test.source == "@id"
+
+
+def test_a_residual_rules_container_fails_explicitly_without_expansion() -> None:
+    body = (
+        '<s:rules><s:rule abstract="true" id="base">'
+        '<s:assert test="true()">ok</s:assert></s:rule></s:rules>'
+    )
+
+    with pytest.raises(SchematronCompileError, match="expanded") as info:
+        compile_expanded(_source(body + BASIC))
+
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == RULES_NAME
+
+
 @pytest.mark.parametrize(
     ("label", "body", "element"),
     [
@@ -1979,11 +2060,6 @@ def test_value_of_requires_a_select_attribute() -> None:
             "group",
             '<s:group><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:group>',
             GROUP_NAME,
-        ),
-        (
-            "rules",
-            '<s:rules><s:rule abstract="true" id="a"><s:assert test="true()">ok</s:assert></s:rule></s:rules>',
-            RULES_NAME,
         ),
         (
             "visit-each",

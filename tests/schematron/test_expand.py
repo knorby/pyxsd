@@ -28,13 +28,14 @@ from pyxsd.schematron.ir import (
     PATTERN_NAME,
     REPORT_NAME,
     RULE_NAME,
+    RULES_NAME,
     SCHEMATRON_NS,
     VALUE_OF_NAME,
     SourceElement,
     SourceSchema,
 )
 from pyxsd.schematron.limits import SchematronCompileLimits
-from pyxsd.schematron.resources import load_schema_source
+from pyxsd.schematron.resources import load_schema_source, resolve_resources
 from pyxsd.xdm.nodes import NodeKind
 
 NS = SCHEMATRON_NS
@@ -873,3 +874,388 @@ def test_nested_diamond_budget_stops_materialization_early(monkeypatch) -> None:
     # The full depth-16 diamond would splice 2**16 asserts.  Charging before
     # each produced wrapper keeps construction near the configured bound.
     assert replacements < 100, "the failing branch must not be fully materialized"
+
+
+# --- rules containers --------------------------------------------------------
+
+
+def test_a_rules_container_supplies_abstract_rules_to_every_pattern() -> None:
+    body = """
+      <s:rules>
+        <s:title>Shared</s:title>
+        <s:p>Documentation</s:p>
+        <e:note>foreign</e:note>
+        <s:rule abstract="true" id="base">
+          <s:assert test="@id">ok</s:assert>
+        </s:rule>
+      </s:rules>
+      <s:pattern id="a">
+        <s:rule context="item"><s:extends rule="base"/></s:rule>
+      </s:pattern>
+      <s:pattern id="b">
+        <s:rule context="other"><s:extends rule="base"/></s:rule>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    assert all(child.element.name != RULES_NAME for child in result.root.children)
+    assert [child.attribute("id") for child in result.root.children] == ["a", "b"]
+    first, second = (_one(pattern, RULE_NAME).children[0] for pattern in result.root.children)
+    assert first.element.name == ASSERT_NAME
+    assert second.element is first.element
+    assert first.origin is not None
+    assert first.origin.path[-1].name == ASSERT_NAME
+    assert not _has_active_abstract(result.root)
+
+
+def test_a_pattern_local_abstract_rule_shadows_a_rules_container_definition() -> None:
+    body = """
+      <s:rules>
+        <s:rule abstract="true" id="base">
+          <s:assert test="@global">global</s:assert>
+        </s:rule>
+      </s:rules>
+      <s:pattern id="p">
+        <s:rule abstract="true" id="base">
+          <s:assert test="@local">local</s:assert>
+        </s:rule>
+        <s:rule context="item"><s:extends rule="base"/></s:rule>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    concrete = _one(_one(result.root, PATTERN_NAME), RULE_NAME)
+    assert concrete.children[0].attribute("test") == "@local"
+
+
+def test_a_rules_container_definition_cannot_reach_a_pattern_local_rule() -> None:
+    body = """
+      <s:rules>
+        <s:rule abstract="true" id="shared">
+          <s:extends rule="local"/>
+        </s:rule>
+      </s:rules>
+      <s:pattern id="p">
+        <s:rule abstract="true" id="local">
+          <s:assert test="true()">ok</s:assert>
+        </s:rule>
+        <s:rule context="item"><s:extends rule="shared"/></s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError, match="no abstract rule") as info:
+        _expand(body)
+
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == EXTENDS_NAME
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            '<s:rules><s:rule id="concrete">'
+            '<s:assert test="true()">ok</s:assert></s:rule></s:rules>',
+            "abstract",
+        ),
+        (
+            '<s:rules><s:rule abstract="true">'
+            '<s:assert test="true()">ok</s:assert></s:rule></s:rules>',
+            "id",
+        ),
+        ('<s:rules><s:let name="v" value="1"/></s:rules>', "rules container"),
+    ],
+)
+def test_a_rules_container_requires_identified_abstract_rules(body: str, message: str) -> None:
+    with pytest.raises(SchematronCompileError, match=message) as info:
+        _expand(body + NORMAL_PATTERN)
+
+    assert info.value.location is not None
+    assert info.value.location.source == "<memory>"
+
+
+def test_an_imported_rules_definition_expands_across_patterns(tmp_path: Path) -> None:
+    library_path = tmp_path / "library.sch"
+    library_path.write_text(
+        f'<s:library xmlns:s="{NS}"><s:rules>'
+        '<s:rule abstract="true" id="base"><s:assert test="@id">base</s:assert></s:rule>'
+        '<s:rule abstract="true" id="derived">'
+        '<s:extends rule="base"/><s:assert test="@extra">extra</s:assert>'
+        "</s:rule></s:rules></s:library>",
+        encoding="utf-8",
+    )
+    root_path = tmp_path / "root.sch"
+    root_path.write_text(
+        f'<s:schema xmlns:s="{NS}"><s:extends href="library.sch"/>'
+        '<s:rules><s:rule abstract="true" id="local">'
+        '<s:assert test="@local">local</s:assert></s:rule></s:rules>'
+        '<s:pattern id="p"><s:rule context="item">'
+        '<s:extends rule="derived"/><s:extends rule="local"/>'
+        "</s:rule></s:pattern></s:schema>",
+        encoding="utf-8",
+    )
+
+    expanded = expand_abstract(resolve_resources(load_schema_source(root_path)))
+
+    assert all(child.element.name != RULES_NAME for child in expanded.root.children)
+    concrete = _one(_one(expanded.root, PATTERN_NAME), RULE_NAME)
+    assert [child.attribute("test") for child in concrete.children] == [
+        "@id",
+        "@extra",
+        "@local",
+    ]
+    assert all(
+        child.origin is not None and child.origin.source == str(library_path.resolve())
+        for child in concrete.children[:2]
+    )
+    assert concrete.children[2].origin is not None
+    assert concrete.children[2].origin.source == str(root_path.resolve())
+
+
+def test_an_imported_rules_definition_joins_one_namespace_and_reports_both_origins(
+    tmp_path: Path,
+) -> None:
+    library_path = tmp_path / "library.sch"
+    library_path.write_text(
+        f'<s:library xmlns:s="{NS}"><s:rules>'
+        '<s:rule abstract="true" id="base"><s:assert test="@imported">i</s:assert></s:rule>'
+        "</s:rules></s:library>",
+        encoding="utf-8",
+    )
+    root_path = tmp_path / "root.sch"
+    root_path.write_text(
+        f'<s:schema xmlns:s="{NS}">'
+        '<s:rules><s:rule abstract="true" id="base">'
+        '<s:assert test="@own">o</s:assert></s:rule></s:rules>'
+        '<s:extends href="library.sch"/>' + NORMAL_PATTERN + "</s:schema>",
+        encoding="utf-8",
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    with pytest.raises(SchematronCompileError, match="duplicate abstract rule") as info:
+        expand_abstract(resolved)
+
+    message = str(info.value)
+    assert str(root_path.resolve()) in message
+    assert str(library_path.resolve()) in message
+    assert info.value.location is not None
+    assert info.value.location.source == str(library_path.resolve())
+
+
+# --- abstract-pattern parameter declarations --------------------------------
+
+
+def test_an_abstract_parameter_default_supplies_a_missing_concrete_value() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance"/>
+    """
+
+    result = _expand(body)
+
+    pattern = _one(result.root, PATTERN_NAME)
+    assert _one(pattern, RULE_NAME).attribute("context") == "item"
+    assert not _children(pattern, PARAM_NAME)
+
+
+def test_a_concrete_value_overrides_an_abstract_parameter_default() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance">
+        <s:param name="ctx" value="override"/>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    assert _one(_one(result.root, PATTERN_NAME), RULE_NAME).attribute("context") == "override"
+
+
+def test_a_concrete_parameter_without_a_value_uses_the_default() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance">
+        <s:param name="ctx"/>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    assert _one(_one(result.root, PATTERN_NAME), RULE_NAME).attribute("context") == "item"
+
+
+def test_defaults_resolve_once_per_concrete_expansion() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="default"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="first"/>
+      <s:pattern is-a="abs" id="second">
+        <s:param name="ctx" value="other"/>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    first, second = result.root.children
+    assert _one(first, RULE_NAME).attribute("context") == "default"
+    assert _one(second, RULE_NAME).attribute("context") == "other"
+
+
+def test_a_default_value_is_not_substituted_again() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="a" value="$b"/>
+        <s:param name="b" value="item"/>
+        <s:rule context="$a"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance"/>
+    """
+
+    result = _expand(body)
+
+    assert _one(_one(result.root, PATTERN_NAME), RULE_NAME).attribute("context") == "$b"
+
+
+def test_a_required_parameter_missing_from_the_concrete_pattern_is_an_error(
+    tmp_path: Path,
+) -> None:
+    library_path = tmp_path / "library.sch"
+    library_path.write_text(
+        f'<s:library xmlns:s="{NS}"><s:pattern abstract="true" id="abs">'
+        '<s:param name="ctx"/>'
+        '<s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>'
+        "</s:pattern></s:library>",
+        encoding="utf-8",
+    )
+    root_path = tmp_path / "root.sch"
+    root_path.write_text(
+        f'<s:schema xmlns:s="{NS}"><s:extends href="library.sch"/>'
+        '<s:pattern is-a="abs" id="instance"/></s:schema>',
+        encoding="utf-8",
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    with pytest.raises(SchematronCompileError, match="requires a value") as info:
+        expand_abstract(resolved)
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+    assert str(library_path.resolve()) in str(info.value)
+
+
+def test_an_unknown_concrete_parameter_is_an_error_when_defaults_are_declared() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance">
+        <s:param name="ctx" value="other"/>
+        <s:param name="extra" value="x"/>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError, match="unknown parameter") as info:
+        _expand(body)
+
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == PARAM_NAME
+
+
+def test_duplicate_declared_parameters_are_an_error_with_both_origins() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="one"/>
+        <s:param name="ctx" value="two"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance"/>
+    """
+
+    with pytest.raises(SchematronCompileError, match="duplicate parameter") as info:
+        _expand(body)
+
+    message = str(info.value)
+    assert "first defined at" in message
+    assert "param[1]" in message
+    assert "param[2]" in message
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == PARAM_NAME
+
+
+@pytest.mark.parametrize(
+    ("param", "message"),
+    [
+        ('<s:param name="1bad" value="x"/>', "parameter name"),
+        ('<s:param value="x"/>', "parameter name"),
+        ('<s:param name="ctx" value=""/>', "non-empty value"),
+        ('<s:param name="ctx" value="  "/>', "non-empty value"),
+    ],
+)
+def test_declared_parameters_require_a_valid_name_and_non_empty_default(
+    param: str, message: str
+) -> None:
+    body = f"""
+      <s:pattern abstract="true" id="abs">
+        {param}
+        <s:rule context="item"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance"/>
+    """
+
+    with pytest.raises(SchematronCompileError, match=message) as info:
+        _expand(body)
+
+    assert info.value.location is not None
+
+
+def test_a_concrete_parameter_without_value_or_default_is_an_error() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance">
+        <s:param name="ctx"/>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError, match="requires a value") as info:
+        _expand(body)
+
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == PARAM_NAME
+
+
+def test_duplicate_concrete_parameter_values_are_an_error() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance">
+        <s:param name="ctx" value="one"/>
+        <s:param name="ctx" value="two"/>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError, match="duplicate parameter") as info:
+        _expand(body)
+
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == PARAM_NAME

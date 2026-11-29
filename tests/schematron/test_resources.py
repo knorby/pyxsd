@@ -30,6 +30,7 @@ from pyxsd.schematron.errors import (
     SchematronEvaluationError,
     SchematronLimitError,
 )
+from pyxsd.schematron.expand import expand_abstract
 from pyxsd.schematron.ir import (
     ASSERT_NAME,
     EXTENDS_NAME,
@@ -1242,6 +1243,36 @@ def test_extends_with_both_rule_and_href_is_a_compile_error(tmp_path: Path) -> N
         resolve_resources(load_schema_source(root_path))
 
 
+def test_a_top_level_extends_with_both_rule_and_href_is_a_compile_error(
+    tmp_path: Path,
+) -> None:
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:extends rule="base" href="library.sch"/>'),
+    )
+
+    with pytest.raises(SchematronCompileError, match="both") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+
+
+def test_a_rule_level_extends_requires_a_resource(tmp_path: Path) -> None:
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item"><s:extends href="#"/></s:rule></s:pattern>'
+        ),
+    )
+
+    with pytest.raises(SchematronCompileError, match="resource") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+
+
 def test_internal_extends_is_left_for_abstract_expansion() -> None:
     source = _schema(
         '<s:pattern id="p"><s:rule context="item"><s:extends rule="base"/></s:rule></s:pattern>'
@@ -1267,6 +1298,349 @@ def test_external_extends_target_must_be_a_rule(tmp_path: Path) -> None:
 
     with pytest.raises(SchematronCompileError, match="rule"):
         resolve_resources(load_schema_source(root_path))
+
+
+# --- Whole-library inclusion and top-level extension -----------------------
+
+
+def test_include_of_a_whole_library_splices_its_definitions(tmp_path: Path) -> None:
+    library_path = _write_xml(
+        tmp_path / "lib" / "shared.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">'
+        "<s:title>Shared</s:title>"
+        '<s:rules id="defs"><s:rule abstract="true" id="base">'
+        '<s:assert test="@id">ok</s:assert></s:rule></s:rules>'
+        '<s:pattern id="shared"><s:rule context="e:item">'
+        '<s:assert test="@id">ok</s:assert></s:rule></s:pattern>'
+        "</s:library>",
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:include href="lib/shared.sch"/>',
+            attrs=' xml:lang="en" xmlns:e="urn:example"',
+        ),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    assert _local_names(resolved.root.children) == ("title", "rules", "pattern")
+    for child in resolved.root.children:
+        assert child.origin is not None
+        assert child.origin.source == str(library_path.resolve())
+        assert child.language == "en"
+        assert all(grandchild.language == "en" for grandchild in child.children)
+    assert resolved.root.children[1].children[0].attribute("abstract") == "true"
+    assert len(resolved.resources) == 2
+
+
+def test_nested_library_includes_and_extends_expand_recursively(tmp_path: Path) -> None:
+    base_path = _write_xml(
+        tmp_path / "base.sch",
+        _schema(_pattern("base", '<s:rule context="b"><s:assert test="@b">b</s:assert></s:rule>')),
+    )
+    inner_path = _write_xml(
+        tmp_path / "inner.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">'
+        + _pattern("inner", '<s:rule context="i"><s:assert test="@i">i</s:assert></s:rule>')
+        + "</s:library>",
+    )
+    outer_path = _write_xml(
+        tmp_path / "outer.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">'
+        '<s:include href="inner.sch"/>'
+        '<s:extends href="base.sch"/>'
+        "</s:library>",
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:extends href="outer.sch"/>'))
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("inner", "base")
+    inner, base = resolved.root.children
+    assert inner.origin is not None and inner.origin.source == str(inner_path.resolve())
+    assert base.origin is not None and base.origin.source == str(base_path.resolve())
+    assert [document.source_name for document in resolved.resources] == [
+        str(root_path.resolve()),
+        str(outer_path.resolve()),
+        str(inner_path.resolve()),
+        str(base_path.resolve()),
+    ]
+
+
+def test_library_diamond_reads_one_canonical_resource(tmp_path: Path) -> None:
+    library_path = tmp_path / "lib.sch"
+    root_path = tmp_path / "root.sch"
+    policy = FileSetPolicy(
+        {
+            str(root_path): _schema(
+                '<s:include href="lib.sch"/><s:include href="lib.sch"/>'
+            ).encode(),
+            str(library_path): (
+                f'<s:library xmlns:s="{SCHEMATRON_NS}">' + _pattern("shared", "") + "</s:library>"
+            ).encode(),
+        }
+    )
+
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+    resolved = resolve_resources(
+        schema,
+        resource_policy=policy,
+        limits=SchematronCompileLimits(max_resources=2),
+    )
+
+    assert [read[0] for read in policy.reads] == [
+        str(root_path.resolve()),
+        str(library_path.resolve()),
+    ]
+    left, right = resolved.root.children
+    assert left.element is right.element
+    assert left.origin == right.origin
+    assert len(resolved.resources) == 2
+
+
+def test_nested_library_include_cycle_is_a_compile_error(tmp_path: Path) -> None:
+    _write_xml(
+        tmp_path / "a.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}"><s:include href="b.sch"/></s:library>',
+    )
+    b_path = _write_xml(
+        tmp_path / "b.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}"><s:include href="a.sch"/></s:library>',
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:extends href="a.sch"/>'))
+
+    with pytest.raises(SchematronCompileError, match="cycle") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(b_path.resolve())
+
+
+def test_top_level_extends_imports_schema_definitions_with_fixup(tmp_path: Path) -> None:
+    part_path = _write_xml(tmp_path / "lib" / "parts" / "assert.sch", _assert("@part", "part"))
+    base_path = _write_xml(
+        tmp_path / "lib" / "base.sch",
+        _schema(
+            '<s:pattern id="base"><s:rule context="item">'
+            '<s:include href="parts/assert.sch"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema('<s:extends href="lib/base.sch"/>', attrs=' xml:lang="en"'),
+    )
+
+    resolved = resolve_resources(load_schema_source(root_path))
+
+    pattern = resolved.root.children[0]
+    assert _identifier(pattern) == "base"
+    assert pattern.origin is not None and pattern.origin.source == str(base_path.resolve())
+    assert pattern.language == "en"
+    rule = pattern.children[0]
+    assert rule.language == "en"
+    imported = rule.children[0]
+    assert imported.origin is not None and imported.origin.source == str(part_path.resolve())
+    assert imported.language == "en"
+    assert tuple(document.source_name for document in resolved.resources) == (
+        str(root_path.resolve()),
+        str(base_path.resolve()),
+        str(part_path.resolve()),
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _pattern("only", ""),
+        _assert("@only", "only"),
+    ],
+)
+def test_top_level_extends_requires_a_schema_or_library_declaration(
+    tmp_path: Path, body: str
+) -> None:
+    _write_xml(tmp_path / "target.sch", body)
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:extends href="target.sch"/>'))
+
+    with pytest.raises(SchematronCompileError, match="schema or library") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+
+
+def test_whole_library_include_outside_definition_position_is_a_compile_error(
+    tmp_path: Path,
+) -> None:
+    _write_xml(
+        tmp_path / "lib.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">' + _pattern("shared", "") + "</s:library>",
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:pattern id="p"><s:rule context="item">'
+            '<s:include href="lib.sch"/>'
+            "</s:rule></s:pattern>"
+        ),
+    )
+
+    with pytest.raises(SchematronCompileError, match="library") as info:
+        resolve_resources(load_schema_source(root_path))
+
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+
+
+def test_library_extends_uses_the_policy_and_denial_is_a_resource_error(
+    tmp_path: Path,
+) -> None:
+    library_path = tmp_path / "lib.sch"
+    root_path = tmp_path / "root.sch"
+    policy = FileSetPolicy(
+        {
+            str(root_path): _schema('<s:extends href="lib.sch"/>').encode(),
+            str(library_path): (
+                f'<s:library xmlns:s="{SCHEMATRON_NS}">' + _pattern("shared", "") + "</s:library>"
+            ).encode(),
+        },
+        deny_after=1,
+    )
+
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+
+    with pytest.raises(ResourcePolicyError, match="denied"):
+        resolve_resources(schema, resource_policy=policy)
+    assert policy.reads == [
+        (str(root_path.resolve()), None, "schema"),
+        (str(library_path.resolve()), str(root_path.resolve()), "schema"),
+    ]
+
+
+def test_library_aliases_share_one_canonical_resource(tmp_path: Path) -> None:
+    root_path = tmp_path / "root.sch"
+    left_path = tmp_path / "left.sch"
+    right_path = tmp_path / "right.sch"
+    canonical = "/virtual/library.sch"
+    policy = FileSetPolicy(
+        {
+            str(root_path): _schema(
+                '<s:extends href="left.sch"/><s:extends href="right.sch"/>'
+            ).encode(),
+            str(left_path): (
+                f'<s:library xmlns:s="{SCHEMATRON_NS}">' + _pattern("shared", "") + "</s:library>"
+            ).encode(),
+            str(right_path): (
+                f'<s:library xmlns:s="{SCHEMATRON_NS}">' + _pattern("shared", "") + "</s:library>"
+            ).encode(),
+        },
+        source_ids={str(left_path): canonical, str(right_path): canonical},
+    )
+
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+    resolved = resolve_resources(
+        schema,
+        resource_policy=policy,
+        limits=SchematronCompileLimits(max_resources=2),
+    )
+
+    assert [read[0] for read in policy.reads] == [
+        str(root_path.resolve()),
+        str(left_path.resolve()),
+        str(right_path.resolve()),
+    ]
+    left, right = resolved.root.children
+    assert left.element is right.element
+    assert len(resolved.resources) == 2
+    assert resolved.resources[1].source_name == canonical
+
+
+@pytest.mark.parametrize(
+    ("limit", "observed"),
+    [(2, None), (1, 2), (0, 1)],
+)
+def test_the_resource_budget_counts_the_root_and_a_library(
+    tmp_path: Path, limit: int, observed: int | None
+) -> None:
+    _write_xml(
+        tmp_path / "lib.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">' + _pattern("shared", "") + "</s:library>",
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:extends href="lib.sch"/>'))
+    limits = SchematronCompileLimits(max_resources=limit)
+
+    if observed is None:
+        resolve_resources(load_schema_source(root_path), limits=limits)
+        return
+    with pytest.raises(SchematronLimitError) as info:
+        resolve_resources(load_schema_source(root_path), limits=limits)
+    assert (info.value.budget, info.value.configured, info.value.observed) == (
+        "max_resources",
+        limit,
+        observed,
+    )
+
+
+@pytest.mark.parametrize(
+    ("limit", "observed"),
+    [(1, None), (0, 1)],
+)
+def test_a_one_element_library_graph_fits_or_exhausts_the_element_budget(
+    tmp_path: Path, limit: int, observed: int | None
+) -> None:
+    _write_xml(
+        tmp_path / "lib.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}"><s:pattern/></s:library>',
+    )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:extends href="lib.sch"/>'))
+    limits = SchematronCompileLimits(max_expanded_elements=limit)
+
+    if observed is None:
+        resolved = resolve_resources(load_schema_source(root_path), limits=limits)
+        assert _local_names(resolved.root.children) == ("pattern",)
+        return
+    with pytest.raises(SchematronLimitError) as info:
+        resolve_resources(load_schema_source(root_path), limits=limits)
+    assert (info.value.budget, info.value.configured, info.value.observed) == (
+        "max_expanded_elements",
+        limit,
+        observed,
+    )
+
+
+def test_library_closure_and_expansion_share_one_element_budget(tmp_path: Path) -> None:
+    _write_xml(
+        tmp_path / "lib.sch",
+        f'<s:library xmlns:s="{SCHEMATRON_NS}">'
+        + _pattern("included", '<s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule>')
+        + "</s:library>",
+    )
+    root_path = _write_xml(
+        tmp_path / "root.sch",
+        _schema(
+            '<s:extends href="lib.sch"/>'
+            '<s:pattern abstract="true" id="abs">'
+            '<s:rule context="$ctx"><s:assert test="true()">ok</s:assert></s:rule>'
+            "</s:pattern>"
+            '<s:pattern is-a="abs"><s:param name="ctx" value="/"/></s:pattern>'
+        ),
+    )
+    limits = SchematronCompileLimits(max_expanded_elements=6)
+
+    resolved = resolve_resources(load_schema_source(root_path), limits=limits)
+    expanded = expand_abstract(resolved, limits=limits)
+    assert len(expanded.root.children) == 2
+
+    shared = SchematronBudgetCounter("compile", SchematronCompileLimits(max_expanded_elements=5))
+    resolved = resolve_resources(load_schema_source(root_path), counter=shared)
+    with pytest.raises(SchematronLimitError) as info:
+        expand_abstract(resolved, counter=shared)
+    assert (info.value.budget, info.value.configured, info.value.observed) == (
+        "max_expanded_elements",
+        5,
+        6,
+    )
 
 
 def test_missing_include_fragment_is_a_compile_error(tmp_path: Path) -> None:

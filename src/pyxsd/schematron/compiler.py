@@ -291,7 +291,7 @@ class _Compiler:
             elif name == GROUP_NAME:
                 _unsupported("sch:group", child)
             elif name == RULES_NAME:
-                _unsupported("sch:rules", child)
+                _fail("an unresolved sch:rules container remained in the expanded schema", child)
             elif name == PARAM_NAME:
                 _unsupported("the schema-level sch:param external parameter", child)
             elif name == INCLUDE_NAME:
@@ -391,7 +391,10 @@ class _Compiler:
             elif name == GROUP_NAME:
                 _unsupported("sch:group", child)
             elif name == RULES_NAME:
-                _unsupported("sch:rules", child)
+                _fail(
+                    "a sch:rules container is only allowed at the schema or library level",
+                    child,
+                )
             elif name == INCLUDE_NAME:
                 _fail("an unresolved sch:include remained in a phase", child)
             else:
@@ -425,7 +428,10 @@ class _Compiler:
             elif name == GROUP_NAME:
                 _unsupported("sch:group", child)
             elif name == RULES_NAME:
-                _unsupported("sch:rules", child)
+                _fail(
+                    "a sch:rules container is only allowed at the schema or library level",
+                    child,
+                )
             elif name == INCLUDE_NAME:
                 _fail("an unresolved sch:include remained in a pattern", child)
             elif name == EXTENDS_NAME:
