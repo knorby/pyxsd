@@ -1899,6 +1899,7 @@ class XPathEngine:
             return ()
 
         if cache is None:
+            bucket = None
             parser = _build_parser(
                 self._version,
                 compiled.static_context,
@@ -1933,7 +1934,11 @@ class XPathEngine:
         previous = (holder.bridge, holder.xpath_context, holder.overrides, holder.functions)
         holder.bridge = bridge
         holder.xpath_context = None
-        holder.overrides = _overrides_by_symbol(environment.function_overrides, parser)
+        holder.overrides = (
+            _overrides_by_symbol(environment.function_overrides, parser)
+            if bucket is None
+            else bucket.overrides_by_symbol(environment.function_overrides)
+        )
         holder.functions = environment.functions
         try:
             if compiled.continuation_plan is not None:
@@ -1943,7 +1948,12 @@ class XPathEngine:
                     return bridge.to_xdm_sequence(result)
 
             try:
-                result = parser.parse(compiled.source).evaluate(context)
+                root = (
+                    parser.parse(compiled.source)
+                    if bucket is None
+                    else bucket.parse(compiled.source)
+                )
+                result = root.evaluate(context)
                 return bridge.to_xdm_sequence(result)
             except LegacyNodeSetError as exc:
                 from pyxsd.xslt.errors import XsltDynamicError
@@ -2118,10 +2128,17 @@ class XPathParserCache:
         )
         holder = parser._pyxsd_bridge_holder
         assert holder is not None
-        _install_function_overrides(
-            parser, holder, _override_symbols(environment.function_overrides, parser)
+        override_names = tuple(environment.function_overrides)
+        override_symbols = _override_symbols(environment.function_overrides, parser)
+        _install_function_overrides(parser, holder, override_symbols)
+        bucket = _ParserBucket(
+            parser,
+            holder,
+            static_context,
+            key,
+            override_names,
+            override_symbols,
         )
-        bucket = _ParserBucket(parser, holder, static_context, key)
         self._buckets[key] = bucket
         self._buckets.move_to_end(key)
         self._built += 1
@@ -2149,10 +2166,23 @@ class XPathParserCache:
         return len(self._buckets)
 
 
-class _ParserBucket:
-    """One built parser plus the per-evaluation slots its callbacks read."""
+def _is_reusable_parse_tree(token: Any) -> bool:
+    """Inline function tokens retain closure variables when evaluated."""
+    return token.symbol != "function" and all(_is_reusable_parse_tree(child) for child in token)
 
-    __slots__ = ("holder", "key", "parser", "static_context")
+
+class _ParserBucket:
+    """One built parser, its parsed expressions, and per-evaluation callbacks."""
+
+    __slots__ = (
+        "_override_names",
+        "_parsed",
+        "_resolved_override_symbols",
+        "holder",
+        "key",
+        "parser",
+        "static_context",
+    )
 
     def __init__(
         self,
@@ -2160,11 +2190,47 @@ class _ParserBucket:
         holder: _BridgeHolder,
         static_context: XPathStaticContext,
         key: tuple[object, ...],
+        override_names: tuple[str, ...],
+        override_symbols: list[str],
     ) -> None:
         self.parser = parser
         self.holder = holder
         self.static_context = static_context
         self.key = key
+        self._override_names = override_names
+        self._resolved_override_symbols = tuple(override_symbols)
+        self._parsed: OrderedDict[str, Any] = OrderedDict()
+
+    def parse(self, source: str) -> Any:
+        """Reuse a parsed token tree within this invocation-local static bucket."""
+        cached = self._parsed.get(source)
+        if cached is not None:
+            self._parsed.move_to_end(source)
+            return cached
+        root = self.parser.parse(source)
+        if not _is_reusable_parse_tree(root):
+            return root
+        self._parsed[source] = root
+        self._parsed.move_to_end(source)
+        while len(self._parsed) > 256:
+            self._parsed.popitem(last=False)
+        return root
+
+    def overrides_by_symbol(self, function_overrides: Mapping[str, Any]) -> dict[str, Any]:
+        """Reuse stable symbol resolutions while retaining fresh dynamic callbacks."""
+        names = tuple(function_overrides)
+        if names != self._override_names:
+            self._resolved_override_symbols = tuple(
+                _override_symbols(function_overrides, self.parser)
+            )
+            self._override_names = names
+        return dict(
+            zip(
+                self._resolved_override_symbols,
+                function_overrides.values(),
+                strict=True,
+            )
+        )
 
 
 def _build_parser(

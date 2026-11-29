@@ -56,6 +56,9 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   integer arithmetic comparisons avoid generic sequence atomization, and regex
   intersection with singleton character sets no longer enumerates the entire
   non-matching Unicode range.
+- Repeated XPath evaluations within a transformation reuse non-closure parsed
+  expressions and resolved function-override symbols while keeping dynamic
+  callbacks and inline-function closure state evaluation-local.
 
 ## [1.4.0] - 2026-11-08
 
