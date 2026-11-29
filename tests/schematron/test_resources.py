@@ -510,10 +510,22 @@ class FileSetPolicy:
     touching a filesystem, so a resolver that bypasses the policy is caught.
     """
 
-    def __init__(self, files: dict[str, bytes], *, deny_after: int | None = None) -> None:
+    def __init__(
+        self,
+        files: dict[str, bytes],
+        *,
+        deny_after: int | None = None,
+        source_ids: dict[str, str] | None = None,
+    ) -> None:
         self.files = {
             name if classify_resource(name).kind != "local" else str(Path(name).resolve()): content
             for name, content in files.items()
+        }
+        self.source_ids = {
+            name
+            if classify_resource(name).kind != "local"
+            else str(Path(name).resolve()): canonical
+            for name, canonical in (source_ids or {}).items()
         }
         self.deny_after = deny_after
         self.reads: list[tuple[str, str | None, str]] = []
@@ -529,7 +541,7 @@ class FileSetPolicy:
             content = self.files[key]
         except KeyError:
             raise ResourcePolicyError(f"no such resource {key!r}") from None
-        return ResourceData(key, content)
+        return ResourceData(self.source_ids.get(key, key), content)
 
     def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
         self.parsed.append(data.source_id)
@@ -1028,6 +1040,27 @@ def test_remote_include_from_a_local_schema_is_a_resource_denial(tmp_path: Path)
         resolve_resources(load_schema_source(root_path))
 
 
+def test_local_schema_can_authorize_a_remote_dependency_through_a_policy(
+    tmp_path: Path,
+) -> None:
+    root_path = tmp_path / "root.sch"
+    remote = "https://example.test/rules/child.sch"
+    policy = FileSetPolicy(
+        {
+            str(root_path): _schema(f'<s:include href="{remote}"/>').encode(),
+            remote: _pattern("remote", "").encode(),
+        }
+    )
+
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+    resolved = resolve_resources(schema, resource_policy=policy)
+
+    assert tuple(_identifier(child) for child in resolved.root.children) == ("remote",)
+    assert [read[0] for read in policy.reads] == [str(root_path.resolve()), remote]
+    assert resolved.resources[1].source_name == remote
+    assert resolved.resources[1].document_uri == remote
+
+
 def test_remote_relative_include_uses_uri_semantics_through_the_policy() -> None:
     root_url = "https://example.test/schemas/root.sch"
     child_url = "https://example.test/schemas/child.sch"
@@ -1119,6 +1152,59 @@ def test_nested_reads_pass_through_the_policy_and_are_cached_by_identity(
     assert [read[2] for read in policy.reads] == ["schema"] * 4
     assert all(read[1] is None for read in policy.reads)
     assert tuple(document.source_name for document in resolved.resources) == tuple(canonical)
+
+
+def test_policy_aliases_share_one_canonical_resource_and_charge_once(
+    tmp_path: Path,
+) -> None:
+    root_path = tmp_path / "root.sch"
+    left_path = tmp_path / "left.sch"
+    right_path = tmp_path / "right.sch"
+    canonical = "/virtual/common.sch"
+    files = {
+        str(root_path): _schema(
+            '<s:include href="left.sch"/><s:include href="right.sch"/>'
+        ).encode(),
+        str(left_path): _pattern("common", "").encode(),
+        str(right_path): _pattern("common", "").encode(),
+    }
+    source_ids = {
+        str(left_path): canonical,
+        str(right_path): canonical,
+    }
+
+    policy = FileSetPolicy(files, source_ids=source_ids)
+    schema = load_schema_source(str(root_path), resource_policy=policy)
+    resolved = resolve_resources(
+        schema,
+        resource_policy=policy,
+        limits=SchematronCompileLimits(max_resources=2),
+    )
+
+    assert [read[0] for read in policy.reads] == [
+        str(root_path.resolve()),
+        str(left_path.resolve()),
+        str(right_path.resolve()),
+    ]
+    assert len(resolved.resources) == 2
+    assert resolved.resources[1].source_name == canonical
+    left, right = resolved.root.children
+    assert left.element is right.element
+    assert left.origin == right.origin
+
+    tight_policy = FileSetPolicy(files, source_ids=source_ids)
+    tight_schema = load_schema_source(str(root_path), resource_policy=tight_policy)
+    with pytest.raises(SchematronLimitError) as over:
+        resolve_resources(
+            tight_schema,
+            resource_policy=tight_policy,
+            limits=SchematronCompileLimits(max_resources=1),
+        )
+    assert (over.value.budget, over.value.configured, over.value.observed) == (
+        "max_resources",
+        1,
+        2,
+    )
 
 
 def test_a_denying_policy_blocks_nested_reads_after_root_admission(tmp_path: Path) -> None:

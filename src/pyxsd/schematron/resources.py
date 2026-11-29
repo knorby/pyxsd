@@ -408,11 +408,16 @@ class _ClosureResolver:
     def _load(self, location: str, *, base: str, at: SourceElement) -> _LoadedResource:
         if not location:
             return self._documents[_document_identity(at.element.document)]
-        canonical = _resolve_href(location, base)
-        existing = self._documents.get(canonical)
+        requested = _resolve_href(location, base)
+        existing = self._documents.get(requested)
         if existing is not None:
             return existing
-        data = self._read(canonical, at)
+        data = self._read(requested, at)
+        identity = data.source_id
+        existing = self._documents.get(identity)
+        if existing is not None:
+            self._documents[requested] = existing
+            return existing
         if self._policy is not None:
             _check_policy_parse(data, self._policy, location=at.origin)
         index = _source_index(data, None, None, location=at.origin)
@@ -424,16 +429,17 @@ class _ClosureResolver:
             document_uri=document_uri,
             base_uri=document_uri,
         )
-        loaded = _LoadedResource(canonical, document, _wrap_element(document.root_element))
-        self._documents[canonical] = loaded
+        self._counter.consume("max_resources")
+        loaded = _LoadedResource(identity, document, _wrap_element(document.root_element))
+        self._documents[identity] = loaded
+        self._documents[requested] = loaded
         self._resources.append(document)
         return loaded
 
-    def _read(self, canonical: str, at: SourceElement) -> ResourceData:
-        self._counter.consume("max_resources")
+    def _read(self, requested: str, at: SourceElement) -> ResourceData:
         if self._policy is not None:
-            return read_resource(canonical, self._policy, purpose="schema")
-        local = require_local_reference(canonical, purpose="schema")
+            return read_resource(requested, self._policy, purpose="schema")
+        local = require_local_reference(requested, purpose="schema")
         try:
             content = Path(local).read_bytes()
         except OSError as exc:
@@ -546,12 +552,10 @@ def _resolve_href(location: str, base: str) -> str:
     """
     parts = urlsplit(base)
     if parts.scheme == "file" and not parts.netloc and not parts.query and not parts.fragment:
-        joined = urlsplit(urljoin(base, location))
+        joined_text = urljoin(base, location)
+        joined = urlsplit(joined_text)
         if joined.scheme != "file" or joined.netloc or joined.query or joined.fragment:
-            raise ResourcePolicyError(
-                f"the schema reference {location!r} is remote; "
-                "remote loading needs a remote-capable resource policy"
-            )
+            return joined_text
         return str(Path(url2pathname(joined.path)).resolve())
     return resolve_reference(location, base=base)
 
