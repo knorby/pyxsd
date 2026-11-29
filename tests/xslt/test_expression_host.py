@@ -7,6 +7,12 @@ namespaces and variables reaching compiled expressions and patterns,
 ``current()`` surviving nested predicates, XSLT effective-boolean-value and
 pattern error-masking rules, error identity at the session boundary, and
 mutable state that never crosses a session.
+
+The host also compiles a library of top-level XSLT declarations.  Keys,
+stylesheet functions, global variables and parameters, and decimal formats
+must reach hosted expressions and patterns through the processor's own
+machinery, while the synthetic library module itself never needs a resource
+policy's authorization and every real module or document still does.
 """
 
 from __future__ import annotations
@@ -22,10 +28,12 @@ from tests.xslt.support import element_children, run_workers
 
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.xdm import XdmAtomic, XdmSequence
-from pyxsd.xdm.nodes import XdmDocument, XdmNode
+from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xpath.engine import XPathEngine
+from pyxsd.xslt.compiler.packages import PackageResolver
 from pyxsd.xslt.errors import (
     IMPLEMENTATION_BUDGET_CODE,
+    UNSUPPORTED_FEATURE_CODE,
     XsltDynamicError,
     XsltError,
     XsltStaticError,
@@ -38,6 +46,9 @@ from pyxsd.xslt.expression_host import (
 )
 from pyxsd.xslt.runtime.frames import ExecutionLimits
 
+XSLT = "http://www.w3.org/1999/XSL/Transform"
+XSD = "http://www.w3.org/2001/XMLSchema"
+SCHEMATRON = "http://purl.oclc.org/dsdl/schematron"
 CATALOGUE = "urn:catalogue"
 CATALOGUE_DOCUMENT = b"""
 <list xmlns:p="urn:catalogue">
@@ -47,6 +58,49 @@ CATALOGUE_DOCUMENT = b"""
 """
 CODE_DOCUMENT = b'<list><item code="1">a</item><item code="2">b</item></list>'
 LOOKUP = "urn:lookup"
+XML = "http://www.w3.org/XML/1998/namespace"
+MATH = "urn:math"
+PRICE = "urn:price"
+PRIMARY = "urn:instance:primary"
+
+# Standalone XSLT declarations, each parsed from its own small document.
+FUNCTION = f"""<xsl:function xmlns:xsl="{XSLT}" xmlns:f="{MATH}" xmlns:xs="{XSD}"
+    name="f:double" as="xs:integer">
+  <xsl:param name="n" as="xs:integer"/>
+  <xsl:sequence select="$n * 2"/>
+</xsl:function>""".encode()
+KEY = f'<xsl:key xmlns:xsl="{XSLT}" name="code" match="item" use="@code"/>'.encode()
+#: A key whose index is built through a stylesheet function.
+KEYED_BY_FUNCTION = (
+    f'<xsl:key xmlns:xsl="{XSLT}" xmlns:f="{MATH}" name="code" match="item" use="f:double(@code)"/>'
+).encode()
+#: A prefixed key that also carries a default namespace, as a declaration
+#: inside a host-language document does.
+PRICED_KEY = (
+    f'<xsl:key xmlns="{SCHEMATRON}" xmlns:xsl="{XSLT}" xmlns:p="{PRICE}" '
+    'name="p:code" match="item" use="@code"/>'
+).encode()
+FORMAT = (
+    f'<xsl:decimal-format xmlns:xsl="{XSLT}" xmlns:p="{PRICE}" name="p:money" '
+    'decimal-separator="," grouping-separator="."/>'
+).encode()
+#: The same picture characters for the unnamed default decimal format.
+DEFAULT_FORMAT = (
+    f'<xsl:decimal-format xmlns:xsl="{XSLT}" decimal-separator="," grouping-separator="."/>'
+).encode()
+RATE = f'<xsl:variable xmlns:xsl="{XSLT}" xmlns:p="{PRICE}" name="p:rate" select="1.5"/>'.encode()
+SCALE = f'<xsl:param xmlns:xsl="{XSLT}" name="scale" select="1000"/>'.encode()
+ITEMS = f'<xsl:variable xmlns:xsl="{XSLT}" name="items" select="count(//item)"/>'.encode()
+TRIPLED = f"""<xsl:function xmlns:xsl="{XSLT}" xmlns:f="{MATH}" xmlns:xs="{XSD}"
+    name="f:triple" as="xs:integer">
+  <xsl:param name="n" as="xs:integer"/>
+  <xsl:sequence select="$n * 3"/>
+</xsl:function>""".encode()
+PACKAGE = f"""<xsl:package xmlns:xsl="{XSLT}" xmlns:f="{MATH}" xmlns:xs="{XSD}"
+    name="urn:math:package" package-version="1.0" version="3.0">
+  {TRIPLED.decode()}
+  <xsl:expose component="function" names="f:triple" visibility="public"/>
+</xsl:package>""".encode()
 
 
 def _document(xml: bytes = CODE_DOCUMENT) -> XdmDocument:
@@ -56,6 +110,24 @@ def _document(xml: bytes = CODE_DOCUMENT) -> XdmDocument:
 def _items(document: XdmDocument) -> tuple[XdmNode, XdmNode]:
     first, second = element_children(document.root_element)
     return first, second
+
+
+def _first_item(document: XdmDocument) -> XdmNode:
+    return element_children(document.root_element)[0]
+
+
+def _declaration(xml: bytes, **parse: Any) -> XdmNode:
+    """The root element of one standalone XSLT declaration."""
+    return XdmDocument.parse(xml, **parse).root_element
+
+
+def _foreign(document: XdmDocument) -> tuple[XdmNode, ...]:
+    """The top-level XSLT elements of a host-language document."""
+    return tuple(
+        child
+        for child in document.root_element.children
+        if child.kind is NodeKind.ELEMENT and child.namespace_uri == XSLT
+    )
 
 
 def _raise(error: BaseException) -> Callable[..., Any]:
@@ -68,9 +140,8 @@ def _raise(error: BaseException) -> Callable[..., Any]:
 class _MemoryPolicy:
     """A resource policy that serves fixed documents and records every read.
 
-    The host's in-memory library module arrives as a byte stream with the
-    ``schema`` purpose.  Named documents are served from *documents* with the
-    ``instance`` purpose, or refused with *error* when one is configured.
+    Named documents are served from *documents* with the purpose the engine
+    asks for, or refused with *error* when one is configured.
     """
 
     def __init__(
@@ -85,9 +156,6 @@ class _MemoryPolicy:
 
     def read(self, source: object, *, base: str | None, purpose: str) -> ResourceData:
         self.reads.append((source, base, purpose))
-        content = getattr(source, "getvalue", None)
-        if content is not None:
-            return ResourceData("<memory>", content())
         if self.error is not None:
             raise self.error
         if source not in self.documents:
@@ -243,17 +311,6 @@ def test_xslt_1_0_host_rejects_xpath_2_syntax() -> None:
 def test_compile_rejects_an_unsupported_version() -> None:
     with pytest.raises(ValueError, match=r"unsupported XSLT version '4\.0'"):
         XsltExpressionHost.compile(version="4.0")  # type: ignore[arg-type]
-
-
-def test_compile_defers_xslt_declarations_to_the_library_module() -> None:
-    declaration = _document(
-        b'<xsl:key xmlns:xsl="http://www.w3.org/1999/XSL/Transform" '
-        b'name="code" match="item" use="@code"/>'
-    ).root_element
-
-    with pytest.raises(NotImplementedError, match="declarations"):
-        XsltExpressionHost.compile((declaration,), version="3.0")
-    assert XsltExpressionHost.compile((), version="3.0").version == "3.0"
 
 
 def test_unbound_prefixes_and_undeclared_variables_are_static_errors() -> None:
@@ -494,7 +551,11 @@ def test_host_policy_governs_sessions_that_supply_none() -> None:
     result = host.session(document).evaluate(expression, context=document)
 
     assert result[0].string_value == "host"
-    assert policy.purposes() == ["schema", "instance"]
+    # The policy sees the document read.  The host's own library module is
+    # in memory and never asks for authorization.
+    assert policy.purposes() == ["instance"]
+    assert host.session(document).load_document(LOOKUP) is not None
+    assert policy.purposes() == ["instance", "instance"]
 
 
 def test_session_policy_replaces_the_host_policy() -> None:
@@ -506,7 +567,7 @@ def test_session_policy_replaces_the_host_policy() -> None:
     session = host.session(document, resource_policy=session_policy)
 
     assert session.evaluate(expression, context=document)[0].string_value == "session"
-    assert host_policy.purposes() == ["schema"]
+    assert host_policy.reads == []
     assert session_policy.purposes() == ["instance"]
 
 
@@ -578,3 +639,621 @@ def test_concurrent_sessions_of_one_host_keep_independent_state() -> None:
 
     for index, (early, late, code) in enumerate(run_workers(barrier, work)):
         assert (early, late, code) == (index % 2 == 0, index % 2 == 1, str(index % 2 + 1))
+
+
+# ---------------------------------------------------------------------------
+# Library declarations: functions, keys, globals, decimal formats
+
+
+def test_stylesheet_function_and_key() -> None:
+    host = XsltExpressionHost.compile((_declaration(FUNCTION), _declaration(KEY)), version="3.0")
+    scope = HostScope(namespaces={"f": MATH})
+    document = _document()
+    first, second = _items(document)
+    session = host.session(document)
+
+    # One function returns twice its integer argument.
+    assert session.evaluate(host.expression("f:double(21)", scope=scope), context=document) == (
+        XdmAtomic.integer(42),
+    )
+    # One key indexes item by @code, and repeated lookups return the same nodes.
+    lookup = host.expression("key('code', '2')", scope=HostScope())
+    assert session.evaluate(lookup, context=first) == (second,)
+    again = session.evaluate(lookup, context=second)
+    assert again == (second,)
+    assert again[0] is second
+    # Function dispatch and key lookup compose in an expression and in a pattern.
+    composed = host.expression("key('code', string(f:double(1)))", scope=scope)
+    assert session.evaluate(composed, context=document)[0] is second
+    pattern = host.pattern("item[key('code', @code) is current()]", scope=HostScope())
+    assert session.matches(pattern, candidate=first) is True
+    assert session.matches(pattern, candidate=second) is True
+
+
+def test_key_cache_is_per_document_and_session() -> None:
+    host = XsltExpressionHost.compile((_declaration(KEY),), version="3.0")
+    lookup = host.expression("key('code', '1')", scope=HostScope())
+    labelled = host.expression("key('code', '1')/string()", scope=HostScope())
+    first_document = _document(b'<list><item code="1">first</item></list>')
+    second_document = _document(b'<list><item code="1">second</item></list>')
+    first_item = _first_item(first_document)
+    second_item = _first_item(second_document)
+    first_session = host.session(first_document)
+    second_session = host.session(second_document)
+
+    # The same key name and value answer with each document's own nodes.
+    assert first_session.evaluate(labelled, context=first_document) == (XdmAtomic.string("first"),)
+    assert second_session.evaluate(labelled, context=second_document) == (
+        XdmAtomic.string("second"),
+    )
+    assert first_session.evaluate(lookup, context=first_document) == (first_item,)
+    assert second_session.evaluate(lookup, context=second_document) == (second_item,)
+
+    # Two sessions over one document build two indexes.  The first session's
+    # index does not reach the second before it evaluates, and is not the
+    # object the second one builds.
+    early = host.session(first_document)
+    late = host.session(first_document)
+    assert early.evaluate(lookup, context=first_document) == (first_item,)
+    assert late._invocation.key_indexes == {}
+    assert late.evaluate(lookup, context=first_document) == (first_item,)
+    early_indexes = early._invocation.key_indexes
+    late_indexes = late._invocation.key_indexes
+    assert early_indexes is not late_indexes
+    assert early_indexes.keys() == late_indexes.keys()
+    assert len(early_indexes) == 1
+    (address,) = early_indexes
+    assert early_indexes[address] is not late_indexes[address]
+
+
+def test_decimal_format_and_global_declaration() -> None:
+    host = XsltExpressionHost.compile(
+        (_declaration(FORMAT), _declaration(RATE), _declaration(SCALE)), version="3.0"
+    )
+    scope = HostScope(namespaces={"p": PRICE})
+    document = _document()
+    session = host.session(document)
+
+    # An expression observes the compiled decimal format and the global values.
+    named = host.expression("format-number($p:rate * $scale, '#.##0,00', 'p:money')", scope=scope)
+    assert session.evaluate(named, context=document) == (XdmAtomic.string("1.500,00"),)
+    # The same values under the default decimal format use its separators, so
+    # the picture alone does not explain the named result.
+    plain = host.expression("format-number($p:rate * $scale, '#,##0.00')", scope=scope)
+    assert session.evaluate(plain, context=document) == (XdmAtomic.string("1,500.00"),)
+    # A host compiled without the declarations does not know the global.
+    bare = XsltExpressionHost.compile(version="3.0")
+    with pytest.raises(XsltStaticError, match=r"XPST0008"):
+        bare.expression("$p:rate", scope=scope)
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0", "3.0"])
+def test_declarations_serve_every_language_profile(version: str) -> None:
+    declarations = tuple(_declaration(source) for source in (KEY, DEFAULT_FORMAT, RATE, SCALE))
+    host = XsltExpressionHost.compile(declarations, version=version)  # type: ignore[arg-type]
+    scope = HostScope(namespaces={"p": PRICE})
+    document = _document()
+    session = host.session(document)
+
+    assert session.evaluate(host.expression("key('code', '1')", scope=scope), context=document) == (
+        _first_item(document),
+    )
+    # XSLT 1.0 names no decimal format, so the default one is observed here.
+    money = host.expression("format-number($p:rate * $scale, '#.##0,00')", scope=scope)
+    assert session.evaluate(money, context=document) == (XdmAtomic.string("1.500,00"),)
+
+
+def test_declarations_follow_the_selected_language_profile() -> None:
+    # xsl:function does not exist in XSLT 1.0; a native 1.0 host rejects it.
+    with pytest.raises(XsltStaticError, match=r"XTSE0010.*xsl:function"):
+        XsltExpressionHost.compile((_declaration(FUNCTION),), version="1.0")
+    # Nor does use-when, on a declaration the profile otherwise accepts.
+    conditional = _declaration(
+        f'<xsl:variable xmlns:xsl="{XSLT}" name="v" use-when="true()"/>'.encode()
+    )
+    with pytest.raises(XsltStaticError, match=r"XTSE0090.*use-when"):
+        XsltExpressionHost.compile((conditional,), version="1.0")
+    assert XsltExpressionHost.compile((_declaration(KEY),), version="1.0").version == "1.0"
+
+
+def test_global_values_belong_to_each_session() -> None:
+    host = XsltExpressionHost.compile((_declaration(ITEMS),), version="3.0")
+    expression = host.expression("$items", scope=HostScope())
+    single = _document(b'<list><item code="1"/></list>')
+    double = _document()
+
+    # A global evaluates against the primary document of its own session.
+    assert host.session(single).evaluate(expression, context=single) == (XdmAtomic.integer(1),)
+    assert host.session(double).evaluate(expression, context=double) == (XdmAtomic.integer(2),)
+
+
+def test_library_globals_bind_in_expressions_and_patterns() -> None:
+    wanted = _declaration(
+        f'<xsl:variable xmlns:xsl="{XSLT}" xmlns:p="{PRICE}" name="p:wanted" '
+        "select=\"'2'\"/>".encode()
+    )
+    host = XsltExpressionHost.compile((wanted,), version="3.0")
+    document = _document()
+    first, second = _items(document)
+    session = host.session(document)
+
+    # A scope spells a global with any prefix bound to its namespace.
+    other_prefix = HostScope(namespaces={"price": PRICE})
+    expression = host.expression("$price:wanted", scope=other_prefix)
+    assert session.evaluate(expression, context=document) == (XdmAtomic.string("2"),)
+
+    # A pattern that references the global is bound by the invocation, so the
+    # unsupplied-variable guard does not fire and the pattern matches.
+    pattern = host.pattern("item[@code = $p:wanted]", scope=HostScope(namespaces={"p": PRICE}))
+    assert session.matches(pattern, candidate=first) is False
+    assert session.matches(pattern, candidate=second) is True
+
+
+def test_an_unsupplied_scope_variable_stays_unbound_beside_a_global() -> None:
+    host = XsltExpressionHost.compile((_declaration(RATE),), version="3.0")
+    pattern = host.pattern("item[@code = $wanted]", scope=HostScope(variable_names={"wanted"}))
+    document = _document()
+
+    # ``wanted`` is a scope variable, not the library's global: no supplied
+    # value is an error rather than a masked non-match.
+    with pytest.raises(XsltDynamicError, match=r"\[XPST0008\].*'wanted'"):
+        host.session(document).matches(pattern, candidate=_first_item(document))
+
+
+def test_a_supplied_scope_variable_shadows_a_library_global() -> None:
+    failing = _declaration(
+        f'<xsl:variable xmlns:xsl="{XSLT}" name="wanted" select="1 div 0"/>'.encode()
+    )
+    host = XsltExpressionHost.compile((failing,), version="3.0")
+    scope = HostScope(variable_names={"wanted"})
+    expression = host.expression("$wanted", scope=scope)
+    pattern = host.pattern("item[@code = $wanted]", scope=scope)
+    document = _document()
+    first, second = _items(document)
+    session = host.session(document)
+    supplied = {"wanted": (XdmAtomic.string("2"),)}
+
+    assert session.evaluate(expression, context=document, variables=supplied) == supplied["wanted"]
+    assert session.matches(pattern, candidate=first, variables=supplied) is False
+    assert session.matches(pattern, candidate=second, variables=supplied) is True
+    # The shadowed global was never evaluated; its initializer divides by zero.
+    assert session._invocation.globals == {}
+
+    # Without a supplied value the name is the global's own, and it evaluates:
+    # its failing initializer is the error, not an unbound variable.
+    with pytest.raises(XsltDynamicError, match=r"\[FOAR0001\]"):
+        session.evaluate(expression, context=document)
+    with pytest.raises(XsltDynamicError, match=r"\[FOAR0001\]"):
+        session.matches(pattern, candidate=first)
+
+
+def test_a_required_global_parameter_fails_only_when_referenced() -> None:
+    required = _declaration(f'<xsl:param xmlns:xsl="{XSLT}" name="scale" required="yes"/>'.encode())
+    host = XsltExpressionHost.compile((required,), version="3.0")
+    document = _document()
+    session = host.session(document)
+
+    assert session.evaluate(host.expression("1 + 1", scope=HostScope()), context=document) == (
+        XdmAtomic.integer(2),
+    )
+    # No host API supplies stylesheet parameters, so the default applies.
+    with pytest.raises(XsltDynamicError, match=r"XTDE0050"):
+        session.evaluate(host.expression("$scale", scope=HostScope()), context=document)
+
+
+def test_the_library_keeps_the_declarations_namespaces() -> None:
+    host = XsltExpressionHost.compile((_declaration(PRICED_KEY),), version="3.0")
+    document = _document()
+    first, second = _items(document)
+    session = host.session(document)
+
+    # p is bound on the declaration.  A hosted expression that spells the key
+    # with that prefix resolves it exactly as the declaration does.
+    lookup = host.expression("key('p:code', '2')", scope=HostScope(namespaces={"p": PRICE}))
+    found = session.evaluate(lookup, context=first)
+    assert found == (second,)
+    assert found[0] is second
+    # The library root binds the declarations' prefixes and nothing else: its
+    # own, and no default namespace.
+    assert dict(host._stylesheet.package.namespaces) == {"xml": XML, "xsl": XSLT, "p": PRICE}
+
+
+def test_constructed_content_in_a_declaration_keeps_its_prefixes() -> None:
+    content = _declaration(
+        f'<xsl:variable xmlns:xsl="{XSLT}" name="sample">'
+        f'<p:item xmlns:p="{PRICE}" p:code="1"/></xsl:variable>'.encode()
+    )
+    host = XsltExpressionHost.compile((content,), version="3.0")
+    document = _document()
+    expression = host.expression("name($sample/*), name($sample/*/@*)", scope=HostScope())
+
+    # The declaration's literal content is built with the lexical prefixes its
+    # elements and attributes were written with.
+    assert host.session(document).evaluate(expression, context=document) == (
+        XdmAtomic.string("p:item"),
+        XdmAtomic.string("p:code"),
+    )
+
+
+def test_compile_rejects_declarations_the_library_cannot_use() -> None:
+    document = _document()
+    source = "http://example.org/rules.sch"
+    template = _declaration(
+        f'<xsl:template xmlns:xsl="{XSLT}" match="/"><out/></xsl:template>'.encode(),
+        document_uri=source,
+    )
+
+    # A template would compile, but nothing could ever run it: an explicit
+    # unsupported feature carrying the declaration's own document and location.
+    with pytest.raises(XsltStaticError) as caught:
+        XsltExpressionHost.compile((template,), version="3.0")
+
+    assert caught.value.code == UNSUPPORTED_FEATURE_CODE
+    assert caught.value.uri == source
+    assert caught.value.location is not None
+    assert caught.value.location.path[-1].name == f"{{{XSLT}}}template"
+    assert "xsl:template" in str(caught.value)
+
+    # Elements outside the XSLT namespace, and nodes that are not elements,
+    # are not declarations at all: an XSLT-namespaced attribute is not one
+    # whatever its local name.
+    foreign = _declaration(f'<pattern xmlns="{SCHEMATRON}" id="p"/>'.encode())
+    version = _declaration(f'<xsl:template xmlns:xsl="{XSLT}" xsl:key="1"/>'.encode())
+    not_declarations = (
+        (foreign,),
+        (document,),
+        (template.attribute("match"),),
+        (version.attribute(f"{{{XSLT}}}key"),),
+        ("<xsl:key/>",),
+    )
+    for declarations in not_declarations:
+        with pytest.raises(TypeError, match="declaration"):
+            XsltExpressionHost.compile(declarations, version="3.0")  # type: ignore[arg-type]
+    assert XsltExpressionHost.compile((), version="3.0").version == "3.0"
+
+
+def test_the_library_module_is_never_read_through_the_policy() -> None:
+    policy = _MemoryPolicy(error=AssertionError("the synthetic library reached the policy"))
+    hosts = (
+        XsltExpressionHost.compile(version="3.0", resource_policy=policy),
+        XsltExpressionHost.compile(
+            (_declaration(KEY), _declaration(FUNCTION)),
+            version="3.0",
+            resource_policy=policy,
+        ),
+    )
+
+    for host in hosts:
+        document = _document()
+        result = host.session(document).evaluate(
+            host.expression("1 + 1", scope=HostScope()), context=document
+        )
+        assert result == (XdmAtomic.integer(2),)
+    document = _document()
+    result = (
+        hosts[1]
+        .session(document)
+        .evaluate(hosts[1].expression("key('code', '2')", scope=HostScope()), context=document)
+    )
+    assert result == _items(document)[1:]
+    assert policy.reads == []
+
+
+def test_included_modules_are_read_through_the_policy() -> None:
+    module = (
+        f'<xsl:transform xmlns:xsl="{XSLT}" xmlns:f="{MATH}" xmlns:xs="{XSD}" version="3.0">'
+        f"{TRIPLED.decode()}</xsl:transform>"
+    ).encode()
+    included = _declaration(
+        f'<xsl:include xmlns:xsl="{XSLT}" href="triple.xsl"/>'.encode(),
+        base_uri="http://example.org/library/main.xsl",
+    )
+    target = "http://example.org/library/triple.xsl"
+    read = (target, None, "schema")
+
+    # The include is a real module: the policy authorizes it.
+    policy = _MemoryPolicy({target: module})
+    host = XsltExpressionHost.compile((included,), version="3.0", resource_policy=policy)
+    document = _document()
+    expression = host.expression("f:triple(5)", scope=HostScope(namespaces={"f": MATH}))
+    assert host.session(document).evaluate(expression, context=document) == (XdmAtomic.integer(15),)
+    assert policy.reads == [read]
+
+    # A denied include fails the compilation and keeps the policy error.
+    denied = _MemoryPolicy()
+    with pytest.raises(XsltStaticError, match=r"XTSE0165") as caught:
+        XsltExpressionHost.compile((included,), version="3.0", resource_policy=denied)
+
+    assert isinstance(caught.value.cause, ResourcePolicyError)
+    assert denied.reads == [read]
+
+
+def test_declarations_from_several_documents_compose_one_library() -> None:
+    # Each include is the root element of its own document, so both carry the
+    # same node identifier where they come from.
+    library = "http://example.org/library/"
+    body = f'<xsl:transform xmlns:xsl="{XSLT}" xmlns:f="{MATH}" xmlns:xs="{XSD}" version="3.0">'
+    modules = {
+        library + "a.xsl": f"{body}<xsl:function name='f:a' as='xs:integer'>"
+        "<xsl:sequence select='1'/></xsl:function></xsl:transform>",
+        library + "b.xsl": f"{body}<xsl:function name='f:b' as='xs:integer'>"
+        "<xsl:sequence select='2'/></xsl:function></xsl:transform>",
+    }
+    includes = tuple(
+        _declaration(
+            f'<xsl:include xmlns:xsl="{XSLT}" href="{name}"/>'.encode(),
+            document_uri=library + main,
+            base_uri=library + main,
+        )
+        for name, main in (("a.xsl", "main-a.xsl"), ("b.xsl", "main-b.xsl"))
+    )
+    assert {declaration.node_id for declaration in includes} == {1}
+    policy = _MemoryPolicy({uri: source.encode() for uri, source in modules.items()})
+    host = XsltExpressionHost.compile(includes, version="3.0", resource_policy=policy)
+    document = _document()
+    both = host.expression("f:a() + f:b()", scope=HostScope(namespaces={"f": MATH}))
+
+    # Both includes resolve to their own module, so both functions are usable.
+    assert host.session(document).evaluate(both, context=document) == (XdmAtomic.integer(3),)
+    assert sorted(str(read[0]) for read in policy.reads) == sorted(modules)
+
+
+def test_used_packages_supply_declarations_in_xslt_3() -> None:
+    use = _declaration(f'<xsl:use-package xmlns:xsl="{XSLT}" name="urn:math:package"/>'.encode())
+    host = XsltExpressionHost.compile(
+        (use,), version="3.0", resolver=PackageResolver.from_sources(PACKAGE)
+    )
+    document = _document()
+
+    result = host.session(document).evaluate(
+        host.expression("f:triple(5)", scope=HostScope(namespaces={"f": MATH})), context=document
+    )
+
+    assert result == (XdmAtomic.integer(15),)
+    # xsl:use-package is XSLT 3.0; the native 2.0 profile rejects it.
+    with pytest.raises(XsltStaticError, match=r"XTSE0010"):
+        XsltExpressionHost.compile(
+            (use,), version="2.0", resolver=PackageResolver.from_sources(PACKAGE)
+        )
+
+
+def test_declarations_keep_their_source_and_base_uri() -> None:
+    schema = (
+        f'<schema xmlns="{SCHEMATRON}" xmlns:xsl="{XSLT}" xmlns:q="{MATH}" queryBinding="xslt3">'
+        f"<title>Rules</title>"
+        f'<xsl:function name="q:base" as="xs:string" xmlns:xs="{XSD}">'
+        '<xsl:sequence select="static-base-uri()"/></xsl:function>'
+        '<xsl:variable name="limit" select="$missing"/></schema>'
+    ).encode()
+    document = XdmDocument.parse(
+        schema,
+        source_name="rules.sch",
+        document_uri="http://example.org/rules.sch",
+        base_uri="http://example.org/rules.sch",
+    )
+    function, variable = _foreign(document)
+
+    # A declaration sees the base URI of the document it came from, not the
+    # host's, and its prefix bindings travel with it.
+    host = XsltExpressionHost.compile(
+        (function,), version="3.0", base_uri="http://example.org/elsewhere/"
+    )
+    instance = _document()
+    base = host.expression("q:base()", scope=HostScope(namespaces={"q": MATH}))
+    expected = XdmAtomic.string("http://example.org/rules.sch")
+    assert host.session(instance).evaluate(base, context=instance) == (expected,)
+
+    # A static error inside a declaration names the original document and the
+    # path to the offending element.
+    with pytest.raises(XsltStaticError, match=r"XPST0008") as caught:
+        XsltExpressionHost.compile((variable,), version="3.0")
+
+    error = caught.value
+    assert error.uri == "rules.sch"
+    assert error.location is not None
+    assert error.location.source == "rules.sch"
+    assert [step.name for step in error.location.path] == [
+        f"{{{SCHEMATRON}}}schema",
+        f"{{{XSLT}}}variable",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Session documents: registration, loading, authorization
+
+
+def test_primary_document_is_registered_under_its_document_uri() -> None:
+    policy = _MemoryPolicy({PRIMARY: b'<list><item code="1">reloaded</item></list>'})
+    host = XsltExpressionHost.compile(version="3.0", resource_policy=policy)
+    primary = XdmDocument.parse(
+        b'<list><item code="1">supplied</item></list>', document_uri=PRIMARY, base_uri=PRIMARY
+    )
+    session = host.session(primary, limits=ExecutionLimits(max_documents=1))
+    expression = host.expression("doc(document-uri(/))", scope=HostScope())
+
+    # doc() of the primary document's own URI is the supplied document.  It is
+    # not re-read through the policy or charged to the document budget.
+    found = session.evaluate(expression, context=primary)
+    assert found == (primary,)
+    assert found[0] is primary
+    text = host.expression("doc(document-uri(/))//item/string()", scope=HostScope())
+    assert session.evaluate(text, context=primary) == (XdmAtomic.string("supplied"),)
+    assert session.load_document(PRIMARY) is primary
+    assert policy.reads == []
+    assert session._invocation.budget.documents == 0
+    # A pattern's doc() finds the registered document too.
+    pattern = host.pattern(f"doc('{PRIMARY}')//item", scope=HostScope())
+    assert session.matches(pattern, candidate=_first_item(primary)) is True
+    assert session.matches(pattern, candidate=primary.root_element) is False
+
+    # A document without a document URI registers nothing.
+    anonymous = _document()
+    bare = host.session(anonymous)
+    assert bare._invocation.documents == {}
+    assert bare.evaluate(expression, context=anonymous) == ()
+
+
+def test_load_document_registers_and_reuses_document(tmp_path: Any) -> None:
+    target = tmp_path / "lookup.xml"
+    target.write_text("<lookup>found</lookup>", encoding="utf-8")
+    other = tmp_path / "other.xml"
+    other.write_text("<other/>", encoding="utf-8")
+    uri = target.as_uri()
+    host = XsltExpressionHost.compile(version="3.0")
+    document = _document()
+    session = host.session(document, limits=ExecutionLimits(max_documents=1))
+
+    first = session.load_document(uri)
+    second = session.load_document(uri)
+
+    # One local URI is loaded once; the session then returns the same document.
+    assert first is second
+    assert first is not document
+    assert first.root_element.string_value == "found"
+    assert session._invocation.documents == {uri: first}
+    loaded = host.expression(f"doc('{uri}')", scope=HostScope())
+    assert session.evaluate(loaded, context=document) == (first,)
+    # The single load is this session's one document.
+    with pytest.raises(XsltDynamicError) as caught:
+        session.load_document(other.as_uri())
+    assert caught.value.code == IMPLEMENTATION_BUDGET_CODE
+
+    # Another session starts with an empty registry.
+    fresh = host.session(document)
+    again = fresh.load_document(uri)
+    assert again is not first
+    assert again.root_element.string_value == "found"
+    assert fresh._invocation.documents == {uri: again}
+    with pytest.raises(TypeError, match="document URI must be a string"):
+        fresh.load_document(42)  # type: ignore[arg-type]
+
+
+def test_load_document_resolves_relative_references() -> None:
+    base = "file:///library/base/"
+    other = "file:///library/other/"
+    policy = _MemoryPolicy(
+        {LOOKUP: b"<lookup/>", base + "data.xml": b"<data/>", other + "data.xml": b"<other/>"}
+    )
+    based = XsltExpressionHost.compile(version="3.0", base_uri=base, resource_policy=policy)
+    document = _document()
+    session = based.session(document)
+
+    # A relative reference resolves against the given base, else the host's.
+    assert session.load_document("data.xml") is session.load_document(base + "data.xml")
+    overridden = session.load_document("data.xml", base_uri=other)
+    assert overridden.root_element.name == "other"
+    assert overridden is session.load_document(other + "data.xml")
+    assert session.load_document(LOOKUP).root_element.name == "lookup"
+    sources = sorted(str(read[0]) for read in policy.reads)
+    assert sources == sorted([base + "data.xml", other + "data.xml", LOOKUP])
+
+    # With no base to resolve against, a relative reference is an XSLT error.
+    rootless = XsltExpressionHost.compile(version="3.0", resource_policy=policy)
+    with pytest.raises(XsltDynamicError, match=r"\[XTDE1162\].*'data\.xml'"):
+        rootless.session(document).load_document("data.xml")
+
+
+def test_remote_document_requires_authorization(tmp_path: Any) -> None:
+    target = tmp_path / "local.xml"
+    target.write_text("<local/>", encoding="utf-8")
+    uri = target.as_uri()
+    read = (uri, None, "instance")
+    denying = _MemoryPolicy()
+    host = XsltExpressionHost.compile(version="3.0")
+    document = _document()
+
+    # The file exists, but the session's policy decides every read: its own
+    # error is what the caller sees and the local-file default never runs.
+    session = host.session(document, resource_policy=denying)
+    with pytest.raises(ResourcePolicyError, match="not an available document"):
+        session.load_document(uri)
+    local = host.expression(f"doc('{uri}')", scope=HostScope())
+    with pytest.raises(ResourcePolicyError, match="not an available document"):
+        session.evaluate(local, context=document)
+    assert denying.reads == [read, read]
+    assert session._invocation.documents == {}
+
+    # Without a policy a remote URI is unavailable and nothing is fetched.
+    with pytest.raises(XsltDynamicError, match=r"\[FODC0002\]"):
+        host.session(document).load_document("https://example.org/remote.xml")
+
+
+def test_budget_alarm_escapes_pattern_error_masking() -> None:
+    declarations = (_declaration(FUNCTION), _declaration(KEYED_BY_FUNCTION))
+    host = XsltExpressionHost.compile(declarations, version="3.0")
+    pattern = host.pattern("item[key('code', @code * 2)]", scope=HostScope())
+    document = _document()
+    first, second = _items(document)
+
+    # Unbounded, the key index is built through the stylesheet function and
+    # the pattern matches every item.
+    session = host.session(document)
+    assert session.matches(pattern, candidate=first) is True
+    assert session.matches(pattern, candidate=second) is True
+
+    # A budget the index build exhausts stops the evaluation inside the
+    # pattern.  The alarm escapes the error masking instead of a non-match.
+    tight = host.session(document, limits=ExecutionLimits(max_steps=2))
+    with pytest.raises(XsltDynamicError) as caught:
+        tight.matches(pattern, candidate=first)
+
+    assert caught.value.code == IMPLEMENTATION_BUDGET_CODE
+
+
+@pytest.mark.parametrize(
+    ("version", "kept"),
+    [("2.0", ("recent",)), ("3.0", ("recent", "latest"))],
+)
+def test_conditional_declarations_see_the_hosts_version(
+    version: str, kept: tuple[str, ...]
+) -> None:
+    # A declaration is linked under the library root, so its use-when is
+    # evaluated against the host's version as it would be in a stylesheet.
+    values = {"recent": 1, "latest": 2}
+    conditions = {
+        # format-integer arrives with XSLT 2.0 and contains-token with 3.0.
+        "recent": "function-available('format-integer')",
+        "latest": "function-available('contains-token')",
+    }
+    declarations = tuple(
+        _declaration(
+            f'<xsl:variable xmlns:xsl="{XSLT}" name="{name}" select="{values[name]}" '
+            f'use-when="{conditions[name]}"/>'.encode()
+        )
+        for name in values
+    )
+    host = XsltExpressionHost.compile(declarations, version=version)  # type: ignore[arg-type]
+    document = _document()
+    session = host.session(document)
+
+    for name, value in values.items():
+        if name in kept:
+            expression = host.expression(f"${name}", scope=HostScope())
+            assert session.evaluate(expression, context=document) == (XdmAtomic.integer(value),)
+        else:
+            with pytest.raises(XsltStaticError, match=r"XPST0008"):
+                host.expression(f"${name}", scope=HostScope())
+
+
+def test_concurrent_sessions_keep_separate_keys_and_globals() -> None:
+    host = XsltExpressionHost.compile((_declaration(KEY), _declaration(ITEMS)), version="3.0")
+    expression = host.expression("key('code', '1')/string(), $items", scope=HostScope())
+    documents = tuple(
+        XdmDocument.parse(f'<list><item code="1">item{index}</item></list>'.encode())
+        for index in range(2)
+    )
+    barrier = Barrier(4, timeout=60)
+
+    def work(index: int) -> tuple[XdmSequence, XdmSequence]:
+        # Two workers share each document; every worker has its own session.
+        document = documents[index % 2]
+        session = host.session(document)
+        early = session.evaluate(expression, context=document)
+        barrier.wait()
+        late = session.evaluate(expression, context=document)
+        barrier.wait()
+        return early, late
+
+    for index, (early, late) in enumerate(run_workers(barrier, work)):
+        expected = (XdmAtomic.string(f"item{index % 2}"), XdmAtomic.integer(1))
+        assert early == late == expected
