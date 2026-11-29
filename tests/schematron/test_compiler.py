@@ -17,8 +17,8 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from pyxsd.namespaces import NamespaceContext
-from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
+from pyxsd.resource_policy import ResourceData, ResourcePolicy, ResourcePolicyError
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import SchematronCompileError, SchematronLimitError
 from pyxsd.schematron.expand import expand_abstract
@@ -372,33 +372,47 @@ def test_unsupported_top_level_xsl_declaration_reports_its_origin() -> None:
 
 
 class _ModulePolicy:
-    """Serve local files, refusing any read whose source contains *denied*."""
+    """Serve local files, refusing a read that is denied or over the byte budget."""
 
-    def __init__(self, *denied: str) -> None:
+    def __init__(self, *denied: str, max_bytes: int | None = None) -> None:
         self.denied = denied
+        self.max_bytes = max_bytes
         self.reads: list[tuple[str, str | None, str]] = []
+        self.parses: list[str] = []
 
     def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
         self.reads.append((source, base, purpose))
         if any(token in source for token in self.denied):
             raise ResourcePolicyError(f"{source} is not an authorized module")
-        return ResourceData(source, Path(source).read_bytes())
+        content = Path(source).read_bytes()
+        if self.max_bytes is not None and len(content) > self.max_bytes:
+            raise ResourcePolicyError(f"{source} exceeds max_bytes={self.max_bytes}")
+        return ResourceData(source, content)
 
     def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
-        return ET.fromstring(data.content)
+        self.parses.append(data.source_id)
+        return parse_with_namespaces(io.BytesIO(data.content), context)
 
 
-def _module_schema(directory: Path, declaration: str) -> SourceSchema:
+def _module_schema(
+    directory: Path,
+    declaration: str,
+    *,
+    attrs: str = "",
+    resource_policy: ResourcePolicy | None = None,
+) -> SourceSchema:
     path = directory / "root.sch"
     path.write_text(
         _document(
             f"{declaration}"
             "<s:pattern id='p'><s:rule context='/'><s:assert test='true()'>ok</s:assert>"
-            "</s:rule></s:pattern>"
+            "</s:rule></s:pattern>",
+            attrs=attrs,
         ),
         encoding="utf-8",
     )
-    return expand_abstract(resolve_resources(load_schema_source(path)))
+    loaded = load_schema_source(path, resource_policy=resource_policy)
+    return expand_abstract(resolve_resources(loaded))
 
 
 def test_a_denied_imported_module_keeps_the_resource_policy_error(tmp_path: Path) -> None:
@@ -447,6 +461,49 @@ def test_an_unusable_module_reference_stays_a_compile_error(
     assert isinstance(caught.value.__cause__, XsltStaticError)
     # No module read was ever attempted, so no policy was consulted.
     assert policy.reads == []
+
+
+def test_an_imported_schema_uses_the_host_policy_parser(tmp_path: Path) -> None:
+    """An imported schema keeps the parser the root document was parsed with."""
+    padding = "padding " * 40
+    (tmp_path / "types.xsd").write_text(
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:types">'
+        f"<xs:annotation><xs:documentation>{padding}</xs:documentation></xs:annotation>"
+        '<xs:element name="amount" type="xs:decimal"/>'
+        "</xs:schema>",
+        encoding="utf-8",
+    )
+    (tmp_path / "lib.xsl").write_text(
+        f'<xsl:stylesheet xmlns:xsl="{XSL_NS}" version="2.0">'
+        '<xsl:import-schema namespace="urn:types" schema-location="types.xsd"/>'
+        "</xsl:stylesheet>",
+        encoding="utf-8",
+    )
+    policy = _ModulePolicy()
+    source = _module_schema(
+        tmp_path,
+        '<xsl:include href="lib.xsl"/>',
+        attrs='queryBinding="xslt2"',
+        resource_policy=policy,
+    )
+
+    compiled = compile_expanded(source, resource_policy=policy)
+
+    assert compiled.xslt_version == "2.0"
+    # The root and the imported schema both reach the policy's parser; the
+    # schema is not silently reparsed by the default parser.
+    assert policy.parses == [str(tmp_path / "root.sch"), str(tmp_path / "types.xsd")]
+    assert [purpose for _, _, purpose in policy.reads] == ["schema"] * 3
+
+    # Authorization and the byte budget still decide the imported schema's read.
+    with pytest.raises(ResourcePolicyError, match="not an authorized module"):
+        compile_expanded(source, resource_policy=_ModulePolicy("types.xsd"))
+
+    xsd_size = (tmp_path / "types.xsd").stat().st_size
+    assert (tmp_path / "root.sch").stat().st_size < xsd_size
+    assert (tmp_path / "lib.xsl").stat().st_size < xsd_size
+    with pytest.raises(ResourcePolicyError, match="max_bytes"):
+        compile_expanded(source, resource_policy=_ModulePolicy(max_bytes=xsd_size - 1))
 
 
 def test_xpath_binding_is_rejected_before_xslt_declaration_handling() -> None:

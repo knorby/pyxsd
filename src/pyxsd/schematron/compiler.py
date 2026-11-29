@@ -28,9 +28,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import NoReturn, cast
+from xml.etree import ElementTree as ET
 
 from elementpath.helpers import is_ncname
 
+from pyxsd.namespaces import NamespaceContext
 from pyxsd.resource_policy import (
     ResourceData,
     ResourcePolicy,
@@ -963,8 +965,8 @@ class _HostPolicy:
     no policy could authorize, such as an empty ``href`` or a relative one with
     no base URI. Recording the exceptions the wrapped policy raised lets the
     compiler return exactly those as resource denials and keep every other
-    module failure a schema compile error. The loader uses only ``read``; the
-    compiler presents the recorder as the policy it wraps.
+    module failure a schema compile error. The compiler presents the recorder
+    as the policy it wraps, so reading and parsing stay the wrapped policy's.
     """
 
     __slots__ = ("_policy", "refused")
@@ -980,6 +982,17 @@ class _HostPolicy:
         except ResourcePolicyError as error:
             self.refused.append(error)
             raise
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        """Parse admitted bytes with the wrapped policy's trusted parser.
+
+        The host library hands an ``xsl:import-schema`` document to this
+        method when the policy has one. Delegating keeps the parser posture,
+        including its depth and element limits, that already governed the root
+        schema; a policy without a parser never reaches this wrapper, because
+        the root document was parsed through it first.
+        """
+        return self._policy.parse(data, context)
 
 
 def _refusal(policy: _HostPolicy | None, error: BaseException | None) -> ResourcePolicyError | None:
