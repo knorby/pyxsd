@@ -119,7 +119,8 @@ class HostScope:
 
     The host library's global variables and stylesheet functions are visible
     without being declared here. A name in ``variable_names`` that is also a
-    library global shadows it inside the scope.
+    library global shadows it inside the scope; without a supplied value that
+    name is an unbound-variable error, never the global's value.
     """
 
     namespaces: Mapping[str, str] = field(default_factory=dict)
@@ -141,12 +142,14 @@ class HostedExpression:
 
     The handle is immutable and shareable, and is meaningful only to a session
     of the host that compiled it. Two handles never compare equal: identity is
-    their only equality.
+    their only equality. ``locals`` holds the expanded names the scope
+    declared, so a session never substitutes a library global for one of them.
     """
 
     source: str
     compiled: CompiledExpression
     host: XsltExpressionHost
+    locals: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.source!r})"
@@ -159,11 +162,14 @@ class HostedPattern:
     The handle is immutable and shareable like :class:`HostedExpression`, and
     is valid only with a session of its own host. Its compiled pattern holds
     no evaluation state; each session keeps its own matcher for it.
+    ``locals`` holds the expanded names the scope declared, so a session never
+    exempts one of them as a library global.
     """
 
     source: str
     compiled: CompiledPattern
     host: XsltExpressionHost
+    locals: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.source!r})"
@@ -214,9 +220,10 @@ class XsltExpressionHost:
         under 1.0, for instance) fails as it fails in a stylesheet.
 
         The library root also binds every prefix the declarations had in
-        scope. The processor resolves a ``key()`` name against the root's
-        bindings, so a hosted expression spells a prefixed key name with a
-        prefix the declarations bind to that namespace.
+        scope. A hosted expression's ``key()`` name is expanded with that
+        expression's own scope namespaces, so a scope binding selects the
+        declaration whose prefix maps to that namespace even when several
+        declarations reuse one prefix for different namespaces.
 
         Any other element is rejected rather than ignored. One in the XSLT
         namespace raises :class:`~pyxsd.xslt.errors.XsltStaticError` with
@@ -257,15 +264,18 @@ class XsltExpressionHost:
         An empty or invalid expression, an unbound namespace prefix, or a
         reference to a variable outside ``scope.variable_names`` and the
         library's globals raises :class:`~pyxsd.xslt.errors.XsltStaticError`.
+        A scope variable shadows the library global of the same name.
         """
-        return HostedExpression(source, compile_xpath(source, self._static_context(scope)), self)
+        static = self._static_context(scope)
+        return HostedExpression(source, compile_xpath(source, static), self, _scope_locals(scope))
 
     def pattern(self, source: str, *, scope: HostScope) -> HostedPattern:
         """Compile the XSLT pattern *source* in *scope*.
 
         A static failure is reported as :meth:`expression` reports one.
         """
-        return HostedPattern(source, compile_pattern(source, self._static_context(scope)), self)
+        static = self._static_context(scope)
+        return HostedPattern(source, compile_pattern(source, static), self, _scope_locals(scope))
 
     def session(
         self,
@@ -370,9 +380,11 @@ class _Library:
     def _root(self, version: str, declarations: Sequence[XdmNode]) -> XdmNode:
         """The library root, declaring every prefix the declarations had in scope.
 
-        The processor resolves a ``key()`` name against the root's namespace
-        bindings, so the root must offer the prefixes the declarations use. A
-        default namespace is left out: it never reaches an XPath expression.
+        A hosted expression resolves a ``key()`` name with its own scope
+        namespaces, so conflicting declaration prefixes stay distinguishable.
+        The root still records the declarations' prefixes as the library's
+        static bindings, which a context without a static namespace map uses.
+        A default namespace is left out: it never reaches an XPath expression.
         """
         namespaces: dict[str, str] = {"xsl": XSLT_NS}
         for declaration in declarations:
@@ -460,6 +472,19 @@ class _Library:
         for child in source.children:
             copy._append_child(self._copy(child, copy))
         return copy
+
+
+def _scope_locals(scope: HostScope) -> frozenset[str]:
+    """The expanded names of *scope*'s variables.
+
+    A scope variable is a local declaration, even when the library declares a
+    global with the same expanded name. Keeping the expanded names on the
+    handle lets a session tell the two apart at evaluation time.
+    """
+    if not scope.variable_names:
+        return frozenset()
+    static = XPathStaticContext(namespaces=scope.namespaces)
+    return frozenset(_expanded_variable_name(name, static) for name in scope.variable_names)
 
 
 def _permitted(declarations: Sequence[object]) -> tuple[XdmNode, ...]:
@@ -628,8 +653,8 @@ class XsltExpressionSession:
         ``current()`` is *context* for the whole evaluation, including inside
         nested predicates. ``variables`` holds the values of the variable
         names the expression's scope declared; a declared name with no value
-        is a dynamic error, never the empty sequence, unless the library
-        declares a global of that name, which is then the value.
+        is a dynamic error, never the empty sequence and never a library
+        global of the same name.
 
         A library global the expression references is evaluated before the
         expression runs, as for a pattern. An initializer that fails is then
@@ -654,7 +679,7 @@ class XsltExpressionSession:
             final_output=False,
         )
         try:
-            self._bind_globals(compiled, evaluation.locals)
+            self._bind_globals(compiled, evaluation.locals, expression.locals)
             return self._invocation._evaluate(compiled, evaluation)
         except XsltError:
             raise
@@ -697,10 +722,11 @@ class XsltExpressionSession:
         never masked and propagates.
 
         ``variables`` holds the values of the variable names the pattern's
-        scope declared. A referenced variable with no supplied value is not
-        masked: unless the invocation binds it (``current()``, or a global
-        the library declares), it is a dynamic error (``XPST0008``), as it is
-        in :meth:`evaluate`.
+        scope declared. A scope variable with no supplied value is not
+        masked: it is a dynamic error (``XPST0008``) even when the library
+        declares a global of the same name, as it is in :meth:`evaluate`. A
+        name the scope did not declare is bound by the invocation when the
+        library declares it (``current()``, or a global).
         """
         if not isinstance(pattern, HostedPattern):
             raise TypeError("pattern must be a HostedPattern")
@@ -714,7 +740,8 @@ class XsltExpressionSession:
         # become a silent non-match, and the matcher binds ``current()``
         # itself. The invocation also binds the library's globals, by their
         # expanded names; a supplied scope variable is known by the name the
-        # scope spells it with.
+        # scope spells it with. A scope variable is never a global, so the
+        # global of the same name does not exempt it.
         static = XPathStaticContext(namespaces=compiled.context.namespaces)
         supplied_names = {_expanded_variable_name(name, static) for name in supplied}
         unbound = sorted(
@@ -722,7 +749,10 @@ class XsltExpressionSession:
             for name in compiled.variable_names
             if name != _CURRENT_VARIABLE
             and name not in supplied_names
-            and self._invocation._global_component(self._package_name, name) is None
+            and (
+                name in pattern.locals
+                or self._invocation._global_component(self._package_name, name) is None
+            )
         )
         if unbound:
             names = ", ".join(repr(name) for name in unbound)
@@ -731,7 +761,10 @@ class XsltExpressionSession:
                 code="XPST0008",
             )
         environment = self._invocation._pattern_environment_for(
-            compiled, self._package_name, locals_=supplied or None
+            compiled,
+            self._package_name,
+            locals_=supplied or None,
+            shadowed=pattern.locals,
         )
         return self._matcher(pattern).matches(candidate, environment)
 
@@ -762,25 +795,38 @@ class XsltExpressionSession:
         )
 
     def _bind_globals(
-        self, compiled: CompiledExpression, supplied: Mapping[str, XdmSequence]
+        self,
+        compiled: CompiledExpression,
+        supplied: Mapping[str, XdmSequence],
+        shadowed: frozenset[str],
     ) -> None:
-        """Evaluate the library globals *compiled* references before it runs.
+        """Bind the library globals *compiled* references before it runs.
 
         The invocation binds an unevaluated global on demand only under the
         lexical name its package spells the variable with, so an expression
         that uses another prefix for the same namespace would not find it. As
         a pattern's environment does, this evaluates the referenced globals
-        first, and the invocation then binds each by its expanded name. A
-        supplied scope variable shadows the global of the same name and leaves
-        that global unevaluated.
+        first, and the invocation then binds each by its expanded name.
+
+        *shadowed* holds the expanded names the scope declared. Those names
+        are locals, so the global of the same name is never evaluated or
+        substituted; a referenced shadowed name with no supplied value is a
+        dynamic error.
         """
         supplied_names = {
             _expanded_variable_name(name, compiled.static_context) for name in supplied
         }
-        for name in sorted(compiled.free_variable_names - supplied_names):
+        missing = sorted((compiled.free_variable_names & shadowed) - supplied_names)
+        if missing:
+            names = ", ".join(repr(name) for name in missing)
+            raise XsltDynamicError(
+                f"the expression references variables with no supplied value: {names}",
+                code="XPST0008",
+            )
+        for name in sorted(compiled.free_variable_names - supplied_names - shadowed):
             component = self._invocation._global_component(self._package_name, name)
-            if component is not None:
-                self._invocation._evaluate_global(component)
+            assert component is not None
+            self._invocation._evaluate_global(component)
 
     def _matcher(self, pattern: HostedPattern) -> PatternMatcher:
         """This session's matcher for *pattern*, created on first use."""

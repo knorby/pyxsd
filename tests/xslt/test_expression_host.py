@@ -689,6 +689,13 @@ def test_key_cache_is_per_document_and_session() -> None:
     assert first_session.evaluate(lookup, context=first_document) == (first_item,)
     assert second_session.evaluate(lookup, context=second_document) == (second_item,)
 
+    # One session answers for each document it evaluates, so the index is
+    # keyed by the document as well as the key name.
+    shared = host.session(first_document)
+    assert shared.evaluate(lookup, context=first_document) == (first_item,)
+    assert shared.evaluate(lookup, context=second_document) == (second_item,)
+    assert shared.evaluate(labelled, context=second_document) == (XdmAtomic.string("second"),)
+
     # Two sessions over one document build two indexes.  The first session's
     # index does not reach the second before it evaluates, and is not the
     # object the second one builds.
@@ -819,12 +826,44 @@ def test_a_supplied_scope_variable_shadows_a_library_global() -> None:
     # The shadowed global was never evaluated; its initializer divides by zero.
     assert session._invocation.globals == {}
 
-    # Without a supplied value the name is the global's own, and it evaluates:
-    # its failing initializer is the error, not an unbound variable.
-    with pytest.raises(XsltDynamicError, match=r"\[FOAR0001\]"):
+    # Without a supplied value the scope declaration is unbound: a same-named
+    # library global never fills it.
+    with pytest.raises(XsltDynamicError, match=r"\[XPST0008\].*'wanted'"):
         session.evaluate(expression, context=document)
-    with pytest.raises(XsltDynamicError, match=r"\[FOAR0001\]"):
+    with pytest.raises(XsltDynamicError, match=r"\[XPST0008\].*'wanted'"):
         session.matches(pattern, candidate=first)
+    # Neither failed use evaluated the shadowed global.
+    assert session._invocation.globals == {}
+
+
+def test_an_unsupplied_scope_variable_never_takes_the_global_value() -> None:
+    value = _declaration(
+        f'<xsl:variable xmlns:xsl="{XSLT}" name="wanted" select="&quot;global&quot;"/>'.encode()
+    )
+    host = XsltExpressionHost.compile((value,), version="3.0")
+    document = _document()
+    first, second = _items(document)
+    conflicting = HostScope(variable_names={"wanted"})
+    expression = host.expression("$wanted", scope=conflicting)
+    pattern = host.pattern("item[@code = $wanted]", scope=conflicting)
+    session = host.session(document)
+
+    # An ordinary scope reads the global.
+    plain = host.expression("$wanted", scope=HostScope())
+    assert session.evaluate(plain, context=document) == (XdmAtomic.string("global"),)
+    assert session._invocation.globals != {}
+
+    # The scope declaration shadows it even though its value is now cached:
+    # an unsupplied name is unbound, never the global's value.
+    with pytest.raises(XsltDynamicError, match=r"\[XPST0008\].*'wanted'"):
+        session.evaluate(expression, context=document)
+    with pytest.raises(XsltDynamicError, match=r"\[XPST0008\].*'wanted'"):
+        session.matches(pattern, candidate=first)
+
+    supplied = {"wanted": (XdmAtomic.string("2"),)}
+    assert session.evaluate(expression, context=document, variables=supplied) == supplied["wanted"]
+    assert session.matches(pattern, candidate=first, variables=supplied) is False
+    assert session.matches(pattern, candidate=second, variables=supplied) is True
 
 
 def test_a_required_global_parameter_fails_only_when_referenced() -> None:
@@ -856,6 +895,37 @@ def test_the_library_keeps_the_declarations_namespaces() -> None:
     # The library root binds the declarations' prefixes and nothing else: its
     # own, and no default namespace.
     assert dict(host._stylesheet.package.namespaces) == {"xml": XML, "xsl": XSLT, "p": PRICE}
+
+
+def test_a_scope_binding_selects_between_keys_with_conflicting_prefixes() -> None:
+    one = "urn:first-key"
+    two = "urn:second-key"
+    declarations = tuple(
+        _declaration(
+            f'<xsl:key xmlns:xsl="{XSLT}" xmlns:p="{uri}" name="p:code" '
+            f'match="item" use="@{use}"/>'.encode()
+        )
+        for uri, use in ((one, "first"), (two, "second"))
+    )
+    host = XsltExpressionHost.compile(declarations, version="3.0")
+    document = XdmDocument.parse(
+        b'<list><item first="1" second="2">a</item><item first="2" second="1">b</item></list>'
+    )
+    left, right = _items(document)
+    session = host.session(document)
+    source = "key('p:code', '1')"
+    pattern_source = "item[key('p:code', '1') is current()]"
+
+    # Both declarations spell the key name with p, bound to different
+    # namespaces.  The hosted scope decides which declaration answers.
+    for uri, expected, other in ((one, left, right), (two, right, left)):
+        scope = HostScope(namespaces={"p": uri})
+        found = session.evaluate(host.expression(source, scope=scope), context=document)
+        assert found == (expected,)
+        assert found[0] is expected
+        pattern = host.pattern(pattern_source, scope=scope)
+        assert session.matches(pattern, candidate=expected) is True
+        assert session.matches(pattern, candidate=other) is False
 
 
 def test_constructed_content_in_a_declaration_keeps_its_prefixes() -> None:
