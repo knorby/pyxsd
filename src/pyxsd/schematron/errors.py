@@ -1,0 +1,111 @@
+"""Schematron exception contracts.
+
+Compilation findings and instance validity stay separate: a malformed,
+unsupported, or unreadable schema raises a compile error, and an exhausted
+budget raises a limit error, while only a failed assertion makes an instance
+invalid.  Every exception derives from :class:`pyxsd.exceptions.PyXSDError`,
+so callers may catch either the specific contract or the common family.
+"""
+
+from __future__ import annotations
+
+from pyxsd.exceptions import PyXSDError
+from pyxsd.locations import IssueLocation
+
+__all__ = [
+    "SchematronCompileError",
+    "SchematronError",
+    "SchematronEvaluationError",
+    "SchematronLimitError",
+]
+
+
+class SchematronError(PyXSDError):
+    """Base class for every fatal Schematron failure."""
+
+
+class SchematronCompileError(SchematronError):
+    """A source could not become a Schematron schema.
+
+    ``location`` names the exact source occurrence when the failure has one;
+    a well-formedness failure reported by the XML parser has no element
+    occurrence and therefore no location.  The rendered message includes the
+    source name, and a known element occurrence adds its line and column.
+    """
+
+    def __init__(self, message: str, *, location: IssueLocation | None = None) -> None:
+        self._location = location
+        super().__init__(self._render(message))
+
+    @property
+    def location(self) -> IssueLocation | None:
+        """The source occurrence where the failure was detected, when known."""
+        return self._location
+
+    def _render(self, message: str) -> str:
+        location = self._location
+        if location is None:
+            return message
+        span = location.span
+        if span is not None:
+            if location.source is None:
+                return f"{span.line}:{span.column}: {message}"
+            return f"{location.source}:{span.line}:{span.column}: {message}"
+        if location.source is None:
+            return message
+        return f"{location.source}: {message}"
+
+
+class SchematronEvaluationError(SchematronError):
+    """A validation-time expression, function, key, or document operation failed.
+
+    This is an operational failure, never a failed assertion and never a
+    successful report.
+    """
+
+
+class SchematronLimitError(SchematronError):
+    """A configured Schematron budget was exhausted.
+
+    Budget exhaustion is not semantic invalidity: the schema or instance that
+    exceeds a caller's budget has no verdict.  A budget is an inclusive bound,
+    so observing exactly the configured value succeeds and the next unit of
+    work raises.  ``stage`` names the compiler or validator stage, ``budget``
+    the limit field, ``configured`` the caller's value, and ``observed`` the
+    count that crossed it.
+    """
+
+    def __init__(self, stage: str, budget: str, configured: int, observed: int) -> None:
+        super().__init__(
+            f"Schematron {stage} budget {budget} exhausted: "
+            f"configured {configured}, observed {observed}"
+        )
+        self._stage = stage
+        self._budget = budget
+        self._configured = configured
+        self._observed = observed
+
+    @property
+    def stage(self) -> str:
+        """The compiler or validator stage that exhausted the budget."""
+        return self._stage
+
+    @property
+    def budget(self) -> str:
+        """The limit field name that was exhausted."""
+        return self._budget
+
+    @property
+    def configured(self) -> int:
+        """The caller's configured value for this budget."""
+        return self._configured
+
+    @property
+    def observed(self) -> int:
+        """The observed count that exceeded the configured value."""
+        return self._observed
+
+    def __reduce__(self) -> tuple[type[SchematronLimitError], tuple[str, str, int, int]]:
+        # BaseException pickles with the message alone, which cannot rebuild
+        # the typed attributes through this constructor.
+        return type(self), (self._stage, self._budget, self._configured, self._observed)
