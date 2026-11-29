@@ -43,6 +43,7 @@ from pyxsd.schematron import (
     SchematronSchema,
 )
 from pyxsd.schematron import compile as compile_schematron
+from pyxsd.schematron.resources import load_schema_source, resolve_resources
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 NS = "http://purl.oclc.org/dsdl/schematron"
@@ -199,6 +200,23 @@ def test_a_stream_schema_dependency_is_never_a_remote_root(named: bool, tmp_path
 
     schema = compile_stream(resources=2)
     assert schema.validate(b"<root/>").is_valid is False
+
+
+def test_a_stream_dependency_is_a_dependency_even_outside_a_policy_scope() -> None:
+    """The base alone keeps the read a dependency when no compilation scope is open."""
+    source = _schema(f'<include href="{ROOT}"/>').encode()
+    transport = _Transport({ROOT: _response(ROOT, _pattern("remote"))})
+
+    # Driving the stages by hand enters no policy_compilation scope. The
+    # anonymous stream's <memory> base still makes the read a local-to-remote
+    # dependency instead of the root read a baseless dependency would be.
+    with pytest.raises(ResourcePolicyError, match="allow_local_remote"):
+        resolve_resources(
+            load_schema_source(io.BytesIO(source), resource_policy=_remote(transport)),
+            resource_policy=_remote(transport),
+        )
+
+    assert transport.requests == []
 
 
 def test_a_remote_root_admits_its_same_origin_dependencies() -> None:

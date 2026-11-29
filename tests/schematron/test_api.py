@@ -397,7 +397,9 @@ def test_validation_policy_authorizes_doc_in_a_check() -> None:
 
 def test_compile_policy_is_not_reused_for_validation() -> None:
     compile_policy = _Policy({REMOTE_RULES: INCLUDED_PATTERN})
-    rules_reads = [(REMOTE_RULES, None, "schema")]
+    # The bytes-compiled schema is an anonymous stream: its include names
+    # that stream's canonical identity as the policy base.
+    rules_reads = [(REMOTE_RULES, "<memory>", "schema")]
     schema = compile_schematron(INCLUDING_SCHEMA, resource_policy=compile_policy)
     assert compile_policy.reads == rules_reads
 

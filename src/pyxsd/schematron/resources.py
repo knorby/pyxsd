@@ -564,7 +564,7 @@ def _containing_base(wrapper: SourceElement) -> str:
     return _document_identity(wrapper.element.document)
 
 
-def _policy_base(wrapper: SourceElement) -> str | None:
+def _policy_base(wrapper: SourceElement) -> str:
     """The policy base for a dependency referenced on *wrapper*'s document.
 
     A policy must see a dependency as a dependency, so its base is the
@@ -572,11 +572,11 @@ def _policy_base(wrapper: SourceElement) -> str | None:
     admitted it.  It is never the XDM ``file`` URI of the referencing element,
     which carries ``xml:base`` fixup, and it is never omitted: without a base
     the built-in remote policy would authorize the read as a fresh root and
-    reset the closure's budgets.  An anonymous stream names no directory, so
-    its dependencies are read without a base, exactly as XSD reads them.
+    reset the closure's budgets.  An anonymous stream contributes its
+    ``<memory>`` identity, the base :func:`~pyxsd.resource_refs.resource_base`
+    defines for it, so its dependencies are dependencies in any policy scope.
     """
-    identity = _document_identity(wrapper.element.document)
-    return None if identity == MEMORY_SOURCE else identity
+    return _document_identity(wrapper.element.document)
 
 
 def _split_reference(href: str) -> tuple[str, str]:
