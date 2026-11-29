@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import pyxsd.schematron.expand as expand_module
 from pyxsd.locations import PathStep
 from pyxsd.namespaces import clark
 from pyxsd.schematron.errors import SchematronCompileError, SchematronLimitError
@@ -98,6 +99,21 @@ ABSTRACT_PATTERN_SCHEMA = """
     <s:param name="rt" value="@flag"/>
   </s:pattern>
 """
+
+
+def _nested_diamond(depth: int) -> str:
+    """Return a pattern whose depth-N abstract rule splices 2**N asserts."""
+    rules = ['    <s:rule abstract="true" id="d0"><s:assert test="@leaf">leaf</s:assert></s:rule>']
+    for level in range(1, depth + 1):
+        previous = f"d{level - 1}"
+        rules.append(
+            f'    <s:rule abstract="true" id="d{level}">'
+            f'<s:extends rule="{previous}"/>'
+            f'<s:extends rule="{previous}"/>'
+            "</s:rule>"
+        )
+    rules.append(f'    <s:rule context="item"><s:extends rule="d{depth}"/></s:rule>')
+    return f"<s:pattern>{''.join(rules)}</s:pattern>"
 
 
 def _schema(body: str) -> SourceSchema:
@@ -283,6 +299,64 @@ def test_parameter_substitution_covers_every_query_attribute() -> None:
     assert value_of.attribute("select") == "string(.)"
     assert rule.children[3].attribute("test") == "@flag"
     assert _children(pattern, PARAM_NAME) == ()
+
+
+@pytest.mark.parametrize(
+    ("element", "target_name"),
+    [
+        (
+            '<s:rule context="item" subject="$only"><s:assert test="@id">ok</s:assert></s:rule>',
+            RULE_NAME,
+        ),
+        (
+            '<s:rule context="item"><s:assert test="@id" subject="$only">ok</s:assert></s:rule>',
+            ASSERT_NAME,
+        ),
+        (
+            '<s:rule context="item"><s:report test="@id" subject="$only">ok</s:report></s:rule>',
+            REPORT_NAME,
+        ),
+    ],
+)
+def test_a_parameter_used_only_in_subject_is_discovered_and_substituted(
+    element: str, target_name: str
+) -> None:
+    body = f"""
+      <s:pattern abstract="true" id="abs">{element}</s:pattern>
+      <s:pattern is-a="abs">
+        <s:param name="only" value="node()"/>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+    rule = _one(_one(result.root, PATTERN_NAME), RULE_NAME)
+    target = rule if target_name == RULE_NAME else _one(rule, target_name)
+
+    assert target.attribute("subject") == "node()"
+
+
+def test_subject_parameters_substitute_on_rule_assert_and_report() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:rule context="$ctx" subject="$rule-subject">
+          <s:assert test="$test" subject="$assert-subject">ok</s:assert>
+          <s:report test="$test" subject="$report-subject">report</s:report>
+        </s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs">
+        <s:param name="ctx" value="item"/>
+        <s:param name="test" value="@id"/>
+        <s:param name="rule-subject" value="ancestor::*"/>
+        <s:param name="assert-subject" value="self::*"/>
+        <s:param name="report-subject" value="child::*"/>
+      </s:pattern>
+    """
+
+    rule = _one(_one(_expand(body).root, PATTERN_NAME), RULE_NAME)
+
+    assert rule.attribute("subject") == "ancestor::*"
+    assert _one(rule, ASSERT_NAME).attribute("subject") == "self::*"
+    assert _one(rule, REPORT_NAME).attribute("subject") == "child::*"
 
 
 def test_parameter_names_follow_ncname_grammar_and_prefixes() -> None:
@@ -761,3 +835,41 @@ def test_max_expanded_elements_bounds_internal_extends_splicing() -> None:
 
     assert info.value.budget == "max_expanded_elements"
     assert info.value.observed == 2
+
+
+def test_nested_diamond_counts_exactly_at_the_budget_bound() -> None:
+    schema = _schema(_nested_diamond(5))
+
+    result = expand_abstract(schema, limits=SchematronCompileLimits(max_expanded_elements=32))
+    rule = _one(_one(result.root, PATTERN_NAME), RULE_NAME)
+
+    assert len(rule.children) == 32
+    assert all(child.attribute("test") == "@leaf" for child in rule.children)
+
+    with pytest.raises(SchematronLimitError) as info:
+        expand_abstract(schema, limits=SchematronCompileLimits(max_expanded_elements=31))
+
+    assert info.value.configured == 31
+    assert info.value.observed == 32
+
+
+def test_nested_diamond_budget_stops_materialization_early(monkeypatch) -> None:
+    schema = _schema(_nested_diamond(16))
+    real_replace = expand_module.replace
+    replacements = 0
+
+    def counting_replace(value, **changes):
+        nonlocal replacements
+        replacements += 1
+        return real_replace(value, **changes)
+
+    monkeypatch.setattr(expand_module, "replace", counting_replace)
+
+    with pytest.raises(SchematronLimitError) as info:
+        expand_abstract(schema, limits=SchematronCompileLimits(max_expanded_elements=16))
+
+    assert info.value.configured == 16
+    assert info.value.observed == 17
+    # The full depth-16 diamond would splice 2**16 asserts.  Charging before
+    # each produced wrapper keeps construction near the configured bound.
+    assert replacements < 100, "the failing branch must not be fully materialized"

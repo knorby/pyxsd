@@ -9,11 +9,11 @@ resolved resource tuple is forwarded unchanged.
 
 Parameters are lexical.  A ``param`` supplies the replacement for ``$name``
 occurrences in the query attributes defined by ISO/IEC 19757-3:2016: pattern
-``documents``, rule ``context``, assert/report ``test``, let ``value``,
-value-of ``select``, and name ``path``.  Text content is not a query attribute
-and is left alone.  One left-to-right pass replaces whole parameter names, so
-``$p`` never alters ``$p2`` or a qualified ``$p:local`` reference, and a
-replacement value is not scanned again.
+``documents``, rule ``context`` and ``subject``, assert/report ``test`` and
+``subject``, let ``value``, value-of ``select``, and name ``path``.  Text
+content is not a query attribute and is left alone.  One left-to-right pass
+replaces whole parameter names, so ``$p`` never alters ``$p2`` or a qualified
+``$p:local`` reference, and a replacement value is not scanned again.
 """
 
 from __future__ import annotations
@@ -52,9 +52,9 @@ _PARAMETER_NAME = re.compile(_NCNAME)
 #: The attribute values that carry query expressions on each element.
 _QUERY_ATTRIBUTES: dict[str, tuple[str, ...]] = {
     PATTERN_NAME: ("documents",),
-    RULE_NAME: ("context",),
-    ASSERT_NAME: ("test",),
-    REPORT_NAME: ("test",),
+    RULE_NAME: ("context", "subject"),
+    ASSERT_NAME: ("test", "subject"),
+    REPORT_NAME: ("test", "subject"),
     LET_NAME: ("value",),
     VALUE_OF_NAME: ("select",),
     NAME_NAME: ("path",),
@@ -255,21 +255,38 @@ class _Expander:
                 continue
             if _is_abstract(child):
                 continue
-            children.append(self._expand_rule(child, index, {}))
+            children.append(
+                self._expand_rule(
+                    child,
+                    index,
+                    {},
+                    charge_rule=False,
+                    charge_children=False,
+                )
+            )
         return replace(pattern, children=tuple(children))
 
     def _instantiate(self, pattern: SourceElement, definition: SourceElement) -> SourceElement:
         """Copy one abstract pattern and substitute the instance parameters."""
         params = self._parameters(pattern, definition)
         index = self._rule_indexes[id(definition)]
+        self._counter.consume("max_expanded_elements")
         children: list[SourceElement] = []
         for child in definition.children:
             if _name(child) == RULE_NAME:
                 if _is_abstract(child):
                     continue
-                children.append(self._expand_rule(child, index, params, charge=False))
+                children.append(
+                    self._expand_rule(
+                        child,
+                        index,
+                        params,
+                        charge_rule=True,
+                        charge_children=True,
+                    )
+                )
             else:
-                children.append(_copy_tree(child, params))
+                children.append(self._copy_tree(child, params, charge=True))
 
         overrides = dict(definition.attribute_overrides)
         overrides.update(_substituted_attributes(definition, params))
@@ -287,15 +304,13 @@ class _Expander:
         if documents is not None:
             overrides["documents"] = _substitute(documents, params)
 
-        expanded = replace(
+        return replace(
             definition,
             children=tuple(children),
             origin=pattern.origin,
             attribute_overrides=overrides,
             removed_attributes=frozenset(removed),
         )
-        self._counter.consume("max_expanded_elements", _element_count(expanded))
-        return expanded
 
     def _parameters(self, pattern: SourceElement, definition: SourceElement) -> dict[str, str]:
         """Validate and collect the instance parameters used by *definition*."""
@@ -340,14 +355,23 @@ class _Expander:
         params: dict[str, str],
         active: tuple[str, ...] = (),
         *,
-        charge: bool = True,
+        charge_rule: bool,
+        charge_children: bool,
     ) -> SourceElement:
-        """Expand one rule's internal extends and substitute its attributes."""
+        """Expand one rule's internal extends and substitute its attributes.
+
+        ``charge_rule`` charges the rule wrapper itself for an instantiated
+        abstract pattern.  ``charge_children`` charges every produced child
+        and every extends-spliced descendant.  A normal concrete rule charges
+        neither for itself or its authored children, but an extends body is
+        always charged as it is produced.
+        """
+        if charge_rule:
+            self._counter.consume("max_expanded_elements")
         children: list[SourceElement] = []
-        spliced = 0
         for child in rule.children:
             if _name(child) != EXTENDS_NAME:
-                children.append(_copy_tree(child, params))
+                children.append(self._copy_tree(child, params, charge=charge_children))
                 continue
             target_id, target = self._extends_target(child, index, active)
             body = self._expand_rule(
@@ -355,27 +379,29 @@ class _Expander:
                 index,
                 params,
                 (*active, target_id),
-                charge=False,
+                charge_rule=False,
+                charge_children=True,
             )
             children.extend(body.children)
-            spliced += sum(_element_count(copied) for copied in body.children)
-        result = replace(
+        return replace(
             rule,
             children=tuple(children),
             attribute_overrides=_substituted_attributes(rule, params),
         )
-        if charge and spliced:
-            self._counter.consume("max_expanded_elements", spliced)
-        return result
 
-
-def _copy_tree(wrapper: SourceElement, params: dict[str, str]) -> SourceElement:
-    """Copy one wrapper tree, substituting query attributes along the way."""
-    return replace(
-        wrapper,
-        children=tuple(_copy_tree(child, params) for child in wrapper.children),
-        attribute_overrides=_substituted_attributes(wrapper, params),
-    )
+    def _copy_tree(
+        self, wrapper: SourceElement, params: dict[str, str], *, charge: bool
+    ) -> SourceElement:
+        """Copy one wrapper tree, charging each produced element before it."""
+        if charge:
+            self._counter.consume("max_expanded_elements")
+        return replace(
+            wrapper,
+            children=tuple(
+                self._copy_tree(child, params, charge=charge) for child in wrapper.children
+            ),
+            attribute_overrides=_substituted_attributes(wrapper, params),
+        )
 
 
 def _substituted_attributes(wrapper: SourceElement, params: dict[str, str]) -> dict[str, str]:
@@ -413,11 +439,6 @@ def _referenced_parameters(definition: SourceElement) -> frozenset[str]:
                 names.update(match.group("name") for match in _PARAMETER_REFERENCE.finditer(value))
         stack.extend(wrapper.children)
     return frozenset(names)
-
-
-def _element_count(wrapper: SourceElement) -> int:
-    """Count the elements in one immutable wrapper tree."""
-    return 1 + sum(_element_count(child) for child in wrapper.children)
 
 
 def _is_abstract(wrapper: SourceElement) -> bool:
