@@ -60,8 +60,37 @@ class SchematronEvaluationError(SchematronError):
     """A validation-time expression, function, key, or document operation failed.
 
     This is an operational failure, never a failed assertion and never a
-    successful report.
+    successful report.  ``location`` names the instance occurrence being
+    evaluated, ``schema_location`` the responsible rule, check, or variable
+    declaration, and ``pattern_id``/``rule_id``/``check_id`` identify the
+    producing definitions when the failure has them.  ``stage`` names the work
+    that failed (``"let"``, ``"context"``, or ``"check"``), ``code`` preserves
+    the original XSLT/XPath error code, and ``cause`` retains the original
+    exception.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        location: IssueLocation | None = None,
+        schema_location: IssueLocation | None = None,
+        pattern_id: str | None = None,
+        rule_id: str | None = None,
+        check_id: str | None = None,
+        code: str | None = None,
+        cause: BaseException | None = None,
+        stage: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.location = location
+        self.schema_location = schema_location
+        self.pattern_id = pattern_id
+        self.rule_id = rule_id
+        self.check_id = check_id
+        self.code = code
+        self.cause = cause
+        self.stage = stage
 
 
 class SchematronLimitError(SchematronError):
