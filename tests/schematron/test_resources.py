@@ -855,28 +855,27 @@ def test_include_fragments_select_elements_in_the_same_and_another_document(
     assert len(resolved.resources) == 2
 
 
-def test_include_of_a_whole_schema_splices_its_contents_at_schema_position(
+def test_include_of_a_whole_schema_at_schema_position_is_a_compile_error(
     tmp_path: Path,
 ) -> None:
-    whole_path = _write_xml(
+    _write_xml(
         tmp_path / "whole.sch",
-        _schema(
-            '<s:pattern id="inside"><s:rule context="a">'
-            '<s:assert test="@a">a</s:assert></s:rule></s:pattern>'
-        ),
+        _schema('<s:pattern id="inside"><s:rule context="a"/></s:pattern>'),
     )
     root_path = _write_xml(
         tmp_path / "root.sch",
         _schema('<s:include href="whole.sch"/>'),
     )
 
-    resolved = resolve_resources(load_schema_source(root_path))
+    with pytest.raises(SchematronCompileError, match="whole schema") as info:
+        resolve_resources(load_schema_source(root_path))
 
-    assert _local_names(resolved.root.children) == ("pattern",)
-    assert _identifier(resolved.root.children[0]) == "inside"
-    assert resolved.root.children[0].origin is not None
-    assert resolved.root.children[0].origin.source == str(whole_path.resolve())
-    assert len(resolved.resources) == 2
+    assert info.value.location is not None
+    assert info.value.location.source == str(root_path.resolve())
+    assert info.value.location.path == (
+        PathStep(ROOT_NAME, 1),
+        PathStep(INCLUDE_NAME, 1),
+    )
 
 
 def test_include_of_a_whole_schema_outside_schema_position_is_a_compile_error(
@@ -1051,27 +1050,28 @@ def test_remote_relative_include_uses_uri_semantics_through_the_policy() -> None
 def test_direct_and_mutual_include_cycles_are_compile_errors(tmp_path: Path) -> None:
     self_path = _write_xml(
         tmp_path / "self.sch",
-        _schema('<s:include href="self.sch"/>'),
+        _pattern("p", '<s:include href="self.sch"/>'),
     )
+    root_path = _write_xml(tmp_path / "root.sch", _schema('<s:include href="self.sch"/>'))
 
     with pytest.raises(SchematronCompileError, match="cycle") as self_info:
-        resolve_resources(load_schema_source(self_path))
+        resolve_resources(load_schema_source(root_path))
     assert self_info.value.location is not None
     assert self_info.value.location.source == str(self_path.resolve())
 
-    _write_xml(
+    a_path = _write_xml(
         tmp_path / "a.sch",
-        _schema('<s:include href="b.sch"/>'),
+        _schema('<s:pattern id="a"><s:include href="b.sch"/></s:pattern>'),
     )
-    b_path = _write_xml(
+    _write_xml(
         tmp_path / "b.sch",
-        _schema('<s:include href="a.sch"/>'),
+        _pattern("b", '<s:include href="a.sch#a"/>'),
     )
 
     with pytest.raises(SchematronCompileError, match="cycle") as mutual_info:
-        resolve_resources(load_schema_source(tmp_path / "a.sch"))
+        resolve_resources(load_schema_source(a_path))
     assert mutual_info.value.location is not None
-    assert mutual_info.value.location.source == str(b_path.resolve())
+    assert mutual_info.value.location.source == str(a_path.resolve())
 
 
 def test_same_document_fragment_cycle_is_detected_at_the_element(tmp_path: Path) -> None:
@@ -1168,9 +1168,10 @@ def test_resource_budget_counts_the_root_and_each_included_resource(tmp_path: Pa
         tmp_path / "plain.sch",
         _schema('<s:pattern id="p"><s:rule context="item"/></s:pattern>'),
     )
+    _write_xml(tmp_path / "included.sch", _pattern("included", ""))
     include_path = _write_xml(
         tmp_path / "include.sch",
-        _schema('<s:include href="plain.sch"/>'),
+        _schema('<s:include href="included.sch"/>'),
     )
 
     with pytest.raises(SchematronLimitError) as zero:

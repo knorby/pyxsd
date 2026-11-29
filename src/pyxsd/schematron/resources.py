@@ -300,7 +300,6 @@ class _ClosureResolver:
         children = self._expand_children(
             wrapper.children,
             context_language=language,
-            parent_name=_element_name(wrapper),
             charge=charge,
         )
         return SourceElement(
@@ -317,20 +316,13 @@ class _ClosureResolver:
         children: tuple[SourceElement, ...],
         *,
         context_language: str | None,
-        parent_name: str,
         charge: bool,
     ) -> tuple[SourceElement, ...]:
         expanded: list[SourceElement] = []
         for child in children:
             name = child.element.name
             if name == INCLUDE_NAME:
-                expanded.extend(
-                    self._expand_include(
-                        child,
-                        context_language=context_language,
-                        parent_name=parent_name,
-                    )
-                )
+                expanded.extend(self._expand_include(child, context_language=context_language))
             elif name == EXTENDS_NAME and child.element.attribute("href") is not None:
                 expanded.extend(self._expand_extends(child, context_language=context_language))
             else:
@@ -348,7 +340,6 @@ class _ClosureResolver:
         wrapper: SourceElement,
         *,
         context_language: str | None,
-        parent_name: str,
     ) -> tuple[SourceElement, ...]:
         href = _required_href(wrapper, "include")
         location, fragment = _split_reference(href)
@@ -364,21 +355,10 @@ class _ClosureResolver:
                 location=wrapper.origin,
             )
         if _element_name(target) == SCHEMA_NAME:
-            if parent_name != SCHEMA_NAME:
-                raise SchematronCompileError(
-                    "a whole schema cannot be included here; include a fragment instead",
-                    location=wrapper.origin,
-                )
-            self._enter(loaded.identity, None, wrapper)
-            try:
-                return self._expand_children(
-                    target.children,
-                    context_language=context_language,
-                    parent_name=SCHEMA_NAME,
-                    charge=True,
-                )
-            finally:
-                self._active.pop()
+            raise SchematronCompileError(
+                "a whole schema cannot be included; include a fragment instead",
+                location=wrapper.origin,
+            )
         self._enter(loaded.identity, _target_key(target), wrapper)
         try:
             return (
@@ -420,7 +400,6 @@ class _ClosureResolver:
             return self._expand_children(
                 target.children,
                 context_language=context_language,
-                parent_name=RULE_NAME,
                 charge=True,
             )
         finally:
