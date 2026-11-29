@@ -127,6 +127,108 @@ def test_repeated_evaluation_reuses_one_parser_and_returns_identical_results() -
         engine.evaluate(compiled, ExpressionEnvironment(parser_cache=object()), focus=Focus.empty())
 
 
+def test_cached_bucket_parses_a_compiled_expression_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = XPathEngine()
+    static = XPathStaticContext(variable_types={"n": "xs:integer"})
+    compiled = replace(engine.compile("$n + 1", static), continuation_plan=None)
+    cache = XPathParserCache()
+    environment = ExpressionEnvironment(parser_cache=cache)
+    bucket = cache.bucket("3.1", static, environment, xslt_functions=True)
+    calls: list[str] = []
+    original = bucket.parser.parse
+
+    def counted(source: str) -> Any:
+        calls.append(source)
+        return original(source)
+
+    monkeypatch.setattr(bucket.parser, "parse", counted)
+    first = engine.evaluate(
+        compiled,
+        ExpressionEnvironment(variables={"n": XdmAtomic.integer(2)}, parser_cache=cache),
+    )
+    second = engine.evaluate(
+        compiled,
+        ExpressionEnvironment(variables={"n": XdmAtomic.integer(5)}, parser_cache=cache),
+    )
+
+    assert calls == [compiled.source]
+    assert [first[0].value, second[0].value] == [3, 6]
+
+
+def test_cached_bucket_bounds_parsed_expression_reuse() -> None:
+    static = XPathStaticContext()
+    cache = XPathParserCache()
+    environment = ExpressionEnvironment(parser_cache=cache)
+    bucket = cache.bucket("3.1", static, environment, xslt_functions=True)
+
+    for index in range(257):
+        bucket.parse(f"{index} + 0")
+    assert len(bucket._parsed) == 256
+    assert "0 + 0" not in bucket._parsed
+    assert "256 + 0" in bucket._parsed
+
+    bucket.parse("1 + 0")
+    bucket.parse("257 + 0")
+    assert "2 + 0" not in bucket._parsed
+    assert "1 + 0" in bucket._parsed
+
+
+def test_inline_function_closures_are_not_cached_as_reusable_token_trees() -> None:
+    engine = XPathEngine()
+    expression = "for $sep in ('a', 'b') return (function() { concat($sep, ':', 'HOW') })()"
+    compiled = engine.compile(expression, XPathStaticContext())
+    cache = XPathParserCache()
+    expected = (XdmAtomic.string("a:HOW"), XdmAtomic.string("b:HOW"))
+
+    for _ in range(2):
+        assert engine.evaluate(compiled, ExpressionEnvironment(parser_cache=cache)) == expected
+
+    assert not _only_bucket(cache)._parsed
+
+
+def test_cached_bucket_resolves_stable_override_names_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pyxsd.xpath.engine as engine_module
+
+    engine = XPathEngine()
+    static = XPathStaticContext(xslt_version="3.0", functions={"fn:current": 0})
+    compiled = replace(engine.compile("current()", static), continuation_plan=None)
+    name = f"{{{FN_NS}}}current"
+
+    cache = XPathParserCache()
+    calls: list[str] = []
+    original = engine_module._override_symbol
+
+    def counted(parser: Any, override_name: str) -> str:
+        if override_name == name:
+            calls.append(override_name)
+        return original(parser, override_name)
+
+    monkeypatch.setattr(engine_module, "_override_symbol", counted)
+    answers: list[str] = []
+    for marker in ("first", "second"):
+
+        def marked_current(
+            item: Any, arguments: Any, *, value: str = marker
+        ) -> tuple[XdmAtomic, ...]:
+            del item, arguments
+            return (XdmAtomic.string(value),)
+
+        result = engine.evaluate(
+            compiled,
+            ExpressionEnvironment(
+                parser_cache=cache,
+                function_overrides={name: ContextFunction(marked_current)},
+            ),
+        )
+        answers.append(result[0].value)
+    assert answers == ["first", "second"]
+    assert calls == [name]
+
+
 def test_parser_cache_separates_every_static_configuration() -> None:
     pool_a = _schema_pool()
     pool_b = _schema_pool()

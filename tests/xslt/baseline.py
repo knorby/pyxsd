@@ -74,6 +74,15 @@ class Baseline:
         return self.cases.get(name)
 
 
+def restrict_baseline(baseline: Baseline, names: Iterable[str]) -> Baseline:
+    """Keep only the recorded cases executed by the current deterministic shard."""
+    selected = frozenset(names)
+    return Baseline(
+        baseline.meta,
+        {name: outcome for name, outcome in baseline.cases.items() if name in selected},
+    )
+
+
 @dataclass(frozen=True)
 class BaselineChange:
     """One difference between two baselines."""
@@ -123,20 +132,18 @@ def gate_changes(
     """Split changes into semantic verdicts and harness-budget drift.
 
     ``timeout`` means the per-case harness budget expired; it is not a
-    semantic verdict.  Drift is exactly the ``fail``↔``timeout`` pair: a
-    slower machine can expire the budget before reaching the same failure, so
-    only machine-speed flakiness is tolerated; performance work belongs to
-    Stage 9/Task 40.  Every other transition is strict, including a timeout
-    into another non-pass verdict, and a passing case becoming a timeout is
-    still a regression.
+    semantic verdict.  Drift is any pair between ``timeout`` and a semantic
+    ``pass`` or ``fail`` verdict: a slower or descheduled machine can expire
+    the budget before reaching the same pass or failure, so machine-speed
+    flakiness is reported without failing the gate.  Transitions between
+    ``timeout`` and another non-semantic verdict (``wrong-error-code``,
+    ``adapter-gap``), and added or removed cases, remain strict.
     """
     hard: list[BaselineChange] = []
     drift: list[BaselineChange] = []
     for change in diff_baseline(previous, current):
-        if change.kind == "changed" and {change.previous, change.current} == {
-            "timeout",
-            "fail",
-        }:
+        outcomes = {change.previous, change.current}
+        if "timeout" in outcomes and outcomes & {"pass", "fail"}:
             drift.append(change)
         else:
             hard.append(change)

@@ -38,23 +38,69 @@ loaded *elementpath* module can keep the uncached hot path, and a future
 elementpath release that adds a module is covered without a change here.  The
 scan matches the attribute name, so a module that bound the function under
 another name would be missed; elementpath has no such binding.
+
+The installer also optimizes ``UnicodeSubset.__iand__`` when the right operand
+contains only singleton code points.  Elementpath otherwise materializes the
+complete left-minus-right difference and discards it one code point at a time.
+The direct interval walk preserves the original ordered internal representation;
+ranges and non-subset operands use the captured original implementation.
 """
 
 from __future__ import annotations
 
 import sys
+from bisect import bisect_left
 from functools import lru_cache, wraps
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import elementpath.regex.patterns
 from elementpath.regex import unicode_version as _unicode_version
+from elementpath.regex.unicode_subsets import UnicodeSubset
 
 if TYPE_CHECKING:
     from functools import _CacheInfo  # the named tuple lru_cache reports
 
 _ORIGINAL = elementpath.regex.patterns.translate_pattern
+_ORIGINAL_INTERSECTION_UPDATE = UnicodeSubset.__iand__
 _CACHE_MAXSIZE = 1024
 _INSTALLED = False
+
+
+def _intersection_update(self: UnicodeSubset, other: object) -> Any:
+    """Intersect singleton operands without enumerating the left difference.
+
+    elementpath otherwise constructs every non-intersection code point and then
+    discards each one.  With only singleton code points on the right, membership
+    tests produce the same ordered internal representation directly.  Ranges and
+    every other operand kind retain the substrate implementation.
+    """
+    if isinstance(other, UnicodeSubset):
+        singletons = other.codepoints
+        if all(isinstance(codepoint, int) for codepoint in singletons):
+            values = sorted({cp for cp in singletons if isinstance(cp, int)})
+            value_set = frozenset(values)
+            intersection: list[int | tuple[int, int]] = []
+            for codepoint in self.codepoints:
+                if isinstance(codepoint, int):
+                    if codepoint in value_set:
+                        intersection.append(codepoint)
+                    continue
+
+                start, end = codepoint
+                index = bisect_left(values, start)
+                while index < len(values) and values[index] < end:
+                    run_start = values[index]
+                    run_end = run_start + 1
+                    index += 1
+                    while index < len(values) and run_end < end and values[index] == run_end:
+                        run_end += 1
+                        index += 1
+                    intersection.append(
+                        run_start if run_end == run_start + 1 else (run_start, run_end)
+                    )
+            self.codepoints = intersection
+            return self
+    return _ORIGINAL_INTERSECTION_UPDATE(self, other)
 
 
 def _original_call(
@@ -111,7 +157,7 @@ def _patch_loaded_modules() -> None:
 
 
 def install_regex_translation_cache() -> bool:
-    """Install the memo once per process for callers that install sequentially.
+    """Install the regex optimizations once per process for sequential callers.
 
     Returns ``True`` only for the call that installs it; a later call changes
     nothing and returns ``False``.
@@ -122,6 +168,7 @@ def install_regex_translation_cache() -> bool:
     # Patch the definition module first so modules imported after this point
     # bind the wrapper; the scan then covers modules imported before it.
     elementpath.regex.patterns.translate_pattern = translate_pattern
+    UnicodeSubset.__iand__ = _intersection_update  # type: ignore[method-assign]
     _patch_loaded_modules()
     _INSTALLED = True
     return True

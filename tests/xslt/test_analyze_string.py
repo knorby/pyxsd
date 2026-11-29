@@ -594,6 +594,26 @@ def test_xpath_regex_accepts_normative_extensions() -> None:
     assert matches("[\\]]", "]") == ["]"]
 
 
+def test_analyze_string_searches_past_non_matching_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyxsd.xslt.runtime.text import (
+        AnalyzedSubstring,
+        CompiledXPathRegex,
+        analyze_string,
+        compile_xpath_regex,
+    )
+
+    def unexpected_position_match(self: CompiledXPathRegex, text: str, position: int) -> None:
+        raise AssertionError("the scan retried a non-matching position")
+
+    monkeypatch.setattr(CompiledXPathRegex, "match", unexpected_position_match)
+    assert analyze_string(compile_xpath_regex("z"), "abcdefz") == (
+        AnalyzedSubstring(False, "abcdef"),
+        AnalyzedSubstring(True, "z", ("z",)),
+    )
+
+
 def test_analyze_string_rejects_foreign_and_unknown_children() -> None:
     for content in ("<foreign/>", '<xsl:if test="true()"/>'):
         source = stylesheet(

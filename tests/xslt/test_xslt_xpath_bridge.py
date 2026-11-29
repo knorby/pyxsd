@@ -1995,3 +1995,87 @@ def test_normalize_anytype_arguments_preserves_occurrence(declared: str, normali
     present.sequence_types = [declared, "xs:string"]
     _normalize_anytype_arguments(present)
     assert present.sequence_types == [normalized, "xs:string"]
+
+
+def test_temporal_map_updates_distinguish_timezone_presence() -> None:
+    source = _stylesheet(
+        """
+        <xsl:variable name="Z" select="xs:dateTime('2020-01-02T03:04:05Z')"/>
+        <xsl:variable name="A" select="xs:dateTime('2020-01-02T03:04:05')"/>
+        <xsl:template name="main">
+          <out>
+            <xsl:variable name="M" select="map{$A: 1, $Z: 1}"/>
+            <a>{map:size($M)}</a>
+            <xsl:variable name="M" select="map:put($M, $A, 2)"/>
+            <b>{map:size($M)}:{map:get($M, $A)}</b>
+            <xsl:variable name="M" select="map:put($M, $Z, 2)"/>
+            <c>{map:size($M)}:{map:get($M, $Z)}</c>
+            <xsl:variable name="M" select="map:remove($M, $A)"/>
+            <d>{map:size($M)}:{map:get($M, $A)}</d>
+            <xsl:variable name="M" select="map:remove($M, $Z)"/>
+            <e>{map:size($M)}:{map:get($M, $Z)}</e>
+            <f>{map:size(map:remove(map{$A: 1, $Z: 1}, ()))}</f>
+          </out>
+        </xsl:template>
+        """,
+        namespaces={"map": "http://www.w3.org/2005/xpath-functions/map"},
+        attributes=' expand-text="true" exclude-result-prefixes="map xs"',
+    )
+
+    serialized = transform(source, initial_template="main").serialize()
+    for expected in (
+        "<a>2</a>",
+        "<b>2:2</b>",
+        "<c>2:2</c>",
+        "<d>1:</d>",
+        "<e>0:</e>",
+        "<f>2</f>",
+    ):
+        assert expected in serialized
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "map:put((), 'a', 1)",
+        "map:put('not-a-map', 'a', 1)",
+        "map:put(map {}, (), 1)",
+        "map:put(map {}, ('a', 'b'), 1)",
+        "map:put(map {}, map {}, 1)",
+        "map:remove((), 'a')",
+        "map:remove('not-a-map', 'a')",
+        "map:remove(map {}, map {})",
+    ],
+)
+def test_map_update_functions_validate_their_operands(expression: str) -> None:
+    source = _stylesheet(
+        f'<xsl:template name="main"><xsl:value-of select="{expression}"/></xsl:template>',
+        namespaces={"map": "http://www.w3.org/2005/xpath-functions/map"},
+    )
+    assert error_code(lambda: transform(source, initial_template="main")) == "XPTY0004"
+
+
+def test_map_updates_atomize_node_keys() -> None:
+    source = _stylesheet(
+        """<xsl:template name="main">
+        <xsl:variable name="M" select="map:put(map {}, /doc/PUBLISHER, 1)"/>
+        <xsl:value-of select="map:size($M) || ':' || map:get($M, 'key')"/>
+        </xsl:template>""",
+        namespaces={"map": "http://www.w3.org/2005/xpath-functions/map"},
+    )
+    result = transform(
+        source,
+        b"<doc><PUBLISHER>key</PUBLISHER></doc>",
+        initial_template="main",
+    )
+    assert result.principal[0].string_value == "1:1"
+
+
+def test_map_remove_accepts_multiple_keys() -> None:
+    source = _stylesheet(
+        """<xsl:template name="main"><xsl:value-of
+        select="map:size(map:remove(map {'a': 1, 'b': 2}, ('a', 'b')))"
+        /></xsl:template>""",
+        namespaces={"map": "http://www.w3.org/2005/xpath-functions/map"},
+    )
+    assert transform(source, initial_template="main").principal[0].string_value == "0"

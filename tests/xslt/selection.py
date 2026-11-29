@@ -30,7 +30,7 @@ unbounded, which no bounded declaration covers.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
@@ -302,6 +302,25 @@ def inapplicability(case: TestCase, profile: FeatureProfile) -> Outcome | None:
 def select_cases(catalog: Catalog, profile: FeatureProfile) -> tuple[TestCase, ...]:
     """Every case applicable to *profile*, in catalog order."""
     return tuple(case for case in catalog.cases.values() if inapplicability(case, profile) is None)
+
+
+def shard_cases(cases: Sequence[TestCase], shard: str | None) -> tuple[TestCase, ...]:
+    """Return one deterministic ``INDEX/COUNT`` slice of selected cases.
+
+    A missing shard preserves the complete sequence.  Interleaving catalog order
+    keeps related cases from concentrating in one worker while guaranteeing that
+    every case belongs to exactly one shard.
+    """
+    if shard is None:
+        return tuple(cases)
+    match = re.fullmatch(r"(?P<index>[1-9]\d*)/(?P<count>[1-9]\d*)", shard)
+    if match is None:
+        raise ValueError("PYXSD_XSLT_SHARD must be a positive INDEX/COUNT pair")
+    index = int(match["index"])
+    count = int(match["count"])
+    if index > count:
+        raise ValueError("PYXSD_XSLT_SHARD requires INDEX <= COUNT")
+    return tuple(cases[index - 1 :: count])
 
 
 #: Capabilities the XSLT 3.0 target profile claims in addition to the versions.
