@@ -438,7 +438,7 @@ class _ClosureResolver:
 
     def _read(self, requested: str, at: SourceElement) -> ResourceData:
         if self._policy is not None:
-            return read_resource(requested, self._policy, purpose="schema")
+            return read_resource(requested, self._policy, purpose="schema", base=_policy_base(at))
         local = require_local_reference(requested, purpose="schema")
         try:
             content = Path(local).read_bytes()
@@ -494,7 +494,10 @@ def resolve_resources(
     depth-first load order.
 
     ``resource_policy`` authorizes every nested read; admitting the root does
-    not authorize a dependency.  A denied nested read raises
+    not authorize a dependency.  Each nested read names the canonical identity
+    of the containing document as its base, so a policy that distinguishes
+    roots from dependencies sees every include and external extends as a
+    dependency of the resource that referenced it.  A denied nested read raises
     :class:`~pyxsd.resource_policy.ResourcePolicyError`, an unresolved
     reference or cycle raises
     :class:`~pyxsd.schematron.errors.SchematronCompileError`, and an exhausted
@@ -532,6 +535,21 @@ def _containing_base(wrapper: SourceElement) -> str:
     if wrapper.base_uri is not None:
         return wrapper.base_uri
     return _document_identity(wrapper.element.document)
+
+
+def _policy_base(wrapper: SourceElement) -> str | None:
+    """The policy base for a dependency referenced on *wrapper*'s document.
+
+    A policy must see a dependency as a dependency, so its base is the
+    canonical identity of the containing document exactly as that policy
+    admitted it.  It is never the XDM ``file`` URI of the referencing element,
+    which carries ``xml:base`` fixup, and it is never omitted: without a base
+    the built-in remote policy would authorize the read as a fresh root and
+    reset the closure's budgets.  An anonymous stream names no directory, so
+    its dependencies are read without a base, exactly as XSD reads them.
+    """
+    identity = _document_identity(wrapper.element.document)
+    return None if identity == MEMORY_SOURCE else identity
 
 
 def _split_reference(href: str) -> tuple[str, str]:

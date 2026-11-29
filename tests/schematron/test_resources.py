@@ -1150,7 +1150,16 @@ def test_nested_reads_pass_through_the_policy_and_are_cached_by_identity(
     canonical = [str(path.resolve()) for path in (root_path, left_path, common_path, right_path)]
     assert [read[0] for read in policy.reads] == canonical
     assert [read[2] for read in policy.reads] == ["schema"] * 4
-    assert all(read[1] is None for read in policy.reads)
+    # Only the root is read without a base. Every dependency names the
+    # canonical identity of the document that referenced it, so a policy sees
+    # it as a dependency of that resource rather than as a fresh root.
+    root_identity = str(root_path.resolve())
+    assert [read[1] for read in policy.reads] == [
+        None,
+        root_identity,
+        str(left_path.resolve()),
+        root_identity,
+    ]
     assert tuple(document.source_name for document in resolved.resources) == tuple(canonical)
 
 

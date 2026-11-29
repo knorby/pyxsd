@@ -15,9 +15,12 @@ with a replaced root or edited bound tree, raises
 :class:`~pyxsd.xdm.errors.XdmInputError`; its raw source is never reparsed.
 
 A compile-time resource policy authorizes schema includes, external extends,
-and imported XSLT declarations. It is not validation authority: a validation
-without an explicit ``resource_policy`` reads only local files, so callers
-grant instance and subordinate-document access per validation.
+and imported XSLT declarations. The whole closure compiles inside the policy's
+per-compilation scope, and every dependency read names its containing resource
+as the base, so no dependency is ever authorized as a fresh root. It is not
+validation authority: a validation without an explicit ``resource_policy``
+reads only local files, so callers grant instance and subordinate-document
+access per validation.
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ from pyxsd.namespaces import NamespaceContext
 from pyxsd.resource_policy import (
     ResourceData,
     ResourcePolicy,
+    is_root_read_source,
+    policy_compilation,
     read_resource,
     reject_parser_override,
     source_identifier,
@@ -103,9 +108,14 @@ class SchematronSchema:
         without one it is a policy denial rather than a filesystem path.
 
         ``resource_policy`` owns reading and parsing the schema and every
-        include, external extends, and XSLT module it names. ``xml_policy`` and
-        ``xml_limits`` configure parsing only when no resource policy is
-        supplied; combining them is rejected before any input is read.
+        include, external extends, and XSLT module it names. The whole
+        closure compiles inside the policy's per-compilation scope, the same
+        scope :func:`pyxsd.compile` enters, so a policy that distinguishes a
+        root from a dependency authorizes none of those reads as a fresh root
+        and accounts every one against the same closure budgets.
+        ``xml_policy`` and ``xml_limits`` configure parsing only when no
+        resource policy is supplied; combining them is rejected before any
+        input is read.
 
         ``query_binding`` overrides the authored ``@queryBinding``. ``limits``
         bounds resource closure, expansion, and expression compilation.
@@ -119,20 +129,21 @@ class SchematronSchema:
             admitted = io.BytesIO(bytes(source))
         else:
             admitted = source
-        loaded = load_schema_source(
-            admitted,
-            resource_policy=resource_policy,
-            xml_policy=xml_policy,
-            xml_limits=xml_limits,
-        )
-        resolved = resolve_resources(loaded, resource_policy=resource_policy, limits=limits)
-        expanded = expand_abstract(resolved, limits=limits)
-        compiled = compile_expanded(
-            expanded,
-            query_binding=query_binding,
-            resource_policy=resource_policy,
-            limits=limits,
-        )
+        with policy_compilation(resource_policy, root_read=is_root_read_source(source)):
+            loaded = load_schema_source(
+                admitted,
+                resource_policy=resource_policy,
+                xml_policy=xml_policy,
+                xml_limits=xml_limits,
+            )
+            resolved = resolve_resources(loaded, resource_policy=resource_policy, limits=limits)
+            expanded = expand_abstract(resolved, limits=limits)
+            compiled = compile_expanded(
+                expanded,
+                query_binding=query_binding,
+                resource_policy=resource_policy,
+                limits=limits,
+            )
         return cls(compiled)
 
     def validate(

@@ -181,7 +181,11 @@ Resource access is explicit and separate at each stage:
 A compile policy is never reused as validation authority. Validation without a
 policy is local-only, even when the schema was compiled with a remote-capable
 policy. `pyxsd.RemoteResourcePolicy` is the built-in opt-in for remote reads;
-see {doc}`xml-security` for its authorization and budget rules. Each admitted
+see {doc}`xml-security` for its authorization and budget rules. The whole
+schema closure compiles inside the policy's per-compilation scope, and every
+dependency read names its containing document as the base, so a policy that
+distinguishes a root from a dependency never treats an include as a fresh
+root and accounts the entire closure against one budget. Each admitted
 document is retained once by its resolved identity, and a cycle in the source
 closure is a compile error.
 

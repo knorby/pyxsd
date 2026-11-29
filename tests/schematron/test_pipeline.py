@@ -1,0 +1,436 @@
+"""Whole-pipeline contracts that the per-stage suites cannot observe.
+
+Each test here drives the public :func:`pyxsd.schematron.compile` and
+``SchematronSchema.validate`` facade across stage boundaries: the built-in
+:class:`~pyxsd.remote.RemoteResourcePolicy` state machine over the complete
+schema closure, the root XML parser controls carried into dependencies, one
+compile budget shared by resource closure and abstract expansion, anonymous
+pattern serialization, and the public failure taxonomy at the XSLT host and
+expression boundaries.
+
+Every remote test injects an in-memory transport and resolver; the autouse
+fixture turns any real socket use into a failure, so nothing reaches the
+network.
+"""
+
+from __future__ import annotations
+
+import io
+import socket
+from pathlib import Path
+from threading import Barrier
+from typing import Any
+
+import pytest
+from tests.xslt.support import run_workers
+
+from pyxsd.remote import (
+    AddressResolver,
+    RemoteLimits,
+    RemoteResourcePolicy,
+    RemoteResponse,
+    RemoteTransportError,
+)
+from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.schematron import (
+    SchematronCompileError,
+    SchematronSchema,
+)
+from pyxsd.schematron import compile as compile_schematron
+
+NS = "http://purl.oclc.org/dsdl/schematron"
+SVRL = "http://purl.oclc.org/dsdl/svrl"
+XSLT = "http://www.w3.org/1999/XSL/Transform"
+GLOBAL_ADDRESS = "93.184.216.34"
+
+ROOT = "https://a.example/schemas/root.sch"
+CHILD = "https://a.example/schemas/child.sch"
+MID = "https://a.example/schemas/mid.sch"
+TYPES = "https://a.example/schemas/types.sch"
+OTHER = "https://b.example/other.sch"
+LIB = "https://b.example/lib.xsl"
+
+
+def _schema(body: str, *, attrs: str = "") -> str:
+    return f'<schema xmlns="{NS}" xmlns:xsl="{XSLT}"{attrs}>{body}</schema>'
+
+
+def _pattern(identifier: str, body: str = "") -> str:
+    return f'<pattern xmlns="{NS}" id="{identifier}">{body}</pattern>'
+
+
+def _rule(check_id: str = "a") -> str:
+    """One rule that always fails, in whichever element shape a test splices."""
+    return f'<rule xmlns="{NS}" context="/root"><assert id="{check_id}" test="false()">x</assert></rule>'
+
+
+class _NamedStream(io.BytesIO):
+    """A binary stream that carries a source name, like an open file."""
+
+    def __init__(self, data: bytes, name: str) -> None:
+        super().__init__(data)
+        self.name = name
+
+
+def _response(
+    url: str, content: str, *, status: int = 200, headers: dict[str, str] | None = None
+) -> RemoteResponse:
+    return RemoteResponse(url, status, headers or {}, content.encode("utf-8"))
+
+
+class _Transport:
+    """An in-memory transport that records every request it serves."""
+
+    def __init__(self, responses: dict[str, Any]) -> None:
+        self.responses = dict(responses)
+        self.requests: list[str] = []
+
+    def fetch(self, url: str, *, limits: RemoteLimits) -> RemoteResponse:
+        self.requests.append(url)
+        response = self.responses[url]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class _Resolver:
+    """Resolve every host to one public address."""
+
+    def __call__(self, host: str, port: int) -> list[str]:
+        return [GLOBAL_ADDRESS]
+
+
+RESOLVER: AddressResolver = _Resolver()
+
+
+def _remote(transport: _Transport, **kwargs: Any) -> RemoteResourcePolicy:
+    kwargs.setdefault("resolver", RESOLVER)
+    return RemoteResourcePolicy(transport=transport, **kwargs)
+
+
+class _RecordingRemotePolicy(RemoteResourcePolicy):
+    """The built-in policy, recording the ``(source, base, purpose)`` of each read."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source: str, *, base: str | None, purpose: Any) -> Any:
+        self.reads.append((source, base, purpose))
+        return super().read(source, base=base, purpose=purpose)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    def deny(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a remote resource test attempted real network access")
+
+    monkeypatch.setattr(socket, "socket", deny)
+    monkeypatch.setattr(socket, "getaddrinfo", deny)
+
+
+# -- the built-in remote policy over the complete schema closure --------------
+
+
+def _local_root(tmp_path: Path, href: str, *, attrs: str = "") -> Path:
+    path = tmp_path / "root.sch"
+    path.write_text(_schema(f'<include href="{href}"/>', attrs=attrs), encoding="utf-8")
+    return path
+
+
+def test_a_local_schema_cannot_fetch_a_remote_dependency_by_default(tmp_path: Path) -> None:
+    root = _local_root(tmp_path, CHILD)
+    transport = _Transport({CHILD: _response(CHILD, _pattern("remote", _rule("a")))})
+
+    with pytest.raises(ResourcePolicyError, match="allow_local_remote"):
+        compile_schematron(root, resource_policy=_remote(transport))
+
+    assert transport.requests == []
+
+
+def test_a_local_schema_remote_dependency_needs_the_flag(tmp_path: Path) -> None:
+    root = _local_root(tmp_path, CHILD)
+    transport = _Transport({CHILD: _response(CHILD, _pattern("remote", _rule("a")))})
+
+    schema = compile_schematron(root, resource_policy=_remote(transport, allow_local_remote=True))
+
+    assert isinstance(schema, SchematronSchema)
+    assert transport.requests == [CHILD]
+    assert [outcome.check_id for outcome in schema.validate(b"<root/>").outcomes] == ["a"]
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["bytes", "named-stream"])
+def test_a_stream_schema_dependency_is_never_a_remote_root(named: bool, tmp_path: Path) -> None:
+    document = _schema(f'<include href="{ROOT}"/>').encode()
+    name = str(tmp_path / "stream.sch")
+    responses = {
+        ROOT: _response(ROOT, _pattern("remote", '<include href="child.sch"/>')),
+        CHILD: _response(CHILD, _rule("a")),
+    }
+
+    def source() -> Any:
+        return _NamedStream(document, name) if named else document
+
+    def compile_stream(**limits: Any) -> SchematronSchema:
+        policy = _remote(
+            _Transport(responses), allow_local_remote=True, limits=RemoteLimits(**limits)
+        )
+        return compile_schematron(source(), resource_policy=policy)
+
+    # Without the flag the stream's reference is a local-to-remote dependency.
+    transport = _Transport(responses)
+    with pytest.raises(ResourcePolicyError, match="allow_local_remote"):
+        compile_schematron(source(), resource_policy=_remote(transport))
+    assert transport.requests == []
+
+    # With the flag both reads are dependencies inside the stream's own
+    # closure: no root read was ever available to claim, so one resource
+    # budget admits exactly one of them and the second is refused.
+    with pytest.raises(ResourcePolicyError, match="resources=1") as refused:
+        compile_stream(resources=1)
+    assert not isinstance(refused.value, SchematronCompileError)
+
+    schema = compile_stream(resources=2)
+    assert schema.validate(b"<root/>").is_valid is False
+
+
+def test_a_remote_root_admits_its_same_origin_dependencies() -> None:
+    transport = _Transport(
+        {
+            ROOT: _response(ROOT, _schema('<include href="child.sch"/>')),
+            CHILD: _response(CHILD, _pattern("child", _rule("a"))),
+        }
+    )
+
+    schema = compile_schematron(ROOT, resource_policy=_remote(transport))
+
+    assert transport.requests == [ROOT, CHILD]
+    assert [outcome.check_id for outcome in schema.validate(b"<root/>").outcomes] == ["a"]
+
+
+def test_a_remote_root_cross_origin_dependency_is_denied_before_the_fetch() -> None:
+    transport = _Transport(
+        {
+            ROOT: _response(ROOT, _schema(f'<include href="{OTHER}"/>')),
+            OTHER: _response(OTHER, _pattern("other", _rule("a"))),
+        }
+    )
+
+    with pytest.raises(ResourcePolicyError, match="cross-origin"):
+        compile_schematron(ROOT, resource_policy=_remote(transport))
+
+    assert transport.requests == [ROOT]
+
+
+def test_a_remote_root_cross_origin_dependency_needs_an_allowed_origin() -> None:
+    transport = _Transport(
+        {
+            ROOT: _response(ROOT, _schema(f'<include href="{OTHER}"/>')),
+            OTHER: _response(OTHER, _pattern("other", _rule("a"))),
+        }
+    )
+
+    schema = compile_schematron(
+        ROOT, resource_policy=_remote(transport, allowed_origins=("https://b.example",))
+    )
+
+    assert transport.requests == [ROOT, OTHER]
+    assert schema.validate(b"<root/>").is_valid is False
+
+
+def _chain() -> dict[str, RemoteResponse]:
+    """A root that includes a pattern that includes one more resource."""
+    return {
+        ROOT: _response(ROOT, _schema('<include href="mid.sch"/>')),
+        MID: _response(MID, _pattern("mid", '<include href="types.sch"/>')),
+        TYPES: _response(TYPES, _rule("a")),
+    }
+
+
+def test_dependency_depth_is_bounded_across_the_whole_closure() -> None:
+    tight = _Transport(_chain())
+
+    with pytest.raises(ResourcePolicyError, match="depth=1"):
+        compile_schematron(ROOT, resource_policy=_remote(tight, limits=RemoteLimits(depth=1)))
+    assert tight.requests == [ROOT, MID]
+
+    exact = _Transport(_chain())
+    schema = compile_schematron(ROOT, resource_policy=_remote(exact, limits=RemoteLimits(depth=2)))
+    assert exact.requests == [ROOT, MID, TYPES]
+    assert schema.validate(b"<root/>").is_valid is False
+
+
+def test_the_remote_resource_budget_covers_every_dependency() -> None:
+    transport = _Transport(_chain())
+
+    with pytest.raises(ResourcePolicyError, match="resources=1"):
+        compile_schematron(
+            ROOT, resource_policy=_remote(transport, limits=RemoteLimits(resources=1))
+        )
+
+    # The second unique URL is refused before its request: no read is a root.
+    assert transport.requests == [ROOT]
+
+
+def test_the_closure_byte_budget_spans_the_root_and_its_dependencies() -> None:
+    root_doc = _schema('<include href="child.sch"/>')
+    child_doc = _pattern("child", _rule("a"))
+    budget = len(root_doc) + len(child_doc)
+
+    def transport() -> _Transport:
+        return _Transport({ROOT: _response(ROOT, root_doc), CHILD: _response(CHILD, child_doc)})
+
+    response = max(len(root_doc), len(child_doc))
+    exact = RemoteLimits(response_bytes=response, closure_bytes=budget)
+    assert compile_schematron(ROOT, resource_policy=_remote(transport(), limits=exact))
+
+    over = RemoteLimits(response_bytes=response, closure_bytes=budget - 1)
+    with pytest.raises(ResourcePolicyError, match="closure_bytes"):
+        compile_schematron(ROOT, resource_policy=_remote(transport(), limits=over))
+
+
+def test_the_redirect_budget_is_shared_by_the_root_and_its_dependencies() -> None:
+    final_root = "https://a.example/schemas/real/root.sch"
+    redirecting_types = "https://a.example/schemas/real/types.sch"
+    final_types = "https://a.example/schemas/real/deep/types.sch"
+    responses = {
+        ROOT: _response(ROOT, "", status=302, headers={"Location": "real/root.sch"}),
+        final_root: _response(final_root, _schema('<include href="types.sch"/>')),
+        redirecting_types: _response(
+            redirecting_types, "", status=302, headers={"Location": "deep/types.sch"}
+        ),
+        final_types: _response(final_types, _pattern("types", _rule("a"))),
+    }
+
+    shared = _Transport(responses)
+    with pytest.raises(ResourcePolicyError, match="redirects=1"):
+        compile_schematron(ROOT, resource_policy=_remote(shared, limits=RemoteLimits(redirects=1)))
+    assert shared.requests == [ROOT, final_root, redirecting_types]
+
+    exact = _Transport(responses)
+    schema = compile_schematron(
+        ROOT, resource_policy=_remote(exact, limits=RemoteLimits(redirects=2))
+    )
+    assert exact.requests == [ROOT, final_root, redirecting_types, final_types]
+    assert schema.validate(b"<root/>").is_valid is False
+
+
+def test_a_remote_schema_cannot_pivot_to_a_local_include() -> None:
+    transport = _Transport({ROOT: _response(ROOT, _schema(r'<include href="C:\secrets\x.sch"/>'))})
+
+    with pytest.raises(ResourcePolicyError, match="pivot"):
+        compile_schematron(ROOT, resource_policy=_remote(transport, allow_local_remote=True))
+
+    assert transport.requests == [ROOT]
+
+
+def test_the_policy_sees_the_canonical_containing_resource_as_the_base(
+    tmp_path: Path,
+) -> None:
+    # An xml:base changes the XDM base URI of the referencing element; the
+    # policy base stays the canonical identity of the containing document.
+    local = tmp_path / "sub" / "local.sch"
+    local.parent.mkdir(parents=True)
+    local.write_text(_pattern("local", _rule("local-check")), encoding="utf-8")
+    root = tmp_path / "root.sch"
+    root.write_text(
+        _schema(f'<include href="local.sch"/><include href="{CHILD}"/>', attrs=' xml:base="sub/"'),
+        encoding="utf-8",
+    )
+    transport = _Transport({CHILD: _response(CHILD, _pattern("remote", _rule("remote-check")))})
+    policy = _RecordingRemotePolicy(transport=transport, resolver=RESOLVER, allow_local_remote=True)
+
+    compile_schematron(root, resource_policy=policy)
+
+    assert policy.reads == [
+        (str(root), None, "schema"),
+        (str(local.resolve()), str(root.resolve()), "schema"),
+        (CHILD, str(root.resolve()), "schema"),
+    ]
+    assert transport.requests == [CHILD]
+
+
+def test_a_redirected_root_passes_its_canonical_url_as_the_dependency_base() -> None:
+    final_root = "https://a.example/schemas/real/root.sch"
+    final_child = "https://a.example/schemas/real/child.sch"
+    transport = _Transport(
+        {
+            ROOT: _response(ROOT, "", status=302, headers={"Location": "real/root.sch"}),
+            final_root: _response(final_root, _schema('<include href="child.sch"/>')),
+            final_child: _response(final_child, _pattern("child", _rule("a"))),
+        }
+    )
+    policy = _RecordingRemotePolicy(transport=transport, resolver=RESOLVER)
+
+    compile_schematron(ROOT, resource_policy=policy)
+
+    assert policy.reads == [
+        (ROOT, None, "schema"),
+        (final_child, final_root, "schema"),
+    ]
+    assert transport.requests == [ROOT, final_root, final_child]
+
+
+def test_one_policy_gives_sequential_compiles_separate_closures() -> None:
+    first = "https://a.example/one.sch"
+    second = "https://a.example/two.sch"
+    child = "https://a.example/child.sch"
+    transport = _Transport(
+        {
+            first: _response(first, _schema('<include href="child.sch"/>')),
+            second: _response(second, _schema('<include href="child.sch"/>')),
+            child: _response(child, _pattern("child", _rule("a"))),
+        }
+    )
+    policy = _remote(transport, limits=RemoteLimits(resources=2))
+
+    for url in (first, second):
+        assert compile_schematron(url, resource_policy=policy)
+
+    assert transport.requests == [first, child, second, child]
+
+
+def test_concurrent_compiles_share_one_policy_without_sharing_a_closure() -> None:
+    workers = 8
+    roots = [f"https://a.example/one-{index}/root.sch" for index in range(workers)]
+    children = [f"https://a.example/one-{index}/child.sch" for index in range(workers)]
+    root_docs = {
+        root: _schema('<include href="child.sch"/>', attrs=f' id="s{index}"')
+        for index, root in enumerate(roots)
+    }
+    responses: dict[str, Any] = {root: _response(root, doc) for root, doc in root_docs.items()}
+    responses.update(
+        {child: _response(child, _pattern("remote", _rule("a"))) for child in children}
+    )
+    # Each closure is exactly two resources and exactly its own two bodies.
+    body = len(root_docs[roots[0]]) + len(_pattern("remote", _rule("a")))
+    policy = _remote(
+        _Transport(responses),
+        limits=RemoteLimits(resources=2, response_bytes=body, closure_bytes=body),
+    )
+    barrier = Barrier(workers, timeout=60)
+
+    def work(index: int, _barrier: Barrier = barrier) -> tuple[str, list[str]]:
+        _barrier.wait()
+        schema = compile_schematron(roots[index], resource_policy=policy)
+        report = schema.validate(b"<root/>")
+        return roots[index], [outcome.check_id for outcome in report.outcomes]
+
+    results = run_workers(barrier, work)
+
+    assert [root for root, _ in results] == roots
+    assert all(outcomes == ["a"] for _, outcomes in results)
+
+
+def test_a_transport_failure_for_a_dependency_keeps_its_own_identity() -> None:
+    transport = _Transport(
+        {
+            ROOT: _response(ROOT, _schema('<include href="child.sch"/>')),
+            CHILD: RemoteTransportError("offline"),
+        }
+    )
+
+    with pytest.raises(RemoteTransportError, match="offline"):
+        compile_schematron(ROOT, resource_policy=_remote(transport))
+
+    assert transport.requests == [ROOT, CHILD]
