@@ -6,6 +6,12 @@ It may be shared: every :meth:`SchematronSchema.validate` call opens its own
 expression session, variables, document registry, and execution budget, so no
 per-instance state or parser posture crosses validations.
 
+Top-level ``sch:param`` declarations are immutable compiled definitions with
+query-fragment defaults, and :meth:`SchematronSchema.validate` accepts
+session-local ``parameters`` overrides for them. Typed ``sch:let/@as``
+variables, dynamic check metadata, and XSLT 3.0 message text value templates
+evaluate through the same per-validation session.
+
 Raw schema and instance sources are admitted once through the supplied
 :class:`~pyxsd.resource_policy.ResourcePolicy` or XML parser policy. An
 already-built XDM document or node is used unchanged, and a captured common
@@ -27,8 +33,9 @@ from __future__ import annotations
 
 import io
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard
 from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
@@ -175,6 +182,7 @@ class SchematronSchema:
         instance: SchematronSource | XdmDocument | XdmNode | Document,
         *,
         phase: str | None = None,
+        parameters: Mapping[str, Any] | None = None,
         resource_policy: ResourcePolicy | None = None,
         xml_policy: XmlParserPolicy | None = None,
         xml_limits: XmlLimits | None = None,
@@ -198,6 +206,16 @@ class SchematronSchema:
         :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
         ``stage="phase"``.
 
+        ``parameters`` supplies values for the compiled schema's top-level
+        ``sch:param`` declarations. pyxsd implements the standard's optional
+        user-supplied value this way: a key must name a declared parameter and
+        a value is a primitive, XDM item, or sequence, converted through the
+        host's XDM machinery. An undeclared name, an unsupported Python value,
+        or a failed conversion raises
+        :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
+        ``stage="parameters"``. Overrides are session-local and never mutate
+        the compiled schema; omitted parameters keep their evaluated defaults.
+
         ``resource_policy`` authorizes raw instances and every subordinate
         ``document()``/``doc()``/``pattern/@documents`` read. Compilation
         authority is never reused, so ``None`` reaches only local files.
@@ -210,6 +228,7 @@ class SchematronSchema:
             self._compiled,
             _instance_xdm(instance, resource_policy, xml_policy, xml_limits),
             phase=phase,
+            parameters=parameters,
             resource_policy=resource_policy,
             limits=limits,
         )

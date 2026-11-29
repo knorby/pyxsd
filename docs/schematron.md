@@ -264,6 +264,51 @@ processing instructions in compiled message content cannot be represented in
 the native message model, so they are rejected with a compile error at their
 containing message element rather than silently dropped.
 
+## 2025 typed values, parameters, and templates
+
+`sch:let/@as` declares a typed variable under the `xslt2` and `xslt3`
+bindings. The host compiles the sequence type once and every validation
+coerces the evaluated value with it, including cardinality and item type; a
+failure is an operational error carrying the declaration and instance. A
+typed element-content variable binds the sequence constructor's own result,
+without the implicit document wrapper an untyped content variable has.
+Typed variables are rejected under `xslt` because XSLT 1.0 defines no
+sequence types.
+
+A top-level `sch:param` declares a schema parameter. Its `@name` is an
+unqualified NCName, unique across the resolved schema and library closure, and
+its required `@value` is a query fragment evaluated at the primary instance
+root. Defaults evaluate in lexical declaration order, so a later default may
+reference an earlier parameter, and every root, phase, pattern, rule, check,
+subject, `documents`, and message expression sees the declared names. The
+pinned final grammar defines no schema-parameter `@as`, so one is a compile
+error.
+
+`SchematronSchema.validate(..., parameters=...)` is pyxsd's
+implementation-defined way to supply the standard's optional user value. An
+override replaces its declaration's default before any root or later variable
+runs, and is session-local: concurrent validations with different overrides
+never share values. A key must name a declared parameter. A value is a
+primitive, XDM item, or sequence passed through the host's XDM conversion and
+the active profile's item-kind check; a `dict`, set, `None`, or other
+unsupported Python value raises `SchematronEvaluationError` with
+`stage="parameters"` instead of an ad-hoc string conversion.
+
+Check `@flag`, `@role`, and `@severity` are literal when they contain no braces
+and are not exactly `$name`. An exact `$name` reference evaluates at the rule
+context, and any other value is an XSLT attribute value template, with
+escaped braces. Resolved flags split into ordered whitespace tokens. The
+reserved `fatal`, `error`, `warning`, and `info` severities never change
+validity, the failed/report outcome kind, or generic issue severity.
+
+Under `xslt3`, message text supports text value templates with escaped braces,
+multiple expressions, variables, and `current()` at the rule focus. This
+implementation-defined option applies to check, diagnostic, and property
+messages, including text inside `emph`, `span`, `dir`, and foreign markup.
+Under `xslt` and `xslt2` braces remain literal and are never parsed as
+expressions. A dynamic message failure is an operational error with the
+message part's provenance.
+
 ## SVRL and JSON
 
 `report.to_svrl()` serializes ISO SVRL from the native report; no instance text
@@ -294,17 +339,18 @@ represented losslessly with `SchematronSerializationError`.
 This page documents the standalone core checkpoint. Embedded Schematron in
 XSD `appinfo` or RELAX NG annotations, CLI commands, and MCP tools are not
 claimed here. Full ISO/IEC 19757-3:2025 completion is a follow-on phase; this
-core accepts `schematronEdition="2025"` as an edition value but rejects the
-2025 constructs it does not implement:
+core accepts `schematronEdition="2025"` as an edition value. Typed
+`sch:let/@as` variables, schema-level `sch:param` parameters with
+`validate(..., parameters=...)` overrides, dynamic `flag`/`role`/`severity`
+metadata, and `xslt3` message text value templates are implemented. The core
+still rejects the 2025 constructs it does not implement:
 
 - `sch:group` and `sch:rules` containers;
-- a schema-level `sch:param` external parameter;
-- typed variables declared with `sch:let/@as`;
 - dynamic `sch:phase/@when` and partial `sch:phase/@from`;
 - `sch:rule/@visit-each`;
-- dynamic check severity (`sch:assert`/`sch:report/@severity`, listed here as
-  `sch:severity`);
-- the 2025 `sch:library` root.
+- the 2025 `sch:library` root as a standalone validation schema (a library
+  remains admissible as a definition source for includes and external
+  extends).
 
 Those constructs raise `SchematronCompileError` with their source occurrence.
 The later 2025 phase will extend this page rather than treating the core as

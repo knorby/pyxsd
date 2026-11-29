@@ -34,12 +34,9 @@ UNSUPPORTED_BINDINGS = (
 UNSUPPORTED_2025 = (
     "sch:group",
     "sch:rules",
-    "sch:param",
-    "sch:let/@as",
     "sch:phase/@when",
     "sch:phase/@from",
     "sch:rule/@visit-each",
-    "sch:severity",
     "sch:library",
 )
 
@@ -207,6 +204,22 @@ def test_2025_constructs_and_non_core_scope_are_explicit() -> None:
     assert "not claim" in flat.lower() or "not claimed" in flat.lower()
     assert "full 2025 conformance" not in flat.lower()
     assert "2025 completion" in flat.lower() or "follow-on" in flat.lower()
+
+
+def test_page_documents_2025_typed_values_parameters_and_templates() -> None:
+    flat = " ".join(page_text().split())
+    for phrase in (
+        "sch:let/@as",
+        "sch:param",
+        "parameters=",
+        "text value templates",
+        'stage="parameters"',
+        "flag",
+        "role",
+        "severity",
+        "escaped braces",
+    ):
+        assert phrase in flat, phrase
 
 
 def test_page_has_no_xslt_replacement_or_library_marker_framing() -> None:

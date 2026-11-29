@@ -84,3 +84,45 @@ def test_one_schema_validates_documents_concurrently() -> None:
             assert uri == f"urn:instance:{index}"
             assert sorted(messages) == sorted([wanted, other])
             assert all(message in {wanted, other} for message in messages)
+
+
+PARAMETER_SCHEMA = (
+    f"""<schema xmlns="{NS}" xmlns:xsl="{XSLT}" queryBinding="xslt2">
+  <param name="wanted" value="'default'"/>
+  <pattern id="p">
+    <let name="n" value="string-length($wanted)" as="xs:integer"/>
+    <rule context="/root">
+      <assert id="match" test="@value = $wanted">not the wanted value</assert>
+      <report id="seen" test="true()"><value-of select="concat($wanted, ':', $n)"/></report>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+
+def test_schema_parameters_are_isolated_per_validation() -> None:
+    schema = compile_schematron(PARAMETER_SCHEMA)
+
+    for _ in range(ROUNDS):
+        barrier = Barrier(WORKERS, timeout=60)
+
+        def work(index: int, _barrier: Barrier = barrier) -> tuple[str, str]:
+            wanted = f"value-{index}"
+            document = XdmDocument.parse(
+                f'<root value="{wanted}"/>'.encode(), document_uri=f"urn:parameter:{index}"
+            )
+            _barrier.wait()
+            report = schema.validate(document, parameters={"wanted": wanted})
+            default = schema.validate(document)
+            assert report.is_valid is True
+            assert report.outcomes[0].message is not None
+            assert report.outcomes[0].message.text == f"{wanted}:{len(wanted)}"
+            assert default.is_valid is False
+            return report.outcomes[0].message.text, document.document_uri or ""
+
+        results = run_workers(barrier, work)
+
+        for index, (message, uri) in enumerate(results):
+            wanted = f"value-{index}"
+            assert message == f"{wanted}:{len(wanted)}"
+            assert uri == f"urn:parameter:{index}"

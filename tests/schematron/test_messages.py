@@ -500,7 +500,7 @@ def test_flag_tokens_and_link_metadata_are_verbatim() -> None:
     assert own.fpi == "public-id"
     assert own.icon == "urn:icon"
     assert own.language == "en"
-    assert not hasattr(own, "severity")
+    assert own.severity is None
 
     assert inherited.flags == ("rule", "one")
     assert inherited.role == "rule-role"

@@ -11,7 +11,12 @@ not implement.
 Every query is compiled once through the internal
 :class:`~pyxsd.xslt.expression_host.XsltExpressionHost`.  Rule contexts are
 compiled as XSLT match patterns; every other query is a hosted expression.
-Top-level foreign XSLT declarations become one in-memory library module, so
+Under XSLT 2.0/3.0, ``sch:let/@as`` compiles to a hosted sequence type and
+top-level ``sch:param`` defaults compile as schema-scope expressions. Check
+``flag``/``role``/``severity`` values compile to literal, variable, or
+attribute value template forms, and XSLT 3.0 message text compiles to hosted
+text value templates. Top-level foreign XSLT declarations become one in-memory
+library module, so
 keys, stylesheet functions, global variables and parameters, decimal formats,
 accumulators, imported schemas, and templates behave as they do in a
 stylesheet, subject to the selected query binding's XSLT profile.
@@ -33,6 +38,7 @@ from xml.etree import ElementTree as ET
 
 from elementpath.helpers import is_ncname
 
+from pyxsd.locations import IssueLocation
 from pyxsd.namespaces import NamespaceContext
 from pyxsd.resource_policy import (
     ResourceData,
@@ -73,12 +79,15 @@ from pyxsd.schematron.ir import (
     CompiledLet,
     CompiledMarkup,
     CompiledMessagePart,
+    CompiledMetadata,
     CompiledName,
+    CompiledParameter,
     CompiledPattern,
     CompiledPhase,
     CompiledProperty,
     CompiledRule,
     CompiledSchema,
+    CompiledTemplateText,
     CompiledText,
     CompiledValueOf,
     SourceElement,
@@ -92,6 +101,8 @@ from pyxsd.xslt.errors import XsltStaticError
 from pyxsd.xslt.expression_host import (
     HostedExpression,
     HostedPattern,
+    HostedSequenceType,
+    HostedTextValueTemplate,
     HostScope,
     LanguageVersion,
     XsltExpressionHost,
@@ -205,6 +216,7 @@ class _Compiler:
         self._has_properties = False
         self._ids: dict[str, int] = {}
         self._check_references: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        self._parameter_wrappers: dict[str, SourceElement] = {}
         self._all_let_names: set[str] = set()
         self._host: XsltExpressionHost | None = None
 
@@ -299,7 +311,7 @@ class _Compiler:
             elif name == RULES_NAME:
                 _fail("an unresolved sch:rules container remained in the expanded schema", child)
             elif name == PARAM_NAME:
-                _unsupported("the schema-level sch:param external parameter", child)
+                self._validate_parameter(child)
             elif name == INCLUDE_NAME:
                 _fail("an unresolved sch:include remained in the expanded schema", child)
             elif name == EXTENDS_NAME:
@@ -351,8 +363,11 @@ class _Compiler:
         if name is None:
             _fail("a let requires a non-empty name", wrapper)
         _require_ncname(name, wrapper, "let name")
-        if wrapper.attribute("as") is not None:
-            _unsupported("sch:let/@as typed variables", wrapper)
+        if wrapper.attribute("as") is not None and self._version == "1.0":
+            _fail(
+                "sch:let/@as typed variables require the xslt2 or xslt3 query binding",
+                wrapper,
+            )
         value = wrapper.attribute("value")
         content = wrapper.children
         if value is not None and content:
@@ -366,6 +381,28 @@ class _Compiler:
                     "it may not contain Schematron elements",
                     child,
                 )
+        self._all_let_names.add(name)
+
+    def _validate_parameter(self, wrapper: SourceElement) -> None:
+        """Validate one schema-level external parameter declaration.
+
+        A schema parameter has an unqualified NCName and a required ``@value``
+        query fragment.  The pinned 2025 grammar defines no ``@as`` on a
+        schema parameter, so one is rejected instead of silently ignored.
+        Names are unique across the resolved schema and library closure because
+        every parameter is one schema-global variable.
+        """
+        name = wrapper.attribute("name")
+        if name is None:
+            _fail("a schema parameter requires a non-empty name", wrapper)
+        _require_ncname(name, wrapper, "parameter name")
+        if wrapper.attribute("as") is not None:
+            _fail("a schema-level sch:param does not accept an as attribute", wrapper)
+        if wrapper.attribute("value") is None:
+            _fail(f"the schema parameter {name!r} requires a value", wrapper)
+        if name in self._parameter_wrappers:
+            _fail(f"duplicate schema parameter name {name!r}", wrapper)
+        self._parameter_wrappers[name] = wrapper
         self._all_let_names.add(name)
 
     def _validate_phase(self, wrapper: SourceElement) -> None:
@@ -478,8 +515,6 @@ class _Compiler:
         kind = "assert" if _name(wrapper) == ASSERT_NAME else "report"
         if wrapper.attribute("test") is None:
             _fail(f"an {kind} requires a test expression", wrapper)
-        if wrapper.attribute("severity") is not None:
-            _unsupported(f"sch:{kind}/@severity", wrapper)
         if wrapper.attribute("id") is not None:
             self._validate_id(wrapper)
         self._validate_message(wrapper, allow_name=True, label=kind)
@@ -708,6 +743,94 @@ class _Compiler:
                 location=wrapper.origin,
             ) from error
 
+    def _sequence_type(
+        self,
+        wrapper: SourceElement,
+        source: str,
+        visible: frozenset[str],
+        label: str,
+    ) -> HostedSequenceType:
+        """Compile one ``let/@as`` sequence type with its declaration location."""
+        assert self._host is not None
+        try:
+            return self._host.sequence_type(
+                source,
+                scope=HostScope(
+                    namespaces=self._namespaces,
+                    variable_names=visible,
+                    base_uri=wrapper.base_uri,
+                ),
+                location=wrapper.origin,
+            )
+        except XsltStaticError as error:
+            raise SchematronCompileError(
+                f"invalid {label} sequence type {source!r}: {error}",
+                location=wrapper.origin,
+            ) from error
+
+    def _metadata(
+        self,
+        wrapper: SourceElement,
+        attribute: str,
+        visible: frozenset[str],
+        label: str,
+    ) -> CompiledMetadata | None:
+        """Compile one check metadata attribute into literal or hosted form."""
+        source = wrapper.attribute(attribute)
+        if source is None:
+            return None
+        trimmed = source.strip()
+        if trimmed.startswith("$") and is_ncname(trimmed[1:]):
+            return CompiledMetadata(
+                literal=None,
+                expression=self._expression(wrapper, attribute, visible, label),
+            )
+        if "{" not in source and "}" not in source:
+            return CompiledMetadata(literal=source)
+        assert self._host is not None
+        self._counter.consume("max_expressions")
+        try:
+            template = self._host.attribute_value_template(
+                source,
+                scope=HostScope(
+                    namespaces=self._namespaces,
+                    variable_names=visible,
+                    base_uri=wrapper.base_uri,
+                ),
+            )
+        except XsltStaticError as error:
+            raise SchematronCompileError(
+                f"invalid {label} attribute value template {source!r}: {error}",
+                location=wrapper.origin,
+            ) from error
+        return CompiledMetadata(literal=None, template=template)
+
+    def _text_template(
+        self,
+        wrapper: SourceElement,
+        text: str,
+        origin: IssueLocation | None,
+        visible: frozenset[str],
+    ) -> HostedTextValueTemplate:
+        """Compile one XSLT 3.0 message text value template."""
+        assert self._host is not None
+        self._counter.consume("max_expressions")
+        try:
+            return self._host.text_value_template(
+                text,
+                scope=HostScope(
+                    namespaces=self._namespaces,
+                    variable_names=visible,
+                    base_uri=wrapper.base_uri,
+                ),
+                expand_text=True,
+            )
+        except XsltStaticError as error:
+            raise SchematronCompileError(
+                f"invalid text value template {text!r}: {error}",
+                location=origin,
+            ) from error
+
     # -- compiled model -------------------------------------------------------
 
     def _schema_title(self) -> str | None:
@@ -718,13 +841,20 @@ class _Compiler:
         return None
 
     def _build_schema(self) -> CompiledSchema:
-        """Compile every definition in lexical schema order."""
+        """Compile every definition in lexical schema order.
+
+        External parameters compile before root lets, and every schema
+        expression sees their names: parameters are schema-global variables.
+        A parameter's default sees only earlier parameters, so lexical order
+        decides which defaults may reference another parameter.
+        """
+        parameters = self._compile_parameters()
         diagnostics = self._compile_diagnostics()
         properties = self._compile_properties()
         root_lets: list[CompiledLet] = []
         phases: dict[str, CompiledPhase] = {}
         patterns: list[CompiledPattern] = []
-        schema_names: set[str] = set()
+        schema_names: set[str] = set(parameters)
         phase_names: set[str] = set()
         pattern_names: set[str] = set()
         for child in self._root.children:
@@ -757,7 +887,22 @@ class _Compiler:
             host=cast(XsltExpressionHost, self._host),
             diagnostics=diagnostics,
             properties=properties,
+            parameters=parameters,
         )
+
+    def _compile_parameters(self) -> dict[str, CompiledParameter]:
+        """Compile each schema parameter default in lexical declaration order."""
+        parameters: dict[str, CompiledParameter] = {}
+        visible: set[str] = set()
+        for name, wrapper in self._parameter_wrappers.items():
+            value = self._expression(wrapper, "value", frozenset(visible), f"parameter {name!r}")
+            parameters[name] = CompiledParameter(
+                name=name,
+                value=value,
+                origin=wrapper.origin,
+            )
+            visible.add(name)
+        return parameters
 
     def _compile_diagnostics(self) -> dict[str, CompiledDiagnostic]:
         """Compile every reusable diagnostic message once."""
@@ -846,6 +991,7 @@ class _Compiler:
         """Compile one rule's context, lexical variables, and checks."""
         context = self._pattern(wrapper, "context", global_visible, "rule context")
         visible = set(global_visible)
+        lexical: set[str] = set()
         lets: list[CompiledLet] = []
         checks: list[CompiledCheck] = []
         for child in wrapper.children:
@@ -853,9 +999,12 @@ class _Compiler:
                 continue
             name = _name(child)
             if name == LET_NAME:
-                compiled = self._compile_let(child, frozenset(visible))
+                compiled = self._compile_let(
+                    child, frozenset(visible), duplicates=frozenset(lexical)
+                )
                 lets.append(compiled)
                 visible.add(compiled.name)
+                lexical.add(compiled.name)
             elif name in (ASSERT_NAME, REPORT_NAME):
                 checks.append(self._compile_check(child, frozenset(visible)))
         subject = None
@@ -890,29 +1039,48 @@ class _Compiler:
             property_ids=property_ids,
             origin=wrapper.origin,
             language=wrapper.language,
-            role=wrapper.attribute("role"),
-            flag=wrapper.attribute("flag"),
+            role=self._metadata(wrapper, "role", visible, f"{kind} role"),
+            flag=self._metadata(wrapper, "flag", visible, f"{kind} flag"),
+            severity=self._metadata(wrapper, "severity", visible, f"{kind} severity"),
             see=wrapper.attribute("see"),
             fpi=wrapper.attribute("fpi"),
             icon=wrapper.attribute("icon"),
         )
 
-    def _compile_let(self, wrapper: SourceElement, visible: frozenset[str]) -> CompiledLet:
-        """Compile one variable declaration in its lexical scope."""
+    def _compile_let(
+        self,
+        wrapper: SourceElement,
+        visible: frozenset[str],
+        *,
+        duplicates: frozenset[str] | None = None,
+    ) -> CompiledLet:
+        """Compile one variable declaration in its lexical scope.
+
+        ``duplicates`` names the declarations of the same lexical scope, so a
+        rule variable may shadow an outer schema, phase, or pattern variable
+        while two declarations of one rule still conflict.  When it is
+        ``None``, every visible name is a duplicate, which keeps duplicate
+        schema, phase, and pattern declarations a compile error.
+        """
         name = cast(str, wrapper.attribute("name"))
-        if name in visible:
+        if name in (visible if duplicates is None else duplicates):
             _fail(f"duplicate variable name {name!r} in this lexical scope", wrapper)
         value = None
         content: tuple[SourceElement, ...] = ()
+        as_type = None
         if wrapper.attribute("value") is not None:
             value = self._expression(wrapper, "value", visible, f"let {name!r}")
         else:
             content = tuple(wrapper.children)
+        as_source = wrapper.attribute("as")
+        if as_source is not None:
+            as_type = self._sequence_type(wrapper, as_source, visible, f"let {name!r}")
         return CompiledLet(
             name=name,
             value=value,
             content=content,
             origin=wrapper.origin,
+            as_type=as_type,
         )
 
     def _compile_message(
@@ -935,7 +1103,17 @@ class _Compiler:
         parts: list[CompiledMessagePart] = []
         for node in wrapper.element.children:
             if node.kind is NodeKind.TEXT:
-                parts.append(CompiledText(node.string_value))
+                text = node.string_value
+                if self._version == "3.0" and ("{" in text or "}" in text):
+                    origin = node.source_location() or wrapper.origin
+                    parts.append(
+                        CompiledTemplateText(
+                            template=self._text_template(wrapper, text, origin, visible),
+                            origin=origin,
+                        )
+                    )
+                else:
+                    parts.append(CompiledText(text))
                 continue
             if node.kind is NodeKind.COMMENT:
                 _fail(

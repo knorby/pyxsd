@@ -20,7 +20,7 @@ from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import SchematronEvaluationError, SchematronLimitError
 from pyxsd.schematron.expand import expand_abstract
-from pyxsd.schematron.ir import SCHEMATRON_NS, CompiledSchema
+from pyxsd.schematron.ir import LET_NAME, PARAM_NAME, SCHEMATRON_NS, CompiledSchema
 from pyxsd.schematron.limits import SchematronValidationLimits
 from pyxsd.schematron.model import SchematronReport
 from pyxsd.schematron.resources import load_schema_source
@@ -666,3 +666,691 @@ def test_validation_rejects_wrong_input_types(
 
     with pytest.raises(TypeError, match=message):
         validate_xdm(actual_schema, actual_instance, limits=actual_limits)  # type: ignore[arg-type]
+
+
+# -- 2025 typed variables -----------------------------------------------------
+
+
+def test_typed_let_coerces_value_and_optional_cardinality() -> None:
+    schema = _compile(
+        """
+        <s:let name="n" value="'3'" as="xs:integer"/>
+        <s:let name="maybe" value="()" as="xs:integer?"/>
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:assert id="a" test="$n = 3 and empty($maybe) and $n instance of xs:integer"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"))
+
+    assert report.is_valid is True
+
+
+@pytest.mark.parametrize("binding", ["xslt2", "xslt3"])
+def test_typed_element_content_is_a_sequence_constructor_not_a_document(
+    binding: str,
+) -> None:
+    schema = _compile(
+        """
+        <s:let name="item" as="element()"><e:item a="1">text</e:item></s:let>
+        <s:let name="text" as="xs:string"><e:item a="1">text</e:item></s:let>
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:assert id="a" test="$item instance of element() and $item/@a = '1' and $text = 'text'"/>
+            <s:assert id="b" test="count($item) = 1"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs=f'queryBinding="{binding}"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"))
+
+    assert report.is_valid is True
+
+
+@pytest.mark.parametrize(
+    ("value", "as_source"),
+    [
+        ("'not a number'", "xs:integer"),
+        ("(1, 2)", "xs:integer"),
+        ("()", "xs:string"),
+    ],
+)
+def test_typed_let_type_or_cardinality_failure_is_operational(value: str, as_source: str) -> None:
+    schema = _compile(
+        f"""
+        <s:let name="bad" value="{value}" as="{as_source}"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="true()"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    error = caught.value
+    assert error.stage == "let"
+    assert error.code == "XTTE0570"
+    assert error.schema_location is not None
+    assert error.schema_location.path[-1].name == LET_NAME
+    assert error.pattern_id is None
+    assert error.rule_id is None
+
+
+def test_typed_let_expression_failure_keeps_let_provenance() -> None:
+    schema = _compile(
+        """
+        <s:let name="bad" value="1 div 0" as="xs:integer"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="true()"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    error = caught.value
+    assert error.stage == "let"
+    assert error.code == "FOAR0001"
+    assert error.schema_location is not None
+    assert error.schema_location.path[-1].name == LET_NAME
+
+
+def test_rule_lets_shadow_global_pattern_and_parameter_values() -> None:
+    schema = _compile(
+        """
+        <s:param name="v" value="'parameter'"/>
+        <s:let name="global" value="'global'"/>
+        <s:pattern id="p">
+          <s:let name="shadowed" value="'pattern'"/>
+          <s:rule id="inner" context="/root">
+            <s:let name="v" value="'rule'"/>
+            <s:let name="shadowed" value="'rule-pattern'"/>
+            <s:let name="local" value="$v"/>
+            <s:assert id="a" test="$local = 'rule' and $shadowed = 'rule-pattern' and $global = 'global'"/>
+          </s:rule>
+          <s:rule id="outer" context="/root/item">
+            <s:assert id="b" test="$shadowed = 'pattern' and $v = 'parameter'"/>
+          </s:rule>
+        </s:pattern>
+        <s:pattern id="q">
+          <s:rule id="parameter" context="/root">
+            <s:assert id="c" test="$v = 'parameter'"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root><item/></root>"))
+
+    assert report.is_valid is True
+    assert [outcome.check_id for outcome in report.outcomes] == []
+
+
+# -- 2025 schema parameters ---------------------------------------------------
+
+
+def test_schema_parameter_default_evaluates_at_the_instance_root() -> None:
+    schema = _compile(
+        """
+        <s:param name="wanted" value="/root/@wanted"/>
+        <s:pattern id="p">
+          <s:rule context="/root/item">
+            <s:assert id="a" test="@code = $wanted">wrong code</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b'<root wanted="x"><item code="x"/></root>'))
+
+    assert report.is_valid is True
+    assert schema.parameters["wanted"].value.source == "/root/@wanted"
+
+
+def test_schema_parameter_override_supplies_an_xdm_value() -> None:
+    schema = _compile(
+        """
+        <s:param name="limit" value="1"/>
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="count(item) &lt;= $limit">too many</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root><item/><item/></root>")
+
+    default = validate_xdm(schema, instance)
+    overridden = validate_xdm(schema, instance, parameters={"limit": 2})
+
+    assert default.is_valid is False
+    assert overridden.is_valid is True
+
+
+def test_schema_parameter_defaults_see_earlier_parameters() -> None:
+    schema = _compile(
+        """
+        <s:param name="base" value="2"/>
+        <s:param name="twice" value="$base * 2"/>
+        <s:let name="derived" value="$twice + 1"/>
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:let name="local" value="$derived * 2"/>
+            <s:assert id="a" test="$local = 10"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    assert validate_xdm(schema, _instance(b"<root/>")).is_valid is True
+
+
+def test_parameter_override_replaces_a_default_visible_to_later_defaults() -> None:
+    schema = _compile(
+        """
+        <s:param name="base" value="2"/>
+        <s:param name="twice" value="$base * 2"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="$twice = 10"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    assert validate_xdm(schema, _instance(b"<root/>"), parameters={"base": 5}).is_valid is True
+
+
+def test_external_parameters_are_typed_required_and_session_local() -> None:
+    schema = _compile(
+        """
+        <s:param name="wanted" value="'default'"/>
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="@value = $wanted">wrong value</s:assert>
+            <s:report id="r" test="true()"><s:value-of select="$wanted"/></s:report>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b'<root value="default"/>')
+
+    first = validate_xdm(schema, instance, parameters={"wanted": "one"})
+    second = validate_xdm(schema, instance)
+    third = validate_xdm(schema, instance, parameters={"wanted": "three"})
+
+    assert first.is_valid is False
+    assert second.is_valid is True
+    assert third.is_valid is False
+    assert [outcome.message.text for outcome in first.successful_reports] == ["one"]
+    assert [outcome.message.text for outcome in second.successful_reports] == ["default"]
+    assert [outcome.message.text for outcome in third.successful_reports] == ["three"]
+    assert first.outcomes[0].message.text == "wrong value"
+
+
+def test_parameter_override_must_name_a_declared_parameter() -> None:
+    schema = _compile(
+        '<s:param name="known" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="true()"/></s:rule></s:pattern>'
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), parameters={"unknown": 1})
+
+    error = caught.value
+    assert error.stage == "parameters"
+    assert "unknown" in str(error)
+    assert error.schema_location is None
+
+
+def test_parameter_override_rejects_unsupported_python_values() -> None:
+    schema = _compile(
+        '<s:param name="known" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="$known = 1"/></s:rule></s:pattern>'
+    )
+
+    for value in ({"a": 1}, [1, {"a": 2}], {1, 2}, None, object()):
+        with pytest.raises(SchematronEvaluationError) as caught:
+            validate_xdm(schema, _instance(b"<root/>"), parameters={"known": value})  # type: ignore[dict-item]
+        error = caught.value
+        assert error.stage == "parameters"
+        assert error.schema_location is not None
+        assert error.schema_location.path[-1].name == PARAM_NAME
+        assert isinstance(error.cause, TypeError)
+
+
+def test_parameter_override_rejects_non_mapping_and_non_string_names() -> None:
+    schema = _compile(
+        '<s:param name="known" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="true()"/></s:rule></s:pattern>'
+    )
+
+    with pytest.raises(TypeError, match="mapping"):
+        validate_xdm(schema, _instance(b"<root/>"), parameters=[1])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="names must be strings"):
+        validate_xdm(schema, _instance(b"<root/>"), parameters={1: 2})  # type: ignore[dict-item]
+
+
+def test_parameter_default_evaluation_error_keeps_declaration_provenance() -> None:
+    schema = _compile(
+        """
+        <s:param name="broken" value="1 div 0"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="true()"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    error = caught.value
+    assert error.stage == "parameters"
+    assert error.code == "FOAR0001"
+    assert error.schema_location is not None
+    assert error.schema_location.path[-1].name == PARAM_NAME
+
+
+@pytest.mark.parametrize("value", ["2", 2, 2.0])
+def test_parameter_override_passes_through_host_value_conversion(value: object) -> None:
+    schema = _compile(
+        '<s:param name="n" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="$n = 2"/></s:rule></s:pattern>'
+    )
+
+    assert validate_xdm(schema, _instance(b"<root/>"), parameters={"n": value}).is_valid is True
+
+
+# -- 2025 dynamic check metadata ----------------------------------------------
+
+
+def test_dynamic_flag_role_and_severity_use_variable_and_avt_forms() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root">
+            <s:let name="tokens" value="'alpha  beta'"/>
+            <s:let name="owner" value="'team'"/>
+            <s:assert id="direct" test="false()" flag="$tokens" role="$owner" severity="warning"/>
+            <s:assert id="templated" test="false()" flag="x {20 div 2} y"
+                      role="r-{@kind}" severity="{concat(@kind, '-level')}"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b'<root kind="fatal"/>'))
+
+    direct, templated = report.outcomes
+    assert direct.flags == ("alpha", "beta")
+    assert direct.role == "team"
+    assert direct.severity == "warning"
+    assert templated.flags == ("x", "10", "y")
+    assert templated.role == "r-fatal"
+    assert templated.severity == "fatal-level"
+
+
+def test_escaped_braces_are_literal_in_dynamic_metadata() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:assert id="a" test="false()" flag="a{{b}} c" role="{{role}}"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    outcome = validate_xdm(schema, _instance(b"<root/>")).outcomes[0]
+
+    assert outcome.flags == ("a{b}", "c")
+    assert outcome.role == "{role}"
+
+
+def test_empty_dynamic_flag_is_no_tokens() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:let name="nothing" value="()"/>
+            <s:assert id="a" test="false()" flag="$nothing"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    assert validate_xdm(schema, _instance(b"<root/>")).outcomes[0].flags == ()
+
+
+@pytest.mark.parametrize("attribute", ["flag", "role", "severity"])
+def test_dynamic_metadata_error_is_operational(attribute: str) -> None:
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root">
+            <s:assert id="a" test="false()" {attribute}="{{1 div 0}}"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    error = caught.value
+    assert error.stage == attribute
+    assert error.code == "FOAR0001"
+    assert error.pattern_id == "p"
+    assert error.rule_id == "r"
+    assert error.check_id == "a"
+    assert error.schema_location is not None
+
+
+def test_direct_variable_metadata_without_a_string_value_is_operational() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:let name="m" value="map{}"/>
+            <s:assert id="a" test="false()" flag="$m"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    assert caught.value.stage == "flag"
+    assert caught.value.code == "FOTY0014"
+
+
+@pytest.mark.parametrize(
+    ("kind", "check", "severity", "flag", "issue_code", "issue_severity"),
+    [
+        ("assert", "false()", "fatal", "fatal", "schematron-failed-assert", "error"),
+        ("assert", "false()", "info", "info", "schematron-failed-assert", "error"),
+        ("report", "true()", "error", "error", "schematron-successful-report", "warning"),
+        ("report", "true()", "arbitrary", "arbitrary", "schematron-successful-report", "warning"),
+    ],
+)
+def test_dynamic_metadata_does_not_change_validity_or_issue_severity(
+    kind: str,
+    check: str,
+    severity: str,
+    flag: str,
+    issue_code: str,
+    issue_severity: str,
+) -> None:
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:{kind} id="a" test="{check}" severity="{severity}" flag="{flag}">message</s:{kind}>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"))
+    issues = report.to_validation_report().issues
+
+    assert report.is_valid is (kind == "report")
+    assert [outcome.kind for outcome in report.outcomes] == [
+        "failed_assert" if kind == "assert" else "successful_report"
+    ]
+    assert [issue.code for issue in issues] == [issue_code]
+    assert [issue.severity.value for issue in issues] == [issue_severity]
+    assert report.outcomes[0].flags == (flag,)
+    assert report.outcomes[0].severity == severity
+
+
+# -- 2025 text value templates in messages ------------------------------------
+
+
+def test_xslt3_message_text_interpolates_templates_variables_and_current() -> None:
+    schema = _compile(
+        """
+        <s:let name="unit" value="'kg'"/>
+        <s:pattern id="p">
+          <s:rule id="r" context="/root/item">
+            <s:assert id="a" test="false()">Item { @code } weighs { @weight } { $unit }
+              at { string(current()/@code) }</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    report = validate_xdm(schema, _instance(b'<root><item code="x" weight="3"/></root>'))
+
+    assert report.outcomes[0].message is not None
+    assert report.outcomes[0].message.text == "Item x weighs 3 kg\n              at x"
+
+
+def test_xslt3_message_template_unescapes_braces() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:assert id="a" test="false()">{{literal}} {1 + 1}</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    text = validate_xdm(schema, _instance(b"<root/>")).outcomes[0].message
+
+    assert text is not None
+    assert text.text == "{literal} 2"
+
+
+@pytest.mark.parametrize("binding", ["xslt", "xslt2"])
+def test_message_braces_remain_literal_outside_xslt3(binding: str) -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:assert id="a" test="false()">{literal} {{brace}}</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs=f'queryBinding="{binding}"',
+    )
+
+    text = validate_xdm(schema, _instance(b"<root/>")).outcomes[0].message
+
+    assert text is not None
+    assert text.text == "{literal} {{brace}}"
+
+
+def test_text_value_template_error_is_an_operational_message_error() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root">
+            <s:assert id="a" test="false()">{1 div 0}</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    error = caught.value
+    assert error.stage == "message"
+    assert error.code == "FOAR0001"
+    assert error.pattern_id == "p"
+    assert error.rule_id == "r"
+    assert error.check_id == "a"
+    assert error.schema_location is not None
+
+
+def test_xslt3_templates_preserve_markup_and_reachable_messages() -> None:
+    schema = _compile(
+        """
+        <s:diagnostics>
+          <s:diagnostic id="d">diag {@code}</s:diagnostic>
+        </s:diagnostics>
+        <s:properties>
+          <s:property id="prop">prop {string-length(@code)}</s:property>
+        </s:properties>
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="false()" diagnostics="d" properties="prop">head { @code } <s:emph>em { @code }</s:emph><s:span class="c">{1 + 1}</s:span></s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt3"',
+    )
+
+    outcome = validate_xdm(schema, _instance(b'<root code="xy"/>')).outcomes[0]
+
+    assert outcome.message is not None
+    assert outcome.message.text == "head xy em xy2"
+    markup = {part.name: part for part in outcome.message.parts if part.name is not None}
+    assert markup[f"{{{NS}}}emph"].text == "em xy"
+    assert markup[f"{{{NS}}}span"].text == "2"
+    assert outcome.diagnostics[0].message.text == "diag xy"
+    assert outcome.properties[0].message.text == "prop 2"
+
+
+def test_two_parameter_overrides_share_one_conversion_handle() -> None:
+    schema = _compile(
+        """
+        <s:param name="a" value="1"/>
+        <s:param name="b" value="2"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="assert" test="$a = 3 and $b = 4"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), parameters={"a": 3, "b": 4})
+
+    assert report.is_valid is True
+
+
+def test_direct_variable_metadata_expression_error_is_operational() -> None:
+    schema = _compile(
+        """
+        <s:phase id="ph">
+          <s:let name="phaseFlag" value="'phase'"/>
+          <s:active pattern="p"/>
+        </s:phase>
+        <s:pattern id="p">
+          <s:rule id="r" context="/">
+            <s:assert id="a" test="false()" flag="$phaseFlag"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), phase="#ALL")
+
+    error = caught.value
+    assert error.stage == "flag"
+    assert error.code == "XPST0008"
+    assert error.check_id == "a"
+    assert error.schema_location is not None
+
+
+def test_direct_variable_metadata_uses_the_first_item_under_xslt_1_0() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="/">
+            <s:let name="flagValue" value="'first'"/>
+            <s:assert id="a" test="false()" flag="$flagValue"/>
+          </s:rule>
+        </s:pattern>
+        """
+    )
+
+    assert validate_xdm(schema, _instance(b"<root/>")).outcomes[0].flags == ("first",)
+
+
+def test_parameter_override_accepts_a_python_sequence() -> None:
+    schema = _compile(
+        '<s:param name="items" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/">'
+        '<s:assert id="a" test="count($items) = 2 and $items[1] = 5"/>'
+        "</s:rule></s:pattern>",
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), parameters={"items": [5, 6]})
+
+    assert report.is_valid is True
+
+
+def test_parameter_override_accepts_an_xdm_item() -> None:
+    schema = _compile(
+        '<s:param name="node" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/">'
+        '<s:assert id="a" test="$node is /root"/>'
+        "</s:rule></s:pattern>",
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(b"<root/>")
+
+    report = validate_xdm(schema, instance, parameters={"node": instance.root_element})
+
+    assert report.is_valid is True
+
+
+def test_parameter_override_string_is_not_a_query_fragment() -> None:
+    schema = _compile(
+        '<s:param name="literal" value="\'default\'"/>'
+        '<s:pattern id="p"><s:rule context="/">'
+        '<s:assert id="a" test="$literal = \'1 + 1\'"/>'
+        "</s:rule></s:pattern>",
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), parameters={"literal": "1 + 1"})
+
+    assert report.is_valid is True
+
+
+def test_parameter_override_feeds_a_root_let() -> None:
+    schema = _compile(
+        """
+        <s:param name="base" value="2"/>
+        <s:let name="derived" value="$base + 1"/>
+        <s:pattern id="p">
+          <s:rule context="/"><s:assert id="a" test="$derived = 6"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"), parameters={"base": 5})
+
+    assert report.is_valid is True

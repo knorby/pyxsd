@@ -495,3 +495,52 @@ def test_public_facade_exports_supported_names() -> None:
 def test_schema_constructor_requires_a_compiled_schema() -> None:
     with pytest.raises(TypeError, match="CompiledSchema"):
         SchematronSchema("not compiled")  # type: ignore[arg-type]
+
+
+# -- 2025 schema parameters ---------------------------------------------------
+
+PARAMETER_SCHEMA = (
+    f"""<schema xmlns="{NS}" queryBinding="xslt2" defaultPhase="all">
+  <phase id="all"><active pattern="p"/></phase>
+  <param name="wanted" value="'default'"/>
+  <pattern id="p">
+    <rule context="/root">
+      <assert id="a" test="@value = $wanted">wrong value</assert>
+      <report id="r" test="true()"><value-of select="$wanted"/></report>
+    </rule>
+  </pattern>
+</schema>"""
+).encode()
+
+
+def test_validate_accepts_schema_parameter_overrides() -> None:
+    schema = compile_schematron(PARAMETER_SCHEMA)
+
+    default = schema.validate(b'<root value="default"/>')
+    overridden = schema.validate(b'<root value="chosen"/>', parameters={"wanted": "chosen"})
+    phased = schema.validate(
+        b'<root value="chosen"/>', phase="#ALL", parameters={"wanted": "chosen"}
+    )
+
+    assert default.is_valid is True
+    assert overridden.is_valid is True
+    assert phased.is_valid is True
+    assert [outcome.message.text for outcome in default.successful_reports] == ["default"]
+    assert [outcome.message.text for outcome in overridden.successful_reports] == ["chosen"]
+
+
+def test_validate_rejects_undeclared_schema_parameter_overrides() -> None:
+    schema = compile_schematron(PARAMETER_SCHEMA)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(b"<root/>", parameters={"unknown": "value"})
+
+    assert caught.value.stage == "parameters"
+    assert "unknown" in str(caught.value)
+
+
+def test_validate_rejects_non_mapping_schema_parameters() -> None:
+    schema = compile_schematron(PARAMETER_SCHEMA)
+
+    with pytest.raises(TypeError, match="mapping"):
+        schema.validate(b"<root/>", parameters=["wanted"])  # type: ignore[arg-type]

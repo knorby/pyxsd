@@ -2,7 +2,9 @@
 
 A message is a compiled part tree.  This module evaluates that tree through the
 validation's own :class:`~pyxsd.xslt.expression_host.XsltExpressionSession` at
-the rule context node with the rule's variable scope.  Literal text, expression
+the rule context node with the rule's variable scope.  Under XSLT 3.0, message
+text compiled as a text value template evaluates through that same session, so
+its expressions see the rule focus and variables. Literal text, expression
 values, selected names, and authored markup become immutable
 :class:`~pyxsd.schematron.model.MessagePart` values before any flattening, so
 serializers never reparse text and no message content is invented.
@@ -31,6 +33,7 @@ from pyxsd.schematron.ir import (
     CompiledName,
     CompiledProperty,
     CompiledSchema,
+    CompiledTemplateText,
     CompiledText,
     CompiledValueOf,
 )
@@ -220,6 +223,12 @@ def _evaluate_part(
     """Evaluate one compiled part into its native immutable value."""
     if isinstance(part, CompiledText):
         return MessagePart(text=part.text)
+    if isinstance(part, CompiledTemplateText):
+        try:
+            text = session.evaluate_template(part.template, context=context, variables=variables)
+        except (XsltError, ResourcePolicyError) as error:
+            raise MessageExpansionError(str(error), origin=part.origin, cause=error) from error
+        return MessagePart(text=text)
     if isinstance(part, CompiledValueOf):
         sequence = _evaluate(part.select, part.origin, session, context, variables)
         nodes = tuple(item for item in sequence if isinstance(item, XdmNode))

@@ -2,12 +2,15 @@
 
 One call opens one :class:`~pyxsd.xslt.expression_host.XsltExpressionSession`
 on the compiled schema's host, so every matcher, ``current()`` focus, loaded
-document, and execution budget belongs to that validation alone.  Variables
-are evaluated in lexical order: schema-level declarations, then the selected
-phase's declarations, then every pattern's declarations in schema order, then
-the matched rule's declarations at the matched node.  Pattern variables are
-global for reference compatibility, so even a pattern inactive under the
-selected phase is evaluated.
+document, and execution budget belongs to that validation alone.  Schema
+parameters bind first, then variables are evaluated in lexical order:
+schema-level declarations, then the selected phase's declarations, then every
+pattern's declarations in schema order, then the matched rule's declarations at
+the matched node.  Each variable is coerced by its ``sch:let/@as`` sequence
+type when one is declared.  Pattern variables are global for reference
+compatibility, so even a pattern inactive under the selected phase is
+evaluated.  Rule declarations may shadow an outer variable without leaking
+into another rule.
 
 Candidates are traversed explicitly rather than through an XPath query: the
 supplied document or subtree node, every element, every attribute of those
@@ -41,8 +44,8 @@ raw instance keeps the bare :class:`~pyxsd.resource_policy.ResourcePolicyError`.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from typing import NoReturn, cast
+from collections.abc import Iterator, Mapping
+from typing import Any, NoReturn, cast
 
 from pyxsd.locations import IssueLocation
 from pyxsd.resource_policy import ResourcePolicy, ResourcePolicyError
@@ -50,6 +53,8 @@ from pyxsd.schematron.errors import SchematronEvaluationError, SchematronLimitEr
 from pyxsd.schematron.ir import (
     CompiledCheck,
     CompiledLet,
+    CompiledMetadata,
+    CompiledParameter,
     CompiledPattern,
     CompiledRule,
     CompiledSchema,
@@ -68,11 +73,15 @@ from pyxsd.schematron.model import (
     SchematronOutcome,
     SchematronReport,
 )
-from pyxsd.xdm import XdmSequence
+from pyxsd.xdm import XdmItem, XdmSequence
 from pyxsd.xdm.legacy import ResultTreeFragment
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xslt.errors import IMPLEMENTATION_BUDGET_CODE, XsltDynamicError, XsltError
-from pyxsd.xslt.expression_host import XsltExpressionSession
+from pyxsd.xslt.expression_host import (
+    HostedSequenceType,
+    HostScope,
+    XsltExpressionSession,
+)
 from pyxsd.xslt.runtime.builder import build_result_tree
 
 __all__ = ["validate_xdm"]
@@ -83,6 +92,7 @@ def validate_xdm(
     instance: XdmDocument | XdmNode,
     *,
     phase: str | None = None,
+    parameters: Mapping[str, Any] | None = None,
     resource_policy: ResourcePolicy | None = None,
     limits: SchematronValidationLimits | None = None,
 ) -> SchematronReport:
@@ -101,6 +111,17 @@ def validate_xdm(
     phase and raises :class:`~pyxsd.schematron.errors.SchematronEvaluationError`
     when no such phase exists.  A selected phase contributes its own variables;
     ``#ALL`` and an unrestricted default contribute none.
+
+    ``parameters`` supplies policy-free values for the schema's top-level
+    ``sch:param`` declarations, pyxsd's implementation-defined override for the
+    standard's optional user-supplied value.  A key must name a declared
+    parameter; a value is a primitive, XDM item, or sequence of those, passed
+    through the host's XDM conversion and the active profile's item-kind check.
+    A ``dict``, set, ``None``, or other unsupported Python value raises
+    :class:`~pyxsd.schematron.errors.SchematronEvaluationError` with
+    ``stage="parameters"``.  Defaults are evaluated in lexical declaration
+    order at ``instance`` before any schema, phase, pattern, or rule variable,
+    and each override replaces its declaration's default in that order.
 
     A pattern's ``documents`` query is evaluated at ``instance``, the supplied
     original instance root, with the pattern's variables; every relative
@@ -126,6 +147,8 @@ def validate_xdm(
         limits = SchematronValidationLimits()
     elif not isinstance(limits, SchematronValidationLimits):
         raise TypeError("limits must be a SchematronValidationLimits value or None")
+    if parameters is not None and not isinstance(parameters, Mapping):
+        raise TypeError("parameters must be a mapping or None")
     primary = instance if isinstance(instance, XdmDocument) else instance.document
     session = schema.host.session(
         primary,
@@ -135,7 +158,7 @@ def validate_xdm(
     )
     counter = SchematronBudgetCounter("validate", limits)
     try:
-        return _validate(schema, instance, primary, session, counter, phase)
+        return _validate(schema, instance, primary, session, counter, phase, parameters)
     except (SchematronEvaluationError, XsltDynamicError) as error:
         exhausted = session.budget_exhaustion()
         if _execution_alarm(error) is not None and exhausted is not None:
@@ -151,11 +174,12 @@ def _validate(
     session: XsltExpressionSession,
     counter: SchematronBudgetCounter,
     phase: str | None,
+    parameters: Mapping[str, Any] | None,
 ) -> SchematronReport:
     """Run one validation over an open session and its shared budget."""
     selected_patterns, phase_lets = _phase_selection(schema, phase)
 
-    variables: dict[str, XdmSequence] = {}
+    variables = _resolve_parameters(schema, session, instance, parameters)
     _evaluate_lets(schema, session, schema.root_lets, instance, variables)
     _evaluate_lets(schema, session, phase_lets, instance, variables)
     for pattern in schema.patterns:
@@ -271,6 +295,110 @@ def _execution_alarm(error: BaseException) -> XsltDynamicError | None:
     return None
 
 
+def _resolve_parameters(
+    schema: CompiledSchema,
+    session: XsltExpressionSession,
+    context: XdmNode,
+    supplied: Mapping[str, Any] | None,
+) -> dict[str, XdmSequence]:
+    """Bind every schema parameter for this validation.
+
+    Supplied overrides are checked against the compiled declarations before
+    any default runs.  Parameters then bind in lexical order at *context*, so
+    a default sees earlier parameters and an override replaces its own
+    declaration's default at that same position.  Every value is validation
+    local; nothing is retained on the compiled schema.
+    """
+    overrides: dict[str, Any] = {}
+    if supplied is not None:
+        for name in supplied:
+            if not isinstance(name, str):
+                raise TypeError("schema parameter names must be strings")
+            if name not in schema.parameters:
+                raise SchematronEvaluationError(
+                    f"the schema parameter {name!r} is not declared",
+                    stage="parameters",
+                )
+            overrides[name] = supplied[name]
+    converted: dict[str, XdmSequence] = {}
+    if overrides:
+        item_type = schema.host.sequence_type(
+            "item()*", scope=HostScope(namespaces=schema.namespaces)
+        )
+        converted = {
+            name: _parameter_override(schema.parameters[name], value, session, item_type, context)
+            for name, value in overrides.items()
+        }
+    values: dict[str, XdmSequence] = {}
+    for definition in schema.parameters.values():
+        session.take_step()
+        if definition.name in converted:
+            values[definition.name] = converted[definition.name]
+            continue
+        try:
+            values[definition.name] = session.evaluate(
+                definition.value, context=context, variables=values
+            )
+        except (XsltError, ResourcePolicyError) as error:
+            _raise_operation("parameters", context, error, origin=definition.origin)
+    return values
+
+
+def _unsupported_parameter_value(value: Any) -> bool:
+    """Whether a supplied parameter value uses an unsupported Python shape.
+
+    Primitives, XDM items, and sequences of those cross the seam through
+    :func:`pyxsd.xdm.as_xdm`.  A mapping, set, or ``None`` has no unambiguous
+    XDM value here, and a JSON/YAML object is never silently stringified, so
+    each is rejected at any depth of a Python sequence.
+    """
+    if isinstance(value, XdmItem):
+        return False
+    if value is None or isinstance(value, (Mapping, set, frozenset)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_unsupported_parameter_value(item) for item in value)
+    return False
+
+
+def _parameter_override(
+    definition: CompiledParameter,
+    value: Any,
+    session: XsltExpressionSession,
+    item_type: HostedSequenceType,
+    context: XdmNode,
+) -> XdmSequence:
+    """Convert one supplied schema parameter through the host value contract."""
+    if _unsupported_parameter_value(value):
+        error = TypeError(
+            f"the schema parameter {definition.name!r} value must be a primitive, "
+            "an XDM item, or a sequence without mappings, sets, or None"
+        )
+        raise SchematronEvaluationError(
+            f"invalid value for the schema parameter {definition.name!r}: {error}",
+            location=context.source_location(),
+            schema_location=definition.origin,
+            cause=error,
+            stage="parameters",
+        ) from error
+    try:
+        return session.coerce(
+            value,
+            item_type,
+            label=f"schema parameter {definition.name!r}",
+            code="XTTE0590",
+        )
+    except (XsltError, TypeError, ValueError) as error:
+        raise SchematronEvaluationError(
+            f"invalid value for the schema parameter {definition.name!r}: {error}",
+            location=context.source_location(),
+            schema_location=definition.origin,
+            code=error.code if isinstance(error, XsltError) else None,
+            cause=error,
+            stage="parameters",
+        ) from error
+
+
 def _evaluate_lets(
     schema: CompiledSchema,
     session: XsltExpressionSession,
@@ -298,19 +426,38 @@ def _evaluate_lets(
                 )
         else:
             value = _content_value(schema, let)
+        if let.as_type is not None:
+            try:
+                value = session.coerce(
+                    value, let.as_type, label=f"variable {let.name!r}", code="XTTE0570"
+                )
+            except (XsltError, ResourcePolicyError) as error:
+                _raise_evaluation(
+                    "let",
+                    context,
+                    error,
+                    origin=let.origin,
+                    pattern=pattern,
+                    rule=rule,
+                )
         variables[let.name] = value
 
 
 def _content_value(schema: CompiledSchema, let: CompiledLet) -> XdmSequence:
     """Build one element-content variable's value for this validation.
 
-    XSLT 1.0 binds element content as a result tree fragment; XSLT 2.0 and 3.0
-    bind a document node.  The declaration's children are copied into a new
-    tree, so top-level text, elements, comments, and processing instructions
-    all survive and evaluation never mutates the compiled schema or its source.
+    Untyped XSLT 1.0 content becomes a result tree fragment and untyped later
+    content a document node.  A typed declaration binds the sequence
+    constructor's own items instead, so its declared type and cardinality apply
+    to those items and not to an implicit document wrapper.  The declaration's
+    children are copied into a new tree, so top-level text, elements, comments,
+    and processing instructions all survive and evaluation never mutates the
+    compiled schema or its source.
     """
     parent = cast(XdmNode, let.content[0].element.parent)
     document = build_result_tree(parent.children, base_uri=let.content[0].base_uri)
+    if let.as_type is not None:
+        return tuple(document.children)
     if schema.xslt_version == "1.0":
         return (ResultTreeFragment(document),)
     return (document,)
@@ -535,8 +682,19 @@ def _check_outcome(
     except MessageExpansionError as error:
         _raise_message_error("property", context, error, pattern, rule, check)
 
-    flag = check.flag if check.flag is not None else rule.flag
-    role = check.role if check.role is not None else rule.role
+    flag = _metadata_value(
+        check.flag, schema, session, context, variables, "flag", pattern, rule, check
+    )
+    if flag is None:
+        flag = rule.flag
+    role = _metadata_value(
+        check.role, schema, session, context, variables, "role", pattern, rule, check
+    )
+    if role is None:
+        role = rule.role
+    severity = _metadata_value(
+        check.severity, schema, session, context, variables, "severity", pattern, rule, check
+    )
     return SchematronOutcome(
         kind=kind,
         test=check.test.source,
@@ -553,11 +711,82 @@ def _check_outcome(
         flags=() if flag is None else tuple(flag.split()),
         language=check.language,
         role=role,
+        severity=severity,
         see=check.see,
         fpi=check.fpi,
         icon=check.icon,
         pattern_ordinal=ordinal,
     )
+
+
+def _metadata_value(
+    value: CompiledMetadata | None,
+    schema: CompiledSchema,
+    session: XsltExpressionSession,
+    context: XdmNode,
+    variables: Mapping[str, XdmSequence],
+    stage: str,
+    pattern: CompiledPattern,
+    rule: CompiledRule,
+    check: CompiledCheck,
+) -> str | None:
+    """Resolve one compiled check metadata value at the rule context.
+
+    A literal returns unchanged.  An exact ``$name`` reference evaluates as an
+    expression and converts its sequence under the schema's XSLT string rules.
+    Any other value is an attribute value template evaluated by the host.
+    """
+    if value is None:
+        return None
+    if value.literal is not None:
+        return value.literal
+    if value.expression is not None:
+        try:
+            sequence = session.evaluate(value.expression, context=context, variables=variables)
+        except (XsltError, ResourcePolicyError) as error:
+            _raise_evaluation(
+                stage, context, error, origin=check.origin, pattern=pattern, rule=rule, check=check
+            )
+        return _metadata_string(sequence, schema.xslt_version, context, stage, pattern, rule, check)
+    assert value.template is not None
+    try:
+        return session.evaluate_template(value.template, context=context, variables=variables)
+    except (XsltError, ResourcePolicyError) as error:
+        _raise_evaluation(
+            stage, context, error, origin=check.origin, pattern=pattern, rule=rule, check=check
+        )
+
+
+def _metadata_string(
+    sequence: XdmSequence,
+    version: str,
+    context: XdmNode,
+    stage: str,
+    pattern: CompiledPattern,
+    rule: CompiledRule,
+    check: CompiledCheck,
+) -> str:
+    """Convert a direct variable's sequence as an XSLT attribute value does."""
+    values: list[str] = []
+    for item in sequence:
+        text = getattr(item, "string_value", None)
+        if not isinstance(text, str):
+            error = XsltError("a metadata value has no string value", code="FOTY0014")
+            _raise_evaluation(
+                stage,
+                context,
+                error,
+                origin=check.origin,
+                pattern=pattern,
+                rule=rule,
+                check=check,
+            )
+        values.append(text)
+    if not values:
+        return ""
+    if version == "1.0":
+        return values[0]
+    return " ".join(values)
 
 
 def _subjects(

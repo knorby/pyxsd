@@ -284,8 +284,10 @@ class SchematronOutcome:
     ``message`` is the check's evaluated message, and ``diagnostics`` and
     ``properties`` are its referenced reusable messages in authored reference
     order.  ``flags`` is the check's flag token list, inherited from the rule
-    when the check declares none.  ``language``, ``role``, ``see``, ``fpi``,
-    and ``icon`` are retained verbatim; no severity is inferred from a flag.
+    when the check declares none.  ``language``, ``role``, ``severity``,
+    ``see``, ``fpi``, and ``icon`` are retained as resolved strings; no
+    severity is inferred from a flag, and a 2025 ``severity`` never changes the
+    outcome kind, validity, or generic issue severity.
     ``pattern_ordinal`` is the producing pattern's position in the compiled
     schema's pattern order, the identity it shares with its active-pattern
     record and fired rules.
@@ -310,6 +312,7 @@ class SchematronOutcome:
     fpi: str | None = None
     icon: str | None = None
     pattern_ordinal: int | None = None
+    severity: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "subjects", tuple(self.subjects))

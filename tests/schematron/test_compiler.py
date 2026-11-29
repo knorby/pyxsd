@@ -31,7 +31,6 @@ from pyxsd.schematron.ir import (
     PARAM_NAME,
     PATTERN_NAME,
     PHASE_NAME,
-    REPORT_NAME,
     RULE_NAME,
     RULES_NAME,
     SCHEMATRON_NS,
@@ -39,10 +38,13 @@ from pyxsd.schematron.ir import (
     CompiledDiagnostic,
     CompiledLet,
     CompiledMarkup,
+    CompiledMetadata,
     CompiledName,
+    CompiledParameter,
     CompiledPattern,
     CompiledProperty,
     CompiledSchema,
+    CompiledTemplateText,
     CompiledText,
     CompiledValueOf,
     SourceElement,
@@ -53,8 +55,11 @@ from pyxsd.schematron.resources import load_schema_source, resolve_resources
 from pyxsd.schematron.schema import SchematronSchema
 from pyxsd.xslt.errors import XsltStaticError
 from pyxsd.xslt.expression_host import (
+    HostedAttributeValueTemplate,
     HostedExpression,
     HostedPattern,
+    HostedSequenceType,
+    HostedTextValueTemplate,
     XsltExpressionHost,
 )
 
@@ -1345,21 +1350,22 @@ def test_duplicate_pattern_lets_across_patterns_fail() -> None:
     assert "duplicate" in str(info.value)
 
 
-def test_rule_let_cannot_shadow_a_global_let() -> None:
+def test_rule_let_may_shadow_a_global_let() -> None:
     body = """
       <s:let name="v" value="1"/>
       <s:pattern>
         <s:rule context="/">
           <s:let name="v" value="2"/>
-          <s:assert test="true()">ok</s:assert>
+          <s:assert test="$v = 2">ok</s:assert>
         </s:rule>
       </s:pattern>
     """
 
-    with pytest.raises(SchematronCompileError) as info:
-        _compile(body)
+    compiled = _compile(body)
 
-    assert "duplicate" in str(info.value)
+    assert [let.name for let in compiled.root_lets] == ["v"]
+    assert [let.name for let in compiled.patterns[0].rules[0].lets] == ["v"]
+    assert compiled.patterns[0].rules[0].checks[0].test.source == "$v = 2"
 
 
 def test_duplicate_rule_lets_fail() -> None:
@@ -1400,7 +1406,7 @@ def test_two_phases_may_reuse_a_let_name() -> None:
     assert [let.name for let in compiled.phases["b"].lets] == ["v"]
 
 
-def test_rule_let_cannot_shadow_a_phase_let() -> None:
+def test_rule_let_may_shadow_a_phase_let() -> None:
     body = """
       <s:phase id="ph">
         <s:let name="v" value="1"/>
@@ -1409,15 +1415,31 @@ def test_rule_let_cannot_shadow_a_phase_let() -> None:
       <s:pattern id="p">
         <s:rule context="/">
           <s:let name="v" value="2"/>
-          <s:assert test="true()">ok</s:assert>
+          <s:assert test="$v = 2">ok</s:assert>
         </s:rule>
       </s:pattern>
     """
 
-    with pytest.raises(SchematronCompileError) as info:
-        _compile(body)
+    compiled = _compile(body)
 
-    assert "duplicate" in str(info.value)
+    assert [let.name for let in compiled.patterns[0].rules[0].lets] == ["v"]
+
+
+def test_rule_let_may_shadow_a_pattern_let() -> None:
+    body = """
+      <s:pattern>
+        <s:let name="v" value="1"/>
+        <s:rule context="/">
+          <s:let name="v" value="2"/>
+          <s:assert test="$v = 2">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body)
+
+    assert [let.name for let in compiled.patterns[0].lets] == ["v"]
+    assert [let.name for let in compiled.patterns[0].rules[0].lets] == ["v"]
 
 
 def test_rule_cannot_see_a_later_pattern_let() -> None:
@@ -1498,14 +1520,16 @@ def test_let_name_is_validated() -> None:
     assert "name" in str(info.value)
 
 
-def test_typed_let_is_an_unsupported_2025_feature() -> None:
+def test_typed_let_requires_an_xslt2_or_xslt3_query_binding() -> None:
     body = '<s:let name="v" value="1" as="xs:string"/>' + BASIC
 
     with pytest.raises(SchematronCompileError) as info:
         _compile(body)
 
-    assert "2025" in str(info.value)
+    assert "xslt2" in str(info.value)
     assert "as" in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == LET_NAME
 
 
 # -- messages -----------------------------------------------------------------
@@ -1774,7 +1798,9 @@ def test_check_metadata_is_retained() -> None:
     rule = compiled.patterns[0].rules[0]
     check = rule.checks[0]
     assert (rule.role, rule.flag) == ("rule-role", "rule-flag")
-    assert (check.role, check.flag) == ("role", "flag")
+    assert check.role == CompiledMetadata(literal="role")
+    assert check.flag == CompiledMetadata(literal="flag")
+    assert check.severity is None
     assert (check.see, check.fpi, check.icon) == ("urn:see", "public", "urn:icon")
     assert check.kind == "report"
 
@@ -1884,6 +1910,7 @@ def test_compiled_definitions_are_immutable() -> None:
         "host",
         "diagnostics",
         "properties",
+        "parameters",
     )
 
 
@@ -2110,18 +2137,6 @@ def test_a_residual_rules_container_fails_explicitly_without_expansion() -> None
             '<s:pattern><s:rule context="/" visit-each="."><s:assert test="true()">ok</s:assert></s:rule></s:pattern>',
             RULE_NAME,
         ),
-        (
-            "severity",
-            '<s:pattern><s:rule context="/"><s:assert test="true()" severity="warning">ok</s:assert></s:rule></s:pattern>',
-            ASSERT_NAME,
-        ),
-        (
-            "report severity",
-            '<s:pattern><s:rule context="/"><s:report test="true()" severity="info">ok</s:report></s:rule></s:pattern>',
-            REPORT_NAME,
-        ),
-        ("param", '<s:param name="external" value="1"/>', PARAM_NAME),
-        ("typed let", '<s:let name="v" value="1" as="xs:string"/>', LET_NAME),
         (
             "phase when",
             '<s:phase id="ph" when="true()"><s:active pattern="p1"/></s:phase>',
@@ -2466,3 +2481,341 @@ def test_missing_property_in_an_existing_section_fails() -> None:
 
     assert "missing" in str(info.value)
     assert "property" in str(info.value)
+
+
+# -- 2025 typed variables, schema parameters, and dynamic metadata -------------
+
+
+@pytest.mark.parametrize("binding", ["xslt2", "xslt3"])
+def test_typed_let_compiles_its_sequence_type_handle(binding: str) -> None:
+    body = '<s:let name="n" value="3" as="xs:integer"/>' + BASIC
+
+    compiled = _compile(body, attrs=f'queryBinding="{binding}"')
+
+    let = compiled.root_lets[0]
+    assert isinstance(let.as_type, HostedSequenceType)
+    assert let.as_type.source == "xs:integer"
+    assert let.as_type.location is not None
+    assert let.as_type.location.path[-1].name == LET_NAME
+
+
+def test_untyped_let_keeps_its_original_model() -> None:
+    compiled = _compile('<s:let name="v" value="1"/>' + BASIC)
+
+    assert compiled.root_lets[0].as_type is None
+
+
+def test_invalid_let_sequence_type_is_a_compile_error() -> None:
+    body = '<s:let name="v" value="1" as="xs:noSuchType"/>' + BASIC
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body, attrs='queryBinding="xslt2"')
+
+    assert "sequence type" in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == LET_NAME
+
+
+def test_schema_parameters_compile_defaults_in_lexical_order() -> None:
+    body = (
+        """
+      <s:param name="rate" value="2"/>
+      <s:param name="label" value="concat('r', $rate)"/>
+    """
+        + BASIC
+    )
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    assert tuple(compiled.parameters) == ("rate", "label")
+    rate = compiled.parameters["rate"]
+    label = compiled.parameters["label"]
+    assert isinstance(rate, CompiledParameter)
+    assert isinstance(rate.value, HostedExpression)
+    assert rate.value.source == "2"
+    assert rate.origin is not None
+    assert rate.origin.path[-1].name == PARAM_NAME
+    assert "${rate}" not in (label.value.source or "")
+    assert label.value.source == "concat('r', $rate)"
+
+
+def test_schema_parameter_requires_a_value() -> None:
+    with pytest.raises(SchematronCompileError) as info:
+        _compile('<s:param name="external"/>' + BASIC)
+
+    assert "value" in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == PARAM_NAME
+
+
+def test_schema_parameter_does_not_accept_an_as_attribute() -> None:
+    with pytest.raises(SchematronCompileError) as info:
+        _compile('<s:param name="external" value="1" as="xs:integer"/>' + BASIC)
+
+    assert "as" in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == PARAM_NAME
+
+
+@pytest.mark.parametrize(
+    ("label", "body"),
+    [
+        ("name", '<s:param value="1"/>'),
+        ("NCName", '<s:param name="has space" value="1"/>'),
+        ("duplicate", '<s:param name="rate" value="1"/><s:param name="rate" value="2"/>'),
+    ],
+)
+def test_schema_parameter_names_are_required_ncnames_and_unique(label: str, body: str) -> None:
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body + BASIC)
+
+    assert label.split()[0] in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.path[-1].name == PARAM_NAME
+
+
+def test_a_parameter_default_cannot_reference_a_later_parameter() -> None:
+    body = (
+        """
+      <s:param name="first" value="$later"/>
+      <s:param name="later" value="1"/>
+    """
+        + BASIC
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body, attrs='queryBinding="xslt2"')
+
+    assert "later" in str(info.value)
+
+
+def test_schema_parameters_are_visible_to_every_expression_scope() -> None:
+    body = """
+      <s:param name="rate" value="2"/>
+      <s:let name="derived" value="$rate + 1"/>
+      <s:pattern id="p">
+        <s:let name="twice" value="$derived * 2"/>
+        <s:rule context="/">
+          <s:let name="local" value="$twice + $rate"/>
+          <s:assert test="$local = 8">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    assert compiled.root_lets[0].value is not None
+    assert compiled.root_lets[0].value.source == "$rate + 1"
+    assert compiled.patterns[0].lets[0].value is not None
+    assert compiled.patterns[0].lets[0].value.source == "$derived * 2"
+
+
+def test_schema_parameters_from_a_library_closure_are_compiled(tmp_path: Path) -> None:
+    library = tmp_path / "library.sch"
+    library.write_text(
+        f'<s:library xmlns:s="{NS}"><s:param name="rate" value="3"/></s:library>',
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.sch"
+    root.write_text(
+        f'<s:schema xmlns:s="{NS}" queryBinding="xslt2">'
+        '<s:extends href="library.sch"/>'
+        '<s:pattern id="p"><s:rule context="/">'
+        '<s:assert test="$rate = 3">ok</s:assert>'
+        "</s:rule></s:pattern></s:schema>",
+        encoding="utf-8",
+    )
+
+    compiled = compile_expanded(expand_abstract(_resolved_schema(root)))
+
+    assert tuple(compiled.parameters) == ("rate",)
+    assert compiled.parameters["rate"].origin is not None
+    assert compiled.parameters["rate"].origin.source == str(library.resolve())
+
+
+def test_compiled_parameters_are_immutable() -> None:
+    compiled = _compile('<s:param name="rate" value="2"/>' + BASIC)
+
+    with pytest.raises(TypeError):
+        compiled.parameters["other"] = CompiledParameter(  # type: ignore[index]
+            "other", compiled.parameters["rate"].value, None
+        )
+    assert tuple(compiled.parameters) == ("rate",)
+
+
+def test_literal_metadata_is_retained_verbatim() -> None:
+    body = """
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()" role="owner" flag="one two" severity="warning"/>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    check = compiled.patterns[0].rules[0].checks[0]
+    assert check.role == CompiledMetadata(literal="owner")
+    assert check.flag == CompiledMetadata(literal="one two")
+    assert check.severity == CompiledMetadata(literal="warning")
+
+
+def test_dynamic_metadata_compiles_variable_and_avt_handles() -> None:
+    body = """
+      <s:let name="roleVar" value="'owner'"/>
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()" role="$roleVar" flag="{$roleVar}" severity="{{literal}}"/>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    check = compiled.patterns[0].rules[0].checks[0]
+    assert check.role is not None and check.role.literal is None
+    assert isinstance(check.role.expression, HostedExpression)
+    assert check.role.expression.source == "$roleVar"
+    assert check.flag is not None and check.flag.literal is None
+    assert isinstance(check.flag.template, HostedAttributeValueTemplate)
+    assert check.severity is not None and check.severity.literal is None
+    assert isinstance(check.severity.template, HostedAttributeValueTemplate)
+
+
+def test_a_non_exact_variable_text_is_literal_metadata() -> None:
+    body = """
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()" role="$a + $b"/>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    assert compiled.patterns[0].rules[0].checks[0].role == CompiledMetadata(literal="$a + $b")
+
+
+def test_invalid_attribute_value_template_metadata_is_a_compile_error() -> None:
+    body = """
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()" role="unbalanced {"/>
+        </s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body, attrs='queryBinding="xslt2"')
+
+    assert "role" in str(info.value)
+    assert info.value.location is not None
+
+
+def test_xslt3_message_text_with_braces_compiles_as_a_text_value_template() -> None:
+    body = """
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()">Value {1 + 1} and {{literal}}</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt3"')
+
+    parts = compiled.patterns[0].rules[0].checks[0].message
+    assert any(isinstance(part, CompiledTemplateText) for part in parts)
+    templates = [part for part in parts if isinstance(part, CompiledTemplateText)]
+    assert isinstance(templates[0].template, HostedTextValueTemplate)
+    assert templates[0].template.compiled.expand_text is True
+
+
+def test_xslt3_message_text_without_braces_stays_literal() -> None:
+    body = """
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()">plain text</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt3"')
+
+    parts = compiled.patterns[0].rules[0].checks[0].message
+    assert parts == (CompiledText("plain text"),)
+
+
+@pytest.mark.parametrize("binding", ["xslt", "xslt2"])
+def test_message_braces_remain_literal_outside_xslt3(binding: str) -> None:
+    body = """
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()">{literal} {{brace}}</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs=f'queryBinding="{binding}"')
+
+    parts = compiled.patterns[0].rules[0].checks[0].message
+    assert not any(isinstance(part, CompiledTemplateText) for part in parts)
+    assert CompiledText("{literal} {{brace}}") in parts
+
+
+def test_malformed_xslt3_message_text_template_is_a_compile_error() -> None:
+    body = """
+      <s:pattern id="p">
+        <s:rule context="/">
+          <s:assert test="true()">unbalanced {</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError) as info:
+        _compile(body, attrs='queryBinding="xslt3"')
+
+    assert "text value template" in str(info.value)
+    assert info.value.location is not None
+
+
+def test_abstract_pattern_parameters_remain_compile_time_substitutions() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance"/>
+    """
+
+    compiled = _compile(body)
+
+    assert compiled.parameters == {}
+    assert compiled.patterns[0].rules[0].context.source == "item"
+
+
+def test_schema_parameter_names_are_unique_across_the_library_closure(
+    tmp_path: Path,
+) -> None:
+    library = tmp_path / "library.sch"
+    library.write_text(
+        f'<s:library xmlns:s="{NS}"><s:param name="rate" value="3"/></s:library>',
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.sch"
+    root.write_text(
+        f'<s:schema xmlns:s="{NS}" queryBinding="xslt2">'
+        '<s:extends href="library.sch"/>'
+        '<s:param name="rate" value="4"/>'
+        '<s:pattern id="p"><s:rule context="/">'
+        '<s:assert test="true()">ok</s:assert>'
+        "</s:rule></s:pattern></s:schema>",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SchematronCompileError) as info:
+        compile_expanded(expand_abstract(_resolved_schema(root)))
+
+    assert "duplicate" in str(info.value)
+    assert "rate" in str(info.value)
+    assert info.value.location is not None
+    assert info.value.location.source == str(root.resolve())

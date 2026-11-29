@@ -70,8 +70,8 @@ follow-on work.
   - distinct documents
   - One immutable compiled schema opens a fresh expression session, variables, key indexes, document registry, and budget for every validation.
 * - 2025 constructs
-  - rejected in this core
-  - `sch:group`, `sch:rules`, schema-level `sch:param`, `sch:let/@as`, `sch:phase/@when`, `sch:phase/@from`, `sch:rule/@visit-each`, dynamic `severity`, and the `sch:library` root raise compile errors.
+  - partial
+  - Supported: typed `sch:let/@as` (xslt2/xslt3), schema-level `sch:param` defaults with `validate(..., parameters=...)` overrides, dynamic check `severity`/`flag`/`role`, and xslt3 message text value templates. Still rejected: `sch:group`, `sch:rules`, `sch:phase/@when`, `sch:phase/@from`, `sch:rule/@visit-each`, and a standalone `sch:library` validation root (a library as a definition source is supported).
 * - Embedded Schematron
   - unsupported
   - XSD `appinfo` and RELAX NG annotation adapters are not part of this checkpoint.

@@ -30,8 +30,11 @@ from pyxsd.locations import IssueLocation
 from pyxsd.namespaces import clark
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
 from pyxsd.xslt.expression_host import (
+    HostedAttributeValueTemplate,
     HostedExpression,
     HostedPattern,
+    HostedSequenceType,
+    HostedTextValueTemplate,
     LanguageVersion,
     XsltExpressionHost,
 )
@@ -70,12 +73,15 @@ __all__ = [
     "CompiledLet",
     "CompiledMarkup",
     "CompiledMessagePart",
+    "CompiledMetadata",
     "CompiledName",
+    "CompiledParameter",
     "CompiledPattern",
     "CompiledPhase",
     "CompiledProperty",
     "CompiledRule",
     "CompiledSchema",
+    "CompiledTemplateText",
     "CompiledText",
     "CompiledValueOf",
     "SourceElement",
@@ -252,11 +258,31 @@ class CompiledLet:
     value is element content, in which case ``value`` is ``None``.  Exactly
     one of the two is present.  ``name`` is the unprefixed variable name and
     ``origin`` is the declaration element's exact source occurrence.
+    ``as_type`` is the hosted sequence type an XSLT 2.0/3.0 ``let/@as``
+    declares; a validation coerces the evaluated value with it before binding
+    the variable.  It is ``None`` for an untyped declaration.
     """
 
     name: str
     value: HostedExpression | None
     content: tuple[SourceElement, ...]
+    origin: IssueLocation | None
+    as_type: HostedSequenceType | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledParameter:
+    """One schema-level external parameter and its compiled default.
+
+    ``name`` is the unqualified NCName the authored ``sch:param/@name``
+    declares.  ``value`` is the compiled ``@value`` query fragment, evaluated
+    at the validation's primary instance root after every earlier parameter.
+    ``origin`` is the declaration's exact source occurrence, so a default or
+    coercion failure carries the declaration that caused it.
+    """
+
+    name: str
+    value: HostedExpression
     origin: IssueLocation | None
 
 
@@ -265,6 +291,35 @@ class CompiledText:
     """Literal text inside a check, diagnostic, or property message."""
 
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledTemplateText:
+    """Message text compiled as one XSLT 3.0 text value template.
+
+    The implementation-defined 2025 option expands message text under the
+    ``xslt3`` binding.  The handle evaluates at the rule context with the
+    rule's variables and retains the text node's source occurrence.
+    """
+
+    template: HostedTextValueTemplate
+    origin: IssueLocation | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledMetadata:
+    """One check ``@flag``, ``@role``, or ``@severity`` value.
+
+    Exactly one member carries the authored form: ``literal`` for text with
+    no braces and no exact variable reference, ``expression`` for an exact
+    ``$name`` reference, and ``template`` for any other XSLT attribute value
+    template.  A validation resolves the member to one string at the rule
+    context.
+    """
+
+    literal: str | None
+    expression: HostedExpression | None = None
+    template: HostedAttributeValueTemplate | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,7 +353,9 @@ class CompiledMarkup:
     origin: IssueLocation | None
 
 
-CompiledMessagePart = CompiledText | CompiledValueOf | CompiledName | CompiledMarkup
+CompiledMessagePart = (
+    CompiledText | CompiledTemplateText | CompiledValueOf | CompiledName | CompiledMarkup
+)
 
 #: The two outcome-producing check kinds.
 CheckKind = Literal["assert", "report"]
@@ -312,7 +369,9 @@ class CompiledCheck:
     the reported nodes.  ``message`` is the compiled part tree, and
     ``diagnostic_ids``/``property_ids`` name reusable messages on
     :class:`CompiledSchema`.  ``kind`` distinguishes a failed assertion from
-    a successful report.
+    a successful report.  ``role``, ``flag``, and ``severity`` retain their
+    compiled forms: a literal string, a direct variable reference, or an
+    attribute value template, each resolved at the rule context.
     """
 
     kind: CheckKind
@@ -324,8 +383,9 @@ class CompiledCheck:
     property_ids: tuple[str, ...]
     origin: IssueLocation | None
     language: str | None
-    role: str | None
-    flag: str | None
+    role: CompiledMetadata | None
+    flag: CompiledMetadata | None
+    severity: CompiledMetadata | None
     see: str | None
     fpi: str | None
     icon: str | None
@@ -426,9 +486,11 @@ class CompiledSchema:
     (surrounding whitespace stripped), or ``None`` when it is absent; the only
     accepted value is ``"2025"``.
     ``root_lets`` are schema-level variables; pattern-level variables remain
-    on their patterns.  A validator evaluates root lets, then the selected
-    phase's lets, then every pattern's lets in lexical order, before matching
-    rules.
+    on their patterns.  A validator evaluates schema parameters, then root
+    lets, then the selected phase's lets, then every pattern's lets in lexical
+    order, before matching rules.  ``parameters`` holds the schema-level
+    external parameter declarations in lexical order; a validation supplies
+    optional session-local overrides for them.
     """
 
     query_binding: str
@@ -444,6 +506,7 @@ class CompiledSchema:
     host: XsltExpressionHost = field(repr=False, compare=False)
     diagnostics: Mapping[str, CompiledDiagnostic]
     properties: Mapping[str, CompiledProperty]
+    parameters: Mapping[str, CompiledParameter] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "phases", MappingProxyType(dict(self.phases)))
@@ -452,3 +515,4 @@ class CompiledSchema:
         object.__setattr__(self, "namespaces", MappingProxyType(dict(self.namespaces)))
         object.__setattr__(self, "diagnostics", MappingProxyType(dict(self.diagnostics)))
         object.__setattr__(self, "properties", MappingProxyType(dict(self.properties)))
+        object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
