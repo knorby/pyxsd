@@ -13,9 +13,12 @@ from __future__ import annotations
 import io
 from dataclasses import FrozenInstanceError, fields, replace
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import pytest
 
+from pyxsd.namespaces import NamespaceContext
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import SchematronCompileError, SchematronLimitError
 from pyxsd.schematron.expand import expand_abstract
@@ -366,6 +369,84 @@ def test_unsupported_top_level_xsl_declaration_reports_its_origin() -> None:
     assert info.value.location == declaration.origin
     assert isinstance(info.value.__cause__, XsltStaticError)
     assert "template" in str(info.value)
+
+
+class _ModulePolicy:
+    """Serve local files, refusing any read whose source contains *denied*."""
+
+    def __init__(self, *denied: str) -> None:
+        self.denied = denied
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        self.reads.append((source, base, purpose))
+        if any(token in source for token in self.denied):
+            raise ResourcePolicyError(f"{source} is not an authorized module")
+        return ResourceData(source, Path(source).read_bytes())
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        return ET.fromstring(data.content)
+
+
+def _module_schema(directory: Path, declaration: str) -> SourceSchema:
+    path = directory / "root.sch"
+    path.write_text(
+        _document(
+            f"{declaration}"
+            "<s:pattern id='p'><s:rule context='/'><s:assert test='true()'>ok</s:assert>"
+            "</s:rule></s:pattern>"
+        ),
+        encoding="utf-8",
+    )
+    return expand_abstract(resolve_resources(load_schema_source(path)))
+
+
+def test_a_denied_imported_module_keeps_the_resource_policy_error(tmp_path: Path) -> None:
+    (tmp_path / "lib.xsl").write_text(
+        f'<xsl:stylesheet xmlns:xsl="{XSL_NS}" version="1.0"/>', encoding="utf-8"
+    )
+    source = _module_schema(tmp_path, '<xsl:include href="lib.xsl"/>')
+    policy = _ModulePolicy("lib.xsl")
+
+    with pytest.raises(ResourcePolicyError, match="not an authorized module") as caught:
+        compile_expanded(source, resource_policy=policy)
+
+    # The policy's own exception, with its own message and no wrapper chain.
+    assert type(caught.value) is ResourcePolicyError
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert not isinstance(caught.value, SchematronCompileError)
+
+
+@pytest.mark.parametrize("with_policy", [False, True], ids=["no-policy", "policy"])
+@pytest.mark.parametrize(
+    ("declaration", "message"),
+    [
+        ('<xsl:include href="lib.xsl"/>', "needs a base URI"),
+        ('<xsl:include href=""/>', "must not be empty"),
+    ],
+    ids=["relative-without-base", "empty-href"],
+)
+def test_an_unusable_module_reference_stays_a_compile_error(
+    declaration: str, message: str, with_policy: bool
+) -> None:
+    """The loader's own reference errors are static errors, not policy denials."""
+    # An anonymous stream has no base URI, so a relative module reference
+    # cannot resolve whatever a policy would say about it.
+    document = _document(
+        f"{declaration}"
+        "<s:pattern id='p'><s:rule context='/'><s:assert test='true()'>ok</s:assert>"
+        "</s:rule></s:pattern>"
+    )
+    source = expand_abstract(resolve_resources(load_schema_source(io.StringIO(document))))
+    policy = _ModulePolicy()
+
+    with pytest.raises(SchematronCompileError, match=message) as caught:
+        compile_expanded(source, resource_policy=policy if with_policy else None)
+
+    assert isinstance(caught.value.__cause__, XsltStaticError)
+    # No module read was ever attempted, so no policy was consulted.
+    assert policy.reads == []
 
 
 def test_xpath_binding_is_rejected_before_xslt_declaration_handling() -> None:

@@ -33,7 +33,10 @@ pattern occurrence rather than by an optional authored identifier.
 A dynamic evaluation error, an unusable subject or document value, and a
 denied subordinate document abort validation as an operational error with the
 producing schema occurrence and the original failure preserved; no report is
-returned.
+returned. A resource policy's refusal of a ``doc()``/``document()`` read is
+such a denial wherever the expression runs: a variable, a rule context, a
+check, a subject, the documents query, or a message. Only the admission of a
+raw instance keeps the bare :class:`~pyxsd.resource_policy.ResourcePolicyError`.
 """
 
 from __future__ import annotations
@@ -284,7 +287,7 @@ def _evaluate_lets(
         if let.value is not None:
             try:
                 value = session.evaluate(let.value, context=context, variables=variables)
-            except XsltError as error:
+            except (XsltError, ResourcePolicyError) as error:
                 _raise_evaluation(
                     "let",
                     context,
@@ -346,7 +349,7 @@ def _subordinate_documents(
         return ()
     try:
         references = session.evaluate(expression, context=root, variables=variables)
-    except XsltError as error:
+    except (XsltError, ResourcePolicyError) as error:
         _raise_evaluation("documents", root, error, origin=pattern.origin, pattern=pattern)
     documents: list[XdmDocument] = []
     seen: set[int] = set()
@@ -391,14 +394,15 @@ def _matching_rule(
     Rule contexts see global, phase, and pattern variables but not any rule's
     own variables.  Pattern matching follows XSLT's matching rule that a
     dynamic predicate error is a non-match; an unbound scope variable and an
-    execution-budget alarm escape the matcher, so they are reported as
-    operational validation failures with the rule's provenance.
+    execution-budget alarm escape the matcher, and so does a resource policy's
+    refusal of a document a predicate loads. Each is reported as an
+    operational validation failure with the rule's provenance.
     """
     for rule in pattern.rules:
         session.take_step()
         try:
             matched = session.matches(rule.context, candidate=candidate, variables=variables)
-        except XsltError as error:
+        except (XsltError, ResourcePolicyError) as error:
             _raise_evaluation(
                 "context",
                 candidate,
@@ -486,7 +490,7 @@ def _check_outcome(
     session.take_step()
     try:
         holds = session.ebv(check.test, context=context, variables=variables)
-    except XsltError as error:
+    except (XsltError, ResourcePolicyError) as error:
         _raise_evaluation(
             "check", context, error, origin=check.origin, pattern=pattern, rule=rule, check=check
         )
@@ -579,7 +583,7 @@ def _subjects(
         return (context,)
     try:
         sequence = session.evaluate(subject, context=context, variables=variables)
-    except XsltError as error:
+    except (XsltError, ResourcePolicyError) as error:
         _raise_evaluation(
             "subject",
             context,
@@ -630,14 +634,19 @@ def _raise_message_error(
 def _raise_evaluation(
     stage: str,
     context: XdmNode,
-    error: XsltError,
+    error: XsltError | ResourcePolicyError,
     *,
     origin: IssueLocation | None,
     pattern: CompiledPattern | None = None,
     rule: CompiledRule | None = None,
     check: CompiledCheck | None = None,
 ) -> NoReturn:
-    """Raise one evaluation error with full provenance."""
+    """Raise one evaluation error with full provenance.
+
+    *error* is either an XSLT failure, whose code the result keeps, or a
+    resource policy's refusal, which keeps its own message and identity as
+    the cause and carries no XSLT code.
+    """
     _raise_operation(
         stage,
         context,

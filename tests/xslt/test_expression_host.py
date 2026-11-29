@@ -521,6 +521,63 @@ def test_pattern_budget_alarm_is_not_masked() -> None:
     assert caught.value.code == IMPLEMENTATION_BUDGET_CODE
 
 
+def test_pattern_policy_denial_is_not_masked() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    pattern = host.pattern(f"item[doc('{LOOKUP}')]", scope=HostScope())
+    document = _document()
+    first, second = _items(document)
+    denying = _MemoryPolicy()
+    session = host.session(document, resource_policy=denying)
+
+    # A refusal of the document the predicate loads keeps its own identity
+    # instead of becoming a non-match that silently skips the rule.
+    with pytest.raises(ResourcePolicyError, match="not an available document"):
+        session.matches(pattern, candidate=first)
+    assert [source for source, _, _ in denying.reads] == [LOOKUP]
+
+    # An ordinary dynamic error in a predicate is still a non-match.
+    assert (
+        session.matches(host.pattern("item[1 div 0]", scope=HostScope()), candidate=second) is False
+    )
+
+
+class _RefuseOncePolicy:
+    """Refuse the first read and serve every later one."""
+
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+        self.reads = 0
+
+    def read(self, source: object, *, base: str | None, purpose: str) -> ResourceData:
+        self.reads += 1
+        if self.reads == 1:
+            raise ResourcePolicyError(f"{source} is not an available text resource")
+        return ResourceData(str(source), self.content)
+
+    def parse(self, data: ResourceData, context: object) -> None:
+        raise AssertionError("the XSLT engine consumes policy bytes without parse()")
+
+
+def test_pattern_text_denial_is_raised_once_per_match() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    pattern = host.pattern("item[unparsed-text('urn:text') = 'x']", scope=HostScope())
+    document = _document()
+    first, second = _items(document)
+    policy = _RefuseOncePolicy(b"x")
+    session = host.session(document, resource_policy=policy)
+
+    # The refusal of the text resource escapes the mask exactly as a refused
+    # document does.
+    with pytest.raises(ResourcePolicyError, match="text resource"):
+        session.matches(pattern, candidate=first)
+
+    # The record is not sticky: the next match asks the policy again, and the
+    # served text lets the predicate decide.
+    assert policy.reads == 1
+    assert session.matches(pattern, candidate=second) is True
+    assert policy.reads == 2
+
+
 def test_session_opens_one_invocation_over_the_primary_document() -> None:
     host = XsltExpressionHost.compile(version="3.0")
     document = _document()

@@ -92,8 +92,14 @@ instead: a raw-instance policy or parser-limit failure, and a compile-time
 policy denial for the schema or a dependency, raise `ResourcePolicyError`, a
 separate `PyXSDError` branch rather than a `SchematronError` subclass. Only a
 subordinate `document()`, `doc()`, or `pattern/@documents` failure is wrapped
-as `SchematronEvaluationError`. A malformed instance is a fatal parse error,
-not a successful validation report.
+as `SchematronEvaluationError`. That wrapping follows the read wherever it
+happens: a variable, a rule context, a check, a subject, the documents query,
+or a message, each with the responsible schema occurrence, and no partial
+report is returned. A policy's refusal of an XSLT module that top-level
+`xsl:include` or `xsl:import` declarations name is a compile-time denial and
+also raises `ResourcePolicyError`; every other static failure of those
+declarations raises `SchematronCompileError`. A malformed instance is a fatal
+parse error, not a successful validation report.
 
 ## Accepted inputs
 

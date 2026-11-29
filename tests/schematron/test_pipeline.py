@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 from tests.xslt.support import run_workers
 
+from pyxsd.namespaces import NamespaceContext
 from pyxsd.remote import (
     AddressResolver,
     RemoteLimits,
@@ -33,10 +34,11 @@ from pyxsd.remote import (
     RemoteResponse,
     RemoteTransportError,
 )
-from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schematron import (
     SchematronCompileError,
     SchematronCompileLimits,
+    SchematronEvaluationError,
     SchematronLimitError,
     SchematronSchema,
 )
@@ -682,3 +684,378 @@ def test_json_and_generic_issues_carry_the_pattern_ordinal() -> None:
         (issue.details or {}).get("pattern_ordinal")
         for issue in report.to_validation_report().issues
     ] == [0, 1, 0]
+
+
+# -- public failure taxonomy at the XSLT host boundary ------------------------
+
+
+class _FilePolicy:
+    """Serve local files, refusing any whose name contains *denied*."""
+
+    def __init__(self, *denied: str) -> None:
+        self.denied = denied
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        self.reads.append((source, base, purpose))
+        if any(token in source for token in self.denied):
+            raise ResourcePolicyError(f"{source} is not an authorized module")
+        return ResourceData(source, Path(source).read_bytes())
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        return ET.fromstring(data.content)
+
+
+def _xsl_root(tmp_path: Path, declaration: str) -> Path:
+    return _write(
+        tmp_path / "root.sch",
+        _schema(
+            f"{declaration}"
+            '<pattern id="p"><rule context="/root"><assert test="true()">x</assert></rule></pattern>'
+        ),
+    )
+
+
+def test_an_imported_xslt_module_is_a_dependency_never_a_root() -> None:
+    module = (
+        f'<xsl:stylesheet xmlns:xsl="{XSLT}" version="1.0">'
+        '<xsl:key name="k" match="item" use="@id"/></xsl:stylesheet>'
+    )
+    root_doc = _schema(
+        f'<xsl:include href="{LIB}"/>'
+        '<pattern id="p"><rule context="/root"><assert test="true()">x</assert></rule></pattern>'
+    )
+    responses = {ROOT: _response(ROOT, root_doc), LIB: _response(LIB, module)}
+
+    # A cross-origin module of a remote schema is not admitted by default.
+    transport = _Transport(responses)
+    with pytest.raises(ResourcePolicyError, match="allow_local_remote"):
+        compile_schematron(ROOT, resource_policy=_remote(transport))
+    assert transport.requests == [ROOT]
+
+    # Whatever admits it, it is charged to the schema's own closure: as the
+    # second unique resource it exhausts a one-resource budget instead of
+    # resetting it the way a root read would.
+    transport = _Transport(responses)
+    with pytest.raises(ResourcePolicyError, match="resources=1"):
+        compile_schematron(
+            ROOT,
+            resource_policy=_remote(
+                transport, allow_local_remote=True, limits=RemoteLimits(resources=1)
+            ),
+        )
+    assert transport.requests == [ROOT]
+
+
+def test_a_denied_imported_module_is_a_resource_denial(tmp_path: Path) -> None:
+    _write(tmp_path / "lib.xsl", f'<xsl:stylesheet xmlns:xsl="{XSLT}" version="1.0"/>')
+    root = _xsl_root(tmp_path, '<xsl:include href="lib.xsl"/>')
+    policy = _FilePolicy("lib.xsl")
+
+    with pytest.raises(ResourcePolicyError, match="not an authorized module"):
+        compile_schematron(root, resource_policy=policy)
+
+    assert policy.reads == [
+        (str(root), None, "schema"),
+        (str((tmp_path / "lib.xsl").resolve()), None, "schema"),
+    ]
+
+
+def test_a_denied_nested_module_is_a_resource_denial(tmp_path: Path) -> None:
+    """A denial inside a module the library includes keeps its category."""
+    _write(
+        tmp_path / "lib.xsl",
+        f'<xsl:stylesheet xmlns:xsl="{XSLT}" version="1.0">'
+        '<xsl:include href="denied.xsl"/></xsl:stylesheet>',
+    )
+    _write(tmp_path / "denied.xsl", f'<xsl:stylesheet xmlns:xsl="{XSLT}" version="1.0"/>')
+    root = _xsl_root(tmp_path, '<xsl:include href="lib.xsl"/>')
+    policy = _FilePolicy("denied.xsl")
+
+    with pytest.raises(ResourcePolicyError, match="not an authorized module"):
+        compile_schematron(root, resource_policy=policy)
+
+    assert [read[0].rsplit("/", 1)[-1] for read in policy.reads] == [
+        "root.sch",
+        "lib.xsl",
+        "denied.xsl",
+    ]
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        '<xsl:include href="missing.xsl"/>',
+        '<xsl:key name="k"/>',
+        '<xsl:template match="/"/>',
+        "<xsl:include/>",
+    ],
+    ids=["missing-module", "invalid-key", "unsupported-declaration", "include-without-href"],
+)
+def test_genuine_xslt_static_failures_stay_compile_errors(tmp_path: Path, declaration: str) -> None:
+    root = _xsl_root(tmp_path, declaration)
+
+    with pytest.raises(SchematronCompileError) as caught:
+        compile_schematron(root, resource_policy=_FilePolicy())
+
+    assert not isinstance(caught.value, ResourcePolicyError)
+    assert not isinstance(caught.value.__cause__, ResourcePolicyError)
+
+
+# -- expression-time denials carry Schematron provenance ----------------------
+
+
+DENIED = "https://example.test/denied.xml"
+
+
+class _DenyPolicy:
+    """Refuse every read except, optionally, one named raw instance."""
+
+    def __init__(self, admit: str | None = None) -> None:
+        self.admit = admit
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        self.reads.append((source, base, purpose))
+        if source == self.admit:
+            return ResourceData(source, b"<root/>")
+        raise ResourcePolicyError(f"the resource {source!r} is denied")
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        return ET.fromstring(data.content)
+
+
+@pytest.mark.parametrize(
+    ("label", "body", "stage", "pattern_id", "rule_id", "check_id"),
+    [
+        (
+            "schema-let",
+            f'<let name="x" value="doc(\'{DENIED}\')"/>'
+            '<pattern id="p"><rule id="r" context="/root"><assert id="a" test="true()">t</assert></rule></pattern>',
+            "let",
+            None,
+            None,
+            None,
+        ),
+        (
+            "pattern-let",
+            f'<pattern id="p"><let name="x" value="doc(\'{DENIED}\')"/>'
+            '<rule id="r" context="/root"><assert id="a" test="true()">t</assert></rule></pattern>',
+            "let",
+            "p",
+            None,
+            None,
+        ),
+        (
+            "rule-let",
+            f'<pattern id="p"><rule id="r" context="/root">'
+            f'<let name="x" value="doc(\'{DENIED}\')"/>'
+            '<assert id="a" test="true()">t</assert></rule></pattern>',
+            "let",
+            "p",
+            "r",
+            None,
+        ),
+        (
+            "context",
+            f'<pattern id="p"><rule id="r" context="/root[doc(\'{DENIED}\')]">'
+            '<assert id="a" test="false()">t</assert></rule></pattern>',
+            "context",
+            "p",
+            "r",
+            None,
+        ),
+        (
+            "check",
+            f'<pattern id="p"><rule id="r" context="/root">'
+            f'<assert id="a" test="doc(\'{DENIED}\')/x = 1">t</assert></rule></pattern>',
+            "check",
+            "p",
+            "r",
+            "a",
+        ),
+        (
+            "subject",
+            f'<pattern id="p"><rule id="r" context="/root">'
+            f'<assert id="a" test="false()" subject="doc(\'{DENIED}\')/x">t</assert></rule></pattern>',
+            "subject",
+            "p",
+            "r",
+            "a",
+        ),
+        (
+            "message",
+            f'<pattern id="p"><rule id="r" context="/root">'
+            f'<assert id="a" test="false()"><value-of select="doc(\'{DENIED}\')/@v"/>t</assert></rule></pattern>',
+            "message",
+            "p",
+            "r",
+            "a",
+        ),
+        (
+            "name-path",
+            f'<pattern id="p"><rule id="r" context="/root">'
+            f'<assert id="a" test="false()"><name path="doc(\'{DENIED}\')/@v"/>t</assert></rule></pattern>',
+            "message",
+            "p",
+            "r",
+            "a",
+        ),
+    ],
+)
+def test_expression_time_denials_are_operational_errors_with_provenance(
+    label: str,
+    body: str,
+    stage: str,
+    pattern_id: str | None,
+    rule_id: str | None,
+    check_id: str | None,
+) -> None:
+    schema = compile_schematron(_schema(body, attrs=' queryBinding="xslt2"').encode())
+    policy = _DenyPolicy()
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(b"<root/>", resource_policy=policy)
+
+    error = caught.value
+    assert error.stage == stage
+    assert error.pattern_id == pattern_id
+    assert (error.rule_id, error.check_id) == (rule_id, check_id)
+    assert error.code is None
+    assert isinstance(error.cause, ResourcePolicyError)
+    assert error.schema_location is not None
+    assert [(source, purpose) for source, _, purpose in policy.reads] == [(DENIED, "instance")]
+
+
+def test_a_denied_documents_expression_is_an_operational_error() -> None:
+    schema = compile_schematron(
+        _schema(
+            f'<pattern id="p" documents="doc(\'{DENIED}\')//@href">'
+            '<rule id="r" context="/root"><report id="rep" test="true()">t</report></rule>'
+            "</pattern>",
+            attrs=' queryBinding="xslt2"',
+        ).encode()
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(b"<root/>", resource_policy=_DenyPolicy())
+
+    error = caught.value
+    assert error.stage == "documents"
+    assert (error.pattern_id, error.rule_id, error.check_id) == ("p", None, None)
+    assert error.code is None
+    assert isinstance(error.cause, ResourcePolicyError)
+
+
+@pytest.mark.parametrize(
+    ("stage", "declarations", "references"),
+    [
+        (
+            "diagnostic",
+            "<diagnostics>"
+            f'<diagnostic id="d"><value-of select="doc(\'{DENIED}\')/@v"/></diagnostic>'
+            "</diagnostics>",
+            'diagnostics="d"',
+        ),
+        (
+            "property",
+            "<properties>"
+            f'<property id="prop"><value-of select="doc(\'{DENIED}\')/@v"/></property>'
+            "</properties>",
+            'properties="prop"',
+        ),
+    ],
+)
+def test_a_denied_diagnostic_or_property_message_is_an_operational_error(
+    stage: str, declarations: str, references: str
+) -> None:
+    schema = compile_schematron(
+        _schema(
+            f"{declarations}"
+            '<pattern id="p"><rule id="r" context="/root">'
+            f'<assert id="a" test="false()" {references}>t</assert>'
+            "</rule></pattern>",
+            attrs=' queryBinding="xslt2"',
+        ).encode()
+    )
+    policy = _DenyPolicy()
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(b"<root/>", resource_policy=policy)
+
+    error = caught.value
+    assert error.stage == stage
+    assert (error.pattern_id, error.rule_id, error.check_id) == ("p", "r", "a")
+    assert error.code is None
+    assert isinstance(error.cause, ResourcePolicyError)
+    assert [(source, purpose) for source, _, purpose in policy.reads] == [(DENIED, "instance")]
+
+
+def test_a_context_denial_never_leaves_an_earlier_outcome_as_a_verdict() -> None:
+    schema = compile_schematron(
+        _schema(
+            '<pattern id="first"><rule id="r1" context="/root">'
+            '<assert id="early" test="false()">t</assert></rule></pattern>'
+            f'<pattern id="second"><rule id="r2" context="/root/b[doc(\'{DENIED}\')]">'
+            '<assert id="late" test="false()">t</assert></rule></pattern>',
+            attrs=' queryBinding="xslt2"',
+        ).encode()
+    )
+
+    # The root element fires the first pattern before the ``b`` candidate
+    # reaches the second pattern's denied predicate.
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(b"<root><b/></root>", resource_policy=_DenyPolicy())
+
+    assert (caught.value.stage, caught.value.pattern_id, caught.value.rule_id) == (
+        "context",
+        "second",
+        "r2",
+    )
+    # Nothing of the first pattern's outcome is returned with the denial.
+    assert caught.value.code is None
+    assert isinstance(caught.value.cause, ResourcePolicyError)
+
+
+def test_compile_authority_never_admits_a_subordinate_document(tmp_path: Path) -> None:
+    subordinate = "https://a.example/instance.xml"
+    rule = (
+        f'<rule xmlns="{NS}" context="/root">'
+        f'<assert id="a" test="count(doc(\'{subordinate}\')//item) = 0">x</assert></rule>'
+    )
+    root = _local_root(tmp_path, CHILD, attrs=' queryBinding="xslt2"')
+    transport = _Transport({CHILD: _response(CHILD, _pattern("remote", rule))})
+    schema = compile_schematron(root, resource_policy=_remote(transport, allow_local_remote=True))
+
+    # The built-in policy refuses remote instances; the compile closure is not
+    # consulted again and the denial reaches the caller with its provenance.
+    with pytest.raises(SchematronEvaluationError) as caught:
+        schema.validate(b"<root/>", resource_policy=_remote(transport))
+
+    assert caught.value.stage == "check"
+    assert isinstance(caught.value.cause, ResourcePolicyError)
+    assert transport.requests == [CHILD]
+
+
+def test_a_raw_instance_denial_keeps_the_resource_policy_error(tmp_path: Path) -> None:
+    schema = compile_schematron(_schema('<pattern id="p"/>').encode())
+    instance = tmp_path / "instance.xml"
+
+    with pytest.raises(ResourcePolicyError, match="denied") as caught:
+        schema.validate(instance, resource_policy=_DenyPolicy())
+
+    assert type(caught.value) is ResourcePolicyError
+    assert not isinstance(caught.value, SchematronEvaluationError)
+
+
+def test_an_xslt_dynamic_error_in_a_context_is_still_a_non_match() -> None:
+    schema = compile_schematron(
+        _schema(
+            '<pattern id="p"><rule id="r" context="/root[1 div 0]">'
+            '<assert id="a" test="false()">t</assert></rule></pattern>',
+            attrs=' queryBinding="xslt2"',
+        ).encode()
+    )
+
+    # Masking is unchanged for an ordinary dynamic error inside a predicate.
+    assert schema.validate(b"<root/>").is_valid is True

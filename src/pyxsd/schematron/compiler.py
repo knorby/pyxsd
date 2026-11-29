@@ -17,9 +17,11 @@ they do in a stylesheet.
 
 A compile failure is not an instance verdict.  :class:`SchematronCompileError`
 carries the responsible source occurrence, and host static errors are wrapped
-with that occurrence and retained as the cause.  An exhausted
-``max_expressions`` budget raises :class:`SchematronLimitError` with the
-``compile`` stage.
+with that occurrence and retained as the cause.  A resource policy's refusal
+of a module the host library imports is not an XSLT failure: it keeps its own
+:class:`~pyxsd.resource_policy.ResourcePolicyError` category, as a refused
+``sch:include`` does.  An exhausted ``max_expressions`` budget raises
+:class:`SchematronLimitError` with the ``compile`` stage.
 """
 
 from __future__ import annotations
@@ -29,7 +31,12 @@ from typing import NoReturn, cast
 
 from elementpath.helpers import is_ncname
 
-from pyxsd.resource_policy import ResourcePolicy
+from pyxsd.resource_policy import (
+    ResourceData,
+    ResourcePolicy,
+    ResourcePolicyError,
+    ResourcePurpose,
+)
 from pyxsd.schematron.errors import SchematronCompileError
 from pyxsd.schematron.ir import (
     ACTIVE_NAME,
@@ -130,7 +137,10 @@ def compile_expanded(
 
     Top-level ``xsl:*`` declaration elements are compiled into the host's
     in-memory library module.  ``resource_policy`` authorizes the modules those
-    declarations import or include.
+    declarations import or include: a refused module read raises
+    :class:`~pyxsd.resource_policy.ResourcePolicyError` unchanged, while any
+    other static failure of the declarations raises
+    :class:`~pyxsd.schematron.errors.SchematronCompileError`.
 
     ``limits.max_expressions`` counts every compiled rule context, pattern
     ``documents`` query, variable value, check test and subject, and message
@@ -586,19 +596,36 @@ class _Compiler:
     # -- host and expression compilation --------------------------------------
 
     def _compile_host(self) -> XsltExpressionHost:
-        """Compile the top-level XSLT declarations into the host library."""
+        """Compile the top-level XSLT declarations into the host library.
+
+        A static failure of the declarations themselves is a
+        :class:`SchematronCompileError` carrying the declaration's occurrence.
+        A resource policy's refusal of a module those declarations import or
+        include keeps its own :class:`~pyxsd.resource_policy.ResourcePolicyError`
+        category: the policy refused the read, and the schema's XSLT did not
+        fail. The denial is re-raised outside the handler so its own cause and
+        context survive instead of looping back through the XSLT error it
+        already caused.
+        """
+        # The module loader reads the policy through a recorder so a refusal
+        # the policy itself raised stays distinguishable from the loader's own
+        # unusable-reference errors, which share the exception type.
+        policy = None if self._resource_policy is None else _HostPolicy(self._resource_policy)
         try:
             return XsltExpressionHost.compile(
                 tuple(self._declarations),
                 version=self._version,
                 base_uri=self._root.base_uri,
-                resource_policy=self._resource_policy,
+                resource_policy=None if policy is None else cast(ResourcePolicy, policy),
             )
         except XsltStaticError as error:
-            raise SchematronCompileError(
-                f"invalid top-level XSLT declaration: {error}",
-                location=error.location,
-            ) from error
+            denial = _refusal(policy, error.cause)
+            if denial is None:
+                raise SchematronCompileError(
+                    f"invalid top-level XSLT declaration: {error}",
+                    location=error.location,
+                ) from error
+        raise denial
 
     def _expression(
         self,
@@ -926,6 +953,40 @@ class _Compiler:
                     )
                 )
         return tuple(parts)
+
+
+class _HostPolicy:
+    """The compile policy as the host library's module loader sees it.
+
+    The loader answers every failed module read with one XSLT static error,
+    and it raises the same ``ResourcePolicyError`` type itself for a reference
+    no policy could authorize, such as an empty ``href`` or a relative one with
+    no base URI. Recording the exceptions the wrapped policy raised lets the
+    compiler return exactly those as resource denials and keep every other
+    module failure a schema compile error. The loader uses only ``read``; the
+    compiler presents the recorder as the policy it wraps.
+    """
+
+    __slots__ = ("_policy", "refused")
+
+    def __init__(self, policy: ResourcePolicy) -> None:
+        self._policy = policy
+        #: Every refusal the wrapped policy raised, in raise order.
+        self.refused: list[ResourcePolicyError] = []
+
+    def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
+        try:
+            return self._policy.read(source, base=base, purpose=purpose)
+        except ResourcePolicyError as error:
+            self.refused.append(error)
+            raise
+
+
+def _refusal(policy: _HostPolicy | None, error: BaseException | None) -> ResourcePolicyError | None:
+    """The refusal the policy itself raised behind *error*, if there is one."""
+    if policy is None or error is None:
+        return None
+    return next((refusal for refusal in policy.refused if refusal is error), None)
 
 
 def _attributes(wrapper: SourceElement) -> tuple[tuple[str, str], ...]:

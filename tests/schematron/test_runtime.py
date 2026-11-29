@@ -11,9 +11,12 @@ provenance instead of producing a verdict.
 from __future__ import annotations
 
 import io
+from xml.etree import ElementTree as ET
 
 import pytest
 
+from pyxsd.namespaces import NamespaceContext
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import SchematronEvaluationError, SchematronLimitError
 from pyxsd.schematron.expand import expand_abstract
@@ -504,6 +507,106 @@ def test_rule_context_error_is_an_evaluation_error() -> None:
     assert error.location is None
     assert "the instance root" in str(error)
     assert error.schema_location is not None
+
+
+# -- resource-policy refusals ------------------------------------------------
+
+
+DENIED = "https://example.test/denied.xml"
+
+
+class _DenyPolicy:
+    """Refuse every subordinate read and record the attempt."""
+
+    def __init__(self) -> None:
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        self.reads.append((source, base, purpose))
+        raise ResourcePolicyError(f"the resource {source!r} is denied")
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        raise AssertionError("a refused read is never parsed")
+
+
+@pytest.mark.parametrize(
+    ("body", "stage", "rule_id", "check_id"),
+    [
+        (
+            f'<s:pattern id="p"><s:let name="x" value="doc(\'{DENIED}\')"/>'
+            '<s:rule id="rule" context="/root"><s:assert id="a" test="true()"/></s:rule></s:pattern>',
+            "let",
+            None,
+            None,
+        ),
+        (
+            f'<s:pattern id="p"><s:rule id="rule" context="/root[doc(\'{DENIED}\')]">'
+            '<s:assert id="a" test="false()">t</s:assert></s:rule></s:pattern>',
+            "context",
+            "rule",
+            None,
+        ),
+        (
+            f'<s:pattern id="p"><s:rule id="rule" context="/root">'
+            f'<s:assert id="a" test="doc(\'{DENIED}\')/x = 1">t</s:assert></s:rule></s:pattern>',
+            "check",
+            "rule",
+            "a",
+        ),
+        (
+            f'<s:pattern id="p"><s:rule id="rule" context="/root">'
+            f'<s:assert id="a" test="false()" subject="doc(\'{DENIED}\')/x">t</s:assert></s:rule></s:pattern>',
+            "subject",
+            "rule",
+            "a",
+        ),
+    ],
+    ids=["let", "context", "check", "subject"],
+)
+def test_a_refused_document_read_is_an_evaluation_error_with_provenance(
+    body: str, stage: str, rule_id: str | None, check_id: str | None
+) -> None:
+    schema = _compile(body, attrs='queryBinding="xslt2"')
+    policy = _DenyPolicy()
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), resource_policy=policy)
+
+    error = caught.value
+    # The refusal keeps its own identity as the cause and carries no XSLT code.
+    assert error.code is None
+    assert isinstance(error.__cause__, ResourcePolicyError)
+    assert (error.stage, error.pattern_id, error.rule_id, error.check_id) == (
+        stage,
+        "p",
+        rule_id,
+        check_id,
+    )
+    assert error.schema_location is not None
+    assert "denied" in str(error)
+    assert [(source, purpose) for source, _, purpose in policy.reads] == [(DENIED, "instance")]
+
+
+def test_a_refused_context_document_is_never_a_non_match() -> None:
+    body = f"""
+    <s:pattern id="p">
+      <s:rule id="rule" context="/root[doc('{DENIED}')]">
+        <s:assert id="a" test="false()">t</s:assert>
+      </s:rule>
+    </s:pattern>
+    """
+    schema = _compile(body, attrs='queryBinding="xslt2"')
+
+    # Without a policy the remote document is an ordinary dynamic error inside
+    # a predicate, which XSLT masking turns into a non-match.
+    report = validate_xdm(schema, _instance(b"<root/>"))
+    assert report.is_valid is True
+    assert report.fired_rules == ()
+
+    # A policy's refusal of the same read is not a pattern failure.
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), resource_policy=_DenyPolicy())
+    assert (caught.value.stage, caught.value.code) == ("context", None)
 
 
 # -- budgets and input contracts ---------------------------------------------

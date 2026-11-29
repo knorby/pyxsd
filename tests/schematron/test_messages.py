@@ -10,14 +10,16 @@ of those expressions is an operational validation error, never a finding.
 from __future__ import annotations
 
 import io
+from xml.etree import ElementTree as ET
 
 import pytest
 
-from pyxsd.namespaces import clark
+from pyxsd.namespaces import NamespaceContext, clark
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schematron.compiler import compile_expanded
 from pyxsd.schematron.errors import SchematronEvaluationError
 from pyxsd.schematron.expand import expand_abstract
-from pyxsd.schematron.ir import SCHEMATRON_NS, CompiledSchema
+from pyxsd.schematron.ir import SCHEMATRON_NS, CompiledSchema, CompiledValueOf
 from pyxsd.schematron.model import MessagePart, SchematronMessage, SchematronReport
 from pyxsd.schematron.resources import load_schema_source
 from pyxsd.schematron.runtime import validate_xdm
@@ -409,6 +411,45 @@ def test_atomic_subject_is_an_operational_error() -> None:
     assert error.check_id == "a"
     assert error.location is not None
     assert error.schema_location is not None
+
+
+class _DenyPolicy:
+    """Refuse every subordinate read; nothing of it is ever parsed."""
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        raise ResourcePolicyError(f"the resource {source!r} is denied")
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        raise AssertionError("a refused read is never parsed")
+
+
+def test_a_refused_message_document_is_an_operational_error() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule id="r" context="/root">
+            <s:assert id="a" test="false()">
+              <s:value-of select="doc('https://example.test/denied.xml')/@v"/>never shown
+            </s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), resource_policy=_DenyPolicy())
+
+    error = caught.value
+    assert (error.stage, error.code) == ("message", None)
+    assert isinstance(error.__cause__, ResourcePolicyError)
+    assert (error.pattern_id, error.rule_id, error.check_id) == ("p", "r", "a")
+    # The responsible occurrence is the message part that loaded the document,
+    # not the check that contains it.
+    check = schema.patterns[0].rules[0].checks[0]
+    [part] = [part for part in check.message if isinstance(part, CompiledValueOf)]
+    assert error.schema_location == part.origin
+    assert error.schema_location != check.origin
 
 
 def test_dynamic_subject_error_is_an_operational_error() -> None:

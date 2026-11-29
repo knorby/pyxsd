@@ -33,7 +33,7 @@ from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from pyxsd.namespaces import XML_NS, XSD_NS
-from pyxsd.resource_policy import ResourcePolicy
+from pyxsd.resource_policy import ResourcePolicy, ResourcePolicyError
 from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm import XdmItem, XdmSequence
 from pyxsd.xdm.nodes import NodeKind, XdmAnnotation, XdmDocument, XdmNode
@@ -341,10 +341,11 @@ class XsltExpressionHost:
         # The invocation's resolver re-reads a held document whenever an
         # application policy exists. The supplied primary must stay the tree
         # the caller sees, so the session's resolver never reads it again.
-        invocation.document_resources = _SessionResources.over(
+        resources = _SessionResources.over(
             invocation.document_resources, supplied=() if uri is None else (uri,)
         )
-        return XsltExpressionSession(self, invocation)
+        invocation.document_resources = resources
+        return XsltExpressionSession(self, invocation, resources)
 
     def _static_context(self, scope: HostScope) -> StaticContext:
         """The XSLT static context of *scope* under this host's profile.
@@ -567,10 +568,19 @@ class _SessionResources(DocumentResources):
     The primary document is different. It is the tree its caller already
     holds, so it is returned exactly as supplied rather than filtered into a
     second tree that its own nodes could never match.
+
+    The resolver also records each policy refusal it raises. A pattern
+    predicate's every error is masked as a non-match, so without that record
+    a policy refusing a document the predicate loads would silently become
+    "the rule does not apply"; :meth:`XsltExpressionSession.matches` re-raises
+    the recorded refusal outside the matcher.
     """
 
     #: Document URIs the caller supplied rather than the session loaded.
     _supplied: frozenset[str]
+
+    #: The policy refusal raised by the latest unresolved read, if any.
+    _refused: ResourcePolicyError | None
 
     @classmethod
     def over(
@@ -590,6 +600,7 @@ class _SessionResources(DocumentResources):
             space_rules=resources.space_rules,
         )
         session._supplied = frozenset(supplied)
+        session._refused = None
         return session
 
     def _policy_for(self, target: str, *, label: str, held: bool = False) -> _DocumentPolicy | None:
@@ -623,15 +634,27 @@ class _SessionResources(DocumentResources):
         target = resolve_document_uri(uri, base)
         if target in self._supplied:
             return self.documents[target]
-        return super().resolve(
-            uri,
-            base=base,
-            validation=validation,
-            type_name=type_name,
-            schema_pool=schema_pool,
-            input_type_annotations=input_type_annotations,
-            package=package,
-        )
+        try:
+            return super().resolve(
+                uri,
+                base=base,
+                validation=validation,
+                type_name=type_name,
+                schema_pool=schema_pool,
+                input_type_annotations=input_type_annotations,
+                package=package,
+            )
+        except ResourcePolicyError as error:
+            self._refused = error
+            raise
+
+    def read_bytes(self, uri: str, *, base: str | None) -> bytes:
+        """Read one text resource, recording a policy refusal before re-raising it."""
+        try:
+            return super().read_bytes(uri, base=base)
+        except ResourcePolicyError as error:
+            self._refused = error
+            raise
 
 
 class XsltExpressionSession:
@@ -644,11 +667,17 @@ class XsltExpressionSession:
     single thread; concurrent validations each open their own session.
     """
 
-    __slots__ = ("_host", "_invocation", "_matchers", "_package_name")
+    __slots__ = ("_host", "_invocation", "_matchers", "_package_name", "_resources")
 
-    def __init__(self, host: XsltExpressionHost, invocation: _Invocation) -> None:
+    def __init__(
+        self,
+        host: XsltExpressionHost,
+        invocation: _Invocation,
+        resources: _SessionResources,
+    ) -> None:
         self._host = host
         self._invocation = invocation
+        self._resources = resources
         self._package_name = invocation.package.name
         self._matchers: dict[HostedPattern, PatternMatcher] = {}
 
@@ -738,6 +767,11 @@ class XsltExpressionSession:
         declares a global of the same name, as it is in :meth:`evaluate`. A
         name the scope did not declare is bound by the invocation when the
         library declares it (``current()``, or a global).
+
+        A resource policy's refusal of a document or text resource the
+        pattern loads is not a pattern failure either: it keeps its own
+        :class:`~pyxsd.resource_policy.ResourcePolicyError` identity and
+        propagates, as it does from :meth:`evaluate`.
         """
         if not isinstance(pattern, HostedPattern):
             raise TypeError("pattern must be a HostedPattern")
@@ -777,7 +811,15 @@ class XsltExpressionSession:
             locals_=supplied or None,
             shadowed=pattern.locals,
         )
-        return self._matcher(pattern).matches(candidate, environment)
+        # The matcher masks every error but an alarm. A policy refusal is not
+        # a pattern failure, so the session's resolver records it and it is
+        # re-raised here, outside the mask.
+        self._resources._refused = None
+        matched = self._matcher(pattern).matches(candidate, environment)
+        refusal = self._resources._refused
+        if refusal is not None:
+            raise refusal
+        return matched
 
     def take_step(self) -> None:
         """Charge one unit of host-language driver work to the execution budget.
@@ -822,8 +864,7 @@ class XsltExpressionSession:
         same document for that URI, and ``doc()`` and ``document()`` select the
         same nodes.
         """
-        resources = self._invocation.document_resources
-        return resources.resolve(
+        return self._resources.resolve(
             uri,
             base=base_uri if base_uri is not None else self._host.base_uri,
             package=self._package_name,

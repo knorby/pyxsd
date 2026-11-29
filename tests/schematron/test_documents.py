@@ -298,6 +298,34 @@ def test_denied_subordinate_document_is_an_operational_error(tmp_path: Path) -> 
     assert policy.reads
 
 
+def test_a_refused_documents_expression_is_an_operational_error(tmp_path: Path) -> None:
+    main = _write(tmp_path / "main.xml", '<root name="main"><item/></root>')
+    instance = XdmDocument.parse(main)
+    schema = _compile(
+        """
+        <s:pattern id="p" documents="doc('https://example.test/denied.xml')//@href">
+          <s:rule context="item">
+            <s:report test="true()">found</s:report>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    policy = _DenyPolicy()
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance, resource_policy=policy)
+
+    error = caught.value
+    # The query itself was refused before any document value existed.
+    assert error.stage == "documents"
+    assert error.code is None
+    assert error.pattern_id == "p"
+    assert error.schema_location is not None
+    assert isinstance(error.__cause__, ResourcePolicyError)
+    assert policy.reads == [("https://example.test/denied.xml", None, "instance")]
+
+
 def test_documents_item_without_a_string_value_is_an_operational_error(
     tmp_path: Path,
 ) -> None:

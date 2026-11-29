@@ -67,7 +67,10 @@ class SchematronEvaluationError(SchematronError):
     that failed (``"let"``, ``"context"``, ``"check"``, ``"subject"``,
     ``"message"``, ``"diagnostic"``, ``"property"``, or ``"documents"``),
     ``code`` preserves the original XSLT/XPath error code, and ``cause``
-    retains the original exception.
+    retains the original exception.  A resource policy's refusal of a
+    subordinate ``doc()``/``document()`` read is such a failure at any of
+    those stages: ``cause`` is that ``ResourcePolicyError`` and ``code`` is
+    ``None``, because no XSLT or XPath error occurred.
     """
 
     def __init__(

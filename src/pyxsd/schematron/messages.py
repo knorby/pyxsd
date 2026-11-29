@@ -11,7 +11,8 @@ Diagnostics and properties are reusable compiled messages.  Referencing checks
 resolve them in their authored reference order, keep the source identifier and
 metadata, and evaluate their expressions with the referencing rule's variables.
 
-An expression failure or an unusable selected item raises
+An expression failure, a resource policy's refusal of a document a message
+part loads, or an unusable selected item raises
 :class:`MessageExpansionError`; the rule driver turns that into one
 :class:`~pyxsd.schematron.errors.SchematronEvaluationError` carrying the
 offending part's schema occurrence.
@@ -22,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from pyxsd.locations import IssueLocation
+from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.schematron.ir import (
     CompiledDiagnostic,
     CompiledMarkup,
@@ -279,10 +281,15 @@ def _evaluate(
     context: XdmNode,
     variables: Mapping[str, XdmSequence],
 ) -> XdmSequence:
-    """Evaluate one hosted expression, preserving failure provenance."""
+    """Evaluate one hosted expression, preserving failure provenance.
+
+    A resource policy's refusal of a document the expression loads is kept as
+    the cause like an XSLT failure, so the part's occurrence still reaches the
+    operational error the driver raises.
+    """
     try:
         return session.evaluate(expression, context=context, variables=variables)
-    except XsltError as error:
+    except (XsltError, ResourcePolicyError) as error:
         raise MessageExpansionError(str(error), origin=origin, cause=error) from error
 
 
