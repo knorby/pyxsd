@@ -1107,3 +1107,135 @@ def test_an_xslt_dynamic_error_in_a_context_is_still_a_non_match() -> None:
 
     # Masking is unchanged for an ordinary dynamic error inside a predicate.
     assert schema.validate(b"<root/>").is_valid is True
+
+
+# -- imported prose, identity, and section composition -----------------------
+
+
+def _write_schema(path: Path, body: str, *, attrs: str = "") -> Path:
+    path.write_text(f'<schema xmlns="{NS}"{attrs}>{body}</schema>', encoding="utf-8")
+    return path
+
+
+def _write_library(path: Path, body: str) -> Path:
+    path.write_text(f'<library xmlns="{NS}">{body}</library>', encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("kind", ["include", "extends"])
+@pytest.mark.parametrize("order", ["before", "after"])
+def test_an_imported_library_title_never_replaces_the_schema_title(
+    tmp_path: Path, kind: str, order: str
+) -> None:
+    _write_library(
+        tmp_path / "lib.sch",
+        "<title>LIB TITLE</title><p>library prose</p>"
+        '<pattern id="p"><rule context="/root">'
+        '<assert id="a" test="@ok = &quot;yes&quot;">ok</assert>'
+        "</rule></pattern>",
+    )
+    reference = f'<{kind} href="lib.sch"/>'
+    title = "<title>SCHEMA TITLE</title>"
+    body = title + reference if order == "before" else reference + title
+    root = _write_schema(tmp_path / "root.sch", body)
+
+    report = compile_schematron(root).validate(b'<root ok="yes"/>')
+
+    assert report.schema.title == "SCHEMA TITLE"
+    assert report.is_valid is True
+    assert 'title="SCHEMA TITLE"' in report.to_svrl()
+    assert '"title": "SCHEMA TITLE"' in report.to_json()
+
+
+@pytest.mark.parametrize("kind", ["include", "extends"])
+def test_a_titled_library_does_not_title_an_untitled_schema(tmp_path: Path, kind: str) -> None:
+    _write_library(
+        tmp_path / "lib.sch",
+        "<title>LIB TITLE</title>"
+        '<pattern id="p"><rule context="/root">'
+        '<assert id="a" test="@ok = &quot;yes&quot;">ok</assert>'
+        "</rule></pattern>",
+    )
+    root = _write_schema(tmp_path / "root.sch", f'<{kind} href="lib.sch"/>')
+
+    report = compile_schematron(root).validate(b'<root ok="yes"/>')
+
+    assert report.schema.title is None
+    assert 'title="' not in report.to_svrl()
+    assert '"title": null' in report.to_json()
+
+
+def test_a_library_diagnostics_and_properties_section_composes_when_unopposed(
+    tmp_path: Path,
+) -> None:
+    _write_library(
+        tmp_path / "lib.sch",
+        '<diagnostics><diagnostic id="d">library diagnostic</diagnostic></diagnostics>'
+        '<properties><property id="pr">library property</property></properties>'
+        '<pattern id="p"><rule context="/root">'
+        '<assert id="a" test="@ok = &quot;yes&quot;" diagnostics="d" properties="pr">'
+        "bad</assert></rule></pattern>",
+    )
+    root = _write_schema(tmp_path / "root.sch", '<include href="lib.sch"/>')
+
+    report = compile_schematron(root).validate(b"<root/>")
+
+    [outcome] = report.outcomes
+    assert outcome.diagnostics[0].id == "d"
+    assert outcome.diagnostics[0].message.text == "library diagnostic"
+    assert outcome.properties[0].id == "pr"
+    assert outcome.properties[0].message.text == "library property"
+
+
+def test_a_schema_section_plus_a_library_section_is_a_specific_compile_error(
+    tmp_path: Path,
+) -> None:
+    _write_library(
+        tmp_path / "lib.sch",
+        '<diagnostics><diagnostic id="d">library</diagnostic></diagnostics>'
+        '<pattern id="p"><rule context="/root"><assert id="a" test="true()"/></rule></pattern>',
+    )
+    root = _write_schema(
+        tmp_path / "root.sch",
+        '<diagnostics><diagnostic id="own">schema</diagnostic></diagnostics>'
+        '<include href="lib.sch"/>',
+    )
+
+    with pytest.raises(SchematronCompileError, match="only one sch:diagnostics section"):
+        compile_schematron(root)
+
+
+def test_two_library_diagnostics_sections_are_a_specific_compile_error(
+    tmp_path: Path,
+) -> None:
+    for name in ("one.sch", "two.sch"):
+        _write_library(
+            tmp_path / name,
+            f'<diagnostics><diagnostic id="diag-{name[0]}">library</diagnostic></diagnostics>'
+            f'<pattern id="pat-{name[0]}"><rule context="/root">'
+            f'<assert id="check-{name[0]}" test="true()"/></rule></pattern>',
+        )
+    root = _write_schema(
+        tmp_path / "root.sch",
+        '<include href="one.sch"/><include href="two.sch"/>',
+    )
+
+    with pytest.raises(SchematronCompileError, match="only one sch:diagnostics section"):
+        compile_schematron(root)
+
+
+def test_a_schema_properties_section_plus_a_library_section_is_rejected(
+    tmp_path: Path,
+) -> None:
+    _write_library(
+        tmp_path / "lib.sch",
+        '<properties><property id="lp">library</property></properties>'
+        '<pattern id="p"><rule context="/root"><assert id="a" test="true()"/></rule></pattern>',
+    )
+    root = _write_schema(
+        tmp_path / "root.sch",
+        '<properties><property id="own">schema</property></properties><include href="lib.sch"/>',
+    )
+
+    with pytest.raises(SchematronCompileError, match="only one sch:properties section"):
+        compile_schematron(root)

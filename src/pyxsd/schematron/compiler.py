@@ -298,13 +298,25 @@ class _Compiler:
                 self._validate_pattern(child)
             elif name == DIAGNOSTICS_NAME:
                 if diagnostics_seen:
-                    _fail("a schema may contain only one diagnostics section", child)
+                    _fail(
+                        "a schema may contain only one sch:diagnostics section; the "
+                        "2025 in-place composition model splices an imported library's "
+                        "section beside this schema's own (or another library's), and "
+                        "the grammar permits exactly one section",
+                        child,
+                    )
                 diagnostics_seen = True
                 self._has_diagnostics = True
                 self._validate_diagnostics(child)
             elif name == PROPERTIES_NAME:
                 if properties_seen:
-                    _fail("a schema may contain only one properties section", child)
+                    _fail(
+                        "a schema may contain only one sch:properties section; the "
+                        "2025 in-place composition model splices an imported library's "
+                        "section beside this schema's own (or another library's), and "
+                        "the grammar permits exactly one section",
+                        child,
+                    )
                 properties_seen = True
                 self._has_properties = True
                 self._validate_properties(child)

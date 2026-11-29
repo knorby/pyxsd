@@ -51,9 +51,11 @@ from pyxsd.schematron.ir import (
     EXTENDS_NAME,
     INCLUDE_NAME,
     LIBRARY_NAME,
+    P_NAME,
     RULE_NAME,
     SCHEMA_NAME,
     SCHEMATRON_NS,
+    TITLE_NAME,
     SourceElement,
     SourceSchema,
 )
@@ -404,11 +406,13 @@ class _ClosureResolver:
                         "schema or library level",
                         location=wrapper.origin,
                     )
-                return self._expand_children(
-                    target.children,
-                    context_language=target.language,
-                    charge=True,
-                    definition_parent=LIBRARY_NAME,
+                return _without_prose(
+                    self._expand_children(
+                        target.children,
+                        context_language=target.language,
+                        charge=True,
+                        definition_parent=LIBRARY_NAME,
+                    )
                 )
             return (
                 self._reframe(
@@ -454,11 +458,13 @@ class _ClosureResolver:
             )
         self._enter(loaded.identity, _target_key(target), wrapper)
         try:
-            return self._expand_children(
-                target.children,
-                context_language=target.language,
-                charge=True,
-                definition_parent=target_kind,
+            return _without_prose(
+                self._expand_children(
+                    target.children,
+                    context_language=target.language,
+                    charge=True,
+                    definition_parent=target_kind,
+                )
             )
         finally:
             self._active.pop()
@@ -588,7 +594,11 @@ def resolve_resources(
     the referenced schema's or library's declaration contents.  A rule-level
     external extends is replaced by the referenced rule's contents.  Spliced
     wrappers retain the XDM node, source origin, namespace context, and
-    effective base URI from the resource that supplied them.  A contents-only
+    effective base URI from the resource that supplied them.  A whole
+    library's or top-level extends target's own ``sch:title`` and ``sch:p``
+    are prose about that declaration, not declarations to import, so they are
+    never spliced into the importing schema root; container and rule titles
+    are ordinary content and remain.  A contents-only
     splice (whole library, top-level extends, or rule-level extends) gives its
     children the referenced declaration's language; if that declaration has no
     language, the children have none.  A fragment include splices the element
@@ -641,6 +651,20 @@ def _document_identity(document: XdmDocument) -> str:
 def _element_name(wrapper: SourceElement) -> str:
     """The expanded name of an element wrapper."""
     return cast(str, wrapper.element.name)
+
+
+def _without_prose(children: tuple[SourceElement, ...]) -> tuple[SourceElement, ...]:
+    """Drop an imported declaration's own ``sch:title``/``sch:p`` prose.
+
+    A whole library or the target of a top-level ``extends`` supplies
+    declarations, not the importing schema's identity.  The 2025 grammar
+    permits ``title`` and ``p`` at the schema root, but those describe the
+    resource that authored them; splicing them would let a library title become
+    the schema title and would make the result depend on where the import
+    appeared relative to the schema's own title.  Container and rule titles are
+    unaffected because they are not direct children of the imported root.
+    """
+    return tuple(child for child in children if _element_name(child) not in (TITLE_NAME, P_NAME))
 
 
 def _declared_language(wrapper: SourceElement) -> tuple[bool, str | None]:

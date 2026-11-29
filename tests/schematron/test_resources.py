@@ -1324,13 +1324,13 @@ def test_include_of_a_whole_library_splices_its_definitions(tmp_path: Path) -> N
 
     resolved = resolve_resources(load_schema_source(root_path))
 
-    assert _local_names(resolved.root.children) == ("title", "rules", "pattern")
+    assert _local_names(resolved.root.children) == ("rules", "pattern")
     for child in resolved.root.children:
         assert child.origin is not None
         assert child.origin.source == str(library_path.resolve())
         assert child.language is None
         assert all(grandchild.language is None for grandchild in child.children)
-    assert resolved.root.children[1].children[0].attribute("abstract") == "true"
+    assert resolved.root.children[0].children[0].attribute("abstract") == "true"
     assert len(resolved.resources) == 2
 
 
@@ -1354,9 +1354,9 @@ def test_whole_library_language_comes_from_the_library_and_keeps_resets(
 
     resolved = resolve_resources(load_schema_source(root_path))
 
-    title, inherited, reset = resolved.root.children
-    assert title.origin is not None and title.origin.source == str(library_path.resolve())
-    assert title.language == "fr"
+    inherited, reset = resolved.root.children
+    assert inherited.origin is not None
+    assert inherited.origin.source == str(library_path.resolve())
     assert inherited.language == "fr"
     assert inherited.children[0].language == "fr"
     assert inherited.children[0].children[0].language == "fr"
