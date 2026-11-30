@@ -74,6 +74,9 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   callbacks and inline-function closure state evaluation-local.
 - `xsl:analyze-string` advances directly to the next match and preserves skipped
   input as one non-matching run instead of retrying and appending per character.
+- A `key()` name resolves against the namespaces in scope at the expression
+  rather than the package-wide ones, so a prefix that an inner element
+  redeclares selects the key that scope names.
 
 ## [1.4.0] - 2026-11-08
 
