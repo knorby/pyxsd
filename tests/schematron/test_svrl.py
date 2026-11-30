@@ -50,6 +50,8 @@ _SVRL_FIXTURE = _FIXTURES / "svrl-2025.rnc"
 _SVRL_SOURCE = _FIXTURES / "svrl-2025.SOURCE.md"
 _SVRL_LICENSE = _FIXTURES / "svrl-2025.LICENSE"
 _SVRL_SHA256 = "e32d196ba283fd72acd2dd51c8bf18f38d1bb921571cde8968f8fa3de5ce6ef3"
+_SVRL_2016_FIXTURE = _FIXTURES / "svrl.rnc"
+_SVRL_2016_SHA256 = "ce96eaed89ec4894a5966a7cc2fc5382adf0dd9ecefc15bb3da18f708a9295d7"
 
 
 def _document(body: str, *, attrs: str = "") -> str:
@@ -146,10 +148,29 @@ def _iterall(element: ET.Element, name: str) -> list[ET.Element]:
     return list(element.iter(f"{{{SVRL}}}{name}"))
 
 
-def _assert_svrl_conforms(serialized: str) -> None:
-    grammar = RelaxNGSchema.compile(_SVRL_FIXTURE)
+def _grammar_violations(fixture: Path, serialized: str) -> list[str]:
+    """The formatted RELAX NG errors of *serialized* against one pinned grammar."""
+    grammar = RelaxNGSchema.compile(fixture)
     document = grammar.parse(io.StringIO(serialized), typed=False)
-    assert not document.report.has_errors, [issue.format() for issue in document.report.errors]
+    return [issue.format() for issue in document.report.errors]
+
+
+def _assert_svrl_conforms(serialized: str) -> None:
+    """Assert conformance to the pinned ISO/IEC 19757-3:2025 SVRL grammar."""
+    violations = _grammar_violations(_SVRL_FIXTURE, serialized)
+    assert not violations, violations
+
+
+def _assert_svrl_conforms_to_2016(serialized: str) -> None:
+    """Assert conformance to the pinned 2016 SVRL grammar."""
+    violations = _grammar_violations(_SVRL_2016_FIXTURE, serialized)
+    assert not violations, violations
+
+
+def _assert_svrl_conforms_to_both_grammars(serialized: str) -> None:
+    """Assert conformance expected of a report built from 2016 constructs only."""
+    _assert_svrl_conforms(serialized)
+    _assert_svrl_conforms_to_2016(serialized)
 
 
 class _MemoryPolicy:
@@ -223,7 +244,7 @@ def test_svrl_root_carries_schema_namespaces_and_document_identity() -> None:
         f"{{{SVRL}}}successful-report",
         f"{{{SVRL}}}fired-rule",
     ]
-    _assert_svrl_conforms(serialized)
+    _assert_svrl_conforms_to_both_grammars(serialized)
 
     fired = _iterall(root, "fired-rule")
     assert [(rule.get("id"), rule.get("document")) for rule in fired] == [
@@ -369,7 +390,8 @@ def test_svrl_diagnostics_and_properties_keep_reference_metadata() -> None:
     [diagnostic] = _findall(failed, "diagnostic-reference")
     assert diagnostic.get("diagnostic") == "d"
     assert diagnostic.get(f"{{{XML_NS}}}lang") is None
-    assert diagnostic.get("role") == "diag"
+    # A 2016-construct schema: the 2016 grammar has no role on this element.
+    assert diagnostic.get("role") is None
     diagnostic_text = _find(diagnostic, "text")
     assert diagnostic_text.get(f"{{{XML_NS}}}lang") == "en"
     assert diagnostic_text.text == "diag c1"
@@ -382,6 +404,23 @@ def test_svrl_diagnostics_and_properties_keep_reference_metadata() -> None:
     property_text = _find(property_reference, "text")
     assert property_text.get(f"{{{XML_NS}}}lang") == "de"
     assert property_text.text == "prop e:item"
+
+
+def test_svrl_diagnostic_role_is_emitted_for_a_2025_edition_schema_only() -> None:
+    """``svrl:diagnostic-reference/@role`` exists in the 2025 grammar only."""
+    serialized = _report(
+        _RICH_XML, _RICH_BODY, attrs='xmlns:f="urn:foreign" schematronEdition="2025"'
+    ).to_svrl()
+    [diagnostic] = _findall(
+        _findall(ET.fromstring(serialized), "failed-assert")[0], "diagnostic-reference"
+    )
+    assert diagnostic.get("role") == "diag"
+    _assert_svrl_conforms(serialized)
+
+    payload = json.loads(_rich_report().to_json())
+    [failed] = [outcome for outcome in payload["outcomes"] if outcome["diagnostics"]]
+    # The native role is projected to JSON whatever the edition.
+    assert failed["diagnostics"][0]["role"] == "diag"
 
 
 # -- location paths and document identity ------------------------------------
@@ -459,7 +498,7 @@ def test_svrl_records_subordinate_document_identity() -> None:
         "urn:test:main",
         sub_uri,
     ]
-    _assert_svrl_conforms(report.to_svrl())
+    _assert_svrl_conforms_to_both_grammars(report.to_svrl())
 
 
 def test_svrl_represents_a_file_document_uri_as_an_encoded_file_reference(
@@ -493,7 +532,7 @@ def test_svrl_represents_a_file_document_uri_as_an_encoded_file_reference(
         main.resolve().as_uri(),
         sub.resolve().as_uri(),
     ]
-    _assert_svrl_conforms(report.to_svrl())
+    _assert_svrl_conforms_to_both_grammars(report.to_svrl())
 
 
 # -- prefix handling and malformed records -----------------------------------
@@ -674,7 +713,7 @@ def test_svrl_groups_hand_built_records_by_ordinal_never_by_pattern_id() -> None
         (f"{{{SVRL}}}fired-rule", "r0"),
         (f"{{{SVRL}}}failed-assert", "a"),
     ]
-    _assert_svrl_conforms(serialized)
+    _assert_svrl_conforms_to_both_grammars(serialized)
 
 
 def test_svrl_rejects_indistinguishable_active_patterns() -> None:
@@ -712,7 +751,7 @@ def test_svrl_manual_report_with_matching_records_is_standard() -> None:
     ]
     [assertion] = _findall(root, "failed-assert")
     assert _find(assertion, "text").text is None
-    _assert_svrl_conforms(serialized)
+    _assert_svrl_conforms_to_both_grammars(serialized)
 
 
 def _message_report(message: SchematronMessage, *, see: str | None = None) -> SchematronReport:
@@ -807,7 +846,7 @@ def test_svrl_round_trips_xml_10_text_and_attribute_characters() -> None:
     assert text.text == "snowman \u2603\rb\tc\nd"
     assert 'see="a&#9;b&#10;c&#13;d"' in serialized
     assert "snowman \u2603&#13;b\tc\nd" in serialized
-    _assert_svrl_conforms(serialized)
+    _assert_svrl_conforms_to_both_grammars(serialized)
 
 
 @pytest.mark.parametrize(
@@ -823,6 +862,119 @@ def test_svrl_rejects_characters_forbidden_by_xml_10(
 ) -> None:
     with pytest.raises(SchematronSerializationError, match=r"XML 1\.0"):
         _message_report(message, see=see).to_svrl()
+
+
+# -- pinned 2016 grammar: output built from 2016 constructs only ---------------
+
+
+def test_pinned_2016_svrl_grammar_matches_hash_and_provenance() -> None:
+    data = _SVRL_2016_FIXTURE.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == _SVRL_2016_SHA256
+    assert "Copyright © ISO/IEC 2019" in data[:200].decode("utf-8")
+
+    readme = (_FIXTURES / "README.md").read_text(encoding="utf-8")
+    assert _SVRL_2016_SHA256 in readme
+    assert "755d9af4c3f7e3948caa1649dd095186f1f94433" in readme
+
+
+_SVRL_2016_CASES = (
+    pytest.param(
+        _RICH_XML,
+        _RICH_BODY,
+        'xmlns:f="urn:foreign"',
+        None,
+        id="assert-report-diagnostics-properties-rich-text",
+    ),
+    pytest.param(
+        _RICH_XML,
+        _RICH_BODY.replace(
+            '<s:pattern id="p">',
+            '<s:phase id="chosen"><s:active pattern="p"/></s:phase><s:pattern id="p">',
+        ),
+        'xmlns:f="urn:foreign"',
+        "chosen",
+        id="selected-phase",
+    ),
+    pytest.param(
+        b"<root/>",
+        """
+        <s:title>Payment Rules</s:title>
+        <s:pattern id="p" title="Pattern title" role="structural">
+          <s:rule id="r" context="/" role="context" flag="warn info">
+            <s:assert test="true()">ok</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        'schemaVersion="2.1"',
+        None,
+        id="titles-roles-flags-and-successful-report",
+    ),
+    pytest.param(
+        b'<root code="7"/>',
+        """
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="false()">code is {@code}</s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        'queryBinding="xslt3"',
+        None,
+        id="text-value-template",
+    ),
+    pytest.param(
+        b'<root code="7"/>',
+        """
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert id="a" test="false()">bad <s:name path="@code"/></s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        'queryBinding="xslt"',
+        None,
+        id="name-path",
+    ),
+    pytest.param(
+        b"<root><!--one--><?pi x?></root>",
+        """
+        <s:pattern id="p">
+          <s:rule context="/root">
+            <s:assert test="false()"><f:x a="b">F</f:x>|<s:span class="s">here</s:span></s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        'xmlns:f="urn:foreign"',
+        None,
+        id="foreign-markup-and-comment-locations",
+    ),
+)
+
+
+@pytest.mark.parametrize(("xml", "body", "attrs", "phase"), _SVRL_2016_CASES)
+def test_svrl_for_2016_constructs_conforms_to_both_pinned_grammars(
+    xml: bytes, body: str, attrs: str, phase: str | None
+) -> None:
+    """A report built from 2016 constructs is valid 2016 SVRL, not only 2025 SVRL."""
+    serialized = _report(xml, body, attrs=attrs, phase=phase).to_svrl()
+
+    assert "schematronEdition" not in serialized
+    _assert_svrl_conforms_to_both_grammars(serialized)
+
+
+def test_2016_grammar_rejects_2025_only_output() -> None:
+    """The 2016 check discriminates: the edition marker and ``svrl:error`` are 2025-only."""
+    edition = _report(
+        b"<root/>",
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="true()">ok</s:assert></s:rule></s:pattern>',
+        attrs='schematronEdition="2025"',
+    ).to_svrl()
+    assert not _grammar_violations(_SVRL_FIXTURE, edition)
+    assert _grammar_violations(_SVRL_2016_FIXTURE, edition)
+
+    error = schematron_error_to_svrl(SchematronError("generic failure"))
+    assert not _grammar_violations(_SVRL_FIXTURE, error)
+    assert _grammar_violations(_SVRL_2016_FIXTURE, error)
 
 
 # -- pinned 2025 grammar and 2025 native metadata ----------------------------
@@ -1194,7 +1346,7 @@ def test_svrl_2025_foreign_subject_keeps_its_own_document_not_the_primary() -> N
     assert fired.get("document") == main_uri
     [failed] = _findall(root, "failed-assert")
     assert failed.get("location") == "/root[1]"
-    _assert_svrl_conforms(report.to_svrl())
+    _assert_svrl_conforms_to_both_grammars(report.to_svrl())
 
 
 def test_zero_active_phase_does_not_evaluate_from_and_has_no_normal_svrl() -> None:
@@ -1645,7 +1797,7 @@ def test_svrl_omits_another_unrepresentable_document_uri(uri: str) -> None:
     root = _svrl(report)
     [fired] = _findall(root, "fired-rule")
     assert fired.get("document") is None
-    _assert_svrl_conforms(report.to_svrl())
+    _assert_svrl_conforms_to_both_grammars(report.to_svrl())
 
 
 # -- fix round 1: file URI encoding and XSD name characters ------------------
@@ -1675,7 +1827,7 @@ def test_public_validate_single_encodes_a_special_file_name(tmp_path: Path, name
     assert json.loads(report.to_json())["fired_rules"][0]["document_uri"] == (
         path.resolve().as_uri()
     )
-    _assert_svrl_conforms(report.to_svrl())
+    _assert_svrl_conforms_to_both_grammars(report.to_svrl())
 
     failing = compile_schematron(
         _document(
@@ -1707,7 +1859,7 @@ def test_svrl_preserves_already_encoded_non_ascii_file_paths() -> None:
     )
     [fired] = _findall(_svrl(report), "fired-rule")
     assert fired.get("document") == "file:/tmp/caf%C3%A9.xml"
-    _assert_svrl_conforms(report.to_svrl())
+    _assert_svrl_conforms_to_both_grammars(report.to_svrl())
 
     failing = _compile(
         """
@@ -1770,7 +1922,7 @@ def test_svrl_encodes_a_raw_space_in_an_unencoded_file_uri_once() -> None:
     [fired] = _findall(_svrl(report), "fired-rule")
     assert fired.get("document") == "file:/tmp/a%20b.xml"
     assert "%2520" not in report.to_svrl()
-    _assert_svrl_conforms(report.to_svrl())
+    _assert_svrl_conforms_to_both_grammars(report.to_svrl())
 
 
 def test_error_to_svrl_carries_a_parameter_error_document_and_location() -> None:

@@ -504,9 +504,14 @@ Normal 2025 SVRL contains:
   never a visited item or the primary document by default;
 - `svrl:failed-assert` and `svrl:successful-report` with `@test`, `@location`,
   `@id`, `@role`, `@flag`, `@severity`, and nested `svrl:text`;
-- `svrl:diagnostic-reference` with its 2025 `@role`, and
-  `svrl:property-reference` with `@role` and `@scheme`; diagnostic language
-  stays on the nested text.
+- `svrl:diagnostic-reference`, carrying `@role` for a 2025-edition schema
+  only, and `svrl:property-reference` with `@role` and `@scheme`; diagnostic
+  language stays on the nested text.
+
+A report from a schema that neither declares the 2025 edition nor uses a 2025
+construct is also valid against the 2016 SVRL grammar, so 2016 toolchains can
+consume it. Both pinned grammars, `svrl.rnc` and `svrl-2025.rnc`, check that
+in the test suite.
 
 Firing identity is a native value. Outcomes pair with their own fired rule by
 `firing_id`, so identifier-less group rules that fire at one node stay

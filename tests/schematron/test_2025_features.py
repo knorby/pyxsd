@@ -520,7 +520,9 @@ def _case_dynamic_metadata(tmp_path: Path) -> None:
             'severity="{concat(@kind, &quot;-level&quot;)}" diagnostics="d" properties="prop"/>'
             "</rule></pattern>"
             '<group id="g" role="{concat(&quot;g-&quot;, $patternRole)}"/>',
-            attrs='queryBinding="xslt2"',
+            # A dynamic diagnostic role reaches SVRL only from a 2025-edition
+            # schema: the 2016 grammar has no role on svrl:diagnostic-reference.
+            attrs='queryBinding="xslt2" schematronEdition="2025"',
         ),
         b'<root code="X" kind="fatal"/>',
     )

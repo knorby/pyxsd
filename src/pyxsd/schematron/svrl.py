@@ -39,11 +39,13 @@ what the grammar cannot carry.  A foreign parsed document's node keeps its own
 real URI but gains no path or span it does not own as a validated instance.
 
 Standard SVRL cannot represent every native detail.  A diagnostic's ``role``
-is emitted on ``svrl:diagnostic-reference`` because the 2025 grammar permits
-it, while diagnostic language moves to the nested ``svrl:text``; property
-``role``/``scheme`` remain on ``svrl:property-reference``.  A firing identity,
-role on an outcome attached to no active slot, and other native-only values
-remain in the native model and JSON.
+is emitted on ``svrl:diagnostic-reference`` for a 2025-edition schema, the
+only one whose grammar permits it; for any other schema it is omitted, so a
+report built from 2016 constructs stays valid 2016 SVRL.  Diagnostic language
+moves to the nested ``svrl:text``; property ``role``/``scheme`` remain on
+``svrl:property-reference``.  A firing identity, role on an outcome attached
+to no active slot, and other native-only values remain in the native model
+and JSON.
 
 Malformed reports and rich content that cannot be represented losslessly raise
 :class:`SchematronSerializationError` before invalid SVRL is returned.  The
@@ -518,10 +520,15 @@ class _Firing:
 
 
 def serialize_svrl(report: SchematronReport) -> str:
-    """Serialize *report* as an ISO 2025 SVRL document."""
+    """Serialize *report* as an ISO 2025 SVRL document.
+
+    A report from a schema that neither declares the 2025 edition nor uses a
+    2025 construct is also valid against the 2016 SVRL grammar.
+    """
     documents = _instance_documents(report)
     planned = _plan(report, documents)
     uri_prefix, bindings = _namespace_bindings(report)
+    edition_2025 = report.schema.schematronEdition == "2025"
     lines = ['<?xml version="1.0" encoding="UTF-8"?>']
     root_attributes = "".join(f' xmlns:{prefix}="{_attribute(uri)}"' for prefix, uri in bindings)
     root_attributes += _attributes(
@@ -550,7 +557,9 @@ def serialize_svrl(report: SchematronReport) -> str:
                 f"{_attributes(('context', node_location_path(firing.rule.context)), ('id', firing.rule.rule_id), ('visit-each', firing.rule.visit_each_source), ('role', firing.rule.role), ('flag', _flags(firing.rule.flag)), ('document', _document_attribute(firing.rule.context.owner_document_uri)))}/>"
             )
             for outcome in firing.outcomes:
-                _emit_outcome(outcome, lines, uri_prefix, _INDENT, documents)
+                _emit_outcome(
+                    outcome, lines, uri_prefix, _INDENT, documents, edition_2025=edition_2025
+                )
 
     lines.append(f"</{_SVRL_PREFIX}:schematron-output>")
     return "\n".join(lines) + "\n"
@@ -769,6 +778,8 @@ def _emit_outcome(
     uri_prefix: dict[str, str],
     indent: str,
     documents: frozenset[XdmDocument],
+    *,
+    edition_2025: bool,
 ) -> None:
     """Emit one failed assertion or successful report and its references."""
     tag = "failed-assert" if outcome.kind == _FAILED_ASSERT else "successful-report"
@@ -783,9 +794,12 @@ def _emit_outcome(
     )
     lines.append(f"{indent}<{_SVRL_PREFIX}:{tag}{attributes}>")
     for diagnostic in outcome.diagnostics:
+        # The 2016 grammar has no role here: emitting it for any other schema
+        # would make a report built from 2016 constructs invalid 2016 SVRL.
+        role = diagnostic.role if edition_2025 else None
         lines.append(
             f"{indent}{_INDENT}<{_SVRL_PREFIX}:diagnostic-reference"
-            f"{_attributes(('diagnostic', diagnostic.id), ('role', diagnostic.role))}>"
+            f"{_attributes(('diagnostic', diagnostic.id), ('role', role))}>"
             f"{_text_element(diagnostic.message, _language(diagnostic.language), uri_prefix)}"
             f"</{_SVRL_PREFIX}:diagnostic-reference>"
         )
