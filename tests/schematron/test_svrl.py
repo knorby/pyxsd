@@ -1771,3 +1771,23 @@ def test_svrl_encodes_a_raw_space_in_an_unencoded_file_uri_once() -> None:
     assert fired.get("document") == "file:/tmp/a%20b.xml"
     assert "%2520" not in report.to_svrl()
     _assert_svrl_conforms(report.to_svrl())
+
+
+def test_error_to_svrl_carries_a_parameter_error_document_and_location() -> None:
+    schema = _compile(
+        '<s:param name="known" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/root"><s:assert test="true()"/></s:rule></s:pattern>'
+    )
+    instance = _instance(b"<root/>", document_uri="urn:instance")
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance, parameters={"unknown": 1})
+    error = caught.value
+    assert error.document_uri == "urn:instance"
+    assert error.location is not None
+
+    serialized = schematron_error_to_svrl(error)
+    _, element = _error_from(serialized)
+    assert element.get("document") == "urn:instance"
+    assert element.get("location") == "/"
+    _assert_svrl_conforms(serialized)

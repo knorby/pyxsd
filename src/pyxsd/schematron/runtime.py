@@ -748,6 +748,8 @@ def _resolve_parameters(
             if name not in schema.parameters:
                 raise SchematronEvaluationError(
                     f"the schema parameter {name!r} is not declared",
+                    location=_instance_location(context),
+                    document_uri=context.owner_document_uri,
                     stage="parameters",
                 )
             overrides[name] = supplied[name]
@@ -789,18 +791,41 @@ def _unsupported_parameter_value(value: Any) -> bool:
     stringified, so each is rejected at any depth of a Python sequence.  An
     arbitrary iterable or generator is not a documented sequence shape and is
     rejected rather than partially consumed.
+
+    The walk is iterative and tracks visited container identities, so a
+    self-referential list or a nesting deeper than
+    :data:`_PARAMETER_DEPTH_LIMIT` is an unsupported value with the caller's
+    typed error instead of a ``RecursionError``.
     """
-    if isinstance(value, XdmItem):
-        return False
-    if value is None or isinstance(value, (Mapping, set, frozenset)):
-        return True
-    if isinstance(value, (str, bytes, bytearray, memoryview)):
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(_unsupported_parameter_value(item) for item in value)
-    # Arbitrary iterables, generators included, are not a documented sequence
-    # shape and could hide a mapping deeper than a one-pass check can see.
-    return isinstance(value, Iterable)
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, XdmItem):
+            continue
+        if item is None or isinstance(item, (Mapping, set, frozenset)):
+            return True
+        if isinstance(item, (str, bytes, bytearray, memoryview)):
+            continue
+        if isinstance(item, (list, tuple)):
+            if depth >= _PARAMETER_DEPTH_LIMIT:
+                return True
+            identity = id(item)
+            if identity in seen:
+                return True
+            seen.add(identity)
+            stack.extend((child, depth + 1) for child in item)
+            continue
+        # Arbitrary iterables, generators included, are not a documented
+        # sequence shape and could hide a mapping deeper than a one-pass check
+        # can see.
+        if isinstance(item, Iterable):
+            return True
+    return False
+
+
+#: The deepest Python sequence a parameter value may nest.
+_PARAMETER_DEPTH_LIMIT = 64
 
 
 def _parameter_override(
@@ -818,7 +843,8 @@ def _parameter_override(
         )
         raise SchematronEvaluationError(
             f"invalid value for the schema parameter {definition.name!r}: {error}",
-            location=context.source_location(),
+            location=_instance_location(context),
+            document_uri=context.owner_document_uri,
             schema_location=definition.origin,
             cause=error,
             stage="parameters",
@@ -833,7 +859,8 @@ def _parameter_override(
     except (XsltError, TypeError, ValueError) as error:
         raise SchematronEvaluationError(
             f"invalid value for the schema parameter {definition.name!r}: {error}",
-            location=context.source_location(),
+            location=_instance_location(context),
+            document_uri=context.owner_document_uri,
             schema_location=definition.origin,
             code=error.code if isinstance(error, XsltError) else None,
             cause=error,
@@ -1635,11 +1662,20 @@ def _failure_address(
         and isinstance(focus.item, XdmNode)
         and _is_addressable(focus.item, focus.documents)
     ):
-        location = focus.item.source_location()
-        if location is None:
-            location = _node_issue_location(focus.item)
-        return location, focus.item.owner_document_uri
-    return context.source_location(), context.owner_document_uri
+        return _instance_location(focus.item), focus.item.owner_document_uri
+    return _instance_location(context), context.owner_document_uri
+
+
+def _instance_location(node: XdmNode) -> IssueLocation:
+    """Return a node's real occurrence, including non-element contexts.
+
+    An element or attribute owns a source location.  A text, comment,
+    processing-instruction, document, or namespace node does not, so the
+    native issue-location helper renders its instance path instead of losing
+    the address entirely.
+    """
+    location = node.source_location()
+    return _node_issue_location(node) if location is None else location
 
 
 def _raise_message_error(

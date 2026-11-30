@@ -228,7 +228,10 @@ def test_documents_expression_error_is_an_operational_error(tmp_path: Path) -> N
     assert error.pattern_id == "p"
     assert error.rule_id is None
     assert error.check_id is None
-    assert error.location is None
+    # The documents query runs at the supplied root; the document node's real
+    # (empty) path and owning URI now locate the failure.
+    assert error.location is not None and error.location.path == ()
+    assert error.document_uri == instance.document_uri
     assert error.schema_location is not None
     assert isinstance(error.__cause__, Exception)
 

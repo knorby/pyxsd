@@ -1227,7 +1227,7 @@ def test_let_error_reports_no_check_provenance() -> None:
     assert error.pattern_id is None
     assert error.rule_id is None
     assert error.check_id is None
-    assert error.location is None
+    assert error.location is not None and error.location.path == ()
     assert error.schema_location is not None
 
 
@@ -1276,8 +1276,8 @@ def test_rule_context_error_is_an_evaluation_error() -> None:
     assert error.pattern_id == "p"
     assert error.rule_id == "rule"
     assert error.check_id is None
-    assert error.location is None
-    assert "the instance root" in str(error)
+    assert error.location is not None and error.location.path == ()
+    assert "<memory>#" in str(error)
     assert error.schema_location is not None
 
 
@@ -3316,3 +3316,86 @@ def test_dynamic_pattern_role_error_carries_pattern_provenance() -> None:
     assert error.check_id is None
     assert error.schema_location is not None
     assert error.schema_location.path[-1].name == "{http://purl.oclc.org/dsdl/schematron}pattern"
+
+
+def test_parameter_errors_carry_the_instance_occurrence_and_document() -> None:
+    schema = _compile(
+        '<s:param name="known" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/root"><s:assert test="true()"/></s:rule></s:pattern>'
+    )
+    instance = XdmDocument.parse(b"<root/>", document_uri="urn:instance")
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance, parameters={"unknown": 1})
+
+    error = caught.value
+    # Parameters evaluate at the supplied root, so the document node's empty
+    # path is its real location; the owning document URI is attached.
+    assert error.location is not None
+    assert error.location.path == ()
+    assert error.document_uri == "urn:instance"
+
+
+def test_parameter_shape_check_rejects_a_cycle_without_recursing() -> None:
+    schema = _compile(
+        '<s:param name="known" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="true()"/></s:rule></s:pattern>'
+    )
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), parameters={"known": cyclic})
+
+    assert caught.value.stage == "parameters"
+    assert isinstance(caught.value.cause, TypeError)
+
+
+def test_parameter_shape_check_rejects_a_deep_sequence_without_recursing() -> None:
+    schema = _compile(
+        '<s:param name="known" value="1"/>'
+        '<s:pattern id="p"><s:rule context="/"><s:assert test="true()"/></s:rule></s:pattern>'
+    )
+    nested: object = 1
+    for _ in range(200):
+        nested = [nested]
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"), parameters={"known": nested})
+
+    assert caught.value.stage == "parameters"
+    assert isinstance(caught.value.cause, TypeError)
+
+
+@pytest.mark.parametrize(
+    ("xml", "step"),
+    [
+        (b"<root>text</root>", "#text"),
+        (b"<root><!--comment--></root>", "#comment"),
+        (b"<root><?target data?></root>", "?target"),
+    ],
+)
+def test_a_non_element_rule_context_error_keeps_its_instance_location(
+    xml: bytes, step: str
+) -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p">
+          <s:rule context="text() | comment() | processing-instruction()">
+            <s:assert id="a" test="1 div 0"/>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = _instance(xml)
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, instance)
+
+    error = caught.value
+    assert error.stage == "check"
+    assert error.location is not None
+    assert error.location.path[-1].name == step
+    assert error.location.path[0].name == "root"
+    assert error.document_uri is None
