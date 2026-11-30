@@ -94,7 +94,7 @@ the table below is evidence, not a roadmap.
 | `abstract-pattern` | Abstract pattern/group is-a with required and default params | supported |
 | `schema-param` | Schema-level sch:param query fragments and API overrides | supported |
 | `typed-let` | Typed sch:let/@as variables | supported |
-| `dynamic-metadata` | Dynamic check, rule, diagnostic, and property metadata | supported |
+| `dynamic-metadata` | Dynamic check, rule, pattern, group, diagnostic, and property metadata | supported |
 | `text-value-templates` | Text value templates in messages | supported |
 | `groups` | Independent sch:group rule sets | supported |
 | `visit-each` | sch:rule/@visit-each | supported |

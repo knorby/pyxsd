@@ -3202,12 +3202,35 @@ def test_pattern_and_group_title_role_and_documents_source_compile() -> None:
     pattern, group, plain = compiled.patterns
     assert (pattern.title, pattern.role, pattern.documents_source) == (
         "Pattern Title",
-        "main-role",
+        CompiledMetadata(literal="main-role"),
         None,
     )
     assert (group.title, group.role, group.documents_source) == (
         "",
-        "group-role",
+        CompiledMetadata(literal="group-role"),
         "'sub.xml'",
     )
     assert (plain.title, plain.role, plain.documents_source) == (None, None, None)
+
+
+def test_is_a_instance_metadata_comes_from_the_abstract_definition() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs" role="definition-role">
+        <s:title>Definition Title</s:title>
+        <s:param name="ctx" value="item"/>
+        <s:rule context="$ctx"><s:assert test="@id">ok</s:assert></s:rule>
+      </s:pattern>
+      <s:pattern is-a="abs" id="instance" role="instance-role">
+        <s:title>Instance Title</s:title>
+        <s:param name="ctx" value="item"/>
+      </s:pattern>
+    """
+
+    compiled = _compile(body)
+    [pattern] = compiled.patterns
+
+    # Only the instance id and documents override the definition; authored
+    # instance title and role are metadata the definition owns.
+    assert pattern.id == "instance"
+    assert pattern.title == "Definition Title"
+    assert pattern.role == CompiledMetadata(literal="definition-role")

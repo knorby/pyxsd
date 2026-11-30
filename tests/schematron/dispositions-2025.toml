@@ -111,10 +111,10 @@ note = "Sequence-type coercion applies cardinality and item type. Typed element-
 [[features]]
 id = "dynamic-metadata"
 status = "supported"
-capability = "Dynamic check, rule, diagnostic, and property metadata"
+capability = "Dynamic check, rule, pattern, group, diagnostic, and property metadata"
 standard = "ISO/IEC 19757-3:2025, 5.4.6 and 5.4.12"
 case = "_case_dynamic_metadata"
-note = "Literal text, an exact $name, and brace AVTs are distinct forms. Resolved flags are whitespace token lists; severity never changes validity, outcome kind, or generic issue severity."
+note = "Literal text, an exact $name, and brace AVTs are distinct forms, including pattern and group @role resolved in the active-set context. Resolved flags are whitespace token lists; severity never changes validity, outcome kind, or generic issue severity."
 
 [[features]]
 id = "text-value-templates"

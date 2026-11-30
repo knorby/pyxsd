@@ -3275,3 +3275,44 @@ def test_zero_active_phase_skips_its_from_expression() -> None:
     assert report.fired_rules == ()
     assert report.outcomes == ()
     assert report.resolved_phase == "empty"
+
+
+def test_dynamic_pattern_and_group_roles_resolve_in_the_active_set() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p" role="$role">
+          <s:let name="role" value="'owner'"/>
+          <s:rule context="/root"><s:assert test="true()"/></s:rule>
+        </s:pattern>
+        <s:group id="g" role="{concat('g-', $role)}"/>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    report = validate_xdm(schema, _instance(b"<root/>"))
+
+    assert [record.role for record in report.active_patterns] == ["owner", "g-owner"]
+    payload = json.loads(report.to_json())
+    assert [record["role"] for record in payload["active_patterns"]] == ["owner", "g-owner"]
+
+
+def test_dynamic_pattern_role_error_carries_pattern_provenance() -> None:
+    schema = _compile(
+        """
+        <s:pattern id="p" role="{1 div 0}">
+          <s:rule context="/root"><s:assert test="true()"/></s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+
+    with pytest.raises(SchematronEvaluationError) as caught:
+        validate_xdm(schema, _instance(b"<root/>"))
+
+    error = caught.value
+    assert error.stage == "role"
+    assert error.code == "FOAR0001"
+    assert error.pattern_id == "p"
+    assert error.check_id is None
+    assert error.schema_location is not None
+    assert error.schema_location.path[-1].name == "{http://purl.oclc.org/dsdl/schematron}pattern"

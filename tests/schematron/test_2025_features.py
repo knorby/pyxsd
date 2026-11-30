@@ -455,7 +455,9 @@ def _case_dynamic_metadata(tmp_path: Path) -> None:
             '<property id="prop" role="{concat(&quot;p-&quot;, $propSuffix)}" '
             'scheme="urn:meta">prop</property>'
             "</properties>"
-            '<pattern id="p"><rule id="r" context="/root" flag="$ruleFlag" role="r-{$ruleRole}">'
+            '<pattern id="p" role="{$patternRole}">'
+            '<let name="patternRole" value="&quot;pattern-owner&quot;"/>'
+            '<rule id="r" context="/root" flag="$ruleFlag" role="r-{$ruleRole}">'
             '<let name="ruleFlag" value="&quot;rule one&quot;"/>'
             '<let name="ruleRole" value="&quot;owner&quot;"/>'
             '<let name="diagRole" value="&quot;hint&quot;"/>'
@@ -464,12 +466,17 @@ def _case_dynamic_metadata(tmp_path: Path) -> None:
             '<assert id="inherit" test="false()"/>'
             '<assert id="own" test="false()" flag="$tokens" role="$ruleRole" '
             'severity="{concat(@kind, &quot;-level&quot;)}" diagnostics="d" properties="prop"/>'
-            "</rule></pattern>",
+            "</rule></pattern>"
+            '<group id="g" role="{concat(&quot;g-&quot;, $patternRole)}"/>',
             attrs='queryBinding="xslt2"',
         ),
         b'<root code="X" kind="fatal"/>',
     )
 
+    assert [record.role for record in report.active_patterns] == [
+        "pattern-owner",
+        "g-pattern-owner",
+    ]
     inherited, own = report.outcomes
     assert inherited.flags == ("rule", "one")
     assert inherited.role == "r-owner"
@@ -487,6 +494,13 @@ def _case_dynamic_metadata(tmp_path: Path) -> None:
     assert 'flag="alpha beta"' in svrl
     assert 'role="hint"' in svrl
     assert 'role="p-meta"' in svrl
+    assert 'role="pattern-owner"' in svrl
+    assert 'role="g-pattern-owner"' in svrl
+    payload = json.loads(report.to_json())
+    assert [record["role"] for record in payload["active_patterns"]] == [
+        "pattern-owner",
+        "g-pattern-owner",
+    ]
 
     issues = report.to_validation_report().issues
     assert [issue.code for issue in issues] == [

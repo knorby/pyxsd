@@ -457,7 +457,10 @@ class CompiledPattern:
 
     ``title`` is the container's first direct ``sch:title`` string value,
     including an explicitly empty one, or ``None`` when it has no title.
-    ``role`` is the authored ``@role`` string.  ``documents_source`` is the
+    ``role`` is the compiled ``@role`` metadata: a literal, a direct variable
+    reference, or an attribute value template resolved once at the supplied
+    original instance root with the container's variables, then reported on
+    every active-set record for that container.  ``documents_source`` is the
     lexical ``@documents`` query source when the container declares one, even
     when that query selects no documents; it is not the loaded document URI.
     The three are metadata for the 2025 ``svrl:active-pattern`` and
@@ -471,7 +474,7 @@ class CompiledPattern:
     origin: IssueLocation | None
     kind: PatternKind = "pattern"
     title: str | None = None
-    role: str | None = None
+    role: CompiledMetadata | None = None
     documents_source: str | None = None
 
 

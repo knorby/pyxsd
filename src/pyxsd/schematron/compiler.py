@@ -1201,6 +1201,7 @@ class _Compiler:
             if child.element.namespace_uri == SCHEMATRON_NS and _name(child) == TITLE_NAME:
                 title = child.element.string_value
                 break
+        role = self._metadata(wrapper, "role", frozenset(visible), f"{kind} role")
         return CompiledPattern(
             id=wrapper.attribute("id"),
             documents=documents,
@@ -1209,7 +1210,7 @@ class _Compiler:
             origin=wrapper.origin,
             kind=kind,
             title=title,
-            role=wrapper.attribute("role"),
+            role=role,
             documents_source=None if documents is None else documents.source,
         )
 

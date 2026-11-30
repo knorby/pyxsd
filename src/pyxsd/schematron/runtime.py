@@ -367,6 +367,15 @@ def _validate(
 
     active_patterns_list: list[ActivePattern] = []
     for pattern, documents in documents_by_pattern:
+        pattern_role = _metadata_value(
+            pattern.role,
+            session,
+            instance,
+            variables,
+            "role",
+            pattern.origin,
+            pattern,
+        )
         if primary_roots is None:
             # The pattern runs over the original document and each subordinate.
             applied = (document_uri, *(document.document_uri for document in documents))
@@ -379,7 +388,7 @@ def _validate(
                         pattern_ordinal=ordinals[id(pattern)],
                         kind=pattern.kind,
                         title=pattern.title,
-                        role=pattern.role,
+                        role=pattern_role,
                         documents_source=pattern.documents_source,
                     )
                 )
@@ -393,7 +402,7 @@ def _validate(
                 kind=pattern.kind,
                 roots=primary_roots,
                 title=pattern.title,
-                role=pattern.role,
+                role=pattern_role,
                 documents_source=pattern.documents_source,
             )
         )
@@ -406,7 +415,7 @@ def _validate(
                     pattern_ordinal=ordinals[id(pattern)],
                     kind=pattern.kind,
                     title=pattern.title,
-                    role=pattern.role,
+                    role=pattern_role,
                     documents_source=pattern.documents_source,
                 )
             )
@@ -1484,7 +1493,7 @@ def _metadata_value(
     stage: str,
     origin: IssueLocation | None,
     pattern: CompiledPattern,
-    rule: CompiledRule,
+    rule: CompiledRule | None = None,
     check: CompiledCheck | None = None,
     focus: _VisitedFocus | None = None,
 ) -> str | None:
