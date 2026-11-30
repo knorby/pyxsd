@@ -8,9 +8,11 @@ per-instance state or parser posture crosses validations.
 
 Top-level ``sch:param`` declarations are immutable compiled definitions with
 query-fragment defaults, and :meth:`SchematronSchema.validate` accepts
-session-local ``parameters`` overrides for them. Typed ``sch:let/@as``
-variables, dynamic check metadata, and XSLT 3.0 message text value templates
-evaluate through the same per-validation session.
+session-local ``parameters`` overrides for them. Top-level library
+``xsl:param`` declarations use the separate ``stylesheet_parameters`` channel
+because the two namespaces can collide. Typed ``sch:let/@as`` variables,
+dynamic check metadata, and XSLT 3.0 message text value templates evaluate
+through the same per-validation session.
 
 Raw schema and instance sources are admitted once through the supplied
 :class:`~pyxsd.resource_policy.ResourcePolicy` or XML parser policy. An

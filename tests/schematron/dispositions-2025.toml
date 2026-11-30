@@ -58,7 +58,7 @@ status = "supported"
 capability = "sch:library as an include/extends definition source"
 standard = "ISO/IEC 19757-3:2025, 5.4.3"
 case = "_case_library_source"
-note = "A library is admitted by the loader as an include source and as the target of a top-level schema extends; the same public compile entry rejects a standalone library root."
+note = "A library is admitted by the loader as an include source and as the target of a top-level schema extends; the same public compile entry rejects a standalone library root. An imported library's own title and prose are not spliced into the schema root."
 
 [[features]]
 id = "internal-extends"
@@ -74,7 +74,7 @@ status = "supported"
 capability = "Top-level external sch:extends"
 standard = "ISO/IEC 19757-3:2025, 5.4.8"
 case = "_case_top_level_extends"
-note = "A schema may extend a schema or library; a library may extend only a library. The referenced declarations are imported in place."
+note = "A schema may extend a schema or library; a library may extend only a library. The referenced declarations are imported in place, while the target's own title and prose are not."
 
 [[features]]
 id = "rules-container"
@@ -138,7 +138,7 @@ status = "supported"
 capability = "sch:rule/@visit-each"
 standard = "ISO/IEC 19757-3:2025, 5.4.10"
 case = "_case_visit_each"
-note = "The outer rule context stays the firing identity; each outcome keeps its visited item and ordinal. A visited instance node is the default subject; atomic and synthetic items invent no path or span."
+note = "The outer rule context stays the firing identity; each outcome keeps its visited item and ordinal. A fired rule keeps the item count and a bounded preview, never the whole sequence. A visited instance node is the default subject; atomic and synthetic items invent no path or span."
 
 [[features]]
 id = "phase-when"
@@ -218,7 +218,7 @@ status = "supported"
 capability = "Compile and validation budgets"
 standard = "ISO/IEC 19757-3:2025, implementation limits"
 case = "_case_budgets"
-note = "Every budget is inclusive: the exact configured work succeeds and the next unit raises SchematronLimitError with stage, budget, configured, and observed. No partial report is returned."
+note = "Every budget is inclusive: the exact configured work succeeds and the next unit raises SchematronLimitError with stage, budget, configured, and observed. max_sequence_items bounds one visit-each or schema-parameter-default sequence because max_steps cannot interrupt one XPath dispatch. No partial report is returned."
 
 [[features]]
 id = "concurrency"

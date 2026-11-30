@@ -250,24 +250,54 @@ declarations. A library may include and extend other libraries; a schema may
 extend a schema or a library, while a library may extend only a library. The
 whole closure is admitted under the compile resource policy, each resource is
 read once by canonical identity, cycles fail, and the referenced declaration's
-language and base URI follow the declaration it came from.
+language and base URI follow the declaration it came from. A whole library or
+the target of a top-level external `extends` supplies declarations; its own
+`sch:title` and `sch:p` are prose about that resource and are not spliced into
+the importing schema root, so an imported library can never replace or supply
+the schema's identity. A fragment `sch:include` keeps the included element's
+effective source language, including one inherited from its source ancestors;
+the inclusion point's `xml:lang` does not apply, and an explicit `xml:lang=""`
+stays a reset.
+
+A schema or library can carry at most one `sch:diagnostics` section and at most
+one `sch:properties` section. Under the in-place composition model a second
+section would sit beside the first at the importing root, which the grammar
+does not permit, so a schema section plus a library section (or two libraries
+with sections) is a specific `SchematronCompileError`; sections are not merged.
+A library's section composes normally when the schema has none.
 
 `sch:rules` is a schema- or library-level container of abstract rule
 definitions shared by every pattern and group in the resolved closure. A
 pattern or group's own abstract rule of the same identifier shadows the
 container definition inside that pattern. Container identifiers, pattern
-identifiers, and concrete rule identifiers join one global XML-ID registry;
-pattern-local abstract rule identifiers remain a project lexical scope and may
-repeat across patterns without becoming global XML-IDs. That local-first
-lookup is a deliberate implementation choice, not a claim about an ambiguous
-part of the grammar.
+identifiers, and concrete rule identifiers join one global XML-ID registry that
+carries identifiers from removed abstract definitions into compilation, so an
+identifier on an abstract pattern, container, or container abstract rule still
+collides with a retained phase, diagnostic, property, pattern, or check
+identifier. Pattern-local abstract rule identifiers remain a project lexical
+scope and may repeat across patterns without becoming global XML-IDs. That
+local-first lookup is a deliberate implementation choice, not a claim about an
+ambiguous part of the grammar.
+
+Abstract definitions are validated even when no concrete instance uses them.
+Their element structure, unknown Schematron elements, check identifiers, and
+extend references are checked as usual, and their query attributes are
+compiled as a validation-only pass. That pass cannot know the lexical position
+an unused definition would occupy, so it treats every name the definition
+mentions as visible: syntax, prefixes, functions, sequence types, arity, and
+message templates are diagnosed, but an undeclared variable inside a dead
+definition is not. A definition that is used is compiled again in its real
+scope, which remains authoritative.
 
 Abstract `sch:pattern` and `sch:group` definitions support `is-a`. A concrete
 pattern may instantiate only an abstract pattern, and a concrete group only an
 abstract group; same-kind `is-a` is a deliberate project constraint for
 reference-implementation parity and because the concrete element name decides
 independent-rule-group behavior while the grammar leaves cross-kind
-instantiation ambiguous. Abstract definitions declare `sch:param` replacements:
+instantiation ambiguous. Only the concrete instance's `id` and `documents`
+override the abstract definition; a title or role authored on the concrete
+`is-a` instance is ignored, and the definition's title and role are the
+container's metadata. Abstract definitions declare `sch:param` replacements:
 
 - a `param` with `@value` supplies a default; a `param` without `@value` is
   required;
@@ -304,7 +334,22 @@ primitive, an XDM item, or a `list`/`tuple` sequence of those, passed through
 the host's XDM conversion and the active profile's item-kind check. A mapping,
 set, `None`, or other unsupported Python value raises
 `SchematronEvaluationError` with `stage="parameters"` instead of an ad-hoc
-string conversion.
+string conversion. The shape check walks iteratively with a visited-identity
+set and a depth bound of 64, so a self-referential list or a deeper nesting is
+the same typed parameter error rather than a `RecursionError`.
+
+`SchematronSchema.validate(..., stylesheet_parameters=...)` is the separate
+channel for the schema's top-level library `xsl:param` declarations. It is not
+folded into `parameters` because a schema parameter and an `xsl:param` can
+share a lexical name while having different declarations and types. Keys are
+the host's Clark-name, EQName, or lexical-QName names; values are converted
+through the host's XDM machinery and each declaration's `@as` type. An
+undeclared, duplicate, or static name, a failed conversion, or a missing
+required parameter raises `SchematronEvaluationError` with
+`stage="parameters"` and the host failure as its cause. Under XSLT 3.0 a typed
+parameter with no default is required; XSLT 2.0 does not apply that rule.
+Omitted defaulted parameters keep their default, and both channels are
+session-local.
 
 `sch:let/@as` declares a typed variable under `xslt2` and `xslt3`. The host
 compiles the sequence type once and every validation applies cardinality and
@@ -320,7 +365,10 @@ Check `@flag`, `@role`, and `@severity` are literal when they contain no braces
 and their trimmed value is not an exact `$QName` reference. An exact `$name` or
 `$prefix:local` reference evaluates at the rule context, and any other value is
 an XSLT attribute value template, with escaped braces. The same forms apply to
-`rule/@flag`, `rule/@role`, diagnostic `@role`, and property `@role`. Resolved
+`rule/@flag`, `rule/@role`, `pattern`/`group` `@role`, diagnostic `@role`, and
+property `@role`. A pattern or group role is resolved once at the supplied
+original instance root with that container's variables and reported on every
+active-set record for the container. Resolved
 flags split into ordered whitespace tokens. The reserved `fatal`, `error`,
 `warning`, and `info` severities never change validity, the failed/report
 outcome kind, or generic issue severity.
@@ -350,7 +398,16 @@ visited item and zero-based ordinal. A visited instance node is the default
 subject and keeps its true path and byte span. An atomic item or a constructed
 temporary-tree node has no subject, path, or invented span, so `primary_subject`
 falls back to the real outer context. An empty visited sequence keeps the fired
-rule and produces no assertion or report outcome; no check is executed.
+rule and produces no assertion or report outcome; no check is executed. The
+fired rule retains the item count and at most ten leading items as a preview,
+never the whole sequence; each outcome still retains its own visited item.
+
+`SchematronValidationLimits.max_sequence_items` bounds one such sequence
+before the driver traverses it, charges per-item work, or keeps the preview.
+The XPath engine has already materialized one dispatch's result when the bound
+is checked, so `max_steps` alone is not a sequence-size bound: it cannot
+interrupt work inside a single expression dispatch. The same bound applies to
+a schema-parameter default sequence.
 
 ## Phases and partial validation
 
@@ -455,7 +512,13 @@ visited payload are serialized explicitly in JSON; SVRL carries the fields its
 grammar defines. JSON also states each outcome's pattern ordinal, document URI,
 context path, subjects with available byte spans, visited item with
 `{ordinal, path, document_uri, span, instance_node, value}`, diagnostics,
-properties, flags, and severity.
+properties, flags, and severity. Each fired rule states `visited_count`, a
+`visited_preview` of at most ten items, and `visited_truncated`; the full
+sequence is never serialized. Each active-pattern record states its document
+URI, `roots` (at most twenty, with `roots_count` and `roots_truncated`), and the
+report states the owned `documents` as URI and source pairs. A `roots` value of
+`null` means no phase `@from` applied, while an empty list is an empty
+selection.
 
 Local file URIs need one normalization. XSD 1.0 `anyURI` rejects the common
 `file:///path` form because its authority is empty, so SVRL `@document` uses
@@ -471,7 +534,10 @@ Standard SVRL has deliberate representational limits: it emits only the
 name; a constructed or foreign visited item contributes no invented path; a
 `value-of` or `name` node selected from a constructed temporary tree reports
 `instance_node: false` with null path, document URI, and span in JSON, and no
-serializer fabricates a location for it; and a normal report with no active
+serializer fabricates a location for it. A node selected from a foreign parsed
+document keeps its real document URI with `instance_node: false` and null path
+and span, because it owns that URI but is not a validated instance node. Only a
+constructed temporary tree has no URI at all. A normal report with no active
 pattern or group has no grammar-valid normal form, so `to_svrl()` raises
 `SchematronSerializationError` rather than emitting invalid or invented error
 XML. JSON and the native report still represent that valid empty active set.
@@ -514,7 +580,10 @@ Top-level `xsl:*` declarations are compiled into the native host, where
 supported XSLT keys, functions, global variables, parameters, decimal formats,
 accumulators, imported schemas, templates, and declaration composition behave
 as they do in a stylesheet; unsupported declarations fail with their schema
-occurrence.
+occurrence. The executed `hosted-xsl` matrix case runs a key, a stylesheet
+function, an `xsl:include`-composed function, a global variable, a supplied
+parameter, a defaulted parameter, a named decimal format, an accumulator, and
+an imported-schema declaration.
 
 ## Resources
 
@@ -550,6 +619,7 @@ SchematronCompileLimits(
 
 SchematronValidationLimits(
     max_outcomes=None,
+    max_sequence_items=None,
     execution=ExecutionLimits(...),
 )
 ```
@@ -559,9 +629,13 @@ SchematronValidationLimits(
 extends, and abstract expansion together under one compile-stage budget: a
 value that each stage fits on its own can still be exhausted by their sum.
 `max_expressions` counts compiled queries.
-`max_outcomes` bounds retained outcomes, while `execution` applies the shared
-XSLT execution budgets (`max_steps`, `max_documents`, and the other
-`ExecutionLimits` fields) to one validation.
+`max_outcomes` bounds retained outcomes; `max_sequence_items` bounds one
+`visit-each` result or schema-parameter default sequence before the driver
+traverses, charges, or previews it; `execution` applies the shared XSLT
+execution budgets (`max_steps`, `max_documents`, and the other
+`ExecutionLimits` fields) to one validation. The XPath engine materializes one
+expression dispatch's result before any driver budget can act, so `max_steps`
+alone is not a sequence-size bound; `max_sequence_items` is.
 
 Every budget is an inclusive bound: observing exactly the configured work
 succeeds, and the next unit raises `SchematronLimitError` with `stage`,
@@ -597,8 +671,18 @@ validation.
   inside an active set because the API has no active-set metadata for a caught
   error.
 - **Standard SVRL limits.** SVRL carries only the primary subject location, no
-  source spans, no pseudo-phase selector, and no normal zero-active-set form;
-  native and JSON reports retain the narrower details.
+  source spans, no pseudo-phase selector, no visited count or preview, and no
+  normal zero-active-set form; native and JSON reports retain the narrower
+  details.
+- **Unused-definition query scope.** Structural checks, check identifiers, and
+  query compilation apply to abstract definitions that are never instantiated,
+  but their real phase/pattern variable position does not exist, so the
+  validation-only pass treats every mentioned name as visible. An undeclared
+  variable in a dead definition is therefore not diagnosed; a used definition
+  is compiled again in its real scope.
+- **Single diagnostics/properties sections.** The 2025 in-place composition
+  model cannot merge two sections, so a schema section plus a library section,
+  or two libraries with sections, is a specific compile error.
 - **Text value templates are `xslt3`-only.** Under `xslt` and `xslt2`, message
   braces are literal; this implementation-defined option is not silently
   enabled for other profiles.

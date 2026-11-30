@@ -5,8 +5,11 @@ Compilation consumes the immutable, resource-closed, abstract-expanded
 an immutable :class:`~pyxsd.schematron.ir.CompiledSchema`.  It performs every
 static check the native validator must not repeat: identifiers and references,
 namespace-prefix declarations, lexical variable visibility, query-binding and
-edition gates, and explicit rejection of the 2025 constructs this core does
-not implement.
+edition gates, structural and query checks on unused abstract definitions, and
+explicit rejection of what this processor does not implement: XQuery and
+XPath-only query bindings, unsupported XSLT declarations, and
+edition values other than the defined 2025 token.  XML IDs from definitions
+that expansion removed still join the same registry as retained ones.
 
 Every query is compiled once through the internal
 :class:`~pyxsd.xslt.expression_host.XsltExpressionHost`.  Rule contexts are
@@ -166,9 +169,12 @@ def compile_expanded(
 
     ``limits.max_expressions`` counts every compiled rule context and
     ``visit-each`` expression, pattern or group ``documents`` query, variable
-    value, check test and subject, and message ``value-of``/``name`` path.  A
-    limit failure raises
-    :class:`~pyxsd.schematron.errors.SchematronLimitError`.
+    value, schema-parameter default, sequence type, check test and subject,
+    message ``value-of``/``name`` path, XSLT 3.0 text value template, and
+    dynamic ``flag``/``role``/``severity`` (including a pattern or group role)
+    attribute value template.  Queries in unused abstract definitions are
+    compiled by their validation-only pass and charged too.  A limit failure
+    raises :class:`~pyxsd.schematron.errors.SchematronLimitError`.
 
     ``counter`` is the compile-stage counter the preceding resolution and
     expansion stages already charged.  It observes the same ``limits`` value,

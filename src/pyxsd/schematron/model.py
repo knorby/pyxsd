@@ -212,7 +212,9 @@ class MessagePart:
     read the parts and never reparse or invent content.  A selected node from a
     constructed temporary tree is not a validated instance node: JSON reports
     ``instance_node: false`` with a null path, document URI, and span, and no
-    serializer fabricates a location for it.
+    serializer fabricates a location for it.  A node from a foreign parsed
+    document keeps that document's real URI with ``instance_node: false`` and a
+    null path and span: it owns the URI but has no validated instance path.
     """
 
     text: str
@@ -328,7 +330,7 @@ class FiredRule:
     ``visited_count`` is the number of items the 2025 ``@visit-each``
     expression selected: ``None`` when the rule has no ``@visit-each``, ``0``
     when it selected nothing, and the sequence length otherwise.
-    ``visited_preview`` is at most :data:`VISITED_PREVIEW_LIMIT` leading items,
+    ``visited_preview`` is at most ``VISITED_PREVIEW_LIMIT`` leading items,
     so a firing never retains an unbounded sequence; each outcome still keeps
     its own visited item.  The preview preserves native identity for the
     serializer, it is not a second copy of the result.  The visited items never

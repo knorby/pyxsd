@@ -51,13 +51,13 @@ error. The registry is `tests/schematron/dispositions-2025.toml`.
   - Detail
 * - Compile and validate
   - supported
-  - Path, bytes, or stream schema sources; `sch:include`, internal and external `sch:extends`, `sch:library` sources, abstract patterns and groups with required/default `sch:param` values, `sch:rules` containers, phases, variables, diagnostics, properties, `pattern/@documents`, and `sch:param` schema parameters.
+  - Path, bytes, or stream schema sources; `sch:include`, internal and external `sch:extends`, `sch:library` sources, abstract patterns and groups with required/default `sch:param` values, `sch:rules` containers, phases, variables, diagnostics, properties, `pattern/@documents`, and `sch:param` schema parameters. Imported library/extends titles and prose never replace the schema's own identity; fragment includes keep their source language; a schema and its imports carry at most one diagnostics and one properties section; unused abstract definitions still receive structural and query validation.
 * - XSLT query profiles
   - `xslt` (default), `xslt2`, `xslt3`
   - Select XSLT/XPath 1.0, 2.0, and 3.0/3.1 profiles. `xpath`, `xpath2`, `xpath3`, `xquery`, `xquery3`, `xquery30`, `xquery31`, `stx`, and `exslt` are recognized and rejected. Unknown names, including QT4-era names, are rejected as unknown. No XQuery and no XPath-only or schema-aware XPath binding.
 * - 2025 constructs
   - supported
-  - Typed `sch:let/@as` (xslt2/xslt3), schema-level `sch:param` defaults with `validate(..., parameters=...)` overrides and typed conversion, dynamic check/rule/diagnostic/property metadata, `xslt3` text value templates, independent `sch:group` rule sets, `sch:rule/@visit-each`, dynamic `sch:phase/@when` with `#ANY`, partial `sch:phase/@from`, and top-level/internal library composition. A standalone `sch:library` validation root is rejected; a library as an include/extends source is supported.
+  - Typed `sch:let/@as` (xslt2/xslt3), schema-level `sch:param` defaults with `validate(..., parameters=...)` overrides and typed conversion, separate `validate(..., stylesheet_parameters=...)` values for top-level `xsl:param` declarations, dynamic check/rule/pattern/group/diagnostic/property metadata, `xslt3` text value templates, independent `sch:group` rule sets, `sch:rule/@visit-each` with an item-count bound and bounded preview, dynamic `sch:phase/@when` with `#ANY`, partial `sch:phase/@from`, and top-level/internal library composition. A standalone `sch:library` validation root is rejected; a library as an include/extends source is supported.
 * - Inputs
   - raw, XDM, captured document
   - Raw paths, bytes, and streams; XDM documents and subtrees unchanged; a common `Document` through its coherent `to_xdm()` tree only when captured with `capture_xdm=True`.
@@ -75,7 +75,7 @@ error. The registry is `tests/schematron/dispositions-2025.toml`.
   - Compilation and validation accept independent `resource_policy` values. A compile policy is never reused for validation, and a remote read needs an explicit remote-capable policy such as `RemoteResourcePolicy`.
 * - Limits
   - compile and validation budgets
-  - `SchematronCompileLimits` bounds resources, expanded elements, and expressions; `SchematronValidationLimits` bounds retained outcomes and shared execution work. Exhaustion raises and never returns a partial report.
+  - `SchematronCompileLimits` bounds resources, expanded elements, and expressions; `SchematronValidationLimits` bounds retained outcomes, one sequence-valued expression (`max_sequence_items`), and shared execution work. `max_steps` cannot interrupt one XPath dispatch, so `max_sequence_items` is the sequence-size bound. Exhaustion raises and never returns a partial report.
 * - Concurrency
   - distinct documents
   - One immutable compiled schema opens a fresh expression session, variables, key indexes, document registry, parameters, and budget for every validation.

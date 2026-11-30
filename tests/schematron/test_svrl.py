@@ -1791,3 +1791,38 @@ def test_error_to_svrl_carries_a_parameter_error_document_and_location() -> None
     assert element.get("document") == "urn:instance"
     assert element.get("location") == "/"
     _assert_svrl_conforms(serialized)
+
+
+def test_json_foreign_message_part_keeps_its_own_document_not_the_primary() -> None:
+    sub_uri = "https://example.test/sub.xml"
+    schema = _compile(
+        f"""
+        <s:pattern id="p">
+          <s:rule id="r" context="/root">
+            <s:assert id="a" test="false()">
+              <s:value-of select="doc('{sub_uri}')/root"/>
+            </s:assert>
+          </s:rule>
+        </s:pattern>
+        """,
+        attrs='queryBinding="xslt2"',
+    )
+    instance = XdmDocument.parse(b"<root/>", document_uri="urn:test:main")
+    policy = _MemoryPolicy({sub_uri: b"<root>sub</root>"})
+    report = validate_xdm(schema, instance, resource_policy=policy)
+
+    [outcome] = report.outcomes
+    assert outcome.message is not None and outcome.message.text.strip() == "sub"
+    payload = json.loads(report.to_json())["outcomes"][0]
+    [node] = [node for part in payload["message"]["parts"] for node in part["nodes"]]
+    assert node["document_uri"] == sub_uri
+    assert node["path"] is None
+    assert node["span"] is None
+    assert node["instance_node"] is False
+
+    [issue] = report.to_validation_report().issues
+    assert issue.details is not None
+    [node] = [node for part in issue.details["message"]["parts"] for node in part["nodes"]]
+    assert node["document_uri"] == sub_uri
+    assert node["path"] is None
+    assert node["instance_node"] is False
