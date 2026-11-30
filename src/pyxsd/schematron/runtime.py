@@ -133,11 +133,11 @@ from pyxsd.xdm.legacy import ResultTreeFragment
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xslt.errors import IMPLEMENTATION_BUDGET_CODE, XsltDynamicError, XsltError
 from pyxsd.xslt.expression_host import (
+    HostedNodeBuilder,
     HostedSequenceType,
     HostScope,
     XsltExpressionSession,
 )
-from pyxsd.xslt.runtime.builder import AttributeName, _NodeFactory, build_result_tree
 
 __all__ = ["validate_xdm"]
 
@@ -929,7 +929,7 @@ def _content_value(schema: CompiledSchema, let: CompiledLet) -> XdmSequence:
     parent = cast(XdmNode, let.content_parent)
     if let.as_type is not None:
         return _typed_content_value(let, parent)
-    document = build_result_tree(parent.children, base_uri=parent.base_uri)
+    document = HostedNodeBuilder.result_tree(parent.children, base_uri=parent.base_uri)
     if schema.xslt_version == "1.0":
         return (ResultTreeFragment(document),)
     return (document,)
@@ -974,22 +974,22 @@ def _space_preserved(node: XdmNode) -> bool:
 
 def _detached_text(value: str, base_uri: str | None) -> XdmNode:
     """Construct one parentless text value item."""
-    return _NodeFactory(base_uri=base_uri).text(value, base_uri=base_uri)
+    return HostedNodeBuilder(base_uri=base_uri).text(value, base_uri=base_uri)
 
 
 def _detached_element(wrapper: SourceElement, preserve: bool) -> XdmNode:
     """Construct one detached literal-result element and its value content."""
-    factory = _NodeFactory(base_uri=wrapper.base_uri)
-    return _build_detached_element(factory, wrapper, preserve, root=True)
+    builder = HostedNodeBuilder(base_uri=wrapper.base_uri)
+    return _build_detached_element(builder, wrapper, preserve, root=True)
 
 
 def _build_detached_element(
-    factory: _NodeFactory, wrapper: SourceElement, preserve: bool, *, root: bool
+    builder: HostedNodeBuilder, wrapper: SourceElement, preserve: bool, *, root: bool
 ) -> XdmNode:
-    """Build one literal element inside *factory*, finalizing only a root."""
+    """Build one literal element inside *builder*, finalizing only a root."""
     setting = wrapper.attribute(_XML_SPACE)
     element_preserve = preserve if setting is None else setting.strip() == "preserve"
-    element = factory.element(
+    element = builder.element(
         cast(str, wrapper.element.name),
         attributes=_literal_attributes(wrapper),
         namespaces=dict(wrapper.namespaces),
@@ -1001,8 +1001,8 @@ def _build_detached_element(
 
     def flush_text() -> None:
         if text:
-            node = factory.text("".join(text), base_uri=wrapper.base_uri)
-            factory.attach_node(element, node)
+            node = builder.text("".join(text), base_uri=wrapper.base_uri)
+            builder.append(element, node)
             text.clear()
 
     for node in wrapper.element.children:
@@ -1013,24 +1013,28 @@ def _build_detached_element(
         if node.kind is not NodeKind.ELEMENT:
             continue
         flush_text()
-        factory.attach_node(
+        builder.append(
             element,
-            _build_detached_element(factory, wrappers[id(node)], element_preserve, root=False),
+            _build_detached_element(builder, wrappers[id(node)], element_preserve, root=False),
         )
     flush_text()
     if root:
-        factory.finalize_root(element)
+        builder.finish(element)
     return element
 
 
-def _literal_attributes(wrapper: SourceElement) -> tuple[tuple[AttributeName, str], ...]:
+def _literal_attributes(wrapper: SourceElement) -> tuple[tuple[str, str, str], ...]:
     """Return one literal element's attributes with their lexical prefixes.
 
     Foreign let content is never an abstract-expansion target, so its own
     attribute nodes are the complete set and no overlay can change them.
     """
     return tuple(
-        (AttributeName(cast(str, attribute.name), attribute.prefix or ""), attribute.string_value)
+        (
+            cast(str, attribute.name),
+            attribute.prefix or "",
+            attribute.string_value,
+        )
         for attribute in wrapper.element.attributes
     )
 

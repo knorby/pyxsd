@@ -42,6 +42,7 @@ from pyxsd.xslt.errors import (
 from pyxsd.xslt.expression_host import (
     HostedAttributeValueTemplate,
     HostedExpression,
+    HostedNodeBuilder,
     HostedPattern,
     HostedSequenceType,
     HostedTextValueTemplate,
@@ -2063,3 +2064,26 @@ def test_the_implicitly_mandatory_rule_applies_only_under_xslt_3() -> None:
     with pytest.raises(XsltError) as failure:
         session.evaluate(_host_expression(xslt2, "$n"), context=document)
     assert failure.value.code == "XTTE0590"
+
+
+def test_hosted_node_builder_constructs_detached_literal_content() -> None:
+    builder = HostedNodeBuilder(base_uri="urn:base")
+    element = builder.element(
+        "{urn:example}item",
+        attributes=(("{urn:example}code", "p", "x"),),
+        namespaces={"p": "urn:example"},
+        base_uri="urn:base",
+        prefix="p",
+    )
+    builder.append(element, builder.text("value", base_uri="urn:base"))
+    root = builder.finish(element)
+
+    # A typed literal element is its own tree root: no document parent.
+    assert root.parent is None
+    assert root.document is not None
+    assert root.attribute("{urn:example}code").string_value == "x"
+    assert root.string_value == "value"
+
+    document = HostedNodeBuilder.result_tree((root,), base_uri="urn:base")
+    assert document.root_element.name == "{urn:example}item"
+    assert document.root_element.string_value == "value"

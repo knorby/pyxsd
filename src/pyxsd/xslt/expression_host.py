@@ -33,7 +33,7 @@ validation.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import count
 from types import MappingProxyType
@@ -80,6 +80,7 @@ from pyxsd.xslt.processor import (
     _Invocation,
     _InvocationOptions,
 )
+from pyxsd.xslt.runtime.builder import AttributeName, _NodeFactory, build_result_tree
 from pyxsd.xslt.runtime.context import EvaluationContext
 from pyxsd.xslt.runtime.frames import ExecutionBudget, ExecutionLimits, resource_error
 from pyxsd.xslt.runtime.instructions import _effective_boolean
@@ -94,6 +95,7 @@ __all__ = [
     "HostScope",
     "HostedAttributeValueTemplate",
     "HostedExpression",
+    "HostedNodeBuilder",
     "HostedPattern",
     "HostedSequenceType",
     "HostedTextValueTemplate",
@@ -110,6 +112,66 @@ LanguageVersion: TypeAlias = Literal["1.0", "2.0", "3.0"]
 
 #: Source name of the library module, which exists only in memory.
 _LIBRARY_SOURCE = "<library>"
+
+
+class HostedNodeBuilder:
+    """Build detached literal sequence-constructor content for a host language.
+
+    A host language can bind untyped element content as a document fragment and
+    typed element content as parentless literal-result items.  This facade is
+    the only way such a host constructs those nodes: it owns the XSLT builder's
+    node factory, so the host never imports private processor internals.
+
+    ``element`` returns a node not yet attached to a tree; ``append`` attaches
+    children, ``finish`` finalizes one element-rooted tree so it can be reached
+    by XPath, and :meth:`result_tree` wraps already-built items in one document.
+    Literal attributes keep their lexical prefix through ``(name, prefix,
+    value)`` triples.  Namespaces are supplied as a prefix-to-URI mapping.
+    """
+
+    __slots__ = ("_factory",)
+
+    def __init__(self, *, base_uri: str | None = None) -> None:
+        self._factory = _NodeFactory(base_uri=base_uri)
+
+    def text(self, value: str, *, base_uri: str | None = None) -> XdmNode:
+        """Construct one parentless text node."""
+        return self._factory.text(value, base_uri=base_uri)
+
+    def element(
+        self,
+        name: str,
+        *,
+        attributes: Iterable[tuple[str, str, str]] = (),
+        namespaces: Mapping[str, str] | None = None,
+        base_uri: str | None = None,
+        prefix: str = "",
+    ) -> XdmNode:
+        """Construct one element with ``(expanded_name, prefix, value)`` attributes."""
+        return self._factory.element(
+            name,
+            attributes=tuple(
+                (AttributeName(attribute, lexical_prefix), value)
+                for attribute, lexical_prefix, value in attributes
+            ),
+            namespaces=namespaces,
+            base_uri=base_uri,
+            prefix=prefix,
+        )
+
+    def append(self, parent: XdmNode, child: XdmNode) -> None:
+        """Attach an already-constructed node to *parent*."""
+        self._factory.attach_node(parent, child)
+
+    def finish(self, element: XdmNode) -> XdmNode:
+        """Finalize one completed element-rooted literal tree."""
+        return self._factory.finalize_root(element)
+
+    @staticmethod
+    def result_tree(children: Iterable[XdmNode], *, base_uri: str | None = None) -> XdmDocument:
+        """Build one document from XDM items without reparsing."""
+        return build_result_tree(children, base_uri=base_uri)
+
 
 #: Top-level XSLT declarations the library carries. Each is observable by a
 #: hosted expression (a key, a function, a global, a decimal format, an
