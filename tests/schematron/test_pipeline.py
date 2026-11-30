@@ -1239,3 +1239,141 @@ def test_a_schema_properties_section_plus_a_library_section_is_rejected(
 
     with pytest.raises(SchematronCompileError, match="only one sch:properties section"):
         compile_schematron(root)
+
+
+# -- cross-stage XML IDs and unused abstract definitions ---------------------
+
+
+@pytest.mark.parametrize(
+    ("collision", "body"),
+    [
+        (
+            "phase/abstract-pattern",
+            '<pattern abstract="true" id="x"/>'
+            '<phase id="x"><active pattern="p"/></phase>'
+            '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>',
+        ),
+        (
+            "phase/rules-container",
+            '<rules id="x"><rule abstract="true" id="base"><assert test="true()"/></rule></rules>'
+            '<phase id="x"><active pattern="p"/></phase>'
+            '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>',
+        ),
+        (
+            "diagnostic/container-abstract-rule",
+            '<rules><rule abstract="true" id="x"><assert test="true()"/></rule></rules>'
+            '<diagnostics><diagnostic id="x">d</diagnostic></diagnostics>'
+            '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>',
+        ),
+        (
+            "property/abstract-pattern",
+            '<pattern abstract="true" id="x"/>'
+            '<properties><property id="x">p</property></properties>'
+            '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>',
+        ),
+        (
+            "check/abstract-pattern",
+            '<pattern abstract="true" id="x"/>'
+            '<pattern id="p"><rule context="/root">'
+            '<assert id="x" test="true()"/></rule></pattern>',
+        ),
+    ],
+)
+def test_an_id_in_removed_abstract_content_still_collides(collision: str, body: str) -> None:
+    with pytest.raises(SchematronCompileError, match="duplicate id 'x'"):
+        compile_schematron(f'<schema xmlns="{NS}" queryBinding="xslt2">{body}</schema>'.encode())
+
+
+def test_pattern_local_abstract_rule_ids_may_repeat_across_patterns() -> None:
+    schema = compile_schematron(
+        f"""<schema xmlns="{NS}">
+  <pattern id="one">
+    <rule abstract="true" id="local"><assert test="true()"/></rule>
+    <rule context="/root"><extends rule="local"/></rule>
+  </pattern>
+  <pattern id="two">
+    <rule abstract="true" id="local"><assert test="@ok = 'yes'"/></rule>
+    <rule context="/root"><extends rule="local"/></rule>
+  </pattern>
+</schema>""".encode()
+    )
+
+    report = schema.validate(b'<root ok="yes"/>')
+
+    assert [outcome.check_id for outcome in report.outcomes] == []
+
+    # A pattern-local abstract rule identifier is deliberately outside the
+    # global registry, so a diagnostic may reuse it without a collision.
+    compile_schematron(
+        f"""<schema xmlns="{NS}">
+  <diagnostics><diagnostic id="local">d</diagnostic></diagnostics>
+  <pattern id="p"><rule abstract="true" id="local"><assert test="true()"/></rule>
+  <rule context="/root"><assert test="true()"/></rule></pattern>
+</schema>""".encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            '<pattern abstract="true" id="dead">'
+            '<rule context="item"><bogus/></rule></pattern>'
+            '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>',
+            "unknown Schematron element",
+        ),
+        (
+            '<pattern abstract="true" id="dead">'
+            '<rule context="item"><assert test="!!!"/></rule></pattern>'
+            '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>',
+            "invalid unused check test",
+        ),
+        (
+            '<rules><rule abstract="true" id="dead">'
+            '<assert test="!!!"/></rule></rules>'
+            '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>',
+            "invalid unused check test",
+        ),
+        (
+            '<pattern id="p"><rule abstract="true" id="dead">'
+            "<bogus/></rule>"
+            '<rule context="/root"><assert test="true()"/></rule></pattern>',
+            "unknown Schematron element",
+        ),
+    ],
+)
+def test_an_unused_abstract_definition_is_structurally_validated(body: str, message: str) -> None:
+    with pytest.raises(SchematronCompileError, match=message):
+        compile_schematron(f'<schema xmlns="{NS}" queryBinding="xslt2">{body}</schema>'.encode())
+
+
+def test_a_dead_definition_cannot_duplicate_a_check_id() -> None:
+    body = (
+        '<pattern abstract="true" id="dead">'
+        '<rule context="item"><assert id="same" test="true()"/></rule></pattern>'
+        '<pattern id="p"><rule context="/root">'
+        '<assert id="same" test="true()"/></rule></pattern>'
+    )
+
+    with pytest.raises(SchematronCompileError, match="duplicate id 'same'"):
+        compile_schematron(f'<schema xmlns="{NS}">{body}</schema>'.encode())
+
+
+def test_a_dead_definition_query_scope_is_documented_only_as_over_approximated() -> None:
+    # A dead definition has no position, so its real lexical scope is unknown.
+    # The syntax/shape pass compiles the query but treats every mentioned name
+    # as visible; an undeclared variable there is therefore not diagnosed.
+    body = (
+        '<pattern abstract="true" id="dead">'
+        '<rule context="item">'
+        '<assert test="$unbound = evil() + 1"/></rule></pattern>'
+        '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>'
+    )
+
+    with pytest.raises(SchematronCompileError, match="unused check test"):
+        compile_schematron(f'<schema xmlns="{NS}" queryBinding="xslt2">{body}</schema>'.encode())
+
+    # The same dead test with only an unbound variable is accepted, because the
+    # pass does not invent the phase/pattern scope an unused definition lacks.
+    accepted = body.replace("$unbound = evil() + 1", "$unbound = 1")
+    compile_schematron(f'<schema xmlns="{NS}" queryBinding="xslt2">{accepted}</schema>'.encode())

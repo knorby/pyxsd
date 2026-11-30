@@ -241,13 +241,27 @@ class SourceSchema:
     admitted XDM document, including its original bytes through
     :attr:`~pyxsd.xdm.nodes.XdmDocument.source_index`, so later stages can
     resolve and report against the same revision without reparsing.
+
+    ``xml_ids`` is the XML-ID registry expansion observed, including
+    identifiers that exist only on abstract definitions it then removed.  Each
+    entry pairs the identifier with the identity of its XDM element and its
+    source occurrence, so compilation can reject a duplicate without treating a
+    node both stages saw as two definitions.  ``dead_definitions`` retains the
+    abstract patterns, ``rules`` containers, and unused pattern-local abstract
+    rules that expansion removed, so compilation can still validate their
+    structure and queries instead of accepting a malformed definition merely
+    because it was never instantiated.
     """
 
     root: SourceElement
     resources: tuple[XdmDocument, ...]
+    xml_ids: tuple[tuple[str, int, IssueLocation | None], ...] = ()
+    dead_definitions: tuple[SourceElement, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "resources", tuple(self.resources))
+        object.__setattr__(self, "xml_ids", tuple(self.xml_ids))
+        object.__setattr__(self, "dead_definitions", tuple(self.dead_definitions))
 
 
 @dataclass(frozen=True, slots=True)

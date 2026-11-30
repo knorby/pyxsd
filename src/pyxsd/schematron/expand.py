@@ -151,6 +151,7 @@ class _Expander:
         self._shared_rules: dict[str, SourceElement] = {}
         self._ids: dict[str, SourceElement] = {}
         self._validated_rules: set[tuple[int, int]] = set()
+        self._dead_definitions: list[SourceElement] = []
 
     def expand(self, schema: SourceSchema) -> SourceSchema:
         """Index definitions, then expand every schema-level pattern."""
@@ -169,6 +170,11 @@ class _Expander:
         return SourceSchema(
             root=replace(schema.root, children=tuple(children)),
             resources=schema.resources,
+            xml_ids=tuple(
+                (identifier, id(wrapper.element), wrapper.origin)
+                for identifier, wrapper in self._ids.items()
+            ),
+            dead_definitions=tuple(self._dead_definitions),
         )
 
     def _index_definitions(self, root: SourceElement) -> None:
@@ -179,16 +185,25 @@ class _Expander:
             name = _name(child)
             if name in (PATTERN_NAME, GROUP_NAME):
                 patterns.append(child)
+                if _is_abstract(child):
+                    self._dead_definitions.append(child)
                 self._index_pattern(child)
             elif name == RULES_NAME:
                 containers.append(child)
+                self._dead_definitions.append(child)
                 self._index_rules_container(child)
         for pattern in patterns:
             index = self._rule_index(pattern)
             self._rule_indexes[id(pattern)] = index
+            abstract_pattern = _is_abstract(pattern)
             for rule in pattern.children:
-                if _name(rule) == RULE_NAME:
-                    self._validate_extends(rule, index)
+                if _name(rule) != RULE_NAME:
+                    continue
+                if _is_abstract(rule) and not abstract_pattern:
+                    # A pattern-local abstract rule that no concrete rule
+                    # extends would otherwise disappear unvalidated.
+                    self._dead_definitions.append(rule)
+                self._validate_extends(rule, index)
         for container in containers:
             for rule in container.children:
                 if _name(rule) == RULE_NAME:

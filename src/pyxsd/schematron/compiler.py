@@ -32,6 +32,7 @@ of a module the host library imports is not an XSLT failure: it keeps its own
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import NoReturn, cast
 from xml.etree import ElementTree as ET
@@ -217,6 +218,10 @@ class _Compiler:
         self._has_diagnostics = False
         self._has_properties = False
         self._ids: dict[str, int] = {}
+        self._expanded_ids: dict[str, tuple[int, IssueLocation | None]] = {
+            identifier: (identity, origin) for identifier, identity, origin in schema.xml_ids
+        }
+        self._dead_definitions = schema.dead_definitions
         self._check_references: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {}
         self._parameter_wrappers: dict[str, SourceElement] = {}
         self._all_let_names: set[str] = set()
@@ -228,6 +233,7 @@ class _Compiler:
         self._edition = self._validate_edition()
         self._validate_source()
         self._host = self._compile_host()
+        self._validate_dead_queries()
         return self._build_schema()
 
     # -- static validation ----------------------------------------------------
@@ -333,7 +339,77 @@ class _Compiler:
 
         if not self._patterns:
             _fail("a Schematron schema requires at least one pattern", self._root)
+        self._validate_dead_structure()
         self._validate_references()
+
+    def _validate_dead_structure(self) -> None:
+        """Validate the structure of definitions that no instance uses.
+
+        An abstract pattern, a ``rules`` container, and an unused pattern-local
+        abstract rule are removed by expansion.  Their identifiers, elements,
+        messages, and check identifiers are still schema content, so they are
+        validated even when the schema never instantiates them.
+        """
+        for definition in self._dead_definitions:
+            name = _name(definition)
+            if name in (PATTERN_NAME, GROUP_NAME):
+                self._validate_pattern(definition, dead=True)
+            elif name == RULES_NAME:
+                self._validate_rules_container(definition)
+            elif name == RULE_NAME:
+                self._validate_rule(definition, dead=True, global_id=False)
+
+    def _validate_dead_queries(self) -> None:
+        """Compile every query in the definitions expansion removed.
+
+        The query scope of a definition that is never instantiated cannot be
+        known exactly: its concrete position, and so its visible phase and
+        pattern variables, do not exist.  Every declared variable name is
+        therefore visible for this validation-only pass.  That over-approves
+        visibility, so an undeclared ``$name`` in a dead definition is not
+        reported; syntax, prefixes, functions, sequence types, arity, and
+        message templates are still compiled with the normal errors.  A
+        definition that is used is compiled again in its real lexical scope by
+        the regular compilation pass, which remains authoritative.
+        """
+        if not self._dead_definitions:
+            return
+        visible = frozenset(
+            self._all_let_names | _referenced_variable_names(self._dead_definitions)
+        )
+        for definition in self._dead_definitions:
+            stack = [definition]
+            while stack:
+                wrapper = stack.pop()
+                if wrapper.element.namespace_uri != SCHEMATRON_NS:
+                    continue
+                name = _name(wrapper)
+                if name in (PATTERN_NAME, GROUP_NAME):
+                    if wrapper.attribute("documents") is not None:
+                        self._expression(wrapper, "documents", visible, "unused pattern documents")
+                elif name == RULE_NAME:
+                    if wrapper.attribute("context") is not None:
+                        self._pattern(wrapper, "context", visible, "unused rule context")
+                    if wrapper.attribute("subject") is not None:
+                        self._expression(wrapper, "subject", visible, "unused rule subject")
+                    if wrapper.attribute("visit-each") is not None:
+                        self._expression(wrapper, "visit-each", visible, "unused rule visit-each")
+                elif name == LET_NAME:
+                    if wrapper.attribute("value") is not None:
+                        self._expression(wrapper, "value", visible, "unused let value")
+                elif name in (ASSERT_NAME, REPORT_NAME):
+                    self._expression(wrapper, "test", visible, "unused check test")
+                    if wrapper.attribute("subject") is not None:
+                        self._expression(wrapper, "subject", visible, "unused check subject")
+                    # Compiles value-of, name, and any XSLT 3.0 text value
+                    # templates; its result is discarded.
+                    self._compile_message(wrapper, visible)
+                    continue
+                elif name == VALUE_OF_NAME and wrapper.attribute("select") is not None:
+                    self._expression(wrapper, "select", visible, "unused value-of")
+                elif name == NAME_NAME and wrapper.attribute("path") is not None:
+                    self._expression(wrapper, "path", visible, "unused name path")
+                stack.extend(wrapper.children)
 
     def _validate_namespace(self, wrapper: SourceElement) -> None:
         """Validate one ``sch:ns`` declaration and add its binding."""
@@ -366,6 +442,19 @@ class _Compiler:
         identity = id(wrapper.element)
         previous = self._ids.get(value)
         if previous is not None and (definition or previous != identity):
+            _fail(f"duplicate id {value!r}", wrapper)
+        # Expansion registered a definition that no longer survives, such as
+        # an abstract pattern, rules container, or abstract rule. XML IDs are
+        # global even when expansion removed their declaration. An is-a
+        # instance reuses its definition's XDM element but carries the
+        # instance's own occurrence, so equal occurrences identify the same
+        # declaration across the wrapper rewrite.
+        expanded = self._expanded_ids.get(value)
+        if (
+            expanded is not None
+            and expanded[0] != identity
+            and (expanded[1] is None or expanded[1] != wrapper.origin)
+        ):
             _fail(f"duplicate id {value!r}", wrapper)
         self._ids[value] = identity
 
@@ -457,15 +546,23 @@ class _Compiler:
         self._phases[identifier] = wrapper
         self._active[identifier] = tuple(active)
 
-    def _validate_pattern(self, wrapper: SourceElement) -> None:
-        """Validate one concrete pattern or group after abstract expansion."""
+    def _validate_pattern(self, wrapper: SourceElement, *, dead: bool = False) -> None:
+        """Validate one pattern or group after abstract expansion.
+
+        ``dead`` validates an abstract definition that no concrete instance
+        uses.  Its ``abstract`` flag is expected, its ``param`` declarations are
+        its interface, and it is not added to the active pattern list or the
+        pattern-id table that phase references and the validator consult.
+        """
         kind = "group" if _name(wrapper) == GROUP_NAME else "pattern"
         identifier = wrapper.attribute("id")
         if identifier is not None:
             self._validate_id(wrapper, definition=True)
-            self._pattern_ids[identifier] = wrapper
-            self._pattern_order.append(identifier)
-        if wrapper.attribute("abstract") == "true":
+            if not dead:
+                self._pattern_ids[identifier] = wrapper
+                self._pattern_order.append(identifier)
+        abstract = wrapper.attribute("abstract") == "true"
+        if abstract and not dead:
             _fail(f"an abstract {kind} remained in the expanded schema", wrapper)
         if wrapper.attribute("is-a") is not None:
             _fail(f"an unresolved {kind} is-a reference remained in the expanded schema", wrapper)
@@ -476,11 +573,19 @@ class _Compiler:
             if name == LET_NAME:
                 self._validate_let(child)
             elif name == RULE_NAME:
-                self._validate_rule(child)
+                # A pattern-local abstract rule identifier is a project lexical
+                # scope, not a global XML ID, so it may repeat across patterns.
+                self._validate_rule(
+                    child,
+                    dead=dead,
+                    global_id=child.attribute("abstract") != "true",
+                )
             elif name in (TITLE_NAME, P_NAME):
                 self._validate_id(child)
             elif name == PARAM_NAME:
-                _fail(f"a concrete {kind} may not contain sch:param", child)
+                if not dead:
+                    _fail(f"a concrete {kind} may not contain sch:param", child)
+                self._validate_abstract_parameter(child)
             elif name == GROUP_NAME:
                 _fail("a sch:group element is not allowed inside a pattern or group", child)
             elif name == RULES_NAME:
@@ -494,15 +599,44 @@ class _Compiler:
                 _fail(f"an unresolved sch:extends remained in a {kind}", child)
             else:
                 _fail(f"unknown Schematron element sch:{_local(child)} in a {kind}", child)
-        self._patterns.append(wrapper)
+        if not dead:
+            self._patterns.append(wrapper)
 
-    def _validate_rule(self, wrapper: SourceElement) -> None:
-        """Validate one concrete rule and its checks."""
-        if wrapper.attribute("id") is not None:
-            self._validate_id(wrapper)
-        if wrapper.attribute("abstract") == "true":
+    def _validate_abstract_parameter(self, wrapper: SourceElement) -> None:
+        """Record an abstract definition's parameter name for its queries.
+
+        The parameter is textual substitution, not a compiled variable, but an
+        uninstantiated definition still compiles its query attributes with the
+        declared name visible so ``$name`` is not reported as unbound.
+        """
+        name = wrapper.attribute("name")
+        if name is None:
+            _fail("a parameter requires a non-empty name", wrapper)
+        _require_ncname(name, wrapper, "parameter name")
+        self._all_let_names.add(name)
+
+    def _validate_rule(
+        self, wrapper: SourceElement, *, dead: bool = False, global_id: bool = True
+    ) -> None:
+        """Validate one concrete rule and its checks.
+
+        ``dead`` validates an abstract rule definition, or a rule retained
+        inside an unused abstract pattern.  Such a rule may be abstract and has
+        no ``@context`` when it is; an internal ``sch:extends`` is its normal
+        content rather than an unresolved placeholder.  ``global_id`` is false
+        for a pattern-local abstract rule, whose identifier is a deliberate
+        lexical scope rather than a global XML ID.
+        """
+        identifier = wrapper.attribute("id")
+        if identifier is not None:
+            if global_id:
+                self._validate_id(wrapper)
+            else:
+                _require_ncname(identifier, wrapper, "abstract rule id")
+        abstract = wrapper.attribute("abstract") == "true"
+        if abstract and not dead:
             _fail("an abstract rule remained in the expanded schema", wrapper)
-        if wrapper.attribute("context") is None:
+        if wrapper.attribute("context") is None and not (dead and abstract):
             _fail("a rule requires a context expression", wrapper)
         for child in wrapper.children:
             if child.element.namespace_uri != SCHEMATRON_NS:
@@ -515,11 +649,29 @@ class _Compiler:
             elif name in (TITLE_NAME, P_NAME):
                 self._validate_id(child)
             elif name == EXTENDS_NAME:
-                _fail("an unresolved sch:extends remained in a rule", child)
+                if not dead:
+                    _fail("an unresolved sch:extends remained in a rule", child)
             elif name == INCLUDE_NAME:
                 _fail("an unresolved sch:include remained in a rule", child)
             else:
                 _fail(f"unknown Schematron element sch:{_local(child)} in a rule", child)
+
+    def _validate_rules_container(self, wrapper: SourceElement) -> None:
+        """Validate an unused ``rules`` container and its abstract rules."""
+        self._validate_id(wrapper, definition=True)
+        for child in wrapper.children:
+            if child.element.namespace_uri != SCHEMATRON_NS:
+                continue
+            name = _name(child)
+            if name in (TITLE_NAME, P_NAME):
+                self._validate_id(child)
+            elif name == RULE_NAME:
+                self._validate_rule(child, dead=True)
+            else:
+                _fail(
+                    f"unknown Schematron element sch:{_local(child)} in a rules container",
+                    child,
+                )
 
     def _validate_check(self, wrapper: SourceElement) -> None:
         """Validate one assertion or report before its queries compile."""
@@ -1323,6 +1475,36 @@ def _name(wrapper: SourceElement) -> str:
 def _local(wrapper: SourceElement) -> str:
     """Return one wrapper's local element name for diagnostics."""
     return cast(str, wrapper.element.local_name)
+
+
+#: One lexical variable reference in a dead definition's query or message text.
+_DEAD_VARIABLE_REFERENCE = re.compile(r"\$([^\W\d][\w.\-]*(?::[\w.\-]+)?)")
+
+
+def _referenced_variable_names(definitions: tuple[SourceElement, ...]) -> set[str]:
+    """Return every ``$name`` a removed definition mentions, however scoped.
+
+    A dead definition has no instance position, so its real lexical scope
+    cannot be known.  Treating every name it mentions as visible keeps the
+    validation-only query pass from inventing a binding error while still
+    compiling syntax, prefixes, functions, types, and arity.
+    """
+    names: set[str] = set()
+    stack = list(definitions)
+    while stack:
+        wrapper = stack.pop()
+        for attribute in wrapper.element.attributes:
+            names.update(
+                match.group(1)
+                for match in _DEAD_VARIABLE_REFERENCE.finditer(attribute.string_value)
+            )
+        for node in wrapper.element.children:
+            if node.kind is NodeKind.TEXT:
+                names.update(
+                    match.group(1) for match in _DEAD_VARIABLE_REFERENCE.finditer(node.string_value)
+                )
+        stack.extend(wrapper.children)
+    return names
 
 
 def _is_variable_reference(source: str) -> bool:
