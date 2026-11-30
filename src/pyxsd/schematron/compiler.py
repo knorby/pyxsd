@@ -1004,7 +1004,12 @@ class _Compiler:
     # -- compiled model -------------------------------------------------------
 
     def _schema_title(self) -> str | None:
-        """Return the first schema-level title's effective string value."""
+        """Return the authored schema root's title, never an imported one.
+
+        Resource resolution does not splice an imported library's or extends
+        target's ``sch:title`` into this root, so the first title here is the
+        schema's own.
+        """
         for child in self._root.children:
             if _name(child) == TITLE_NAME:
                 return child.element.string_value

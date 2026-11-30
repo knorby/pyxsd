@@ -1225,9 +1225,9 @@ def _fire_rule(
     A 2025 ``@visit-each`` expression is evaluated exactly once at the outer
     matched context, after the rule's lets.  Every returned item then evaluates
     the authored checks in sequence order with that item as the assertion
-    focus, while the fired record keeps the outer context and the whole visited
-    sequence.  An empty sequence still records the firing but produces no
-    outcome.
+    focus, while the fired record keeps the outer context, the item count, and
+    a bounded leading preview.  An empty sequence still records the firing but
+    produces no outcome.
     """
     rule_variables = dict(variables)
     _evaluate_lets(

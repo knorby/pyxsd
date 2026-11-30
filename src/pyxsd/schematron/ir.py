@@ -549,9 +549,10 @@ class CompiledSchema:
     ``query_binding`` is the effective binding name in lower case (``xslt``
     when the schema omits one) and ``xslt_version`` is the host's selected
     language profile.  ``default_phase`` is the authored ``defaultPhase`` or
-    ``None``.  ``title`` is the first schema-level ``sch:title`` string value,
-    including an explicitly empty value, or ``None`` when the schema has no
-    title.  ``schema_version`` is the authored ``schemaVersion`` attribute,
+    ``None``.  ``title`` is the authored schema root's first ``sch:title``
+    string value, including an explicitly empty value, or ``None`` when the
+    schema has no title.  An imported library's or extends target's title is
+    prose about that resource and is never substituted.  ``schema_version`` is the authored ``schemaVersion`` attribute,
     including an explicitly empty value, or ``None`` when it is absent.
     ``schematronEdition`` is the normalized ``schematronEdition`` attribute
     (surrounding whitespace stripped), or ``None`` when it is absent; the only

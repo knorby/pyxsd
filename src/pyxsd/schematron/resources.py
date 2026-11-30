@@ -600,9 +600,9 @@ def resolve_resources(
     splice (whole library, top-level extends, or rule-level extends) gives its
     children the referenced declaration's language; if that declaration has no
     language, the children have none.  A fragment include splices the element
-    itself and inherits the inclusion point's language when the element
-    declares none.  An explicit child ``xml:lang=""`` remains a reset in every
-    case.  ``resources`` names each admitted document once, in depth-first load
+    itself and keeps that element's effective source language, including one
+    inherited from its source ancestors; the inclusion point's language does
+    not apply.  An explicit ``xml:lang=""`` remains a reset in every case.  ``resources`` names each admitted document once, in depth-first load
     order.
 
     ``resource_policy`` authorizes every nested read; admitting the root does
