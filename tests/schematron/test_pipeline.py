@@ -995,6 +995,49 @@ def test_a_denied_documents_expression_is_an_operational_error() -> None:
     assert isinstance(error.cause, ResourcePolicyError)
 
 
+def test_operational_error_messages_name_only_the_identifiers_that_exist() -> None:
+    """A provenance slot with no object is omitted, never printed as ``None``."""
+
+    def scope(body: str, instance: bytes = b"<root/>", *, denied: bool = False) -> str:
+        """The wording of the error up to its instance location."""
+        schema = compile_schematron(_schema(body, attrs=' queryBinding="xslt2"').encode())
+        options: dict[str, Any] = {"resource_policy": _DenyPolicy()} if denied else {}
+        with pytest.raises(SchematronEvaluationError) as caught:
+            schema.validate(instance, **options)
+        return str(caught.value).split(" at ", 1)[0]
+
+    # The ``documents`` query runs before any rule exists.
+    assert (
+        scope(
+            '<pattern id="p" documents="1 div 0">'
+            '<rule id="r" context="/root"><report id="rep" test="true()">t</report></rule></pattern>'
+        )
+        == "operational error during documents for pattern 'p'"
+    )
+    # A rule context is evaluated for a candidate node, before any check.
+    assert (
+        scope(
+            f'<pattern id="p"><rule id="r" context="/root/b[doc(\'{DENIED}\')]">'
+            '<assert id="a" test="false()">t</assert></rule></pattern>',
+            b"<root><b/></root>",
+            denied=True,
+        )
+        == "operational error during context for pattern 'p', rule 'r'"
+    )
+    assert (
+        scope(
+            '<pattern id="p"><rule id="r" context="/root">'
+            '<assert id="a" test="1 div 0">t</assert></rule></pattern>'
+        )
+        == "operational error during check for pattern 'p', rule 'r', check 'a'"
+    )
+    # A schema parameter's default value fails before any pattern runs.
+    assert (
+        scope('<param name="p" value="1 div 0"/><pattern id="p"/>')
+        == "operational error during parameters"
+    )
+
+
 @pytest.mark.parametrize(
     ("stage", "declarations", "references"),
     [

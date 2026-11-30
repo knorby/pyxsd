@@ -1758,6 +1758,18 @@ def _raise_operation(
     pattern_id = None if pattern is None else pattern.id
     rule_id = None if rule is None else rule.id
     check_id = None if check is None else check.id
+    # Only the objects that exist are named; an absent one is never printed
+    # as a literal ``None``.
+    identified = [
+        f"{label} {identifier!r}"
+        for label, identifier in (
+            ("pattern", pattern_id),
+            ("rule", rule_id),
+            ("check", check_id),
+        )
+        if identifier is not None
+    ]
+    scope = f" for {', '.join(identified)}" if identified else ""
     location, document_uri = _failure_address(context, focus)
     outer = context.source_location()
     reason = detail if detail is not None else ("" if error is None else str(error))
@@ -1771,8 +1783,7 @@ def _raise_operation(
         ):
             visit += f"; rule context {_describe_location(_instance_location(context))}"
     message = (
-        f"operational error during {stage} for pattern {pattern_id!r}, "
-        f"rule {rule_id!r}, check {check_id!r} at {_describe_location(location)}"
+        f"operational error during {stage}{scope} at {_describe_location(location)}"
         f"{visit}: {reason}"
     )
     raise SchematronEvaluationError(
