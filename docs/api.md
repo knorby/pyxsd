@@ -2,7 +2,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Look up pyxsd XSD and RELAX NG schema APIs, document APIs, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
+   :description: Look up pyxsd XSD, RELAX NG, and Schematron schema APIs, document APIs, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
 ```
 
 Use {doc}`quickstart` for a complete first example. This page documents public

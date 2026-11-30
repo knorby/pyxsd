@@ -91,6 +91,10 @@ makes validation errors fail the command; a bare run does not write XML.
 
 - [Validate and diagnose XML](https://pyxsd.knorby.com/validation.html): inspect
   issue codes, phases, and exact source occurrences.
+- [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
+  XML or compact-syntax grammars and reuse the validation and export workflows.
+- [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
+  standalone ISO/IEC 19757-3:2025 schemas and read native reports, SVRL, or JSON.
 - [Query and edit documents](https://pyxsd.knorby.com/quickstart.html#query-the-document):
   use XPath or ElementTree paths, export dictionaries/JSON, and revalidate edits.
 - [Convert JSON data](https://pyxsd.knorby.com/data-conversion.html): import and
@@ -112,10 +116,12 @@ and analytical workflows. Each family documents its inputs and setup.
 
 ## Scope and limits
 
-pyxsd supports XSD 1.1 with an optional XSD 1.0 mode. Namespace-aware binding
-is the default (`ParseModes.NAMESPACED` and CLI `--namespaces strict`). Pass
-`ParseModes.STRICT`, `ParseModes.LAX`, or `--namespaces legacy` explicitly when
-a document needs the historical local-name matching. See
+pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0, and
+standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings.
+Namespace-aware binding is the default (`ParseModes.NAMESPACED` and CLI
+`--namespaces strict`). Pass `ParseModes.STRICT`, `ParseModes.LAX`, or
+`--namespaces legacy` explicitly when a document needs the historical
+local-name matching. See
 [binding modes](https://pyxsd.knorby.com/binding.html),
 [supported features and gaps](https://pyxsd.knorby.com/supported.html), and
 [W3C test-suite results](https://pyxsd.knorby.com/xsts.html) before choosing

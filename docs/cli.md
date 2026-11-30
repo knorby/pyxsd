@@ -52,6 +52,11 @@ pyxsd [options]
   `schemaLocation`/`noNamespaceSchemaLocation` hint, so `-s/--inputXsd` is
   required; omitting it is a usage error.
 
+Schematron has no CLI language. A Schematron schema passed to the default
+`xsd` language is compiled as XSD and fails with XSD structure errors. Compile
+and validate Schematron schemas from Python with `pyxsd.schematron.compile`;
+see {doc}`schematron`.
+
 `--schema-syntax` is the RELAX NG root-frontend selector. `auto` (the
 default) selects compact only for a root path ending in `.rnc`,
 case-insensitively; `xml` and `compact` override the filename; anonymous
