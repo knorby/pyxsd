@@ -120,6 +120,12 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.relaxng",
         "pyxsd.resource_policy",
         "pyxsd.schemaless",
+        "pyxsd.schematron",
+        "pyxsd.schematron.errors",
+        "pyxsd.schematron.limits",
+        "pyxsd.schematron.model",
+        "pyxsd.schematron.schema",
+        "pyxsd.schematron.svrl",
         "pyxsd.stubs",
         "pyxsd.transforms",
         "pyxsd.validation",
@@ -274,4 +280,11 @@ nitpick_ignore = [
     ("py:func", "_render_compact"),  # Private stub-rendering implementation.
     ("py:attr", "outcome"),  # Instance attribute described on BatchParseError, not class metadata.
     ("py:data", "ResourcePurpose"),  # Literal type alias, not a documented data object.
+    ("py:class", "SchematronSource"),  # Public raw-input alias, described in prose.
+    ("py:class", "CompiledSchema"),  # Internal compiled model carried by a report.
+    ("py:class", "pyxsd.schematron.ir.CompiledSchema"),  # Fully qualified spelling.
+    ("py:class", "NodeKind"),  # Internal node-kind enum used by XdmNode annotations.
+    ("py:class", "XdmAnnotation"),  # Internal typed-annotation protocol.
+    # Ambiguous short spelling; the public qualified name is used in prose.
+    ("py:class", "ResourcePolicy"),
 ]

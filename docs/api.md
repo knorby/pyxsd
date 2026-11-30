@@ -2,7 +2,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Look up pyxsd XSD and RELAX NG schema APIs, document APIs, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
+   :description: Look up pyxsd XSD, RELAX NG, and Schematron schema APIs, document APIs, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
 ```
 
 Use {doc}`quickstart` for a complete first example. This page documents public
@@ -91,6 +91,42 @@ alternatives and lists, annotations, all five data formats, JSON Schema,
 stubs and introspection, integrations, comparison, CLI/MCP, resources, and
 deliberate exclusions.
 
+## Schematron
+
+Schematron has its own compiler and report type. `pyxsd.schematron.compile(source, *, query_binding=None, resource_policy=None, xml_policy=None, xml_limits=None, limits=None)` returns a `SchematronSchema` for standalone ISO/IEC 19757-3:2025 schemas using the `xslt`, `xslt2`, or `xslt3` query-binding profile. XQuery and XPath-only bindings are rejected. `SchematronSchema.validate(instance, *, phase=None, parameters=None, stylesheet_parameters=None, resource_policy=None, xml_policy=None, xml_limits=None, limits=None)` returns a `SchematronReport` with native outcomes, `to_svrl()`, `to_json()`, and `to_validation_report()`. `parameters` supplies top-level `sch:param` values, while `stylesheet_parameters` is the separate channel for the schema's top-level library `xsl:param` declarations, whose expanded names can collide with schema parameter names; each value is converted through its own declaration's type. `schematron_error_to_svrl(error)` explicitly serializes one caught native error as a root-level `svrl:error`; validation itself never turns an error into a report.
+
+See {doc}`schematron` for the executed 2025 support matrix, schema/library composition, typed parameters, groups, visit-each, phases, serializers, and deliberate limits.
+
+```{eval-rst}
+.. autosummary::
+   :signatures: none
+
+   ~pyxsd.schematron.compile
+   ~pyxsd.schematron.schematron_error_to_svrl
+
+```
+
+```{eval-rst}
+.. autoclass:: pyxsd.schematron.SchematronSchema
+
+.. autoclass:: pyxsd.schematron.SchematronReport
+   :members:
+
+.. autoclass:: pyxsd.schematron.SchematronCompileLimits
+
+.. autoclass:: pyxsd.schematron.SchematronValidationLimits
+
+.. autoexception:: pyxsd.schematron.SchematronCompileError
+
+.. autoexception:: pyxsd.schematron.SchematronEvaluationError
+
+.. autoexception:: pyxsd.schematron.SchematronLimitError
+
+.. autoexception:: pyxsd.schematron.SchematronSerializationError
+
+.. autofunction:: pyxsd.schematron.schematron_error_to_svrl
+```
+
 ## XDM values and document transforms
 
 `Document.to_xdm()` exposes the stored tree as XDM nodes, and
@@ -98,6 +134,8 @@ deliberate exclusions.
 
 ```{eval-rst}
 .. autoclass:: pyxsd.xdm.nodes.XdmDocument
+
+.. autoclass:: pyxsd.xdm.nodes.XdmNode
 
 .. autoexception:: pyxsd.xdm.errors.XdmInputError
 

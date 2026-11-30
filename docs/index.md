@@ -4,10 +4,11 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Validate XML against XSD or native RELAX NG in Python, query and edit bound objects, inspect validation reports, and export records with pyxsd.
+   :description: Validate XML against XSD, native RELAX NG, or ISO Schematron in Python, query and edit bound objects, inspect validation reports, and export records with pyxsd.
 ```
 
-pyxsd validates XML against XSD and native RELAX NG 1.0 and binds documents
+pyxsd validates XML against XSD and native RELAX NG 1.0, checks it against
+standalone ISO/IEC 19757-3:2025 Schematron rules, and binds documents
 to Python objects. The schema supplies the classes at runtime, so you can
 query, extend, and transform typed data without maintaining generated Python
 source. Read {doc}`why-pyxsd` for the strengths of this approach and when to
@@ -28,6 +29,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Load XML without a schema or work with native JSON: {doc}`schemaless-data`.
 - Use native RELAX NG schemas, alternatives, and grammar introspection:
   {doc}`relax-ng`.
+- Validate standalone ISO Schematron schemas and inspect native outcomes:
+  {doc}`schematron`.
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.
 - Find an application workflow: {doc}`data-workflows` or {doc}`rendering-examples`.
@@ -65,6 +68,7 @@ data-model
 validation
 schemaless-data
 relax-ng
+schematron
 transforms/index
 batch
 extensions

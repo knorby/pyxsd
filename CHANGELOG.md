@@ -13,6 +13,19 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Added
 
+- A native ISO/IEC 19757-3:2025 Schematron processor in `pyxsd.schematron` for
+  the XSLT 1.0/2.0/3.0 query-binding profiles. It compiles one immutable schema
+  and returns native outcomes with document provenance, ISO 2025 SVRL,
+  deterministic JSON, and generic issues. The executed surface covers
+  `sch:library` composition, independent `sch:group` rule sets,
+  `sch:rule/@visit-each`, typed `sch:let/@as`, schema parameters and separate
+  top-level `xsl:param` values, dynamic check/rule/pattern/group metadata,
+  XSLT 3.0 text value templates, dynamic `#ANY` phases, partial `sch:phase/@from`
+  validation, subordinate `pattern/@documents`, explicit root-level `svrl:error`
+  serialization, and compile/validation budgets including a sequence-size bound.
+  XQuery, XPath-only, QT4, STX, and EXSLT bindings are typed compile errors, and
+  no ISO certification or official 2025 corpus result is claimed.
+
 - A `pyxsd.schemaless` document family loads XML without a grammar as an
   editable lexical tree and stores native JSON with arbitrary-precision
   numbers. It exposes untyped XML and native maps and arrays as XDM for XSLT,
@@ -61,6 +74,9 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   callbacks and inline-function closure state evaluation-local.
 - `xsl:analyze-string` advances directly to the next match and preserves skipped
   input as one non-matching run instead of retrying and appending per character.
+- A `key()` name resolves against the namespaces in scope at the expression
+  rather than the package-wide ones, so a prefix that an inner element
+  redeclares selects the key that scope names.
 
 ## [1.4.0] - 2026-11-08
 

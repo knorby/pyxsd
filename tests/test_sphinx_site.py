@@ -201,10 +201,30 @@ def test_autoapi_filters_only_internal_registry_cycles(subtype, message, visible
     assert conf["StaticImportFilter"]().filter(record) is visible
 
 
+_AUTOSUMMARY_TABLE = re.compile(r'<table[^>]*class="[^"]*autosummary[^"]*".*?</table>', re.S)
+_LOCAL_ANCHOR_HREF = re.compile(r'href="#([^"]+)"')
+
+
+def _autosummary_local_anchors(html: str) -> set[str]:
+    """Return every same-page anchor an autosummary table links to."""
+    tables = _AUTOSUMMARY_TABLE.findall(html)
+    assert tables, "api.html must contain at least one autosummary table"
+    return {unescape(anchor) for table in tables for anchor in _LOCAL_ANCHOR_HREF.findall(table)}
+
+
+def _assert_autosummary_anchors_resolve(html: str) -> set[str]:
+    """Assert every autosummary local anchor has exactly one target id."""
+    anchors = _autosummary_local_anchors(html)
+    assert anchors, "autosummary tables must link to at least one local anchor"
+    for anchor in sorted(anchors):
+        assert html.count(f'id="{anchor}"') == 1, anchor
+    return anchors
+
+
 def test_api_summary_links_resolve_to_unique_anchors(docs_build):
     html = (docs_build / "api.html").read_text(encoding="utf-8")
-    tables = re.findall(r'<table[^>]*class="[^"]*autosummary[^"]*".*?</table>', html, re.S)
-    assert len(tables) == 2
+    anchors = _assert_autosummary_anchors_resolve(html)
+    tables = _AUTOSUMMARY_TABLE.findall(html)
     for cls, methods in (
         ("pyxsd.schema.Schema", ["compile", "parse", "iter_parse", "stub", "require_valid"]),
         (
@@ -225,8 +245,32 @@ def test_api_summary_links_resolve_to_unique_anchors(docs_build):
     ):
         for name in methods:
             anchor = f"{cls}.{name}"
+            assert anchor in anchors
             assert html.count(f'id="{anchor}"') == 1, anchor
             assert f'href="#{anchor}"' in "".join(tables), anchor
+    # The third, Schematron autosummary table contributes its own local
+    # anchor, so the generalized walk covers every table regardless of count.
+    assert "pyxsd.schematron.schematron_error_to_svrl" in anchors
+
+
+def test_autosummary_anchor_walk_does_not_depend_on_the_table_count() -> None:
+    html = "".join(
+        f'<table class="autosummary"><tr><td><a href="#extra{i}">x</a></td></tr></table>'
+        for i in range(3)
+    ) + "".join(f'<span id="extra{i}"></span>' for i in range(3))
+
+    assert _assert_autosummary_anchors_resolve(html) == {"extra0", "extra1", "extra2"}
+
+
+def test_autosummary_anchor_walk_rejects_duplicate_and_missing_targets() -> None:
+    one_table = '<table class="autosummary"><tr><td><a href="#dup">x</a></td></tr></table>'
+
+    with pytest.raises(AssertionError):
+        _assert_autosummary_anchors_resolve(
+            one_table + '<span id="dup"></span><span id="dup"></span>'
+        )
+    with pytest.raises(AssertionError):
+        _assert_autosummary_anchors_resolve(one_table)
 
 
 def test_generated_python_api(docs_build):

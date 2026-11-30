@@ -256,6 +256,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     environment = os.environ.copy()
     if "relaxng" in selected:
         environment["PYXSD_RUN_RELAXNG"] = "1"
+    if "core" in selected:
+        environment["PYXSD_RUN_SCHEMATRON"] = "1"
     command = [sys.executable, "-m", "pytest", *files, *pytest_args]
     return subprocess.call(command, env=environment)
 

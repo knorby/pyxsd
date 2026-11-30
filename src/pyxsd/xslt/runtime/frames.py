@@ -30,7 +30,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from threading import Lock
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 from pyxsd.locations import IssueLocation
 from pyxsd.xpath.environment import _DEFAULT_MAX_ANNOTATIONS, Focus
@@ -250,6 +250,7 @@ class ExecutionBudget:
         "annotations",
         "documents",
         "frames",
+        "last_exhaustion",
         "limits",
         "max_frame_depth",
         "output_bytes",
@@ -273,6 +274,10 @@ class ExecutionBudget:
         self._output_lock = Lock() if limits.max_output_bytes is not None else None
         self.resource_bytes = 0
         self.max_frame_depth = 0
+        #: The last charge this ledger refused as ``(field, configured, observed)``.
+        #: ``None`` until a limit is exhausted.  A host language uses it to
+        #: report its own typed limit error for an alarm the engine raised.
+        self.last_exhaustion: tuple[str, int, int] | None = None
 
     def take_step(self) -> bool:
         """Consume one dispatch step, returning whether it was within budget."""
@@ -353,10 +358,12 @@ class ExecutionBudget:
             return allowed, attempted
 
     def exhaustion(self, label: str, field: str, amount: int) -> str:
-        """Describe an attempted charge beyond the configured limit."""
+        """Record and describe an attempted charge beyond the configured limit."""
+        configured = cast(int, getattr(self.limits, field))
+        self.last_exhaustion = (field, configured, amount)
         return (
             f"the transformation exceeded its {label} budget: "
-            f"{field}={getattr(self.limits, field)}, cumulative amount={amount}"
+            f"{field}={configured}, cumulative amount={amount}"
         )
 
 

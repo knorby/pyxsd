@@ -1,0 +1,469 @@
+# Executed support and disposition registry for ISO/IEC 19757-3:2025.
+#
+# This is not a conformance certificate and not a corpus disposition list.
+# Every "supported" row names the public-API case in
+# tests/schematron/test_2025_features.py that actually executes it.  Normal
+# report rows assert the native report, 2025 SVRL, and JSON; the explicit
+# error row asserts both grammar-valid error forms.  Every "rejected" row names
+# the exact operation and compile error that refuses an unsupported construct.
+# There are no aspirational rows: a row whose case is missing or fails is a
+# test failure, and the public matrix in docs/schematron.md is checked against
+# this file.
+
+version = 1
+
+[[features]]
+id = "edition-2025"
+status = "supported"
+capability = "schematronEdition=\"2025\" metadata"
+standard = "ISO/IEC 19757-3:2025, 5.4.1"
+case = "_case_edition_2025"
+note = "The defined edition value is normalized by stripping surrounding whitespace and is serialized in 2025 SVRL and JSON."
+
+[[features]]
+id = "binding-xslt"
+status = "supported"
+capability = "XSLT 1.0 and XPath 1.0 query-binding profile"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+case = "_case_binding_xslt"
+note = "The default xslt binding; no fallback to another query language."
+
+[[features]]
+id = "binding-xslt2"
+status = "supported"
+capability = "XSLT 2.0 and XPath 2.0 query-binding profile"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+case = "_case_binding_xslt2"
+note = "Selects the XSLT 2.0 profile, including XPath 2.0 sequence expressions."
+
+[[features]]
+id = "binding-xslt3"
+status = "supported"
+capability = "XSLT 3.0 and XPath 3.1 query-binding profile"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+case = "_case_binding_xslt3"
+note = "Selects the XSLT 3.0 profile, including XPath 3.1 maps, arrays, and TVTs."
+
+[[features]]
+id = "hosted-xsl"
+status = "supported"
+capability = "Top-level xsl:* declarations hosted natively"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+case = "_case_hosted_xsl"
+note = "The executed case uses a key, a stylesheet function, an xsl:include-composed function, a global variable, a supplied parameter, a defaulted parameter, a named decimal format, an accumulator, and an imported-schema declaration; unsupported declarations fail with their occurrence."
+
+[[features]]
+id = "library-source"
+status = "supported"
+capability = "sch:library as an include/extends definition source"
+standard = "ISO/IEC 19757-3:2025, 5.4.3"
+case = "_case_library_source"
+note = "A library is admitted by the loader as an include source and as the target of a top-level schema extends; the same public compile entry rejects a standalone library root. An imported library's own title and prose are not spliced into the schema root."
+
+[[features]]
+id = "internal-extends"
+status = "supported"
+capability = "Rule-level internal sch:extends"
+standard = "ISO/IEC 19757-3:2025, 5.4.7"
+case = "_case_internal_extends"
+note = "An abstract rule's contents are spliced into the extending concrete rule; the concrete rule keeps its own context."
+
+[[features]]
+id = "top-level-extends"
+status = "supported"
+capability = "Top-level external sch:extends"
+standard = "ISO/IEC 19757-3:2025, 5.4.8"
+case = "_case_top_level_extends"
+note = "A schema may extend a schema or library; a library may extend only a library. The referenced declarations are imported in place, while the target's own title and prose are not."
+
+[[features]]
+id = "rules-container"
+status = "supported"
+capability = "sch:rules global and pattern-local abstract rules"
+standard = "ISO/IEC 19757-3:2025, 5.4.5"
+case = "_case_rules_container"
+note = "Container definitions are global to every pattern and group; a pattern-local abstract rule of the same id shadows the global definition in that pattern. Pattern-local abstract ids remain a project lexical scope rather than joining the global XML-ID registry."
+
+[[features]]
+id = "abstract-pattern"
+status = "supported"
+capability = "Abstract pattern/group is-a with required and default params"
+standard = "ISO/IEC 19757-3:2025, 5.4.10 and 5.4.11"
+case = "_case_abstract_pattern"
+note = "A param with @value supplies a default; a param without @value is required. An omitted defaulted param keeps its default; only a missing required param fails. Concrete pattern and group instances override defaults, and the same-kind is-a restriction is enforced."
+
+[[features]]
+id = "schema-param"
+status = "supported"
+capability = "Schema-level sch:param query fragments and API overrides"
+standard = "ISO/IEC 19757-3:2025, 5.4.11"
+case = "_case_schema_params"
+note = "@value is a query fragment evaluated at the primary instance root in lexical order. validate(parameters=...) is the implementation-defined override mechanism and converts primitives, XDM items, and sequences; undeclared names and unsupported Python values fail at stage=\"parameters\"."
+
+[[features]]
+id = "typed-let"
+status = "supported"
+capability = "Typed sch:let/@as variables"
+standard = "ISO/IEC 19757-3:2025, 5.4.11"
+case = "_case_typed_let"
+note = "Sequence-type coercion applies cardinality and item type. Typed element-content values are parentless value items, not a document wrapper."
+
+[[features]]
+id = "dynamic-metadata"
+status = "supported"
+capability = "Dynamic check, rule, pattern, group, diagnostic, and property metadata"
+standard = "ISO/IEC 19757-3:2025, 5.4.6 and 5.4.12"
+case = "_case_dynamic_metadata"
+note = "Literal text, an exact $name, and brace AVTs are distinct forms, including pattern and group @role resolved in the active-set context. Resolved flags are whitespace token lists; severity never changes validity, outcome kind, or generic issue severity."
+
+[[features]]
+id = "text-value-templates"
+status = "supported"
+capability = "Text value templates in messages"
+standard = "ISO/IEC 19757-3:2025, 5.4.14"
+case = "_case_text_value_templates"
+note = "xslt3 interpolates braces in check, diagnostic, and property text with escaped braces; xslt and xslt2 keep braces literal."
+
+[[features]]
+id = "groups"
+status = "supported"
+capability = "Independent sch:group rule sets"
+standard = "ISO/IEC 19757-3:2025, 5.4.9"
+case = "_case_groups"
+note = "Every matching rule in a group fires. Ordinary patterns retain first-rule-wins; an empty group remains active with no fired rules."
+
+[[features]]
+id = "visit-each"
+status = "supported"
+capability = "sch:rule/@visit-each"
+standard = "ISO/IEC 19757-3:2025, 5.4.10"
+case = "_case_visit_each"
+note = "The outer rule context stays the firing identity; each outcome keeps its visited item and ordinal. A fired rule keeps the item count and a bounded preview, never the whole sequence. A visited instance node is the default subject; atomic and synthetic items invent no path or span."
+
+[[features]]
+id = "phase-when"
+status = "supported"
+capability = "Dynamic sch:phase/@when and #ANY selection"
+standard = "ISO/IEC 19757-3:2025, 5.4.13"
+case = "_case_phase_when"
+note = "#ANY scans only phases with @when in document order and stops at the first true condition. No match activates every pattern, so resolved_phase stays None; a named phase ignores its own @when."
+
+[[features]]
+id = "phase-from"
+status = "supported"
+capability = "Partial validation with sch:phase/@from"
+standard = "ISO/IEC 19757-3:2025, 5.4.13"
+case = "_case_phase_from"
+note = "from bounds candidate roots only, never XPath navigation. Selected roots are intersected with a supplied subtree and deduplicated by identity; a selected phase with no roots keeps an active record with no work."
+
+[[features]]
+id = "subordinate-documents"
+status = "supported"
+capability = "pattern/@documents subordinate documents"
+standard = "ISO/IEC 19757-3:2025, 5.4.9"
+case = "_case_subordinate_documents"
+note = "The documents query runs at the original root, each distinct document is loaded once under validation authority, and the pattern runs independently over the original and each subordinate. phase/@from never restricts a subordinate document."
+
+[[features]]
+id = "validity-and-generic"
+status = "supported"
+capability = "Native verdict and generic issue projection"
+standard = "ISO/IEC 19757-3:2025, 3.25"
+case = "_case_validity_and_generic"
+note = "Only a failed assertion invalidates. A successful report stays a successful report and becomes a generic warning; flags and severity never override that mapping."
+
+[[features]]
+id = "svrl-2025"
+status = "supported"
+capability = "Normal 2025 SVRL fields"
+standard = "ISO/IEC 19757-3:2025, 6.5"
+case = "_case_svrl_2025"
+note = "Emits edition, schema title/version, resolved phase, active-pattern/active-group name/role/documents, fired-rule context/id/visit-each/role/flag/document, and failed-assert/successful-report test/location/id/role/flag/severity."
+
+[[features]]
+id = "error-svrl"
+status = "supported"
+capability = "Explicit root-level svrl:error serialization"
+standard = "ISO/IEC 19757-3:2025, 6.5"
+case = "_case_error_svrl"
+note = "schematron_error_to_svrl emits one grammar-valid root-level error from typed document/location/code fields. Normal validation still raises; only the explicit call returns XML. Active-position errors are not fabricated because the API has no active-set metadata."
+
+[[features]]
+id = "firing-identity-json"
+status = "supported"
+capability = "Per-firing identity in native, SVRL, and JSON records"
+standard = "ISO/IEC 19757-3:2025, 6.5"
+case = "_case_firing_identity_json"
+note = "Two identifier-less group rules firing at one node keep distinct firing ids and outcomes. JSON states the firing id, pattern ordinal, visited payload, document URI, and resolved phase explicitly."
+
+[[features]]
+id = "file-uri"
+status = "supported"
+capability = "File URI normalization for SVRL @document"
+standard = "ISO/IEC 19757-3:2025, 6.5"
+case = "_case_file_uri"
+note = "The native model and JSON keep Path.as_uri(); SVRL removes only the empty file authority and preserves existing percent-encoding, so a space is %20 and never %2520."
+
+[[features]]
+id = "resources"
+status = "supported"
+capability = "Compile and validation resource authority"
+standard = "ISO/IEC 19757-3:2025, 5.4.3"
+case = "_case_resources"
+note = "Compile policy authorizes schema closure reads; validation policy authorizes raw instances and subordinate document()/doc()/pattern/@documents reads. Compile authority is never reused."
+
+[[features]]
+id = "budgets"
+status = "supported"
+capability = "Compile and validation budgets"
+standard = "ISO/IEC 19757-3:2025, implementation limits"
+case = "_case_budgets"
+note = "Every budget is inclusive: the exact configured work succeeds and the next unit raises SchematronLimitError with stage, budget, configured, and observed. max_sequence_items bounds one visit-each or schema-parameter-default sequence because max_steps cannot interrupt one XPath dispatch. No partial report is returned."
+
+[[features]]
+id = "concurrency"
+status = "supported"
+capability = "Session-local parameters under concurrent validation"
+standard = "ISO/IEC 19757-3:2025, 5.4.11"
+case = "_case_concurrency"
+note = "One immutable schema serves barrier-synchronized validations with different parameter overrides; each report keeps its own values, documents, and firing records."
+
+[[features]]
+id = "binding-xpath"
+status = "rejected"
+capability = "XPath 1.0-only query binding"
+case = "_reject_binding_xpath"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "The binding is recognized and refused; it is never emulated with an XSLT profile."
+
+[[features]]
+id = "binding-xpath2"
+status = "rejected"
+capability = "XPath 2.0-only query binding"
+case = "_reject_binding_xpath2"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "The binding is recognized and refused; it is never emulated with an XSLT profile."
+
+[[features]]
+id = "binding-xpath3"
+status = "rejected"
+capability = "XPath 3.0-only query binding"
+case = "_reject_binding_xpath3"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "The binding is recognized and refused; it is never emulated with an XSLT profile."
+
+[[features]]
+id = "binding-xquery"
+status = "rejected"
+capability = "XQuery 1.0 query binding"
+case = "_reject_binding_xquery"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "XQuery is not implemented; no XPath fallback is attempted."
+
+[[features]]
+id = "binding-xquery3"
+status = "rejected"
+capability = "XQuery 3.0 query binding"
+case = "_reject_binding_xquery3"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "XQuery is not implemented; no XPath fallback is attempted."
+
+[[features]]
+id = "binding-xquery30"
+status = "rejected"
+capability = "XQuery 3.0 alias query binding"
+case = "_reject_binding_xquery30"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "XQuery is not implemented; no XPath fallback is attempted."
+
+[[features]]
+id = "binding-xquery31"
+status = "rejected"
+capability = "XQuery 3.1 query binding"
+case = "_reject_binding_xquery31"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "XQuery is not implemented; no XPath fallback is attempted."
+
+[[features]]
+id = "binding-stx"
+status = "rejected"
+capability = "STX query binding"
+case = "_reject_binding_stx"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "STX is not implemented."
+
+[[features]]
+id = "binding-exslt"
+status = "rejected"
+capability = "EXSLT query binding"
+case = "_reject_binding_exslt"
+error = "SchematronCompileError"
+message = "known but is not supported"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "EXSLT is not a supported query binding."
+
+[[features]]
+id = "binding-unknown"
+status = "rejected"
+capability = "Unknown query-binding token"
+case = "_reject_binding_unknown"
+error = "SchematronCompileError"
+message = "unknown query binding"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "No unknown token is guessed or mapped to a supported profile."
+
+[[features]]
+id = "binding-qt4"
+status = "rejected"
+capability = "QT4-era XQuery/XPath 4.0 binding name"
+case = "_reject_binding_qt4"
+error = "SchematronCompileError"
+message = "unknown query binding"
+standard = "ISO/IEC 19757-3:2025, 5.4.2"
+note = "A future QT4-era name is not silently mapped to XPath or XQuery; it is an explicit unknown-binding error."
+
+[[features]]
+id = "edition-unsupported"
+status = "rejected"
+capability = "Any schematronEdition other than 2025"
+case = "_reject_edition"
+error = "SchematronCompileError"
+message = "only defined schematronEdition value is '2025'"
+standard = "ISO/IEC 19757-3:2025, 5.4.1"
+note = "The compiler does not silently treat another edition as 2025."
+
+[[features]]
+id = "library-standalone"
+status = "rejected"
+capability = "Standalone sch:library validation schema"
+case = "_reject_library_standalone"
+error = "SchematronCompileError"
+message = "not a standalone validation schema"
+standard = "ISO/IEC 19757-3:2025, 5.4.3"
+note = "A library supplies definitions only; include it from a sch:schema or extend from one."
+
+[[features]]
+id = "group-in-phase"
+status = "rejected"
+capability = "sch:group declared inside sch:phase"
+case = "_reject_group_in_phase"
+error = "SchematronCompileError"
+message = "not allowed in a phase"
+standard = "ISO/IEC 19757-3:2025, 5.4.9"
+note = "A phase references a group through sch:active; it never contains one."
+
+[[features]]
+id = "group-nested"
+status = "rejected"
+capability = "sch:group nested in a pattern or group"
+case = "_reject_group_nested"
+error = "SchematronCompileError"
+message = "not allowed inside a pattern or group"
+standard = "ISO/IEC 19757-3:2025, 5.4.9"
+note = "Groups are top-level containers, not nested rule sets."
+
+[[features]]
+id = "rules-misplaced"
+status = "rejected"
+capability = "sch:rules container outside the schema or library level"
+case = "_reject_rules_misplaced"
+error = "SchematronCompileError"
+message = "only allowed at the schema or library level"
+standard = "ISO/IEC 19757-3:2025, 5.4.5"
+note = "A rules container is a schema/library-level definition namespace."
+
+[[features]]
+id = "concrete-param"
+status = "rejected"
+capability = "sch:param inside a concrete pattern or group"
+case = "_reject_concrete_param"
+error = "SchematronCompileError"
+message = "may not contain sch:param"
+standard = "ISO/IEC 19757-3:2025, 5.4.11"
+note = "Only an abstract definition declares parameters."
+
+[[features]]
+id = "schema-param-as"
+status = "rejected"
+capability = "sch:param/@as on a schema-level parameter"
+case = "_reject_schema_param_as"
+error = "SchematronCompileError"
+message = "does not accept an as attribute"
+standard = "ISO/IEC 19757-3:2025, 5.4.11"
+note = "The pinned 2025 grammar defines no schema-parameter @as; the SchXslt2 extension is not accepted as standard."
+
+[[features]]
+id = "typed-let-on-xslt"
+status = "rejected"
+capability = "Typed sch:let/@as under the xslt 1.0 profile"
+case = "_reject_typed_let_on_xslt"
+error = "SchematronCompileError"
+message = "require the xslt2 or xslt3 query binding"
+standard = "ISO/IEC 19757-3:2025, 5.4.11"
+note = "XSLT 1.0 defines no sequence types, so a typed let is refused instead of ignored."
+
+[[features]]
+id = "cross-kind-is-a"
+status = "rejected"
+capability = "Concrete pattern is-a an abstract group (or the reverse)"
+case = "_reject_cross_kind_is_a"
+error = "SchematronCompileError"
+message = "same kind"
+standard = "ISO/IEC 19757-3:2025, 5.4.10"
+note = "Same-kind is-a is a deliberate project constraint: the concrete element name determines independent-rule-group behavior and the normative grammar leaves cross-kind instantiation ambiguous."
+
+[[features]]
+id = "name-in-diagnostic"
+status = "rejected"
+capability = "sch:name inside a diagnostic message"
+case = "_reject_name_in_diagnostic"
+error = "SchematronCompileError"
+message = "not allowed in a diagnostic message"
+standard = "ISO/IEC 19757-3:2025, 5.4.6"
+note = "A diagnostic message has no context node of its own; only property messages may use sch:name."
+
+[[features]]
+id = "library-extends-schema"
+status = "rejected"
+capability = "Library extending a sch:schema"
+case = "_reject_library_extends_schema"
+error = "SchematronCompileError"
+message = "library extends must target a library"
+standard = "ISO/IEC 19757-3:2025, 5.4.8"
+note = "A schema may extend a schema or library, but a library may extend only a library."
+
+[[features]]
+id = "message-comment"
+status = "rejected"
+capability = "XML comment in compiled message content"
+case = "_reject_message_comment"
+error = "SchematronCompileError"
+message = "comment in Schematron message content cannot be preserved"
+standard = "ISO/IEC 19757-3:2025, 5.4.14"
+note = "The native message model has no comment part, so a comment is diagnosed instead of silently dropped."
+
+[[features]]
+id = "message-pi"
+status = "rejected"
+capability = "Processing instruction in compiled message content"
+case = "_reject_message_pi"
+error = "SchematronCompileError"
+message = "processing instruction in Schematron message content cannot be preserved"
+standard = "ISO/IEC 19757-3:2025, 5.4.14"
+note = "The native message model has no processing-instruction part, so a PI is diagnosed instead of silently dropped."

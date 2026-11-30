@@ -7412,10 +7412,14 @@ class _Invocation(Transformation):
         package_name: str | None,
         *,
         locals_: Mapping[str, XdmSequence] | None = None,
+        shadowed: frozenset[str] = frozenset(),
     ) -> ExpressionEnvironment:
         # Only a doc() pattern needs the package-filtered variants, and only
         # those patterns must bypass the environment cache: the variants grow
         # as documents load.  Everything else keeps the cached environment.
+        # A shadowed name is a scope variable rather than a global, so the
+        # globals it hides are neither evaluated nor bound.
+        referenced = _pattern_variable_names(pattern) - shadowed
         uses_documents = "doc(" in pattern.source
         documents = (
             {
@@ -7431,7 +7435,7 @@ class _Invocation(Transformation):
                     EvaluationContext(
                         locals=locals_, package_name=package_name, final_output=False
                     ),
-                    referenced=_pattern_variable_names(pattern),
+                    referenced=referenced,
                     static_context=pattern.context,
                     regex_captures=None,
                 ),
@@ -7444,7 +7448,7 @@ class _Invocation(Transformation):
             cached = replace(
                 self._environment(
                     EvaluationContext(package_name=package_name, final_output=False),
-                    referenced=_pattern_variable_names(pattern),
+                    referenced=referenced,
                     static_context=pattern.context,
                     regex_captures=None,
                 ),
@@ -7574,6 +7578,7 @@ class _Invocation(Transformation):
         label: str,
         package_name: str | None = None,
         clear_output_escaping: bool = False,
+        strict: bool = False,
     ) -> XdmSequence:
         """Apply one compiled sequence type through the invocation's coercion."""
         if sequence_type is None:
@@ -7584,6 +7589,7 @@ class _Invocation(Transformation):
             code=code,
             label=label,
             schema_pool=self._package_schema_pool(package_name),
+            strict=strict,
         )
         if clear_output_escaping:
             return _without_disable_output_escaping(coerced)
@@ -8270,6 +8276,12 @@ class _Invocation(Transformation):
         package_name = context.package_name
         locals_ = context.locals
         package = self.stylesheet._packages.get(package_name) or self.package
+        static = (
+            static_context
+            if static_context is not None
+            else (None if expression is None else expression.static_context)
+        )
+        namespaces = package.namespaces if static is None else static.namespaces
         for component in self.stylesheet._package_variables.get(package_name, ()):
             assert component.name is not None
             lexical = _lexical_name(component.name, package.namespaces)
@@ -8336,7 +8348,7 @@ class _Invocation(Transformation):
             base_uri=None,
             parser_cache=self._xpath_cache,
             adapter_registry=self._adapter_registry,
-            key_lookup=self._key_override_for(package_name),
+            key_lookup=self._key_override_for(package_name, namespaces),
             id_lookup=self._id_override,
             idref_lookup=self._idref_override,
         )
@@ -8382,6 +8394,7 @@ class _Invocation(Transformation):
             if regex_captures is not _INHERIT or self.current_regex_groups is None
             else tuple(self.current_regex_groups)
         )
+        namespaces = package.namespaces if static is None else static.namespaces
         return XsltContextBridge(
             self,
             package_name=package_name,
@@ -8400,7 +8413,7 @@ class _Invocation(Transformation):
                 if decimal_formats is not None
                 else self._decimal_format_objects(package_name)
             ),
-            namespaces=package.namespaces if static is None else static.namespaces,
+            namespaces=namespaces,
             default_namespace=None if static is None else static.default_namespace,
             base_uri=None if static is None else static.base_uri,
             current_output_uri=(self._current_output_uri if final_output else None),
@@ -8417,18 +8430,20 @@ class _Invocation(Transformation):
                     getattr(static, "xslt_version", None) or getattr(static, "version", None),
                 ).language_version
             ),
-            key_lookup=self._key_override_for(package_name),
+            key_lookup=self._key_override_for(package_name, namespaces),
             id_lookup=self._id_override,
             idref_lookup=self._idref_override,
             extension_functions=self.stylesheet.extensions.availability(),
         )
 
-    def _key_override_for(self, package_name: str | None) -> Callable[..., XdmSequence]:
+    def _key_override_for(
+        self, package_name: str | None, namespaces: Mapping[str, str]
+    ) -> Callable[..., XdmSequence]:
         def override(
             context_item: XdmItem | None,
             arguments: tuple[XdmSequence, ...],
         ) -> XdmSequence:
-            return self._key_override(context_item, arguments, package_name)
+            return self._key_override(context_item, arguments, package_name, namespaces)
 
         return override
 
@@ -8437,6 +8452,7 @@ class _Invocation(Transformation):
         context_item: XdmItem | None,
         arguments: tuple[XdmSequence, ...],
         package_name: str | None,
+        namespaces: Mapping[str, str],
     ) -> XdmSequence:
         name_sequence = arguments[0]
         if len(name_sequence) != 1:
@@ -8451,8 +8467,7 @@ class _Invocation(Transformation):
             lexical = name_item.lexical
         else:
             raise XsltDynamicError("a key name must be a string", code="XPTY0004")
-        package = self.stylesheet._packages.get(package_name) or self.package
-        expanded = _expanded_name(lexical, package.namespaces)
+        expanded = _expanded_name(lexical, namespaces)
         definitions = tuple(
             definition
             for definition in self.stylesheet._keys.get(package_name, ())

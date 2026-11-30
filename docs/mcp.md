@@ -252,6 +252,12 @@ both schemas. MCP supports the built-in and XSD datatype libraries; custom
 factories are available only through Python. MCP rejects XSD-only compile options
 before reading the input. See {doc}`relax-ng` for details.
 
+## Schematron schemas
+
+The server exposes no Schematron tool, and `SchemaRef.format` accepts only
+`xsd` and `relax-ng`. Validate Schematron schemas from Python with
+`pyxsd.schematron`; see {doc}`schematron`.
+
 ## Tool catalog
 
 | Tool | What it does |

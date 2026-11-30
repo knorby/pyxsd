@@ -113,6 +113,7 @@ exclude = [
     "tests/xslt/corpus/**",
     "tests/xpath/corpus/**",
     "tests/relaxng/corpus/**",
+    "tests/schematron/corpus/**",
 ]
 
 [tool.ruff]
@@ -126,6 +127,7 @@ extend-exclude = [
     "tests/xslt/corpus",
     "tests/xpath/corpus",
     "tests/relaxng/corpus",
+    "tests/schematron/corpus",
 ]
 
 [tool.ruff.lint]
@@ -199,6 +201,7 @@ module = [
     "pyxsd.source_spans",
     "pyxsd.remote",
     "pyxsd.resource_refs",
+    "pyxsd.schematron.*",
     "pyxsd.mcp.*",
     "pyxsd.writers.*",
     "pyxsd.transforms.*",
