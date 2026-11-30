@@ -335,8 +335,8 @@ class CompiledMetadata:
     attribute value template.  ``template`` carries every dynamic form,
     including an authored exact ``$name`` reference compiled as the equivalent
     ``{$name}`` attribute value template.  A validation resolves the member to
-    one string at the context the owning rule, check, diagnostic, or property
-    declares.
+    one string at the context the owning pattern, group, rule, check,
+    diagnostic, or property declares.
     """
 
     literal: str | None

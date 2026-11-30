@@ -1649,7 +1649,7 @@ def _evaluation_context(context: XdmNode, focus: _VisitedFocus | None) -> XdmIte
 
 def _failure_address(
     context: XdmNode, focus: _VisitedFocus | None
-) -> tuple[IssueLocation | None, str | None]:
+) -> tuple[IssueLocation, str | None]:
     """Return the structured occurrence and owning document for one failure.
 
     An addressable visited node supplies its own occurrence and document URI.
@@ -1769,7 +1769,7 @@ def _raise_operation(
             and _is_addressable(focus.item, focus.documents)
             and focus.item is not context
         ):
-            visit += f"; rule context {_describe_location(context.source_location())}"
+            visit += f"; rule context {_describe_location(_instance_location(context))}"
     message = (
         f"operational error during {stage} for pattern {pattern_id!r}, "
         f"rule {rule_id!r}, check {check_id!r} at {_describe_location(location)}"
@@ -1815,10 +1815,8 @@ def _describe_item(focus: _VisitedFocus) -> str:
     return type(item).__name__
 
 
-def _describe_location(location: IssueLocation | None) -> str:
+def _describe_location(location: IssueLocation) -> str:
     """Render one instance occurrence for an evaluation error message."""
-    if location is None:
-        return "the instance root"
     path = "/".join(f"{step.name}[{step.index}]" for step in location.path)
     attribute = "" if location.attribute is None else f"/@{location.attribute}"
     return f"{location.source}#{path}{attribute}"

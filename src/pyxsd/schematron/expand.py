@@ -247,6 +247,8 @@ class _Expander:
                         f"found sch:{_local(child)}",
                         location=child.origin,
                     )
+                # Foreign children are documentation/extension content and are
+                # not definitions; they remain outside the shared namespace.
                 continue
             if not _is_abstract(child):
                 raise SchematronCompileError(

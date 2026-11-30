@@ -362,7 +362,9 @@ class _Compiler:
                 self._validate_pattern(definition, dead=True)
             elif name == RULES_NAME:
                 self._validate_rules_container(definition)
-            elif name == RULE_NAME:
+            else:
+                # Pattern-local abstract rules are the only other kind the
+                # expander collects and removes.
                 self._validate_rule(definition, dead=True, global_id=False)
 
     def _validate_dead_queries(self) -> None:
@@ -411,10 +413,6 @@ class _Compiler:
                     # templates; its result is discarded.
                     self._compile_message(wrapper, visible)
                     continue
-                elif name == VALUE_OF_NAME and wrapper.attribute("select") is not None:
-                    self._expression(wrapper, "select", visible, "unused value-of")
-                elif name == NAME_NAME and wrapper.attribute("path") is not None:
-                    self._expression(wrapper, "path", visible, "unused name path")
                 stack.extend(wrapper.children)
 
     def _validate_namespace(self, wrapper: SourceElement) -> None:
@@ -615,9 +613,9 @@ class _Compiler:
         uninstantiated definition still compiles its query attributes with the
         declared name visible so ``$name`` is not reported as unbound.
         """
-        name = wrapper.attribute("name")
-        if name is None:
-            _fail("a parameter requires a non-empty name", wrapper)
+        # Expansion's ``_declared_parameters`` already rejected a missing or
+        # malformed name, so this records the interface it validated.
+        name = cast(str, wrapper.attribute("name"))
         _require_ncname(name, wrapper, "parameter name")
         self._all_let_names.add(name)
 
@@ -663,7 +661,13 @@ class _Compiler:
                 _fail(f"unknown Schematron element sch:{_local(child)} in a rule", child)
 
     def _validate_rules_container(self, wrapper: SourceElement) -> None:
-        """Validate an unused ``rules`` container and its abstract rules."""
+        """Validate an unused ``rules`` container and its abstract rules.
+
+        Expansion already rejected every child that is not a title, paragraph,
+        or abstract rule, so this pass handles the children it retained: the
+        documentation identifiers and the definitions' own structure and
+        queries.
+        """
         self._validate_id(wrapper, definition=True)
         for child in wrapper.children:
             if child.element.namespace_uri != SCHEMATRON_NS:
@@ -671,13 +675,9 @@ class _Compiler:
             name = _name(child)
             if name in (TITLE_NAME, P_NAME):
                 self._validate_id(child)
-            elif name == RULE_NAME:
-                self._validate_rule(child, dead=True)
             else:
-                _fail(
-                    f"unknown Schematron element sch:{_local(child)} in a rules container",
-                    child,
-                )
+                # Expansion rejected every other Schematron child.
+                self._validate_rule(child, dead=True)
 
     def _validate_check(self, wrapper: SourceElement) -> None:
         """Validate one assertion or report before its queries compile."""

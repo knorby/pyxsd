@@ -1377,3 +1377,29 @@ def test_a_dead_definition_query_scope_is_documented_only_as_over_approximated()
     # pass does not invent the phase/pattern scope an unused definition lacks.
     accepted = body.replace("$unbound = evil() + 1", "$unbound = 1")
     compile_schematron(f'<schema xmlns="{NS}" queryBinding="xslt2">{accepted}</schema>'.encode())
+
+
+def test_an_unused_abstract_definition_compiles_every_query_attribute() -> None:
+    body = (
+        '<pattern abstract="true" id="dead" documents="\'sub.xml\'">'
+        '<let name="value" value="1"/>'
+        '<let name="content"><foreign xmlns="urn:foreign"><inner/></foreign></let>'
+        '<rule context="item" subject="@id" visit-each="item[@id]">'
+        '<assert test="true()" subject="@id">'
+        '<value-of select="@value"/><name path="@name"/>'
+        "</assert></rule></pattern>"
+        '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>'
+    )
+
+    compile_schematron(f'<schema xmlns="{NS}" queryBinding="xslt2">{body}</schema>'.encode())
+
+
+def test_an_unused_rules_container_with_title_and_internal_extends_compiles() -> None:
+    body = (
+        '<rules><title>Definitions</title><foreign xmlns="urn:foreign"/>'
+        '<rule abstract="true" id="base"><assert test="true()"/></rule>'
+        '<rule abstract="true" id="derived"><extends rule="base"/></rule></rules>'
+        '<pattern id="p"><rule context="/root"><assert test="true()"/></rule></pattern>'
+    )
+
+    compile_schematron(f'<schema xmlns="{NS}" queryBinding="xslt2">{body}</schema>'.encode())
