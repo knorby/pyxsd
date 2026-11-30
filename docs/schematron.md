@@ -280,14 +280,17 @@ local-first lookup is a deliberate implementation choice, not a claim about an
 ambiguous part of the grammar.
 
 Abstract definitions are validated even when no concrete instance uses them.
-Their element structure, unknown Schematron elements, check identifiers, and
-extend references are checked as usual, and their query attributes are
-compiled as a validation-only pass. That pass cannot know the lexical position
-an unused definition would occupy, so it treats every name the definition
-mentions as visible: syntax, prefixes, functions, sequence types, arity, and
-message templates are diagnosed, but an undeclared variable inside a dead
-definition is not. A definition that is used is compiled again in its real
-scope, which remains authoritative.
+Their element structure, unknown Schematron elements, extend references, global
+and check identifiers, and message structure are checked. A validation-only
+pass also compiles the listed expression attributes: pattern `@documents`,
+rule `@context`, `@subject`, and `@visit-each`, let `@value`, check `@test` and
+`@subject`, and message parts (`value-of`, `name`, and `xslt3` text value
+templates). It does not compile `sch:let/@as` sequence types, an abstract
+`sch:param/@value` query fragment, or dynamic `@flag`/`@role`/`@severity`
+attribute value templates; a definition that is used is compiled in full and
+remains authoritative. Because a dead definition has no lexical position, the
+pass treats every name it mentions as visible, so an undeclared variable inside
+it is not diagnosed.
 
 Abstract `sch:pattern` and `sch:group` definitions support `is-a`. A concrete
 pattern may instantiate only an abstract pattern, and a concrete group only an
@@ -674,12 +677,14 @@ validation.
   source spans, no pseudo-phase selector, no visited count or preview, and no
   normal zero-active-set form; native and JSON reports retain the narrower
   details.
-- **Unused-definition query scope.** Structural checks, check identifiers, and
-  query compilation apply to abstract definitions that are never instantiated,
-  but their real phase/pattern variable position does not exist, so the
-  validation-only pass treats every mentioned name as visible. An undeclared
-  variable in a dead definition is therefore not diagnosed; a used definition
-  is compiled again in its real scope.
+- **Unused-definition validation scope.** Structural checks, extend
+  references, identifiers, message structure, and the listed expression
+  attributes apply to abstract definitions that are never instantiated, but
+  their `sch:let/@as` sequence types, abstract `sch:param/@value` fragments, and
+  dynamic `@flag`/`@role`/`@severity` AVTs are not validated until the
+  definition is used. Their real phase/pattern variable position also does not
+  exist, so the validation-only pass treats every mentioned name as visible;
+  an undeclared variable in a dead definition is therefore not diagnosed.
 - **Single diagnostics/properties sections.** The 2025 in-place composition
   model cannot merge two sections, so a schema section plus a library section,
   or two libraries with sections, is a specific compile error.

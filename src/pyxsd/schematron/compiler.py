@@ -5,10 +5,10 @@ Compilation consumes the immutable, resource-closed, abstract-expanded
 an immutable :class:`~pyxsd.schematron.ir.CompiledSchema`.  It performs every
 static check the native validator must not repeat: identifiers and references,
 namespace-prefix declarations, lexical variable visibility, query-binding and
-edition gates, structural and query checks on unused abstract definitions, and
-explicit rejection of what this processor does not implement: XQuery and
-XPath-only query bindings, unsupported XSLT declarations, and
-edition values other than the defined 2025 token.  XML IDs from definitions
+edition gates, structural checks and selected query attributes on unused
+abstract definitions, and explicit rejection of what this processor does not
+implement: XQuery and XPath-only query bindings, unsupported XSLT declarations,
+and edition values other than the defined 2025 token.  XML IDs from definitions
 that expansion removed still join the same registry as retained ones.
 
 Every query is compiled once through the internal
@@ -172,9 +172,12 @@ def compile_expanded(
     value, schema-parameter default, sequence type, check test and subject,
     message ``value-of``/``name`` path, XSLT 3.0 text value template, and
     dynamic ``flag``/``role``/``severity`` (including a pattern or group role)
-    attribute value template.  Queries in unused abstract definitions are
-    compiled by their validation-only pass and charged too.  A limit failure
-    raises :class:`~pyxsd.schematron.errors.SchematronLimitError`.
+    attribute value template.  The listed expression attributes in unused
+    abstract definitions are compiled by a validation-only pass and charged
+    too; their ``let/@as`` sequence types, abstract ``sch:param/@value``
+    fragments, and dynamic metadata attribute value templates are not compiled
+    until the definition is used.  A limit failure raises
+    :class:`~pyxsd.schematron.errors.SchematronLimitError`.
 
     ``counter`` is the compile-stage counter the preceding resolution and
     expansion stages already charged.  It observes the same ``limits`` value,
@@ -368,17 +371,23 @@ class _Compiler:
                 self._validate_rule(definition, dead=True, global_id=False)
 
     def _validate_dead_queries(self) -> None:
-        """Compile every query in the definitions expansion removed.
+        """Compile the listed expression attributes in removed definitions.
+
+        The pass compiles the listed expression attributes: pattern
+        ``documents``, rule ``context``/``subject``/``visit-each``, let
+        ``value``, check ``test``/``subject``, and message parts.  It does not
+        compile ``let/@as`` sequence types, an abstract ``param/@value``
+        fragment, or dynamic ``flag``/``role``/``severity`` attribute value
+        templates; a used definition is compiled in full by the regular pass,
+        which remains authoritative.
 
         The query scope of a definition that is never instantiated cannot be
         known exactly: its concrete position, and so its visible phase and
         pattern variables, do not exist.  Every declared variable name is
-        therefore visible for this validation-only pass.  That over-approves
-        visibility, so an undeclared ``$name`` in a dead definition is not
-        reported; syntax, prefixes, functions, sequence types, arity, and
-        message templates are still compiled with the normal errors.  A
-        definition that is used is compiled again in its real lexical scope by
-        the regular compilation pass, which remains authoritative.
+        therefore visible for this pass.  That over-approves visibility, so an
+        undeclared ``$name`` in a dead definition is not reported; the compiled
+        attributes still receive their normal syntax, prefix, function, and
+        operator errors.
         """
         if not self._dead_definitions:
             return
@@ -609,9 +618,10 @@ class _Compiler:
     def _validate_abstract_parameter(self, wrapper: SourceElement) -> None:
         """Record an abstract definition's parameter name for its queries.
 
-        The parameter is textual substitution, not a compiled variable, but an
-        uninstantiated definition still compiles its query attributes with the
-        declared name visible so ``$name`` is not reported as unbound.
+        The parameter is textual substitution, not a compiled variable.  The
+        validation-only pass does not compile this ``@value`` fragment, but the
+        expression attributes it does compile must still see the declared name,
+        so ``$name`` is not reported as unbound.
         """
         # Expansion's ``_declared_parameters`` already rejected a missing or
         # malformed name, so this records the interface it validated.
@@ -1499,7 +1509,8 @@ def _referenced_variable_names(definitions: tuple[SourceElement, ...]) -> set[st
     A dead definition has no instance position, so its real lexical scope
     cannot be known.  Treating every name it mentions as visible keeps the
     validation-only query pass from inventing a binding error while still
-    compiling syntax, prefixes, functions, types, and arity.
+    compiling syntax, prefixes, functions, operators, and arity of the
+    expression attributes it covers.
     """
     names: set[str] = set()
     stack = list(definitions)
