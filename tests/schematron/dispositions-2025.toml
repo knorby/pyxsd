@@ -50,7 +50,7 @@ status = "supported"
 capability = "Top-level xsl:* declarations hosted natively"
 standard = "ISO/IEC 19757-3:2025, 5.4.2"
 case = "_case_hosted_xsl"
-note = "Supported keys, functions, variables, parameters, decimal formats, accumulators, and declaration composition use the XSLT host; unsupported declarations fail with their occurrence."
+note = "The executed case uses a key, a stylesheet function, an xsl:include-composed function, a global variable, a supplied parameter, a defaulted parameter, a named decimal format, an accumulator, and an imported-schema declaration; unsupported declarations fail with their occurrence."
 
 [[features]]
 id = "library-source"

@@ -47,6 +47,7 @@ from pyxsd.xdm.nodes import XdmDocument
 NS = "http://purl.oclc.org/dsdl/schematron"
 SVRL = "http://purl.oclc.org/dsdl/svrl"
 XSLT = "http://www.w3.org/1999/XSL/Transform"
+XSD = "http://www.w3.org/2001/XMLSchema"
 REGISTRY = Path(__file__).with_name("dispositions-2025.toml")
 SVRL_GRAMMAR = Path(__file__).with_name("fixtures") / "svrl-2025.rnc"
 
@@ -223,19 +224,70 @@ def _case_binding_xslt3(tmp_path: Path) -> None:
 
 
 def _case_hosted_xsl(tmp_path: Path) -> None:
-    del tmp_path
-    report = _pipeline(
+    (tmp_path / "extra.xsl").write_text(
+        f'<xsl:stylesheet xmlns:xsl="{XSLT}" xmlns:hx2="urn:hx2" version="3.0">'
+        '<xsl:function name="hx2:triple"><xsl:param name="v"/>'
+        '<xsl:sequence select="$v * 3"/></xsl:function>'
+        "</xsl:stylesheet>",
+        encoding="utf-8",
+    )
+    (tmp_path / "schema.sch").write_text(
         _schema(
+            '<xsl:param name="factor" select="5"/>'
+            '<xsl:param name="defaulted" select="7"/>'
+            '<xsl:variable name="limit" select="2"/>'
+            '<xsl:function name="hx:twice"><xsl:param name="v"/>'
+            '<xsl:sequence select="$v * 2"/></xsl:function>'
+            '<xsl:include href="extra.xsl"/>'
             '<xsl:key name="by-id" match="item" use="@id"/>'
-            '<pattern id="p"><rule context="/root">'
-            '<assert id="a" test="key(&quot;by-id&quot;, &quot;b&quot;)/@id = &quot;b&quot;"/>'
-            "</rule></pattern>",
-            attrs=f'xmlns:xsl="{XSLT}" queryBinding="xslt2"',
-        ),
+            '<xsl:decimal-format name="hf:eu" decimal-separator="," '
+            'grouping-separator="."/>'
+            "<xsl:import-schema><xs:schema>"
+            '<xs:element name="amount" type="xs:decimal"/>'
+            "</xs:schema></xsl:import-schema>"
+            '<xsl:accumulator name="ha:count" as="xs:integer" initial-value="0">'
+            '<xsl:accumulator-rule match="item" select="$value + 1"/>'
+            "</xsl:accumulator>"
+            '<ns prefix="hx" uri="urn:hx"/>'
+            '<ns prefix="hf" uri="urn:hf"/>'
+            '<ns prefix="ha" uri="urn:ha"/>'
+            '<ns prefix="hx2" uri="urn:hx2"/>'
+            '<pattern id="p">'
+            '<rule context="/root">'
+            '<assert id="key" test="key(&quot;by-id&quot;, &quot;b&quot;)/@id = &quot;b&quot;"/>'
+            '<assert id="function" test="hx:twice(2) = 4"/>'
+            '<assert id="composed" test="hx2:triple(2) = 6"/>'
+            '<assert id="global" test="$limit = 2"/>'
+            '<assert id="parameter" test="$factor = 9"/>'
+            '<assert id="defaulted" test="$defaulted = 7"/>'
+            '<assert id="decimal" '
+            'test="format-number(1234.5, &quot;#.##0,0&quot;, &quot;hf:eu&quot;) = '
+            '&quot;1.234,5&quot;"/>'
+            '<assert id="schema" test="empty(.//schema-element(amount))"/>'
+            "</rule>"
+            '<rule context="item">'
+            '<assert id="accumulator" '
+            'test="accumulator-before(&quot;ha:count&quot;) = '
+            'count(preceding-sibling::item) + 1"/>'
+            "</rule>"
+            "</pattern>",
+            attrs=(
+                f'xmlns:xsl="{XSLT}" xmlns:xs="{XSD}" xmlns:hx="urn:hx" '
+                'xmlns:hf="urn:hf" xmlns:ha="urn:ha" xmlns:hx2="urn:hx2" '
+                'queryBinding="xslt3"'
+            ),
+        ).decode(),
+        encoding="utf-8",
+    )
+
+    report = _pipeline(
+        tmp_path / "schema.sch",
         b'<root><item id="a"/><item id="b"/></root>',
+        stylesheet_parameters={"factor": 9},
     )
 
     assert report.is_valid is True
+    assert report.outcomes == ()
 
 
 def _case_library_source(tmp_path: Path) -> None:
