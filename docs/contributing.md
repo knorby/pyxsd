@@ -95,7 +95,9 @@ contract and baseline notes are in `tests/xsts/README.md`); the
 `PYXSD_XSTS_TIMEOUT` environment variable raises the per-case budget, which
 the slower CI runners need. Use `PYXSD_XSTS_TIMEOUT=180` locally to match CI
 when running the full suite on a loaded machine. The `xmlschema` oracle is
-enabled separately with `PYXSD_RUN_ORACLE=1`.
+enabled separately with `PYXSD_RUN_ORACLE=1`. The vendored SchXslt Schematron
+corpus runs with the `core` suite, because `scripts/test_suite.py` sets
+`PYXSD_RUN_SCHEMATRON=1` for it; a bare `pytest` run skips that one test.
 
 Coverage must meet the repository's 99% branch-coverage floor. Also inspect
 `uv run coverage report --show-missing` against the lines you changed: the

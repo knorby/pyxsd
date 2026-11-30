@@ -191,6 +191,30 @@ def test_main_enables_relaxng_only_when_selected(
 
 
 @pytest.mark.parametrize(
+    ("selection", "schematron_enabled"),
+    [
+        (["core"], True),
+        (["relaxng"], False),
+        (["all"], True),
+        (["--ci-group", "core"], True),
+        (["--ci-group", "data"], False),
+    ],
+)
+def test_main_enables_schematron_only_when_core_is_selected(
+    monkeypatch: pytest.MonkeyPatch, selection: list[str], schematron_enabled: bool
+) -> None:
+    monkeypatch.delenv("PYXSD_RUN_SCHEMATRON", raising=False)
+    calls = _record_subprocess(monkeypatch)
+
+    assert main(selection) == 0
+
+    _command, environment = calls[0]
+    assert ("PYXSD_RUN_SCHEMATRON" in environment) is schematron_enabled
+    if schematron_enabled:
+        assert environment["PYXSD_RUN_SCHEMATRON"] == "1"
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         [],

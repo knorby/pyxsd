@@ -2,9 +2,9 @@
 
 The synthetic tests in this module always run.  They pin the catalog,
 disposition, and verdict semantics without needing the vendored corpus.  The
-full corpus executes only when ``PYXSD_RUN_SCHEMATRON=1`` is set; a missing
-corpus skips that execution with a clear reason, while a present but malformed
-corpus fails.
+full corpus executes only when ``PYXSD_RUN_SCHEMATRON=1`` is set, which the
+``core`` suite runner does; a missing corpus skips that execution with a clear
+reason, while a present but malformed corpus fails.
 """
 
 from __future__ import annotations
