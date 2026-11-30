@@ -919,7 +919,7 @@ def test_include_splices_the_referenced_element_in_place(tmp_path: Path) -> None
     assert included.origin is not None
     assert included.origin.source == str(included_path.resolve())
     assert included.base_uri == (included_path.parent / "nested").resolve().as_uri() + "/"
-    assert included.language == "en"
+    assert included.language is None
 
     assert len(resolved.resources) == 2
     assert resolved.resources[0] is schema.resources[0]
@@ -931,7 +931,7 @@ def test_include_splices_the_referenced_element_in_place(tmp_path: Path) -> None
 
     rule = included.children[0]
     assert rule.base_uri == included.base_uri
-    assert rule.language == "en"
+    assert rule.language is None
 
     # Resolution rebuilds wrappers only: the admitted XDM and source wrapper
     # still contain the original include element.
@@ -964,7 +964,9 @@ def test_nested_include_resolves_against_its_containing_resource_and_xml_base(
     assert _identifier(pattern) == "one"
     assert pattern.origin is not None and pattern.origin.source == str(one_path.resolve())
     assert pattern.base_uri == (one_path.parent / "deep").resolve().as_uri() + "/"
-    assert pattern.language == "en"
+    # A fragment include keeps its own source language; the inclusion point's
+    # xml:lang="en" does not apply.
+    assert pattern.language is None
 
     rule = pattern.children[0]
     assert rule.base_uri == pattern.base_uri
@@ -973,7 +975,7 @@ def test_nested_include_resolves_against_its_containing_resource_and_xml_base(
     assert nested.origin is not None and nested.origin.source == str(two_path.resolve())
     assert nested.origin.path == (PathStep(clark(SCHEMATRON_NS, "assert"), 1),)
     assert nested.element.attribute("test").string_value == "@ok"
-    assert nested.language == "en"
+    assert nested.language is None
     assert tuple(document.source_name for document in resolved.resources) == (
         str(root_path.resolve()),
         str(one_path.resolve()),
@@ -981,12 +983,22 @@ def test_nested_include_resolves_against_its_containing_resource_and_xml_base(
     )
 
 
-def test_include_language_fixup_inherits_the_inclusion_point(tmp_path: Path) -> None:
+def test_fragment_include_language_comes_from_the_included_source(
+    tmp_path: Path,
+) -> None:
     _write_xml(
         tmp_path / "plain.sch",
         _pattern(
             "plain",
             '<s:rule context="a"><s:assert test="@a">a</s:assert></s:rule>',
+        ),
+    )
+    _write_xml(
+        tmp_path / "inherited.sch",
+        _schema(
+            '<s:pattern id="inherited"><s:rule context="a">'
+            '<s:assert test="@a">a</s:assert></s:rule></s:pattern>',
+            attrs=' xml:lang="fr"',
         ),
     )
     _write_xml(
@@ -1009,6 +1021,7 @@ def test_include_language_fixup_inherits_the_inclusion_point(tmp_path: Path) -> 
         tmp_path / "root.sch",
         _schema(
             '<s:include href="plain.sch"/>'
+            '<s:include href="inherited.sch#inherited"/>'
             '<s:include href="explicit.sch"/>'
             '<s:include href="empty.sch"/>',
             attrs=' xml:lang="en"',
@@ -1017,12 +1030,20 @@ def test_include_language_fixup_inherits_the_inclusion_point(tmp_path: Path) -> 
 
     resolved = resolve_resources(load_schema_source(root_path))
 
-    plain, explicit, empty = resolved.root.children
-    assert plain.language == "en"
-    assert plain.children[0].language == "en"
-    assert plain.children[0].children[0].language == "en"
+    plain, inherited, explicit, empty = resolved.root.children
+    # No language in the source: the inclusion point's xml:lang="en" is not
+    # inherited (XInclude computes each included element's language from its
+    # own source ancestors).
+    assert plain.language is None
+    assert plain.children[0].language is None
+    assert plain.children[0].children[0].language is None
+    # Inherited from the included element's source ancestor.
+    assert inherited.language == "fr"
+    assert inherited.children[0].language == "fr"
+    # Its own declaration wins.
     assert explicit.language == "it"
     assert explicit.children[0].language == "it"
+    # An explicit empty value is a reset, not a fallback.
     assert empty.language is None
     assert empty.children[0].language is None
     assert empty.children[0].children[0].language is None

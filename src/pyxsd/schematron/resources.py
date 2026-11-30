@@ -348,7 +348,6 @@ class _ClosureResolver:
                 expanded.extend(
                     self._expand_include(
                         child,
-                        context_language=context_language,
                         definition_parent=definition_parent,
                     )
                 )
@@ -376,7 +375,6 @@ class _ClosureResolver:
         self,
         wrapper: SourceElement,
         *,
-        context_language: str | None,
         definition_parent: str | None,
     ) -> tuple[SourceElement, ...]:
         href = _required_href(wrapper, "include")
@@ -417,7 +415,7 @@ class _ClosureResolver:
             return (
                 self._reframe(
                     target,
-                    inherited_language=context_language,
+                    inherited_language=target.language,
                     charge=True,
                 ),
             )

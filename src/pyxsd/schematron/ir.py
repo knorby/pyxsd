@@ -188,10 +188,12 @@ class SourceElement:
 
     Include resolution keeps ``base_uri`` from the resource that supplied the
     element, so references written inside it still resolve against their own
-    document.  It recomputes ``language`` from the splice point: a wrapper
-    spliced with no explicit ``xml:lang`` inherits the language of the
-    element that now contains it, while an explicit value (including an empty
-    reset) wins.  ``origin`` always names the original occurrence.
+    document.  A contents-only splice gives an imported declaration's children
+    that declaration's language.  A fragment include keeps the included
+    element's effective source language, including one inherited from its
+    source ancestors, rather than the inclusion point's; an explicit value
+    (including an empty reset) always wins.  ``origin`` always names the
+    original occurrence.
 
     ``attribute_overrides`` carries effective attribute values that later
     stages produce without rewriting the XDM element, such as a substituted
