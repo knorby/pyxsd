@@ -246,15 +246,19 @@ to Schematron validation without re-reading its source. Use
 `sch:include` splices a referenced element at its position. A rule-level
 internal `sch:extends/@rule` splices an abstract rule into the extending rule;
 a top-level external `sch:extends/@href` imports a schema or library's
-declarations. A library may include and extend other libraries; a schema may
-extend a schema or a library, while a library may extend only a library. The
-whole closure is admitted under the compile resource policy, each resource is
-read once by canonical identity, cycles fail, and the referenced declaration's
-language and base URI follow the declaration it came from. A whole library or
-the target of a top-level external `extends` supplies declarations; its own
-`sch:title` and `sch:p` are prose about that resource and are not spliced into
-the importing schema root, so an imported library can never replace or supply
-the schema's identity. A fragment `sch:include` keeps the included element's
+declarations. The `include` target must be an element that may stand at the
+inclusion point, so including a whole `sch:schema` is a compile error (a whole
+schema cannot be included; include a fragment instead): use the top-level
+external `extends` for a whole schema. A library may include and extend other
+libraries; a schema may extend a schema or a library, while a library may
+extend only a library. The whole closure is admitted under the compile
+resource policy, each resource is read once by canonical identity, cycles
+fail, and the referenced declaration's language and base URI follow the
+declaration it came from. A whole library or the target of a top-level
+external `extends` supplies declarations; its own `sch:title` and `sch:p` are
+prose about that resource and are not spliced into the importing schema root,
+so an imported library can never replace or supply the schema's identity. A
+fragment `sch:include` keeps the included element's
 effective source language, including one inherited from its source ancestors;
 the inclusion point's `xml:lang` does not apply, and an explicit `xml:lang=""`
 stays a reset.
@@ -313,8 +317,12 @@ container's metadata. Abstract definitions declare `sch:param` replacements:
 
 Substitution is lexical in query attributes only: pattern/group `documents`,
 rule `context`, `subject`, and `visit-each`, assert/report `test` and
-`subject`, let `value`, `value-of/@select`, and `name/@path`. Text content is
-never rewritten, whole parameter names match, and a replacement value is not
+`subject`, let `value`, `value-of/@select`, and `name/@path`. An abstract body
+refers to a parameter there as `$name`, and each `sch:param/@value` is an XPath
+expression spliced in verbatim, so `'ok'` is the string `ok` while a bare `ok`
+is a path to a child element. Text content is never rewritten, so a `$name`
+written as plain message text stays literal and `<value-of select="$name"/>`
+shows the value. Whole parameter names match, and a replacement value is not
 scanned again.
 
 ## Schema parameters, typed variables, and messages
@@ -593,6 +601,15 @@ function, an `xsl:include`-composed function, a global variable, a supplied
 parameter, a defaulted parameter, a named decimal format, an accumulator, and
 an imported-schema declaration.
 
+The two languages bind prefixes separately. An XSLT declaration resolves its
+QName prefixes through the XML namespace declarations in scope at that
+declaration, as in a stylesheet, while `sch:ns` binds prefixes for Schematron
+queries only. A prefix that an `xsl:function` or `xsl:key` name shares with a
+query therefore needs both an `xmlns` declaration and a `sch:ns` entry for the
+same URI: without the `xmlns` declaration the declaration fails `XTSE0280`
+(a match pattern fails `XPST0081`), and without the `sch:ns` entry the query
+fails `XPST0081`. Each is a `SchematronCompileError` at compile time.
+
 ## Resources
 
 Resource access is explicit and separate at each stage:
@@ -668,6 +685,11 @@ validation.
 - **No embedded, CLI, or MCP claim.** Embedded Schematron in XSD `appinfo` or
   RELAX NG annotations, CLI commands, and MCP tools are outside this
   standalone API.
+- **No large real-world schema result.** No production rule set of the size of
+  EN 16931 (XRechnung) or a large vocabulary's Schematron has been run through
+  the processor. The support matrix, the pinned SchXslt cases, and the unit
+  suites are the evidence; compile time, validation time, and memory for a
+  schema with thousands of rules are unmeasured.
 - **Abstract identifier scope.** Pattern-local abstract rule identifiers are a
   project lexical scope that may shadow container definitions; concrete rule
   and pattern identifiers join the global XML-ID registry. See the composition
