@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
 
-from pydantic import JsonValue
+from pydantic import JsonValue, model_validator
 
 from .captures import CaptureFile, InputCapture
 from .contracts import ArtifactRef, FileRef, Nonempty, SchemaRef, WireModel
@@ -19,7 +19,14 @@ from .execution import TrustedLocalExecution
 from .inputs import SessionInputs
 from .output_store import OutputRef, OutputStore
 from .safe_io import SafeDirectory
-from .transforms import PipelineTransformSpec, TransformSpec, normalize_transform, resolve_sources
+from .transforms import (
+    PipelineTransformSpec,
+    TransformSpec,
+    TrustedTransformSpec,
+    XsltTransformSpec,
+    normalize_transform,
+    resolve_sources,
+)
 from .worker_protocol import Operation, ParseOperation, StructuralDiffOperation
 from .workers import WorkerPool, capture_to_wire
 
@@ -38,10 +45,25 @@ def _artifact(reference: OutputRef) -> ArtifactRef:
 
 class PreviewTransformRequest(WireModel):
     workspace_id: Nonempty
-    document: FileRef
-    source_schema: SchemaRef
+    document: FileRef | None = None
+    source_schema: SchemaRef | None = None
     target_schema: SchemaRef | None = None
     transform: TransformSpec
+
+    @model_validator(mode="after")
+    def require_trusted_inputs(self) -> "PreviewTransformRequest":
+        if not isinstance(self.transform, XsltTransformSpec) and (
+            self.document is None or self.source_schema is None
+        ):
+            raise ValueError("Python and pipeline transforms require document and source_schema")
+        return self
+
+    @property
+    def effective_target_schema(self) -> SchemaRef | None:
+        """Return the target validator; only trusted transforms default to the source."""
+        if isinstance(self.transform, XsltTransformSpec):
+            return self.target_schema
+        return self.target_schema or self.source_schema
 
 
 class PreviewCheckpoint(WireModel):
@@ -74,7 +96,7 @@ class PreviewOperation(Operation):
     document: FileRef
     source_schema: SchemaRef
     target_schema: SchemaRef
-    transform: TransformSpec
+    transform: TrustedTransformSpec
     sources: dict[str, str]
 
 
@@ -97,8 +119,13 @@ class PreviewService:
         self.execution = TrustedLocalExecution(self.staging, self.limits)
 
     async def preview(self, workspace_id: str, request: PreviewTransformRequest) -> PreviewRecord:
+        if isinstance(request.transform, XsltTransformSpec):
+            raise ToolError("execution_unavailable", "XSLT preview execution is not available")
         if self.backend != "trusted-local":
             raise ToolError("execution_unavailable", "No supported execution backend configured")
+        document, source_schema = request.document, request.source_schema
+        target_schema = request.effective_target_schema
+        assert document is not None and source_schema is not None and target_schema is not None
         spec = normalize_transform(request.transform, self.limits)
         sources = (
             resolve_sources(spec, self.registry, self.limits)
@@ -118,9 +145,9 @@ class PreviewService:
             operation = PreviewOperation(
                 request_id=secrets.token_hex(16),
                 capture=capture_to_wire(capture),
-                document=request.document,
-                source_schema=request.source_schema,
-                target_schema=request.target_schema or request.source_schema,
+                document=document,
+                source_schema=source_schema,
+                target_schema=target_schema,
                 transform=spec,
                 sources=sources,
             )

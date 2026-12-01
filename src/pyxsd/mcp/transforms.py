@@ -2,13 +2,16 @@
 
 import ast
 import json
-from typing import Annotated, Literal
+from typing import Annotated, Literal, overload
 
-from pydantic import Field, JsonValue, TypeAdapter, model_validator
+from pydantic import Field, JsonValue, TypeAdapter, field_validator, model_validator
+from pyxsd.xslt.errors import XsltSerializationError
+from pyxsd.xslt.serialization import SerializationParameters, Serializer
 
 from .config import Limits
-from .contracts import WireModel
+from .contracts import FileRef, WireModel
 from .errors import ToolError
+from .safe_io import validate_paths
 
 TransformName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
@@ -37,8 +40,48 @@ class PipelineTransformSpec(WireModel):
         return self
 
 
-TransformSpec = Annotated[PythonTransformSpec | PipelineTransformSpec, Field(discriminator="kind")]
-_SPEC: TypeAdapter[PythonTransformSpec | PipelineTransformSpec] = TypeAdapter(TransformSpec)
+class XsltTransformSpec(WireModel):
+    """Declare a stylesheet, captured resources, and optional invocation overrides."""
+
+    kind: Literal["xslt"] = "xslt"
+    stylesheet: FileRef
+    resources: tuple[FileRef, ...] = ()
+    parameters: dict[str, str] = Field(default_factory=dict)
+    static_parameters: dict[str, str] = Field(default_factory=dict)
+    initial_template: str | None = None
+    initial_mode: str | None = None
+    output_uri: str | None = None
+    method: Literal["xml", "xhtml", "html", "text", "json", "adaptive"] | None = None
+    encoding: str | None = None
+    indent: bool | None = None
+    omit_xml_declaration: bool | None = None
+
+    @field_validator("encoding")
+    @classmethod
+    def validate_encoding(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                Serializer.encode("", SerializationParameters(encoding=value))
+            except (XsltSerializationError, LookupError) as exc:
+                raise ValueError("Unsupported XSLT serialization encoding") from exc
+        return value
+
+    @model_validator(mode="after")
+    def unique_paths(self) -> "XsltTransformSpec":
+        try:
+            validate_paths([self.stylesheet.path, *(ref.path for ref in self.resources)])
+        except ToolError as exc:
+            raise ValueError(exc.fault.message) from exc
+        return self
+
+
+TrustedTransformSpec = Annotated[
+    PythonTransformSpec | PipelineTransformSpec, Field(discriminator="kind")
+]
+TransformSpec = Annotated[
+    PythonTransformSpec | PipelineTransformSpec | XsltTransformSpec, Field(discriminator="kind")
+]
+_SPEC: TypeAdapter[TransformSpec] = TypeAdapter(TransformSpec)
 
 
 def _source_budget(sources: list[str], limits: Limits) -> None:
@@ -51,15 +94,23 @@ def _source_budget(sources: list[str], limits: Limits) -> None:
         raise ToolError("invalid_transform", "Transform source exceeds its UTF-8 byte budget")
 
 
-def normalize_transform(
-    value: object, limits: Limits
-) -> PythonTransformSpec | PipelineTransformSpec:
+@overload
+def normalize_transform(value: TrustedTransformSpec, limits: Limits) -> TrustedTransformSpec: ...
+
+
+@overload
+def normalize_transform(value: object, limits: Limits) -> TransformSpec: ...
+
+
+def normalize_transform(value: object, limits: Limits) -> TransformSpec:
     """Validate one data-only recipe under hard and operator-configured limits."""
     try:
-        if isinstance(value, (PythonTransformSpec, PipelineTransformSpec)):
+        if isinstance(value, (PythonTransformSpec, PipelineTransformSpec, XsltTransformSpec)):
             value = value.model_dump(mode="json")
         encoded = json.dumps(value, allow_nan=False)
         spec = _SPEC.validate_json(encoded)
+        if isinstance(spec, XsltTransformSpec):
+            return spec
         sources = (
             [spec.source]
             if isinstance(spec, PythonTransformSpec)

@@ -7,10 +7,11 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from mcp import types
-from pydantic import ConfigDict, Field, JsonValue
+from pydantic import ConfigDict, Field, JsonValue, ValidatorFunctionWrapHandler, WrapValidator
 from pyxsd.data_conversion.contracts import _FIDELITY_NAMES, _FORMAT_NAMES
 
 from .. import __version__
+from .config import Limits
 from .contracts import (
     ArtifactRef,
     BatchValidationItem,
@@ -41,7 +42,7 @@ from .previews import PreviewTransformRequest
 from .responses import render_result
 from .services.models import InspectModelRequest, ValidateDataRequest
 from .services.records import ExportRecordsRequest, PreviewRecordsRequest
-from .transforms import TransformSpec
+from .transforms import TransformSpec, normalize_transform
 from .worker_protocol import FieldSourceSpec
 
 if TYPE_CHECKING:
@@ -50,6 +51,14 @@ if TYPE_CHECKING:
     from .server import Services
 
 _PAGE = Page()
+
+
+def _validate_transform_argument(
+    value: object, _handler: ValidatorFunctionWrapHandler
+) -> TransformSpec:
+    # The SDK validates decoded arguments as Python objects. Use JSON validation
+    # for the recipe so wire arrays satisfy strict tuple fields.
+    return normalize_transform(value, Limits())
 
 
 def _conversion_tools() -> dict[str, JsonValue]:
@@ -157,6 +166,12 @@ def capability_data(services: "Services") -> dict[str, JsonValue]:
             },
         },
         "schema_languages": _schema_languages(),
+        "xslt": {
+            "experimental": True,
+            "profiles": ["xslt-1.0", "xslt-2.0", "xslt-3.0"],
+            "execution_role": "clean",
+            "python_extensions": False,
+        },
     }
 
 
@@ -603,15 +618,15 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
 
         async def preview_transform(
             workspace_id: str,
-            document: FileRef,
-            source_schema: SchemaRef,
-            transform: TransformSpec,
+            transform: Annotated[TransformSpec, WrapValidator(_validate_transform_argument)],
+            document: FileRef | None = None,
+            source_schema: SchemaRef | None = None,
             target_schema: SchemaRef | None = None,
         ) -> types.CallToolResult:
-            """Preview a document transformed under a source schema (optionally retargeted).
+            """Preview a transform with optional target validation.
 
-            Runs a named pipeline of transforms and returns the projected
-            result, including the steps that were applied.
+            Python and pipeline recipes require a document and a source schema.
+            XSLT requests may omit either; XSLT preview execution is unavailable.
             """
             request = PreviewTransformRequest(
                 workspace_id=workspace_id,

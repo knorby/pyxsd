@@ -21,6 +21,48 @@ XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 </xs:complexType></xs:element></xs:schema>"""
 
 
+@pytest.mark.parametrize("backend", ["disabled", "trusted-local"])
+def test_xslt_capabilities_and_sourceless_preview_wire_schema(tmp_path, backend):
+    from tests.mcp.test_server import connected, structured
+
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"execution"}, execution_backend=backend) as (
+            client,
+            _services,
+        ):
+            caps = structured(await client.call_tool("pyxsd_capabilities", {}))["data"]
+            assert caps["execution_backend"] == backend
+            xslt = caps["xslt"]
+            assert xslt["experimental"] is True
+            assert xslt["profiles"] == ["xslt-1.0", "xslt-2.0", "xslt-3.0"]
+            assert xslt["execution_role"] == "clean"
+            assert xslt["python_extensions"] is False
+            tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+            preview = tools["pyxsd_preview_transform"]
+            assert set(preview["required"]) == {"workspace_id", "transform"}
+            assert set(preview["properties"]["transform"]["discriminator"]["mapping"]) == {
+                "python",
+                "pipeline",
+                "xslt",
+            }
+            reply = await client.call_tool(
+                "pyxsd_preview_transform",
+                {
+                    "workspace_id": "workspace",
+                    "transform": {
+                        "kind": "xslt",
+                        "stylesheet": {"path": "main.xsl"},
+                        "resources": [{"path": "lib/dependency.xsl"}],
+                        "initial_template": "start",
+                    },
+                },
+            )
+            assert reply.is_error is True
+            assert structured(reply)["data"]["fault"]["code"] == "execution_unavailable"
+
+    anyio.run(scenario)
+
+
 def test_inspect_and_validate_exact_projected_contract(tmp_path):
     from pyxsd.mcp.services.models import InspectModelRequest, ModelService, ValidateDataRequest
 
