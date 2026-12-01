@@ -18,7 +18,7 @@ def main(argv: Sequence[str]) -> int:
     """Run a stylesheet and write its principal result as bytes.
 
     An omitted source leaves the processor's source absent. Explicit ``-``
-    reads XML from redirected stdin. Return 0 on success or help, 2 for
+    reads XML from stdin until EOF. Return 0 on success or help, 2 for
     argument errors, and 3 for transformation or I/O errors.
     """
     parser = argparse.ArgumentParser(prog="pyxsd xslt", description="Run an XSLT stylesheet.")
@@ -35,8 +35,6 @@ def main(argv: Sequence[str]) -> int:
         if args.input is None:
             result = stylesheet.transform()
         elif args.input == "-":
-            if sys.stdin.isatty():
-                raise PyXSDError("supply XML through stdin when INPUT is -")
             result = stylesheet.transform(sys.stdin.buffer.read())
         else:
             result = stylesheet.transform(Path(args.input))

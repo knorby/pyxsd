@@ -116,11 +116,14 @@ def test_explicit_dash_reads_piped_xml_bytes(tmp_path: Path) -> None:
     assert result.stderr == b""
 
 
-def test_explicit_dash_requires_piped_input(tmp_path: Path) -> None:
+def test_explicit_dash_reads_xml_from_terminal(tmp_path: Path) -> None:
     pty = pytest.importorskip("pty")
     stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
     master_fd, slave_fd = pty.openpty()
     with os.fdopen(master_fd, "rb"), os.fdopen(slave_fd, "rb") as stdin:
+        assert stdin.isatty()
+        # Submit one line of XML, then send Ctrl-D on the empty line.
+        os.write(master_fd, b"<doc>typed</doc>\n\x04")
         result = subprocess.run(
             [*_COMMAND, "xslt", stylesheet, "-"],
             stdin=stdin,
@@ -129,7 +132,9 @@ def test_explicit_dash_requires_piped_input(tmp_path: Path) -> None:
             timeout=30,
         )
 
-    _assert_error(result, 3, b"stdin")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"typed"
+    assert result.stderr == b""
 
 
 def test_missing_stylesheet_argument_is_usage_error(tmp_path: Path) -> None:
