@@ -13,6 +13,8 @@ from typing import BinaryIO, Literal, NoReturn, cast
 from urllib.parse import quote, urljoin
 from xml.etree import ElementTree as ET
 
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 from elementpath.exceptions import ElementPathError
 
 from pydantic import JsonValue
@@ -118,6 +120,7 @@ _RELAXNG_COMPONENT_KINDS = frozenset(
     {"grammar", "define", "pattern", "name-class", "datatype", "route", "resource"}
 )
 _XSLT_CAPTURE_ORIGIN = "https://capture.invalid/"
+_MALFORMED_CANDIDATE = "Candidate is not well-formed XML"
 
 
 def _xslt_uri(path: str) -> str:
@@ -283,15 +286,22 @@ def _xslt_target(
 
 
 def _xslt_candidate_xml(
-    principal: XsltSerializedResult, policy: InputResourcePolicy
-) -> tuple[bool | None, ET.Element | None]:
+    principal: XsltSerializedResult,
+) -> tuple[bool | None, ET.Element | None, str | None]:
     if principal.serialization.method not in {"xml", "xhtml"}:
-        return None, None
+        return None, None, "Candidate serialization is not XML"
     try:
-        data = ResourceData("candidate.xml", base64.b64decode(principal.data))
-        return True, policy.parse(data, NamespaceContext(), serialized_text=principal.text)
+        # Inspect the serialized markup, which can differ from the raw XDM
+        # tree. A DOCTYPE identifier is inert here: never load external
+        # subsets or expand entities. Only the native output budget applies.
+        root = DefusedET.fromstring(
+            principal.text, forbid_dtd=False, forbid_entities=True, forbid_external=True
+        )
+        return True, root, None
+    except DefusedXmlException:
+        return None, None, "Candidate XML cannot be inspected safely"
     except ET.ParseError:
-        return False, None
+        return False, None, _MALFORMED_CANDIDATE
 
 
 def _execute_xslt(
@@ -329,18 +339,14 @@ def _execute_xslt(
             else _xslt_target(result, operation, operation.target_schema, cache, version)
         )
         principal = _xslt_serialized(result.principal_entry)
-        well_formed, candidate_root = _xslt_candidate_xml(
-            principal, InputResourcePolicy(capture, cache.limits)
-        )
+        well_formed, candidate_root, reason = _xslt_candidate_xml(principal)
         report: dict[str, JsonValue] = {"source": source_report, "target": target_report}
-        malformed = "Candidate is not well-formed XML"
         if well_formed is False:
-            report["fault"] = ToolFault(code="invalid_xml", message=malformed).model_dump(
-                mode="json"
-            )
+            report["fault"] = ToolFault(
+                code="invalid_xml", message=_MALFORMED_CANDIDATE
+            ).model_dump(mode="json")
         structural: dict[str, JsonValue] | None = None
         if source_root is not None:
-            reason = "Candidate serialization is not XML" if well_formed is None else malformed
             structural = (
                 {"available": False, "reason": reason}
                 if candidate_root is None

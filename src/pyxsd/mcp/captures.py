@@ -154,10 +154,7 @@ class InputResourcePolicy:
             self._schema_bytes += item.size
         return ResourceData(f"/workspace/{path}", captured.content)
 
-    def parse(
-        self, data: ResourceData, context: NamespaceContext, *, serialized_text: str | None = None
-    ) -> ET.Element:
-        """Parse admitted XML; native serializer text can bypass Expat's codec limits."""
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
         if (
             self.limits.xml_file_bytes is not None
             and len(data.content) > self.limits.xml_file_bytes
@@ -167,11 +164,7 @@ class InputResourcePolicy:
         stack: list[dict[str, str]] = [{}]
         count = 0
         try:
-            with (
-                io.BytesIO(data.content)
-                if serialized_text is None
-                else io.StringIO(serialized_text)
-            ) as source:
+            with io.BytesIO(data.content) as source:
                 events = DefusedET.iterparse(
                     source,
                     events=("start", "end", "start-ns", "end-ns"),

@@ -679,3 +679,119 @@ def test_xslt_target_acquisition_failure_is_a_redacted_fault(preview, schema, co
     assert result["fault"]["code"] == code
     assert result["fault"]["message"] == "XSLT target schema rejected"
     assert "secret.xsd" not in str(result) and "not-closed" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "method,source,markup,schema,format,root,media",
+    [
+        ("xml", "<root>3</root>", "<root>17</root>", XSD, "xsd", "root", "application/xml"),
+        (
+            "xhtml",
+            '<html xmlns="http://www.w3.org/1999/xhtml">before</html>',
+            '<html xmlns="http://www.w3.org/1999/xhtml">after</html>',
+            '<element xmlns="http://relaxng.org/ns/structure/1.0"'
+            ' name="html" ns="http://www.w3.org/1999/xhtml"><text/></element>',
+            "relax-ng",
+            "html",
+            "application/xhtml+xml",
+        ),
+    ],
+)
+def test_xslt_doctype_system_candidates_are_retained(
+    preview, method, source, markup, schema, format, root, media
+):
+    files = {
+        "main.xsl": sheet(
+            f'<xsl:output method="{method}" omit-xml-declaration="yes" indent="no"'
+            ' doctype-system="about:legacy-compat"/>'
+            f'<xsl:template match="/">{markup}</xsl:template>'
+        ),
+        "in.xml": source,
+        "schema.xml": schema,
+    }
+    err, result = preview(
+        files,
+        document={"path": "in.xml"},
+        target_schema={"format": format, "source": {"path": "schema.xml"}},
+    )
+    assert not err, result
+    assert result["well_formed"] is True and result["valid"] is True
+    expected = f'<!DOCTYPE {root} SYSTEM "about:legacy-compat">{markup}'.encode()
+    assert (
+        artifact(result, "candidate", f"candidate.{method}", media, "preview-candidate") == expected
+    )
+    report = json.loads(
+        artifact(result, "report", "report.json", "application/json", "preview-report")
+    )
+    assert "fault" not in report
+    assert report["target"]["counts"]["error"] == 0
+    assert b"+" + expected in artifact(
+        result, "diff", "candidate.diff", "text/x-diff", "preview-diff"
+    )
+    diff = json.loads(Path(result["structural_diff"]["path"]).read_bytes())
+    assert diff["available"] and [change["kind"] for change in diff["changes"]] == ["changed"]
+
+
+@pytest.mark.parametrize(
+    "input_budget",
+    [{"xml_file_bytes": 1024}, {"xml_depth": 8}, {"xml_elements": 20}],
+    ids=["bytes", "depth", "elements"],
+)
+def test_xslt_candidate_is_not_subject_to_input_xml_budgets(preview, input_budget):
+    style = sheet(
+        '<xsl:output omit-xml-declaration="yes"/>'
+        '<xsl:template match="/"><root><xsl:for-each select="1 to 16">'
+        '<xsl:call-template name="nest"><xsl:with-param name="n" select="12"/></xsl:call-template>'
+        "</xsl:for-each></root></xsl:template>"
+        '<xsl:template name="nest"><xsl:param name="n"/><child><xsl:choose>'
+        '<xsl:when test="$n gt 1"><xsl:call-template name="nest">'
+        '<xsl:with-param name="n" select="$n - 1"/></xsl:call-template></xsl:when>'
+        "<xsl:otherwise><xsl:value-of select=\"string-join((1 to 100) ! 'a', '')\"/>"
+        "</xsl:otherwise></xsl:choose></child></xsl:template>"
+    )
+    expected = b"<root>" + (b"<child>" * 12 + b"a" * 100 + b"</child>" * 12) * 16 + b"</root>"
+    limits = Limits(enforced=True, output_bytes=128 * 1024, **input_budget)
+    err, result = preview(
+        {"main.xsl": style, "in.xml": "<root/>"},
+        document={"path": "in.xml"},
+        limits=limits,
+    )
+    assert not err, result
+    assert result["well_formed"] is True and result["valid"] is None
+    assert (
+        artifact(result, "candidate", "candidate.xml", "application/xml", "preview-candidate")
+        == expected
+    )
+    report = json.loads(
+        artifact(result, "report", "report.json", "application/json", "preview-report")
+    )
+    assert report == {"source": None, "target": None}
+    diff = artifact(result, "diff", "candidate.diff", "text/x-diff", "preview-diff")
+    assert b"-<root/>" in diff and b"+" + expected in diff
+    structural = json.loads(Path(result["structural_diff"]["path"]).read_bytes())
+    assert structural["available"] and structural["total"] == 16 * 12
+
+
+@pytest.mark.parametrize("declaration", ['"never expand"', 'SYSTEM "file:///no-preview-read"'])
+def test_xslt_candidate_with_entities_is_retained_without_inspection(preview, declaration):
+    candidate = f"<!DOCTYPE root [<!ENTITY entity {declaration}>]><root>&entity;</root>"
+    escaped = candidate.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    err, result = preview(
+        {
+            "main.xsl": sheet(
+                '<xsl:output omit-xml-declaration="yes"/>'
+                '<xsl:template match="/"><xsl:text disable-output-escaping="yes">'
+                f"{escaped}</xsl:text></xsl:template>"
+            ),
+            "in.xml": "<root/>",
+        },
+        document={"path": "in.xml"},
+    )
+    assert not err, result
+    assert result["well_formed"] is None and result["valid"] is None
+    assert candidate_bytes(result) == candidate.encode()
+    assert b"+" + candidate.encode() in Path(result["diff"]["path"]).read_bytes()
+    report = json.loads(Path(result["report"]["path"]).read_bytes())
+    assert report == {"source": None, "target": None}
+    structural = json.loads(Path(result["structural_diff"]["path"]).read_bytes())
+    assert structural == {"available": False, "reason": "Candidate XML cannot be inspected safely"}
