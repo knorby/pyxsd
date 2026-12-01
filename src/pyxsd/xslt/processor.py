@@ -1107,7 +1107,12 @@ class CompiledStylesheet:
             validation_type=validation_type,
             budget=budget,
         )
-        return _Invocation(self, options, budget=budget).run()
+        invocation = _Invocation(self, options, budget=budget)
+        try:
+            return invocation.run()
+        except XsltError as error:
+            error.attach_messages(invocation.messages, invocation.warnings)
+            raise
 
     def as_transform(
         self,
