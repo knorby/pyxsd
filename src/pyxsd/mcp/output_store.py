@@ -137,11 +137,15 @@ class OutputStore:
         media_type: str,
         kind: str,
         metadata: dict[str, JsonValue] | None = None,
+        limit: int | None = None,
     ) -> OutputRef:
         encoded = self._arguments(name, media_type, kind, metadata, self.limits.result_bytes)
         if not isinstance(content, bytes):
             raise ToolError("invalid_argument", "Output content must be bytes")
-        if self.limits.output_bytes is not None and len(content) > self.limits.output_bytes:
+        maximum = self.limits.output_bytes if limit is None else limit
+        # Native result bytes use output_bytes; derived sidecars can pass a
+        # separate response-sized bound without weakening that native cap.
+        if maximum is not None and len(content) > maximum:
             raise ToolError("quota_exceeded", "Output byte limit exceeded")
         async with self._lock:
             self._ensure_open()

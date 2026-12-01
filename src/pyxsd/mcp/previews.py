@@ -100,11 +100,13 @@ class PreviewRecord(WireModel):
 
 
 class XsltSecondaryArtifact(WireModel):
+    uri: Nonempty
     artifact: ArtifactRef
     serialization: XsltSerialization
 
 
 class XsltPreviewDetails(WireModel):
+    principal_uri: str | None
     initial_template: str | None
     initial_mode: str | None
     serialization: XsltSerialization
@@ -133,6 +135,25 @@ _XSLT_MEDIA = {
     "text": ("txt", "text/plain"),
     "adaptive": ("txt", "text/plain"),
 }
+
+_DIFF_TRUNCATED = b"\n[preview diff truncated]\n"
+
+
+def _artifact_name(stem: str, serialization: XsltSerialization) -> str:
+    extension, _ = _XSLT_MEDIA[serialization.method]
+    return f"{stem}.{extension}"
+
+
+def _secondary_name(index: int, serialization: XsltSerialization) -> str:
+    return _artifact_name(f"secondary-{index}", serialization)
+
+
+def _truncate_diff(content: bytes, limit: int | None) -> bytes:
+    if limit is None or len(content) <= limit:
+        return content
+    if limit <= len(_DIFF_TRUNCATED):
+        return _DIFF_TRUNCATED[:limit]
+    return content[: limit - len(_DIFF_TRUNCATED)] + _DIFF_TRUNCATED
 
 
 class PreviewOperation(Operation):
@@ -276,14 +297,21 @@ class PreviewService:
         diff_ref = structural_ref = None
         content = base64.b64decode(result.principal.data)
         if original is not None:
-            diff_ref = await self._put_diff(original, content)
-            structural_ref = await self._put_structural(result.structural_diff)
-        report_ref = await self._put_report(result.report)
+            diff_ref = await self._put_diff(original, content, limit=self.limits.result_bytes)
+            structural_ref = await self._put_structural(
+                result.structural_diff,
+                limit=self.limits.result_bytes,
+                ensure_ascii=False,
+            )
+        report_ref = await self._put_report(
+            result.report, limit=self.limits.result_bytes, ensure_ascii=False
+        )
         candidate_ref = await self._put_xslt(
             content, result.principal.serialization, "candidate", "preview-candidate"
         )
         secondary = [
             XsltSecondaryArtifact(
+                uri=uri,
                 artifact=await self._put_xslt(
                     base64.b64decode(entry.data),
                     entry.serialization,
@@ -292,7 +320,9 @@ class PreviewService:
                 ),
                 serialization=entry.serialization,
             )
-            for index, entry in enumerate(result.secondary.values(), start=1)
+            for index, (uri, entry) in enumerate(
+                sorted(result.secondary.items(), key=lambda item: item[0]), start=1
+            )
         ]
         return XsltPreviewRecord(
             id=operation.request_id,
@@ -305,6 +335,7 @@ class PreviewService:
             valid=result.valid,
             well_formed=result.well_formed,
             xslt=XsltPreviewDetails(
+                principal_uri=operation.transform.output_uri,
                 initial_template=operation.transform.initial_template,
                 initial_mode=operation.transform.initial_mode,
                 serialization=result.principal.serialization,
@@ -316,12 +347,22 @@ class PreviewService:
     async def _put_xslt(
         self, content: bytes, serialization: XsltSerialization, stem: str, kind: str
     ) -> ArtifactRef:
-        extension, media = _XSLT_MEDIA[serialization.method]
-        return await self._put(content, media, name=f"{stem}.{extension}", kind=kind)
+        _, media = _XSLT_MEDIA[serialization.method]
+        return await self._put(content, media, name=_artifact_name(stem, serialization), kind=kind)
 
-    async def _put(self, content: bytes, media: str, *, name: str, kind: str) -> ArtifactRef:
+    async def _put(
+        self,
+        content: bytes,
+        media: str,
+        *,
+        name: str,
+        kind: str,
+        limit: int | None = None,
+    ) -> ArtifactRef:
         return _artifact(
-            await self.outputs.put_bytes(content, name=name, media_type=media, kind=kind)
+            await self.outputs.put_bytes(
+                content, name=name, media_type=media, kind=kind, limit=limit
+            )
         )
 
     async def _execute(
@@ -540,15 +581,24 @@ class PreviewService:
                     originals[item.path] = data.content
         return originals
 
-    async def _put_report(self, report: JsonValue) -> ArtifactRef:
+    async def _put_report(
+        self,
+        report: JsonValue,
+        *,
+        limit: int | None = None,
+        ensure_ascii: bool = True,
+    ) -> ArtifactRef:
         return await self._put(
-            json.dumps(report, separators=(",", ":")).encode(),
+            json.dumps(report, separators=(",", ":"), ensure_ascii=ensure_ascii).encode(),
             "application/json",
             name="report.json",
             kind="preview-report",
+            limit=limit,
         )
 
-    async def _put_diff(self, original: bytes, candidate: bytes) -> ArtifactRef:
+    async def _put_diff(
+        self, original: bytes, candidate: bytes, *, limit: int | None = None
+    ) -> ArtifactRef:
         diff = "".join(
             difflib.unified_diff(
                 original.decode("utf-8", errors="replace").splitlines(keepends=True),
@@ -557,14 +607,27 @@ class PreviewService:
                 tofile="candidate",
             )
         ).encode()
-        return await self._put(diff, "text/x-diff", name="candidate.diff", kind="preview-diff")
-
-    async def _put_structural(self, structural: JsonValue) -> ArtifactRef:
         return await self._put(
-            json.dumps(structural, separators=(",", ":")).encode(),
+            _truncate_diff(diff, limit),
+            "text/x-diff",
+            name="candidate.diff",
+            kind="preview-diff",
+            limit=limit,
+        )
+
+    async def _put_structural(
+        self,
+        structural: JsonValue,
+        *,
+        limit: int | None = None,
+        ensure_ascii: bool = True,
+    ) -> ArtifactRef:
+        return await self._put(
+            json.dumps(structural, separators=(",", ":"), ensure_ascii=ensure_ascii).encode(),
             "application/json",
             name="structural.json",
             kind="preview-structural",
+            limit=limit,
         )
 
     @staticmethod

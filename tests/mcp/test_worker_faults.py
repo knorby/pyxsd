@@ -22,12 +22,17 @@ from pyxsd.mcp.config import Limits
 from pyxsd.mcp.contracts import FileRef, SchemaRef, ToolFault
 from pyxsd.mcp.errors import ToolError
 from pyxsd.mcp.runtimes.local import LocalRuntime
+from pyxsd.mcp.transforms import XsltTransformSpec
 from pyxsd.mcp.worker_protocol import (
+    CaptureMessage,
     Operation,
     WorkerConfig,
     WorkerReply,
+    XsltPreviewMessage,
+    XsltPreviewOperation,
     decode_operation,
     encode_frame,
+    reply_frame_budget,
 )
 
 
@@ -866,3 +871,77 @@ def test_query_subtree_empty_page_and_summary_skip_the_source_index(tmp_path, mo
     assert "source_faithful" not in item
     assert "text" in item
     assert "data" not in item
+
+
+def test_xslt_reply_frame_budget_covers_bounded_sidecars(tmp_path):
+    limits = Limits(
+        enforced=True,
+        output_bytes=512,
+        message_bytes=64,
+        result_bytes=24 * 2**10,
+        page_items=50,
+        path_bytes=4096,
+    )
+    operation = XsltPreviewOperation(
+        request_id="frame",
+        capture=CaptureMessage(root=str(tmp_path), files=()),
+        transform=XsltTransformSpec(stylesheet=FileRef(path="main.xsl")),
+    )
+    budget = reply_frame_budget(limits, operation)
+    assert budget == (10 * 512 + 6 * 64 + 24 * (24 * 2**10) + 50 * (6 * 4096 + 512) + 4096)
+    assert budget > 10 * 512 + 6 * 64 + 4096
+    snapshot = make_snapshot(tmp_path)
+    assert reply_frame_budget(limits, base_operation(snapshot)) == 512
+
+
+def test_xslt_sidecar_bounds_shrink_or_fail_within_the_reply_budget():
+    limits = Limits(enforced=True, result_bytes=200, page_items=50, message_bytes=64)
+    report = {
+        "source": None,
+        "target": {
+            "counts": {"error": 20, "warning": 0},
+            "suppressed_count": 0,
+            "issues": [{"message": "x" * 40, "phase": "instance"} for _ in range(20)],
+        },
+    }
+    worker_main._bound_validation_report(report, limits)
+    assert len(report["target"]["issues"]) < 20
+    assert report["target"]["suppressed_count"] == 20 - len(report["target"]["issues"])
+
+    structural = {
+        "available": True,
+        "identity": "positional-expanded-name",
+        "changes": [
+            {
+                "path": [{"name": "item", "index": index}],
+                "kind": "changed",
+                "before_digest": "a" * 64,
+                "after_digest": "b" * 64,
+            }
+            for index in range(20)
+        ],
+        "total": 20,
+        "truncated": False,
+    }
+    worker_main._bound_structural(structural, limits)
+    assert structural["total"] == 20
+    assert len(structural["changes"]) < 20
+    assert structural["truncated"] is True
+
+    messages = [XsltPreviewMessage(text="m" * 64, terminate=False) for _ in range(20)]
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_messages(messages, limits)
+    small = Limits(enforced=True, result_bytes=2048, page_items=50, message_bytes=64)
+    assert len(worker_main._bound_messages(messages[:4], small)) == 4
+
+    tiny = Limits(enforced=True, result_bytes=1)
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_validation_report({"source": None, "target": None}, tiny)
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_validation_report(
+            {"source": {"issues": []}, "target": {"issues": None}}, tiny
+        )
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_structural(
+            {"available": True, "changes": [], "total": 0, "truncated": False}, tiny
+        )

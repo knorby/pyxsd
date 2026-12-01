@@ -239,11 +239,13 @@ def test_preview_keeps_native_secondary_serialization(preview):
     )
     (secondary,) = result["xslt"]["secondary"]
     assert secondary["serialization"]["method"] == "text"
+    assert result["xslt"]["principal_uri"] == "https://results.invalid/base.xml"
+    assert secondary["uri"] == "https://results.invalid/sub.txt"
     assert (
         artifact(secondary, "artifact", "secondary-1.txt", "text/plain", "preview-secondary")
         == b"secondary"
     )
-    assert "results.invalid" not in str(result)
+    assert "results.invalid" not in secondary["artifact"]["path"]
 
 
 def test_principal_override_is_applied_before_native_serialization(preview):
@@ -283,6 +285,86 @@ def test_declared_unparsed_text_is_read_without_xml_parsing(preview):
     assert candidate_bytes(result) == b"plain\ntext"
 
 
+def test_multiple_secondary_artifacts_are_ordered_and_uri_is_logical_data(preview, tmp_path):
+    host_target = tmp_path / "host" / "escaped.txt"
+    style = sheet(
+        '<xsl:output omit-xml-declaration="yes"/>'
+        '<xsl:template name="start">'
+        f'<xsl:result-document href="file://{host_target}" method="text">host</xsl:result-document>'
+        '<xsl:result-document href="https://results.invalid/b.txt" method="text">beta</xsl:result-document>'
+        '<xsl:result-document href="https://results.invalid/a.xml">'
+        "<a/>"
+        "</xsl:result-document>"
+        "<out/>"
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style},
+        recipe={
+            "initial_template": "start",
+            "output_uri": "https://results.invalid/main.xml",
+        },
+    )
+    assert not err, result
+    assert result["xslt"]["principal_uri"] == "https://results.invalid/main.xml"
+    secondary = result["xslt"]["secondary"]
+    uris = [entry["uri"] for entry in secondary]
+    assert uris == sorted(uris)
+    assert uris == [
+        f"file://{host_target}",
+        "https://results.invalid/a.xml",
+        "https://results.invalid/b.txt",
+    ]
+    expected = [
+        (b"host", "txt", "text/plain"),
+        (b"<a/>", "xml", "application/xml"),
+        (b"beta", "txt", "text/plain"),
+    ]
+    for index, (entry, (content, extension, media)) in enumerate(
+        zip(secondary, expected, strict=True), start=1
+    ):
+        path = Path(entry["artifact"]["path"])
+        assert (
+            artifact(
+                entry,
+                "artifact",
+                f"secondary-{index}.{extension}",
+                media,
+                "preview-secondary",
+            )
+            == content
+        )
+        assert host_target.name not in path.parts
+    assert not host_target.exists()
+
+
+@pytest.mark.parametrize(
+    "limits,uri,expected",
+    [
+        ({"page_items": 2}, "https://results.invalid/part.txt", {"budget": "page_items"}),
+        ({"path_bytes": 64}, "https://results.invalid/" + "x" * 80, {"budget": "path_bytes"}),
+    ],
+)
+def test_secondary_result_count_and_uri_metadata_limits(preview, limits, uri, expected):
+    style = sheet(
+        '<xsl:template name="start">'
+        '<xsl:result-document href="https://results.invalid/a.txt" method="text">a</xsl:result-document>'
+        '<xsl:result-document href="https://results.invalid/b.txt" method="text">b</xsl:result-document>'
+        f'<xsl:result-document href="{uri}" method="text">c</xsl:result-document>'
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style},
+        limits=Limits(enforced=True, **limits),
+        recipe={"initial_template": "start", "method": "text"},
+    )
+    assert err
+    assert result["fault"]["code"] == "limit_exceeded"
+    assert result["fault"]["details"]["budget"] == expected["budget"]
+    assert "results.invalid" not in str(result)
+    assert "x" * 80 not in str(result)
+
+
 @pytest.mark.parametrize("extra", [-1, 1], ids=["below-native-limit", "above-native-limit"])
 def test_native_output_boundary_is_independent_of_ipc(preview, extra):
     budget = 1024
@@ -316,6 +398,101 @@ def test_native_output_boundary_is_independent_of_ipc(preview, extra):
         assert err
         assert result["fault"]["code"] == "limit_exceeded"
         assert result["fault"]["details"] == {"phase": "dynamic", "code": "PYXSD-XSLT-001"}
+
+
+@pytest.mark.parametrize("secondaries,limit_exceeded", [(2, False), (3, True)])
+def test_native_output_budget_is_cumulative_across_principal_and_secondaries(
+    preview, secondaries, limit_exceeded
+):
+    style = sheet(
+        '<xsl:template name="start">'
+        + "".join(
+            f'<xsl:result-document href="part-{index}.txt" method="text">{"s" * 64}</xsl:result-document>'
+            for index in range(secondaries)
+        )
+        + "r" * 128
+        + "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style},
+        limits=Limits(enforced=True, output_bytes=256),
+        recipe={
+            "initial_template": "start",
+            "method": "text",
+            "output_uri": "https://results.invalid/base.txt",
+        },
+    )
+    if limit_exceeded:
+        assert err
+        assert result["fault"]["code"] == "limit_exceeded"
+        assert result["fault"]["details"] == {"phase": "dynamic", "code": "PYXSD-XSLT-001"}
+    else:
+        assert not err, result
+        assert candidate_bytes(result) == b"r" * 128
+        assert [
+            Path(entry["artifact"]["path"]).read_bytes() for entry in result["xslt"]["secondary"]
+        ] == [b"s" * 64, b"s" * 64]
+        assert (
+            result["candidate"]["size"]
+            + sum(entry["artifact"]["size"] for entry in result["xslt"]["secondary"])
+            == 256
+        )
+
+
+def test_report_and_structural_sidecars_fit_small_native_output_budget(preview):
+    schema = (
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="root"><xs:complexType><xs:sequence>'
+        '<xs:element name="i" type="xs:int" maxOccurs="unbounded"/>'
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>"
+    )
+    source = "<root>" + "<i>1</i>" * 40 + "</root>"
+    markup = "<root>" + "<i>x</i>" * 40 + "</root>"
+    style = sheet(
+        '<xsl:output method="xml" omit-xml-declaration="yes" indent="no"/>'
+        f'<xsl:template match="/">{markup}</xsl:template>'
+    )
+    err, result = preview(
+        {"main.xsl": style, "in.xml": source, "schema.xsd": schema},
+        document={"path": "in.xml"},
+        source_schema={"source": {"path": "schema.xsd"}},
+        target_schema={"source": {"path": "schema.xsd"}},
+        limits=Limits(enforced=True, output_bytes=512, message_bytes=64),
+    )
+    assert not err, result
+    assert candidate_bytes(result) == markup.encode()
+    assert result["well_formed"] is True and result["valid"] is False
+    assert result["candidate"]["size"] <= 512
+    report = json.loads(Path(result["report"]["path"]).read_bytes())
+    assert report["source"]["counts"]["error"] == 0
+    assert report["target"]["counts"]["error"] == 40
+    assert len(report["target"]["issues"]) == 40
+    assert result["report"]["size"] <= 24 * 2**10
+    structural = json.loads(Path(result["structural_diff"]["path"]).read_bytes())
+    assert structural["available"] is True
+    assert structural["total"] == 40
+    assert len(structural["changes"]) == 40
+    assert Path(result["diff"]["path"]).read_bytes()
+
+
+def test_many_stylesheet_messages_fit_the_bounded_reply(preview):
+    message = "m" * 64
+    style = sheet(
+        '<xsl:template name="start">'
+        f'<xsl:for-each select="1 to 200"><xsl:message>{message}</xsl:message></xsl:for-each>'
+        "<xsl:text>ok</xsl:text>"
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style},
+        limits=Limits(enforced=True, output_bytes=512, message_bytes=64, result_bytes=64 * 2**10),
+        recipe={"initial_template": "start", "method": "text"},
+    )
+    assert not err, result
+    assert candidate_bytes(result) == b"ok"
+    messages = result["xslt"]["messages"]
+    assert len(messages) == 200
+    assert {item["text"] for item in messages} == {message}
 
 
 def test_reply_with_excessive_message_envelope_still_hits_ipc_limit(preview):
@@ -467,6 +644,137 @@ def test_static_and_dynamic_faults_preserve_native_code_without_input(preview, b
     assert "main.xsl" not in str(result)
     assert "private-input" not in str(result)
     assert "Traceback" not in str(result)
+
+
+def test_stylesheet_terminate_message_never_exposes_source_or_host_uri(preview):
+    secret = "sensitive-input-marker"
+    host_uri = "file:///Users/alice/private/data.xml"
+    style = sheet(
+        '<xsl:template match="/"><xsl:message terminate="yes">'
+        '<xsl:value-of select="root"/>'
+        f"<xsl:text>{host_uri}</xsl:text>"
+        "</xsl:message></xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style, "in.xml": f"<root>{secret}</root>"},
+        document={"path": "in.xml"},
+    )
+    assert err
+    assert result["fault"]["code"] == "xslt_dynamic_error"
+    assert result["fault"]["details"] == {"phase": "dynamic", "code": "XTMM9000"}
+    assert secret not in str(result)
+    assert host_uri not in str(result)
+    assert "Traceback" not in str(result)
+
+
+def test_undeclared_absolute_host_resource_is_redacted(preview):
+    host_uri = "file:///Users/alice/private/data.xml"
+    err, result = preview(
+        {
+            "main.xsl": sheet(
+                '<xsl:template name="start">'
+                f"<xsl:sequence select=\"document('{host_uri}')\"/>"
+                "</xsl:template>"
+            )
+        },
+        recipe={"initial_template": "start"},
+    )
+    assert err
+    assert result["fault"]["code"] == "resource_denied"
+    assert host_uri not in str(result)
+    assert "/Users/alice" not in str(result)
+
+
+def test_xslt_transform_deadline_is_bounded(preview):
+    style = sheet(
+        '<xsl:template name="start">'
+        '<xsl:for-each select="1 to 100000000"><xsl:if test=". = 0">'
+        "<xsl:text>x</xsl:text>"
+        "</xsl:if></xsl:for-each>"
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style},
+        limits=Limits(enforced=True, transform_seconds=1),
+        recipe={"initial_template": "start", "method": "text"},
+    )
+    assert err
+    assert result["fault"]["code"] == "deadline_exceeded"
+
+
+def test_typed_xslt_faults_publish_no_artifacts(tmp_path):
+    cases = [
+        (
+            {"main.xsl": "<sensitive>"},
+            {},
+            None,
+            "xslt_static_error",
+        ),
+        (
+            {
+                "main.xsl": sheet(
+                    '<xsl:template name="start">'
+                    "<xsl:sequence select=\"error(QName('urn:secret', 'payload'), 'sensitive')\"/>"
+                    "</xsl:template>"
+                )
+            },
+            {},
+            None,
+            "xslt_dynamic_error",
+        ),
+        (
+            {
+                "main.xsl": sheet(
+                    '<xsl:template name="start">'
+                    "<xsl:sequence select=\"document('secret.xml')\"/>"
+                    "</xsl:template>"
+                )
+            },
+            {},
+            None,
+            "resource_denied",
+        ),
+        (
+            {
+                "main.xsl": sheet(
+                    '<xsl:template name="start">'
+                    "<xsl:sequence select=\"map {'secret': 'sensitive'}\"/>"
+                    "</xsl:template>"
+                ),
+                "schema.xsd": XSD,
+            },
+            {},
+            {"source": {"path": "schema.xsd"}},
+            "xslt_validation_error",
+        ),
+    ]
+
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"workspaces", "execution"}) as (
+            client,
+            services,
+        ):
+            for files, recipe, target_schema, code in cases:
+                workspace = await create_workspace(client)
+                put = await client.call_tool(
+                    "pyxsd_put_files",
+                    {
+                        "workspace_id": workspace,
+                        "files": [{"path": path, "text": text} for path, text in files.items()],
+                    },
+                )
+                assert not put.is_error
+                options = {"recipe": {"initial_template": "start", **recipe}}
+                if target_schema is not None:
+                    options["target_schema"] = target_schema
+                err, data = await invoke(client, workspace, **options)
+                assert err, data
+                assert data["fault"]["code"] == code
+                assert "sensitive" not in str(data)
+                assert "secret" not in str(data)
+                assert await services.outputs.list() == ([], None)
+
+    anyio.run(scenario)
 
 
 def candidate_bytes(result):

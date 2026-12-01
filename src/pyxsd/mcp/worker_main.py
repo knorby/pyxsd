@@ -6,10 +6,10 @@ import json
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from typing import BinaryIO, Literal, NoReturn, cast
+from typing import BinaryIO, Literal, NoReturn, Protocol, cast
 from urllib.parse import quote, urljoin
 from xml.etree import ElementTree as ET
 
@@ -121,6 +121,14 @@ _RELAXNG_COMPONENT_KINDS = frozenset(
 )
 _XSLT_CAPTURE_ORIGIN = "https://capture.invalid/"
 _MALFORMED_CANDIDATE = "Candidate is not well-formed XML"
+
+
+class _XsltMessageLike(Protocol):
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def terminate(self) -> bool: ...
 
 
 def _xslt_uri(path: str) -> str:
@@ -253,6 +261,112 @@ def _xslt_report(report: ValidationReport, limits: Limits) -> dict[str, JsonValu
     return data
 
 
+def _json_size(value: JsonValue) -> int:
+    return len(
+        json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
+
+
+def _bound_validation_report(report: dict[str, JsonValue], limits: Limits) -> None:
+    """Keep source/target reports inside the bounded IPC sidecar budget."""
+    budget = limits.result_bytes
+    if budget is None or _json_size(report) <= budget:
+        return
+    while True:
+        shrank = False
+        for stage in ("source", "target"):
+            section = report.get(stage)
+            if not isinstance(section, dict):
+                continue
+            issues = section.get("issues")
+            if not isinstance(issues, list) or not issues:
+                continue
+            keep = len(issues) // 2
+            section["suppressed_count"] = (
+                cast(int, section.get("suppressed_count", 0)) + len(issues) - keep
+            )
+            section["issues"] = issues[:keep]
+            shrank = True
+        if not shrank:
+            break
+        if _json_size(report) <= budget:
+            return
+    raise ToolError("ipc_limit", "XSLT validation report exceeds the reply budget")
+
+
+def _bound_structural(
+    structural: dict[str, JsonValue] | None, limits: Limits
+) -> dict[str, JsonValue] | None:
+    """Keep a structural diff inside the bounded IPC sidecar budget."""
+    budget = limits.result_bytes
+    if structural is None or budget is None or _json_size(structural) <= budget:
+        return structural
+    changes = structural.get("changes")
+    while isinstance(changes, list) and changes:
+        keep = len(changes) // 2
+        structural["changes"] = changes[:keep]
+        structural["truncated"] = True
+        if _json_size(structural) <= budget:
+            return structural
+        changes = structural["changes"]
+    raise ToolError("ipc_limit", "XSLT structural diff exceeds the reply budget")
+
+
+def _bound_messages(
+    messages: Iterable[_XsltMessageLike], limits: Limits
+) -> list[XsltPreviewMessage]:
+    """Keep the native message list inside one bounded reply sidecar."""
+    retained = [
+        XsltPreviewMessage(
+            text=(
+                message.text
+                if limits.message_bytes is None
+                else message.text.encode("utf-8")[: limits.message_bytes].decode(
+                    "utf-8", errors="ignore"
+                )
+            ),
+            terminate=message.terminate,
+        )
+        for message in messages
+    ]
+    budget = limits.result_bytes
+    if (
+        budget is not None
+        and _json_size([message.model_dump(mode="json") for message in retained]) > budget
+    ):
+        raise ToolError("ipc_limit", "XSLT messages exceed the reply budget")
+    return retained
+
+
+def _check_xslt_secondaries(entries: Mapping[str, ResultEntry], limits: Limits) -> None:
+    """Apply the existing result-count and path budgets to logical result URIs."""
+    if limits.page_items is not None and len(entries) > limits.page_items:
+        raise ToolError(
+            "limit_exceeded",
+            "XSLT result count exceeds its budget",
+            details={
+                "budget": "page_items",
+                "configured": limits.page_items,
+                "observed": len(entries),
+            },
+        )
+    if limits.path_bytes is not None:
+        for uri in entries:
+            size = len(uri.encode("utf-8"))
+            if size > limits.path_bytes:
+                raise ToolError(
+                    "limit_exceeded",
+                    "XSLT result URI exceeds its budget",
+                    details={
+                        "budget": "path_bytes",
+                        "configured": limits.path_bytes,
+                        "observed": size,
+                    },
+                )
+
+
 def _check_xslt_principal(sequence: XdmSequence) -> None:
     # Native document delivery can flatten arrays; a raw function item is never XML.
     if any(isinstance(item, (XdmArray, XdmMap, XdmFunction)) for item in sequence):
@@ -333,6 +447,7 @@ def _execute_xslt(
             limits=ExecutionLimits(max_output_bytes=cache.limits.output_bytes),
             _check_principal=_check_xslt_principal if operation.target_schema is not None else None,
         )
+        _check_xslt_secondaries(result.secondary, cache.limits)
         valid, target_report = (
             (None, None)
             if operation.target_schema is None
@@ -345,6 +460,7 @@ def _execute_xslt(
             report["fault"] = ToolFault(
                 code="invalid_xml", message=_MALFORMED_CANDIDATE
             ).model_dump(mode="json")
+        _bound_validation_report(report, cache.limits)
         structural: dict[str, JsonValue] | None = None
         if source_root is not None:
             structural = (
@@ -352,20 +468,13 @@ def _execute_xslt(
                 if candidate_root is None
                 else compare_elements(source_root, candidate_root, limit=cache.limits.page_items)
             )
+        structural = _bound_structural(structural, cache.limits)
         return cast(
             dict[str, JsonValue],
             XsltPreviewResult(
                 principal=principal,
                 secondary={uri: _xslt_serialized(entry) for uri, entry in result.secondary.items()},
-                messages=[
-                    XsltPreviewMessage(
-                        text=message.text.encode("utf-8")[: cache.limits.message_bytes].decode(
-                            "utf-8", errors="ignore"
-                        ),
-                        terminate=message.terminate,
-                    )
-                    for message in result.messages
-                ],
+                messages=_bound_messages(result.messages, cache.limits),
                 valid=valid,
                 well_formed=well_formed,
                 report=report,

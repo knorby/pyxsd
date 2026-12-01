@@ -95,11 +95,19 @@ def reply_frame_budget(limits: Limits, request: WireModel) -> int | None:
         return output
     # Base64 needs at most 4 bytes per octet across separately padded results.
     # Allow up to 6 JSON bytes per native octet for the ordinary display-text
-    # expansion, one full escaped message, and 4 KiB of reply/entry metadata.
-    # This is a finite transport budget, not an aggregate message/URI quota:
-    # unusually large sidecars or metadata can still make the frame too large.
+    # expansion and one full escaped message. The four JSON sidecars (messages,
+    # source report, target report and structural diff) are each capped to
+    # result_bytes and can escape to at most six bytes per source byte. Entry
+    # metadata is bounded by page_items, path_bytes and fixed serialization
+    # fields. This remains a finite transport budget derived from configured
+    # limits, not an aggregate quota that grows with the request.
     assert limits.message_bytes is not None
-    return 10 * output + 6 * limits.message_bytes + 4096
+    assert limits.result_bytes is not None
+    assert limits.page_items is not None
+    assert limits.path_bytes is not None
+    sidecars = 24 * limits.result_bytes
+    entries = limits.page_items * (6 * limits.path_bytes + 512)
+    return 10 * output + 6 * limits.message_bytes + sidecars + entries + 4096
 
 
 class ParseOperation(Operation):
