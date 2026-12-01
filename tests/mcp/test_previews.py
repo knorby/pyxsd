@@ -63,6 +63,62 @@ async def preview(service, workspace, source):
     return await service.preview(workspace, request)
 
 
+def test_xslt_target_binding_does_not_capture_a_second_xdm_view(tmp_path, monkeypatch):
+    from pyxsd.mcp.cache import SchemaCache
+    from pyxsd.mcp.worker_main import _execute
+    from pyxsd.mcp.worker_protocol import XsltPreviewOperation
+    from pyxsd.mcp.workers import capture_to_wire
+    from pyxsd.schema import Schema
+
+    original = Schema._bind_result_tree
+
+    def refuse_capture(self, element, *, capture=True):
+        assert capture is False
+        document = original(self, element, capture=capture)
+        assert document._xdm_capture is None
+        return document
+
+    monkeypatch.setattr(Schema, "_bind_result_tree", refuse_capture)
+
+    async def scenario():
+        async with harness(tmp_path, backend="disabled") as (service, workspace):
+            schema = SchemaRef(source=FileRef(path="schema.xsd"))
+            style = FileRef(path="render.xsl")
+            await service.inputs.put_files(
+                workspace,
+                [
+                    InlineFile(
+                        path=style.path,
+                        text='<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"'
+                        ' version="3.0"><xsl:template name="start"><root><item>7</item></root>'
+                        "</xsl:template></xsl:stylesheet>",
+                    )
+                ],
+            )
+            async with service.inputs.operation_capture(workspace, (style, schema)) as capture:
+                operation = XsltPreviewOperation.model_validate(
+                    {
+                        "request_id": "test",
+                        "capture": capture_to_wire(capture),
+                        "target_schema": schema,
+                        "transform": {
+                            "kind": "xslt",
+                            "stylesheet": style,
+                            "initial_template": "start",
+                        },
+                    }
+                )
+                cache = SchemaCache(service.limits)
+                try:
+                    result = _execute(operation, cache, "test")
+                finally:
+                    cache.close()
+                assert result["valid"] is True
+                assert result["report"]["target"]["counts"]["error"] == 0
+
+    anyio.run(scenario)
+
+
 def test_repair_retains_exact_candidate_report_and_serialization_diff(tmp_path):
     source = """from io import StringIO
 def transform(document, context):

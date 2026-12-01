@@ -1088,6 +1088,7 @@ class CompiledStylesheet:
         validation: str | None = None,
         validation_type: str | None = None,
         _budget: ExecutionBudget | None = None,
+        _check_principal: Callable[[XdmSequence], None] | None = None,
     ) -> TransformationResult:
         """Run one fresh invocation of this compiled stylesheet.
 
@@ -1116,7 +1117,9 @@ class CompiledStylesheet:
         )
         invocation = _Invocation(self, options, budget=budget)
         try:
-            return invocation.run(principal_serialization=principal_serialization)
+            return invocation.run(
+                principal_serialization=principal_serialization, check_principal=_check_principal
+            )
         except XsltError as error:
             error.attach_messages(invocation.messages, invocation.warnings)
             raise
@@ -6541,7 +6544,10 @@ class _Invocation(Transformation):
     # -- top level ---------------------------------------------------------
 
     def run(
-        self, *, principal_serialization: Mapping[str, Any] | None = None
+        self,
+        *,
+        principal_serialization: Mapping[str, Any] | None = None,
+        check_principal: Callable[[XdmSequence], None] | None = None,
     ) -> TransformationResult:
         policy = self.stylesheet.processor.output_policy
         if policy is not None and self.options.output_uri is not None:
@@ -6549,6 +6555,8 @@ class _Invocation(Transformation):
         sequence = self._execute_entry()
         self._check_output_budget(sequence)
         self._check_principal_result_uri(sequence)
+        if check_principal is not None:
+            check_principal(sequence)
         tree = None
         if self.options.delivery == "document" or (
             self.options.delivery == "stylesheet"

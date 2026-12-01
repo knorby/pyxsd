@@ -1,6 +1,8 @@
 """Exercise captured XSLT previews through the execution tool and clean worker."""
 
-import base64
+import hashlib
+import json
+from pathlib import Path
 
 import pytest
 
@@ -90,14 +92,11 @@ def test_disabled_backend_invokes_source_less_static_and_runtime_parameters(prev
         },
     )
     assert not err, result
-    principal = result["principal"]
-    assert principal["text"] == "static-runtime-\u00e9"
-    assert base64.b64decode(principal["data"]) == b"\xff\xfe" + principal["text"].encode(
-        "utf-16-le"
-    )
-    assert principal["serialization"]["method"] == "text"
-    assert principal["serialization"]["encoding"] == "UTF-16"
-    assert result["messages"] == [{"text": "ran", "terminate": False}]
+    details = result["xslt"]
+    assert candidate_bytes(result) == b"\xff\xfe" + "static-runtime-\u00e9".encode("utf-16-le")
+    assert details["serialization"]["method"] == "text"
+    assert details["serialization"]["encoding"] == "UTF-16"
+    assert details["messages"] == [{"text": "ran", "terminate": False}]
 
 
 @pytest.mark.parametrize("format", [None, "xsd", "relax-ng"])
@@ -109,8 +108,9 @@ def test_source_transform_and_native_validation(preview, format):
         options["source_schema"] = {"format": format, "source": {"path": "schema.xml"}}
     err, result = preview(files, **options)
     assert not err, result
-    assert "<out>17</out>" in result["principal"]["text"]
-    assert result["principal"]["serialization"]["method"] == "xml"
+    assert b"<out>17</out>" in candidate_bytes(result)
+    assert result["xslt"]["serialization"]["method"] == "xml"
+    assert result["valid"] is None
 
 
 @pytest.mark.parametrize("format,schema", [("xsd", XSD), ("relax-ng", RNG)])
@@ -157,7 +157,7 @@ def test_declared_transitive_import_include_and_document(preview, from_root):
         from_root=from_root,
     )
     assert not err, result
-    assert result["principal"]["text"] == "captured"
+    assert candidate_bytes(result) == b"captured"
 
 
 @pytest.mark.parametrize(
@@ -219,7 +219,7 @@ def test_source_schema_without_source_is_rejected(preview):
     assert "requires a document" in result["fault"]["message"]
 
 
-def test_worker_reply_keeps_native_secondary_serialization(preview):
+def test_preview_keeps_native_secondary_serialization(preview):
     err, result = preview(
         {
             "main.xsl": sheet(
@@ -232,11 +232,18 @@ def test_worker_reply_keeps_native_secondary_serialization(preview):
         recipe={"initial_template": "start", "output_uri": "https://results.invalid/base.xml"},
     )
     assert not err, result
-    assert result["principal"]["serialization"]["method"] == "html"
-    secondary = result["secondary"]["https://results.invalid/sub.txt"]
+    assert result["xslt"]["serialization"]["method"] == "html"
+    assert result["well_formed"] is None
+    assert b"<body>principal</body>" in artifact(
+        result, "candidate", "candidate.html", "text/html", "preview-candidate"
+    )
+    (secondary,) = result["xslt"]["secondary"]
     assert secondary["serialization"]["method"] == "text"
-    assert secondary["text"] == "secondary"
-    assert base64.b64decode(secondary["data"]) == b"secondary"
+    assert (
+        artifact(secondary, "artifact", "secondary-1.txt", "text/plain", "preview-secondary")
+        == b"secondary"
+    )
+    assert "results.invalid" not in str(result)
 
 
 def test_principal_override_is_applied_before_native_serialization(preview):
@@ -252,8 +259,8 @@ def test_principal_override_is_applied_before_native_serialization(preview):
         recipe={"initial_template": "start", "method": "json"},
     )
     assert not err, result
-    assert result["principal"]["serialization"]["method"] == "json"
-    assert result["principal"]["text"] == '{"key":"value"}'
+    assert result["xslt"]["serialization"]["method"] == "json"
+    assert candidate_bytes(result) == b'{"key":"value"}'
 
 
 def test_declared_unparsed_text_is_read_without_xml_parsing(preview):
@@ -273,7 +280,7 @@ def test_declared_unparsed_text_is_read_without_xml_parsing(preview):
         },
     )
     assert not err, result
-    assert result["principal"]["text"] == "plain\ntext"
+    assert candidate_bytes(result) == b"plain\ntext"
 
 
 @pytest.mark.parametrize("extra", [-1, 1], ids=["below-native-limit", "above-native-limit"])
@@ -299,12 +306,12 @@ def test_native_output_boundary_is_independent_of_ipc(preview, extra):
     )
     if extra < 0:
         assert not err, result
-        assert base64.b64decode(result["principal"]["data"]) == b'"' * count
-        assert result["principal"]["text"] == '"' * count
-        secondary = result["secondary"]["https://results.invalid/part.txt"]
-        assert base64.b64decode(secondary["data"]) == b"s"
-        assert secondary["text"] == "s"
-        assert result["messages"] == [{"text": "message alongside the results", "terminate": False}]
+        assert candidate_bytes(result) == b'"' * count
+        (secondary,) = result["xslt"]["secondary"]
+        assert Path(secondary["artifact"]["path"]).read_bytes() == b"s"
+        assert result["xslt"]["messages"] == [
+            {"text": "message alongside the results", "terminate": False}
+        ]
     else:
         assert err
         assert result["fault"]["code"] == "limit_exceeded"
@@ -413,7 +420,7 @@ def test_omitted_output_uri_is_absent_in_the_invocation(preview):
         recipe={"initial_template": "start", "method": "text"},
     )
     assert not err, result
-    assert result["principal"]["text"] == "false"
+    assert candidate_bytes(result) == b"false"
 
 
 def test_stylesheet_cannot_expose_custom_error_code_or_description(preview):
@@ -460,3 +467,215 @@ def test_static_and_dynamic_faults_preserve_native_code_without_input(preview, b
     assert "main.xsl" not in str(result)
     assert "private-input" not in str(result)
     assert "Traceback" not in str(result)
+
+
+def candidate_bytes(result):
+    return Path(result["candidate"]["path"]).read_bytes()
+
+
+def artifact(result, key, name, media, kind):
+    reference = result[key]
+    path = Path(reference["path"])
+    data = path.read_bytes()
+    assert path.name == name
+    assert reference["media_type"] == media
+    assert reference["kind"] == kind
+    assert reference["size"] == len(data)
+    assert reference["digest"] == hashlib.sha256(data).hexdigest()
+    return data
+
+
+@pytest.mark.parametrize(
+    "method,expected,well_formed,extension,media",
+    [
+        ("xml", b"<root>17</root>", True, "xml", "application/xml"),
+        ("text", b"17", None, "txt", "text/plain"),
+        ("json", b'"<root>17<\\/root>"', None, "json", "application/json"),
+    ],
+)
+def test_xslt_candidate_bytes_with_and_without_target(
+    preview, method, expected, well_formed, extension, media
+):
+    files = {
+        "main.xsl": sheet(
+            f'<xsl:output method="{method}" omit-xml-declaration="yes"/>'
+            '<xsl:template name="start"><root>17</root></xsl:template>'
+        ),
+        "schema.xsd": XSD,
+    }
+    options = {"recipe": {"initial_template": "start"}}
+    err, without_target = preview(files, **options)
+    assert not err, without_target
+    err, with_target = preview(files, **options, target_schema={"source": {"path": "schema.xsd"}})
+    assert not err, with_target
+    assert without_target.get("valid", "missing") is None
+    assert with_target["valid"] is True
+    for result in (without_target, with_target):
+        assert result["well_formed"] is well_formed
+        assert result.get("diff") is None and result.get("structural_diff") is None
+        assert "checkpoints" not in result
+        assert "principal" not in result
+        assert result["xslt"]["initial_template"] == "start"
+        assert result["xslt"]["serialization"]["method"] == method
+        assert (
+            artifact(result, "candidate", f"candidate.{extension}", media, "preview-candidate")
+            == expected
+        )
+    assert without_target["candidate"]["digest"] == with_target["candidate"]["digest"]
+    first, second = (
+        json.loads(artifact(result, "report", "report.json", "application/json", "preview-report"))
+        for result in (without_target, with_target)
+    )
+    assert first == {"source": None, "target": None}
+    assert second["target"]["counts"]["error"] == 0
+
+
+@pytest.mark.parametrize("format,schema,page_size", [("xsd", XSD, None), ("relax-ng", RNG, 1)])
+def test_xslt_invalid_target_keeps_candidate_and_native_report(preview, format, schema, page_size):
+    files = {
+        "main.xsl": sheet(
+            '<xsl:output omit-xml-declaration="yes"/><xsl:template match="/"><wrong/></xsl:template>'
+        ),
+        "in.xml": "<root>17</root>",
+        "schema.xml": schema,
+    }
+    schema_ref = {"format": format, "source": {"path": "schema.xml"}}
+    options = {
+        "document": {"path": "in.xml"},
+        "source_schema": schema_ref,
+        "limits": None if page_size is None else Limits(enforced=True, page_items=page_size),
+    }
+    err, without_target = preview(files, **options)
+    assert not err, without_target
+    assert without_target.get("valid", "missing") is None
+    err, result = preview(files, **options, target_schema=schema_ref)
+    assert not err, result
+    assert result["valid"] is False and result["well_formed"] is True
+    expected = artifact(
+        result, "candidate", "candidate.xml", "application/xml", "preview-candidate"
+    )
+    assert expected == b"<wrong/>"
+    assert result["candidate"]["digest"] == without_target["candidate"]["digest"]
+    assert result["report"]["id"] != without_target["report"]["id"]
+    report = json.loads(
+        artifact(result, "report", "report.json", "application/json", "preview-report")
+    )
+    assert report["source"]["counts"]["error"] == 0
+    assert report["target"]["counts"]["error"] == 1
+    assert report["target"]["issues"][0]["phase"] == "instance"
+    assert ("diagnostics_complete" in report["target"]) is (format == "relax-ng")
+    diff = artifact(result, "diff", "candidate.diff", "text/x-diff", "preview-diff")
+    assert b"-<root>17</root>" in diff and b"+<wrong/>" in diff
+    structural = json.loads(
+        artifact(
+            result, "structural_diff", "structural.json", "application/json", "preview-structural"
+        )
+    )
+    assert structural["available"] is True
+    assert structural["total"] == 2
+    assert structural["truncated"] is (page_size is not None)
+    changes = [(change["path"][0]["name"], change["kind"]) for change in structural["changes"]]
+    assert changes == [("root", "removed"), ("wrong", "added")][:page_size]
+
+
+def test_xslt_malformed_serialization_retains_exact_candidate_and_text_diff(preview):
+    err, result = preview(
+        {
+            "main.xsl": sheet(
+                '<xsl:output omit-xml-declaration="yes"/>'
+                '<xsl:template match="/"><root><xsl:text disable-output-escaping="yes">'
+                "&lt;broken&gt;</xsl:text></root></xsl:template>"
+            ),
+            "in.xml": "<root/>",
+            "schema.xsd": XSD.replace('type="xs:int"', 'type="xs:string"'),
+        },
+        document={"path": "in.xml"},
+        target_schema={"source": {"path": "schema.xsd"}},
+    )
+    assert not err, result
+    assert result.get("well_formed") is False
+    assert result["valid"] is True  # The raw tree has text, not an unclosed element.
+    assert (
+        artifact(result, "candidate", "candidate.xml", "application/xml", "preview-candidate")
+        == b"<root><broken></root>"
+    )
+    report = json.loads(
+        artifact(result, "report", "report.json", "application/json", "preview-report")
+    )
+    assert report["fault"]["code"] == "invalid_xml"
+    assert report["target"]["counts"]["error"] == 0
+    assert b"+<root><broken></root>" in artifact(
+        result, "diff", "candidate.diff", "text/x-diff", "preview-diff"
+    )
+    assert (
+        json.loads(
+            artifact(
+                result,
+                "structural_diff",
+                "structural.json",
+                "application/json",
+                "preview-structural",
+            )
+        )["available"]
+        is False
+    )
+
+
+def test_xslt_non_xml_comparison_has_text_diff_only(preview):
+    err, result = preview(
+        {"main.xsl": sheet(MATCH), "in.xml": "<root>17</root>"},
+        document={"path": "in.xml"},
+        recipe={"method": "text"},
+    )
+    assert not err, result
+    assert result["well_formed"] is None
+    assert result["valid"] is None
+    assert candidate_bytes(result) == b"17"
+    diff = artifact(result, "diff", "candidate.diff", "text/x-diff", "preview-diff")
+    assert b"-<root>17</root>" in diff and b"+17" in diff
+    structural = json.loads(
+        artifact(
+            result, "structural_diff", "structural.json", "application/json", "preview-structural"
+        )
+    )
+    assert structural == {"available": False, "reason": "Candidate serialization is not XML"}
+
+
+def test_xslt_utf32_serialized_xml_remains_well_formed(preview):
+    err, result = preview(
+        {
+            "main.xsl": sheet(
+                '<xsl:output encoding="UTF-32" byte-order-mark="yes"/>'
+                '<xsl:template name="start"><root>17</root></xsl:template>'
+            )
+        },
+        recipe={"initial_template": "start"},
+    )
+    assert not err, result
+    assert result["well_formed"] is True
+    assert candidate_bytes(result) == b"\xff\xfe\x00\x00" + (
+        '<?xml version="1.0" encoding="UTF-32"?><root>17</root>'
+    ).encode("utf-32-le")
+
+
+@pytest.mark.parametrize(
+    "schema,code",
+    [
+        (
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+            '<xs:include schemaLocation="secret.xsd"/></xs:schema>',
+            "schema_incomplete",
+        ),
+        ("<not-closed>", "invalid_schema"),
+    ],
+)
+def test_xslt_target_acquisition_failure_is_a_redacted_fault(preview, schema, code):
+    err, result = preview(
+        {"main.xsl": sheet(MATCH), "in.xml": "<root/>", "schema.xsd": schema},
+        document={"path": "in.xml"},
+        target_schema={"source": {"path": "schema.xsd"}},
+    )
+    assert err
+    assert result["fault"]["code"] == code
+    assert result["fault"]["message"] == "XSLT target schema rejected"
+    assert "secret.xsd" not in str(result) and "not-closed" not in str(result)

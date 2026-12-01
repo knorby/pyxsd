@@ -6,7 +6,9 @@ import json
 import re
 import sys
 from collections import Counter
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from typing import BinaryIO, Literal, NoReturn, cast
 from urllib.parse import quote, urljoin
 from xml.etree import ElementTree as ET
@@ -17,7 +19,7 @@ from pydantic import JsonValue
 from pyxsd import parse as parse_document
 from pyxsd.binding import ParseModes
 from pyxsd.document import Document
-from pyxsd.exceptions import PyXSDError
+from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.introspection import (
     describe_component,
     describe_schema,
@@ -48,10 +50,19 @@ from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schema_base import SchemaBase
 from pyxsd.schema_context import last_components, remember_components
 from pyxsd.source_spans import SourceIndex
+from pyxsd.validation import ValidationReport
+from pyxsd.xdm import XdmArray, XdmFunction, XdmMap, XdmSequence
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy, XmlTreeLimitError
 from pyxsd.xslt import ExecutionLimits, ResultEntry, XsltInvocationError, XsltProcessor
-from pyxsd.xslt.errors import ERROR_NAMESPACE, IMPLEMENTATION_BUDGET_CODE, XsltError
+from pyxsd.xslt.errors import (
+    ERROR_NAMESPACE,
+    IMPLEMENTATION_BUDGET_CODE,
+    XsltDynamicError,
+    XsltError,
+)
+from pyxsd.xslt.results import ResultShapeError, TransformationResult
+from pyxsd.xslt.runtime.builder import build_result_tree
 from pyxsd.xslt.serialization import Serializer
 
 from .cache import (
@@ -67,6 +78,7 @@ from .config import Limits
 from .contracts import BatchValidationItem, SchemaRef, ToolFault
 from .encoding import encode_value
 from .errors import ToolError
+from .structural import compare_elements
 from .worker_protocol import (
     BatchParseOperation,
     ComparisonOperation,
@@ -183,14 +195,14 @@ def _raise_xslt_fault(error: BaseException, phase: str) -> NoReturn:
 
 def _xslt_source(
     operation: XsltPreviewOperation, capture: InputCapture, cache: SchemaCache, version: str
-) -> tuple[XdmDocument, ...]:
+) -> tuple[tuple[XdmDocument, ...], ET.Element | None, dict[str, JsonValue] | None]:
     if operation.document is None:
-        return ()
+        return (), None, None
     path = operation.document.path
     policy = InputResourcePolicy(capture, cache.limits)
     try:
         data = policy.read(path, base=None, purpose="instance")
-        policy.parse(data, NamespaceContext())
+        root = policy.parse(data, NamespaceContext())
         uri = _xslt_uri(path)
         source = XdmDocument.parse(data.content, document_uri=uri, source_name=uri)
     except (FileNotFoundError, PyXSDError, ET.ParseError) as error:
@@ -198,18 +210,88 @@ def _xslt_source(
             _raise_xslt_fault(error, "source")
         raise ToolError("invalid_xml", "XSLT source XML could not be read") from error
     if operation.source_schema is not None:
-        try:
-            with cache.acquire(_for_schema(operation, operation.source_schema, version)) as schema:
-                require_complete_schema(schema)
-                document = _schema_parse(schema, data.source_id)
-        except ToolError as error:
-            raise ToolError(error.fault.code, "XSLT source schema rejected") from error
-        except PyXSDError as error:
-            fault = _operational_fault(error, "invalid_schema", None)
-            raise ToolError(fault.code, "XSLT source schema rejected") from error
+        with _xslt_schema(operation, operation.source_schema, cache, version, "source") as schema:
+            document = _schema_parse(schema, data.source_id)
         if not document.is_valid:
             raise ToolError("invalid_source", "XSLT source document failed schema validation")
-    return (source,)
+        return (source,), root, _xslt_report(document.report, cache.limits)
+    return (source,), root, None
+
+
+@contextmanager
+def _xslt_schema(
+    operation: XsltPreviewOperation,
+    ref: SchemaRef,
+    cache: SchemaCache,
+    version: str,
+    stage: Literal["source", "target"],
+) -> Iterator[CompiledSchema]:
+    """Lease a complete schema and keep authored paths out of operational faults."""
+    with ExitStack() as stack:
+        try:
+            schema = stack.enter_context(cache.acquire(_for_schema(operation, ref, version)))
+            require_complete_schema(schema)
+            yield schema
+        except ToolError as error:
+            raise ToolError(error.fault.code, f"XSLT {stage} schema rejected") from error
+        except ResultShapeError:
+            raise
+        except PyXSDError as error:
+            fault = _operational_fault(error, "invalid_schema", None)
+            raise ToolError(fault.code, f"XSLT {stage} schema rejected") from error
+
+
+def _xslt_report(report: ValidationReport, limits: Limits) -> dict[str, JsonValue]:
+    data = cast(dict[str, JsonValue], report.to_dict())
+    issues = cast(list[JsonValue], data["issues"])
+    retained = issues[: limits.page_items]
+    data["issues"] = retained
+    data["suppressed_count"] = report.suppressed_count + len(issues) - len(retained)
+    return data
+
+
+def _check_xslt_principal(sequence: XdmSequence) -> None:
+    # Native document delivery can flatten arrays; a raw function item is never XML.
+    if any(isinstance(item, (XdmArray, XdmMap, XdmFunction)) for item in sequence):
+        raise ResultShapeError("Target schema validation requires a document result")
+
+
+def _xslt_target(
+    result: TransformationResult,
+    operation: XsltPreviewOperation,
+    ref: SchemaRef,
+    cache: SchemaCache,
+    version: str,
+) -> tuple[bool, dict[str, JsonValue]]:
+    entry = result.principal_entry
+    try:
+        _ = result.principal_tree
+    except ResultShapeError:
+        # JSON/adaptive stylesheet delivery may omit the document view. Build
+        # it only after serialization so it cannot change the native bytes.
+        try:
+            tree = build_result_tree(entry.raw, output_uri=entry.output_uri)
+        except XsltDynamicError as error:
+            raise ResultShapeError("Target schema validation requires a document result") from error
+        result = replace(result, principal_entry=replace(entry, tree=tree))
+    with _xslt_schema(operation, ref, cache, version, "target") as schema:
+        try:
+            document = result._to_document(schema, uri=None, capture=False)
+        except ValidationError as error:
+            return False, _xslt_report(error.report, cache.limits)
+        return True, _xslt_report(document.report, cache.limits)
+
+
+def _xslt_candidate_xml(
+    principal: XsltSerializedResult, policy: InputResourcePolicy
+) -> tuple[bool | None, ET.Element | None]:
+    if principal.serialization.method not in {"xml", "xhtml"}:
+        return None, None
+    try:
+        data = ResourceData("candidate.xml", base64.b64decode(principal.data))
+        return True, policy.parse(data, NamespaceContext(), serialized_text=principal.text)
+    except ET.ParseError:
+        return False, None
 
 
 def _execute_xslt(
@@ -217,7 +299,7 @@ def _execute_xslt(
 ) -> dict[str, JsonValue]:
     capture = capture_from_wire(operation.capture)
     spec = operation.transform
-    source = _xslt_source(operation, capture, cache, version)
+    source, source_root, source_report = _xslt_source(operation, capture, cache, version)
     phase = "static"
     try:
         resources = _XsltResources(operation, capture, cache.limits)
@@ -239,11 +321,35 @@ def _execute_xslt(
             output_uri=spec.output_uri,
             principal_serialization=overrides,
             limits=ExecutionLimits(max_output_bytes=cache.limits.output_bytes),
+            _check_principal=_check_xslt_principal if operation.target_schema is not None else None,
         )
+        valid, target_report = (
+            (None, None)
+            if operation.target_schema is None
+            else _xslt_target(result, operation, operation.target_schema, cache, version)
+        )
+        principal = _xslt_serialized(result.principal_entry)
+        well_formed, candidate_root = _xslt_candidate_xml(
+            principal, InputResourcePolicy(capture, cache.limits)
+        )
+        report: dict[str, JsonValue] = {"source": source_report, "target": target_report}
+        malformed = "Candidate is not well-formed XML"
+        if well_formed is False:
+            report["fault"] = ToolFault(code="invalid_xml", message=malformed).model_dump(
+                mode="json"
+            )
+        structural: dict[str, JsonValue] | None = None
+        if source_root is not None:
+            reason = "Candidate serialization is not XML" if well_formed is None else malformed
+            structural = (
+                {"available": False, "reason": reason}
+                if candidate_root is None
+                else compare_elements(source_root, candidate_root, limit=cache.limits.page_items)
+            )
         return cast(
             dict[str, JsonValue],
             XsltPreviewResult(
-                principal=_xslt_serialized(result.principal_entry),
+                principal=principal,
                 secondary={uri: _xslt_serialized(entry) for uri, entry in result.secondary.items()},
                 messages=[
                     XsltPreviewMessage(
@@ -254,8 +360,18 @@ def _execute_xslt(
                     )
                     for message in result.messages
                 ],
+                valid=valid,
+                well_formed=well_formed,
+                report=report,
+                structural_diff=structural,
             ).model_dump(mode="json"),
         )
+    except ResultShapeError as error:
+        raise ToolError(
+            "xslt_validation_error",
+            "Target schema validation requires a document result",
+            details={"phase": "validation", "code": "result_shape"},
+        ) from error
     except (PyXSDError, ValueError, ET.ParseError, LookupError) as error:
         _raise_xslt_fault(error, phase)
 

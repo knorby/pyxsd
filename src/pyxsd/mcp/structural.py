@@ -37,11 +37,17 @@ def _index(root: Element) -> dict[tuple[tuple[str, int], ...], str]:
 
 def compare(operation: StructuralDiffOperation, limits: Limits) -> dict[str, JsonValue]:
     policy = InputResourcePolicy(capture_from_wire(operation.capture), limits)
-    indexes = []
+    roots = []
     for reference in (operation.original, operation.candidate):
         data = policy.read(reference.path, base=None, purpose="instance")
-        indexes.append(_index(policy.parse(data, NamespaceContext())))
-    before, after = indexes
+        roots.append(policy.parse(data, NamespaceContext()))
+    return compare_elements(*roots, limit=operation.limit)
+
+
+def compare_elements(
+    original: Element, candidate: Element, *, limit: int | None
+) -> dict[str, JsonValue]:
+    before, after = _index(original), _index(candidate)
     changes: list[JsonValue] = []
     total = 0
     for path in sorted(before.keys() | after.keys()):
@@ -49,7 +55,7 @@ def compare(operation: StructuralDiffOperation, limits: Limits) -> dict[str, Jso
         if old == new:
             continue
         total += 1
-        if operation.limit is None or len(changes) < operation.limit:
+        if limit is None or len(changes) < limit:
             changes.append(
                 {
                     "path": [{"name": name, "index": index} for name, index in path],

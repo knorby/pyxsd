@@ -82,6 +82,10 @@ class XsltPreviewResult(WireModel):
     principal: XsltSerializedResult
     secondary: dict[str, XsltSerializedResult]
     messages: list[XsltPreviewMessage]
+    valid: bool | None
+    well_formed: bool | None
+    report: dict[str, JsonValue]
+    structural_diff: dict[str, JsonValue] | None
 
 
 def reply_frame_budget(limits: Limits, request: WireModel) -> int | None:
