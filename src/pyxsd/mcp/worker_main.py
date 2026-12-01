@@ -121,17 +121,18 @@ _RELAXNG_COMPONENT_KINDS = frozenset(
 )
 _XSLT_CAPTURE_ORIGIN = "https://capture.invalid/"
 _MALFORMED_CANDIDATE = "Candidate is not well-formed XML"
-_XSLT_MESSAGE_FILE_URI = re.compile(r"(?i)file://[^\s\"'<>;,)\]}]+")
+_XSLT_MESSAGE_FILE_URI = re.compile(r"(?i)file:[^\s\"'<>;,)\]}]+")
 _XSLT_MESSAGE_PATH = re.compile(
-    r"(?<![\w:/])(?:"
+    r"(?:"
     r"/(?:Users|home|private|tmp|var|etc|opt|srv|root|mnt)/[^\s\"'<>;,)\]}]+"
-    r"|[A-Za-z]:\\[^\s\"'<>;,)\]}]*"
+    r"|(?<!\w)[A-Za-z]:[/\\](?![\\/])[^\s\"'<>;,)\]}]*"
     r"|\\\\[^\s\"'<>;,)\]}]+"
     r")"
 )
 _XSLT_MESSAGE_SECRET = re.compile(
     r"(?i)\b(access[_-]?token|api[_-]?key|password|passwd|secret|credential|authorization)"
-    r"\b(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+    r"\b(\s*[:=]\s*)"
+    r"(?:(?:Bearer|Basic|Digest|Token|Bot)\s+[^\s,;]+|\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
 
 

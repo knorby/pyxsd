@@ -897,14 +897,19 @@ def test_xslt_reply_frame_budget_covers_bounded_sidecars(tmp_path):
 def test_xslt_message_redaction_covers_paths_and_secret_assignments():
     message = (
         "open /Users/alice/private.txt and C:\\Users\\alice\\data.xml; "
-        "access_token=abc123 password: hunter2 https://example.invalid/Users/alice"
+        "file:/Users/alice/private.xml C:/Users/alice/data.xml "
+        "path:/Users/alice/x access_token=abc123 password: hunter2 "
+        "Authorization: Bearer secret-token AUTHORIZATION: bearer MixedCase123 "
+        "https://example.test/a/b"
     )
     redacted = worker_main._bound_messages(
         [XsltPreviewMessage(text=message, terminate=False)], Limits()
     )
     assert redacted[0].text == (
-        "open [redacted] and [redacted]; access_token=[redacted] "
-        "password: [redacted] https://example.invalid/Users/alice"
+        "open [redacted] and [redacted]; [redacted] [redacted] "
+        "path:[redacted] access_token=[redacted] password: [redacted] "
+        "Authorization: [redacted] AUTHORIZATION: [redacted] "
+        "https://example.test/a/b"
     )
 
 

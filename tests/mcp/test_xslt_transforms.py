@@ -518,6 +518,59 @@ def test_successful_message_redacts_source_host_uri_and_keeps_principal_bytes(pr
     assert "file://" not in str(result)
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("file:/Users/alice/private.xml", "diagnostic [redacted]"),
+        ("C:/Users/alice/data.xml", "diagnostic [redacted]"),
+        ("path:/Users/alice/x", "diagnostic path:[redacted]"),
+        ("Authorization: Bearer abc123", "diagnostic Authorization: [redacted]"),
+        (
+            "AUTHORIZATION: bearer MixedCase123",
+            "diagnostic AUTHORIZATION: [redacted]",
+        ),
+    ],
+)
+def test_successful_message_redacts_common_diagnostic_bypass_spellings(preview, value, expected):
+    style = sheet(
+        '<xsl:template match="/">'
+        '<xsl:message>diagnostic <xsl:value-of select="/root"/></xsl:message>'
+        "<xsl:text>exact-bytes</xsl:text>"
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style, "in.xml": f"<root>{value}</root>"},
+        document={"path": "in.xml"},
+        recipe={"method": "text"},
+    )
+    assert not err, result
+    assert candidate_bytes(result) == b"exact-bytes"
+    (message,) = result["xslt"]["messages"]
+    assert message["text"] == expected
+    assert value not in str(result)
+    assert "abc123" not in str(result)
+    assert "MixedCase123" not in str(result)
+
+
+def test_safe_http_message_is_not_redacted_as_a_host_path(preview):
+    safe = "https://example.test/a/b?token=visible"
+    style = sheet(
+        '<xsl:template match="/">'
+        '<xsl:message>diagnostic <xsl:value-of select="/root"/></xsl:message>'
+        "<xsl:text>exact-bytes</xsl:text>"
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style, "in.xml": f"<root>{safe}</root>"},
+        document={"path": "in.xml"},
+        recipe={"method": "text"},
+    )
+    assert not err, result
+    (message,) = result["xslt"]["messages"]
+    assert message["text"] == f"diagnostic {safe}"
+    assert candidate_bytes(result) == b"exact-bytes"
+
+
 def test_message_redaction_precedes_truncation_at_the_boundary(preview):
     host_uri = "file:///Users/alice/private/data.xml"
     prefix = "a" * 70
@@ -546,7 +599,7 @@ def test_message_redaction_precedes_truncation_at_the_boundary(preview):
 
 
 def test_message_redaction_precedes_aggregate_budget(tmp_path):
-    host_uri = "file:///Users/alice/private/data.xml"
+    host_uri = "file:/Users/alice/private/data.xml"
     repeated = " ".join([host_uri] * 100)
     style = sheet(
         '<xsl:template name="start">'
