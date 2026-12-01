@@ -389,6 +389,12 @@ class TransformationResult:
         :raises TypeError: The schema is neither a compiled XSD or RELAX NG
             schema nor ``None``.
         """
+        return self._to_document(schema, uri=uri, capture=True)
+
+    def _to_document(
+        self, schema: Schema | RelaxNGSchema | None, *, uri: str | None, capture: bool
+    ) -> Document:
+        """Bind a result, optionally omitting the schema-bound XDM view for verdicts."""
         from pyxsd.relaxng import RelaxNGSchema
         from pyxsd.schema import Schema
         from pyxsd.xslt.adapter import _document_from_xdm, _document_tree
@@ -398,7 +404,7 @@ class TransformationResult:
             raise TypeError("schema must be a compiled pyxsd Schema, RelaxNGSchema, or None")
         result_kind = "principal" if uri is None else "secondary"
         tree = _document_tree(entry, result_kind=result_kind)
-        document = _document_from_xdm(tree, schema, result_kind=result_kind)
+        document = _document_from_xdm(tree, schema, result_kind=result_kind, capture=capture)
         if not document.is_valid:
             raise ValidationError(
                 "the transformation result is not valid against the target schema: "

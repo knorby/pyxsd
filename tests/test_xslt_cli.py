@@ -872,13 +872,35 @@ def test_explicit_file_output_base_is_an_identity_not_a_destination(tmp_path: Pa
 
 
 def test_opaque_output_base_does_not_make_a_nonhierarchical_uri_writable(tmp_path: Path) -> None:
-    sheet = _result_stylesheet(tmp_path, "one.txt")
+    sheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template"><xsl:message>executed</xsl:message>'
+        '<xsl:result-document href="one.txt">secondary</xsl:result-document></xsl:template>',
+    )
     result = _run(
         "xslt", sheet, "--output-uri", "http:foo/bar", "--result-dir", "results", cwd=tmp_path
     )
 
     _assert_error(result, 3, b"unsafe secondary result")
+    assert b"executed" not in result.stderr
     assert list(tmp_path.iterdir()) == [sheet]
+
+
+def test_opaque_output_uri_is_retained_without_result_mapping(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(
+        tmp_path, "urn:output:secondary", principal='<xsl:value-of select="current-output-uri()"/>'
+    )
+    result = _run("xslt", sheet, "--output-uri", "urn:output:principal", cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"urn:output:principal"
+    assert result.stderr.endswith(b"secondary result retained: urn:output:secondary\n")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+def test_secondary_mapper_refuses_an_unmappable_resolved_identity() -> None:
+    with pytest.raises(ResourcePolicyError, match=r"unsafe secondary result.*urn:output:secondary"):
+        xslt_cli._relative_destination("urn:output:secondary", "https://example.test/output.xml")
 
 
 def test_unparseable_retained_result_uri_is_operational(tmp_path: Path) -> None:
@@ -1742,6 +1764,47 @@ def test_source_schema_preserves_a_base_uri_override(tmp_path: Path) -> None:
     assert result.stdout == f"{base}|{source.as_uri()}".encode("ascii")
 
 
+@pytest.mark.parametrize("validate", [False, True], ids=["base-override", "source-schema"])
+def test_symlinked_source_keeps_the_resolved_document_uri(
+    tmp_path: Path, validate: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="concat(document-uri(/), \'|\', '
+        'base-uri(/))"/></xsl:template>',
+    )
+    target = tmp_path / "input.xml"
+    target.write_bytes(b"<doc><n>7</n></doc>")
+    source = tmp_path / "input-link.xml"
+    source.symlink_to(target)
+    resolved_uri = target.resolve().as_uri()
+    base_uri = "urn:explicit:input"
+    options = (
+        ("--source-schema", _schema_path(tmp_path, "source.xsd", _SOURCE_XSD))
+        if validate
+        else ("--base-uri", base_uri)
+    )
+    reads: list[str] = []
+    read_resource = xslt_cli._CliResources.read
+
+    def record_read(self: Any, source: str, *, base: str | None, purpose: Any) -> Any:
+        if purpose == "instance":
+            reads.append(source)
+        return read_resource(self, source, base=base, purpose=purpose)
+
+    monkeypatch.setattr(xslt_cli._CliResources, "read", record_read)
+
+    baseline = _run("xslt", stylesheet, source, cwd=tmp_path)
+    captured = _run("xslt", stylesheet, source, *options, cwd=tmp_path)
+
+    assert baseline.returncode == captured.returncode == 0, (baseline.stderr, captured.stderr)
+    assert baseline.stdout == f"{resolved_uri}|{resolved_uri}".encode("ascii")
+    assert captured.stdout == f"{resolved_uri}|{resolved_uri if validate else base_uri}".encode(
+        "ascii"
+    )
+    assert reads == [resolved_uri]
+
+
 def test_source_schema_requires_an_admitted_capture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1967,6 +2030,57 @@ def test_json_result_with_a_target_schema_is_a_shape_failure(tmp_path: Path) -> 
     assert b"not a document tree" in result.stderr
     assert b"Traceback" not in result.stderr
     assert not output.exists()
+
+
+def test_json_array_of_elements_is_rejected_before_publication(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template">'
+        '<xsl:result-document href="secondary.txt" method="text">secondary</xsl:result-document>'
+        '<xsl:variable name="node" as="element()"><out><a>1</a></out></xsl:variable>'
+        '<xsl:sequence select="[$node]"/></xsl:template>',
+        output='method="json"',
+    )
+    target = _schema_path(tmp_path, "target.xsd", _TARGET_XSD)
+    principal = tmp_path / "principal.json"
+    secondary = tmp_path / "results"
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        "--target-schema",
+        target,
+        "-o",
+        principal,
+        "--result-dir",
+        secondary,
+        cwd=tmp_path,
+    )
+
+    _assert_error(result, 3, b"not a document tree")
+    assert not principal.exists()
+    assert not secondary.exists()
+
+
+def test_cli_target_validation_does_not_capture_a_second_xdm_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template"><out><a>1</a></out></xsl:template>',
+        output='method="xml" omit-xml-declaration="yes"',
+    )
+    target = _schema_path(tmp_path, "target.xsd", _TARGET_XSD)
+
+    def reject_capture(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("target verdict captured another XDM tree")
+
+    monkeypatch.setattr("pyxsd.xdm.document._capture_element", reject_capture)
+    result = _run("xslt", stylesheet, "--target-schema", target, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"<out><a>1</a></out>"
+    assert result.stderr == b""
 
 
 @pytest.mark.parametrize(

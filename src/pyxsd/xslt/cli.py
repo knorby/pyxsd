@@ -29,6 +29,7 @@ from pyxsd.resource_policy import ResourceData, ResourcePolicyError, ResourcePur
 from pyxsd.resource_refs import require_local_reference, resolve_reference
 from pyxsd.schema import Schema
 from pyxsd.validation import ValidationReport
+from pyxsd.xdm import XdmArray
 from pyxsd.xdm.document import CaptureSource, element_from_xdm
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xslt.errors import XsltDynamicError
@@ -375,8 +376,14 @@ def _validate_source(schema: Schema | RelaxNGSchema, source: "_SourceInput") -> 
 
 def _validate_target(result: TransformationResult, schema: Schema | RelaxNGSchema) -> None:
     """Validate a fresh result-tree view without reserializing the candidate."""
+    # Document delivery flattens arrays; the serialized result still has
+    # the original array shape, which is not an XML validation candidate.
+    if any(isinstance(item, XdmArray) for item in result.principal):
+        raise ResultShapeError(
+            "the principal result is not a document tree; target validation requires XML documents"
+        )
     try:
-        result.to_document(schema)
+        result._to_document(schema, uri=None, capture=False)
     except ValidationError as error:
         raise _InvalidDocument("target", error.report) from error
 
@@ -547,8 +554,12 @@ class _CliOutputs:
         self.principal = None if args.o is None else _explicit_path(args.o)
         self.root = None if args.result_dir is None else _explicit_path(args.result_dir)
         self.base_uri: str | None = args.output_uri
-        if self.root is not None and self.base_uri is None:
-            self.base_uri = _RESULT_BASE
+        if self.root is not None:
+            if self.base_uri is None:
+                self.base_uri = _RESULT_BASE
+            parts = _split_result_uri(self.base_uri)
+            if not parts.netloc and not parts.path.startswith("/"):
+                raise _unsafe_uri(self.base_uri)
         self.overwrite: bool = args.overwrite
 
     def _authorize_secondary_reference(self, href: str) -> None:
@@ -729,13 +740,16 @@ def _source_input(
     path = Path(args.input)
     if args.base_uri is None and not capture_path:
         return _SourceInput(path, path=path)
-    data = resources.read(os.fspath(path.absolute()), base=None, purpose="instance")
+    # Resolve the caller's path once. The local file-URI policy reads that
+    # resolved path without resolving the original symlink again.
+    document_uri = path.resolve().as_uri()
+    data = resources.read(document_uri, base=None, purpose="instance")
     budget.charge_resource_bytes(len(data.content))
     return _SourceInput(
         XdmDocument.parse(
             data.content,
-            source_name=data.source_id,
-            document_uri=Path(data.source_id).as_uri(),
+            source_name=os.fspath(path),
+            document_uri=document_uri,
             base_uri=args.base_uri,
         )
     )
