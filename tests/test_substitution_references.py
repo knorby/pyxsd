@@ -39,6 +39,27 @@ UNRESOLVED_XSI_TYPE_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
 </xs:schema>"""
 
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+IMPORTED_NS = "urn:imported"
+CONSUMER_NS = "urn:consumer"
+
+MISSING_TYPE_IMPORT_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
+  xmlns:t="{IMPORTED_NS}" targetNamespace="{IMPORTED_NS}"
+  elementFormDefault="qualified">
+  <xs:element name="item" type="t:Missing"/>
+</xs:schema>"""
+
+UNRESOLVED_TYPE_REF_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
+  xmlns:a="{IMPORTED_NS}" xmlns:c="{CONSUMER_NS}"
+  targetNamespace="{CONSUMER_NS}" elementFormDefault="qualified">
+  <xs:import namespace="{IMPORTED_NS}" schemaLocation="imported.xsd"/>
+  <xs:complexType name="empty"/>
+  <xs:complexType name="holder">
+    <xs:sequence>
+      <xs:element ref="a:item"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:element name="root" type="c:holder"/>
+</xs:schema>"""
 
 SUBSTITUTION_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
   xmlns:t="{TARGET_NS}" targetNamespace="{TARGET_NS}"
@@ -65,6 +86,23 @@ def _parse(tmp_path, schema_string: str, instance_string: str, mode=ParseModes.N
     schema_path.write_text(schema_string, encoding="utf-8")
     instance_path.write_text(instance_string, encoding="utf-8")
     compiled = Schema.compile(schema_path, mode=mode)
+    return compiled, compiled.parse(instance_path)
+
+
+def _compile_unresolved_type_reference(tmp_path):
+    (tmp_path / "imported.xsd").write_text(MISSING_TYPE_IMPORT_SCHEMA, encoding="utf-8")
+    consumer_path = tmp_path / "consumer.xsd"
+    consumer_path.write_text(UNRESOLVED_TYPE_REF_SCHEMA, encoding="utf-8")
+    return Schema.compile(consumer_path, mode=ParseModes.NAMESPACED)
+
+
+def _parse_consumer(tmp_path, instance_string: str):
+    (tmp_path / "imported.xsd").write_text(MISSING_TYPE_IMPORT_SCHEMA, encoding="utf-8")
+    consumer_path = tmp_path / "consumer.xsd"
+    consumer_path.write_text(UNRESOLVED_TYPE_REF_SCHEMA, encoding="utf-8")
+    compiled = Schema.compile(consumer_path, mode=ParseModes.NAMESPACED)
+    instance_path = tmp_path / "instance.xml"
+    instance_path.write_text(instance_string, encoding="utf-8")
     return compiled, compiled.parse(instance_path)
 
 
@@ -137,6 +175,42 @@ class TestUnresolvedReference:
         assert descriptor.isNillable() is False
         assert descriptor.getBlock() is None
         assert descriptor.isAbstract() is False
+
+
+class TestResolvedReferenceWithUnresolvedType:
+    """A recorded target declaration whose declared type does not resolve.
+
+    ``xsi:type`` recovery is deliberate for this state -- the override has a
+    real declaration to stand in for, and ``is_valid_xsi_type`` accepts a
+    ``None`` declared type -- unlike a reference with no target at all.
+    """
+
+    def test_xsi_type_recovery_is_preserved(self, tmp_path):
+        compiled = _compile_unresolved_type_reference(tmp_path)
+        descriptor = compiled.classes["holder"].__dict__["item"]
+        assert descriptor._referredElement() is not None
+        assert descriptor.getType() is None
+
+        instance_path = tmp_path / "instance.xml"
+        instance_path.write_text(
+            f'<c:root xmlns:c="{CONSUMER_NS}" xmlns:a="{IMPORTED_NS}" '
+            f'xmlns:xsi="{XSI_NS}"><a:item xsi:type="c:empty"/>'
+            f'<a:item xsi:type="c:empty"/></c:root>',
+            encoding="utf-8",
+        )
+        document = compiled.parse(instance_path)
+
+        assert "unknown-type" not in _codes(document.report, "instance")
+        assert [type(child).__name__ for child in document.root._children_] == ["empty", "empty"]
+
+    def test_no_override_still_reports_unknown_type(self, tmp_path):
+        _, document = _parse_consumer(
+            tmp_path,
+            f'<c:root xmlns:c="{CONSUMER_NS}" xmlns:a="{IMPORTED_NS}"><a:item>x</a:item></c:root>',
+        )
+
+        assert "unknown-type" in _codes(document.report, "instance")
+        assert not document.root._children_, document.report.errors
 
 
 class TestResolvedSubstitutionReferences:

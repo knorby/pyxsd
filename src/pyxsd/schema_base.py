@@ -1631,18 +1631,22 @@ class SchemaBase:
         the declared type is kept. Returns ``None`` when no type can
         be resolved.
 
-        An element reference with no resolved target has no declared
-        type for an ``xsi:type`` override to refine: the override
+        An element reference with no recorded target declaration has no
+        declaration for an ``xsi:type`` override to refine: the override
         cannot make the occurrence valid, so it is not dispatched. The
-        caller reports the unknown type and drops the occurrence.
+        caller reports the unknown type and drops the occurrence. A
+        reference whose target exists but whose declared type does not
+        resolve still reaches the dispatch: ``is_valid_xsi_type``
+        deliberately accepts a ``None`` declared type, and the override
+        supplies the type the declaration could not.
         """
-        subElCls = descriptor.getType() if descriptor is not None else None
         if (
-            subElCls is None
-            and descriptor is not None
+            descriptor is not None
             and getattr(descriptor, "isElementRef", False)
+            and descriptor._referredElement() is None
         ):
             return None
+        subElCls = descriptor.getType() if descriptor is not None else None
         xsiTypeName = xsi.xsi_type_name(subElement)
         if xsiTypeName is None:
             return cls._conditionalType(descriptor, subElCls, subElement)
