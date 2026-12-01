@@ -121,6 +121,18 @@ _RELAXNG_COMPONENT_KINDS = frozenset(
 )
 _XSLT_CAPTURE_ORIGIN = "https://capture.invalid/"
 _MALFORMED_CANDIDATE = "Candidate is not well-formed XML"
+_XSLT_MESSAGE_FILE_URI = re.compile(r"(?i)file://[^\s\"'<>;,)\]}]+")
+_XSLT_MESSAGE_PATH = re.compile(
+    r"(?<![\w:/])(?:"
+    r"/(?:Users|home|private|tmp|var|etc|opt|srv|root|mnt)/[^\s\"'<>;,)\]}]+"
+    r"|[A-Za-z]:\\[^\s\"'<>;,)\]}]*"
+    r"|\\\\[^\s\"'<>;,)\]}]+"
+    r")"
+)
+_XSLT_MESSAGE_SECRET = re.compile(
+    r"(?i)\b(access[_-]?token|api[_-]?key|password|passwd|secret|credential|authorization)"
+    r"\b(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
 
 
 class _XsltMessageLike(Protocol):
@@ -314,23 +326,25 @@ def _bound_structural(
     raise ToolError("ipc_limit", "XSLT structural diff exceeds the reply budget")
 
 
+def _redact_xslt_message(text: str) -> str:
+    """Apply the fixed diagnostic policy before truncation or aggregate budgeting."""
+    redacted = _XSLT_MESSAGE_FILE_URI.sub("[redacted]", text)
+    redacted = _XSLT_MESSAGE_PATH.sub("[redacted]", redacted)
+    return _XSLT_MESSAGE_SECRET.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}[redacted]", redacted
+    )
+
+
 def _bound_messages(
     messages: Iterable[_XsltMessageLike], limits: Limits
 ) -> list[XsltPreviewMessage]:
-    """Keep the native message list inside one bounded reply sidecar."""
-    retained = [
-        XsltPreviewMessage(
-            text=(
-                message.text
-                if limits.message_bytes is None
-                else message.text.encode("utf-8")[: limits.message_bytes].decode(
-                    "utf-8", errors="ignore"
-                )
-            ),
-            terminate=message.terminate,
-        )
-        for message in messages
-    ]
+    """Redact, then bound native messages inside one bounded reply sidecar."""
+    retained: list[XsltPreviewMessage] = []
+    for message in messages:
+        text = _redact_xslt_message(message.text)
+        if limits.message_bytes is not None:
+            text = text.encode("utf-8")[: limits.message_bytes].decode("utf-8", errors="ignore")
+        retained.append(XsltPreviewMessage(text=text, terminate=message.terminate))
     budget = limits.result_bytes
     if (
         budget is not None

@@ -1,5 +1,6 @@
 """Exercise captured XSLT previews through the execution tool and clean worker."""
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -493,6 +494,118 @@ def test_many_stylesheet_messages_fit_the_bounded_reply(preview):
     messages = result["xslt"]["messages"]
     assert len(messages) == 200
     assert {item["text"] for item in messages} == {message}
+
+
+def test_successful_message_redacts_source_host_uri_and_keeps_principal_bytes(preview):
+    host_uri = "file:///Users/alice/private/data.xml"
+    style = sheet(
+        '<xsl:template match="/">'
+        '<xsl:message>diagnostic <xsl:value-of select="/root"/></xsl:message>'
+        "<xsl:text>exact-bytes</xsl:text>"
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style, "in.xml": f"<root>{host_uri}</root>"},
+        document={"path": "in.xml"},
+        recipe={"method": "text"},
+    )
+    assert not err, result
+    assert candidate_bytes(result) == b"exact-bytes"
+    (message,) = result["xslt"]["messages"]
+    assert message["text"] == "diagnostic [redacted]"
+    assert host_uri not in str(result)
+    assert "/Users/alice" not in str(result)
+    assert "file://" not in str(result)
+
+
+def test_message_redaction_precedes_truncation_at_the_boundary(preview):
+    host_uri = "file:///Users/alice/private/data.xml"
+    prefix = "a" * 70
+    style = sheet(
+        '<xsl:template match="/">'
+        '<xsl:message><xsl:value-of select="/root"/></xsl:message>'
+        "<xsl:text>exact-bytes</xsl:text>"
+        "</xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style, "in.xml": f"<root>{prefix}{host_uri}</root>"},
+        document={"path": "in.xml"},
+        limits=Limits(enforced=True, output_bytes=2048, message_bytes=75),
+        recipe={"method": "text"},
+    )
+    assert not err, result
+    assert candidate_bytes(result) == b"exact-bytes"
+    (message,) = result["xslt"]["messages"]
+    expected = (prefix + "[redacted]")[:75]
+    assert message["text"] == expected
+    assert len(message["text"]) == 75
+    assert message["text"].startswith(prefix)
+    assert message["text"].endswith("[reda")
+    assert "file:" not in message["text"]
+    assert "/Users" not in str(result)
+
+
+def test_message_redaction_precedes_aggregate_budget(tmp_path):
+    host_uri = "file:///Users/alice/private/data.xml"
+    repeated = " ".join([host_uri] * 100)
+    style = sheet(
+        '<xsl:template name="start">'
+        f"<xsl:message>first {repeated}</xsl:message>"
+        f"<xsl:message>second {repeated}</xsl:message>"
+        "<xsl:text>ok</xsl:text>"
+        "</xsl:template>"
+    )
+    limits = Limits(
+        enforced=True,
+        output_bytes=8192,
+        message_bytes=8192,
+        result_bytes=4096,
+    )
+
+    async def scenario():
+        async with connected(
+            tmp_path,
+            enabled_groups={"workspaces", "execution"},
+            limits=limits,
+        ) as (client, _services):
+            workspace = await create_workspace(client)
+            put = await client.call_tool(
+                "pyxsd_put_files",
+                {"workspace_id": workspace, "files": [{"path": "main.xsl", "text": style}]},
+            )
+            assert not put.is_error
+            result = await client.call_tool(
+                "pyxsd_preview_transform",
+                {
+                    "workspace_id": workspace,
+                    "transform": {
+                        "kind": "xslt",
+                        "stylesheet": {"path": "main.xsl"},
+                        "initial_template": "start",
+                        "method": "text",
+                    },
+                },
+            )
+            payload = structured(result)
+            assert not result.is_error, payload
+            (spilled,) = payload["artifacts"]
+            assert spilled["kind"] == "result"
+            retained = bytearray()
+            for offset in range(0, spilled["size"], 800):
+                read = await client.call_tool(
+                    "pyxsd_read_artifact",
+                    {"artifact_id": spilled["id"], "offset": offset, "length": 800},
+                )
+                assert not read.is_error, structured(read)
+                retained.extend(base64.b64decode(structured(read)["data"]["data"]))
+            envelope = json.loads(retained)
+            messages = envelope["data"]["xslt"]["messages"]
+            assert len(messages) == 2
+            assert all(message["text"].count("[redacted]") == 100 for message in messages)
+            assert "file://" not in retained.decode("utf-8")
+            assert "/Users/alice" not in retained.decode("utf-8")
+
+    anyio.run(scenario)
 
 
 def test_reply_with_excessive_message_envelope_still_hits_ipc_limit(preview):

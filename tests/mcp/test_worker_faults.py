@@ -894,6 +894,20 @@ def test_xslt_reply_frame_budget_covers_bounded_sidecars(tmp_path):
     assert reply_frame_budget(limits, base_operation(snapshot)) == 512
 
 
+def test_xslt_message_redaction_covers_paths_and_secret_assignments():
+    message = (
+        "open /Users/alice/private.txt and C:\\Users\\alice\\data.xml; "
+        "access_token=abc123 password: hunter2 https://example.invalid/Users/alice"
+    )
+    redacted = worker_main._bound_messages(
+        [XsltPreviewMessage(text=message, terminate=False)], Limits()
+    )
+    assert redacted[0].text == (
+        "open [redacted] and [redacted]; access_token=[redacted] "
+        "password: [redacted] https://example.invalid/Users/alice"
+    )
+
+
 def test_xslt_sidecar_bounds_shrink_or_fail_within_the_reply_budget():
     limits = Limits(enforced=True, result_bytes=200, page_items=50, message_bytes=64)
     report = {
