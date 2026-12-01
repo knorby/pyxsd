@@ -301,6 +301,10 @@ def _path_components(path: str, uri: str) -> tuple[str, ...]:
             # by an incomplete second escape. Windows device names are unsafe
             # even with a suffix, and trailing dots can alias other names.
             raise _unsafe_uri(uri)
+        try:
+            os.fsencode(name)
+        except UnicodeEncodeError as error:
+            raise _unsafe_uri(uri) from error
         components.append(name)
     return tuple(components)
 

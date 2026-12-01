@@ -1,4 +1,4 @@
-"""Subprocess tests for the schema-less XSLT command."""
+"""Entry-point and terminal tests for the schema-less XSLT command."""
 
 import os
 import signal
@@ -6,7 +6,10 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
+from tempfile import TemporaryFile
+from types import SimpleNamespace
 from xml.sax.saxutils import quoteattr
 
 import pytest
@@ -14,7 +17,10 @@ from tests.xslt.scheduler_support import NON_TAIL
 
 from conftest import assert_xml_canonically_equal, fixture_dir
 from pyxsd import __version__
+from pyxsd.__main__ import main as command_main
 from pyxsd.remote import HttpClientTransport, RemoteLimits, RemoteResponse
+from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.xslt.cli import _check_collisions, _path_key
 from pyxsd.xslt.cli import main as xslt_main
 
 _COMMAND = (sys.executable, "-m", "pyxsd")
@@ -36,9 +42,28 @@ def _stylesheet(
 def _run(
     *args: str | Path, cwd: Path, input_bytes: bytes = b""
 ) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        [*_COMMAND, *args], cwd=cwd, input=input_bytes, capture_output=True, timeout=30
-    )
+    """Invoke the command in process while preserving raw bytes on stdout."""
+    argv = [os.fspath(arg) for arg in args]
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        TemporaryFile(mode="w+b") as output,
+        TextIOWrapper(output, encoding="utf-8") as stdout,
+    ):
+        stderr = StringIO()
+        patch.chdir(cwd)
+        patch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(input_bytes)))
+        patch.setattr(sys, "stdout", stdout)
+        patch.setattr(sys, "stderr", stderr)
+        try:
+            status = command_main(argv)
+        except SystemExit as error:
+            assert isinstance(error.code, int)
+            status = error.code
+        stdout.flush()
+        output.seek(0)
+        return subprocess.CompletedProcess(
+            argv, status or 0, output.read(), stderr.getvalue().encode("utf-8")
+        )
 
 
 def _assert_error(
@@ -92,29 +117,21 @@ def test_output_path_receives_principal_bytes_instead_of_stdout(tmp_path: Path) 
     assert output.read_bytes() == b"file result"
 
 
-def test_omitted_source_runs_initial_template_without_reading_stdin(tmp_path: Path) -> None:
+def test_omitted_source_runs_initial_template_without_reading_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfdbinary: pytest.CaptureFixture[bytes]
+) -> None:
     stylesheet = _stylesheet(
         tmp_path,
         '<xsl:global-context-item use="absent"/>'
         '<xsl:template name="xsl:initial-template" visibility="public">ready</xsl:template>',
     )
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, "rb") as stdin, os.fdopen(write_fd, "wb"):
-        # An open, empty pipe blocks any attempt to consume stdin.
-        result = subprocess.run(
-            [*_COMMAND, "xslt", stylesheet],
-            stdin=stdin,
-            cwd=tmp_path,
-            capture_output=True,
-            timeout=30,
-        )
+    monkeypatch.setattr(sys, "stdin", None)
 
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == b"ready"
-    assert result.stderr == b""
+    assert xslt_main([str(stylesheet)]) == 0
+    assert capfdbinary.readouterr() == (b"ready", b"")
 
 
-def test_explicit_dash_reads_piped_xml_bytes(tmp_path: Path) -> None:
+def test_explicit_dash_reads_stdin_xml_bytes(tmp_path: Path) -> None:
     stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
     document = '<?xml version="1.0" encoding="UTF-16"?><doc>piped</doc>'
 
@@ -286,7 +303,9 @@ def test_runtime_and_static_parameters_use_separate_channels(tmp_path: Path) -> 
     assert result.stderr == b""
 
 
-def test_source_less_initial_template_ignores_stdin_bytes(tmp_path: Path) -> None:
+def test_source_less_initial_template_ignores_stdin_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfdbinary: pytest.CaptureFixture[bytes]
+) -> None:
     stylesheet = _stylesheet(
         tmp_path,
         '<xsl:param name="build" static="yes" select="\'debug\'"/>'
@@ -294,34 +313,25 @@ def test_source_less_initial_template_ignores_stdin_bytes(tmp_path: Path) -> Non
         '<xsl:template name="main" visibility="public">'
         "<xsl:value-of select=\"concat($build, ':', $mode)\"/></xsl:template>",
     )
-    payload = b"<<<not xml>>>"
-    read_fd, write_fd = os.pipe()
-    os.write(write_fd, payload)
-    with os.fdopen(read_fd, "rb") as stdin:
-        result = subprocess.run(
+    stdin = BytesIO(b"<<<not xml>>>")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=stdin))
+
+    assert (
+        xslt_main(
             [
-                *_COMMAND,
-                "xslt",
-                stylesheet,
+                str(stylesheet),
                 "--initial-template",
                 "main",
                 "--static-param",
                 "build=release",
                 "--param",
                 "mode=full",
-            ],
-            stdin=stdin,
-            cwd=tmp_path,
-            capture_output=True,
-            timeout=30,
+            ]
         )
-        unread = os.read(read_fd, len(payload))
-    os.close(write_fd)
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == b"release:full"
-    assert result.stderr == b""
-    assert unread == payload
+        == 0
+    )
+    assert capfdbinary.readouterr() == (b"release:full", b"")
+    assert stdin.tell() == 0
 
 
 def test_prefixed_parameter_names_resolve_against_the_stylesheet(tmp_path: Path) -> None:
@@ -924,7 +934,6 @@ def test_unsafe_secondary_reference_leaves_no_partial_or_outside_output(
     ("first", "second"),
     [
         ("one.txt", "ONE.txt"),
-        ("caf%C3%A9.txt", "cafe%CC%81.txt"),
         ("https://one.test/same.txt", "https://two.test/same.txt"),
         ("one.txt", "one.txt/child"),
         ("one.txt/child", "one.txt"),
@@ -938,6 +947,46 @@ def test_secondary_path_collisions_leave_no_outputs(
     result = _run("xslt", sheet, "--result-dir", "results", cwd=tmp_path)
 
     _assert_error(result, 3, b"output destination collision")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("report.txt", "REPORT.txt"), ("caf\u00e9.txt", "cafe\u0301.txt")],
+)
+def test_destination_collision_keys_do_not_depend_on_filesystem_encoding(
+    first: str, second: str
+) -> None:
+    first_path, second_path = Path(first), Path(second)
+    assert _path_key(first_path) == _path_key(second_path)
+    with pytest.raises(ResourcePolicyError, match="output destination collision"):
+        _check_collisions([first_path, second_path])
+
+
+def test_unencodable_secondary_is_refused_before_filesystem_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sheet = _result_stylesheet(tmp_path, "allowed.txt", "caf%C3%A9.txt")
+    real_fsencode = os.fsencode
+    real_lstat = Path.lstat
+
+    def ascii_fsencode(path: str | os.PathLike[str]) -> bytes:
+        text = os.fspath(path)
+        if text == "caf\u00e9.txt":
+            return text.encode("ascii")
+        return real_fsencode(path)
+
+    def guard_lstat(path: Path) -> os.stat_result:
+        assert path.name != "caf\u00e9.txt", "unencodable path reached lstat"
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "fsencode", ascii_fsencode)
+    monkeypatch.setattr(Path, "lstat", guard_lstat)
+    result = _run("xslt", sheet, "--result-dir", "results", "-o", "out.txt", cwd=tmp_path)
+
+    _assert_error(result, 3, b"unsafe secondary result")
+    assert b"caf%C3%A9.txt" in result.stderr
+    assert b"codec" not in result.stderr
     assert list(tmp_path.iterdir()) == [sheet]
 
 
@@ -1051,6 +1100,24 @@ def test_wall_time_requires_the_main_thread(capsys: pytest.CaptureFixture[str]) 
     with ThreadPoolExecutor(max_workers=1) as workers:
         assert workers.submit(xslt_main, ["missing.xsl", "--wall-time", "1"]).result() == 3
     assert "requires the main thread" in capsys.readouterr().err
+
+
+def test_wall_time_signal_is_reported_and_the_handler_is_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous = signal.getsignal(signal.SIGALRM)
+
+    def expire_when_armed(timer: int, seconds: float) -> tuple[float, float]:
+        assert timer == signal.ITIMER_REAL
+        assert seconds == 1
+        signal.raise_signal(signal.SIGALRM)
+        pytest.fail("the wall-clock signal did not interrupt execution")
+
+    monkeypatch.setattr(signal, "setitimer", expire_when_armed)
+    result = _run("xslt", "missing.xsl", "--wall-time", "1", cwd=tmp_path)
+
+    _assert_error(result, 3, b"wall time limit exceeded")
+    assert signal.getsignal(signal.SIGALRM) == previous
 
 
 @pytest.mark.parametrize(
