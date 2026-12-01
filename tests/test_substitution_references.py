@@ -1,11 +1,11 @@
-"""Regression pins for element reference sites that are still unresolved.
+"""Regression pins for element reference sites without a usable target.
 
 ``catalog/catalog-005b`` validates a document whose ``ref`` names a
-declaration outside the referencing schema's element list. The reference
-site reaches the instance binder before its target is recorded, and the
-value accessors must take the ordinary unknown-declaration recovery path
-instead of raising ``AttributeError: 'Element' object has no attribute
-'referredElement'``.
+declaration the referencing schema cannot supply: the target lives
+outside the schema's element list. The reference site reaches the
+instance binder with no recorded target, and the value accessors must
+take the ordinary unknown-declaration recovery path instead of raising
+``AttributeError: 'Element' object has no attribute 'referredElement'``.
 """
 
 import pytest
@@ -57,9 +57,9 @@ def _parse(tmp_path, schema_string: str, instance_string: str, mode=ParseModes.N
 
 class TestUnresolvedReference:
     def test_unresolved_reference_recovers_instead_of_raising(self, tmp_path):
-        # The schema phase reports the dangling reference; instance
-        # binding must then treat the occurrence as an unknown type
-        # rather than dereferencing the missing target.
+        # The schema phase reports the reference the schema cannot supply;
+        # instance binding must then report an unknown type for the
+        # occurrence rather than dereference the missing target.
         compiled, document = _parse(
             tmp_path,
             UNRESOLVED_REF_SCHEMA,
@@ -68,6 +68,7 @@ class TestUnresolvedReference:
 
         assert "unknown-elementRef" in _codes(compiled.report, "schema")
         assert "unknown-type" in _codes(document.report, "instance")
+        assert "abstract-element" not in _codes(document.report, "instance")
         assert document.root is not None
 
     @pytest.mark.parametrize(
@@ -87,30 +88,33 @@ class TestUnresolvedReference:
 
 class TestResolvedSubstitutionReferences:
     def test_selected_member_binds_through_the_head_reference(self, tmp_path):
-        _, document = _parse(
+        compiled, document = _parse(
             tmp_path,
             SUBSTITUTION_SCHEMA,
             f'<t:root xmlns:t="{TARGET_NS}"><t:member>ok</t:member></t:root>',
         )
 
+        assert not compiled.report.errors
         assert not document.report.errors
         assert [child._value_ for child in document.root._children_] == [["ok"]]
 
     def test_abstract_head_is_reported_through_its_reference(self, tmp_path):
-        _, document = _parse(
+        compiled, document = _parse(
             tmp_path,
             SUBSTITUTION_SCHEMA,
             f'<t:root xmlns:t="{TARGET_NS}"><t:head>bad</t:head></t:root>',
         )
 
+        assert not compiled.report.errors
         assert "abstract-element" in _codes(document.report, "instance")
 
     def test_nonmatching_member_is_reported(self, tmp_path):
-        _, document = _parse(
+        compiled, document = _parse(
             tmp_path,
             SUBSTITUTION_SCHEMA,
             f'<t:root xmlns:t="{TARGET_NS}"><t:stranger>bad</t:stranger></t:root>',
         )
 
+        assert not compiled.report.errors
         assert document.report.errors
         assert "abstract-element" not in _codes(document.report, "instance")

@@ -173,14 +173,15 @@ class Element(ElementRepresentative):
 
         A ``ref`` site takes its type and value constraints from the
         global element declaration it names. That target is recorded
-        during class construction (``ComplexType._resolveElementRef``),
-        but a site reached through a lazily compiled content model, or
-        one whose target the referencing schema cannot supply, is still
-        unresolved when instance binding reaches it. Returning ``None``
-        lets the value accessors take the ordinary unknown-declaration
-        recovery path: ``getType`` yields no type, the binder reports
-        ``unknown-type`` and drops or generically binds the occurrence,
-        instead of every accessor raising ``AttributeError``.
+        during class construction (``ComplexType._resolveElementRef``).
+        A site whose target the referencing schema cannot supply -- an
+        import that does not provide it, or a declaration outside the
+        schema's element list -- reaches instance binding with no
+        recorded target. Returning ``None`` lets the value accessors take
+        the ordinary unknown-declaration recovery path: ``getType``
+        yields no type, the binder reports ``unknown-type`` and drops or
+        generically binds the occurrence, instead of every accessor
+        raising ``AttributeError``.
         """
         if not getattr(self, "isElementRef", False):
             return None
@@ -193,8 +194,8 @@ class Element(ElementRepresentative):
         compiled schema's host is attached to every element and attribute
         while the classes for the schema types are being built.
         Clearly, this function is used after the main ER run. A reference
-        site whose target is still unresolved returns ``None``, which the
-        binder reports as an unknown type.
+        site with no recorded target returns ``None``, which the binder
+        reports as an unknown type.
         """
         referred = self._referredElement()
         if referred is not None:
