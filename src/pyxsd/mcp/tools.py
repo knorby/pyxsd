@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from mcp import types
-from pydantic import ConfigDict, Field, JsonValue, ValidatorFunctionWrapHandler, WrapValidator
+from pydantic import ConfigDict, Field, JsonValue, SkipValidation, ValidationError
 from pyxsd.data_conversion.contracts import _FIDELITY_NAMES, _FORMAT_NAMES
 
 from .. import __version__
@@ -51,14 +51,6 @@ if TYPE_CHECKING:
     from .server import Services
 
 _PAGE = Page()
-
-
-def _validate_transform_argument(
-    value: object, _handler: ValidatorFunctionWrapHandler
-) -> TransformSpec:
-    # The SDK validates decoded arguments as Python objects. Use JSON validation
-    # for the recipe so wire arrays satisfy strict tuple fields.
-    return normalize_transform(value, Limits())
 
 
 def _conversion_tools() -> dict[str, JsonValue]:
@@ -618,7 +610,7 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
 
         async def preview_transform(
             workspace_id: str,
-            transform: Annotated[TransformSpec, WrapValidator(_validate_transform_argument)],
+            transform: SkipValidation[TransformSpec],
             document: FileRef | None = None,
             source_schema: SchemaRef | None = None,
             target_schema: SchemaRef | None = None,
@@ -628,15 +620,24 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
             Python and pipeline recipes require a document and a source schema.
             XSLT requests may omit either; XSLT preview execution is unavailable.
             """
-            request = PreviewTransformRequest(
-                workspace_id=workspace_id,
-                document=document,
-                source_schema=source_schema,
-                target_schema=target_schema,
-                transform=transform,
-            )
 
             async def operation() -> ToolEnvelope:
+                # Keep the advertised schema, but validate decoded recipes here
+                # so wire arrays use JSON rules and faults reach the envelope.
+                spec = normalize_transform(transform, Limits())
+                try:
+                    request = PreviewTransformRequest(
+                        workspace_id=workspace_id,
+                        document=document,
+                        source_schema=source_schema,
+                        target_schema=target_schema,
+                        transform=spec,
+                    )
+                except ValidationError as exc:
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    raise ToolError("invalid_argument", issue["msg"]) from exc
                 record = await services.previews.preview(workspace_id, request)
                 return ToolEnvelope(data=record.model_dump(mode="json"))
 

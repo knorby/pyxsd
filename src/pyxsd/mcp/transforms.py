@@ -4,7 +4,14 @@ import ast
 import json
 from typing import Annotated, Literal, overload
 
-from pydantic import Field, JsonValue, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pyxsd.xslt.errors import XsltSerializationError
 from pyxsd.xslt.serialization import SerializationParameters, Serializer
 
@@ -124,6 +131,14 @@ def normalize_transform(value: object, limits: Limits) -> TransformSpec:
         ):
             raise ToolError("invalid_transform", "Pipeline exceeds its step budget")
         return spec
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        location: list[JsonValue] = list(issue["loc"])
+        raise ToolError(
+            "invalid_transform",
+            "Transform specification is invalid",
+            details={"location": location, "reason": issue["msg"]},
+        ) from exc
     except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
         raise ToolError("invalid_transform", "Transform specification is invalid") from exc
 
