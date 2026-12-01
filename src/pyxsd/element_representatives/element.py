@@ -168,16 +168,41 @@ class Element(ElementRepresentative):
             # double-registered sequences/elements).
         return None
 
+    def _referredElement(self):
+        """Returns the declaration a reference site delegates to, or ``None``.
+
+        A ``ref`` site takes its type and value constraints from the
+        global element declaration it names. That target is recorded
+        during class construction (``ComplexType._resolveElementRef``),
+        but a site reached through a lazily compiled content model, or
+        one whose target the referencing schema cannot supply, is still
+        unresolved when instance binding reaches it. Returning ``None``
+        lets the value accessors take the ordinary unknown-declaration
+        recovery path: ``getType`` yields no type, the binder reports
+        ``unknown-type`` and drops or generically binds the occurrence,
+        instead of every accessor raising ``AttributeError``.
+        """
+        if not getattr(self, "isElementRef", False):
+            return None
+        return self.__dict__.get("referredElement")
+
     def getType(self):
         """Returns its type from the compiled class dictionary.
 
         Reference sites use the referenced declaration's type. The
         compiled schema's host is attached to every element and attribute
         while the classes for the schema types are being built.
-        Clearly, this function is used after the main ER run.
+        Clearly, this function is used after the main ER run. A reference
+        site whose target is still unresolved returns ``None``, which the
+        binder reports as an unknown type.
         """
+        referred = self._referredElement()
+        if referred is not None:
+            return referred.getType()
         if getattr(self, "isElementRef", False):
-            return self.referredElement.getType()
+            # The target is unresolved: the occurrence has no type to
+            # validate against, and the binder reports the unknown type.
+            return None
 
         if "type" not in self.__dict__:
             # An element with no type attribute and no inline type
@@ -430,8 +455,9 @@ class Element(ElementRepresentative):
         default supplies its value. Reference sites use the
         referenced declaration's value.
         """
-        if getattr(self, "isElementRef", False):
-            return self.referredElement.getDefault()
+        referred = self._referredElement()
+        if referred is not None:
+            return referred.getDefault()
         return self.tagAttributes.get("default")
 
     def getFixed(self):
@@ -441,8 +467,9 @@ class Element(ElementRepresentative):
         that value (simple content only, per XSD 1.0). Reference
         sites use the referenced declaration's value.
         """
-        if getattr(self, "isElementRef", False):
-            return self.referredElement.getFixed()
+        referred = self._referredElement()
+        if referred is not None:
+            return referred.getFixed()
         return self.tagAttributes.get("fixed")
 
     def isNillable(self):
@@ -453,8 +480,9 @@ class Element(ElementRepresentative):
         an absent attribute are false. Reference sites use the
         referenced declaration's setting.
         """
-        if getattr(self, "isElementRef", False):
-            return self.referredElement.isNillable()
+        referred = self._referredElement()
+        if referred is not None:
+            return referred.isNillable()
         return _isTrue(self.tagAttributes.get("nillable"))
 
     def isAbstract(self):
@@ -462,10 +490,13 @@ class Element(ElementRepresentative):
 
         Abstract elements may not appear in instance documents
         directly; only their substitution group members can.
-        Reference sites use the referenced declaration's setting.
+        Reference sites use the referenced declaration's setting; an
+        unresolved reference contributes no abstract declaration of its
+        own, so the binder's unknown-type recovery applies.
         """
-        if getattr(self, "isElementRef", False):
-            return self.referredElement.isAbstract()
+        referred = self._referredElement()
+        if referred is not None:
+            return referred.isAbstract()
         return self.tagAttributes.get("abstract") == "true"
 
     def getBlock(self):
@@ -476,8 +507,9 @@ class Element(ElementRepresentative):
         ``blockDefault`` supplies it. Reference sites use the referenced
         declaration's value.
         """
-        if getattr(self, "isElementRef", False):
-            return self.referredElement.getBlock()
+        referred = self._referredElement()
+        if referred is not None:
+            return referred.getBlock()
         explicit = self.tagAttributes.get("block")
         if explicit is not None:
             return explicit

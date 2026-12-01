@@ -1,0 +1,116 @@
+"""Regression pins for element reference sites that are still unresolved.
+
+``catalog/catalog-005b`` validates a document whose ``ref`` names a
+declaration outside the referencing schema's element list. The reference
+site reaches the instance binder before its target is recorded, and the
+value accessors must take the ordinary unknown-declaration recovery path
+instead of raising ``AttributeError: 'Element' object has no attribute
+'referredElement'``.
+"""
+
+import pytest
+
+from pyxsd.binding import ParseModes
+from pyxsd.schema import Schema
+
+XSD_NS = "http://www.w3.org/2001/XMLSchema"
+TARGET_NS = "urn:target"
+
+UNRESOLVED_REF_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
+  xmlns:o="urn:absent" elementFormDefault="qualified">
+  <xs:complexType name="holder">
+    <xs:sequence>
+      <xs:element ref="o:item"/>
+    </xs:sequence>
+    <xs:assert test="true()"/>
+  </xs:complexType>
+  <xs:element name="root" type="holder"/>
+</xs:schema>"""
+
+SUBSTITUTION_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
+  xmlns:t="{TARGET_NS}" targetNamespace="{TARGET_NS}"
+  elementFormDefault="qualified">
+  <xs:element name="head" type="xs:string" abstract="true"/>
+  <xs:element name="member" type="xs:string" substitutionGroup="t:head"/>
+  <xs:element name="root">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element ref="t:head"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+
+
+def _codes(report, phase: str) -> set[str]:
+    return {issue.code for issue in report.for_phase(phase)}
+
+
+def _parse(tmp_path, schema_string: str, instance_string: str, mode=ParseModes.NAMESPACED):
+    schema_path = tmp_path / "schema.xsd"
+    instance_path = tmp_path / "instance.xml"
+    schema_path.write_text(schema_string, encoding="utf-8")
+    instance_path.write_text(instance_string, encoding="utf-8")
+    compiled = Schema.compile(schema_path, mode=mode)
+    return compiled, compiled.parse(instance_path)
+
+
+class TestUnresolvedReference:
+    def test_unresolved_reference_recovers_instead_of_raising(self, tmp_path):
+        # The schema phase reports the dangling reference; instance
+        # binding must then treat the occurrence as an unknown type
+        # rather than dereferencing the missing target.
+        compiled, document = _parse(
+            tmp_path,
+            UNRESOLVED_REF_SCHEMA,
+            '<root><o:item xmlns:o="urn:absent"/></root>',
+        )
+
+        assert "unknown-elementRef" in _codes(compiled.report, "schema")
+        assert "unknown-type" in _codes(document.report, "instance")
+        assert document.root is not None
+
+    @pytest.mark.parametrize(
+        "mode", [ParseModes.STRICT, ParseModes.NAMESPACED], ids=["legacy", "strict"]
+    )
+    def test_unresolved_reference_child_is_never_bound(self, tmp_path, mode):
+        _, document = _parse(
+            tmp_path,
+            UNRESOLVED_REF_SCHEMA,
+            '<root><o:item xmlns:o="urn:absent">ignored</o:item></root>',
+            mode=mode,
+        )
+
+        assert not document.root._children_, document.report.errors
+        assert document.report.errors
+
+
+class TestResolvedSubstitutionReferences:
+    def test_selected_member_binds_through_the_head_reference(self, tmp_path):
+        _, document = _parse(
+            tmp_path,
+            SUBSTITUTION_SCHEMA,
+            f'<t:root xmlns:t="{TARGET_NS}"><t:member>ok</t:member></t:root>',
+        )
+
+        assert not document.report.errors
+        assert [child._value_ for child in document.root._children_] == [["ok"]]
+
+    def test_abstract_head_is_reported_through_its_reference(self, tmp_path):
+        _, document = _parse(
+            tmp_path,
+            SUBSTITUTION_SCHEMA,
+            f'<t:root xmlns:t="{TARGET_NS}"><t:head>bad</t:head></t:root>',
+        )
+
+        assert "abstract-element" in _codes(document.report, "instance")
+
+    def test_nonmatching_member_is_reported(self, tmp_path):
+        _, document = _parse(
+            tmp_path,
+            SUBSTITUTION_SCHEMA,
+            f'<t:root xmlns:t="{TARGET_NS}"><t:stranger>bad</t:stranger></t:root>',
+        )
+
+        assert document.report.errors
+        assert "abstract-element" not in _codes(document.report, "instance")

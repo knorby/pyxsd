@@ -358,8 +358,11 @@ def _elementpath_type(dtype: Any) -> _ElementPathType | None:
     The nearest built-in simple type in the class's MRO supplies the
     name; a user restriction therefore reports its primitive base
     (``GEOGRAPHIC_LOCATION`` -> ``xs:string``). A type with no built-in
-    ancestor (a list/union, or ``anySimpleType``) stays untyped.
+    ancestor (a list/union, or ``anySimpleType``) stays untyped, as does
+    a declaration whose type is unresolved (``None``).
     """
+    if dtype is None:
+        return None
     for klass in getattr(dtype, "__mro__", (dtype,)):
         local = klass.__dict__.get("name")
         if not isinstance(local, str) or local not in _PRIMITIVE_TYPES:
