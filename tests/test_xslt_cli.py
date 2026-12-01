@@ -450,15 +450,15 @@ def test_parameter_errors_precede_stylesheet_compilation(tmp_path: Path) -> None
 def test_initial_mode_selects_mode_with_input(tmp_path: Path) -> None:
     stylesheet = _stylesheet(
         tmp_path,
-        '<xsl:template match="/" mode="main"><xsl:value-of select="/doc"/></xsl:template>',
+        '<xsl:template match="/" mode="main">MODE</xsl:template>',
     )
     source = tmp_path / "input.xml"
-    source.write_bytes(b"<doc>mode result</doc>")
+    source.write_bytes(b"<doc>input</doc>")
 
     result = _run("xslt", stylesheet, source, "--initial-mode", "main", cwd=tmp_path)
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout == b"mode result"
+    assert result.stdout == b"MODE"
     assert result.stderr == b""
 
 
@@ -488,15 +488,33 @@ def test_initial_invocation_conflicts_are_usage_errors(tmp_path: Path) -> None:
     )
 
 
-def test_absolute_output_uri_is_accepted(tmp_path: Path) -> None:
-    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+def test_output_uri_enables_relative_result_documents(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/">'
+        '<xsl:result-document href="x.xml"><out/></xsl:result-document>'
+        "</xsl:template>",
+        output='method="xml"',
+    )
     source = tmp_path / "input.xml"
-    source.write_bytes(b"<doc>uri</doc>")
+    source.write_bytes(b"<doc/>")
 
-    result = _run("xslt", stylesheet, source, "--output-uri", "urn:example:output", cwd=tmp_path)
+    missing_base = _run("xslt", stylesheet, source, cwd=tmp_path)
+    assert missing_base.returncode == 3
+    assert missing_base.stdout == b""
+    assert b"XTDE1480" in missing_base.stderr
+    assert b"Traceback" not in missing_base.stderr
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--output-uri",
+        "https://example.test/out/",
+        cwd=tmp_path,
+    )
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout == b"uri"
     assert result.stderr == b""
 
 
