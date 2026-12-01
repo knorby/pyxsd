@@ -32,9 +32,10 @@ from pyxsd.schema import Schema
 from pyxsd.validation import ValidationReport
 from pyxsd.xdm.document import CaptureSource
 from pyxsd.xdm.nodes import XdmDocument
+from pyxsd.xslt.errors import XsltDynamicError
 from pyxsd.xslt.expression_host import expand_parameter_name
 from pyxsd.xslt.processor import XsltInvocationError, XsltProcessor
-from pyxsd.xslt.results import TransformationResult
+from pyxsd.xslt.results import ResultShapeError, TransformationResult
 from pyxsd.xslt.runtime.frames import ExecutionBudget, ExecutionLimits
 
 __all__ = ["main"]
@@ -309,13 +310,29 @@ def _run(
             "output_uri": outputs.base_uri,
             "_budget": budget,
         }
-        source = None if args.input is None else _source_input(args, resources, budget)
+        if target_schema is not None:
+            # Target validation needs each result tree even when the declared
+            # serialization method (for example json) does not deliver one.
+            invocation["delivery"] = "document"
+        source = (
+            None
+            if args.input is None
+            else _source_input(args, resources, budget, capture_path=source_schema is not None)
+        )
         if source is not None and source_schema is not None:
             _validate_source(source_schema, source)
-        if source is None:
-            result = stylesheet.transform(**invocation)
-        else:
-            result = stylesheet.transform(source.value, **invocation)
+        try:
+            if source is None:
+                result = stylesheet.transform(**invocation)
+            else:
+                result = stylesheet.transform(source.value, **invocation)
+        except XsltDynamicError as error:
+            if target_schema is not None and error.code == "XTDE0450":
+                raise ResultShapeError(
+                    "a transformation result is not a document tree; "
+                    "target validation requires XML documents"
+                ) from error
+            raise
 
     for message in result.messages:
         print(message.text, file=sys.stderr)
@@ -346,12 +363,12 @@ def _compile_schema(
 
 def _validate_source(schema: Schema | RelaxNGSchema, source: "_SourceInput") -> None:
     """Validate the exact source input before the stylesheet executes."""
-    if source.captured is not None:
-        # Schema.parse reads streams as bytes; its annotation names text
-        # streams, so pass the admitted bytes through the runtime boundary.
-        document = schema.parse(cast(Any, io.BytesIO(source.captured)))
-    else:
-        document = schema.parse(cast(Path, source.path))
+    captured = source.captured
+    if captured is None:
+        raise ResourcePolicyError("source validation requires the admitted source capture")
+    # Schema.parse reads streams as bytes; its annotation names text streams,
+    # so pass the admitted bytes through the runtime boundary.
+    document = schema.parse(cast(Any, io.BytesIO(captured)))
     if not document.is_valid:
         raise _InvalidDocument("source", document.report)
 
@@ -693,9 +710,17 @@ class _SourceInput:
 
 
 def _source_input(
-    args: argparse.Namespace, resources: _CliResources, budget: ExecutionBudget
+    args: argparse.Namespace,
+    resources: _CliResources,
+    budget: ExecutionBudget,
+    *,
+    capture_path: bool = False,
 ) -> _SourceInput:
-    """Return the source argument, honoring an explicit source base URI."""
+    """Return the source argument, honoring an explicit source base URI.
+
+    ``capture_path`` makes a plain path source one admitted byte capture so
+    source validation and execution consume the same revision.
+    """
     if args.input == "-":
         # read(size) on a buffered tty can consume the Ctrl-D EOF internally
         # and then wait for more input. Read each available chunk exactly once.
@@ -705,7 +730,7 @@ def _source_input(
             XdmDocument.parse(captured.data, base_uri=args.base_uri), captured=captured.data
         )
     path = Path(args.input)
-    if args.base_uri is None:
+    if args.base_uri is None and not capture_path:
         return _SourceInput(path, path=path)
     data = resources.read(os.fspath(path.absolute()), base=None, purpose="instance")
     budget.charge_resource_bytes(len(data.content))

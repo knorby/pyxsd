@@ -10,18 +10,21 @@ from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryFile
 from types import SimpleNamespace
+from typing import Any
 from xml.sax.saxutils import quoteattr
 
 import pytest
 from tests.xslt.scheduler_support import NON_TAIL
 
+import pyxsd.xslt.cli as xslt_cli
 from conftest import assert_xml_canonically_equal, fixture_dir
 from pyxsd import __version__
 from pyxsd.__main__ import main as command_main
 from pyxsd.remote import HttpClientTransport, RemoteLimits, RemoteResponse
 from pyxsd.resource_policy import ResourcePolicyError
-from pyxsd.xslt.cli import _check_collisions, _path_key
+from pyxsd.xslt.cli import _check_collisions, _path_key, _SourceInput
 from pyxsd.xslt.cli import main as xslt_main
+from pyxsd.xslt.runtime.frames import ExecutionBudget
 
 _COMMAND = (sys.executable, "-m", "pyxsd")
 _MATCH_TEMPLATE = '<xsl:template match="/"><xsl:value-of select="/doc"/></xsl:template>'
@@ -1573,6 +1576,125 @@ def test_relaxng_compact_source_schema_reuses_the_syntax_helper(tmp_path: Path) 
     assert result.stderr == b""
 
 
+def test_source_schema_executes_the_admitted_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="/doc/n"/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_text("<doc><n>7</n></doc>", encoding="utf-8")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+    original_validate = xslt_cli._validate_source
+
+    def validate_then_replace(schema: Any, source_input: Any) -> None:
+        original_validate(schema, source_input)
+        source.write_text("<doc><n>8</n></doc>", encoding="utf-8")
+
+    monkeypatch.setattr(xslt_cli, "_validate_source", validate_then_replace)
+    result = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"7"
+    assert result.stderr == b""
+
+
+def test_source_schema_reads_and_charges_a_plain_path_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="/doc/n"/></xsl:template>',
+    )
+    payload = b"<doc><n>7</n></doc>"
+    source = tmp_path / "input.xml"
+    source.write_bytes(payload)
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+    reads: list[tuple[str, str]] = []
+    charges: list[int] = []
+    original_read = xslt_cli._CliResources.read
+    original_charge = ExecutionBudget.charge_resource_bytes
+
+    def read(self: Any, reference: str, *, base: str | None, purpose: Any) -> Any:
+        reads.append((purpose, reference))
+        return original_read(self, reference, base=base, purpose=purpose)
+
+    def charge(self: Any, count: int) -> None:
+        charges.append(count)
+        original_charge(self, count)
+
+    monkeypatch.setattr(xslt_cli._CliResources, "read", read)
+    monkeypatch.setattr(ExecutionBudget, "charge_resource_bytes", charge)
+    result = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"7"
+    assert [purpose for purpose, _ in reads if purpose == "instance"] == ["instance"]
+    assert charges == [len(payload)]
+
+
+def test_source_schema_preserves_source_identity(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="concat(document-uri(/), \'|\', '
+        'base-uri(/))"/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_text("<doc><n>7</n></doc>", encoding="utf-8")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    baseline = _run("xslt", stylesheet, source, cwd=tmp_path)
+    validated = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    assert baseline.returncode == 0, baseline.stderr
+    assert validated.returncode == 0, validated.stderr
+    assert validated.stdout == baseline.stdout
+    assert source.as_uri().encode("ascii") in validated.stdout
+
+
+def test_source_schema_preserves_a_base_uri_override(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="concat(base-uri(/), \'|\', '
+        'document-uri(/))"/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_text("<doc><n>7</n></doc>", encoding="utf-8")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+    base = "https://example.test/input.xml"
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--base-uri",
+        base,
+        "--source-schema",
+        schema,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{base}|{source.as_uri()}".encode("ascii")
+
+
+def test_source_schema_requires_an_admitted_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc><n>7</n></doc>")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    monkeypatch.setattr(
+        xslt_cli, "_source_input", lambda *args, **kwargs: _SourceInput(source, path=source)
+    )
+    result = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    _assert_error(result, 3, b"source validation requires the admitted source capture")
+
+
 def test_schema_formats_default_to_xsd(tmp_path: Path) -> None:
     stylesheet = _stylesheet(
         tmp_path,
@@ -1697,8 +1819,22 @@ def test_invalid_target_exits_one_and_publishes_no_principal_or_secondary(
     assert not results.exists()
 
 
+def test_target_schema_keeps_other_dynamic_errors_operational(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template"><xsl:sequence select="error()"/></xsl:template>',
+    )
+    target = _schema_path(tmp_path, "target.xsd", _TARGET_XSD)
+    output = tmp_path / "out.xml"
+
+    result = _run("xslt", stylesheet, "--target-schema", target, "-o", output, cwd=tmp_path)
+
+    _assert_error(result, 3, b"FOER0000")
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("kind", _FORMATS)
-@pytest.mark.parametrize("method", ["xml", "xhtml", "html", "text"])
+@pytest.mark.parametrize("method", ["xml", "xhtml", "html", "text", "json"])
 def test_valid_target_validation_preserves_serialized_bytes(
     tmp_path: Path, kind: str, method: str
 ) -> None:
