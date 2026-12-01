@@ -42,6 +42,7 @@ from .worker_protocol import (
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
+    XsltPreviewOperation,
     decode_frame,
     encode_frame,
 )
@@ -298,6 +299,7 @@ class WorkerPool:
                     ExportDataOperation,
                     ImportDataOperation,
                     DocumentJsonSchemaOperation,
+                    XsltPreviewOperation,
                 ),
             )
             or operation.role != "clean"

@@ -959,7 +959,7 @@ def _serialize_result_entry(
     except XsltSerializationError as error:
         error.secondary = secondary
         raise
-    return replace(entry, serialized=serialized)
+    return replace(entry, serialized=serialized, effective_serialization=parameters)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1083,12 +1083,18 @@ class CompiledStylesheet:
         initial_function_arguments: Sequence[Any] = (),
         output_uri: str | None = None,
         delivery: str = "stylesheet",
+        principal_serialization: Mapping[str, Any] | None = None,
         limits: Any = None,
         validation: str | None = None,
         validation_type: str | None = None,
         _budget: ExecutionBudget | None = None,
     ) -> TransformationResult:
-        """Run one fresh invocation of this compiled stylesheet."""
+        """Run one fresh invocation of this compiled stylesheet.
+
+        For stylesheet delivery, *principal_serialization* overrides the
+        principal output attributes before serialization and byte accounting.
+        Secondary results keep their own output attributes.
+        """
         budget = ExecutionBudget(limits) if _budget is None else _budget
         options = _prepare_invocation(
             self,
@@ -1110,7 +1116,7 @@ class CompiledStylesheet:
         )
         invocation = _Invocation(self, options, budget=budget)
         try:
-            return invocation.run()
+            return invocation.run(principal_serialization=principal_serialization)
         except XsltError as error:
             error.attach_messages(invocation.messages, invocation.warnings)
             raise

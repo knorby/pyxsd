@@ -126,6 +126,8 @@ class ResultEntry:
     ``character_maps`` holds the resolved ``(character, replacement)`` pairs for
     the effective output, so an explicit ``serialize()`` or ``write()``
     reproduces the transformation's own serialization.
+    ``effective_serialization`` records the parameters used for the delivered
+    string, including defaults and invocation overrides, when available.
     """
 
     raw: XdmSequence
@@ -136,6 +138,7 @@ class ResultEntry:
     character_maps: tuple[tuple[str, str], ...] = ()
     legacy: bool = False
     messages: tuple[Message, ...] = ()
+    effective_serialization: SerializationParameters | None = None
 
     def __post_init__(self) -> None:
         raw = tuple(self.raw)

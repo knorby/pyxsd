@@ -18,7 +18,7 @@ from .errors import ToolError
 from .execution import TrustedLocalExecution
 from .inputs import SessionInputs
 from .output_store import OutputRef, OutputStore
-from .safe_io import SafeDirectory
+from .safe_io import SafeDirectory, validate_paths
 from .transforms import (
     PipelineTransformSpec,
     TransformSpec,
@@ -27,7 +27,13 @@ from .transforms import (
     normalize_transform,
     resolve_sources,
 )
-from .worker_protocol import Operation, ParseOperation, StructuralDiffOperation
+from .worker_protocol import (
+    Operation,
+    ParseOperation,
+    StructuralDiffOperation,
+    XsltPreviewOperation,
+    XsltPreviewResult,
+)
 from .workers import WorkerPool, capture_to_wire
 
 
@@ -118,9 +124,11 @@ class PreviewService:
         self.staging.mkdir(mode=0o700, exist_ok=True)
         self.execution = TrustedLocalExecution(self.staging, self.limits)
 
-    async def preview(self, workspace_id: str, request: PreviewTransformRequest) -> PreviewRecord:
+    async def preview(
+        self, workspace_id: str, request: PreviewTransformRequest
+    ) -> PreviewRecord | XsltPreviewResult:
         if isinstance(request.transform, XsltTransformSpec):
-            raise ToolError("execution_unavailable", "XSLT preview execution is not available")
+            return await self._preview_xslt(workspace_id, request, request.transform)
         if self.backend != "trusted-local":
             raise ToolError("execution_unavailable", "No supported execution backend configured")
         document, source_schema = request.document, request.source_schema
@@ -160,6 +168,57 @@ class PreviewService:
                     else time.monotonic() + self.limits.transform_seconds
                 ),
             )
+
+    async def _preview_xslt(
+        self, workspace_id: str, request: PreviewTransformRequest, spec: XsltTransformSpec
+    ) -> XsltPreviewResult:
+        if request.document is None and request.source_schema is not None:
+            raise ToolError("invalid_argument", "Source validation requires a document")
+        refs = (
+            spec.stylesheet,
+            *spec.resources,
+            *(
+                ref
+                for ref in (request.document, request.source_schema, request.target_schema)
+                if ref is not None
+            ),
+        )
+        paths = {
+            file.path
+            for ref in refs
+            for file in (
+                (ref.source, *ref.options.namespace_schemas.values())
+                if isinstance(ref, SchemaRef)
+                else (ref,)
+            )
+        }
+        validate_paths(sorted(paths), self.limits)
+        async with self.inputs.operation_capture(workspace_id, refs) as capture:
+            if not paths.issubset(item.path for item in capture.files):
+                raise ToolError("not_found", "Declared preview input not found")
+            reply = await self.pool.run(
+                XsltPreviewOperation(
+                    request_id=secrets.token_hex(16),
+                    capture=capture_to_wire(capture),
+                    document=request.document,
+                    source_schema=request.source_schema,
+                    target_schema=request.target_schema,
+                    transform=spec,
+                ),
+                deadline=(
+                    None
+                    if self.limits.transform_seconds is None
+                    else time.monotonic() + self.limits.transform_seconds
+                ),
+            )
+        if reply.fault is not None:
+            raise ToolError(
+                reply.fault.code,
+                reply.fault.message,
+                retryable=reply.fault.retryable,
+                details=reply.fault.details,
+            )
+        return XsltPreviewResult.model_validate(reply.result)
 
     async def _put(self, content: bytes, media: str, *, name: str, kind: str) -> ArtifactRef:
         return _artifact(

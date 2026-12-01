@@ -8,6 +8,7 @@ import sys
 from collections import Counter
 from contextlib import ExitStack
 from typing import BinaryIO, Literal, NoReturn, cast
+from urllib.parse import quote, urljoin
 from xml.etree import ElementTree as ET
 
 from elementpath.exceptions import ElementPathError
@@ -43,10 +44,15 @@ from pyxsd.relaxng.introspection import (
     related_components as relaxng_related_components,
 )
 from pyxsd.relaxng.resources import ResourceDependency
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schema_base import SchemaBase
 from pyxsd.schema_context import last_components, remember_components
 from pyxsd.source_spans import SourceIndex
+from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy, XmlTreeLimitError
+from pyxsd.xslt import ExecutionLimits, ResultEntry, XsltInvocationError, XsltProcessor
+from pyxsd.xslt.errors import ERROR_NAMESPACE, IMPLEMENTATION_BUDGET_CODE, XsltError
+from pyxsd.xslt.serialization import Serializer
 
 from .cache import (
     CompiledSchema,
@@ -56,7 +62,7 @@ from .cache import (
     require_complete_schema,
     require_xsd_schema,
 )
-from .captures import CaptureDependency, InputPolicyError, InputResourcePolicy
+from .captures import CaptureDependency, InputCapture, InputPolicyError, InputResourcePolicy
 from .config import Limits
 from .contracts import BatchValidationItem, SchemaRef, ToolFault
 from .encoding import encode_value
@@ -79,6 +85,11 @@ from .worker_protocol import (
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
+    XsltPreviewMessage,
+    XsltPreviewOperation,
+    XsltPreviewResult,
+    XsltSerialization,
+    XsltSerializedResult,
     decode_frame,
     decode_operation,
     encode_frame,
@@ -93,6 +104,159 @@ _PARSER_POSITION = re.compile(r"line (\d+), column (\d+)")
 _RELAXNG_COMPONENT_KINDS = frozenset(
     {"grammar", "define", "pattern", "name-class", "datatype", "route", "resource"}
 )
+_XSLT_CAPTURE_ORIGIN = "https://capture.invalid/"
+
+
+def _xslt_uri(path: str) -> str:
+    return _XSLT_CAPTURE_ORIGIN + quote(path)
+
+
+class _XsltResources(InputResourcePolicy):
+    """Resolve virtual URIs exclusively to declared capture entries."""
+
+    def __init__(
+        self, operation: XsltPreviewOperation, capture: InputCapture, limits: Limits
+    ) -> None:
+        super().__init__(capture, limits)
+        declared = (operation.transform.stylesheet, *operation.transform.resources)
+        self._uris = {_xslt_uri(ref.path): ref.path for ref in declared}
+        if not set(self._uris.values()).issubset(item.path for item in capture.files):
+            raise ToolError("not_found", "Declared stylesheet resource not found")
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        uri = urljoin(base or "", source)
+        path = self._uris.get(uri)
+        if path is None:
+            raise ResourcePolicyError("Resource is not declared in the stylesheet capture")
+        data = super().read(path, base=None, purpose="instance" if purpose == "text" else purpose)
+        if purpose != "text":
+            self.parse(data, NamespaceContext())
+        return ResourceData(uri, data.content)
+
+
+def _xslt_serialized(entry: ResultEntry) -> XsltSerializedResult:
+    text, params = entry.serialized, entry.effective_serialization
+    assert text is not None and params is not None  # Native stylesheet delivery.
+    return XsltSerializedResult(
+        text=text,
+        data=base64.b64encode(Serializer.encode(text, params)).decode("ascii"),
+        serialization=XsltSerialization(
+            method=params.method,
+            encoding=params.encoding,
+            indent=params.indent,
+            omit_xml_declaration=params.omit_xml_declaration,
+            byte_order_mark=params.byte_order_mark,
+        ),
+    )
+
+
+def _raise_xslt_fault(error: BaseException, phase: str) -> NoReturn:
+    """Keep only safe engine diagnostics; never relay authored values or paths."""
+    cause = error
+    while isinstance(cause, XsltError) and cause.cause is not None:
+        cause = cause.cause
+    if isinstance(cause, InputPolicyError):
+        fault = _operational_fault(cause, "resource_denied", None)
+        raise ToolError(
+            fault.code, "XSLT capture resource rejected", details={"code": cause.code}
+        ) from error
+    if isinstance(cause, ResourcePolicyError):
+        raise ToolError("resource_denied", "XSLT resource access denied") from error
+    if isinstance(error, XsltInvocationError):
+        raise ToolError("invalid_argument", "Invalid XSLT invocation") from error
+    if isinstance(error, XsltError):
+        phase = error.phase or phase
+        code = (error.expanded_code or "").removeprefix(f"{{{ERROR_NAMESPACE}}}")
+        if code == IMPLEMENTATION_BUDGET_CODE:
+            raise ToolError(
+                "limit_exceeded",
+                "XSLT execution limit exceeded",
+                details={"phase": phase, "code": code},
+            ) from error
+        details: dict[str, JsonValue] = {"phase": phase}
+        if re.fullmatch(r"[A-Z]{4}[0-9]{4}", code):
+            details["code"] = code
+        raise ToolError(f"xslt_{phase}_error", "XSLT failed", details=details) from error
+    raise ToolError(f"xslt_{phase}_error", "XSLT failed", details={"phase": phase}) from error
+
+
+def _xslt_source(
+    operation: XsltPreviewOperation, capture: InputCapture, cache: SchemaCache, version: str
+) -> tuple[XdmDocument, ...]:
+    if operation.document is None:
+        return ()
+    path = operation.document.path
+    policy = InputResourcePolicy(capture, cache.limits)
+    try:
+        data = policy.read(path, base=None, purpose="instance")
+        policy.parse(data, NamespaceContext())
+        uri = _xslt_uri(path)
+        source = XdmDocument.parse(data.content, document_uri=uri, source_name=uri)
+    except (FileNotFoundError, PyXSDError, ET.ParseError) as error:
+        if isinstance(error, InputPolicyError):
+            _raise_xslt_fault(error, "source")
+        raise ToolError("invalid_xml", "XSLT source XML could not be read") from error
+    if operation.source_schema is not None:
+        try:
+            with cache.acquire(_for_schema(operation, operation.source_schema, version)) as schema:
+                require_complete_schema(schema)
+                document = _schema_parse(schema, data.source_id)
+        except ToolError as error:
+            raise ToolError(error.fault.code, "XSLT source schema rejected") from error
+        except PyXSDError as error:
+            fault = _operational_fault(error, "invalid_schema", None)
+            raise ToolError(fault.code, "XSLT source schema rejected") from error
+        if not document.is_valid:
+            raise ToolError("invalid_source", "XSLT source document failed schema validation")
+    return (source,)
+
+
+def _execute_xslt(
+    operation: XsltPreviewOperation, cache: SchemaCache, version: str
+) -> dict[str, JsonValue]:
+    capture = capture_from_wire(operation.capture)
+    spec = operation.transform
+    source = _xslt_source(operation, capture, cache, version)
+    phase = "static"
+    try:
+        resources = _XsltResources(operation, capture, cache.limits)
+        stylesheet = XsltProcessor(
+            resource_policy=resources, remote_resource_policy=resources
+        ).compile(_xslt_uri(spec.stylesheet.path), static_parameters=spec.static_parameters)
+        phase = "dynamic"
+        overrides = {
+            key.replace("_", "-"): value
+            for key, value in spec.model_dump(
+                include={"method", "encoding", "indent", "omit_xml_declaration"}, exclude_none=True
+            ).items()
+        }
+        result = stylesheet.transform(
+            *source,
+            parameters=spec.parameters,
+            initial_template=spec.initial_template,
+            initial_mode=spec.initial_mode,
+            output_uri=spec.output_uri,
+            principal_serialization=overrides,
+            limits=ExecutionLimits(max_output_bytes=cache.limits.output_bytes),
+        )
+        return cast(
+            dict[str, JsonValue],
+            XsltPreviewResult(
+                principal=_xslt_serialized(result.principal_entry),
+                secondary={uri: _xslt_serialized(entry) for uri, entry in result.secondary.items()},
+                messages=[
+                    XsltPreviewMessage(
+                        text=message.text.encode("utf-8")[: cache.limits.message_bytes].decode(
+                            "utf-8", errors="ignore"
+                        ),
+                        terminate=message.terminate,
+                    )
+                    for message in result.messages
+                ],
+            ).model_dump(mode="json"),
+        )
+    except (PyXSDError, ValueError, ET.ParseError, LookupError) as error:
+        _raise_xslt_fault(error, phase)
 
 
 def _read_frame(stream: BinaryIO, max_bytes: int | None) -> bytes:
@@ -894,6 +1058,8 @@ def _execute(
     operation: Operation, cache: SchemaCache, processor_version: str
 ) -> dict[str, JsonValue]:
     operation = _with_request_defaults(operation, cache.limits)
+    if isinstance(operation, XsltPreviewOperation):
+        return _execute_xslt(operation, cache, processor_version)
     if isinstance(operation, RecordsOperation):
         from .services.records import execute_records
 

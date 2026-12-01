@@ -19,6 +19,7 @@ from .contracts import (
     WireModel,
 )
 from .errors import ToolError
+from .transforms import XsltTransformSpec
 
 T = TypeVar("T", bound=WireModel)
 
@@ -47,6 +48,40 @@ class Operation(WireModel):
     request_id: Nonempty
     role: Literal["clean", "execution"] = "clean"
     capture: CaptureMessage
+
+
+class XsltPreviewOperation(Operation):
+    kind: Literal["xslt-preview"] = "xslt-preview"
+    role: Literal["clean"] = "clean"
+    document: FileRef | None = None
+    source_schema: SchemaRef | None = None
+    target_schema: SchemaRef | None = None
+    transform: XsltTransformSpec
+
+
+class XsltSerialization(WireModel):
+    method: str
+    encoding: str
+    indent: bool
+    omit_xml_declaration: bool
+    byte_order_mark: bool
+
+
+class XsltSerializedResult(WireModel):
+    text: str
+    data: str  # Base64 of the native serializer's exact encoded bytes.
+    serialization: XsltSerialization
+
+
+class XsltPreviewMessage(WireModel):
+    text: str
+    terminate: bool
+
+
+class XsltPreviewResult(WireModel):
+    principal: XsltSerializedResult
+    secondary: dict[str, XsltSerializedResult]
+    messages: list[XsltPreviewMessage]
 
 
 class ParseOperation(Operation):
@@ -245,7 +280,8 @@ CleanOperation = Annotated[
     | ComparisonOperation
     | ExportDataOperation
     | ImportDataOperation
-    | DocumentJsonSchemaOperation,
+    | DocumentJsonSchemaOperation
+    | XsltPreviewOperation,
     Field(discriminator="kind"),
 ]
 _OPERATION: TypeAdapter[
@@ -263,6 +299,7 @@ _OPERATION: TypeAdapter[
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
+    | XsltPreviewOperation
 ] = TypeAdapter(CleanOperation)
 
 
@@ -376,6 +413,7 @@ def decode_operation(
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
+    | XsltPreviewOperation
 ):
     """Decode the closed operation union selected by the coordinator's worker role."""
     _decode_object(frame, max_bytes=max_bytes, expected={"role": role})

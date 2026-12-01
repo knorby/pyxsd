@@ -94,3 +94,25 @@ def test_non_models_and_unencodable_values_are_not_transported():
         fault.details["value"] = value
         with pytest.raises(ToolError, match="ipc_protocol"):
             worker_protocol.encode_frame(fault, max_bytes=256)
+
+
+def test_xslt_operation_is_clean_only_and_strict():
+    protocol = importlib.import_module("pyxsd.mcp.worker_protocol")
+    frame = (
+        b'{"kind":"xslt-preview","role":"clean","request_id":"xslt",'
+        b'"capture":{"root":"/private","files":[]},'
+        b'"transform":{"kind":"xslt","stylesheet":{"path":"main.xsl"}}}\n'
+    )
+    operation = protocol.decode_operation(frame, max_bytes=len(frame), role="clean")
+    assert operation.kind == "xslt-preview"
+    assert operation.document is operation.source_schema is operation.target_schema is None
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"clean"', b'"execution"'), max_bytes=None, role="execution"
+        )
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"stylesheet"', b'"extensions":{},"stylesheet"'),
+            max_bytes=None,
+            role="clean",
+        )

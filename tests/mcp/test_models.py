@@ -58,7 +58,7 @@ def test_xslt_capabilities_and_sourceless_preview_wire_schema(tmp_path, backend)
                 },
             )
             assert reply.is_error is True
-            assert structured(reply)["data"]["fault"]["code"] == "execution_unavailable"
+            assert structured(reply)["data"]["fault"]["code"] == "not_found"
 
     anyio.run(scenario)
 

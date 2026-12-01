@@ -618,7 +618,7 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
             """Preview a transform with optional target validation.
 
             Python and pipeline recipes require a document and a source schema.
-            XSLT requests may omit either; XSLT preview execution is unavailable.
+            XSLT runs in a clean worker and can invoke a template without a document.
             """
 
             async def operation() -> ToolEnvelope:
