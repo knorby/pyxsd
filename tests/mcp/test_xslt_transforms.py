@@ -276,21 +276,56 @@ def test_declared_unparsed_text_is_read_without_xml_parsing(preview):
     assert result["principal"]["text"] == "plain\ntext"
 
 
-def test_native_output_limit_is_a_typed_fault(preview):
+@pytest.mark.parametrize("extra", [-1, 1], ids=["below-native-limit", "above-native-limit"])
+def test_native_output_boundary_is_independent_of_ipc(preview, extra):
+    budget = 1024
+    count = budget + extra - 1  # The secondary result contributes one byte.
     err, result = preview(
         {
             "main.xsl": sheet(
                 '<xsl:template name="start">'
-                "<xsl:value-of select=\"string-join((1 to 4096) ! 'x', '')\"/>"
+                "<xsl:message>message alongside the results</xsl:message>"
+                '<xsl:result-document href="part.txt" method="text">s</xsl:result-document>'
+                f"<xsl:value-of select=\"string-join((1 to {count}) ! '&quot;', '')\"/>"
                 "</xsl:template>"
             )
         },
-        limits=Limits(enforced=True, output_bytes=1024),
+        limits=Limits(enforced=True, output_bytes=budget),
+        recipe={
+            "initial_template": "start",
+            "method": "text",
+            "output_uri": "https://results.invalid/main.txt",
+        },
+    )
+    if extra < 0:
+        assert not err, result
+        assert base64.b64decode(result["principal"]["data"]) == b'"' * count
+        assert result["principal"]["text"] == '"' * count
+        secondary = result["secondary"]["https://results.invalid/part.txt"]
+        assert base64.b64decode(secondary["data"]) == b"s"
+        assert secondary["text"] == "s"
+        assert result["messages"] == [{"text": "message alongside the results", "terminate": False}]
+    else:
+        assert err
+        assert result["fault"]["code"] == "limit_exceeded"
+        assert result["fault"]["details"] == {"phase": "dynamic", "code": "PYXSD-XSLT-001"}
+
+
+def test_reply_with_excessive_message_envelope_still_hits_ipc_limit(preview):
+    err, result = preview(
+        {
+            "main.xsl": sheet(
+                '<xsl:template name="start">'
+                '<xsl:for-each select="1 to 1024"><xsl:message>message</xsl:message></xsl:for-each>'
+                "<xsl:text>within the native output limit</xsl:text>"
+                "</xsl:template>"
+            )
+        },
+        limits=Limits(enforced=True, output_bytes=512, message_bytes=64),
         recipe={"initial_template": "start", "method": "text"},
     )
     assert err
-    assert result["fault"]["code"] == "limit_exceeded"
-    assert result["fault"]["details"] == {"phase": "dynamic", "code": "PYXSD-XSLT-001"}
+    assert result["fault"]["code"] == "ipc_limit"
 
 
 def test_configured_ipc_request_budget_includes_invocation_options(preview):

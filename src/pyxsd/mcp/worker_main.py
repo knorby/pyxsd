@@ -93,6 +93,7 @@ from .worker_protocol import (
     decode_frame,
     decode_operation,
     encode_frame,
+    reply_frame_budget,
 )
 from .workers import capture_from_wire
 
@@ -1321,6 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         while True:
             operation = None
+            reply_bytes = config.limits.output_bytes
             fatal = False
             try:
                 frame = _read_frame(sys.stdin.buffer, config.limits.request_bytes)
@@ -1329,6 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
                 operation = decode_operation(
                     frame, max_bytes=config.limits.request_bytes, role=arguments.role
                 )
+                reply_bytes = reply_frame_budget(config.limits, operation)
                 result = _execute(operation, cache, config.processor_version)
                 operations += 1
                 _reply(
@@ -1338,7 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
                     status="ok",
                     result=result,
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             except ToolError as exc:
                 operations += 1
@@ -1348,7 +1351,7 @@ def main(argv: list[str] | None = None) -> int:
                     role=arguments.role,
                     fault=exc.fault,
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             except (InputPolicyError, PyXSDError) as exc:
                 operations += 1
@@ -1362,7 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
                     role=arguments.role,
                     fault=_operational_fault(exc, code, config.limits.message_bytes),
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             except Exception:
                 operations += 1
@@ -1377,7 +1380,7 @@ def main(argv: list[str] | None = None) -> int:
                         retryable=True,
                     ),
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             if fatal:
                 return 1

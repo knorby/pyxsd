@@ -84,6 +84,20 @@ class XsltPreviewResult(WireModel):
     messages: list[XsltPreviewMessage]
 
 
+def reply_frame_budget(limits: Limits, request: WireModel) -> int | None:
+    """Size the IPC envelope separately from the native XSLT output budget."""
+    output = limits.output_bytes
+    if output is None or not isinstance(request, XsltPreviewOperation):
+        return output
+    # Base64 needs at most 4 bytes per octet across separately padded results.
+    # Allow up to 6 JSON bytes per native octet for the ordinary display-text
+    # expansion, one full escaped message, and 4 KiB of reply/entry metadata.
+    # This is a finite transport budget, not an aggregate message/URI quota:
+    # unusually large sidecars or metadata can still make the frame too large.
+    assert limits.message_bytes is not None
+    return 10 * output + 6 * limits.message_bytes + 4096
+
+
 class ParseOperation(Operation):
     kind: Literal["parse"] = "parse"
     schema_ref: SchemaRef | None
