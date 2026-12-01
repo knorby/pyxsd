@@ -1793,7 +1793,19 @@ class SchemaBase:
                 instance._children_.append(subInstance)
                 if descriptorBound:
                     bound = getattr(type(instance), accessor, None)
-                    if aggregate:
+                    if storage.getType() is None:
+                        # The declaration has no type of its own: the
+                        # occurrence was validated through the
+                        # ``xsi:type``-selected class, and there is no
+                        # declared type for ``bind`` to check the value
+                        # against. Store it in the descriptor's slot
+                        # directly, preserving the aggregate slot.
+                        key = storage._storageKey()
+                        if aggregate:
+                            instance.__dict__.setdefault(key, []).append(subInstance)
+                        else:
+                            instance.__dict__[key] = subInstance
+                    elif aggregate:
                         # Several particles use this declaration: every
                         # occurrence aggregates through the leader's slot.
                         storage.bind(instance, subInstance, append=True)

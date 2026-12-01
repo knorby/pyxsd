@@ -45,7 +45,7 @@ CONSUMER_NS = "urn:consumer"
 MISSING_TYPE_IMPORT_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
   xmlns:t="{IMPORTED_NS}" targetNamespace="{IMPORTED_NS}"
   elementFormDefault="qualified">
-  <xs:element name="item" type="t:Missing"/>
+  <xs:element name="item" type="t:Missing" nillable="true"/>
 </xs:schema>"""
 
 UNRESOLVED_TYPE_REF_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
@@ -56,6 +56,19 @@ UNRESOLVED_TYPE_REF_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
   <xs:complexType name="holder">
     <xs:sequence>
       <xs:element ref="a:item"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:element name="root" type="c:holder"/>
+</xs:schema>"""
+
+REPEATED_UNRESOLVED_TYPE_REF_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
+  xmlns:a="{IMPORTED_NS}" xmlns:c="{CONSUMER_NS}"
+  targetNamespace="{CONSUMER_NS}" elementFormDefault="qualified">
+  <xs:import namespace="{IMPORTED_NS}" schemaLocation="imported.xsd"/>
+  <xs:complexType name="empty"/>
+  <xs:complexType name="holder">
+    <xs:sequence>
+      <xs:element ref="a:item" maxOccurs="2"/>
     </xs:sequence>
   </xs:complexType>
   <xs:element name="root" type="c:holder"/>
@@ -96,10 +109,14 @@ def _compile_unresolved_type_reference(tmp_path):
     return Schema.compile(consumer_path, mode=ParseModes.NAMESPACED)
 
 
-def _parse_consumer(tmp_path, instance_string: str):
+def _parse_consumer(
+    tmp_path,
+    instance_string: str,
+    schema_string: str = UNRESOLVED_TYPE_REF_SCHEMA,
+):
     (tmp_path / "imported.xsd").write_text(MISSING_TYPE_IMPORT_SCHEMA, encoding="utf-8")
     consumer_path = tmp_path / "consumer.xsd"
-    consumer_path.write_text(UNRESOLVED_TYPE_REF_SCHEMA, encoding="utf-8")
+    consumer_path.write_text(schema_string, encoding="utf-8")
     compiled = Schema.compile(consumer_path, mode=ParseModes.NAMESPACED)
     instance_path = tmp_path / "instance.xml"
     instance_path.write_text(instance_string, encoding="utf-8")
@@ -202,6 +219,57 @@ class TestResolvedReferenceWithUnresolvedType:
 
         assert "unknown-type" not in _codes(document.report, "instance")
         assert [type(child).__name__ for child in document.root._children_] == ["empty", "empty"]
+
+    def test_primitive_xsi_type_override_stores_the_value(self, tmp_path):
+        _, document = _parse_consumer(
+            tmp_path,
+            f'<c:root xmlns:c="{CONSUMER_NS}" xmlns:a="{IMPORTED_NS}" '
+            f'xmlns:xs="{XSD_NS}" xmlns:xsi="{XSI_NS}">'
+            f'<a:item xsi:type="xs:string">x</a:item></c:root>',
+        )
+
+        assert not document.report.errors
+        assert [child._value_ for child in document.root._children_] == [["x"]]
+        assert document.root.item._value_ == ["x"]
+
+    def test_repeated_primitive_xsi_type_overrides_aggregate(self, tmp_path):
+        _, document = _parse_consumer(
+            tmp_path,
+            f'<c:root xmlns:c="{CONSUMER_NS}" xmlns:a="{IMPORTED_NS}" '
+            f'xmlns:xs="{XSD_NS}" xmlns:xsi="{XSI_NS}">'
+            f'<a:item xsi:type="xs:string">a</a:item>'
+            f'<a:item xsi:type="xs:string">b</a:item></c:root>',
+            REPEATED_UNRESOLVED_TYPE_REF_SCHEMA,
+        )
+
+        assert not document.report.errors
+        assert [child._value_ for child in document.root._children_] == [["a"], ["b"]]
+        assert [child._value_ for child in document.root.item] == [["a"], ["b"]]
+
+    def test_nilled_primitive_xsi_type_override_stores_a_nil_shell(self, tmp_path):
+        _, document = _parse_consumer(
+            tmp_path,
+            f'<c:root xmlns:c="{CONSUMER_NS}" xmlns:a="{IMPORTED_NS}" '
+            f'xmlns:xs="{XSD_NS}" xmlns:xsi="{XSI_NS}">'
+            f'<a:item xsi:type="xs:string" xsi:nil="true"/></c:root>',
+        )
+
+        assert not document.report.errors
+        [child] = document.root._children_
+        assert child._nil_ is True
+        assert child._value_ is None
+
+    def test_nilled_complex_xsi_type_override_binds_a_nil_shell(self, tmp_path):
+        _, document = _parse_consumer(
+            tmp_path,
+            f'<c:root xmlns:c="{CONSUMER_NS}" xmlns:a="{IMPORTED_NS}" '
+            f'xmlns:xsi="{XSI_NS}">'
+            f'<a:item xsi:type="c:empty" xsi:nil="true"/></c:root>',
+        )
+
+        assert not document.report.errors
+        [child] = document.root._children_
+        assert child._nil_ is True
 
     def test_no_override_still_reports_unknown_type(self, tmp_path):
         _, document = _parse_consumer(
