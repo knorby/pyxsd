@@ -1630,8 +1630,19 @@ class SchemaBase:
         ``xsi:type`` values are recorded on the validation report and
         the declared type is kept. Returns ``None`` when no type can
         be resolved.
+
+        An element reference with no resolved target has no declared
+        type for an ``xsi:type`` override to refine: the override
+        cannot make the occurrence valid, so it is not dispatched. The
+        caller reports the unknown type and drops the occurrence.
         """
         subElCls = descriptor.getType() if descriptor is not None else None
+        if (
+            subElCls is None
+            and descriptor is not None
+            and getattr(descriptor, "isElementRef", False)
+        ):
+            return None
         xsiTypeName = xsi.xsi_type_name(subElement)
         if xsiTypeName is None:
             return cls._conditionalType(descriptor, subElCls, subElement)

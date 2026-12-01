@@ -27,6 +27,19 @@ UNRESOLVED_REF_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
   <xs:element name="root" type="holder"/>
 </xs:schema>"""
 
+UNRESOLVED_XSI_TYPE_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
+  xmlns:o="urn:absent" elementFormDefault="qualified">
+  <xs:complexType name="empty"/>
+  <xs:complexType name="holder">
+    <xs:sequence>
+      <xs:element ref="o:item"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:element name="root" type="holder"/>
+</xs:schema>"""
+
+XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+
 SUBSTITUTION_SCHEMA = f"""<xs:schema xmlns:xs="{XSD_NS}"
   xmlns:t="{TARGET_NS}" targetNamespace="{TARGET_NS}"
   elementFormDefault="qualified">
@@ -84,6 +97,46 @@ class TestUnresolvedReference:
 
         assert not document.root._children_, document.report.errors
         assert document.report.errors
+
+    def test_xsi_type_does_not_bind_an_empty_complex_through_the_reference(self, tmp_path):
+        compiled, document = _parse(
+            tmp_path,
+            UNRESOLVED_XSI_TYPE_SCHEMA,
+            f'<root><o:item xmlns:o="urn:absent" xmlns:xsi="{XSI_NS}" xsi:type="empty"/></root>',
+        )
+
+        assert "unknown-elementRef" in _codes(compiled.report, "schema")
+        assert "unknown-type" in _codes(document.report, "instance")
+        assert not document.root._children_, document.report.errors
+
+    def test_xsi_type_does_not_bind_a_nilled_primitive_through_the_reference(self, tmp_path):
+        compiled, document = _parse(
+            tmp_path,
+            UNRESOLVED_XSI_TYPE_SCHEMA,
+            f'<root xmlns:xs="{XSD_NS}"><o:item xmlns:o="urn:absent" '
+            f'xmlns:xsi="{XSI_NS}" xsi:type="xs:string" xsi:nil="true"/></root>',
+        )
+
+        assert "unknown-elementRef" in _codes(compiled.report, "schema")
+        assert "unknown-type" in _codes(document.report, "instance")
+        assert not document.root._children_, document.report.errors
+
+    def test_unresolved_reference_accessors_take_their_fallbacks(self, tmp_path):
+        schema_path = tmp_path / "schema.xsd"
+        schema_path.write_text(UNRESOLVED_XSI_TYPE_SCHEMA, encoding="utf-8")
+        compiled = Schema.compile(schema_path, mode=ParseModes.NAMESPACED)
+        descriptor = next(
+            value
+            for value in compiled.classes["holder"].__dict__.values()
+            if getattr(value, "isElementRef", False)
+        )
+
+        assert descriptor.getType() is None
+        assert descriptor.getDefault() is None
+        assert descriptor.getFixed() is None
+        assert descriptor.isNillable() is False
+        assert descriptor.getBlock() is None
+        assert descriptor.isAbstract() is False
 
 
 class TestResolvedSubstitutionReferences:
