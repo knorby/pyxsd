@@ -900,7 +900,9 @@ def test_xslt_message_redaction_covers_paths_and_secret_assignments():
         "file:/Users/alice/private.xml C:/Users/alice/data.xml "
         "path:/Users/alice/x access_token=abc123 password: hunter2 "
         "Authorization: Bearer secret-token AUTHORIZATION: bearer MixedCase123 "
-        "https://example.test/a/b"
+        "https://example.invalid/Users/alice "
+        "https://example.com/home/index.html "
+        "https://example.com/docs/var/1.2 https://example.test/a/b"
     )
     redacted = worker_main._bound_messages(
         [XsltPreviewMessage(text=message, terminate=False)], Limits()
@@ -909,7 +911,9 @@ def test_xslt_message_redaction_covers_paths_and_secret_assignments():
         "open [redacted] and [redacted]; [redacted] [redacted] "
         "path:[redacted] access_token=[redacted] password: [redacted] "
         "Authorization: [redacted] AUTHORIZATION: [redacted] "
-        "https://example.test/a/b"
+        "https://example.invalid/Users/alice "
+        "https://example.com/home/index.html "
+        "https://example.com/docs/var/1.2 https://example.test/a/b"
     )
 
 

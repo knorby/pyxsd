@@ -552,8 +552,16 @@ def test_successful_message_redacts_common_diagnostic_bypass_spellings(preview, 
     assert "MixedCase123" not in str(result)
 
 
-def test_safe_http_message_is_not_redacted_as_a_host_path(preview):
-    safe = "https://example.test/a/b?token=visible"
+@pytest.mark.parametrize(
+    "safe",
+    [
+        "https://example.invalid/Users/alice",
+        "https://example.com/home/index.html",
+        "https://example.com/docs/var/1.2",
+        "https://example.test/a/b?token=visible",
+    ],
+)
+def test_safe_http_message_is_not_redacted_as_a_host_path(preview, safe):
     style = sheet(
         '<xsl:template match="/">'
         '<xsl:message>diagnostic <xsl:value-of select="/root"/></xsl:message>'

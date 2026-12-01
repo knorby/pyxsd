@@ -124,6 +124,7 @@ _MALFORMED_CANDIDATE = "Candidate is not well-formed XML"
 _XSLT_MESSAGE_FILE_URI = re.compile(r"(?i)file:[^\s\"'<>;,)\]}]+")
 _XSLT_MESSAGE_PATH = re.compile(
     r"(?:"
+    r"(?<![A-Za-z0-9._-])"
     r"/(?:Users|home|private|tmp|var|etc|opt|srv|root|mnt)/[^\s\"'<>;,)\]}]+"
     r"|(?<!\w)[A-Za-z]:[/\\](?![\\/])[^\s\"'<>;,)\]}]*"
     r"|\\\\[^\s\"'<>;,)\]}]+"
