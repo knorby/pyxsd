@@ -2844,10 +2844,11 @@ def _install_xpath20_regex_surface(parser: Any) -> None:
     tokens live on this parser instance only.
 
     The pattern argument of ``matches``, ``replace`` and ``tokenize`` is also
-    restated in the XML Schema 1.0 name-character vocabulary, which XPath 2.0
-    takes from the XML 1.0 Fourth Edition productions.  A parser that declares
-    XML Schema 1.1 keeps the substrate's XML 1.1 characters: the escape is a
-    property of the declared type system, not of the expression language.
+    restated in the XML Schema 1.0 name-character vocabulary.  XPath 2.0 F&O
+    §7.6.1 fixes the pattern dialect to XML Schema 1.0, whose ``\\i``/``\\c``
+    escapes are the XML 1.0 Fourth Edition productions, so the rewrite applies
+    whatever XSD version the parser declares.  XPath 3.x keeps the substrate's
+    XML 1.1 characters.
     """
 
     def validate_flags(token: Any, context: Any, index: int) -> None:
@@ -2866,9 +2867,7 @@ def _install_xpath20_regex_surface(parser: Any) -> None:
         return evaluate
 
     def name_characters(base: Any) -> dict[str, Any]:
-        """Pattern-argument override for the XML Schema 1.0 declarations."""
-        if parser.xsd_version != "1.0":
-            return {}
+        """Pattern-argument override for the XPath 2.0 pattern dialect."""
 
         def get_argument(
             self: Any,

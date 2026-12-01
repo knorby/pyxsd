@@ -198,6 +198,19 @@ def test_second_evaluation_with_a_different_input_recomputes_the_verdict() -> No
     assert verdict(UNADMITTED_MARK) is False
 
 
-def test_declared_xsd_11_keeps_the_xml_11_name_characters() -> None:
-    """A parser that declares XML Schema 1.1 keeps that name vocabulary."""
-    assert _verdict(UNADMITTED_MARK, "^(\\c)$", xsd_version="1.1") is True
+def test_declared_xsd_11_keeps_the_xpath_20_name_characters() -> None:
+    """XPath 2.0 fixes its dialect to XML Schema 1.0, whatever XSD is declared."""
+    assert _verdict(UNADMITTED_MARK, "^(\\c)$", xsd_version="1.1") is False
+    assert _verdict("A", "^(\\c)$", xsd_version="1.1") is True
+    assert _verdict(" ", "^(\\C)$", xsd_version="1.1") is True
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1"])
+def test_xpath3_keeps_the_substrate_name_characters(version: str) -> None:
+    """XPath 3.x keeps the substrate's XML 1.1 name characters."""
+    assert _verdict(UNADMITTED_MARK, "^(\\c)$", version=version) is True
+    assert _verdict("\u0300", "^(\\c)$", version=version) is True
+    assert _verdict("A", "^(\\c)$", version=version) is True
+    assert _verdict("/", "^(\\c)$", version=version) is False
+    assert _verdict("A", "^(\\C)$", version=version) is False
+    assert _verdict(UNADMITTED_MARK, "^(\\C)$", version=version) is False
