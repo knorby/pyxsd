@@ -2,6 +2,7 @@
 
 import argparse
 import codecs
+import io
 import math
 import os
 import re
@@ -12,7 +13,7 @@ import stat
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from io import BufferedReader
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -22,10 +23,13 @@ from unicodedata import normalize
 from urllib.parse import SplitResult, unquote, urlsplit
 from urllib.request import url2pathname
 
-from pyxsd.exceptions import PyXSDError
+from pyxsd.exceptions import PyXSDError, ValidationError
+from pyxsd.relaxng import RelaxNGSchema
 from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError, ResourcePurpose
 from pyxsd.resource_refs import require_local_reference, resolve_reference
+from pyxsd.schema import Schema
+from pyxsd.validation import ValidationReport
 from pyxsd.xdm.document import CaptureSource
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xslt.expression_host import expand_parameter_name
@@ -36,6 +40,7 @@ from pyxsd.xslt.runtime.frames import ExecutionBudget, ExecutionLimits
 __all__ = ["main"]
 
 _METHODS = ("xml", "xhtml", "html", "text", "json", "adaptive")
+_SCHEMA_FORMATS = ("xsd", "relax-ng")
 _YES_NO = ("yes", "no")
 _RESULT_BASE = "https://pyxsd.invalid/"
 _PRINCIPAL_ID = "urn:pyxsd:cli:principal"
@@ -55,6 +60,15 @@ _LIMIT_HELP = {
 
 class _ArgumentError(ValueError):
     """One command-line option is malformed or inconsistent."""
+
+
+class _InvalidDocument(Exception):
+    """A completed source or target validation verdict is invalid."""
+
+    def __init__(self, stage: str, report: ValidationReport) -> None:
+        super().__init__(f"the {stage} document is not valid")
+        self.stage = stage
+        self.report = report
 
 
 def main(argv: Sequence[str]) -> int:
@@ -104,6 +118,27 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--initial-mode", metavar="NAME", help="Apply templates in this mode")
     parser.add_argument("--output-uri", metavar="URI", help="Absolute base output URI")
     parser.add_argument("--base-uri", metavar="URI", help="Base URI for the source document")
+    parser.add_argument(
+        "--source-schema", type=Path, metavar="PATH", help="Validate INPUT against this schema"
+    )
+    parser.add_argument(
+        "--source-schema-format",
+        choices=_SCHEMA_FORMATS,
+        metavar="FORMAT",
+        help="Source schema language: xsd or relax-ng (default: xsd)",
+    )
+    parser.add_argument(
+        "--target-schema",
+        type=Path,
+        metavar="PATH",
+        help="Validate the principal result against this schema",
+    )
+    parser.add_argument(
+        "--target-schema-format",
+        choices=_SCHEMA_FORMATS,
+        metavar="FORMAT",
+        help="Target schema language: xsd or relax-ng (default: xsd)",
+    )
     parser.add_argument("--method", choices=_METHODS, help="Principal serialization method")
     parser.add_argument("--encoding", metavar="NAME", help="Principal output encoding")
     parser.add_argument("--indent", choices=_YES_NO, help="Indent serialized markup")
@@ -129,6 +164,14 @@ def main(argv: Sequence[str]) -> int:
             _run(args, runtime_entries, static_entries)
     except _ArgumentError as error:
         return _argument_error(parser, error)
+    except _InvalidDocument as error:
+        print(
+            f"pyxsd xslt: {error.stage} document is not valid against the "
+            f"{error.stage} schema: {error.report.error_count} error(s)",
+            file=sys.stderr,
+        )
+        print(str(error.report), file=sys.stderr)
+        return 1
     except (OSError, PyXSDError, XsltInvocationError, LookupError, ValueError) as error:
         # URL parsing can raise ValueError and Expat can raise LookupError.
         for message in getattr(error, "messages", ()):
@@ -248,6 +291,16 @@ def _run(
         static_parameters = _expand_parameters(static_entries, namespaces, "--static-param")
         _reject_cross_channel_duplicates(runtime_parameters, static_parameters)
         stylesheet = processor.compile(args.stylesheet, static_parameters=static_parameters or None)
+        source_schema = (
+            _compile_schema(args.source_schema, args.source_schema_format or "xsd", resources)
+            if args.source_schema is not None
+            else None
+        )
+        target_schema = (
+            _compile_schema(args.target_schema, args.target_schema_format or "xsd", resources)
+            if args.target_schema is not None
+            else None
+        )
         outputs.authorize(outputs.base_uri or _PRINCIPAL_ID, principal=True)
         invocation: dict[str, Any] = {
             "parameters": runtime_parameters or None,
@@ -256,17 +309,59 @@ def _run(
             "output_uri": outputs.base_uri,
             "_budget": budget,
         }
-        if args.input is None:
+        source = None if args.input is None else _source_input(args, resources, budget)
+        if source is not None and source_schema is not None:
+            _validate_source(source_schema, source)
+        if source is None:
             result = stylesheet.transform(**invocation)
         else:
-            result = stylesheet.transform(_source_input(args, resources, budget), **invocation)
+            result = stylesheet.transform(source.value, **invocation)
 
     for message in result.messages:
         print(message.text, file=sys.stderr)
     for warning in result.warnings:
         print(warning, file=sys.stderr)
 
+    if target_schema is not None:
+        _validate_target(result, target_schema)
     outputs.write(result, _serialization_overrides(args))
+
+
+def _compile_schema(
+    path: Path, schema_format: str, resources: _CliResources
+) -> Schema | RelaxNGSchema:
+    """Compile one explicitly selected source or target schema."""
+    schema: Schema | RelaxNGSchema
+    if schema_format == "xsd":
+        schema = Schema.compile(path, resource_policy=resources)
+    else:
+        schema = RelaxNGSchema.compile(path, resource_policy=resources)
+    try:
+        schema.require_valid()
+    except ValidationError as error:
+        print(str(error.report), file=sys.stderr)
+        raise
+    return schema
+
+
+def _validate_source(schema: Schema | RelaxNGSchema, source: "_SourceInput") -> None:
+    """Validate the exact source input before the stylesheet executes."""
+    if source.captured is not None:
+        # Schema.parse reads streams as bytes; its annotation names text
+        # streams, so pass the admitted bytes through the runtime boundary.
+        document = schema.parse(cast(Any, io.BytesIO(source.captured)))
+    else:
+        document = schema.parse(cast(Path, source.path))
+    if not document.is_valid:
+        raise _InvalidDocument("source", document.report)
+
+
+def _validate_target(result: TransformationResult, schema: Schema | RelaxNGSchema) -> None:
+    """Validate a fresh result-tree view without reserializing the candidate."""
+    try:
+        result.to_document(schema)
+    except ValidationError as error:
+        raise _InvalidDocument("target", error.report) from error
 
 
 def _unsafe_uri(uri: str) -> ResourcePolicyError:
@@ -563,6 +658,12 @@ def _validate_options(args: argparse.Namespace) -> None:
         raise _ArgumentError("--initial-template and --initial-mode are mutually exclusive")
     if args.initial_mode is not None and args.input is None:
         raise _ArgumentError("--initial-mode requires INPUT")
+    if args.source_schema is not None and args.input is None:
+        raise _ArgumentError("--source-schema requires INPUT")
+    if args.source_schema is None and args.source_schema_format is not None:
+        raise _ArgumentError("--source-schema-format requires --source-schema")
+    if args.target_schema is None and args.target_schema_format is not None:
+        raise _ArgumentError("--target-schema-format requires --target-schema")
     if args.base_uri is not None:
         if not args.base_uri:
             raise _ArgumentError("--base-uri must not be empty")
@@ -582,26 +683,40 @@ def _validate_options(args: argparse.Namespace) -> None:
             raise _ArgumentError(f"unknown --encoding {args.encoding!r}") from None
 
 
+@dataclass(frozen=True)
+class _SourceInput:
+    """The transform argument plus the admitted bytes used for validation."""
+
+    value: object
+    captured: bytes | None = None
+    path: Path | None = None
+
+
 def _source_input(
     args: argparse.Namespace, resources: _CliResources, budget: ExecutionBudget
-) -> object:
+) -> _SourceInput:
     """Return the source argument, honoring an explicit source base URI."""
     if args.input == "-":
         # read(size) on a buffered tty can consume the Ctrl-D EOF internally
         # and then wait for more input. Read each available chunk exactly once.
         stdin = SimpleNamespace(read=cast(BufferedReader, sys.stdin.buffer).read1)
         captured = CaptureSource.from_input(stdin, _charge_input=budget.charge_resource_bytes)
-        return XdmDocument.parse(captured.data, base_uri=args.base_uri)
+        return _SourceInput(
+            XdmDocument.parse(captured.data, base_uri=args.base_uri), captured=captured.data
+        )
     path = Path(args.input)
     if args.base_uri is None:
-        return path
+        return _SourceInput(path, path=path)
     data = resources.read(os.fspath(path.absolute()), base=None, purpose="instance")
     budget.charge_resource_bytes(len(data.content))
-    return XdmDocument.parse(
-        data.content,
-        source_name=data.source_id,
-        document_uri=Path(data.source_id).as_uri(),
-        base_uri=args.base_uri,
+    return _SourceInput(
+        XdmDocument.parse(
+            data.content,
+            source_name=data.source_id,
+            document_uri=Path(data.source_id).as_uri(),
+            base_uri=args.base_uri,
+        ),
+        captured=data.content,
     )
 
 

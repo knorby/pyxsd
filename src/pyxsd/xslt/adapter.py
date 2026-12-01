@@ -150,7 +150,7 @@ def _document_from_xdm(
             root, ValidationReport(diagnostics_complete=True)
         )
     element = element_from_xdm(root_element, target_schema.namespace_context)
-    return target_schema.parse(element, capture_xdm=True)
+    return target_schema._bind_result_tree(element)
 
 
 def _ancillary_message(result: TransformationResult) -> str:

@@ -729,6 +729,24 @@ class Schema:
             capture_xdm=capture_xdm,
         )
 
+    def _bind_result_tree(self, element: ET.Element) -> "Document":
+        """Bind one library-built result tree without a policy re-read.
+
+        XSLT result binding materializes *element* from an already admitted
+        XDM tree. Re-reading it through a trusted resource policy would parse
+        bytes that policy never admitted, so this path binds the tree directly
+        instead. External pre-parsed elements still take :meth:`parse`, which
+        keeps rejecting them when a policy owns parsing.
+        """
+        from pyxsd.xdm.document import CaptureSource
+
+        return self._bind_tree(
+            element,
+            element,
+            source_id=source_identifier(element),
+            xdm_source=CaptureSource.from_input(element),
+        )
+
     def from_data(
         self,
         data: JsonValue,

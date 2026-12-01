@@ -1410,3 +1410,515 @@ def test_systems_without_nofollow_can_only_publish_an_explicit_principal(
     else:
         assert status == 0
         assert output.read_bytes() == b"principal"
+
+
+_SOURCE_XSD = """\
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="doc">
+    <xs:complexType>
+      <xs:sequence><xs:element name="n" type="xs:integer"/></xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+
+_SOURCE_RNG = """\
+<element xmlns="http://relaxng.org/ns/structure/1.0" name="doc">
+  <element name="n"><text/></element>
+</element>"""
+
+_SOURCE_NS_XSD = """\
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="urn:source" xmlns:s="urn:source"
+           elementFormDefault="qualified">
+  <xs:element name="doc">
+    <xs:complexType>
+      <xs:sequence><xs:element name="n" type="xs:integer"/></xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+
+_SOURCE_NS_RNG = """\
+<element xmlns="http://relaxng.org/ns/structure/1.0" name="doc" ns="urn:source">
+  <element name="n"><text/></element>
+</element>"""
+
+_SOURCE_COMPACT_RNG = "element doc { element n { text } }"
+
+_TARGET_XSD = """\
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="out">
+    <xs:complexType>
+      <xs:sequence><xs:element name="a" type="xs:integer"/></xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+
+_TARGET_RNG = """\
+<element xmlns="http://relaxng.org/ns/structure/1.0" name="out">
+  <element name="a"><text/></element>
+</element>"""
+
+_SOURCE_SCHEMAS = {"xsd": _SOURCE_XSD, "relax-ng": _SOURCE_RNG}
+_SOURCE_NS_SCHEMAS = {"xsd": _SOURCE_NS_XSD, "relax-ng": _SOURCE_NS_RNG}
+_TARGET_SCHEMAS = {"xsd": _TARGET_XSD, "relax-ng": _TARGET_RNG}
+_FORMATS = tuple(_SOURCE_SCHEMAS)
+
+
+def _schema_path(tmp_path: Path, name: str, content: str) -> Path:
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def test_schema_option_help_documents_the_xsd_default(tmp_path: Path) -> None:
+    result = _run("xslt", "--help", cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert b"--source-schema-format" in result.stdout
+    assert b"--target-schema-format" in result.stdout
+    assert result.stdout.count(b"default: xsd") == 2
+    assert result.stderr == b""
+
+
+@pytest.mark.parametrize("kind", _FORMATS)
+def test_source_schema_validation_keeps_namespaced_output(tmp_path: Path, kind: str) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="s:doc/s:n"/></xsl:template>',
+        attrs=' xmlns:s="urn:source"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_text('<doc xmlns="urn:source"><n>42</n></doc>', encoding="utf-8")
+    schema = _schema_path(tmp_path, "source", _SOURCE_NS_SCHEMAS[kind])
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--source-schema",
+        schema,
+        "--source-schema-format",
+        kind,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"42"
+    assert result.stderr == b""
+
+
+def test_source_schema_validates_explicit_stdin_source(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        "-",
+        "--source-schema",
+        schema,
+        cwd=tmp_path,
+        input_bytes=b"<doc><n>7</n></doc>",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"7"
+    assert result.stderr == b""
+
+
+def test_source_schema_validates_explicit_base_uri_source(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="/doc/n"/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_text("<doc><n>9</n></doc>", encoding="utf-8")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--base-uri",
+        "https://example.test/input.xml",
+        "--source-schema",
+        schema,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"9"
+    assert result.stderr == b""
+
+
+def test_relaxng_compact_source_schema_reuses_the_syntax_helper(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    source = tmp_path / "input.xml"
+    source.write_text("<doc><n>5</n></doc>", encoding="utf-8")
+    schema = _schema_path(tmp_path, "source.rnc", _SOURCE_COMPACT_RNG)
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--source-schema",
+        schema,
+        "--source-schema-format",
+        "relax-ng",
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"5"
+    assert result.stderr == b""
+
+
+def test_schema_formats_default_to_xsd(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><out><a>1</a></out></xsl:template>',
+        output='method="xml"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc><n>1</n></doc>")
+    source_schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+    target_schema = _schema_path(tmp_path, "target.xsd", _TARGET_XSD)
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--source-schema",
+        source_schema,
+        "--target-schema",
+        target_schema,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b'<?xml version="1.0" encoding="UTF-8"?><out><a>1</a></out>'
+    assert result.stderr == b""
+
+
+@pytest.mark.parametrize("kind", _FORMATS)
+def test_invalid_source_exits_one_without_execution_or_output(tmp_path: Path, kind: str) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:message>executed</xsl:message>'
+        '<xsl:result-document href="secondary.txt">secondary</xsl:result-document>'
+        "<out/></xsl:template>",
+        output='method="xml"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_text("<doc><extra>1</extra></doc>", encoding="utf-8")
+    schema = _schema_path(tmp_path, "source", _SOURCE_SCHEMAS[kind])
+    output = tmp_path / "principal.xml"
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--source-schema",
+        schema,
+        "--source-schema-format",
+        kind,
+        "--result-dir",
+        "results",
+        "-o",
+        output,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == b""
+    assert b"executed" not in result.stderr
+    assert b"source document is not valid against the source schema" in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert not output.exists()
+    assert not (tmp_path / "results").exists()
+
+
+def test_invalid_stdin_source_exits_one_without_output(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        "-",
+        "--source-schema",
+        schema,
+        cwd=tmp_path,
+        input_bytes=b"<doc><extra/></doc>",
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == b""
+    assert b"source document is not valid against the source schema" in result.stderr
+
+
+@pytest.mark.parametrize("kind", _FORMATS)
+def test_invalid_target_exits_one_and_publishes_no_principal_or_secondary(
+    tmp_path: Path, kind: str
+) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template">'
+        "<xsl:message>after execution</xsl:message>"
+        '<xsl:result-document href="report.txt">secondary</xsl:result-document>'
+        "<wrong/></xsl:template>",
+        output='method="xml"',
+    )
+    target = _schema_path(tmp_path, "target", _TARGET_SCHEMAS[kind])
+    principal = tmp_path / "principal.xml"
+    results = tmp_path / "results"
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        "--target-schema",
+        target,
+        "--target-schema-format",
+        kind,
+        "--result-dir",
+        results,
+        "-o",
+        principal,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == b""
+    assert b"after execution" in result.stderr
+    assert b"target document is not valid against the target schema" in result.stderr
+    assert b"secondary result retained" not in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert not principal.exists()
+    assert not results.exists()
+
+
+@pytest.mark.parametrize("kind", _FORMATS)
+@pytest.mark.parametrize("method", ["xml", "xhtml", "html", "text"])
+def test_valid_target_validation_preserves_serialized_bytes(
+    tmp_path: Path, kind: str, method: str
+) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><out><a>1</a></out></xsl:template>',
+        output=f'method="{method}"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+    target = _schema_path(tmp_path, "target", _TARGET_SCHEMAS[kind])
+
+    baseline = _run("xslt", stylesheet, source, "--method", method, cwd=tmp_path)
+    validated = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--method",
+        method,
+        "--target-schema",
+        target,
+        "--target-schema-format",
+        kind,
+        cwd=tmp_path,
+    )
+
+    assert baseline.returncode == 0, baseline.stderr
+    assert validated.returncode == 0, validated.stderr
+    assert validated.stdout == baseline.stdout
+    assert baseline.stderr == validated.stderr == b""
+
+
+def test_source_validation_does_not_change_json_output_bytes(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:sequence select="map{\'a\': 1}"/></xsl:template>',
+        output='method="json"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_text("<doc><n>1</n></doc>", encoding="utf-8")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    baseline = _run("xslt", stylesheet, source, cwd=tmp_path)
+    validated = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    assert baseline.returncode == 0, baseline.stderr
+    assert validated.returncode == 0, validated.stderr
+    assert validated.stdout == baseline.stdout == b'{"a":1}'
+    assert baseline.stderr == validated.stderr == b""
+
+
+def test_json_result_with_a_target_schema_is_a_shape_failure(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:sequence select="map{\'a\': 1}"/></xsl:template>',
+        output='method="json"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+    target = _schema_path(tmp_path, "target.xsd", _TARGET_XSD)
+    output = tmp_path / "out.json"
+
+    result = _run("xslt", stylesheet, source, "--target-schema", target, "-o", output, cwd=tmp_path)
+
+    assert result.returncode == 3, result.stderr
+    assert result.stdout == b""
+    assert b"not a document tree" in result.stderr
+    assert b"Traceback" not in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "diagnostic"),
+    [
+        ("--source-schema", "missing.xsd", b"missing.xsd"),
+        ("--target-schema", "missing.xsd", b"missing.xsd"),
+    ],
+)
+def test_missing_schema_is_operational_error(
+    tmp_path: Path, option: str, value: str, diagnostic: bytes
+) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template"><out/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+
+    result = _run("xslt", stylesheet, source, option, value, cwd=tmp_path)
+
+    _assert_error(result, 3, diagnostic)
+
+
+def test_malformed_schema_is_operational_error(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template"><out/></xsl:template>',
+    )
+    schema = tmp_path / "broken.xsd"
+    schema.write_bytes(b"<unclosed")
+
+    result = _run("xslt", stylesheet, "--target-schema", schema, cwd=tmp_path)
+
+    _assert_error(result, 3, b"not well-formed XML")
+
+
+def test_invalid_schema_report_is_operational_error(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template"><out/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+    schema = _schema_path(
+        tmp_path,
+        "invalid.xsd",
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="doc" type="xs:missing"/></xs:schema>',
+    )
+
+    result = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    _assert_error(result, 3, b"schema is not valid")
+
+
+@pytest.mark.parametrize(
+    ("content", "format", "diagnostic"),
+    [
+        (_SOURCE_RNG, "xsd", b"not xs:schema"),
+        (_SOURCE_XSD, "relax-ng", b"not a RELAX NG element"),
+    ],
+)
+def test_schema_format_mismatch_is_an_operational_error(
+    tmp_path: Path, content: str, format: str, diagnostic: bytes
+) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc><n>1</n></doc>")
+    schema = _schema_path(tmp_path, "source.schema", content)
+
+    result = _run(
+        "xslt",
+        stylesheet,
+        source,
+        "--source-schema",
+        schema,
+        "--source-schema-format",
+        format,
+        cwd=tmp_path,
+    )
+
+    _assert_error(result, 3, diagnostic)
+
+
+def test_schema_format_is_not_inferred_from_the_extension(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc><n>1</n></doc>")
+    schema = _schema_path(tmp_path, "source.rng", _SOURCE_RNG)
+
+    result = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    _assert_error(result, 3, b"not xs:schema")
+
+
+def test_invalid_target_schema_stops_before_execution(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template">'
+        "<xsl:message>executed</xsl:message><out/></xsl:template>",
+    )
+    schema = _schema_path(
+        tmp_path,
+        "invalid.xsd",
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="doc" type="xs:missing"/></xs:schema>',
+    )
+    output = tmp_path / "out.xml"
+
+    result = _run("xslt", stylesheet, "--target-schema", schema, "-o", output, cwd=tmp_path)
+
+    _assert_error(result, 3, b"schema is not valid")
+    assert b"executed" not in result.stderr
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("options", "diagnostic"),
+    [
+        (("--source-schema-format", "relax-ng"), b"requires --source-schema"),
+        (("--target-schema-format", "relax-ng"), b"requires --target-schema"),
+    ],
+)
+def test_schema_format_options_require_their_schema(
+    tmp_path: Path, options: tuple[str, str], diagnostic: bytes
+) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+
+    result = _run("xslt", stylesheet, source, *options, cwd=tmp_path)
+
+    _assert_error(result, 2, diagnostic)
+
+
+def test_source_schema_requires_input(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    result = _run("xslt", stylesheet, "--source-schema", schema, cwd=tmp_path)
+
+    _assert_error(result, 2, b"requires INPUT")
+
+
+@pytest.mark.parametrize("option", ["--source-schema-format", "--target-schema-format"])
+def test_invalid_schema_format_choice_is_a_usage_error(tmp_path: Path, option: str) -> None:
+    stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+
+    result = _run("xslt", stylesheet, source, option, "yaml", cwd=tmp_path)
+
+    _assert_error(result, 2, b"invalid choice")

@@ -173,7 +173,7 @@ def test_relaxng_result_capture_never_serializes_or_reparses(
     assert adapted.to_xdm().root_element.children[0].in_scope_namespaces["k"] == "urn:kind"
 
 
-def test_relaxng_policy_target_still_rejects_a_preparsed_element(
+def test_relaxng_policy_target_binds_a_result_tree_without_rereading(
     source_schema: RelaxNGSchema, sheet: CompiledStylesheet, tmp_path: Path
 ) -> None:
     class Policy:
@@ -200,12 +200,45 @@ def test_relaxng_policy_target_still_rejects_a_preparsed_element(
     source = source_schema.parse(io.StringIO(SOURCE_XML), capture_xdm=True)
     result = sheet.transform(source, delivery="document")
 
-    with pytest.raises(ResourcePolicyError, match="unverified Element"):
-        result.to_document(target)
-    with pytest.raises(ResourcePolicyError, match="unverified Element"):
-        source.transform(sheet.as_transform(target_schema=target))
+    direct = result.to_document(target)
+    adapted = source.transform(sheet.as_transform(target_schema=target))
+
+    assert direct.is_valid and adapted.is_valid
+    assert direct.report is not target.report
+    assert adapted.report is not target.report
     assert reads == ["schema", "instance"]
     assert parses == [str(grammar), str(path)]
+    # An external pre-parsed Element still cannot bypass the policy parser.
+    with pytest.raises(ResourcePolicyError, match="unverified Element"):
+        target.parse(ET.fromstring("<summary/>"), capture_xdm=True)
+
+
+def test_relaxng_policy_target_invalid_verdicts_are_fresh(
+    source_schema: RelaxNGSchema, sheet: CompiledStylesheet, tmp_path: Path
+) -> None:
+    class Policy:
+        def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
+            return ResourceData(source, Path(source).read_bytes())
+
+        def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+            return parse_with_namespaces(io.BytesIO(data.content), context)
+
+    grammar = tmp_path / "target.rng"
+    grammar.write_text(TARGET_GRAMMAR.replace("integer", "boolean"), encoding="utf-8")
+    target = RelaxNGSchema.compile(grammar, resource_policy=Policy())
+    source = source_schema.parse(io.StringIO(SOURCE_XML), capture_xdm=True)
+    result = sheet.transform(source, delivery="document")
+
+    with pytest.raises(ValidationError) as first:
+        result.to_document(target)
+    with pytest.raises(ValidationError) as second:
+        result.to_document(target)
+
+    for error in (first, second):
+        assert error.value.report is not target.report
+        assert error.value.report.error_count == 1
+        assert [issue.code for issue in error.value.report] == ["invalid-scalar"]
+    assert first.value.report is not second.value.report
 
 
 @pytest.mark.parametrize("validation", ["strip", "lax"])
