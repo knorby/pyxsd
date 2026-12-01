@@ -214,6 +214,23 @@ def test_transform_document_never_serializes(monkeypatch: pytest.MonkeyPatch):
     assert converted.is_valid
 
 
+def test_xsd_result_binding_never_serializes(monkeypatch: pytest.MonkeyPatch):
+    def refuse(*args: Any, **kwargs: Any) -> bytes:
+        del args, kwargs
+        raise AssertionError("XSD result binding serialized the result tree")
+
+    monkeypatch.setattr(ET, "tostring", refuse)
+    target_schema = _target_schema()
+    expected = _expected_root(target_schema)
+
+    converted = _source_document().transform(
+        _mapper_sheet().as_transform(target_schema=target_schema)
+    )
+
+    assert converted.is_valid
+    assert converted.to_xdm().root_element.annotation.actual_type is type(expected)
+
+
 def test_legacy_root_callable_path_unchanged():
     document = _source_document()
 

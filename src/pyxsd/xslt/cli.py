@@ -1,8 +1,7 @@
-"""Schema-less XSLT command-line entry point."""
+"""XSLT command-line entry point with optional schema validation."""
 
 import argparse
 import codecs
-import io
 import math
 import os
 import re
@@ -30,7 +29,7 @@ from pyxsd.resource_policy import ResourceData, ResourcePolicyError, ResourcePur
 from pyxsd.resource_refs import require_local_reference, resolve_reference
 from pyxsd.schema import Schema
 from pyxsd.validation import ValidationReport
-from pyxsd.xdm.document import CaptureSource
+from pyxsd.xdm.document import CaptureSource, element_from_xdm
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xslt.errors import XsltDynamicError
 from pyxsd.xslt.expression_host import expand_parameter_name
@@ -76,8 +75,10 @@ def main(argv: Sequence[str]) -> int:
     """Run a stylesheet and write its principal result as bytes.
 
     An omitted source leaves the processor's source absent. Explicit ``-``
-    reads XML from stdin until EOF. Return 0 on success or help, 2 for
-    argument errors, and 3 for transformation or I/O errors.
+    reads XML from stdin until EOF. Source and target schemas are optional.
+    Return 0 on success or help, 1 for a completed invalid source or target
+    validation verdict, 2 for argument errors, and 3 for transformation,
+    schema, or I/O errors.
     """
     parser = argparse.ArgumentParser(prog="pyxsd xslt", description="Run an XSLT stylesheet.")
     parser.add_argument("stylesheet", type=Path, metavar="STYLESHEET")
@@ -362,13 +363,12 @@ def _compile_schema(
 
 
 def _validate_source(schema: Schema | RelaxNGSchema, source: "_SourceInput") -> None:
-    """Validate the exact source input before the stylesheet executes."""
-    captured = source.captured
-    if captured is None:
-        raise ResourcePolicyError("source validation requires the admitted source capture")
-    # Schema.parse reads streams as bytes; its annotation names text streams,
-    # so pass the admitted bytes through the runtime boundary.
-    document = schema.parse(cast(Any, io.BytesIO(captured)))
+    """Validate the exact admitted source tree before the stylesheet executes."""
+    admitted = source.value
+    if not isinstance(admitted, XdmDocument):
+        raise ResourcePolicyError("source validation requires the admitted XDM capture")
+    element = element_from_xdm(admitted.root_element, schema.namespace_context)
+    document = schema._bind_result_tree(element, capture=False)
     if not document.is_valid:
         raise _InvalidDocument("source", document.report)
 
@@ -702,10 +702,9 @@ def _validate_options(args: argparse.Namespace) -> None:
 
 @dataclass(frozen=True)
 class _SourceInput:
-    """The transform argument plus the admitted bytes used for validation."""
+    """The transform argument and the optional lazy source path."""
 
     value: object
-    captured: bytes | None = None
     path: Path | None = None
 
 
@@ -726,9 +725,7 @@ def _source_input(
         # and then wait for more input. Read each available chunk exactly once.
         stdin = SimpleNamespace(read=cast(BufferedReader, sys.stdin.buffer).read1)
         captured = CaptureSource.from_input(stdin, _charge_input=budget.charge_resource_bytes)
-        return _SourceInput(
-            XdmDocument.parse(captured.data, base_uri=args.base_uri), captured=captured.data
-        )
+        return _SourceInput(XdmDocument.parse(captured.data, base_uri=args.base_uri))
     path = Path(args.input)
     if args.base_uri is None and not capture_path:
         return _SourceInput(path, path=path)
@@ -740,8 +737,7 @@ def _source_input(
             source_name=data.source_id,
             document_uri=Path(data.source_id).as_uri(),
             base_uri=args.base_uri,
-        ),
-        captured=data.content,
+        )
     )
 
 

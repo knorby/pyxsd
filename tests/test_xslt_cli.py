@@ -1447,6 +1447,17 @@ _SOURCE_NS_RNG = """\
 
 _SOURCE_COMPACT_RNG = "element doc { element n { text } }"
 
+_SOURCE_MANY_XSD = """\
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="doc">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:any minOccurs="0" maxOccurs="unbounded" processContents="skip"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+
 _TARGET_XSD = """\
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:element name="out">
@@ -1576,6 +1587,58 @@ def test_relaxng_compact_source_schema_reuses_the_syntax_helper(tmp_path: Path) 
     assert result.stderr == b""
 
 
+def test_source_schema_accepts_internal_doctype_and_entity(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="/doc/n"/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b'<!DOCTYPE doc [<!ENTITY e "42">]><doc><n>&e;</n></doc>')
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    baseline = _run("xslt", stylesheet, source, cwd=tmp_path)
+    validated = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    assert baseline.returncode == 0, baseline.stderr
+    assert validated.returncode == 0, validated.stderr
+    assert validated.stdout == baseline.stdout == b"42"
+    assert baseline.stderr == validated.stderr == b""
+
+
+def test_source_schema_accepts_source_above_remote_response_bytes(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="/doc/n"/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc>" + b" " * (16 * 1024 * 1024 + 1) + b"<n>7</n></doc>")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_XSD)
+
+    baseline = _run("xslt", stylesheet, source, cwd=tmp_path)
+    validated = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    assert baseline.returncode == 0, baseline.stderr
+    assert validated.returncode == 0, validated.stderr
+    assert validated.stdout == baseline.stdout == b"7"
+    assert baseline.stderr == validated.stderr == b""
+
+
+def test_source_schema_accepts_source_above_remote_element_limit(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="count(/doc/a)"/></xsl:template>',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc>" + b"<a/>" * 250_001 + b"</doc>")
+    schema = _schema_path(tmp_path, "source.xsd", _SOURCE_MANY_XSD)
+
+    validated = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
+
+    assert validated.returncode == 0, validated.stderr
+    assert validated.stdout == b"250001"
+    assert validated.stderr == b""
+
+
 def test_source_schema_executes_the_admitted_capture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1692,7 +1755,7 @@ def test_source_schema_requires_an_admitted_capture(
     )
     result = _run("xslt", stylesheet, source, "--source-schema", schema, cwd=tmp_path)
 
-    _assert_error(result, 3, b"source validation requires the admitted source capture")
+    _assert_error(result, 3, b"source validation requires the admitted XDM capture")
 
 
 def test_schema_formats_default_to_xsd(tmp_path: Path) -> None:

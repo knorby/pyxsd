@@ -671,7 +671,7 @@ class RelaxNGSchema:
             limits=limits,
         )
 
-    def _bind_result_tree(self, element: ET.Element) -> RelaxNGDocument:
+    def _bind_result_tree(self, element: ET.Element, *, capture: bool = True) -> RelaxNGDocument:
         """Bind one library-built result tree without a policy re-read.
 
         XSLT result binding materializes *element* from an already admitted
@@ -686,7 +686,7 @@ class RelaxNGSchema:
             xml_limits=None,
             typed=True,
             capture="none",
-            capture_xdm=True,
+            capture_xdm=capture,
             limits=None,
             contexts={},
         )
