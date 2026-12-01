@@ -2,23 +2,55 @@
 
 import argparse
 import codecs
+import math
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import fields, replace
+from io import BufferedReader
 from pathlib import Path
-from typing import Any, cast
-from urllib.parse import urlsplit
+from tempfile import SpooledTemporaryFile
+from types import FrameType, SimpleNamespace
+from typing import IO, Any, cast
+from unicodedata import normalize
+from urllib.parse import SplitResult, unquote, urlsplit
+from urllib.request import url2pathname
 
 from pyxsd.exceptions import PyXSDError
+from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError, ResourcePurpose
+from pyxsd.resource_refs import require_local_reference, resolve_reference
+from pyxsd.xdm.document import CaptureSource
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xslt.expression_host import expand_parameter_name
 from pyxsd.xslt.processor import XsltInvocationError, XsltProcessor
-from pyxsd.xslt.results import serialization_parameters
-from pyxsd.xslt.serialization.serializer import Serializer
+from pyxsd.xslt.results import TransformationResult
+from pyxsd.xslt.runtime.frames import ExecutionBudget, ExecutionLimits
 
 __all__ = ["main"]
 
 _METHODS = ("xml", "xhtml", "html", "text", "json", "adaptive")
 _YES_NO = ("yes", "no")
+_RESULT_BASE = "https://pyxsd.invalid/"
+_PRINCIPAL_ID = "urn:pyxsd:cli:principal"
+_INVALID_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_UNSAFE_NAME = re.compile(r'[<>:"/\\|?*%\x00-\x1f\x7f]')
+_DEVICE_NAME = re.compile(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", re.IGNORECASE)
+_LIMIT_HELP = {
+    "max_frames": "live execution frames (recursion depth)",
+    "max_steps": "scheduler steps (instruction budget)",
+    "max_documents": "runtime documents",
+    "max_output_nodes": "result nodes",
+    "max_output_bytes": "encoded bytes across result delivery and writes",
+    "max_resource_bytes": "runtime input bytes and bytes per stylesheet module",
+    "max_annotations": "runtime type annotations",
+}
 
 
 class _ArgumentError(ValueError):
@@ -36,6 +68,24 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("stylesheet", type=Path, metavar="STYLESHEET")
     parser.add_argument("input", nargs="?", metavar="INPUT", help="XML source path, or - for stdin")
     parser.add_argument("-o", type=Path, metavar="PATH", help="Write the principal result to PATH")
+    parser.add_argument(
+        "--result-dir", type=Path, metavar="DIR", help="Write secondary results in DIR"
+    )
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing output files")
+    parser.add_argument(
+        "--allow-network", action="store_true", help="Allow bounded HTTPS retrieval"
+    )
+    parser.add_argument(
+        "--wall-time", type=_positive_seconds, metavar="SECONDS", help="Wall time limit"
+    )
+    for name, meaning in _LIMIT_HELP.items():
+        parser.add_argument(
+            "--" + name.replace("_", "-"),
+            type=_positive_integer,
+            metavar="N",
+            default=getattr(ExecutionLimits(), name),
+            help=f"Maximum {meaning}",
+        )
     parser.add_argument(
         "--param",
         action="append",
@@ -75,56 +125,12 @@ def main(argv: Sequence[str]) -> int:
         return _argument_error(parser, error)
 
     try:
-        namespaces = (
-            _stylesheet_namespaces(args.stylesheet)
-            if _needs_namespaces((*runtime_entries, *static_entries))
-            else {}
-        )
-        runtime_parameters = _expand_parameters(runtime_entries, namespaces, "--param")
-        static_parameters = _expand_parameters(static_entries, namespaces, "--static-param")
-        _reject_cross_channel_duplicates(runtime_parameters, static_parameters)
-
-        stylesheet = XsltProcessor().compile(
-            args.stylesheet, static_parameters=static_parameters or None
-        )
-        invocation: dict[str, Any] = {
-            "parameters": runtime_parameters or None,
-            "initial_template": args.initial_template,
-            "initial_mode": args.initial_mode,
-            "output_uri": args.output_uri,
-        }
-        if args.input is None:
-            result = stylesheet.transform(**invocation)
-        else:
-            result = stylesheet.transform(_source_input(args), **invocation)
-
-        for message in result.messages:
-            print(message.text, file=sys.stderr)
-        for warning in result.warnings:
-            print(warning, file=sys.stderr)
-
-        overrides = _serialization_overrides(args)
-        # Overrides come from the existing result view; defaults reuse the
-        # stylesheet delivery's already-populated string.
-        entry = result.principal_entry
-        serialized = (
-            result.serialize(None, parameters=overrides)
-            if overrides
-            else cast(str, entry.serialized)
-        )
-        principal = Serializer.encode(
-            serialized, serialization_parameters(entry, overrides or None)
-        )
-        if args.o is None:
-            # Finish the binary write here so I/O errors reach the CLI boundary.
-            with open(sys.stdout.fileno(), "wb", closefd=False) as stdout:
-                stdout.write(principal)
-        else:
-            args.o.write_bytes(principal)
+        with _wall_clock(args.wall_time):
+            _run(args, runtime_entries, static_entries)
     except _ArgumentError as error:
         return _argument_error(parser, error)
-    except (OSError, PyXSDError, XsltInvocationError, LookupError) as error:
-        # Expat can raise LookupError directly for an unknown XML encoding.
+    except (OSError, PyXSDError, XsltInvocationError, LookupError, ValueError) as error:
+        # URL parsing can raise ValueError and Expat can raise LookupError.
         for message in getattr(error, "messages", ()):
             print(message.text, file=sys.stderr)
         for warning in getattr(error, "warnings", ()):
@@ -132,6 +138,360 @@ def main(argv: Sequence[str]) -> int:
         print(f"pyxsd xslt: {error}", file=sys.stderr)
         return 3
     return 0
+
+
+def _positive_integer(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
+def _positive_seconds(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected a positive finite number of seconds")
+    return seconds
+
+
+def _wall_timeout(_signum: int, _frame: FrameType | None) -> None:
+    raise TimeoutError("wall time limit exceeded (--wall-time)")
+
+
+@contextmanager
+def _wall_clock(seconds: float | None) -> Iterator[None]:
+    if seconds is None:
+        yield
+        return
+    if not hasattr(signal, "setitimer"):
+        raise ResourcePolicyError("--wall-time requires a platform with interval timers")
+    try:
+        handler = signal.signal(signal.SIGALRM, _wall_timeout)
+    except ValueError as error:
+        raise ResourcePolicyError("--wall-time requires the main thread") from error
+    try:
+        try:
+            previous = signal.setitimer(signal.ITIMER_REAL, max(seconds, 1e-6))
+        except OverflowError as error:
+            raise _ArgumentError("--wall-time exceeds the platform timer range") from error
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, *previous)
+    finally:
+        signal.signal(signal.SIGALRM, handler)
+
+
+class _CliResources(RemoteResourcePolicy):
+    """Keep local XSLT reads and opt-in HTTPS reads on the processor policy seams."""
+
+    def __init__(self, *, allow_network: bool, byte_limit: int | None) -> None:
+        limits = RemoteLimits()
+        if byte_limit is not None:
+            limits = replace(limits, response_bytes=min(byte_limit, limits.response_bytes))
+        super().__init__(allow_local_remote=True, limits=limits)
+        self.allow_network = allow_network
+        self.byte_limit = byte_limit
+
+    def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
+        reference = resolve_reference(source, base=base)
+        parts = urlsplit(reference)
+        # File URIs reach this policy from the XSLT document resolver, which
+        # supplies no base. Schema directives still use the schema policy.
+        if base is None and parts.scheme == "file" and purpose in ("instance", "text"):
+            if parts.netloc or parts.query or not parts.path.startswith("/"):
+                raise ResourcePolicyError(f"not a canonical local resource URI: {reference!r}")
+            return self._read_local(url2pathname(parts.path), source_id=reference)
+        if not self.allow_network:
+            require_local_reference(reference, purpose=purpose)
+        # The HTTPS transport's schema policy reserves "instance" for a
+        # different API. XSLT parses these admitted bytes with its XDM reader.
+        return super().read(source, base=base, purpose="text" if purpose == "instance" else purpose)
+
+    def _read_local(self, path: str, *, source_id: str | None = None) -> ResourceData:
+        identity = path if source_id is None else source_id
+        try:
+            captured = CaptureSource.from_input(path, max_bytes=self.byte_limit)
+        except ResourcePolicyError as error:
+            raise ResourcePolicyError(
+                f"{identity!r} exceeds --max-resource-bytes "
+                f"(max_resource_bytes={self.byte_limit}): {error}"
+            ) from error
+        return ResourceData(identity, captured.data)
+
+
+def _run(
+    args: argparse.Namespace,
+    runtime_entries: Sequence[tuple[str, str]],
+    static_entries: Sequence[tuple[str, str]],
+) -> None:
+    limits = ExecutionLimits(
+        **{field.name: getattr(args, field.name) for field in fields(ExecutionLimits)}
+    )
+    budget = ExecutionBudget(limits)
+    resources = _CliResources(
+        allow_network=args.allow_network, byte_limit=limits.max_resource_bytes
+    )
+    outputs = _CliOutputs(args)
+    processor = XsltProcessor(
+        resource_policy=resources,
+        remote_resource_policy=resources if args.allow_network else None,
+        output_policy=outputs,
+    )
+    with resources.compilation(root_read=False):
+        namespaces = (
+            _stylesheet_namespaces(args.stylesheet, resources)
+            if _needs_namespaces((*runtime_entries, *static_entries))
+            else {}
+        )
+        runtime_parameters = _expand_parameters(runtime_entries, namespaces, "--param")
+        static_parameters = _expand_parameters(static_entries, namespaces, "--static-param")
+        _reject_cross_channel_duplicates(runtime_parameters, static_parameters)
+        stylesheet = processor.compile(args.stylesheet, static_parameters=static_parameters or None)
+        outputs.authorize(outputs.base_uri or _PRINCIPAL_ID, principal=True)
+        invocation: dict[str, Any] = {
+            "parameters": runtime_parameters or None,
+            "initial_template": args.initial_template,
+            "initial_mode": args.initial_mode,
+            "output_uri": outputs.base_uri,
+            "_budget": budget,
+        }
+        if args.input is None:
+            result = stylesheet.transform(**invocation)
+        else:
+            result = stylesheet.transform(_source_input(args, resources, budget), **invocation)
+
+    for message in result.messages:
+        print(message.text, file=sys.stderr)
+    for warning in result.warnings:
+        print(warning, file=sys.stderr)
+
+    outputs.write(result, _serialization_overrides(args))
+
+
+def _unsafe_uri(uri: str) -> ResourcePolicyError:
+    return ResourcePolicyError(f"unsafe secondary result URI or reference: {uri!r}")
+
+
+def _split_result_uri(uri: str) -> SplitResult:
+    # urlsplit silently removes some controls; inspect the original first.
+    if uri != uri.strip() or re.search(r"[\x00-\x1f\x7f?#]", uri) or _INVALID_PERCENT.search(uri):
+        raise _unsafe_uri(uri)
+    try:
+        return urlsplit(uri)
+    except ValueError as error:
+        raise _unsafe_uri(uri) from error
+
+
+def _path_components(path: str, uri: str) -> tuple[str, ...]:
+    components: list[str] = []
+    for encoded in path.split("/"):
+        try:
+            name = unquote(encoded, encoding="utf-8", errors="strict")
+        except UnicodeDecodeError as error:
+            raise _unsafe_uri(uri) from error
+        if (
+            not name
+            or name != name.strip()
+            or name.endswith(".")
+            or _UNSAFE_NAME.search(name)
+            or _DEVICE_NAME.fullmatch(name.partition(".")[0])
+        ):
+            # '%' after one decode is unfit for mapping even when followed
+            # by an incomplete second escape. Windows device names are unsafe
+            # even with a suffix, and trailing dots can alias other names.
+            raise _unsafe_uri(uri)
+        components.append(name)
+    return tuple(components)
+
+
+def _relative_destination(uri: str, base_uri: str) -> Path:
+    """Map a resolved absolute URI to a relative local destination."""
+    parts = _split_result_uri(uri)
+    base = urlsplit(base_uri)
+    base_directory = base.path.rpartition("/")[0] + "/"
+    if (parts.scheme, parts.netloc) == (base.scheme, base.netloc) and parts.path.startswith(
+        base_directory
+    ):
+        return Path(*_path_components(parts.path[len(base_directory) :], uri))
+    if parts.scheme in ("http", "https") and parts.netloc and parts.path.startswith("/"):
+        return Path(*_path_components(parts.path[1:], uri))
+    raise _unsafe_uri(uri)
+
+
+def _explicit_path(path: Path) -> Path:
+    """Resolve the operator's parent path without following the destination itself."""
+    absolute = Path(os.path.abspath(path))
+    return Path(os.path.realpath(absolute.parent)) / absolute.name
+
+
+def _check_destination(path: Path, *, overwrite: bool, create_parents: bool) -> None:
+    if create_parents and not hasattr(os, "O_NOFOLLOW"):
+        raise ResourcePolicyError("--result-dir requires safe directory operations")
+    directory = path.parent
+    for parent in reversed(path.parents):
+        try:
+            mode = parent.lstat().st_mode
+        except FileNotFoundError:
+            if not create_parents:
+                raise ResourcePolicyError(
+                    f"output destination {path} has no directory {parent}"
+                ) from None
+            directory = parent.parent
+            break
+        if stat.S_ISLNK(mode):
+            raise ResourcePolicyError(f"output destination {path} crosses a symlink: {parent}")
+        if not stat.S_ISDIR(mode):
+            raise ResourcePolicyError(
+                f"output destination {path} has a non-directory parent: {parent}"
+            )
+    if not os.access(directory, os.W_OK | os.X_OK):
+        raise ResourcePolicyError(f"output destination {path} is not writable in {directory}")
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode):
+        raise ResourcePolicyError(f"output destination {path} is a symlink")
+    if not stat.S_ISREG(mode):
+        raise ResourcePolicyError(f"output destination {path} is not a regular file")
+    if not overwrite:
+        raise ResourcePolicyError(f"output destination {path} exists; use --overwrite")
+
+
+def _path_key(path: Path) -> tuple[str, ...]:
+    return tuple(normalize("NFC", normalize("NFC", part).casefold()) for part in path.parts)
+
+
+def _check_collisions(paths: Sequence[Path]) -> None:
+    files: set[tuple[str, ...]] = set()
+    directories: dict[tuple[str, ...], Path] = {}
+    for path in paths:
+        key = _path_key(path)
+        if key in files or key in directories:
+            raise ResourcePolicyError(f"output destination collision at {path}")
+        files.add(key)
+        for parent in path.parents:
+            parent_key = _path_key(parent)
+            if parent_key in files or directories.setdefault(parent_key, parent) != parent:
+                raise ResourcePolicyError(f"output destination collision at {parent}")
+
+
+@contextmanager
+def _open_parent(path: Path, *, create: bool) -> Iterator[int | None]:
+    """Pin each directory and refuse symlink substitutions while descending."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        # Only the caller's explicit principal path can reach this fallback.
+        yield None
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for component in path.parent.parts[1:]:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(component, dir_fd=fd)
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _publish(data: IO[bytes], path: Path, *, overwrite: bool, create_parents: bool) -> None:
+    with _open_parent(path, create=create_parents) as directory:
+        # Publish by inode replacement, so overwriting a hard link never writes
+        # into another name for its old inode. A no-overwrite publish cannot
+        # replace a destination created since preflight.
+        temporary_name = ".pyxsd-" + secrets.token_hex(16)
+        temporary = path.with_name(temporary_name) if directory is None else temporary_name
+        target = path if directory is None else path.name
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                shutil.copyfileobj(data, stream)
+            if overwrite:
+                os.replace(temporary, target, src_dir_fd=directory, dst_dir_fd=directory)
+            else:
+                os.link(
+                    temporary,
+                    target,
+                    src_dir_fd=directory,
+                    dst_dir_fd=directory,
+                    follow_symlinks=directory is None,
+                )
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=directory)
+
+
+class _CliOutputs:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.principal = None if args.o is None else _explicit_path(args.o)
+        self.root = None if args.result_dir is None else _explicit_path(args.result_dir)
+        self.base_uri: str | None = args.output_uri
+        if self.root is not None and self.base_uri is None:
+            self.base_uri = _RESULT_BASE
+        self.overwrite: bool = args.overwrite
+
+    def _authorize_secondary_reference(self, href: str) -> None:
+        if self.root is None:
+            return
+        parts = _split_result_uri(href)
+        if parts.scheme in ("http", "https") and parts.netloc and parts.path.startswith("/"):
+            _path_components(parts.path[1:], href)
+        elif not parts.scheme and not parts.netloc and not parts.path.startswith("/"):
+            _path_components(parts.path, href)
+        else:
+            raise _unsafe_uri(href)
+
+    def _secondary_path(self, uri: str) -> Path:
+        root = cast(Path, self.root)
+        return root / _relative_destination(uri, cast(str, self.base_uri))
+
+    def authorize(self, uri: str, *, principal: bool) -> None:
+        if principal:
+            if self.principal is not None:
+                _check_destination(self.principal, overwrite=self.overwrite, create_parents=False)
+        elif self.root is not None:
+            _check_destination(
+                self._secondary_path(uri), overwrite=self.overwrite, create_parents=True
+            )
+
+    def write(self, result: TransformationResult, overrides: Mapping[str, str]) -> None:
+        if result.principal_entry.output_uri is None:
+            # The write seam requires an absolute identity. Don't introduce a
+            # stylesheet-visible base when neither URI option set one.
+            result = replace(
+                result, principal_entry=replace(result.principal_entry, output_uri=_PRINCIPAL_ID)
+            )
+        principal_uri = cast(str, result.principal_entry.output_uri)
+        self.authorize(principal_uri, principal=True)
+        destinations: list[tuple[str | None, Path | None]] = [(None, self.principal)]
+        for secondary_uri in result.secondary:
+            self.authorize(secondary_uri, principal=False)
+            if self.root is None:
+                print(f"pyxsd xslt: secondary result retained: {secondary_uri}", file=sys.stderr)
+            else:
+                destinations.append((secondary_uri, self._secondary_path(secondary_uri)))
+        _check_collisions([path for _, path in destinations if path is not None])
+
+        # Complete all serialization and budget checks before publishing any
+        # output. Spill large results to anonymous temporary storage.
+        with ExitStack() as stack:
+            staged: list[tuple[IO[bytes], Path | None, bool]] = []
+            for uri, path in destinations:
+                spool = stack.enter_context(SpooledTemporaryFile(max_size=1024 * 1024))
+                result.write(spool, uri, parameters=overrides if uri is None else None)
+                spool.seek(0)
+                staged.append((spool, path, uri is not None))
+            for data, path, secondary in staged:
+                if path is None:
+                    with open(sys.stdout.fileno(), "wb", closefd=False) as stdout:
+                        shutil.copyfileobj(data, stdout)
+                else:
+                    _publish(data, path, overwrite=self.overwrite, create_parents=secondary)
 
 
 def _argument_error(parser: argparse.ArgumentParser, error: _ArgumentError) -> int:
@@ -159,9 +519,12 @@ def _needs_namespaces(entries: Sequence[tuple[str, str]]) -> bool:
     return any(not name.startswith(("Q{", "{")) and ":" in name for name, _ in entries)
 
 
-def _stylesheet_namespaces(path: Path) -> Mapping[str, str]:
+def _stylesheet_namespaces(path: Path, resources: _CliResources) -> Mapping[str, str]:
     """Read the principal stylesheet's in-scope namespaces without compiling it."""
-    return XdmDocument.parse(path).root_element.in_scope_namespaces
+    data = resources.read(os.fspath(path), base=None, purpose="schema")
+    return XdmDocument.parse(
+        data.content, source_name=data.source_id
+    ).root_element.in_scope_namespaces
 
 
 def _expand_parameters(
@@ -201,8 +564,13 @@ def _validate_options(args: argparse.Namespace) -> None:
             raise _ArgumentError("--base-uri must not be empty")
         if args.input is None:
             raise _ArgumentError("--base-uri requires INPUT")
-    if args.output_uri is not None and not urlsplit(args.output_uri).scheme:
-        raise _ArgumentError("--output-uri must be an absolute URI")
+    if args.output_uri is not None:
+        try:
+            absolute = bool(urlsplit(args.output_uri).scheme)
+        except ValueError:
+            absolute = False
+        if not absolute:
+            raise _ArgumentError("--output-uri must be an absolute URI")
     if args.encoding is not None:
         try:
             codecs.lookup(args.encoding)
@@ -210,17 +578,27 @@ def _validate_options(args: argparse.Namespace) -> None:
             raise _ArgumentError(f"unknown --encoding {args.encoding!r}") from None
 
 
-def _source_input(args: argparse.Namespace) -> object:
+def _source_input(
+    args: argparse.Namespace, resources: _CliResources, budget: ExecutionBudget
+) -> object:
     """Return the source argument, honoring an explicit source base URI."""
     if args.input == "-":
-        data = sys.stdin.buffer.read()
-        if args.base_uri is None:
-            return data
-        return XdmDocument.parse(data, base_uri=args.base_uri)
+        # read(size) on a buffered tty can consume the Ctrl-D EOF internally
+        # and then wait for more input. Read each available chunk exactly once.
+        stdin = SimpleNamespace(read=cast(BufferedReader, sys.stdin.buffer).read1)
+        captured = CaptureSource.from_input(stdin, _charge_input=budget.charge_resource_bytes)
+        return XdmDocument.parse(captured.data, base_uri=args.base_uri)
     path = Path(args.input)
     if args.base_uri is None:
         return path
-    return XdmDocument.parse(path, base_uri=args.base_uri)
+    data = resources.read(os.fspath(path.absolute()), base=None, purpose="instance")
+    budget.charge_resource_bytes(len(data.content))
+    return XdmDocument.parse(
+        data.content,
+        source_name=data.source_id,
+        document_uri=Path(data.source_id).as_uri(),
+        base_uri=args.base_uri,
+    )
 
 
 def _serialization_overrides(args: argparse.Namespace) -> dict[str, str]:

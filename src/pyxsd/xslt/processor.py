@@ -1086,9 +1086,10 @@ class CompiledStylesheet:
         limits: Any = None,
         validation: str | None = None,
         validation_type: str | None = None,
+        _budget: ExecutionBudget | None = None,
     ) -> TransformationResult:
         """Run one fresh invocation of this compiled stylesheet."""
-        budget = ExecutionBudget(limits)
+        budget = ExecutionBudget(limits) if _budget is None else _budget
         options = _prepare_invocation(
             self,
             source=source,
@@ -1112,6 +1113,13 @@ class CompiledStylesheet:
             return invocation.run()
         except XsltError as error:
             error.attach_messages(invocation.messages, invocation.warnings)
+            raise
+        except ResourcePolicyError as error:
+            # A policy denial is not a catchable stylesheet error, but it
+            # carries the same already-emitted diagnostics at the host boundary.
+            error.__dict__.update(
+                messages=tuple(invocation.messages), warnings=tuple(invocation.warnings)
+            )
             raise
 
     def as_transform(
@@ -8192,8 +8200,22 @@ class _Invocation(Transformation):
 
     def _secondary_uri(self, href: str) -> str:
         base = self.options.output_uri
-        target = base or "" if not href else urljoin(base, href) if base is not None else href
-        if not target or not urlsplit(target).scheme:
+        # A host mapping URI references to paths may need evidence that
+        # urljoin discards (for example, traversal in the authored href).
+        check_reference = getattr(
+            self.stylesheet.processor.output_policy, "_authorize_secondary_reference", None
+        )
+        if check_reference is not None:
+            check_reference(href)
+        try:
+            target = base or "" if not href else urljoin(base, href) if base is not None else href
+            absolute = bool(urlsplit(target).scheme)
+        except ValueError as error:
+            raise XsltDynamicError(
+                f"invalid xsl:result-document URI for href {href!r}: {error}",
+                code="XTDE1480",
+            ) from error
+        if not absolute:
             raise XsltDynamicError(
                 f"cannot determine an absolute URI for xsl:result-document href {href!r}",
                 code="XTDE1480",

@@ -160,6 +160,34 @@ def test_result_write_selects_a_secondary_result() -> None:
     assert policy.authorizations == [(SECONDARY_URI, False)]
 
 
+def test_result_write_preserves_the_implicit_html_output_method() -> None:
+    source = stylesheet(
+        '<xsl:template name="xsl:initial-template"><html><br/></html></xsl:template>',
+        attributes=' exclude-result-prefixes="xs"',
+    )
+    result = XsltProcessor().compile(io.BytesIO(source)).transform(output_uri=OUT_URI)
+    destination = io.BytesIO()
+
+    result.write(destination)
+
+    assert result.serialize() == "<html><br></html>"
+    assert destination.getvalue() == b"<html><br></html>"
+
+
+def test_result_write_retains_delivered_document_serialization_rules() -> None:
+    source = stylesheet(
+        '<xsl:template name="xsl:initial-template"><first/><second/></xsl:template>',
+        attributes=' exclude-result-prefixes="xs"',
+    )
+    result = XsltProcessor().compile(io.BytesIO(source)).transform(output_uri=OUT_URI)
+    destination = io.BytesIO()
+
+    result.write(destination)
+
+    expected = b'<?xml version="1.0" encoding="UTF-8"?><first/><second/>'
+    assert result.serialize().encode() == destination.getvalue() == expected
+
+
 def test_result_write_without_a_policy_uses_parameter_overrides() -> None:
     result = _transform_pair()
 

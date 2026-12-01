@@ -1,14 +1,21 @@
 """Subprocess tests for the schema-less XSLT command."""
 
 import os
+import signal
 import subprocess
 import sys
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 import pytest
+from tests.xslt.scheduler_support import NON_TAIL
 
 from conftest import assert_xml_canonically_equal, fixture_dir
 from pyxsd import __version__
+from pyxsd.remote import HttpClientTransport, RemoteLimits, RemoteResponse
+from pyxsd.xslt.cli import main as xslt_main
 
 _COMMAND = (sys.executable, "-m", "pyxsd")
 _MATCH_TEMPLATE = '<xsl:template match="/"><xsl:value-of select="/doc"/></xsl:template>'
@@ -118,7 +125,8 @@ def test_explicit_dash_reads_piped_xml_bytes(tmp_path: Path) -> None:
     assert result.stderr == b""
 
 
-def test_explicit_dash_reads_xml_from_terminal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("base", [(), ("--base-uri", "urn:source")])
+def test_explicit_dash_reads_xml_from_terminal(tmp_path: Path, base: tuple[str, ...]) -> None:
     pty = pytest.importorskip("pty")
     stylesheet = _stylesheet(tmp_path, _MATCH_TEMPLATE)
     master_fd, slave_fd = pty.openpty()
@@ -127,7 +135,7 @@ def test_explicit_dash_reads_xml_from_terminal(tmp_path: Path) -> None:
         # Submit one line of XML, then send Ctrl-D on the empty line.
         os.write(master_fd, b"<doc>typed</doc>\n\x04")
         result = subprocess.run(
-            [*_COMMAND, "xslt", stylesheet, "-"],
+            [*_COMMAND, "xslt", stylesheet, "-", *base],
             stdin=stdin,
             cwd=tmp_path,
             capture_output=True,
@@ -193,7 +201,9 @@ def test_dynamic_error_leaves_no_principal_output(tmp_path: Path) -> None:
     output = tmp_path / "out.txt"
     output.write_bytes(b"previous")
 
-    _assert_error(_run("xslt", stylesheet, "-o", output, cwd=tmp_path), 3, b"FOER0000")
+    _assert_error(
+        _run("xslt", stylesheet, "--overwrite", "-o", output, cwd=tmp_path), 3, b"FOER0000"
+    )
     assert output.read_bytes() == b"previous"
 
 
@@ -494,7 +504,7 @@ def test_output_uri_enables_relative_result_documents(tmp_path: Path) -> None:
         '<xsl:template match="/">'
         '<xsl:result-document href="x.xml"><out/></xsl:result-document>'
         "</xsl:template>",
-        output='method="xml"',
+        output='method="xml" omit-xml-declaration="yes"',
     )
     source = tmp_path / "input.xml"
     source.write_bytes(b"<doc/>")
@@ -515,7 +525,11 @@ def test_output_uri_enables_relative_result_documents(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert result.stderr == b""
+    assert result.stdout == b""
+    assert (
+        result.stderr == b"pyxsd xslt: secondary result retained: https://example.test/out/x.xml\n"
+    )
+    assert not (tmp_path / "x.xml").exists()
 
 
 def test_relative_output_uri_is_usage_error(tmp_path: Path) -> None:
@@ -528,6 +542,12 @@ def test_relative_output_uri_is_usage_error(tmp_path: Path) -> None:
         2,
         b"absolute",
     )
+
+
+def test_malformed_output_uri_is_usage_error(tmp_path: Path) -> None:
+    result = _run("xslt", "missing.xsl", "--output-uri", "https://[broken", cwd=tmp_path)
+
+    _assert_error(result, 2, b"--output-uri must be an absolute URI")
 
 
 @pytest.mark.parametrize("from_stdin", [False, True], ids=["file", "stdin"])
@@ -801,3 +821,525 @@ def test_warning_before_dynamic_error_reaches_stderr(tmp_path: Path) -> None:
     assert b"no template rule matches" in result.stderr
     assert b"FOER0000" in result.stderr
     assert b"Traceback" not in result.stderr
+
+
+def _result_stylesheet(tmp_path: Path, *hrefs: str, principal: str = "principal") -> Path:
+    instructions = "".join(
+        f"<xsl:result-document href={quoteattr(href)}>secondary</xsl:result-document>"
+        for href in hrefs
+    )
+    return _stylesheet(
+        tmp_path,
+        f'<xsl:template name="xsl:initial-template">{instructions}{principal}</xsl:template>',
+    )
+
+
+def test_result_dir_writes_nested_secondary_and_keeps_stdout_principal(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(tmp_path, "nested/report%20one.txt", "https://example.test/two.txt")
+    dest = tmp_path / "results"
+
+    result = _run("xslt", sheet, "--result-dir", dest, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"principal"
+    assert result.stderr == b""
+    assert (dest / "nested" / "report one.txt").read_bytes() == b"secondary"
+    assert (dest / "two.txt").read_bytes() == b"secondary"
+
+
+def test_explicit_file_output_base_is_an_identity_not_a_destination(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(tmp_path, "one.txt")
+    uri = (tmp_path / "elsewhere" / "main.txt").as_uri()
+    dest = tmp_path / "results"
+    result = _run("xslt", sheet, "--output-uri", uri, "--result-dir", dest, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert (dest / "one.txt").read_bytes() == b"secondary"
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_opaque_output_base_does_not_make_a_nonhierarchical_uri_writable(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(tmp_path, "one.txt")
+    result = _run(
+        "xslt", sheet, "--output-uri", "http:foo/bar", "--result-dir", "results", cwd=tmp_path
+    )
+
+    _assert_error(result, 3, b"unsafe secondary result")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+def test_unparseable_retained_result_uri_is_operational(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(tmp_path, "https://[broken")
+    result = _run("xslt", sheet, cwd=tmp_path)
+
+    _assert_error(result, 3, b"invalid xsl:result-document URI")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "../escape.txt",
+        "child/../escape.txt",
+        "%2e%2e/escape.txt",
+        "./one.txt",
+        "a%2fb",
+        "a%5cb",
+        "a%00b",
+        "%252e%252e/escape.txt",
+        "x%25name",
+        "/escape.txt",
+        "//example.test/escape.txt",
+        "file:///escape.txt",
+        "C:/escape.txt",
+        "",
+        "folder/",
+        "folder//name.txt",
+        "folder/%20",
+        "name.",
+        "CON.txt",
+        "name?query",
+        "name#",
+        "bad%xy",
+        "%FF",
+        "https://example.test",
+        "https://[broken",
+        "https://example.test/%2e%2e/escape.txt",
+        "xx%09.txt",
+    ],
+)
+def test_unsafe_secondary_reference_leaves_no_partial_or_outside_output(
+    tmp_path: Path, href: str
+) -> None:
+    sheet = _result_stylesheet(tmp_path, "allowed.txt", href)
+    dest = tmp_path / "results"
+    output = tmp_path / "principal.txt"
+    result = _run("xslt", sheet, "--result-dir", dest, "-o", output, cwd=tmp_path)
+
+    _assert_error(result, 3, b"unsafe secondary result")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("one.txt", "ONE.txt"),
+        ("caf%C3%A9.txt", "cafe%CC%81.txt"),
+        ("https://one.test/same.txt", "https://two.test/same.txt"),
+        ("one.txt", "one.txt/child"),
+        ("one.txt/child", "one.txt"),
+        ("Folder/one.txt", "folder/two.txt"),
+    ],
+)
+def test_secondary_path_collisions_leave_no_outputs(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    sheet = _result_stylesheet(tmp_path, first, second)
+    result = _run("xslt", sheet, "--result-dir", "results", cwd=tmp_path)
+
+    _assert_error(result, 3, b"output destination collision")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+def test_collision_with_empty_principal_still_refuses_the_output_set(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(tmp_path, "same.txt", principal="")
+    result = _run("xslt", sheet, "--result-dir", ".", "-o", "SAME.txt", cwd=tmp_path)
+
+    _assert_error(result, 3, b"output destination collision")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+@pytest.mark.parametrize("existing", ["principal.txt", "second.txt"])
+def test_overwrite_is_opt_in_for_complete_output_set(tmp_path: Path, existing: str) -> None:
+    sheet = _result_stylesheet(tmp_path, "first.txt", "second.txt")
+    prior = tmp_path / existing
+    prior.write_bytes(b"previous")
+    args = ("xslt", sheet, "--result-dir", ".", "-o", "principal.txt")
+
+    refused = _run(*args, cwd=tmp_path)
+    _assert_error(refused, 3, b"--overwrite")
+    assert prior.read_bytes() == b"previous"
+    assert set(tmp_path.iterdir()) == {sheet, prior}
+
+    written = _run(*args, "--overwrite", cwd=tmp_path)
+    assert written.returncode == 0, written.stderr
+    assert written.stdout == written.stderr == b""
+    assert (tmp_path / "principal.txt").read_bytes() == b"principal"
+    assert (tmp_path / "first.txt").read_bytes() == b"secondary"
+    assert (tmp_path / "second.txt").read_bytes() == b"secondary"
+
+
+@pytest.mark.parametrize("link", ["results", "results/nested", "results/nested/value.txt"])
+def test_secondary_symlinks_cannot_write_outside_even_with_overwrite(
+    tmp_path: Path, link: str
+) -> None:
+    sheet = _result_stylesheet(tmp_path, "first.txt", "nested/value.txt")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "value.txt"
+    sentinel.write_bytes(b"previous")
+    symlink = tmp_path / link
+    symlink.parent.mkdir(parents=True, exist_ok=True)
+    symlink.symlink_to(sentinel if symlink.suffix else outside)
+
+    result = _run("xslt", sheet, "--result-dir", "results", "--overwrite", cwd=tmp_path)
+
+    _assert_error(result, 3, b"symlink")
+    assert list(outside.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"previous"
+    assert not (tmp_path / "results" / "first.txt").exists()
+
+
+def test_principal_destination_does_not_enable_secondary_writes(tmp_path: Path) -> None:
+    secondary = tmp_path / "unwritten.txt"
+    sheet = _result_stylesheet(tmp_path, secondary.as_uri())
+    result = _run("xslt", sheet, "-o", "principal.txt", cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b""
+    assert secondary.as_uri().encode("ascii") in result.stderr
+    assert (tmp_path / "principal.txt").read_bytes() == b"principal"
+    assert not secondary.exists()
+
+
+_LIMITS = (
+    ("--max-frames", "max_frames"),
+    ("--max-steps", "max_steps"),
+    ("--max-documents", "max_documents"),
+    ("--max-output-nodes", "max_output_nodes"),
+    ("--max-output-bytes", "max_output_bytes"),
+    ("--max-resource-bytes", "max_resource_bytes"),
+    ("--max-annotations", "max_annotations"),
+    ("--wall-time", "wall time"),
+)
+
+
+@pytest.mark.parametrize(("option", "_diagnostic"), _LIMITS)
+@pytest.mark.parametrize("value", ["0", "-1", "invalid"])
+def test_invalid_limits_are_usage_errors_before_stylesheet_read(
+    tmp_path: Path, option: str, _diagnostic: str, value: str
+) -> None:
+    result = _run("xslt", "missing.xsl", f"{option}={value}", cwd=tmp_path)
+
+    _assert_error(result, 2, f"argument {option}:".encode("ascii"))
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_wall_time_requires_finite_seconds(tmp_path: Path, value: str) -> None:
+    _assert_error(
+        _run("xslt", "missing.xsl", f"--wall-time={value}", cwd=tmp_path),
+        2,
+        b"argument --wall-time:",
+    )
+
+
+def test_wall_time_outside_platform_range_is_usage_error(tmp_path: Path) -> None:
+    result = _run("xslt", "missing.xsl", "--wall-time", "1e300", cwd=tmp_path)
+
+    _assert_error(result, 2, b"platform timer range")
+
+
+def test_wall_time_without_interval_timers_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delattr(signal, "setitimer")
+    assert xslt_main(["missing.xsl", "--wall-time", "1"]) == 3
+    assert "requires a platform with interval timers" in capsys.readouterr().err
+
+
+def test_wall_time_requires_the_main_thread(capsys: pytest.CaptureFixture[str]) -> None:
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        assert workers.submit(xslt_main, ["missing.xsl", "--wall-time", "1"]).result() == 3
+    assert "requires the main thread" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option", "bound", "diagnostic", "body"),
+    [
+        ("--max-steps", "1", "max_steps", "<one/><two/>"),
+        (
+            "--max-documents",
+            "1",
+            "max_documents",
+            "<xsl:copy-of select=\"doc('one.xml'), doc('two.xml')\"/>",
+        ),
+        ("--max-output-nodes", "1", "max_output_nodes", "<one/><two/>"),
+        ("--max-output-bytes", "1", "max_output_bytes", "long text"),
+        (
+            "--max-resource-bytes",
+            "768",
+            "max_resource_bytes",
+            "<xsl:value-of select=\"unparsed-text('big.txt')\"/>",
+        ),
+        (
+            "--max-annotations",
+            "1",
+            "max_annotations",
+            '<xsl:variable name="values" select="1000 to 1002"/>'
+            '<xsl:sequence select="reverse($values)"/>',
+        ),
+        ("--wall-time", "0.000000001", "wall time", "<one/>"),
+    ],
+)
+def test_limit_exhaustion_is_operational(
+    tmp_path: Path, option: str, bound: str, diagnostic: str, body: str
+) -> None:
+    sheet = _stylesheet(
+        tmp_path,
+        f'<xsl:template name="xsl:initial-template">{body}</xsl:template>',
+        attrs=' xmlns:xs="http://www.w3.org/2001/XMLSchema"',
+    )
+    (tmp_path / "one.xml").write_bytes(b"<one/>")
+    (tmp_path / "two.xml").write_bytes(b"<two/>")
+    (tmp_path / "big.txt").write_bytes(b"z" * 1024)
+    result = _run("xslt", sheet, option, bound, "-o", "out.txt", cwd=tmp_path)
+
+    _assert_error(result, 3, diagnostic.encode("ascii"))
+    assert not (tmp_path / "out.txt").exists()
+
+
+def test_frame_limit_stops_non_tail_recursion(tmp_path: Path) -> None:
+    sheet = tmp_path / "recursive.xsl"
+    sheet.write_bytes(NON_TAIL)
+    result = _run("xslt", sheet, "--max-frames", "10", "-o", "out.txt", cwd=tmp_path)
+
+    _assert_error(result, 3, b"max_frames=10")
+    assert not (tmp_path / "out.txt").exists()
+
+
+@pytest.mark.parametrize("stdin", [False, True])
+def test_source_base_override_charges_source_before_parse_and_shares_runtime_budget(
+    tmp_path: Path, stdin: bool
+) -> None:
+    sheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:value-of select="unparsed-text(\'data.txt\')"/></xsl:template>',
+    )
+    payload = b"<doc>" + b"x" * 410 + b"</doc>"
+    (tmp_path / "input.xml").write_bytes(payload)
+    (tmp_path / "data.txt").write_bytes(b"x" * 100)
+    for amount, source_bytes in [(500, payload), (400, payload)]:
+        result = _run(
+            "xslt",
+            sheet,
+            "-" if stdin else "input.xml",
+            "--base-uri",
+            (tmp_path / "input.xml").as_uri(),
+            "--max-resource-bytes",
+            str(amount),
+            cwd=tmp_path,
+            input_bytes=source_bytes if stdin else b"",
+        )
+        _assert_error(result, 3, f"max_resource_bytes={amount}".encode("ascii"))
+
+
+def test_parameter_namespace_pre_read_checks_byte_cap_before_parsing(tmp_path: Path) -> None:
+    sheet = tmp_path / "broken.xsl"
+    sheet.write_bytes(b"<unclosed " + b"x" * 1024)
+    result = _run(
+        "xslt", sheet, "--param", "p:name=one", "--max-resource-bytes", "512", cwd=tmp_path
+    )
+    _assert_error(result, 3, b"max_bytes=512")
+
+
+@pytest.mark.parametrize("kind", ["module", "document", "text"])
+def test_network_denied_by_default(tmp_path: Path, kind: str) -> None:
+    uri = "https://example.invalid/resource.xml"
+    body = {
+        "module": f'<xsl:include href="{uri}"/>',
+        "document": f"<xsl:sequence select=\"doc('{uri}')\"/>",
+        "text": f"<xsl:value-of select=\"unparsed-text('{uri}')\"/>",
+    }[kind]
+    if kind != "module":
+        body = f'<xsl:template name="xsl:initial-template">{body}</xsl:template>'
+    sheet = _stylesheet(tmp_path, body)
+    result = _run("xslt", sheet, "-o", "out.txt", cwd=tmp_path)
+
+    _assert_error(result, 3, b"remote")
+    assert not (tmp_path / "out.txt").exists()
+
+
+def test_local_include_uses_the_stylesheet_location(tmp_path: Path) -> None:
+    include = _result_stylesheet(tmp_path, principal="included")
+    include.rename(tmp_path / "module.xsl")
+    sheet = _stylesheet(tmp_path, '<xsl:include href="module.xsl"/>')
+
+    result = _run("xslt", sheet, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"included"
+    assert result.stderr == b""
+
+
+def test_unauthorized_document_scheme_cannot_publish_any_output(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(
+        tmp_path, "first.txt", principal="<xsl:copy-of select=\"doc('urn:unconfigured')\"/>"
+    )
+    result = _run("xslt", sheet, "--result-dir", "results", cwd=tmp_path)
+
+    _assert_error(result, 3, b"urn:unconfigured")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+@pytest.mark.parametrize(
+    "uri", ["file://foreign/path.xml", "file:/path.xml?query", "file:path.xml"]
+)
+def test_noncanonical_local_document_uri_is_refused(tmp_path: Path, uri: str) -> None:
+    sheet = _result_stylesheet(tmp_path, principal=f"<xsl:copy-of select=\"doc('{uri}')\"/>")
+    result = _run("xslt", sheet, cwd=tmp_path)
+
+    _assert_error(result, 3, b"not a canonical local resource URI")
+
+
+def test_malformed_document_uri_is_operational(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(
+        tmp_path, principal="<xsl:copy-of select=\"doc('https://[broken')\"/>"
+    )
+    result = _run("xslt", sheet, cwd=tmp_path)
+
+    _assert_error(result, 3, b"Invalid IPv6 URL")
+
+
+def test_secondary_write_budget_exhaustion_leaves_no_delivered_files(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(tmp_path, "one.txt")
+    result = _run(
+        "xslt",
+        sheet,
+        "--result-dir",
+        "results",
+        "-o",
+        "principal.txt",
+        "--max-output-bytes",
+        "20",
+        cwd=tmp_path,
+    )
+    _assert_error(result, 3, b"max_output_bytes=20")
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+def test_network_opt_in_uses_the_existing_bounded_https_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    uri = "https://example.test/document.xml"
+    module = "https://example.test/module.xsl"
+    include = _stylesheet(
+        tmp_path,
+        f'<xsl:template name="xsl:initial-template"><xsl:value-of select="doc(\'{uri}\')"/>'
+        "</xsl:template>",
+    ).read_bytes()
+    sheet = _stylesheet(tmp_path, f'<xsl:include href="{module}"/>')
+
+    def resolve(_host: str, _port: int) -> Sequence[str]:
+        return ("93.184.216.34",)
+
+    def fetch(_transport: HttpClientTransport, url: str, *, limits: RemoteLimits) -> RemoteResponse:
+        assert limits.response_bytes > 0
+        return RemoteResponse(url, 200, {}, {uri: b"<doc>remote</doc>", module: include}[url])
+
+    monkeypatch.setattr("pyxsd.remote._system_addresses", resolve)
+    monkeypatch.setattr(HttpClientTransport, "fetch", fetch)
+
+    assert xslt_main([str(sheet), "--allow-network"]) == 0
+    assert capfd.readouterr() == ("remote", "")
+
+
+def test_overwrite_replaces_a_hardlink_without_modifying_its_other_name(tmp_path: Path) -> None:
+    sheet = _result_stylesheet(tmp_path, "link.txt")
+    prior = tmp_path / "prior"
+    prior.write_bytes(b"previous")
+    root = tmp_path / "results"
+    root.mkdir()
+    target = root / "link.txt"
+    os.link(prior, target)
+
+    result = _run("xslt", sheet, "--result-dir", root, "--overwrite", cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == b"secondary"
+    assert prior.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("obstruction", ["results/first.txt", "results/nested", "results"])
+def test_output_preflight_refuses_non_file_targets_or_non_directory_ancestors(
+    tmp_path: Path, obstruction: str
+) -> None:
+    sheet = _result_stylesheet(tmp_path, "first.txt", "nested/two.txt")
+    path = tmp_path / obstruction
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if obstruction.endswith(".txt"):
+        path.mkdir()
+    else:
+        path.write_bytes(b"previous")
+    result = _run(
+        "xslt",
+        sheet,
+        "--result-dir",
+        "results",
+        "--overwrite",
+        "-o",
+        "out.txt",
+        cwd=tmp_path,
+    )
+
+    _assert_error(result, 3, b"output destination")
+    assert not (tmp_path / "out.txt").exists()
+
+
+def test_unwritable_secondary_parent_is_refused_before_any_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sheet = _result_stylesheet(tmp_path, "one.txt", "blocked/nested/two.txt")
+    root = tmp_path / "results"
+    blocked = root / "blocked"
+    blocked.mkdir(parents=True)
+    original_access = os.access
+
+    def access(path: Path, mode: int) -> bool:
+        return path != blocked and original_access(path, mode)
+
+    monkeypatch.setattr(os, "access", access)
+
+    assert xslt_main([str(sheet), "--result-dir", str(root), "-o", str(tmp_path / "out")]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not writable" in captured.err
+    assert set(tmp_path.iterdir()) == {sheet, root}
+    assert list(root.iterdir()) == [blocked]
+    assert list(blocked.iterdir()) == []
+
+
+def test_output_policy_failure_preserves_earlier_messages(tmp_path: Path) -> None:
+    sheet = _stylesheet(
+        tmp_path,
+        '<xsl:template name="xsl:initial-template"><xsl:message>before refusal</xsl:message>'
+        '<xsl:result-document href="../outside.txt">refused</xsl:result-document>'
+        "</xsl:template>",
+    )
+    result = _run("xslt", sheet, "--result-dir", "results", cwd=tmp_path)
+
+    _assert_error(result, 3, b"unsafe secondary result")
+    assert b"before refusal\n" in result.stderr
+    assert list(tmp_path.iterdir()) == [sheet]
+
+
+@pytest.mark.parametrize("secondary", [False, True])
+def test_systems_without_nofollow_can_only_publish_an_explicit_principal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    secondary: bool,
+) -> None:
+    sheet = _result_stylesheet(tmp_path, *(("file.txt",) if secondary else ()))
+    output = tmp_path / "out.txt"
+    options = ["--result-dir", str(tmp_path / "results")] if secondary else []
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+
+    status = xslt_main([str(sheet), "-o", str(output), *options])
+
+    if secondary:
+        assert status == 3
+        assert "requires safe directory operations" in capsys.readouterr().err
+        assert list(tmp_path.iterdir()) == [sheet]
+    else:
+        assert status == 0
+        assert output.read_bytes() == b"principal"

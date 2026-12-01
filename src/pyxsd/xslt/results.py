@@ -499,8 +499,15 @@ class TransformationResult:
         if policy is not None:
             policy.authorize(entry.output_uri, principal=uri is None)
         resolved = serialization_parameters(entry, parameters)
+        resolved = _with_default_method(resolved, entry, parameters)
         try:
-            Serializer.write(entry.raw, resolved, destination, _budget=self._budget)
+            Serializer.write(
+                entry.raw,
+                resolved,
+                destination,
+                _budget=self._budget,
+                _result_tree=entry.tree is not None,
+            )
         except OSError as error:
             if is_budget_alarm(error):
                 raise
