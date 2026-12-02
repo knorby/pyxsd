@@ -14,11 +14,12 @@ the response envelope; the full native JSON projection is carried separately.
 import base64
 import binascii
 import json
+import math
 import secrets
 import time
 from collections.abc import Mapping
 from contextlib import suppress
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Literal, NoReturn, cast
 
 import anyio
 
@@ -35,7 +36,7 @@ from .contracts import (
     WireModel,
 )
 from .errors import ToolError
-from .output_store import OutputRef
+from .output_store import OutputRef, OutputStore
 from .redaction import redact_xslt_diagnostic, redact_xslt_json
 from .responses import render_result
 from .worker_protocol import SchematronValidateOperation
@@ -340,14 +341,35 @@ def _worker_result(
     return outcome, svrl, native_json
 
 
+def _reject_json_constant(value: str) -> NoReturn:
+    raise ValueError(f"Non-finite JSON constant {value}")
+
+
+def _finite_json_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("Non-finite JSON number")
+    return parsed
+
+
 def _native_json_value(content: bytes) -> JsonValue:
+    """Parse the native JSON report with finite-number enforcement."""
     try:
-        value = json.loads(content.decode("utf-8"))
-    except (UnicodeError, ValueError) as exc:
+        value = json.loads(
+            content.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            parse_float=_finite_json_float,
+        )
+    except (UnicodeError, ValueError, TypeError) as exc:
         raise ToolError("ipc_protocol", "Schematron worker returned malformed JSON") from exc
     if not isinstance(value, dict):
         raise ToolError("ipc_protocol", "Schematron worker returned malformed JSON")
     return cast(JsonValue, value)
+
+
+def _redacted_native_json_value(content: bytes) -> JsonValue:
+    """Redact the inline native JSON only; the exact artifact bytes stay untouched."""
+    return redact_xslt_json(_native_json_value(content))
 
 
 def _envelope(
@@ -396,6 +418,9 @@ async def _publish(
     assert outputs is not None
     created: list[OutputRef] = []
     try:
+        inline_native_json = (
+            None if native_json is None else _redacted_native_json_value(native_json)
+        )
         svrl_reference = await outputs.put_bytes(
             svrl,
             name=f"{name_prefix}.svrl",
@@ -407,8 +432,8 @@ async def _publish(
             projection=request.projection,
             svrl=_artifact(svrl_reference),
         )
-        if native_json is not None:
-            report = report.model_copy(update={"data": _native_json_value(native_json)})
+        if inline_native_json is not None:
+            report = report.model_copy(update={"data": inline_native_json})
         result = SchematronValidationResult(
             document=request.document, outcome=outcome, report=report
         )
@@ -501,6 +526,54 @@ async def _delete_created(service: "ExplorationService", artifact_ids: list[str]
                 await outputs.delete(artifact_id)
 
 
+class _TrackedOutputs:
+    """Record artifacts created by response rendering for rollback.
+
+    ``render_result`` only needs the store's limits and ``put_bytes``.  The
+    wrapper records a result-spill reference as soon as that put returns, so a
+    later cancellation or validation failure can still delete it.
+    """
+
+    def __init__(self, outputs: OutputStore, created: list[str]) -> None:
+        self._outputs = outputs
+        self._created = created
+        self.limits = outputs.limits
+
+    async def put_bytes(
+        self,
+        content: bytes,
+        *,
+        name: str,
+        media_type: str,
+        kind: str,
+        metadata: dict[str, JsonValue] | None = None,
+        limit: int | None = None,
+    ) -> OutputRef:
+        reference = await self._outputs.put_bytes(
+            content,
+            name=name,
+            media_type=media_type,
+            kind=kind,
+            metadata=metadata,
+            limit=limit,
+        )
+        self._created.append(reference.id)
+        return reference
+
+
+async def _render_summary(
+    service: "ExplorationService", envelope: ToolEnvelope, created: list[str]
+) -> ToolEnvelope:
+    """Render inside the publication rollback scope and return a fitting envelope."""
+    outputs = service.outputs
+    assert outputs is not None
+    tracked = cast(OutputStore, _TrackedOutputs(outputs, created))
+    rendered = await render_result(envelope, tracked, spill=True)
+    return ToolEnvelope.model_validate_json(
+        json.dumps(rendered["structuredContent"], ensure_ascii=False, allow_nan=False)
+    )
+
+
 def _batch_item_budget(service: "ExplorationService", count: int) -> int | None:
     """Bound each batch item's inline report to a share of the response budget."""
     outputs = service.outputs
@@ -523,6 +596,7 @@ async def run_schematron_validation(
     started = time.monotonic()
     capture: InputCapture | None = None
     status = "error"
+    created: list[str] = []
     try:
         _require_ready(service, request.parameters)
         refs = (request.schema, request.document, *request.resources)
@@ -531,8 +605,13 @@ async def run_schematron_validation(
             seconds = service.pool.limits.compile_query_seconds
             deadline = None if seconds is None else time.monotonic() + seconds
             envelope = await _validate_captured(service, request, captured, deadline=deadline)
+            created.extend(artifact.id for artifact in envelope.artifacts)
+            summary = await _render_summary(service, envelope, created)
         status = "ok"
-        return envelope
+        return summary
+    except BaseException:
+        await _delete_created(service, created)
+        raise
     finally:
         service.audit.emit(
             operation="schematron_validate",
@@ -630,13 +709,7 @@ async def run_schematron_validation_documents(
             # must not duplicate them.  A response or store failure rolls back
             # all new reports (and any new result spill) instead of orphaning
             # them outside the service boundary.
-            outputs = service.outputs
-            assert outputs is not None
-            rendered = await render_result(envelope, outputs, spill=True)
-            summary = ToolEnvelope.model_validate_json(
-                json.dumps(rendered["structuredContent"], ensure_ascii=False, allow_nan=False)
-            )
-            created.extend(artifact.id for artifact in summary.artifacts)
+            summary = await _render_summary(service, envelope, created)
         status = "ok"
         return summary
     except BaseException:

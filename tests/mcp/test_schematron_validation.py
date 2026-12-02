@@ -25,6 +25,7 @@ from pyxsd.mcp.captures import CaptureFile, InputCapture, InputResourcePolicy
 from pyxsd.mcp.config import Limits
 from pyxsd.mcp.contracts import FileRef, InlineFile
 from pyxsd.mcp.errors import ToolError
+from pyxsd.mcp.redaction import redact_xslt_json
 from pyxsd.mcp.schematron import (
     SchematronDocumentsResult,
     SchematronValidationResult,
@@ -110,6 +111,15 @@ EVALUATION_SCHEMA = f"""<schema xmlns="{NS}" queryBinding="xslt2">
 </schema>"""
 EVALUATION_GOOD = "<root/>"
 EVALUATION_BAD = '<root bad="1"/>'
+
+SENSITIVE_TEXT = "file:///Users/alice/secret.xml password=hunter2"
+SENSITIVE_SCHEMA = f"""<schema xmlns="{NS}">
+  <pattern id="p">
+    <rule context="/root">
+      <assert id="sensitive" test="false()">{SENSITIVE_TEXT}</assert>
+    </rule>
+  </pattern>
+</schema>"""
 
 MALFORMED_SCHEMA = "<schema"
 
@@ -298,7 +308,7 @@ def test_completed_validation_retains_exact_svrl_and_inline_native_json(tmp_path
             assert result.outcome.counts.outcomes == 0
             assert result.report.projection == "native-json"
             assert result.report.native_json is None
-            assert result.report.data == json.loads(expected.to_json())
+            assert result.report.data == redact_xslt_json(json.loads(expected.to_json()))
             assert len(envelope.artifacts) == 1
             svrl = envelope.artifacts[0]
             assert svrl.kind == "schematron-svrl"
@@ -909,6 +919,205 @@ def test_batch_empty_documents_is_a_request_fault(tmp_path):
     anyio.run(scenario)
 
 
+def test_inline_native_json_is_redacted_but_svrl_artifact_stays_exact(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"sensitive.sch": SENSITIVE_SCHEMA, "bad.xml": INVALID_DOCUMENT},
+            )
+            expected = native_report(
+                tmp_path,
+                {"sensitive.sch": SENSITIVE_SCHEMA, "bad.xml": INVALID_DOCUMENT},
+                "sensitive.sch",
+                "bad.xml",
+            )
+            envelope = await validate(
+                service, workspace, schema="sensitive.sch", document="bad.xml"
+            )
+            result = result_of(envelope)
+            assert result.report.native_json is None
+            inline = json.dumps(result.report.data, ensure_ascii=False)
+            assert SENSITIVE_TEXT not in inline
+            assert "file:" not in inline
+            assert "hunter2" not in inline
+            assert "[redacted]" in inline
+            svrl = await artifact_bytes(outputs, result.report.svrl)
+            assert svrl == expected.to_svrl().encode()
+            assert b"file:///Users/alice/secret.xml" in svrl
+            assert b"hunter2" in svrl
+
+    anyio.run(scenario)
+
+
+def test_native_json_spill_keeps_exact_bytes_with_sensitive_content(tmp_path):
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=6144)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"sensitive.sch": SENSITIVE_SCHEMA, "bad.xml": INVALID_DOCUMENT},
+            )
+            expected = native_report(
+                tmp_path,
+                {"sensitive.sch": SENSITIVE_SCHEMA, "bad.xml": INVALID_DOCUMENT},
+                "sensitive.sch",
+                "bad.xml",
+            )
+            envelope = await validate(
+                service, workspace, schema="sensitive.sch", document="bad.xml"
+            )
+            result = result_of(envelope)
+            assert result.report.data is None
+            assert result.report.native_json is not None
+            native = await artifact_bytes(outputs, result.report.native_json)
+            assert native == expected.to_json().encode()
+            assert b"file:///Users/alice/secret.xml" in native
+            assert b"hunter2" in native
+
+    anyio.run(scenario)
+
+
+def test_batch_inline_native_json_is_redacted_but_artifacts_stay_exact(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "sensitive.sch": SENSITIVE_SCHEMA,
+                    "a.xml": INVALID_DOCUMENT,
+                    "b.xml": INVALID_DOCUMENT,
+                },
+            )
+            envelope = await validate_batch(
+                service, workspace, ("a.xml", "b.xml"), schema="sensitive.sch"
+            )
+            result = batch_result_of(envelope)
+            assert envelope.artifacts == []
+            for item in result.items:
+                assert item.report is not None
+                inline = json.dumps(item.report.data, ensure_ascii=False)
+                assert SENSITIVE_TEXT not in inline
+                assert "file:" not in inline
+                assert "hunter2" not in inline
+                assert "[redacted]" in inline
+                expected = native_report(
+                    tmp_path,
+                    {"sensitive.sch": SENSITIVE_SCHEMA, item.document.path: INVALID_DOCUMENT},
+                    "sensitive.sch",
+                    item.document.path,
+                )
+                svrl = await artifact_bytes(outputs, item.report.svrl)
+                assert svrl == expected.to_svrl().encode()
+                assert b"hunter2" in svrl
+
+    anyio.run(scenario)
+
+
+def test_batch_native_json_spill_keeps_exact_bytes_with_sensitive_content(tmp_path):
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=8192)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "sensitive.sch": SENSITIVE_SCHEMA,
+                    "a.xml": INVALID_DOCUMENT,
+                    "b.xml": INVALID_DOCUMENT,
+                },
+            )
+            envelope = await validate_batch(
+                service, workspace, ("a.xml", "b.xml"), schema="sensitive.sch"
+            )
+            result = batch_result_of(envelope)
+            for item in result.items:
+                assert item.report is not None
+                assert item.report.data is None
+                assert item.report.native_json is not None
+                expected = native_report(
+                    tmp_path,
+                    {"sensitive.sch": SENSITIVE_SCHEMA, item.document.path: INVALID_DOCUMENT},
+                    "sensitive.sch",
+                    item.document.path,
+                )
+                native = await artifact_bytes(outputs, item.report.native_json)
+                assert native == expected.to_json().encode()
+                assert b"hunter2" in native
+
+    anyio.run(scenario)
+
+
+def test_single_result_spill_contains_only_redacted_inline_json(tmp_path, monkeypatch):
+    from pyxsd.mcp import schematron as module
+
+    monkeypatch.setattr(module, "_spill_needed", lambda envelope, budget: False)
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"sensitive.sch": SENSITIVE_SCHEMA, "bad.xml": INVALID_DOCUMENT},
+            )
+            envelope = await validate(
+                service, workspace, schema="sensitive.sch", document="bad.xml"
+            )
+            assert [artifact.kind for artifact in envelope.artifacts] == [
+                "schematron-svrl",
+                "result",
+            ]
+            result_ref = envelope.artifacts[-1]
+            body = await outputs.read(result_ref.id, offset=0, length=result_ref.size)
+            recovered = json.loads(body)
+            rendered = json.dumps(recovered, ensure_ascii=False)
+            assert "file:" not in rendered
+            assert "hunter2" not in rendered
+            svrl = recovered["data"]["report"]["svrl"]
+            svrl_bytes = await outputs.read(svrl["id"], offset=0, length=svrl["size"])
+            assert b"file:///Users/alice/secret.xml" in svrl_bytes
+            assert b"hunter2" in svrl_bytes
+
+    anyio.run(scenario)
+
+
+def test_batch_result_spill_contains_only_redacted_inline_json(tmp_path, monkeypatch):
+    from pyxsd.mcp import schematron as module
+
+    monkeypatch.setattr(module, "_spill_needed", lambda envelope, budget: False)
+    documents = ("a.xml", "b.xml", "c.xml", "d.xml")
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "sensitive.sch": SENSITIVE_SCHEMA,
+                    **dict.fromkeys(documents, INVALID_DOCUMENT),
+                },
+            )
+            envelope = await validate_batch(service, workspace, documents, schema="sensitive.sch")
+            assert [artifact.kind for artifact in envelope.artifacts] == ["result"]
+            result_ref = envelope.artifacts[0]
+            body = await outputs.read(result_ref.id, offset=0, length=result_ref.size)
+            recovered = json.loads(body)
+            rendered = json.dumps(recovered, ensure_ascii=False)
+            assert "file:" not in rendered
+            assert "hunter2" not in rendered
+            first = recovered["data"]["items"][0]["report"]["svrl"]
+            svrl_bytes = await outputs.read(first["id"], offset=0, length=first["size"])
+            assert b"file:///Users/alice/secret.xml" in svrl_bytes
+            assert b"hunter2" in svrl_bytes
+
+    anyio.run(scenario)
+
+
 def test_phase_selection_parameters_and_native_datatypes(tmp_path):
     async def scenario():
         async with harness(tmp_path) as (service, inputs, _pool, workspace, _outputs):
@@ -1121,7 +1330,7 @@ def test_svrl_projection_retains_only_svrl(tmp_path):
 
 def test_small_response_budget_spills_native_json(tmp_path):
     async def scenario():
-        limits = Limits(enforced=True, workers=1, result_bytes=256)
+        limits = Limits(enforced=True, workers=1, result_bytes=6144)
         async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
             await upload(
                 inputs,
@@ -1144,7 +1353,162 @@ def test_small_response_budget_spills_native_json(tmp_path):
             assert result.report.native_json.kind == "schematron-json"
             assert result.report.native_json.media_type == "application/json"
             assert len(envelope.artifacts) == 2
-            assert result.outcome.findings_truncated is True
+            assert result.outcome.counts.failed_assertions == 1
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("projection", ["native-json", "svrl"])
+def test_single_render_response_limit_rolls_back_and_audits_error(tmp_path, projection):
+    events = []
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=512)
+        audit = AuditLogger(metrics=events.append)
+        async with harness(tmp_path, limits=limits, audit=audit) as (
+            service,
+            inputs,
+            _pool,
+            workspace,
+            outputs,
+        ):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
+            )
+            with pytest.raises(ToolError) as raised:
+                await validate(service, workspace, document="invalid.xml", projection=projection)
+            assert raised.value.fault.code == "response_limit"
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate"
+
+
+def test_single_result_store_failure_rolls_back_and_audits_error(tmp_path, monkeypatch):
+    from pyxsd.mcp import schematron as module
+
+    monkeypatch.setattr(module, "_spill_needed", lambda envelope, budget: False)
+    events = []
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        audit = AuditLogger(metrics=events.append)
+        async with harness(tmp_path, limits=limits, audit=audit) as (
+            service,
+            inputs,
+            _pool,
+            workspace,
+            outputs,
+        ):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
+            )
+            original = outputs.put_bytes
+
+            async def fail_result(content, *, name, media_type, kind, metadata=None, limit=None):
+                if name == "result.json":
+                    raise ToolError("state_io", "Unable to retain local output")
+                return await original(
+                    content,
+                    name=name,
+                    media_type=media_type,
+                    kind=kind,
+                    metadata=metadata,
+                    limit=limit,
+                )
+
+            monkeypatch.setattr(outputs, "put_bytes", fail_result)
+            with pytest.raises(ToolError) as raised:
+                await validate(service, workspace, document="invalid.xml")
+            assert raised.value.fault.code == "state_io"
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate"
+
+
+def test_single_render_cancellation_rolls_back_result_spill(tmp_path, monkeypatch):
+    from pyxsd.mcp import schematron as module
+
+    monkeypatch.setattr(module, "_spill_needed", lambda envelope, budget: False)
+    original = module.render_result
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
+            )
+            with anyio.CancelScope() as scope:
+
+                async def cancel_after_render(envelope, outputs, *, spill=True):
+                    rendered = await original(envelope, outputs, spill=spill)
+                    if not scope.cancel_called:
+                        scope.cancel()
+                        await anyio.sleep(0)
+                    return rendered
+
+                monkeypatch.setattr(module, "render_result", cancel_after_render)
+                await validate(service, workspace, document="invalid.xml")
+
+            assert scope.cancelled_caught is True
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+
+
+def test_batch_render_cancellation_rolls_back_reports_and_result(tmp_path, monkeypatch):
+    from pyxsd.mcp import schematron as module
+
+    original = module.render_result
+    documents = ("a.xml", "b.xml", "c.xml", "d.xml")
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, **dict.fromkeys(documents, VALID_DOCUMENT)},
+            )
+            with anyio.CancelScope() as scope:
+
+                async def cancel_after_render(envelope, outputs, *, spill=True):
+                    rendered = await original(envelope, outputs, spill=spill)
+                    if not scope.cancel_called:
+                        scope.cancel()
+                        await anyio.sleep(0)
+                    return rendered
+
+                monkeypatch.setattr(module, "render_result", cancel_after_render)
+                await validate_batch(service, workspace, documents, projection="svrl")
+
+            assert scope.cancelled_caught is True
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
 
     anyio.run(scenario)
 
@@ -1300,7 +1664,7 @@ def test_real_stdio_tool_runs_with_disabled_execution_backend(tmp_path):
             content = base64.b64decode(structured(artifact)["data"]["data"])
             assert content == expected.to_svrl().encode()
             assert hashlib.sha256(content).hexdigest() == result.report.svrl.digest
-            assert result.report.data == json.loads(expected.to_json())
+            assert result.report.data == redact_xslt_json(json.loads(expected.to_json()))
 
             before = {
                 item["id"]
@@ -1345,6 +1709,90 @@ def test_real_stdio_tool_runs_with_disabled_execution_backend(tmp_path):
             assert final == before
 
     anyio.run(scenario)
+
+
+def test_real_stdio_single_spills_once_without_duplicate_result(tmp_path):
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=4096)
+        async with connected(tmp_path, limits=limits) as (client, services):
+            workspace = await create_workspace(client)
+            await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "rules.sch", "text": RULES},
+                        {"path": "invalid.xml", "text": INVALID_DOCUMENT},
+                    ],
+                },
+            )
+            response = await client.call_tool(
+                "pyxsd_schematron_validate",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "document": {"path": "invalid.xml"},
+                },
+            )
+            assert response.is_error is False, response
+            data = structured(response)["data"]
+            assert data["bytes"] > 0
+            assert "outcome" not in data
+            kinds = [artifact["kind"] for artifact in structured(response)["artifacts"]]
+            assert kinds.count("result") == 1
+            assert "schematron-svrl" in kinds
+            listed, _next = await services.outputs.list(limit=None)
+            retained = [artifact.kind for artifact in listed]
+            assert retained.count("result") == 1
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("projection", ["native-json", "svrl"])
+def test_real_stdio_single_tiny_budget_errors_without_artifacts(tmp_path, monkeypatch, projection):
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    events = []
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=512)
+        async with connected(tmp_path, limits=limits) as (client, services):
+            workspace = await create_workspace(client)
+            await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "rules.sch", "text": RULES},
+                        {"path": "invalid.xml", "text": INVALID_DOCUMENT},
+                    ],
+                },
+            )
+            keep = await services.outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            monkeypatch.setattr(
+                services.exploration.audit, "emit", lambda **event: events.append(event)
+            )
+            response = await client.call_tool(
+                "pyxsd_schematron_validate",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "document": {"path": "invalid.xml"},
+                    "projection": projection,
+                },
+            )
+            assert response.is_error is True
+            assert structured(response)["data"]["fault"]["code"] == "response_limit"
+            retained, _next = await services.outputs.list(limit=None)
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate"
 
 
 def test_real_stdio_batch_tool_returns_independent_documents(tmp_path):
@@ -1668,15 +2116,67 @@ def test_damaged_worker_replies_are_protocol_faults():
     assert consistent[2] is None
 
 
+@pytest.mark.parametrize(
+    "native_json",
+    [b'{"value": NaN}', b'{"value": Infinity}', b'{"value": -Infinity}', b'{"value": 1e999}'],
+)
+def test_nonfinite_native_json_reply_is_ipc_fault_without_artifacts(tmp_path, native_json):
+    from types import SimpleNamespace
+
+    payload = {
+        "valid": True,
+        "phase": None,
+        "resolved_phase": None,
+        "counts": {"outcomes": 0, "failed_assertions": 0, "successful_reports": 0},
+        "findings": [],
+        "findings_truncated": False,
+    }
+
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, pool, workspace, outputs):
+            await upload(inputs, workspace, {"rules.sch": RULES, "document.xml": VALID_DOCUMENT})
+
+            async def reply(operation, *, deadline):
+                return SimpleNamespace(
+                    status="ok",
+                    result={
+                        "outcome": payload,
+                        "svrl": base64.b64encode(b"<svrl/>").decode(),
+                        "native_json": base64.b64encode(native_json).decode(),
+                    },
+                )
+
+            pool.run = reply
+            with pytest.raises(ToolError) as raised:
+                await validate(service, workspace)
+            assert raised.value.fault.code == "ipc_protocol"
+            assert raised.value.fault.message == "Schematron worker returned malformed JSON"
+            assert await outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
 def test_native_json_content_and_spill_budget_are_validated():
     from pyxsd.mcp import schematron as module
     from pyxsd.mcp.contracts import ToolEnvelope
 
-    for content in (b"\xff", b"{", b"[]"):
+    for content in (
+        b"\xff",
+        b"{",
+        b"[]",
+        b'{"value": NaN}',
+        b'{"value": Infinity}',
+        b'{"value": -Infinity}',
+        b'{"value": 1e999}',
+    ):
         with pytest.raises(ToolError) as raised:
             module._native_json_value(content)
         assert raised.value.fault.code == "ipc_protocol"
     assert module._native_json_value(b'{"valid":true}') == {"valid": True}
+    assert module._native_json_value(b'{"value":1.5}') == {"value": 1.5}
+    assert module._redacted_native_json_value(
+        b'{"message":"file:///Users/alice/secret.xml password=hunter2"}'
+    ) == {"message": "[redacted] password=[redacted]"}
     assert module._spill_needed(ToolEnvelope(data={}), None) is False
     assert module._spill_needed(ToolEnvelope(data={}), 10) is True
 
