@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -1517,12 +1518,9 @@ def test_xslt_is_not_reachable_through_trusted_python_execution(tmp_path, monkey
                 },
             )
             assert not saved.is_error
-            called = []
-
-            async def forbidden(*args, **kwargs):
-                called.append(args)
-                raise AssertionError("trusted Python execution was reached")
-
+            forbidden = mock.AsyncMock(
+                side_effect=AssertionError("trusted Python execution was reached")
+            )
             monkeypatch.setattr(services.previews.execution, "run", forbidden)
             err, result = await invoke(
                 client,
@@ -1530,7 +1528,7 @@ def test_xslt_is_not_reachable_through_trusted_python_execution(tmp_path, monkey
                 recipe={"initial_template": "start"},
             )
             assert not err, result
-            assert called == []
+            forbidden.assert_not_called()
 
     anyio.run(scenario)
 

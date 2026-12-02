@@ -5,6 +5,7 @@ import io
 import sys
 import time
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -1086,8 +1087,7 @@ def test_schematron_worker_report_budget_and_output_faults(tmp_path, monkeypatch
             def to_svrl(self):
                 raise SchematronSerializationError("/Users/alice/secret.report")
 
-            def to_json(self):
-                return "{}"
+            to_json = mock.Mock(side_effect=AssertionError("native JSON must not be serialized"))
 
         class FakeSchema:
             def validate(self, *args, **kwargs):
@@ -1098,6 +1098,7 @@ def test_schematron_worker_report_budget_and_output_faults(tmp_path, monkeypatch
             worker_main._execute_schematron(schematron_operation(snapshot), cache)
         assert output.value.fault.code == "schematron_output_error"
         assert "/Users" not in output.value.fault.message
+        FakeReport.to_json.assert_not_called()
 
         class JsonReport:
             def to_svrl(self):

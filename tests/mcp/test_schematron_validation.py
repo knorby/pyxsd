@@ -11,6 +11,8 @@ import hashlib
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -901,19 +903,12 @@ def test_batch_empty_documents_is_a_request_fault(tmp_path):
     async def scenario():
         async with harness(tmp_path) as (service, inputs, pool, workspace, outputs):
             await upload(inputs, workspace, {"rules.sch": RULES})
-            calls = []
-            original = pool.run
-
-            async def spy(operation, *, deadline):
-                calls.append(operation)
-                return await original(operation, deadline=deadline)
-
-            pool.run = spy
+            pool.run = mock.AsyncMock()
             with pytest.raises(ToolError) as raised:
                 await validate_batch(service, workspace, ())
             assert raised.value.fault.code == "invalid_argument"
             assert raised.value.fault.message == "Batch validation needs at least one item"
-            assert calls == []
+            pool.run.assert_not_called()
             assert await outputs.list() == ([], None)
 
     anyio.run(scenario)
@@ -1190,14 +1185,8 @@ def test_unsupported_parameters_fault_before_the_worker(tmp_path, monkeypatch, v
                 workspace,
                 {"params.sch": PARAMETER_SCHEMA, "params.xml": PARAMETER_DOCUMENT},
             )
-            calls = []
-            original = pool.run
-
-            async def spy(operation, *, deadline):
-                calls.append(operation)
-                return await original(operation, deadline=deadline)
-
-            monkeypatch.setattr(pool, "run", spy)
+            runner = mock.AsyncMock()
+            monkeypatch.setattr(pool, "run", runner)
             with pytest.raises(ToolError) as raised:
                 await validate(
                     service,
@@ -1208,7 +1197,7 @@ def test_unsupported_parameters_fault_before_the_worker(tmp_path, monkeypatch, v
                 )
             assert raised.value.fault.code == "invalid_argument"
             assert raised.value.fault.details["reason"] == reason
-            assert calls == []
+            runner.assert_not_called()
             assert await outputs.list() == ([], None)
 
     anyio.run(scenario)
@@ -1546,11 +1535,9 @@ def test_single_render_cancellation_rolls_back_result_spill(tmp_path, monkeypatc
             with anyio.CancelScope() as scope:
 
                 async def cancel_after_render(envelope, outputs, *, spill=True):
-                    rendered = await original(envelope, outputs, spill=spill)
-                    if not scope.cancel_called:
-                        scope.cancel()
-                        await anyio.sleep(0)
-                    return rendered
+                    await original(envelope, outputs, spill=spill)
+                    scope.cancel()
+                    await anyio.sleep(0)
 
                 monkeypatch.setattr(module, "render_result", cancel_after_render)
                 await validate(service, workspace, document="invalid.xml")
@@ -1582,11 +1569,9 @@ def test_batch_render_cancellation_rolls_back_reports_and_result(tmp_path, monke
             with anyio.CancelScope() as scope:
 
                 async def cancel_after_render(envelope, outputs, *, spill=True):
-                    rendered = await original(envelope, outputs, spill=spill)
-                    if not scope.cancel_called:
-                        scope.cancel()
-                        await anyio.sleep(0)
-                    return rendered
+                    await original(envelope, outputs, spill=spill)
+                    scope.cancel()
+                    await anyio.sleep(0)
 
                 monkeypatch.setattr(module, "render_result", cancel_after_render)
                 await validate_batch(service, workspace, documents, projection="svrl")
@@ -1835,6 +1820,41 @@ def test_real_stdio_single_spills_once_without_duplicate_result(tmp_path):
     anyio.run(scenario)
 
 
+def _assert_summary_band_outcome(response, data, retained, events, *, keep_id):
+    if response.is_error:
+        assert data["fault"]["code"] == "response_limit"
+        assert [reference.id for reference in retained] == [keep_id]
+        assert events[0]["status"] == "error"
+    else:
+        assert "summary" in data
+        kinds = [reference.kind for reference in retained]
+        assert kinds.count("result") == 1
+        assert events[0]["status"] == "ok"
+
+
+def test_summary_band_outcome_accepts_a_bounded_success():
+    keep = SimpleNamespace(id="keep", kind="test")
+    result = SimpleNamespace(id="result", kind="result")
+    _assert_summary_band_outcome(
+        SimpleNamespace(is_error=False),
+        {"summary": {}},
+        [keep, result],
+        [{"status": "ok"}],
+        keep_id=keep.id,
+    )
+
+
+def test_summary_band_outcome_accepts_a_clean_typed_failure():
+    keep = SimpleNamespace(id="keep", kind="test")
+    _assert_summary_band_outcome(
+        SimpleNamespace(is_error=True),
+        {"fault": {"code": "response_limit"}},
+        [keep],
+        [{"status": "error"}],
+        keep_id=keep.id,
+    )
+
+
 @pytest.mark.parametrize(
     ("projection", "budget"),
     [
@@ -1881,16 +1901,8 @@ def test_real_stdio_single_summary_band_is_bounded_or_clean_failure(
                 },
             )
             retained, _next = await services.outputs.list(limit=None)
-            if response.is_error:
-                assert structured(response)["data"]["fault"]["code"] == "response_limit"
-                assert [reference.id for reference in retained] == [keep.id]
-                assert events[0]["status"] == "error"
-            else:
-                data = structured(response)["data"]
-                assert "summary" in data
-                kinds = [reference.kind for reference in retained]
-                assert kinds.count("result") == 1
-                assert events[0]["status"] == "ok"
+            data = structured(response)["data"]
+            _assert_summary_band_outcome(response, data, retained, events, keep_id=keep.id)
 
     anyio.run(scenario)
 
@@ -2467,7 +2479,7 @@ def test_configured_schema_closure_limit_is_an_operational_fault(tmp_path):
 
 
 def test_cancellation_after_svrl_publication_rolls_back(tmp_path, monkeypatch):
-    cancelled = []
+    cancelled_on = []
 
     async def scenario():
         limits = Limits(enforced=True, workers=1, result_bytes=64)
@@ -2492,15 +2504,15 @@ def test_cancellation_after_svrl_publication_rolls_back(tmp_path, monkeypatch):
                         metadata=metadata,
                         limit=limit,
                     )
-                    if name == "report.svrl" and not cancelled:
-                        cancelled.append(True)
-                        scope.cancel()
+                    cancelled_on.append(name)
+                    scope.cancel()
                     return reference
 
                 monkeypatch.setattr(outputs, "put_bytes", cancel_after_svrl)
                 await validate(service, workspace, document="invalid.xml")
 
             assert scope.cancelled_caught is True
+            assert cancelled_on == ["report.svrl"]
             references, _next = await outputs.list()
             assert references == []
 
@@ -2575,6 +2587,7 @@ def test_single_cancellation_during_report_put_rolls_back(tmp_path, monkeypatch,
                 {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
             )
             original = outputs.put_bytes
+            blocked = []
 
             async def slow_report(content, *, name, media_type, kind, metadata=None, limit=None):
                 reference = await original(
@@ -2585,9 +2598,9 @@ def test_single_cancellation_during_report_put_rolls_back(tmp_path, monkeypatch,
                     metadata=metadata,
                     limit=limit,
                 )
-                if name == "report.svrl":
-                    committed.set()
-                    await release.wait()
+                blocked.append(name)
+                committed.set()
+                await release.wait()
                 return reference
 
             monkeypatch.setattr(outputs, "put_bytes", slow_report)
@@ -2607,6 +2620,7 @@ def test_single_cancellation_during_report_put_rolls_back(tmp_path, monkeypatch,
                 release.set()
 
             assert scope.cancelled_caught is True
+            assert blocked == ["report.svrl"]
             retained, _next = await outputs.list(limit=None)
             assert [reference.id for reference in retained] == [keep.id]
 
@@ -2634,6 +2648,7 @@ def test_batch_cancellation_rolls_back_only_this_batchs_artifacts(tmp_path, monk
             from pyxsd.mcp import schematron as module
 
             original = module._validate_captured
+            validated = []
 
             with anyio.CancelScope() as scope:
 
@@ -2654,14 +2669,15 @@ def test_batch_cancellation_rolls_back_only_this_batchs_artifacts(tmp_path, monk
                         budget=budget,
                         deadline=deadline,
                     )
-                    if request.document.path == "first.xml" and not scope.cancel_called:
-                        scope.cancel()
+                    validated.append(request.document.path)
+                    scope.cancel()
                     return envelope
 
                 monkeypatch.setattr(module, "_validate_captured", validate_then_cancel)
                 await validate_batch(service, workspace, ("first.xml", "second.xml"))
 
             assert scope.cancelled_caught is True
+            assert validated == ["first.xml"]
             references, _next = await outputs.list()
             assert [reference.id for reference in references] == [keep.id]
 
@@ -2673,15 +2689,12 @@ def test_json_projection_is_not_serialized_after_svrl_overflow(tmp_path, monkeyp
 
     snapshot_files = {"rules.sch": RULES, "document.xml": VALID_DOCUMENT}
     snapshot = _capture(tmp_path, {name: text.encode() for name, text in snapshot_files.items()})
-    calls = []
 
     class FakeReport:
         def to_svrl(self):
             return "x" * 64
 
-        def to_json(self):
-            calls.append("json")
-            raise AssertionError("native JSON must not be serialized")
+        to_json = mock.Mock(side_effect=AssertionError("native JSON must not be serialized"))
 
     class FakeSchema:
         def validate(self, *args, **kwargs):
@@ -2707,7 +2720,7 @@ def test_json_projection_is_not_serialized_after_svrl_overflow(tmp_path, monkeyp
 
     assert raised.value.fault.code == "limit_exceeded"
     assert raised.value.fault.details["projection"] == "svrl"
-    assert calls == []
+    FakeReport.to_json.assert_not_called()
 
 
 def test_native_json_overflow_is_typed_and_artifact_free(tmp_path):

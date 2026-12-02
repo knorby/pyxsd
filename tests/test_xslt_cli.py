@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 from xml.sax.saxutils import quoteattr
 
 import pytest
@@ -1144,6 +1145,10 @@ def test_wall_time_signal_is_reported_and_the_handler_is_restored(
     _assert_error(result, 3, b"wall time limit exceeded")
     assert signal.getsignal(signal.SIGALRM) == previous
 
+    monkeypatch.setattr(signal, "raise_signal", lambda _signal: None)
+    with pytest.raises(pytest.fail.Exception, match="did not interrupt execution"):
+        expire_when_armed(signal.ITIMER_REAL, 1)
+
 
 @pytest.mark.parametrize(
     ("option", "bound", "diagnostic", "body"),
@@ -2121,8 +2126,9 @@ def test_cli_target_validation_does_not_capture_a_second_xdm_tree(
     )
     target = _schema_path(tmp_path, "target.xsd", _TARGET_XSD)
 
-    def reject_capture(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("target verdict captured another XDM tree")
+    reject_capture = mock.Mock(
+        side_effect=AssertionError("target verdict captured another XDM tree")
+    )
 
     monkeypatch.setattr("pyxsd.xdm.document._capture_element", reject_capture)
     result = _run("xslt", stylesheet, "--target-schema", target, cwd=tmp_path)
@@ -2130,6 +2136,7 @@ def test_cli_target_validation_does_not_capture_a_second_xdm_tree(
     assert result.returncode == 0, result.stderr
     assert result.stdout == b"<out><a>1</a></out>"
     assert result.stderr == b""
+    reject_capture.assert_not_called()
 
 
 @pytest.mark.parametrize(

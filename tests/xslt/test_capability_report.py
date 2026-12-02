@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest import mock
 
 import pytest
 from tests import report_xslt_capabilities as report_module
@@ -847,11 +848,7 @@ def test_measure_runs_each_profile_over_the_selected_cases() -> None:
 
 def test_measure_skips_the_runner_for_an_empty_selection() -> None:
     cap = make_cap(status="optional-not-claimed", selection=())
-    calls: list[str] = []
-
-    def runner(cases, profile, timeout):
-        calls.append(profile.name)
-        return ()
+    runner = mock.Mock(return_value=())
 
     evidence = measure_capabilities(
         (cap,),
@@ -861,7 +858,7 @@ def test_measure_skips_the_runner_for_an_empty_selection() -> None:
         timeout=1.0,
     )
 
-    assert calls == []
+    runner.assert_not_called()
     assert evidence == (CapabilityEvidence(cap, ()),)
 
 
@@ -965,14 +962,10 @@ def test_run_rejects_a_non_positive_job_count(tmp_path: Path, jobs: str) -> None
 
 
 def test_run_rejects_a_non_default_check_budget_before_execution(tmp_path: Path) -> None:
-    calls: list[float] = []
-
-    def runner(cases, profile, timeout):
-        calls.append(timeout)
-        return passing_runner(cases, profile, timeout)
+    runner = mock.Mock()
 
     assert write_run(tmp_path, argv=("--check", "--timeout", "4"), runner=runner) == 2
-    assert calls == []
+    runner.assert_not_called()
 
 
 def test_run_accepts_the_default_check_budget(tmp_path: Path) -> None:

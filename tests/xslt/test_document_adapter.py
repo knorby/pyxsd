@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import xml.etree.ElementTree as ET
 from typing import Any
+from unittest import mock
 
 import pytest
 from tests.xslt.support import stylesheet
@@ -215,9 +216,7 @@ def test_transform_document_never_serializes(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_xsd_result_binding_never_serializes(monkeypatch: pytest.MonkeyPatch):
-    def refuse(*args: Any, **kwargs: Any) -> bytes:
-        del args, kwargs
-        raise AssertionError("XSD result binding serialized the result tree")
+    refuse = mock.Mock(side_effect=AssertionError("XSD result binding serialized the result tree"))
 
     monkeypatch.setattr(ET, "tostring", refuse)
     target_schema = _target_schema()
@@ -229,6 +228,7 @@ def test_xsd_result_binding_never_serializes(monkeypatch: pytest.MonkeyPatch):
 
     assert converted.is_valid
     assert converted.to_xdm().root_element.annotation.actual_type is type(expected)
+    refuse.assert_not_called()
 
 
 def test_legacy_root_callable_path_unchanged():

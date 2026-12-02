@@ -241,8 +241,7 @@ def test_xslt_sidecar_budget_marks_relaxng_diagnostics_incomplete(tmp_path):
                 assert len(target["issues"]) < 12
                 assert target["suppressed_count"] == 12 - len(target["issues"])
                 assert ("diagnostics_complete" in target) is marked
-                if marked:
-                    assert target["diagnostics_complete"] is False
+                assert target.get("diagnostics_complete") is (False if marked else None)
 
     anyio.run(scenario)
 
