@@ -1072,7 +1072,7 @@ def test_schematron_worker_report_budget_and_output_faults(tmp_path, monkeypatch
     from pyxsd.schematron import SchematronSerializationError
 
     snapshot = schematron_snapshot(
-        tmp_path, {"rules.sch": SCHEMATRON_RULES, "document.xml": SCHEMATRON_DOCUMENT}
+        tmp_path, {"rules.sch": SCHEMATRON_RULES, "document.xml": b"<root><item/></root>"}
     )
     limits = Limits(enforced=True, output_bytes=16)
     cache = SchemaCache(limits)

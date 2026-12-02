@@ -20,6 +20,8 @@ from collections.abc import Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
+import anyio
+
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from .contracts import (
@@ -404,9 +406,14 @@ async def _publish(
             envelope = _envelope(result, provenance, artifacts)
         return envelope
     except BaseException:
-        for reference in reversed(created):
-            with suppress(Exception):
-                await outputs.delete(reference.id)
+        # Cleanup must finish even after the caller's scope is cancelled, and
+        # one failed delete must not hide the original failure or skip the
+        # remaining references.  Only references created by this call are
+        # tracked, so pre-existing artifacts are never candidates.
+        with anyio.CancelScope(shield=True):
+            for reference in reversed(created):
+                with suppress(BaseException):
+                    await outputs.delete(reference.id)
         raise
 
 

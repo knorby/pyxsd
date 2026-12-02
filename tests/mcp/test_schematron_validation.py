@@ -1010,3 +1010,154 @@ def test_configured_schema_closure_limit_is_an_operational_fault(tmp_path):
             assert await outputs.list() == ([], None)
 
     anyio.run(scenario)
+
+
+def test_cancellation_after_svrl_publication_rolls_back(tmp_path, monkeypatch):
+    cancelled = []
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=64)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
+            )
+            original = outputs.put_bytes
+
+            with anyio.CancelScope() as scope:
+
+                async def cancel_after_svrl(
+                    content, *, name, media_type, kind, metadata=None, limit=None
+                ):
+                    reference = await original(
+                        content,
+                        name=name,
+                        media_type=media_type,
+                        kind=kind,
+                        metadata=metadata,
+                        limit=limit,
+                    )
+                    if name == "report.svrl" and not cancelled:
+                        cancelled.append(True)
+                        scope.cancel()
+                    return reference
+
+                monkeypatch.setattr(outputs, "put_bytes", cancel_after_svrl)
+                await validate(service, workspace, document="invalid.xml")
+
+            assert scope.cancelled_caught is True
+            references, _next = await outputs.list()
+            assert references == []
+
+    anyio.run(scenario)
+
+
+def test_json_projection_is_not_serialized_after_svrl_overflow(tmp_path, monkeypatch):
+    from pyxsd.mcp.cache import SchemaCache
+
+    snapshot_files = {"rules.sch": RULES, "document.xml": VALID_DOCUMENT}
+    snapshot = _capture(tmp_path, {name: text.encode() for name, text in snapshot_files.items()})
+    calls = []
+
+    class FakeReport:
+        def to_svrl(self):
+            return "x" * 64
+
+        def to_json(self):
+            calls.append("json")
+            raise AssertionError("native JSON must not be serialized")
+
+    class FakeSchema:
+        def validate(self, *args, **kwargs):
+            return FakeReport()
+
+    from pyxsd.mcp import worker_main, workers
+    from pyxsd.mcp.contracts import FileRef
+    from pyxsd.mcp.worker_protocol import SchematronValidateOperation
+
+    monkeypatch.setattr(worker_main, "compile_schematron", lambda *args, **kwargs: FakeSchema())
+    operation = SchematronValidateOperation(
+        request_id="schematron",
+        capture=workers.capture_to_wire(snapshot),
+        schema=FileRef(path="rules.sch"),
+        document=FileRef(path="document.xml"),
+    )
+    cache = SchemaCache(Limits(enforced=True, output_bytes=32))
+    try:
+        with pytest.raises(ToolError) as raised:
+            worker_main._execute_schematron(operation, cache)
+    finally:
+        cache.close()
+
+    assert raised.value.fault.code == "limit_exceeded"
+    assert raised.value.fault.details["projection"] == "svrl"
+    assert calls == []
+
+
+def test_native_json_overflow_is_typed_and_artifact_free(tmp_path):
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, output_bytes=512)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "document.xml": VALID_DOCUMENT},
+            )
+            with pytest.raises(ToolError) as raised:
+                await validate(service, workspace)
+            assert raised.value.fault.code == "limit_exceeded"
+            assert raised.value.fault.details["projection"] == "native-json"
+            assert await outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
+def test_native_validation_budgets_are_derived_and_enforced(tmp_path, monkeypatch):
+    from pyxsd.mcp import worker_main
+
+    configured = Limits(
+        enforced=True,
+        output_bytes=1000,
+        message_bytes=10,
+        collected_issues=100,
+        xml_elements=50,
+    )
+    derived = worker_main._schematron_validation_limits(configured)
+    assert derived.max_outcomes == min(100, 1000 // (512 + 4 * 10)) == 1
+    assert derived.max_sequence_items == 50
+    assert derived.execution.max_output_bytes == 1000
+
+    unlimited = worker_main._schematron_validation_limits(Limits())
+    assert unlimited.max_outcomes is None
+    assert unlimited.max_sequence_items is None
+    assert unlimited.execution.max_output_bytes is None
+
+    visit_each_schema = (
+        f'<schema xmlns="{NS}" queryBinding="xslt2">'
+        '<pattern id="p"><rule context="/root" visit-each="1 to 20">'
+        '<assert id="a" test="true()"/></rule></pattern></schema>'
+    ).encode()
+    snapshot = _capture(
+        tmp_path / "sequence",
+        {"visit.sch": visit_each_schema, "document.xml": b"<root/>"},
+    )
+    from pyxsd.mcp import workers
+    from pyxsd.mcp.cache import SchemaCache
+    from pyxsd.mcp.contracts import FileRef
+    from pyxsd.mcp.worker_protocol import SchematronValidateOperation
+
+    operation = SchematronValidateOperation(
+        request_id="schematron",
+        capture=workers.capture_to_wire(snapshot),
+        schema=FileRef(path="visit.sch"),
+        document=FileRef(path="document.xml"),
+    )
+    cache = SchemaCache(Limits(enforced=True, xml_elements=10))
+    try:
+        with pytest.raises(ToolError) as raised:
+            worker_main._execute_schematron(operation, cache)
+    finally:
+        cache.close()
+    assert raised.value.fault.code == "limit_exceeded"
+    assert raised.value.fault.details["budget"] == "max_sequence_items"

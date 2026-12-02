@@ -285,22 +285,57 @@ def _schematron_outcome(report: SchematronReport, limits: Limits) -> SchematronV
     )
 
 
-def _check_schematron_report(svrl: bytes, native_json: bytes | None, limits: Limits) -> None:
+def _schematron_max_outcomes(limits: Limits) -> int | None:
+    """Derive a conservative retained-outcome count from existing budgets.
+
+    One outcome carries a compiled test, message text, context path, optional
+    document URI, identifiers, and flags.  Four ``message_bytes`` slots plus
+    512 bytes of structural overhead is a conservative per-outcome allowance;
+    the operator's ``collected_issues`` cap remains an independent ceiling.
+    """
+    candidates: list[int] = []
+    if limits.collected_issues is not None:
+        candidates.append(limits.collected_issues)
+    if limits.output_bytes is not None:
+        per_outcome = 512 + 4 * (limits.message_bytes or 0)
+        candidates.append(limits.output_bytes // per_outcome)
+    if not candidates:
+        return None
+    return max(0, min(candidates))
+
+
+def _schematron_validation_limits(limits: Limits) -> SchematronValidationLimits:
+    """Map the operation budgets onto native Schematron work budgets.
+
+    ``max_sequence_items`` uses the configured XML element budget: every
+    native ``visit-each`` or schema-parameter sequence is bounded by the same
+    document-size posture.  ``execution.max_output_bytes`` uses the operation's
+    output byte budget.  MCP has no configured native step/frame/document
+    count, so those execution fields retain their native defaults or ``None``
+    and the operation deadline remains the wall-clock bound.
+    """
+    return SchematronValidationLimits(
+        max_outcomes=_schematron_max_outcomes(limits),
+        max_sequence_items=limits.xml_elements,
+        execution=ExecutionLimits(max_output_bytes=limits.output_bytes),
+    )
+
+
+def _check_schematron_report(name: str, content: bytes, limits: Limits) -> None:
     maximum = limits.output_bytes
     if maximum is None:
         return
-    for name, content in (("svrl", svrl), ("native-json", native_json)):
-        if content is not None and len(content) > maximum:
-            raise ToolError(
-                "limit_exceeded",
-                "Schematron report exceeds the output budget",
-                details={
-                    "budget": "output_bytes",
-                    "configured": maximum,
-                    "observed": len(content),
-                    "projection": name,
-                },
-            )
+    if len(content) > maximum:
+        raise ToolError(
+            "limit_exceeded",
+            "Schematron report exceeds the output budget",
+            details={
+                "budget": "output_bytes",
+                "configured": maximum,
+                "observed": len(content),
+                "projection": name,
+            },
+        )
 
 
 def _raise_schematron_fault(error: BaseException, phase: str) -> NoReturn:
@@ -400,20 +435,30 @@ def _execute_schematron(
             phase=operation.phase,
             parameters=dict(operation.parameters),
             resource_policy=resources,
-            limits=SchematronValidationLimits(max_outcomes=cache.limits.collected_issues),
+            limits=_schematron_validation_limits(cache.limits),
         )
         phase = "output"
+        # Native validation has no report-byte budget; retained outcome
+        # count/sequence/execution work is bounded above.  Serialize and check
+        # one projection at a time so a report that already exceeds
+        # output_bytes never triggers native JSON serialization.  A single
+        # oversized native message can still allocate before these checks;
+        # that residual native-contract boundary is documented, not claimed
+        # as absolute pre-allocation safety.
         svrl = report.to_svrl().encode("utf-8")
-        native_json = (
-            report.to_json().encode("utf-8") if operation.projection == "native-json" else None
-        )
-        _check_schematron_report(svrl, native_json, cache.limits)
+        _check_schematron_report("svrl", svrl, cache.limits)
+        svrl_data = base64.b64encode(svrl).decode("ascii")
+        del svrl
+        native_json_data: str | None = None
+        if operation.projection == "native-json":
+            native_json = report.to_json().encode("utf-8")
+            _check_schematron_report("native-json", native_json, cache.limits)
+            native_json_data = base64.b64encode(native_json).decode("ascii")
+            del native_json
         return {
             "outcome": _schematron_outcome(report, cache.limits).model_dump(mode="json"),
-            "svrl": base64.b64encode(svrl).decode("ascii"),
-            "native_json": (
-                None if native_json is None else base64.b64encode(native_json).decode("ascii")
-            ),
+            "svrl": svrl_data,
+            "native_json": native_json_data,
         }
     except ToolError:
         raise
