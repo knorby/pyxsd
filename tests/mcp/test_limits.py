@@ -111,11 +111,11 @@ async def _xslt_preview(service, workspace, style, **options):
 async def _xslt_record(service, workspace, style, **options):
     envelope = await _xslt_preview(service, workspace, style, **options)
     data = envelope.data
-    if isinstance(data, dict) and "summary" in data:
-        reference = next(artifact for artifact in envelope.artifacts if artifact.kind == "result")
-        retained = await service.outputs.read(reference.id, offset=0, length=reference.size)
-        data = json.loads(retained)["data"]
-    return XsltPreviewRecord.model_validate(data)
+    # These limit tests deliberately spill; the record lives behind the summary.
+    _ = data["summary"]
+    reference = next(artifact for artifact in envelope.artifacts if artifact.kind == "result")
+    retained = await service.outputs.read(reference.id, offset=0, length=reference.size)
+    return XsltPreviewRecord.model_validate(json.loads(retained)["data"])
 
 
 def test_xslt_derived_artifacts_are_bounded_by_result_bytes(tmp_path):

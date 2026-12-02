@@ -16,6 +16,7 @@ import os
 from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 from tests.xslt.support import stylesheet as _shared_stylesheet
@@ -392,21 +393,21 @@ def test_explicit_policy_denies_local_import_without_probing_host(
     location = target.as_uri() if as_uri else target.as_posix()
     body = f'<xsl:import-schema schema-location="{location}"/>'
 
-    def forbid_probe(probe):
-        def checked(path, *args, **kwargs):
-            assert path not in (str(target), target), f"Probed host via {probe.__name__}"
-            return probe(path, *args, **kwargs)
-
-        return checked
-
+    probes = {
+        "exists": mock.Mock(side_effect=AssertionError("probed the host via exists")),
+        "stat": mock.Mock(side_effect=AssertionError("probed the host via stat")),
+        "lstat": mock.Mock(side_effect=AssertionError("probed the host via lstat")),
+    }
     with monkeypatch.context() as patch:
-        patch.setattr(os.path, "exists", forbid_probe(os.path.exists))
-        patch.setattr(os, "stat", forbid_probe(os.stat))
-        patch.setattr(os, "lstat", forbid_probe(os.lstat))
+        patch.setattr(os.path, "exists", probes["exists"])
+        patch.setattr(os, "stat", probes["stat"])
+        patch.setattr(os, "lstat", probes["lstat"])
         assert _error_code(lambda: _compile(_stylesheet(body), resource_policy=policy)) == (
             "XTSE1650"
         )
     assert (str(target), None, "schema") in policy.reads
+    for probe in probes.values():
+        probe.assert_not_called()
 
 
 def test_schema_pool_exposes_global_elements_and_attributes() -> None:
