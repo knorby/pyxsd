@@ -118,7 +118,7 @@ jobs:
                   else:
                       assert "pyxsd_preview_records" not in names
                       assert "pyxsd_export_records" not in names
-                  assert "pyxsd_preview_transform" not in names
+                  assert "pyxsd_preview_transform" in names
 
               anyio.run(check_tools)
           PY
