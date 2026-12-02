@@ -587,6 +587,55 @@ def test_default_disabled_limits_preserve_large_projection_candidates(tmp_path):
     anyio.run(scenario)
 
 
+def test_schematron_result_contracts_encode_as_explicit_json():
+    import json
+
+    from pyxsd.mcp.contracts import ArtifactRef, ToolFault
+    from pyxsd.mcp.encoding import encode_value
+    from pyxsd.mcp.schematron import (
+        SchematronCounts,
+        SchematronDocumentResult,
+        SchematronDocumentsResult,
+        SchematronReportProjection,
+        SchematronValidationOutcome,
+    )
+
+    artifact = ArtifactRef(
+        id="a" * 32,
+        path="artifacts/report.svrl",
+        media_type="application/xml",
+        size=1,
+        digest="0" * 64,
+        created_at=0.0,
+        kind="svrl",
+    )
+    result = SchematronDocumentsResult(
+        items=(
+            SchematronDocumentResult(
+                document=FileRef(path="one.xml"),
+                outcome=SchematronValidationOutcome(
+                    valid=True,
+                    phase=None,
+                    counts=SchematronCounts(outcomes=0, failed_assertions=0, successful_reports=0),
+                ),
+                report=SchematronReportProjection(projection="svrl", svrl=artifact),
+            ),
+            SchematronDocumentResult(
+                document=FileRef(path="two.xml"),
+                fault=ToolFault(
+                    code="invalid_schema",
+                    message="compile failed",
+                    details={"stage": "compile"},
+                ),
+            ),
+        )
+    )
+    encoded = encode_value(result)
+    assert encoded == json.loads(result.model_dump_json())
+    assert encoded["items"][1]["fault"]["details"] == {"stage": "compile"}
+    assert encoded["items"][0]["outcome"]["valid"] is True
+
+
 def test_pydantic_input_validation_stays_a_validation_verdict(tmp_path):
     from pyxsd.mcp.services.models import ModelService, ValidateDataRequest
 

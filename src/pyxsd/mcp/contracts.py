@@ -1,9 +1,10 @@
 """Static protocol models, independent of schema-generated domain models."""
 
+import warnings
 from typing import Annotated, Literal
 
 try:
-    from pydantic import BaseModel, ConfigDict, Field, JsonValue
+    from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 except ModuleNotFoundError as exc:
     if exc.name == "pydantic":
         raise ImportError("Install pyxsd[mcp] to use the MCP integration") from exc
@@ -162,6 +163,82 @@ class ValidateDocumentsRequest(WireModel):
             "order; reports are retained only for invalid documents."
         )
     )
+
+
+with warnings.catch_warnings():
+    # ``WireModel`` inherits BaseModel's deprecated ``schema`` classmethod. The
+    # Schematron request field intentionally uses the wire name ``schema``.
+    warnings.filterwarnings(
+        "ignore",
+        message='Field name "schema" in .* shadows an attribute in parent .*',
+        category=UserWarning,
+    )
+
+    class _SchematronRequestBase(WireModel):
+        """Fields shared by single and batch Schematron validation requests."""
+
+        workspace_id: Nonempty
+        # The wire field is deliberately named ``schema`` (BaseModel still
+        # exposes its deprecated method of the same name only on the class).
+        schema: FileRef  # type: ignore[assignment]
+        resources: tuple[FileRef, ...] = ()
+        phase: str | None = None
+        parameters: dict[str, JsonValue] = Field(default_factory=dict)
+        projection: Annotated[
+            Literal["native-json", "svrl"],
+            Field(
+                description=(
+                    "Successful report projection: deterministic native JSON or SVRL. "
+                    "SVRL is always retained as an artifact."
+                )
+            ),
+        ] = "native-json"
+
+        def _admit_inputs(self, *additional: FileRef) -> None:
+            """Reject duplicate paths under the existing portable-path rules.
+
+            Later canonical capture admission remains authoritative; this model
+            check only keeps duplicate wire inputs from reaching it.
+            """
+            from .errors import ToolError
+            from .safe_io import validate_paths
+
+            paths = [
+                self.schema.path,
+                *(ref.path for ref in additional),
+                *(ref.path for ref in self.resources),
+            ]
+            try:
+                validate_paths(paths)
+            except ToolError as exc:
+                raise ValueError(exc.fault.message) from exc
+
+
+class SchematronValidateRequest(_SchematronRequestBase):
+    """Validate one document against one Schematron schema."""
+
+    document: FileRef
+
+    @model_validator(mode="after")
+    def unique_inputs(self) -> "SchematronValidateRequest":
+        self._admit_inputs(self.document)
+        return self
+
+
+class SchematronValidateDocumentsRequest(_SchematronRequestBase):
+    """Validate independent documents against one Schematron schema.
+
+    Each document is a separate item with its own result or fault; request
+    order is preserved. Duplicate document spellings are rejected before
+    execution, so identical paths never appear as independent items.
+    """
+
+    documents: tuple[FileRef, ...]
+
+    @model_validator(mode="after")
+    def unique_inputs(self) -> "SchematronValidateDocumentsRequest":
+        self._admit_inputs(*self.documents)
+        return self
 
 
 class QueryDocumentRequest(WireModel):

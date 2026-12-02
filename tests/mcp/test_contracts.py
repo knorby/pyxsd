@@ -134,7 +134,15 @@ def test_each_budget_is_a_strict_positive_integer(field, bad):
 def test_configuration_and_wire_models_reject_unknown_or_coerced_fields(tmp_path):
     from pydantic import ValidationError
     from pyxsd.mcp.config import Limits, Settings
-    from pyxsd.mcp.contracts import CompileOptions, FileRef, Page, SchemaRef, ToolEnvelope
+    from pyxsd.mcp.contracts import (
+        CompileOptions,
+        FileRef,
+        Page,
+        SchemaRef,
+        SchematronValidateDocumentsRequest,
+        SchematronValidateRequest,
+        ToolEnvelope,
+    )
 
     settings = Settings(state_dir=tmp_path)
     assert settings.execution_backend == "disabled"
@@ -159,9 +167,44 @@ def test_configuration_and_wire_models_reject_unknown_or_coerced_fields(tmp_path
         (CompileOptions, {"facets": "off"}),
         (Page, {"limit": 0}),
         (Settings, {"state_dir": tmp_path, "execution_backend": "unsafe"}),
+        (
+            SchematronValidateRequest,
+            {
+                "workspace_id": "workspace",
+                "schema": {"path": "rules.sch"},
+                "document": {"path": "document.xml"},
+                "schema_ref": {"source": {"path": "rules.sch"}},
+            },
+        ),
+        (
+            SchematronValidateDocumentsRequest,
+            {
+                "workspace_id": "workspace",
+                "schema": {"path": "rules.sch"},
+                "documents": ({"path": "document.xml"},),
+                "unknown": True,
+            },
+        ),
     ]:
         with pytest.raises(ValidationError):
             cls.model_validate(values)
+
+
+def test_schematron_requests_use_shared_strict_wire_rules():
+    from pydantic import ValidationError
+    from pyxsd.mcp.contracts import SchematronValidateRequest
+
+    payload = {
+        "workspace_id": "workspace",
+        "schema": {"path": "rules.sch"},
+        "document": {"path": "document.xml"},
+        "parameters": {"text": "value", "count": 2, "ratio": 0.5, "flag": True},
+    }
+    request = SchematronValidateRequest.model_validate(payload)
+    assert request.parameters == payload["parameters"]
+    assert type(request.parameters["count"]) is int
+    with pytest.raises(ValidationError, match="finite_number"):
+        SchematronValidateRequest.model_validate({**payload, "parameters": {"count": float("nan")}})
 
 
 @pytest.mark.parametrize(
