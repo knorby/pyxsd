@@ -1148,6 +1148,33 @@ def test_wall_time_requires_the_main_thread(capsys: pytest.CaptureFixture[str]) 
     assert "requires the main thread" in capsys.readouterr().err
 
 
+def test_wall_time_success_restores_the_previous_timer_and_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = (0.25, 0.5)
+    calls: list[tuple[Any, ...]] = []
+
+    def record_timer(timer: int, *settings: float) -> tuple[float, float]:
+        calls.append((timer, *settings))
+        return previous_timer
+
+    monkeypatch.setattr(signal, "setitimer", record_timer)
+    sheet = _stylesheet(
+        tmp_path, '<xsl:template name="xsl:initial-template">completed</xsl:template>'
+    )
+
+    result = _run("xslt", sheet, "--wall-time", "1", cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"completed"
+    assert calls == [
+        (signal.ITIMER_REAL, 1.0),
+        (signal.ITIMER_REAL, *previous_timer),
+    ]
+    assert signal.getsignal(signal.SIGALRM) == previous_handler
+
+
 def test_wall_time_signal_is_reported_and_the_handler_is_restored(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

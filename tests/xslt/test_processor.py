@@ -156,6 +156,19 @@ def test_source_less_initial_template_and_raw_delivery() -> None:
     assert document.children[0].string_value == "1 2"
 
 
+def test_principal_check_observes_raw_sequence_before_document_delivery() -> None:
+    compiled = compile_bytes(
+        xsl('<xsl:template name="xsl:initial-template"><xsl:sequence select="1,2"/></xsl:template>')
+    )
+    observed: list[Any] = []
+
+    result = compiled.transform(delivery="document", _check_principal=observed.append)
+
+    assert observed == [(XdmAtomic.integer(1), XdmAtomic.integer(2))]
+    assert result.principal == observed[0]
+    assert result.principal_tree.children[0].string_value == "1 2"
+
+
 def test_named_initial_template_default_and_reuse() -> None:
     compiled = compile_bytes(
         xsl(
