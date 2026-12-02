@@ -6,12 +6,16 @@ from pyxsd.cli import main as xml_main
 
 
 def main(argv: list[str] | None = None) -> int | None:
-    """Run XML processing, XSLT, or the optional MCP server."""
+    """Run XML processing, XSLT, Schematron, or the optional MCP server."""
     arguments = sys.argv[1:] if argv is None else argv
     if arguments[:1] == ["xslt"]:
         from pyxsd.xslt.cli import main as xslt_main
 
         return xslt_main(arguments[1:])
+    if arguments[:1] == ["schematron"]:
+        from pyxsd.schematron.cli import main as schematron_main
+
+        return schematron_main(arguments[1:])
     if arguments[:1] == ["mcp"]:
         from pyxsd.mcp.__main__ import main as mcp_main
 
