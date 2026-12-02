@@ -421,13 +421,15 @@ async def _publish(
         inline_native_json = (
             None if native_json is None else _redacted_native_json_value(native_json)
         )
-        svrl_reference = await outputs.put_bytes(
-            svrl,
-            name=f"{name_prefix}.svrl",
-            media_type="application/xml",
-            kind="schematron-svrl",
-        )
+        with anyio.CancelScope(shield=True):
+            svrl_reference = await outputs.put_bytes(
+                svrl,
+                name=f"{name_prefix}.svrl",
+                media_type="application/xml",
+                kind="schematron-svrl",
+            )
         created.append(svrl_reference)
+        await anyio.lowlevel.checkpoint()
         report = SchematronReportProjection(
             projection=request.projection,
             svrl=_artifact(svrl_reference),
@@ -441,13 +443,15 @@ async def _publish(
         envelope = _envelope(result, provenance, artifacts)
         response_budget = outputs.limits.result_bytes if budget is None else budget
         if native_json is not None and _spill_needed(envelope, response_budget):
-            json_reference = await outputs.put_bytes(
-                native_json,
-                name=f"{name_prefix}.json",
-                media_type="application/json",
-                kind="schematron-json",
-            )
+            with anyio.CancelScope(shield=True):
+                json_reference = await outputs.put_bytes(
+                    native_json,
+                    name=f"{name_prefix}.json",
+                    media_type="application/json",
+                    kind="schematron-json",
+                )
             created.append(json_reference)
+            await anyio.lowlevel.checkpoint()
             report = report.model_copy(
                 update={
                     "native_json": _artifact(json_reference),
@@ -549,15 +553,21 @@ class _TrackedOutputs:
         metadata: dict[str, JsonValue] | None = None,
         limit: int | None = None,
     ) -> OutputRef:
-        reference = await self._outputs.put_bytes(
-            content,
-            name=name,
-            media_type=media_type,
-            kind=kind,
-            metadata=metadata,
-            limit=limit,
-        )
+        # A cancellation delivered while the store is committing the result
+        # must not hide the committed reference from rollback.  Shield only the
+        # delegate call; the outer cancellation resumes after the reference is
+        # returned and recorded.
+        with anyio.CancelScope(shield=True):
+            reference = await self._outputs.put_bytes(
+                content,
+                name=name,
+                media_type=media_type,
+                kind=kind,
+                metadata=metadata,
+                limit=limit,
+            )
         self._created.append(reference.id)
+        await anyio.lowlevel.checkpoint()
         return reference
 
 
@@ -569,9 +579,15 @@ async def _render_summary(
     assert outputs is not None
     tracked = cast(OutputStore, _TrackedOutputs(outputs, created))
     rendered = await render_result(envelope, tracked, spill=True)
-    return ToolEnvelope.model_validate_json(
+    summary = ToolEnvelope.model_validate_json(
         json.dumps(rendered["structuredContent"], ensure_ascii=False, allow_nan=False)
     )
+    # The tool adapter renders the returned envelope once more.  Verify that
+    # the exact summary (including the real result-artifact path) takes the
+    # direct no-spill path before the call is marked successful.  A failure
+    # here must remain inside this operation's rollback scope.
+    await render_result(summary, tracked, spill=False)
+    return summary
 
 
 def _batch_item_budget(service: "ExplorationService", count: int) -> int | None:

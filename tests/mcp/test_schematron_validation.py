@@ -1391,6 +1391,91 @@ def test_single_render_response_limit_rolls_back_and_audits_error(tmp_path, proj
     assert events[0]["operation"] == "schematron_validate"
 
 
+def test_single_final_summary_verification_failure_rolls_back(tmp_path, monkeypatch):
+    from pyxsd.mcp import schematron as module
+
+    original = module.render_result
+    events = []
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=4096)
+        audit = AuditLogger(metrics=events.append)
+        async with harness(tmp_path, limits=limits, audit=audit) as (
+            service,
+            inputs,
+            _pool,
+            workspace,
+            outputs,
+        ):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
+            )
+
+            async def fail_summary(envelope, outputs, *, spill=True):
+                if not spill:
+                    raise ToolError("response_limit", "Summary does not fit")
+                return await original(envelope, outputs, spill=spill)
+
+            monkeypatch.setattr(module, "render_result", fail_summary)
+            with pytest.raises(ToolError) as raised:
+                await validate(service, workspace, document="invalid.xml")
+            assert raised.value.fault.code == "response_limit"
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate"
+
+
+def test_batch_final_summary_verification_failure_rolls_back(tmp_path, monkeypatch):
+    from pyxsd.mcp import schematron as module
+
+    original = module.render_result
+    documents = ("a.xml", "b.xml", "c.xml", "d.xml")
+    events = []
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        audit = AuditLogger(metrics=events.append)
+        async with harness(tmp_path, limits=limits, audit=audit) as (
+            service,
+            inputs,
+            _pool,
+            workspace,
+            outputs,
+        ):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, **dict.fromkeys(documents, VALID_DOCUMENT)},
+            )
+
+            async def fail_summary(envelope, outputs, *, spill=True):
+                if not spill:
+                    raise ToolError("response_limit", "Summary does not fit")
+                return await original(envelope, outputs, spill=spill)
+
+            monkeypatch.setattr(module, "render_result", fail_summary)
+            with pytest.raises(ToolError) as raised:
+                await validate_batch(service, workspace, documents, projection="svrl")
+            assert raised.value.fault.code == "response_limit"
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate_documents"
+
+
 def test_single_result_store_failure_rolls_back_and_audits_error(tmp_path, monkeypatch):
     from pyxsd.mcp import schematron as module
 
@@ -1746,6 +1831,66 @@ def test_real_stdio_single_spills_once_without_duplicate_result(tmp_path):
             listed, _next = await services.outputs.list(limit=None)
             retained = [artifact.kind for artifact in listed]
             assert retained.count("result") == 1
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize(
+    ("projection", "budget"),
+    [
+        ("native-json", 3400),
+        ("svrl", 2600),
+        ("native-json", 3200),
+        ("svrl", 2400),
+    ],
+)
+def test_real_stdio_single_summary_band_is_bounded_or_clean_failure(
+    tmp_path, monkeypatch, projection, budget
+):
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    events = []
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=budget)
+        async with connected(tmp_path, limits=limits) as (client, services):
+            workspace = await create_workspace(client)
+            await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "rules.sch", "text": RULES},
+                        {"path": "invalid.xml", "text": INVALID_DOCUMENT},
+                    ],
+                },
+            )
+            keep = await services.outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            monkeypatch.setattr(
+                services.exploration.audit, "emit", lambda **event: events.append(event)
+            )
+            response = await client.call_tool(
+                "pyxsd_schematron_validate",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "document": {"path": "invalid.xml"},
+                    "projection": projection,
+                },
+            )
+            retained, _next = await services.outputs.list(limit=None)
+            if response.is_error:
+                assert structured(response)["data"]["fault"]["code"] == "response_limit"
+                assert [reference.id for reference in retained] == [keep.id]
+                assert events[0]["status"] == "error"
+            else:
+                data = structured(response)["data"]
+                assert "summary" in data
+                kinds = [reference.kind for reference in retained]
+                assert kinds.count("result") == 1
+                assert events[0]["status"] == "ok"
 
     anyio.run(scenario)
 
@@ -2358,6 +2503,112 @@ def test_cancellation_after_svrl_publication_rolls_back(tmp_path, monkeypatch):
             assert scope.cancelled_caught is True
             references, _next = await outputs.list()
             assert references == []
+
+    anyio.run(scenario)
+
+
+def test_single_cancellation_during_result_put_rolls_back(tmp_path, monkeypatch):
+    committed = anyio.Event()
+    release = anyio.Event()
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=4096)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
+            )
+            original = outputs.put_bytes
+
+            async def slow_result(content, *, name, media_type, kind, metadata=None, limit=None):
+                reference = await original(
+                    content,
+                    name=name,
+                    media_type=media_type,
+                    kind=kind,
+                    metadata=metadata,
+                    limit=limit,
+                )
+                if name == "result.json":
+                    committed.set()
+                    await release.wait()
+                return reference
+
+            monkeypatch.setattr(outputs, "put_bytes", slow_result)
+
+            scope = anyio.CancelScope()
+
+            async def run_validation():
+                with scope:
+                    await validate(service, workspace, document="invalid.xml")
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(run_validation)
+                await committed.wait()
+                scope.cancel()
+                release.set()
+
+            assert scope.cancelled_caught is True
+            retained, _next = await outputs.list(limit=None)
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("projection", ["native-json", "svrl"])
+def test_single_cancellation_during_report_put_rolls_back(tmp_path, monkeypatch, projection):
+    committed = anyio.Event()
+    release = anyio.Event()
+
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "invalid.xml": INVALID_DOCUMENT},
+            )
+            original = outputs.put_bytes
+
+            async def slow_report(content, *, name, media_type, kind, metadata=None, limit=None):
+                reference = await original(
+                    content,
+                    name=name,
+                    media_type=media_type,
+                    kind=kind,
+                    metadata=metadata,
+                    limit=limit,
+                )
+                if name == "report.svrl":
+                    committed.set()
+                    await release.wait()
+                return reference
+
+            monkeypatch.setattr(outputs, "put_bytes", slow_report)
+
+            scope = anyio.CancelScope()
+
+            async def run_validation():
+                with scope:
+                    await validate(
+                        service, workspace, document="invalid.xml", projection=projection
+                    )
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(run_validation)
+                await committed.wait()
+                scope.cancel()
+                release.set()
+
+            assert scope.cancelled_caught is True
+            retained, _next = await outputs.list(limit=None)
+            assert [reference.id for reference in retained] == [keep.id]
 
     anyio.run(scenario)
 
