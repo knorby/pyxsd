@@ -157,8 +157,10 @@ expanded name across `--param` and `--static-param`, exits `2`.
 `--source-schema` validates the exact admitted source tree; invalid source
 prevents execution and exits `1`. `--target-schema` validates the principal
 document after transformation and before output; invalid target writes no CLI
-output and exits `1`. A target that is not a document tree exits `3`. A schema
-that fails to compile exits `3`.
+output and exits `1`. Document delivery can still fail to produce a tree, for
+example for an array, map, function item, or bare atomic sequence with no
+document element; that exits `3`. An atomic value inside a result element
+validates normally. A schema that fails to compile exits `3`.
 
 The command uses native output and resource policies. `--allow-network` selects
 bounded HTTPS; `--result-dir` governs secondary destinations; and

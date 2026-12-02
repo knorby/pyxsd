@@ -664,20 +664,24 @@ schema; XSLT does not.
 invalid source is an `invalid_source` fault and the transform does not run. An
 invalid target is a successful request with `valid=false`; the candidate and
 target report remain available for inspection. A target-schema request requires
-a document result, so a non-document result is an `xslt_validation_error` fault
-with a result-shape code, not a target verdict. A serialized candidate that is
-not inspectable XML reports `well_formed=false` and no structural comparison.
+a document result: an array, map, function item, or bare atomic sequence with no
+document element is an `xslt_validation_error` fault with a result-shape code,
+not a target verdict. An atomic value inside a document element validates
+normally. A non-XML serialization method reports `well_formed=null` with no
+structural comparison; only a malformed XML candidate reports `well_formed=false`.
 
 The reply retains exact artifacts:
 
-- `candidate` holds the principal result bytes and effective serialization.
+- `candidate` is an `ArtifactRef` for the principal result bytes.
 - `report` holds the source and target validation reports as JSON.
 - `diff` is a byte diff when a document was supplied.
 - `structural_diff` is an element-level comparison when both sides are XML.
 - `xslt.secondary` lists each secondary URI with its own artifact and
   serialization, sorted by URI.
-- `xslt.principal_uri`, `initial_template`, `initial_mode`, `messages`, and
-  warnings describe the invocation.
+- `xslt.serialization` holds the principal serialization.
+- `xslt.principal_uri`, `initial_template`, `initial_mode`, and `messages`
+  describe the invocation. Transformation warnings are not exposed by the XSLT
+  preview reply.
 
 `XsltTransformSpec.resources` is the declared closure for includes, imports,
 package modules, and runtime document reads. The worker resolves only declared
@@ -685,19 +689,21 @@ capture entries and denies every other read, including remote resources. There
 is no host or network fallback. Declaring an include is part of preparing the
 request.
 
-The worker returns native serialized results and bounded sidecars. The output
-budget applies to encoded principal and secondary bytes. Validation report issue
-lists can be shortened to fit the reply; `suppressed_count` and
-`diagnostics_complete` mark that truncation, while structural changes can be
-marked `truncated`. A reply that cannot fit its sidecar budget faults with
-`ipc_limit` rather than being silently dropped. Messages are redacted and
-bounded before they cross the worker boundary.
+The worker validates the captured source and target, then returns native
+serialized results with bounded reports and sidecars. The output budget applies
+to encoded principal and secondary bytes. Validation report issue lists can be
+shortened to fit the reply; `suppressed_count` and `diagnostics_complete` mark
+that truncation, while structural changes can be marked `truncated`. A reply
+that cannot fit its sidecar budget faults with `ipc_limit` rather than being
+silently dropped. Messages are redacted and bounded before they cross the worker
+boundary.
 
 If artifact packaging fails after a successful worker reply, the coordinator
 performs a rollback: it deletes the candidate, report, diff, structural diff,
-and secondary artifacts it created for that request. It does not delete
-artifacts from earlier requests or any source input. Retained artifacts from a
-successful call remain until `pyxsd_delete_artifact` removes them.
+and secondary artifacts it created for that request. It retains artifacts
+without revalidating the result. The rollback does not delete artifacts from
+earlier requests or any source input. Retained artifacts from a successful call
+remain until `pyxsd_delete_artifact` removes them.
 
 The audit event records `cache=bypass` and an audit-facing `cache_key` derived
 from the request, limits, and workspace. **No result cache is implemented**:

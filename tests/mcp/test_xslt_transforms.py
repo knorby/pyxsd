@@ -920,6 +920,23 @@ def test_xslt_transform_deadline_is_bounded(preview):
     assert result["fault"]["code"] == "deadline_exceeded"
 
 
+def test_bare_atomic_target_is_a_shape_fault(preview):
+    err, result = preview(
+        {
+            "main.xsl": sheet(
+                '<xsl:template name="start"><xsl:sequence select="17"/></xsl:template>'
+            ),
+            "schema.xsd": XSD,
+        },
+        recipe={"initial_template": "start"},
+        target_schema={"source": {"path": "schema.xsd"}},
+    )
+
+    assert err, result
+    assert result["fault"]["code"] == "xslt_validation_error"
+    assert result["fault"]["details"] == {"phase": "validation", "code": "result_shape"}
+
+
 def test_typed_xslt_faults_publish_no_artifacts(tmp_path):
     cases = [
         (

@@ -168,9 +168,11 @@ to compile exits `3`.
 `--target-schema` validates the principal result as an XML document after the
 transformation and before any CLI output is published. An invalid target writes
 no CLI output, including no principal stdout and no secondary file, and exits
-`1`. A target that is not a document tree (for example a bare atomic sequence or
-an array) is a result-shape failure and exits `3`. Target validation does not
-apply to secondary results.
+`1`. Document delivery can still fail to produce a tree, for example for an
+array, map, function item, or bare atomic sequence with no document element;
+that is a result-shape failure and exits `3`. An atomic value inside a result
+element is ordinary document content and validates normally. Target validation
+does not apply to secondary results.
 
 `--source-schema-format` and `--target-schema-format` select `xsd` (default) or
 `relax-ng` for the corresponding schema. The filename extension never selects
@@ -231,21 +233,25 @@ an omitted target to the source schema. When `document` is omitted,
 An invalid source is a typed `invalid_source` fault and the transform does not
 run. An invalid target is a successful request with `valid=false`: the retained
 candidate and its target report remain available for inspection. A target
-schema request requires a document result; a non-document result is an
-`xslt_validation_error` fault, not a target verdict. A serialized candidate that
-is not inspectable XML reports `well_formed=false` instead of pretending to have
-a structural diff.
+schema request requires a document result. An array, map, function item, or bare
+atomic sequence with no document element is an `xslt_validation_error` fault,
+not a target verdict; an atomic value inside a document element validates
+normally. A non-XML serialization method reports `well_formed=null` with
+`structural_diff.available=false`. Only a malformed XML candidate reports
+`well_formed=false`, and it has no structural comparison.
 
 The reply retains exact bytes and references:
 
-- `candidate` is the principal result serialized under its effective method;
+- `candidate` is an `ArtifactRef` for the principal result bytes;
 - `report` is a JSON sidecar with source and target validation reports;
 - `diff` is a byte diff when an input document exists;
 - `structural_diff` is the element comparison when both sides are inspectable;
-- `xslt.secondary` lists each secondary URI with its own artifact and effective
+- `xslt.secondary` lists each secondary URI with its own artifact and
   serialization, sorted by URI;
-- `xslt.principal_uri`, `initial_template`, `initial_mode`, messages, and
-  warnings describe the invocation without replacing the artifacts.
+- `xslt.serialization` holds the principal serialization;
+- `xslt.principal_uri`, `initial_template`, `initial_mode`, and messages describe
+  the invocation without replacing the artifacts. Transformation warnings are
+  not exposed by the XSLT preview reply.
 
 `XsltTransformSpec.resources` is the declared closure for `xsl:include`,
 `xsl:import`, package modules, and runtime document reads. The worker denies any
@@ -255,15 +261,16 @@ the request, not an optimization. `pyxsd_capabilities` reports
 `execution_role: "clean"`, `python_extensions: false`, and the experimental XSLT
 profiles.
 
-The worker returns the native serialized results first; the coordinator then
-reports and validates them. Validation report issue lists can be shortened to
-fit the reply (`suppressed_count` and `diagnostics_complete` mark that
-truncation), and structural changes can be marked `truncated`. A reply that
-cannot fit its sidecar budget faults rather than being silently dropped. If
-artifact packaging fails after a successful worker reply, the coordinator
-deletes the candidate, report, diff, structural diff, and secondary artifacts it
-created for that request. That rollback does not delete artifacts from earlier
-requests or any source input.
+The worker validates the captured source and target and returns native
+serialized results with bounded reports and sidecars. Validation report issue
+lists can be shortened to fit the reply (`suppressed_count` and
+`diagnostics_complete` mark that truncation), and structural changes can be
+marked `truncated`. A reply that cannot fit its sidecar budget faults rather
+than being silently dropped. The coordinator retains artifacts and performs a
+rollback when packaging fails after a successful worker reply: it deletes the
+candidate, report, diff, structural diff, and secondary artifacts it created for
+that request. It does not revalidate the result. That rollback does not delete
+artifacts from earlier requests or any source input.
 
 The audit event records `cache=bypass` and an audit-facing `cache_key` computed
 from the request, limits, and workspace. **No result cache is implemented**:
@@ -291,12 +298,15 @@ from pyxsd.xslt import XsltProcessor
 source_schema = Schema.compile("orders.xsd")
 target_schema = Schema.compile("summary.xsd")
 
-source = source_schema.parse("orders.xml")
+source = source_schema.parse("orders.xml", capture_xdm=True)
 source.require_valid()
 
 sheet = XsltProcessor().compile("summary.xsl")
-result = sheet.transform(global_context_item=source.to_xdm(), delivery="document")
+result = sheet.transform(source, delivery="document")
 summary = result.to_document(target_schema)
+
+assert summary.is_valid
+assert summary.to_string().strip() == "<summary>2</summary>"
 ```
 
 For {doc}`relax-ng`, compile a `RelaxNGSchema` and use the same result API. A RELAX NG

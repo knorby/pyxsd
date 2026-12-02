@@ -2012,6 +2012,55 @@ def test_source_validation_does_not_change_json_output_bytes(tmp_path: Path) -> 
     assert baseline.stderr == validated.stderr == b""
 
 
+def test_atomic_result_content_has_valid_and_invalid_target_exits(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><out><xsl:value-of select="17"/></out></xsl:template>',
+        output='method="xml" omit-xml-declaration="yes"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+    valid_target = _schema_path(
+        tmp_path,
+        "valid-target.xsd",
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="out" type="xs:integer"/></xs:schema>',
+    )
+    invalid_target = _schema_path(tmp_path, "invalid-target.xsd", _TARGET_XSD)
+
+    valid = _run("xslt", stylesheet, source, "--target-schema", valid_target, cwd=tmp_path)
+    assert valid.returncode == 0, valid.stderr
+    assert valid.stdout == b"<out>17</out>"
+    assert valid.stderr == b""
+
+    invalid = _run("xslt", stylesheet, source, "--target-schema", invalid_target, cwd=tmp_path)
+    assert invalid.returncode == 1, invalid.stderr
+    assert invalid.stdout == b""
+    assert b"target document is not valid against the target schema" in invalid.stderr
+    assert b"Traceback" not in invalid.stderr
+
+
+def test_bare_atomic_target_without_document_element_is_a_shape_failure(tmp_path: Path) -> None:
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:template match="/"><xsl:sequence select="17"/></xsl:template>',
+        output='method="xml"',
+    )
+    source = tmp_path / "input.xml"
+    source.write_bytes(b"<doc/>")
+    target = _schema_path(
+        tmp_path,
+        "target.xsd",
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="out" type="xs:integer"/></xs:schema>',
+    )
+
+    result = _run("xslt", stylesheet, source, "--target-schema", target, cwd=tmp_path)
+
+    _assert_error(result, 3, b"no document element")
+    assert b"Traceback" not in result.stderr
+
+
 def test_json_result_with_a_target_schema_is_a_shape_failure(tmp_path: Path) -> None:
     stylesheet = _stylesheet(
         tmp_path,

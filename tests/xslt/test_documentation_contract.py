@@ -4,12 +4,14 @@ import io
 import re
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from tests.xslt.capabilities import CAPABILITIES, validate_capabilities
 from tests.xslt.catalog import load_catalog
 from tests.xslt.support import stylesheet
 
+from pyxsd.exceptions import ValidationError
 from pyxsd.schemaless import JsonDocument, SchemalessDocument, TypePolicy, from_json
 from pyxsd.xslt import ResultShapeError, XsltProcessor
 
@@ -25,6 +27,11 @@ def _doc(name: str) -> str:
 
 def _flat(text: str) -> str:
     return " ".join(text.split())
+
+
+def _python_block_after(text: str, marker: str) -> str:
+    section = text.split(marker, 1)[1]
+    return section.split("```python\n", 1)[1].split("```", 1)[0]
 
 
 def test_one_invocation_returns_xml_and_native_json_without_writing(tmp_path: Path) -> None:
@@ -267,3 +274,77 @@ def test_broad_capability_pages_reconcile_xslt_without_overclaiming() -> None:
     assert "{doc}`xslt`" in relaxng
     assert "XsltTransformSpec.resources" in security
     assert "declared closure" in security
+
+
+def test_documented_xsd_source_and_target_example_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "orders.xsd").write_text(
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="orders"><xs:complexType><xs:sequence>'
+        '<xs:element name="order" type="xs:integer" maxOccurs="unbounded"/>'
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>",
+        encoding="utf-8",
+    )
+    (tmp_path / "summary.xsd").write_text(
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="summary" type="xs:integer"/></xs:schema>',
+        encoding="utf-8",
+    )
+    (tmp_path / "orders.xml").write_text(
+        "<orders><order>1</order><order>2</order></orders>", encoding="utf-8"
+    )
+    (tmp_path / "summary.xsl").write_text(
+        '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="3.0">'
+        '<xsl:output method="xml" omit-xml-declaration="yes"/>'
+        '<xsl:template match="/"><summary>'
+        '<xsl:value-of select="count(/orders/order)"/></summary></xsl:template>'
+        "</xsl:stylesheet>",
+        encoding="utf-8",
+    )
+    (tmp_path / "invalid.xml").write_text(
+        "<orders><order>not-an-integer</order></orders>", encoding="utf-8"
+    )
+    (tmp_path / "wrong.xsl").write_text(
+        '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="3.0">'
+        '<xsl:output method="xml" omit-xml-declaration="yes"/>'
+        '<xsl:template match="/"><wrong/></xsl:template></xsl:stylesheet>',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    namespace: dict[str, object] = {}
+
+    snippet = _python_block_after(GUIDE.read_text(encoding="utf-8"), "For XSD:")
+    exec(compile(snippet, "docs/xslt.md[xsd-validation]", "exec"), namespace)
+
+    summary = cast(Any, namespace["summary"])
+    assert summary.is_valid
+    assert summary.to_string().strip() == "<summary>2</summary>"
+
+    source_schema = cast(Any, namespace["source_schema"])
+    invalid_source = source_schema.parse("invalid.xml", capture_xdm=True)
+    with pytest.raises(ValidationError):
+        invalid_source.require_valid()
+
+    sheet = cast(Any, namespace["XsltProcessor"])().compile("wrong.xsl")
+    result = sheet.transform(namespace["source"], delivery="document")
+    with pytest.raises(ValidationError):
+        result.to_document(namespace["target_schema"])
+
+
+def test_xslt_reply_contract_names_only_existing_fields() -> None:
+    guide = _flat(GUIDE.read_text(encoding="utf-8"))
+    mcp = _flat(_doc("mcp.md"))
+    cli = _flat(_doc("cli.md"))
+
+    assert "bare atomic sequence with no document element" in cli
+    assert "atomic value inside a result element" in cli
+    for text in (guide, mcp):
+        assert "`candidate` is an `ArtifactRef`" in text
+        assert "`xslt.serialization`" in text
+        assert "Transformation warnings are not exposed by the XSLT preview reply." in text
+        assert "well_formed=null" in text
+        assert "well_formed=false" in text
+        assert "atomic value inside a" in text
+    assert "It does not revalidate the result." in guide
+    assert "retains artifacts without revalidating the result" in mcp
