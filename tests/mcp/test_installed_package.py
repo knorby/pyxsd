@@ -206,28 +206,26 @@ def test_documented_stdio_workflow_runs_against_the_installed_entry_point(tmp_pa
         if launch == "registry":
             if shutil.which("uvx") is None:
                 pytest.skip("uvx is not installed")
-            manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
-            (package,) = manifest["packages"]
             wheel = _installed_wheel(tmp_path)
-            directory = wheel.parent
             _assert_wheel_resources(wheel)
-            # Same argv as VS Code's McpServerManifestParser. A local index
-            # supplies the not-yet-published wheel without overriding extras
-            # or uvx's command-name and version parsing.
-            arguments = []
-            for argument in package["runtimeArguments"]:
-                arguments.extend([argument["name"], argument["value"]])
-            arguments.append(f"{package['identifier']}@{package['version']}")
-            arguments.extend(argument["value"] for argument in package["packageArguments"])
+            # Run the built wheel through uvx, with --refresh so a rebuilt
+            # wheel at the same version cannot be served from uv's cache. The
+            # `pyxsd mcp` command matches the registry package's positional
+            # entry point without letting an already-published package shadow
+            # the local artifact.
             parameters = StdioServerParameters(
                 command=shutil.which("uvx"),
                 args=[
-                    *arguments,
+                    "--refresh",
+                    "--from",
+                    f"{wheel}[mcp]",
+                    "pyxsd",
+                    "mcp",
                     "--no-persist",
                     "--execution-backend",
                     "trusted-local",
                 ],
-                env={"UV_FIND_LINKS": str(directory), "UV_ISOLATED": "1"},
+                env={"UV_ISOLATED": "1"},
                 cwd=tmp_path,
             )
         async with (
@@ -309,49 +307,31 @@ def test_documented_stdio_workflow_runs_against_the_installed_entry_point(tmp_pa
     anyio.run(scenario)
 
 
-_DISABLED_SERVER = """
-from pathlib import Path
-
-from pyxsd.mcp.config import Settings
-from pyxsd.mcp.server import run
-
-run(
-    Settings(
-        project_root=Path.cwd(),
-        persist=False,
-        execution_backend="disabled",
-        enabled_groups={"exploration", "workspaces", "execution"},
-    )
-)
-"""
-
-
 @pytest.mark.parametrize("launch", ["module", "registry"])
 def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, launch):
     async def scenario():
         if launch == "registry":
             if shutil.which("uvx") is None:
                 pytest.skip("uvx is not installed")
-            manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
-            (package,) = manifest["packages"]
             wheel = _installed_wheel(tmp_path)
             _assert_wheel_resources(wheel)
             parameters = StdioServerParameters(
                 command=shutil.which("uvx"),
                 args=[
+                    "--refresh",
                     "--from",
-                    f"{package['identifier']}[mcp]=={package['version']}",
-                    "python",
-                    "-c",
-                    _DISABLED_SERVER,
+                    f"{wheel}[mcp]",
+                    "pyxsd",
+                    "mcp",
+                    "--no-persist",
                 ],
-                env={"UV_FIND_LINKS": str(wheel.parent), "UV_ISOLATED": "1"},
+                env={"UV_ISOLATED": "1"},
                 cwd=tmp_path,
             )
         else:
             parameters = StdioServerParameters(
                 command=sys.executable,
-                args=["-c", _DISABLED_SERVER],
+                args=["-m", "pyxsd.mcp", "--no-persist"],
                 cwd=tmp_path,
             )
         async with (
@@ -361,6 +341,8 @@ def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, 
             with anyio.fail_after(60):
                 initialized = await client.initialize()
                 assert initialized.capabilities.tools is not None
+                names = {tool.name for tool in (await client.list_tools()).tools}
+                assert "pyxsd_preview_transform" in names
                 created = await client.call_tool(
                     "pyxsd_manage_workspace",
                     {"action": "create"},

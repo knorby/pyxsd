@@ -1,5 +1,6 @@
 """Real SDK clients initialize and use the subprocess stdio server."""
 
+import base64
 import sys
 from pathlib import Path
 
@@ -138,7 +139,7 @@ def test_main_rejects_removed_http_options(tmp_path):
     assert not (tmp_path / "state").exists()
 
 
-def test_cli_execution_requires_explicit_stdio_opt_in(tmp_path, monkeypatch):
+def test_cli_execution_group_is_always_registered(tmp_path, monkeypatch):
     from pyxsd.mcp import server
     from pyxsd.mcp.__main__ import main
 
@@ -146,16 +147,92 @@ def test_cli_execution_requires_explicit_stdio_opt_in(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "run", settings.append)
     assert main(["--state-dir", str(tmp_path)]) == 0
     assert settings[-1].execution_backend == "disabled"
-    assert "execution" not in settings[-1].enabled_groups
+    assert settings[-1].enabled_groups == {"exploration", "workspaces", "execution"}
     assert main(["--state-dir", str(tmp_path), "--execution-backend", "trusted-local"]) == 0
     assert settings[-1].execution_backend == "trusted-local"
-    assert "execution" in settings[-1].enabled_groups
+    assert settings[-1].enabled_groups == {"exploration", "workspaces", "execution"}
     monkeypatch.setenv("PYXSD_MCP_EXECUTION_BACKEND", "trusted-local")
     assert main(["--state-dir", str(tmp_path)]) == 0
     assert settings[-1].execution_backend == "trusted-local"
     assert main(["--state-dir", str(tmp_path), "--execution-backend", "disabled"]) == 0
     assert settings[-1].execution_backend == "disabled"
-    assert "execution" not in settings[-1].enabled_groups
+    assert settings[-1].enabled_groups == {"exploration", "workspaces", "execution"}
+
+
+def test_cli_disabled_backend_runs_clean_xslt_and_refuses_python(tmp_path):
+    async def scenario():
+        parameters = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "pyxsd.mcp", "--no-persist"],
+            cwd=tmp_path,
+        )
+        async with (
+            stdio_client(parameters) as streams,
+            ClientSession(*streams) as client,
+        ):
+            await client.initialize()
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            assert "pyxsd_preview_transform" in names
+            workspace = await create_workspace(client)
+            await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {
+                            "path": "order.xsd",
+                            "text": (
+                                '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+                                '<xs:element name="order" type="xs:int"/></xs:schema>'
+                            ),
+                        },
+                        {"path": "order.xml", "text": "<order>42</order>"},
+                        {
+                            "path": "main.xsl",
+                            "text": (
+                                '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" '
+                                'version="3.0"><xsl:template name="start">'
+                                "<out>clean</out></xsl:template></xsl:stylesheet>"
+                            ),
+                        },
+                    ],
+                },
+            )
+            preview = await client.call_tool(
+                "pyxsd_preview_transform",
+                {
+                    "workspace_id": workspace,
+                    "transform": {
+                        "kind": "xslt",
+                        "stylesheet": {"path": "main.xsl"},
+                        "initial_template": "start",
+                        "method": "text",
+                    },
+                },
+            )
+            assert preview.is_error is False, preview
+            record = preview.structured_content["data"]
+            artifact = await client.call_tool(
+                "pyxsd_read_artifact", {"artifact_id": record["candidate"]["id"]}
+            )
+            assert base64.b64decode(artifact.structured_content["data"]["data"]) == b"clean"
+            refused = await client.call_tool(
+                "pyxsd_preview_transform",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "order.xml"},
+                    "source_schema": {"source": {"path": "order.xsd"}},
+                    "transform": {
+                        "kind": "python",
+                        "source": ("def transform(document, context):\n    return None\n"),
+                    },
+                },
+            )
+            assert refused.is_error is True
+            assert refused.structured_content["data"]["fault"]["code"] == "execution_unavailable"
+        assert not (tmp_path / ".pyxsd").exists()
+
+    anyio.run(scenario)
 
 
 def test_execution_backend_environment_precedence():

@@ -172,11 +172,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         source_root=arguments.source_root,
         execution_backend=execution_backend,
         limits=resource_limits,
-        enabled_groups=(
-            {"exploration", "workspaces", "execution"}
-            if execution_backend != "disabled"
-            else {"exploration", "workspaces"}
-        ),
+        # Clean XSLT previews do not require the trusted Python backend. Keep
+        # the execution group registered in both modes; Python/pipeline still
+        # fail with execution_unavailable when the backend is disabled.
+        enabled_groups={"exploration", "workspaces", "execution"},
     )
     try:
         run(settings)
