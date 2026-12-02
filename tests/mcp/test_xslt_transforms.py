@@ -183,6 +183,59 @@ def test_undeclared_workspace_host_and_network_reads_are_denied(preview, body):
     assert "example.invalid" not in str(result)
 
 
+def test_schema_location_denies_host_paths_regardless_of_existence(tmp_path):
+    host = tmp_path / "private.xsd"
+    stylesheet = sheet(f'<xsl:import-schema schema-location="{host.as_uri()}"/>{MATCH}')
+
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"workspaces", "execution"}) as (
+            client,
+            services,
+        ):
+            workspace = await create_workspace(client)
+            put = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "main.xsl", "text": stylesheet},
+                        {"path": "in.xml", "text": "<root>17</root>"},
+                    ],
+                },
+            )
+            assert not put.is_error
+
+            missing_result = await invoke(client, workspace, document={"path": "in.xml"})
+            host.write_text(XSD, encoding="utf-8")
+            existing_result = await invoke(client, workspace, document={"path": "in.xml"})
+            assert existing_result == missing_result
+            err, data = existing_result
+            assert err, data
+            assert data["fault"]["code"] == "resource_denied"
+            assert host.name not in str(data)
+            assert await services.outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
+def test_declared_schema_location_is_available_to_clean_worker(preview):
+    err, result = preview(
+        {
+            "main.xsl": sheet(
+                '<xsl:import-schema schema-location="types.xsd"/>'
+                '<xsl:template match="/"><xsl:copy-of select="root" validation="strict"/>'
+                "</xsl:template>"
+            ),
+            "types.xsd": XSD,
+            "in.xml": "<root>17</root>",
+        },
+        document={"path": "in.xml"},
+        recipe={"resources": [{"path": "types.xsd"}]},
+    )
+    assert not err, result
+    assert b"<root>17</root>" in candidate_bytes(result)
+
+
 def test_duplicate_resources_fail_on_wire(preview):
     err, result = preview(
         {"main.xsl": sheet(MATCH)},

@@ -12,6 +12,7 @@ behavior plus the compiled stylesheet's public ``schema_pool``.
 from __future__ import annotations
 
 import io
+import os
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -351,10 +352,14 @@ class _ReadOnlyPolicy:
         return ResourceData(source, content)
 
 
-def test_import_schema_honors_an_explicit_resource_policy() -> None:
+@pytest.mark.parametrize("local", [False, True], ids=["uri", "virtual-local-file"])
+def test_import_schema_honors_an_explicit_resource_policy(tmp_path: Path, local: bool) -> None:
+    virtual = tmp_path.resolve() / "virtual.xsd"
+    location = virtual.as_uri() if local else "urn:example:invoice.xsd"
+    target = str(virtual) if local else location
     policy = _ReadOnlyPolicy(
         {
-            "urn:example:invoice.xsd": (
+            target: (
                 f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{INVOICE}" '
                 f'xmlns:inv="{INVOICE}">{AMOUNT_TYPE}</xs:schema>'
             ).encode()
@@ -363,7 +368,7 @@ def test_import_schema_honors_an_explicit_resource_policy() -> None:
     compiled = _compile(
         _stylesheet(
             f'<xsl:import-schema namespace="{INVOICE}" '
-            'schema-location="urn:example:invoice.xsd"/>'
+            f'schema-location="{location}"/>'
             '<xsl:template name="main"><xsl:sequence select="inv:Amount(\'4\')"/></xsl:template>'
         ),
         resource_policy=policy,
@@ -372,7 +377,36 @@ def test_import_schema_honors_an_explicit_resource_policy() -> None:
     result = compiled.transform(initial_template="main")
 
     assert result.principal[0].type_name == f"{{{INVOICE}}}Amount"
-    assert ("urn:example:invoice.xsd", None, "schema") in policy.reads
+    assert (target, None, "schema") in policy.reads
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["existing", "missing"])
+@pytest.mark.parametrize("as_uri", [True, False], ids=["file-uri", "path"])
+def test_explicit_policy_denies_local_import_without_probing_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exists: bool, as_uri: bool
+) -> None:
+    target = tmp_path.resolve() / "private.xsd"
+    if exists:
+        target.write_text("<private/>", encoding="utf-8")
+    policy = _ReadOnlyPolicy({})
+    location = target.as_uri() if as_uri else target.as_posix()
+    body = f'<xsl:import-schema schema-location="{location}"/>'
+
+    def forbid_probe(probe):
+        def checked(path, *args, **kwargs):
+            assert path not in (str(target), target), f"Probed host via {probe.__name__}"
+            return probe(path, *args, **kwargs)
+
+        return checked
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "exists", forbid_probe(os.path.exists))
+        patch.setattr(os, "stat", forbid_probe(os.stat))
+        patch.setattr(os, "lstat", forbid_probe(os.lstat))
+        assert _error_code(lambda: _compile(_stylesheet(body), resource_policy=policy)) == (
+            "XTSE1650"
+        )
+    assert (str(target), None, "schema") in policy.reads
 
 
 def test_schema_pool_exposes_global_elements_and_attributes() -> None:

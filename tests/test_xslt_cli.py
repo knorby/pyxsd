@@ -96,6 +96,26 @@ def test_file_input_writes_only_principal_bytes_to_stdout(tmp_path: Path) -> Non
     assert result.stderr == b"progress\n"
 
 
+def test_import_schema_loads_a_declared_local_schema(tmp_path: Path) -> None:
+    (tmp_path / "types.xsd").write_text(
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:types">'
+        '<xs:simpleType name="Amount"><xs:restriction base="xs:decimal"/></xs:simpleType>'
+        "</xs:schema>",
+        encoding="utf-8",
+    )
+    stylesheet = _stylesheet(
+        tmp_path,
+        '<xsl:import-schema namespace="urn:types" schema-location="types.xsd"/>'
+        '<xsl:template name="start"><xsl:sequence select="t:Amount(\'3.25\')"/></xsl:template>',
+        attrs=' xmlns:t="urn:types"',
+    )
+
+    result = _run("xslt", stylesheet, "--initial-template", "start", cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"3.25"
+
+
 def test_stylesheet_warning_goes_to_stderr(tmp_path: Path) -> None:
     stylesheet = _stylesheet(tmp_path, '<xsl:mode warning-on-no-match="yes"/>')
     source = tmp_path / "input.xml"
