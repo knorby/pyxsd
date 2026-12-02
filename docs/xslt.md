@@ -44,24 +44,27 @@ supported check. See [Conformance methodology](#conformance-methodology).
 
 `XsltProcessor` is immutable. `compile()` completes the stylesheet or package
 closure and every executable expression before it returns a
-`CompiledStylesheet`. A static failure raises `XsltStaticError`; no partial
+`CompiledStylesheet`. A static failure raises
+{py:class}`~pyxsd.xslt.errors.XsltStaticError`; no partial
 artifact is returned. The processor can compile once and run many independent
 transformations from the same compiled sheet.
 
+[example: xslt-schemaless]: #
 ```python
 from io import BytesIO
 
 from pyxsd.xslt import XsltProcessor
 
 STYLESHEET = b"""<xsl:stylesheet version="3.0"
-    xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+    xmlns:o="urn:orders" exclude-result-prefixes="o">
   <xsl:output method="xml" omit-xml-declaration="yes"/>
   <xsl:template match="/">
-    <summary><xsl:value-of select="count(/orders/order)"/></summary>
+    <summary><xsl:value-of select="count(/o:orders/o:order)"/></summary>
   </xsl:template>
 </xsl:stylesheet>"""
 
-SOURCE = b"<orders><order/><order/></orders>"
+SOURCE = b'<orders xmlns="urn:orders"><order/><order/></orders>'
 
 sheet = XsltProcessor().compile(BytesIO(STYLESHEET))
 result = sheet.transform(BytesIO(SOURCE), delivery="document")
@@ -84,15 +87,15 @@ attributes for that invocation.
 compiled sheet for `Document.transform()`. It runs document delivery over the
 document's XDM tree and validates the principal result against the supplied
 compiled XSD or RELAX NG schema. Pass `None` for a schemaless result document.
-Secondary results and messages are ancillary output; the adapter requires the
-`on_result` callback so the complete transformation result remains available.
+Leave `on_result=None` if the stylesheet produces no secondary results or
+messages. If it produces either, supply `on_result` to receive the complete
+transformation result.
 
 The complete signatures and defaults are in {doc}`api`.
 
 ## Command line
 
-The CLI has a dedicated `xslt` grammar. It is a subcommand, not a
-`--schema-language` value for the XSD-oriented command:
+The dedicated `pyxsd xslt` command has this syntax (`INPUT` is optional):
 
 ```text
 pyxsd xslt [options] STYLESHEET [INPUT]
@@ -104,13 +107,28 @@ stdin; without `-`, an INPUT path is read as XML. `--initial-mode` and
 `--source-schema` require INPUT because they need a source document or a source
 to validate.
 
+(xslt-workflow-files)=
+For the file-based examples, use
+{download}`orders.xml <../tests/fixtures/xslt/docs/orders.xml>` and
+{download}`summary.xsl <../tests/fixtures/xslt/docs/summary.xsl>`.
+For schema validation, also download
+{download}`orders.xsd <../tests/fixtures/xslt/docs/orders.xsd>` and
+{download}`summary.xsd <../tests/fixtures/xslt/docs/summary.xsd>`, or
+{download}`orders.rng <../tests/fixtures/xslt/docs/orders.rng>` and
+{download}`summary.rng <../tests/fixtures/xslt/docs/summary.rng>`.
+For `report.xsl` invocations, download
+{download}`report.xsl <../tests/fixtures/xslt/docs/report.xsl>` and
+save {download}`common.xsl <../tests/fixtures/xslt/docs/shared/common.xsl>`
+as `shared/common.xsl`.
+
+[example: xslt-cli-validation]: #
 ```bash
 pyxsd xslt summary.xsl orders.xml -o summary.xml
 pyxsd xslt summary.xsl - < orders.xml
 pyxsd xslt report.xsl orders.xml --initial-template main --param mode=full
-pyxsd xslt report.xsl orders.xml --source-schema orders.xsd \
+pyxsd xslt summary.xsl orders.xml --source-schema orders.xsd \
   --target-schema summary.xsd
-pyxsd xslt report.xsl orders.xml --source-schema orders.rng \
+pyxsd xslt summary.xsl orders.xml --source-schema orders.rng \
   --source-schema-format relax-ng --target-schema summary.rng \
   --target-schema-format relax-ng
 ```
@@ -168,11 +186,11 @@ to compile exits `3`.
 `--target-schema` validates the principal result as an XML document after the
 transformation and before any CLI output is published. An invalid target writes
 no CLI output, including no principal stdout and no secondary file, and exits
-`1`. Document delivery can still fail to produce a tree, for example for an
-array, map, function item, or bare atomic sequence with no document element;
-that is a result-shape failure and exits `3`. An atomic value inside a result
-element is ordinary document content and validates normally. Target validation
-does not apply to secondary results.
+`1`. A bare atomic value normalizes to a text-only document with no document
+element, so target binding fails with `result_shape` and exits `3`. Arrays,
+maps, and function items also fail the document-shape check. An atomic value
+inside a result element validates normally (`0` or `1`). Target validation does
+not apply to secondary results.
 
 `--source-schema-format` and `--target-schema-format` select `xsd` (default) or
 `relax-ng` for the corresponding schema. The filename extension never selects
@@ -200,6 +218,12 @@ execution backend set to `disabled`; clean XSLT execution does not require
 remain trusted-local: without explicit opt-in they return
 `execution_unavailable` and do not fall back to the XSLT path.
 
+Upload `orders.xml`, the two XSD files, `report.xsl`, and
+`shared/common.xsl` from the {ref}`XSLT workflow files <xslt-workflow-files>`. Call
+`pyxsd_preview_transform` with the returned workspace ID. The preview
+retains `<summary>2</summary>` and the text `full` as separate artifacts.
+
+[example: xslt-mcp-results]: #
 ```json
 {
   "workspace_id": "<workspace ID>",
@@ -208,7 +232,7 @@ remain trusted-local: without explicit opt-in they return
   "target_schema": {"source": {"path": "summary.xsd"}},
   "transform": {
     "kind": "xslt",
-    "stylesheet": {"path": "summary.xsl"},
+    "stylesheet": {"path": "report.xsl"},
     "resources": [{"path": "shared/common.xsl"}],
     "parameters": {"{urn:example}mode": "full"},
     "static_parameters": {"Q{urn:example}debug": "false"},
@@ -218,7 +242,7 @@ remain trusted-local: without explicit opt-in they return
     "method": "xml",
     "encoding": "UTF-8",
     "indent": false,
-    "omit_xml_declaration": false
+    "omit_xml_declaration": true
   }
 }
 ```
@@ -233,12 +257,14 @@ an omitted target to the source schema. When `document` is omitted,
 An invalid source is a typed `invalid_source` fault and the transform does not
 run. An invalid target is a successful request with `valid=false`: the retained
 candidate and its target report remain available for inspection. A target
-schema request requires a document result. An array, map, function item, or bare
-atomic sequence with no document element is an `xslt_validation_error` fault,
-not a target verdict; an atomic value inside a document element validates
-normally. A non-XML serialization method reports `well_formed=null` with
-`structural_diff.available=false`. Only a malformed XML candidate reports
-`well_formed=false`, and it has no structural comparison.
+schema request requires a document element. A bare atomic value produces a
+text-only document, which fails target binding with `xslt_validation_error`
+and code `result_shape`. Arrays, maps, and function items also fail the shape
+check. An atomic value inside a document element validates normally. A non-XML
+serialization method reports `well_formed=null`. When an input document exists,
+the structural diff artifact reports `available: false`; without an input,
+`structural_diff` is null. Only a malformed XML candidate reports
+`well_formed=false`, and it has no structural comparison either.
 
 The reply retains exact bytes and references:
 
@@ -291,6 +317,7 @@ afterward with `TransformationResult.to_document(schema, uri=...)`.
 
 For XSD:
 
+[example: xslt-xsd]: #
 ```python
 from pyxsd import Schema
 from pyxsd.xslt import XsltProcessor
@@ -309,8 +336,27 @@ assert summary.is_valid
 assert summary.to_string().strip() == "<summary>2</summary>"
 ```
 
-For {doc}`relax-ng`, compile a `RelaxNGSchema` and use the same result API. A RELAX NG
-target has no XSD occurrence annotations on its captured XDM, and target
+For {doc}`relax-ng`, use the same result API:
+
+[example: xslt-relax-ng]: #
+```python
+from pyxsd.relaxng import RelaxNGSchema
+from pyxsd.xslt import XsltProcessor
+
+source_schema = RelaxNGSchema.compile("orders.rng")
+target_schema = RelaxNGSchema.compile("summary.rng")
+
+source = source_schema.parse("orders.xml", capture_xdm=True)
+source.require_valid()
+
+result = XsltProcessor().compile("summary.xsl").transform(source, delivery="document")
+summary = result.to_document(target_schema)
+
+assert summary.is_valid
+assert summary.to_string().strip() == "<summary>2</summary>"
+```
+
+A RELAX NG target has no XSD occurrence annotations on its captured XDM, and target
 validation happens on a fresh result-tree view, not by serializing and reparsing
 the candidate. `to_document(None)` produces a schemaless document with lexical
 typing and a current empty report. A target failure raises `ValidationError`
@@ -408,7 +454,8 @@ Compilation itself needs no network access and no external XSLT executable.
 
 Static and dynamic failures use the standard XSLT/XPath error identities:
 
-- `XsltStaticError` reports compile-time failures such as `XTSE*` and `XPST*`;
+- Import {py:class}`~pyxsd.xslt.errors.XsltStaticError` from `pyxsd.xslt.errors`
+  to catch compile-time failures such as `XTSE*` and `XPST*`;
 - `XsltDynamicError` reports runtime failures such as `XTDE*` and `XTTE*`;
 - `XsltInvocationError` reports an invalid host invocation combination;
 - `ResultShapeError` reports a requested document view for a non-document

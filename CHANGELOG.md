@@ -25,9 +25,12 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   serialization, and compile/validation budgets including a sequence-size bound.
   XQuery, XPath-only, QT4, STX, and EXSLT bindings are typed compile errors, and
   no ISO certification or official 2025 corpus result is claimed. The dedicated
-  `pyxsd schematron` command emits SVRL or native JSON, and
+  `pyxsd schematron` command emits SVRL or native JSON for valid and invalid
+  verdicts, and
   `pyxsd_schematron_validate` / `pyxsd_schematron_validate_documents` run
-  captured clean-worker validations.
+  captured clean-worker validations with declared resources. The MCP tools
+  distinguish invalid verdicts from operational faults and do not widen
+  `SchemaRef` or `pyxsd_validate_document`.
 
 - A `pyxsd.schemaless` document family loads XML without a grammar as an
   editable lexical tree and stores native JSON with arbitrary-precision

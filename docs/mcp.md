@@ -2,15 +2,16 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Run pyxsd as a local MCP server to inspect XSD or RELAX NG schemas, validate XML or Schematron, preview experimental XSLT, follow diagnostics, convert data, compare schemas, and retain bounded output artifacts.
+   :description: Run pyxsd as a local MCP server to inspect XSD or RELAX NG schemas, validate XML with XSD, RELAX NG, or Schematron, preview experimental XSLT, and retain bounded output artifacts.
 ```
 
 pyxsd can run as a local [Model Context Protocol](https://modelcontextprotocol.io/)
 server. MCP clients can load schema and XML inputs for a session, explore compiled
-XSD or RELAX NG schemas, validate XML or Schematron, and follow diagnostics to
-exact source occurrences. Clients can also run bounded XPath queries, preview
-experimental XSLT, run trusted Python transforms, convert document data,
-compare schemas, export records, and read retained outputs.
+XSD or RELAX NG schemas, validate XML with XSD, RELAX NG, or Schematron, and
+follow diagnostics to exact source occurrences. Clients can also run bounded
+XPath queries, preview experimental XSLT, run trusted Python transforms,
+convert document data, compare schemas, export records, and read retained
+outputs.
 
 The server is **stdio-only** and runs beside the MCP client. The trusted-local
 execution backend is disabled by default; XSLT previews run in a clean worker
@@ -255,20 +256,75 @@ both schemas. MCP supports the built-in and XSD datatype libraries; custom
 factories are available only through Python. MCP rejects XSD-only compile options
 before reading the input. See {doc}`relax-ng` for details.
 
+(mcp-schematron)=
 ## Schematron schemas
 
-Schematron has dedicated tools. It is not a `SchemaRef.format`, which accepts
-only `xsd` and `relax-ng`. `pyxsd_schematron_validate` validates one captured
-document against one schema, and `pyxsd_schematron_validate_documents`
-validates independent documents against a shared schema. Both accept declared
-`resources`, an optional `phase`, external schema `parameters`, and a
-`projection` of `native-json` or `svrl`. A completed document retains an SVRL
-artifact; an invalid document is a successful call with `valid=false`, while
-compile, evaluation, resource-limit, policy, and output failures are typed
-faults. The batch tool keeps request order and per-item independence.
+`pyxsd_schematron_validate` validates one captured document;
+`pyxsd_schematron_validate_documents` validates independent documents against a
+shared schema reference. Both run in clean workers with
+`execution_backend=disabled`. `schema` is a file reference, and `resources`
+declares workspace-relative dependencies such as includes or subordinate
+documents. Reads outside that captured set, including network reads, are
+denied. `phase` accepts authored names and selectors such as `#ANY`.
+`parameters` supplies JSON values for declared schema parameters. The native
+JSON projection (`projection: "native-json"`, the default) supplies JSON
+report data inline when it fits and may retain it separately under the response
+budget. The `"svrl"` projection skips native JSON. Each completed validation
+retains exact SVRL.
+
+Upload the {ref}`Schematron workflow files <schematron-workflow-files>` to a
+workspace. Insert its ID and call `pyxsd_schematron_validate`. This request
+sets `minimum` to the JSON number `3`; `ready.xml` has two items, so the call
+succeeds with `outcome.valid=false` and a `ready` finding.
+
+[example: sch-mcp-single]: #
+```json
+{
+  "workspace_id": "<workspace ID>",
+  "schema": {"path": "rules.sch"},
+  "document": {"path": "ready.xml"},
+  "resources": [{"path": "readiness.sch"}],
+  "phase": "checked",
+  "parameters": {"mode": "checked", "minimum": 3},
+  "projection": "native-json"
+}
+```
+
+Call `pyxsd_schematron_validate_documents` with the same workspace. The batch
+returns a valid verdict, a `not_found` fault, and an invalid verdict, in that
+order. The missing item has neither `outcome` nor `report`.
+
+[example: sch-mcp-batch]: #
+```json
+{
+  "workspace_id": "<workspace ID>",
+  "schema": {"path": "rules.sch"},
+  "documents": [{"path": "ready.xml"}, {"path": "missing.xml"}, {"path": "empty.xml"}],
+  "resources": [{"path": "readiness.sch"}],
+  "phase": "#ANY",
+  "parameters": {"mode": "checked", "minimum": 2},
+  "projection": "svrl"
+}
+```
+
+Read retained reports with `pyxsd_read_artifact`. Compile, evaluation, policy,
+and resource-limit failures are operational faults; a shared-schema or policy
+fault can affect every item. Store faults such as `state_io` fail the whole
+request and roll back the batch's new artifacts. Very large batches can also
+fail with `response_limit` after rollback. The validator compiles the schema
+once per item, rather than sharing a compiled schema across the batch.
+
+The worker checks report bytes after native serialization: it serializes and
+checks SVRL first and skips native JSON if SVRL exceeds the budget. When
+configured, the validation deadline covers worker execution including both
+projections, and all items in a batch share that deadline. MCP does not
+configure native step, frame, or document budgets. Exact report artifacts are
+intentionally unredacted; inline diagnostics and provenance are redacted.
+
 `pyxsd_capabilities` advertises Schematron under `schema_languages` when the
-dedicated tools are registered. See {doc}`schematron` for the processor
-contract; the MCP request forms are the tool arguments shown by the server.
+dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
+`pyxsd_validate_document` does not dispatch to Schematron. See
+{doc}`schematron` for the processor contract.
 
 ## Tool catalog
 
@@ -629,27 +685,22 @@ execution are not supported.
 
 ### XSLT previews
 
-An XSLT request uses `XsltTransformSpec`:
+An XSLT request uses `XsltTransformSpec`. For a source-less preview, upload
+`report.xsl` and `shared/common.xsl` from the
+{ref}`XSLT workflow files <xslt-workflow-files>`. Set the workspace ID and call
+`pyxsd_preview_transform`. The candidate is the text `ready`; neither diff has
+a source to compare.
 
+[example: xslt-mcp-source-less]: #
 ```json
 {
   "workspace_id": "<workspace ID>",
-  "document": {"path": "orders.xml"},
-  "source_schema": {"source": {"path": "orders.xsd"}},
-  "target_schema": {"source": {"path": "summary.xsd"}},
   "transform": {
     "kind": "xslt",
-    "stylesheet": {"path": "summary.xsl"},
+    "stylesheet": {"path": "report.xsl"},
     "resources": [{"path": "shared/common.xsl"}],
-    "parameters": {"{urn:example}mode": "full"},
-    "static_parameters": {"Q{urn:example}debug": "false"},
-    "initial_template": null,
-    "initial_mode": null,
-    "output_uri": "https://example.test/out/",
-    "method": "xml",
-    "encoding": "UTF-8",
-    "indent": false,
-    "omit_xml_declaration": false
+    "initial_template": "ready",
+    "method": "text"
   }
 }
 ```
@@ -664,11 +715,13 @@ schema; XSLT does not.
 invalid source is an `invalid_source` fault and the transform does not run. An
 invalid target is a successful request with `valid=false`; the candidate and
 target report remain available for inspection. A target-schema request requires
-a document result: an array, map, function item, or bare atomic sequence with no
-document element is an `xslt_validation_error` fault with a result-shape code,
-not a target verdict. An atomic value inside a document element validates
-normally. A non-XML serialization method reports `well_formed=null` with no
-structural comparison; only a malformed XML candidate reports `well_formed=false`.
+a document element. A bare atomic value produces a text-only document, so
+target binding returns `xslt_validation_error` with code `result_shape`.
+Arrays, maps, and function items also fail the shape check. An atomic value
+inside a document element validates normally. A non-XML serialization method
+reports `well_formed=null`. If an input exists, the structural diff artifact
+reports `available: false`; without an input, `structural_diff` is null.
+Only a malformed XML candidate reports `well_formed=false`.
 
 The reply retains exact artifacts:
 

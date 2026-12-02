@@ -97,8 +97,7 @@ other value, and any use of `-c`, is a usage error.
 
 ## XSLT command
 
-The experimental XSLT processor has its own grammar, separate from the
-schema-validation options above:
+The experimental XSLT processor has its own command. Its syntax is:
 
 ```text
 pyxsd xslt [options] STYLESHEET [INPUT]
@@ -109,12 +108,18 @@ is valid for a stylesheet that invokes an initial template. `-` reads XML from
 stdin; any other INPUT is a source path. `--initial-mode` and `--source-schema`
 require INPUT.
 
+With the {ref}`XSLT workflow files <xslt-workflow-files>`, run these commands
+individually. The first writes `<summary>2</summary>` to stdout and `full` to
+`results/detail.txt`. The remaining commands demonstrate exits `1`, `2`, and
+`3`: an invalid target, a missing stylesheet argument, and an unknown initial
+template. They write no result bytes.
+
+[example: xslt-cli-results]: #
 ```bash
-pyxsd xslt summary.xsl orders.xml -o summary.xml
-pyxsd xslt summary.xsl - < orders.xml
-pyxsd xslt summary.xsl orders.xml --initial-template main --param mode=full
-pyxsd xslt summary.xsl orders.xml --source-schema orders.xsd \
-  --target-schema summary.xsd
+pyxsd xslt report.xsl orders.xml --param ex:mode=full --result-dir results
+pyxsd xslt report.xsl orders.xml --target-schema orders.xsd --result-dir rejected
+pyxsd xslt
+pyxsd xslt report.xsl --initial-template missing
 ```
 
 | Option | Meaning |
@@ -157,10 +162,11 @@ expanded name across `--param` and `--static-param`, exits `2`.
 `--source-schema` validates the exact admitted source tree; invalid source
 prevents execution and exits `1`. `--target-schema` validates the principal
 document after transformation and before output; invalid target writes no CLI
-output and exits `1`. Document delivery can still fail to produce a tree, for
-example for an array, map, function item, or bare atomic sequence with no
-document element; that exits `3`. An atomic value inside a result element
-validates normally. A schema that fails to compile exits `3`.
+output and exits `1`. A bare atomic sequence with no document element
+normalizes to a text-only document, so target binding fails with `result_shape`
+and exits `3`. Arrays, maps, and function items also fail the document-shape
+check. An atomic value inside a result element validates normally (`0` or `1`).
+A schema that fails to compile exits `3`.
 
 The command uses native output and resource policies. `--allow-network` selects
 bounded HTTPS; `--result-dir` governs secondary destinations; and
@@ -180,6 +186,40 @@ Exit statuses for `pyxsd xslt`:
   resource/policy, or I/O failure.
 
 See {doc}`xslt` for the processor contract, results, resources, and limits.
+
+(schematron-command)=
+## Schematron command
+
+`pyxsd schematron --schema RULES INSTANCE` validates a local XML file with a
+standalone Schematron schema. `--phase` accepts an authored name or a selector
+such as `#ANY` (quote it in a shell); omitting the option uses the default
+phase behavior. Repeat `--param NAME=VALUE` to supply declared schema
+parameters as literal strings. `--report svrl` is the default;
+`--report json` writes native JSON. Use `-o PATH` to write the report to a
+file instead of stdout. The command reads local includes and subordinate
+resources through the native policies and denies network access.
+
+Download the {ref}`Schematron workflow files <schematron-workflow-files>`
+and run these commands individually. They return `0`, `1`, `2`, and `3`,
+in order. The first writes `report.svrl`; the second writes a native JSON
+report with the failed `ready` assertion.
+
+[example: sch-cli-verdicts]: #
+```bash
+pyxsd schematron --schema rules.sch ready.xml --phase '#ANY' --param mode=checked -o report.svrl
+pyxsd schematron --schema rules.sch empty.xml --phase checked --param mode=checked --report json
+pyxsd schematron ready.xml
+pyxsd schematron --schema rules.sch ready.xml --phase missing
+```
+
+| Status | Meaning |
+| --- | --- |
+| `0` | Valid instance; writes the report (or prints help when requested). |
+| `1` | Invalid instance; still writes the report. |
+| `2` | Usage error; writes a diagnostic to stderr. |
+| `3` | Compile, evaluation, policy, resource limit, serialization, or I/O failure; writes a diagnostic to stderr without a verdict or report. |
+
+See {doc}`schematron` for phases, reports, and support boundaries.
 
 ## Schema location
 

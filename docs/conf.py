@@ -132,6 +132,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.xdm",
         "pyxsd.xpath",
         "pyxsd.xslt",
+        "pyxsd.xslt.errors",
     }
 )
 

@@ -1,0 +1,4 @@
+<element xmlns="http://relaxng.org/ns/structure/1.0" name="summary"
+    datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <data type="integer"/>
+</element>

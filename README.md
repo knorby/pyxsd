@@ -97,10 +97,14 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
   XML or compact-syntax grammars and reuse the validation and export workflows.
 - [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
-  standalone ISO/IEC 19757-3:2025 schemas and read native reports, SVRL, or JSON.
+  standalone ISO/IEC 19757-3:2025 schemas with `pyxsd.schematron` or
+  `pyxsd schematron`, or validate captured inputs with
+  `pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents`.
+  Completed validations produce native reports, SVRL, or JSON.
 - [Run experimental XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
   1.0/2.0/3.0 stylesheets, read the measured capability matrix, validate
-  XSD/RELAX NG sources and targets, and use Python, CLI, or clean MCP workers.
+  XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or
+  `pyxsd_preview_transform` with `kind: xslt` in clean MCP workers.
 - [Query and edit documents](https://pyxsd.knorby.com/quickstart.html#query-the-document):
   use XPath or ElementTree paths, export dictionaries/JSON, and revalidate edits.
 - [Convert JSON data](https://pyxsd.knorby.com/data-conversion.html): import and
@@ -127,7 +131,9 @@ pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0,
 standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings, and an
 experimental non-streaming XSLT 1.0/2.0/3.0 processor. The XSLT capability
 matrix records bounded selected-case evidence, not full-conformance
-certification; streaming is not claimed.
+certification; streaming is not claimed. Schematron support is standalone
+and evidence-backed for the documented XSLT query-binding profiles; it does
+not claim ISO certification or add a format to generic MCP validation.
 Namespace-aware binding is the default (`ParseModes.NAMESPACED` and CLI
 `--namespaces strict`). Pass `ParseModes.STRICT`, `ParseModes.LAX`, or
 `--namespaces legacy` explicitly when a document needs the historical

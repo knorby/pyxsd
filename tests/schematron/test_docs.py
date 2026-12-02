@@ -8,18 +8,40 @@ generator or a browser XSLT replacement.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tomllib
 from pathlib import Path
+from unittest.mock import DEFAULT, AsyncMock
 
 import pytest
+from tests.test_xslt_docs import (
+    assert_artifacts,
+    examples,
+    read_artifact,
+    run_cli,
+    run_python,
+    snapshot,
+    upload_files,
+    watch_network,
+)
+
+from pyxsd.schematron import compile as compile_schematron
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 PAGE = DOCS / "schematron.md"
 REGISTRY = ROOT / "tests" / "schematron" / "dispositions-2025.toml"
 DOC_REF = re.compile(r"\{doc\}`([^`]+)`")
+WORKFLOW_FIXTURES = REGISTRY.parent / "fixtures/docs"
+PYTHON_CASES = {
+    "sch-quick-start": (False, ["positive-total"], None),
+    "sch-dynamic-phase": (False, ["positive", "positive", "zero-line"], "checked"),
+    "sch-captured-document": (False, ["positive-total"], None),
+}
+CLI_CASE = "sch-cli-verdicts"
+MCP_CASES = ("sch-mcp-single", "sch-mcp-batch")
 
 QUERY_BINDINGS = ("xslt", "xslt2", "xslt3")
 UNSUPPORTED_BINDINGS = (
@@ -49,39 +71,37 @@ def page_text() -> str:
     return PAGE.read_text(encoding="utf-8")
 
 
-def fenced_blocks(markdown: str, language: str) -> list[str]:
-    """Return every fenced block for *language* in document order."""
-    blocks: list[str] = []
-    lines = markdown.splitlines()
-    index = 0
-    while index < len(lines):
-        if lines[index].startswith(f"```{language}"):
-            body: list[str] = []
-            index += 1
-            while index < len(lines) and not lines[index].startswith("```"):
-                body.append(lines[index])
-                index += 1
-            blocks.append("\n".join(body))
-        index += 1
-    return blocks
+def test_schematron_example_inventory() -> None:
+    assert {name: lang for name, (lang, _) in examples("sch").items()} == {
+        **dict.fromkeys(PYTHON_CASES, "python"),
+        CLI_CASE: "bash",
+        **dict.fromkeys(MCP_CASES, "json"),
+    }
+    assert page_text().count("\n```python\n") == len(PYTHON_CASES)
 
 
-def run_python_blocks(blocks: list[str]) -> dict[str, object]:
-    """Execute every documented Python block in one fresh namespace."""
-    namespace: dict[str, object] = {"__name__": "schematron_docs"}
-    for index, source in enumerate(blocks):
-        exec(compile(source, f"schematron.md[python:{index}]", "exec"), namespace)
-    return namespace
+@pytest.mark.parametrize("page", ["validation.md", "why-pyxsd.md"])
+def test_validation_surfaces_name_schematron(page: str) -> None:
+    text = " ".join((DOCS / page).read_text(encoding="utf-8").split())
+    for phrase in (
+        "standalone ISO/IEC 19757-3:2025 Schematron",
+        "{doc}`schematron`",
+        "`pyxsd schematron`",
+        "`pyxsd_schematron_validate`",
+        "`pyxsd_schematron_validate_documents`",
+    ):
+        assert phrase in text
 
 
-def load_snippet(token: str) -> dict[str, object]:
-    """Execute the one Python block containing *token*."""
-    for index, source in enumerate(fenced_blocks(page_text(), "python")):
-        if token in source:
-            namespace: dict[str, object] = {"__name__": "schematron_docs"}
-            exec(compile(source, f"schematron.md[python:{index}]", "exec"), namespace)
-            return namespace
-    raise AssertionError(f"no documented snippet contains {token!r}")
+@pytest.mark.parametrize("page", ["xslt.md", "schematron.md", "cli.md", "mcp.md", "supported.md"])
+def test_dedicated_entry_points_are_not_described_as_absent(page: str) -> None:
+    text = " ".join((DOCS / page).read_text(encoding="utf-8").lower().split())
+    assert not re.search(
+        r"(?:no|without) (?:dedicated |native )?(?:xslt |schematron )?"
+        r"(?:cli|mcp)(?: or (?:cli|mcp))? (?:support|entry point|command|tool|claim)",
+        text,
+    )
+    assert "fully conforms" not in text
 
 
 def test_page_is_indexed_and_support_matrix_names_it() -> None:
@@ -282,35 +302,168 @@ def test_page_has_no_xslt_replacement_or_library_marker_framing() -> None:
         assert phrase not in lowered, phrase
 
 
-def test_every_documented_python_block_executes() -> None:
-    blocks = fenced_blocks(page_text(), "python")
-    assert len(blocks) >= 2
-    namespace = run_python_blocks(blocks)
-    assert "report" in namespace
-
-
-def test_standalone_example_exposes_native_generic_and_serialized_results() -> None:
-    namespace = load_snippet("report.to_validation_report()")
+@pytest.mark.parametrize(("name", "expected"), PYTHON_CASES.items())
+def test_schematron_python(
+    name: str,
+    expected: tuple[bool, list[str], str | None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, body = examples("sch")[name]
+    monkeypatch.chdir(tmp_path)
+    namespace = run_python(body)
     report = namespace["report"]
-    assert report.is_valid is False
-    assert [outcome.check_id for outcome in report.outcomes] == ["positive-total"]
-    assert [issue.code for issue in report.to_validation_report().issues] == [
-        "schematron-failed-assert"
-    ]
-    svrl = report.to_svrl()
-    payload = report.to_json()
-    assert "svrl:failed-assert" in svrl
-    assert '"kind": "failed_assert"' in payload
-    assert "pyxsd" not in svrl
-    assert "pyxsd" not in payload
+    assert (
+        report.is_valid,
+        [item.check_id for item in report.outcomes],
+        report.resolved_phase,
+    ) == (expected)
+    repeated = run_python(body)["report"]
+    assert report.to_svrl() == repeated.to_svrl()
+    assert report.to_json() == repeated.to_json()
+    assert "pyxsd" not in report.to_svrl()
+    assert "pyxsd" not in report.to_json()
+    if name == "sch-captured-document":
+        assert report.instance is namespace["document"].to_xdm()
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_captured_document_example_uses_the_captured_tree() -> None:
-    namespace = load_snippet("capture_xdm=True")
-    document = namespace["document"]
-    report = namespace["report"]
-    assert report.instance is document.to_xdm()
-    assert report.is_valid is False
+def test_schematron_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, body = examples("sch")[CLI_CASE]
+    before = snapshot(WORKFLOW_FIXTURES)
+    for name, content in before.items():
+        (tmp_path / name).write_bytes(content)
+    good, invalid, usage, failure = run_cli(body, tmp_path)
+    assert [result.returncode for result in (good, invalid, usage, failure)] == [0, 1, 2, 3]
+    assert (good.stdout, good.stderr, invalid.stderr, usage.stdout, failure.stdout) == (
+        b"",
+        b"",
+        b"",
+        b"",
+        b"",
+    )
+    assert b"--schema" in usage.stderr
+    assert b"phase" in failure.stderr
+    monkeypatch.chdir(tmp_path)
+    schema = compile_schematron("rules.sch")
+    report = schema.validate("ready.xml", phase="#ANY", parameters={"mode": "checked"})
+    rejected = schema.validate("empty.xml", phase="checked", parameters={"mode": "checked"})
+    assert report.is_valid and report.resolved_phase == "checked"
+    assert [item.check_id for item in rejected.failed_assertions] == ["ready"]
+    expected_svrl, expected_json = report.to_svrl().encode(), rejected.to_json().encode()
+    assert invalid.stdout == expected_json
+    assert all(b"pyxsd" not in content for content in (expected_svrl, expected_json))
+    assert snapshot(tmp_path) == {**before, "report.svrl": expected_svrl}
+
+    with watch_network() as uri:
+        remote = before["rules.sch"].replace(b"readiness.sch", uri)
+        (tmp_path / "network.sch").write_bytes(remote)
+        (denied,) = run_cli(
+            "pyxsd schematron --schema network.sch ready.xml -o blocked.svrl", tmp_path
+        )
+    assert (denied.returncode, denied.stdout) == (3, b"")
+    assert b"remote loading needs a remote-capable resource policy" in denied.stderr
+    assert snapshot(tmp_path) == {
+        **before,
+        "report.svrl": expected_svrl,
+        "network.sch": remote,
+    }
+
+
+@pytest.mark.parametrize("name", MCP_CASES)
+def test_schematron_mcp(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("mcp")
+    import anyio
+    from tests.mcp.test_schematron_validation import native_report
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    from pyxsd.mcp.errors import ToolError
+    from pyxsd.mcp.redaction import redact_xslt_json
+
+    _, body = examples("sch")[name]
+    request = json.loads(body)
+    files = snapshot(WORKFLOW_FIXTURES)
+    working = tmp_path / "client"
+    working.mkdir()
+    monkeypatch.chdir(working)
+
+    async def scenario() -> None:
+        async with connected(tmp_path) as (client, services):
+            assert services.settings.execution_backend == "disabled"
+            request["workspace_id"] = await create_workspace(client)
+            await upload_files(client, request["workspace_id"], files)
+            single = name == "sch-mcp-single"
+            tool = "pyxsd_schematron_validate" if single else "pyxsd_schematron_validate_documents"
+            response = await client.call_tool(tool, request)
+            assert not response.is_error, structured(response)
+            data = structured(response)["data"]
+            if single:
+                items = [data]
+                paths = ["ready.xml"]
+                verdicts = [False]
+            else:
+                first, missing, last = data["items"]
+                assert [item["document"]["path"] for item in data["items"]] == [
+                    "ready.xml",
+                    "missing.xml",
+                    "empty.xml",
+                ]
+                assert missing["fault"]["code"] == "not_found"
+                assert missing["outcome"] is None and missing["report"] is None
+                assert first["fault"] is None and last["fault"] is None
+                items = [first, last]
+                paths = ["ready.xml", "empty.xml"]
+                verdicts = [True, False]
+            refs = []
+            for item, path, valid in zip(items, paths, verdicts, strict=True):
+                assert item["outcome"]["valid"] is valid
+                assert item["outcome"]["phase"] == request["phase"]
+                assert item["outcome"]["resolved_phase"] == "checked"
+                native = native_report(
+                    tmp_path,
+                    {path: content.decode() for path, content in files.items()},
+                    "rules.sch",
+                    path,
+                    phase=request["phase"],
+                    parameters=request["parameters"],
+                )
+                assert native.is_valid is valid
+                ref = item["report"]["svrl"]
+                assert ref["kind"] == "schematron-svrl"
+                assert await read_artifact(client, ref) == native.to_svrl().encode()
+                refs.append(ref)
+                assert item["report"]["native_json"] is None
+                assert item["report"]["data"] == (
+                    redact_xslt_json(json.loads(native.to_json())) if single else None
+                )
+            await assert_artifacts(client, refs)
+            if single:
+                denied = await client.call_tool(tool, {**request, "resources": []})
+                assert denied.is_error
+                assert structured(denied)["data"]["fault"]["code"] == "resource_denied"
+                with watch_network() as uri:
+                    remote = files["rules.sch"].replace(b"readiness.sch", uri)
+                    await upload_files(client, request["workspace_id"], {"network.sch": remote})
+                    denied = await client.call_tool(
+                        tool, {**request, "schema": {"path": "network.sch"}, "resources": []}
+                    )
+                assert denied.is_error
+                assert structured(denied)["data"]["fault"]["code"] == "resource_denied"
+            else:
+                put = AsyncMock(
+                    wraps=services.outputs.put_bytes,
+                    side_effect=[DEFAULT, ToolError("state_io", "Output store is unavailable")],
+                )
+                monkeypatch.setattr(services.outputs, "put_bytes", put)
+                failure = await client.call_tool(tool, request)
+                assert failure.is_error
+                assert put.await_count == 2
+                assert structured(failure)["data"]["fault"]["code"] == "state_io"
+                assert "items" not in structured(failure)["data"]
+            await assert_artifacts(client, refs)
+
+    anyio.run(scenario)
+    assert list(working.iterdir()) == []
 
 
 def test_every_doc_reference_resolves() -> None:
@@ -328,8 +481,14 @@ def test_every_relative_markdown_link_resolves() -> None:
         assert (DOCS / target).is_file(), target
 
 
-def test_page_is_present_in_a_built_docs_site() -> None:
-    build = os.environ.get("PYXSD_DOCS_BUILD")
-    if not build:
-        pytest.skip("set PYXSD_DOCS_BUILD to a freshly built HTML directory")
-    assert (Path(build) / "schematron.html").is_file()
+@pytest.mark.skipif(
+    not os.environ.get("PYXSD_DOCS_BUILD"),
+    reason="set PYXSD_DOCS_BUILD to a freshly built HTML directory",
+)
+def test_marker_is_source_only() -> None:
+    build = Path(os.environ["PYXSD_DOCS_BUILD"])
+    example_ids = (*examples("sch"), *examples("xslt"))
+    for page in ("xslt", "schematron", "mcp", "cli"):
+        rendered = (build / f"{page}.html").read_text(encoding="utf-8")
+        for name in example_ids:
+            assert name not in rendered

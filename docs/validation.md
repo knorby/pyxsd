@@ -5,6 +5,11 @@
    :description: Interpret pyxsd XML and XSD validation reports, troubleshoot namespace and binding results, and locate issue codes and source occurrences.
 ```
 
+For standalone ISO/IEC 19757-3:2025 Schematron rule validation, see
+{doc}`schematron`. Its dedicated entry points are `pyxsd.schematron`,
+`pyxsd schematron`, and the MCP tools `pyxsd_schematron_validate` and
+`pyxsd_schematron_validate_documents`.
+
 pyxsd reports recoverable schema and instance findings in a
 {class}`~pyxsd.validation.ValidationReport` rather than raising on the first
 one. Each finding is a `ValidationIssue`. A compiled schema reports its own
