@@ -606,6 +606,69 @@ def test_batch_partial_schema_incomplete(tmp_path):
     anyio.run(scenario)
 
 
+SCHEMATRON = """<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+  <pattern id="p"><rule context="/root"><assert id="a" test="true()"/></rule></pattern>
+</schema>"""
+
+
+def test_schematron_batch_empty_matches_existing_batch_semantics(tmp_path):
+    from pyxsd.mcp.contracts import SchematronValidateDocumentsRequest
+    from pyxsd.mcp.schematron import run_schematron_validation_documents
+
+    async def scenario():
+        async with harness(tmp_path) as (service, _inputs, _pool, workspace):
+            with pytest.raises(ToolError) as xsd_batch:
+                await service.validate_documents(
+                    ValidateDocumentsRequest(workspace_id=workspace, documents=())
+                )
+            with pytest.raises(ToolError) as schematron_batch:
+                await run_schematron_validation_documents(
+                    service,
+                    SchematronValidateDocumentsRequest(
+                        workspace_id=workspace,
+                        schema=FileRef(path="rules.sch"),
+                        documents=(),
+                    ),
+                )
+            assert schematron_batch.value.fault == xsd_batch.value.fault
+
+    anyio.run(scenario)
+
+
+def test_schematron_stays_outside_schema_ref_and_legacy_validation(tmp_path):
+    from pydantic import ValidationError
+    from pyxsd.mcp.contracts import SchemaRef
+
+    with pytest.raises(ValidationError):
+        SchemaRef(source=FileRef(path="rules.sch"), format="schematron")
+    assert SchemaRef(source=FileRef(path="rules.xsd"), format="xsd").format == "xsd"
+    assert SchemaRef(source=FileRef(path="rules.rng"), format="relax-ng").format == "relax-ng"
+
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace):
+            await upload(inputs, workspace, {"rules.sch": SCHEMATRON, "good.xml": GOOD_A})
+            legacy_ref = SchemaRef(source=FileRef(path="rules.sch"))
+            with pytest.raises(ToolError) as single:
+                await service.validate_document(
+                    ValidateDocumentRequest(
+                        workspace_id=workspace,
+                        document=FileRef(path="good.xml"),
+                        schema_ref=legacy_ref,
+                    )
+                )
+            assert single.value.fault.code == "invalid_schema"
+            batch = await service.validate_documents(
+                ValidateDocumentsRequest(
+                    workspace_id=workspace,
+                    documents=(item("good.xml", legacy_ref),),
+                )
+            )
+            assert batch.data["results"][0]["valid"] is None
+            assert batch.data["results"][0]["fault"]["code"] == "invalid_schema"
+
+    anyio.run(scenario)
+
+
 def test_batch_missing_input_faults_include_role(tmp_path):
     from pyxsd.mcp.contracts import CompileOptions, SchemaRef
 

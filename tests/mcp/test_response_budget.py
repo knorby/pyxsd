@@ -149,6 +149,65 @@ def test_render_result_without_spill_raises_response_limit(tmp_path):
     anyio.run(scenario)
 
 
+def test_schematron_batch_response_is_bounded_and_exactly_recoverable(tmp_path):
+    from pyxsd.mcp.contracts import ArtifactRef, FileRef
+    from pyxsd.mcp.schematron import (
+        SchematronCounts,
+        SchematronDocumentResult,
+        SchematronDocumentsResult,
+        SchematronReportProjection,
+        SchematronValidationOutcome,
+    )
+
+    async def scenario():
+        storage, store = _store(tmp_path, Limits(enforced=True, result_bytes=4096))
+        try:
+            svrl = ArtifactRef(
+                id="a" * 32,
+                path="artifacts/report-1.svrl",
+                media_type="application/xml",
+                size=301,
+                digest="b" * 64,
+                created_at=1.0,
+                kind="schematron-svrl",
+            )
+            item = SchematronDocumentResult(
+                document=FileRef(path="document.xml"),
+                outcome=SchematronValidationOutcome(
+                    valid=False,
+                    phase=None,
+                    counts=SchematronCounts(outcomes=1, failed_assertions=1, successful_reports=0),
+                    findings=(),
+                ),
+                report=SchematronReportProjection(
+                    projection="native-json", svrl=svrl, data="x" * 6000
+                ),
+            )
+            envelope = ToolEnvelope(
+                data=SchematronDocumentsResult(items=(item,)).model_dump(mode="json"),
+                provenance={"generation": 1},
+                artifacts=[svrl],
+            )
+            result = await responses.render_result(envelope, store)
+            encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+            assert len(encoded) <= store.limits.result_bytes
+            structured = result["structuredContent"]
+            assert structured["status"] == "ok"
+            result_ref = structured["artifacts"][-1]
+            assert result_ref["kind"] == "result"
+            parts = []
+            for offset in range(0, result_ref["size"], 24576):
+                parts.append(await store.read(result_ref["id"], offset=offset, length=24576))
+            assert json.loads(b"".join(parts)) == envelope.model_dump(mode="json")
+            recovered = json.loads(b"".join(parts))
+            assert recovered["data"]["items"][0]["report"]["data"] == "x" * 6000
+        finally:
+            store.close()
+            storage.close()
+
+    anyio.run(scenario)
+
+
 def test_warnings_only_oversized_envelope_fails_closed(tmp_path):
     """Warnings are preserved through spillover, so they cannot be summarized away."""
 

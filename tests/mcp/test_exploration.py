@@ -744,6 +744,56 @@ def test_singular_valid_report_is_not_retained(tmp_path):
     anyio.run(scenario)
 
 
+def test_schematron_capability_is_registration_gated(tmp_path):
+    from pydantic import ValidationError
+    from pyxsd.mcp.config import Settings
+    from pyxsd.mcp.contracts import SchemaRef
+    from pyxsd.mcp.server import Services, create_server
+    from pyxsd.mcp.tools import capability_data
+
+    dedicated = [
+        "pyxsd_schematron_validate",
+        "pyxsd_schematron_validate_documents",
+    ]
+
+    async def state(groups):
+        async with Services(Settings(project_root=tmp_path, enabled_groups=groups)) as services:
+            server = create_server(services.settings, services)
+            registered = set(server._tool_manager._tools)
+            return registered, capability_data(services)
+
+    async def scenario():
+        registered, data = await state({"exploration", "workspaces"})
+        assert set(dedicated) <= registered
+        languages = data["schema_languages"]
+        assert set(languages) == {"xsd", "relax-ng", "schematron"}
+        assert languages["schematron"] == {
+            "syntax": {"xml": True},
+            "library": {"native": True, "svrl": True, "native_json": True},
+            "mcp": {
+                "tools": dedicated,
+                "batch": True,
+                "projections": ["native-json", "svrl"],
+                "schema_ref": False,
+                "validate_document": False,
+                "validate_documents": False,
+            },
+        }
+        assert set(languages["schematron"]["mcp"]["tools"]) <= registered
+        assert languages["xsd"]["mcp"]["validation"] == {"typed": True, "capture": False}
+
+        disabled, disabled_data = await state({"workspaces"})
+        assert not (set(dedicated) & disabled)
+        disabled_languages = disabled_data["schema_languages"]
+        assert set(disabled_languages) == {"xsd", "relax-ng"}
+        assert "schematron" not in disabled_languages
+
+    anyio.run(scenario)
+
+    with pytest.raises(ValidationError):
+        SchemaRef(source=FileRef(path="rules.sch"), format="schematron")
+
+
 def test_singular_invalid_report_is_retained(tmp_path):
     async def scenario():
         async with harness(tmp_path) as (service, inputs, _pool, workspace):

@@ -11,7 +11,7 @@ from pydantic import ConfigDict, Field, JsonValue, SkipValidation, ValidationErr
 from pyxsd.data_conversion.contracts import _FIDELITY_NAMES, _FORMAT_NAMES
 
 from .. import __version__
-from .config import Limits
+from .config import Limits, Settings
 from .contracts import (
     ArtifactRef,
     BatchValidationItem,
@@ -32,6 +32,7 @@ from .contracts import (
     QueryDocumentRequest,
     ReadArtifactRequest,
     SchemaRef,
+    SchematronValidateDocumentsRequest,
     SchematronValidateRequest,
     ToolEnvelope,
     ValidateDocumentRequest,
@@ -42,7 +43,7 @@ from .output_store import OutputRef
 from .previews import PreviewTransformRequest
 from .responses import render_result
 from .safe_io import validate_paths
-from .schematron import run_schematron_validation
+from .schematron import run_schematron_validation, run_schematron_validation_documents
 from .services.models import InspectModelRequest, ValidateDataRequest
 from .services.records import ExportRecordsRequest, PreviewRecordsRequest
 from .transforms import TransformSpec, normalize_transform
@@ -54,6 +55,11 @@ if TYPE_CHECKING:
     from .server import Services
 
 _PAGE = Page()
+
+_SCHEMATRON_TOOLS = (
+    "pyxsd_schematron_validate",
+    "pyxsd_schematron_validate_documents",
+)
 
 
 def _conversion_tools() -> dict[str, JsonValue]:
@@ -68,7 +74,7 @@ def _conversion_tools() -> dict[str, JsonValue]:
     }
 
 
-def _schema_languages() -> dict[str, JsonValue]:
+def _schema_languages(*, schematron: bool = False) -> dict[str, JsonValue]:
     """Advertise implemented per-language contracts with explicit scopes.
 
     ``library`` describes the public Python schema library; ``mcp`` describes
@@ -76,8 +82,13 @@ def _schema_languages() -> dict[str, JsonValue]:
     instances and pattern capture exist in the library, while MCP validation
     parses lexical trees only.  Python datatype factories are a library
     capability and are never accepted through MCP wire options.
+
+    Schematron is emitted only when ``schematron`` is true, meaning the
+    exploration group registered its two dedicated tools.  The entry names
+    those tools explicitly and marks ``SchemaRef`` and the generic
+    ``validate_document``/``validate_documents`` tools as not accepting it.
     """
-    return {
+    languages: dict[str, JsonValue] = {
         "xsd": {
             "syntax": {"xml": True, "compact": False, "dtd": False},
             "library": {
@@ -135,6 +146,25 @@ def _schema_languages() -> dict[str, JsonValue]:
             },
         },
     }
+    if schematron:
+        languages["schematron"] = {
+            "syntax": {"xml": True},
+            "library": {"native": True, "svrl": True, "native_json": True},
+            "mcp": {
+                "tools": list(_SCHEMATRON_TOOLS),
+                "batch": True,
+                "projections": ["native-json", "svrl"],
+                "schema_ref": False,
+                "validate_document": False,
+                "validate_documents": False,
+            },
+        }
+    return languages
+
+
+def _schematron_registered(settings: Settings) -> bool:
+    """Whether the exploration group registers both dedicated Schematron tools."""
+    return "exploration" in settings.enabled_groups
 
 
 def capability_data(services: "Services") -> dict[str, JsonValue]:
@@ -160,7 +190,7 @@ def capability_data(services: "Services") -> dict[str, JsonValue]:
                 "available": services.arrow_available,
             },
         },
-        "schema_languages": _schema_languages(),
+        "schema_languages": _schema_languages(schematron=_schematron_registered(settings)),
         "xslt": {
             "experimental": True,
             "profiles": ["xslt-1.0", "xslt-2.0", "xslt-3.0"],
@@ -469,6 +499,83 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
 
             return await _invoke(services, operation)
 
+        async def schematron_validate_documents(
+            workspace_id: str,
+            schema: FileRef,
+            documents: Annotated[
+                tuple[FileRef, ...],
+                Field(
+                    description=(
+                        "Independent documents validated against the shared schema; "
+                        "results keep request order and per-item faults."
+                    )
+                ),
+            ],
+            resources: Annotated[
+                tuple[FileRef, ...],
+                Field(
+                    description=(
+                        "Declared includes, imports, and subordinate documents shared by "
+                        "every item. Undeclared resources are refused; network access is denied."
+                    )
+                ),
+            ] = (),
+            phase: Annotated[
+                str | None,
+                Field(description="Declared phase, or a dynamic #ANY/#ALL/#DEFAULT selector."),
+            ] = None,
+            parameters: Annotated[
+                dict[str, JsonValue],
+                Field(
+                    description=(
+                        "External schema sch:param values: strings, numbers, booleans, "
+                        "or arrays; objects and null are rejected."
+                    )
+                ),
+            ]
+            | None = None,
+            projection: Literal["native-json", "svrl"] = "native-json",
+        ) -> types.CallToolResult:
+            """Validate many XML documents against one ISO Schematron schema.
+
+            Every document is an independent clean-worker validation. Results
+            keep request order: a completed item carries its native outcome and
+            exact SVRL/report artifacts, while an item's compile, evaluation,
+            resource, policy, or limit failure returns a typed fault without
+            changing any other item's verdict. Empty, duplicate, malformed, and
+            path-admission failures remain request-wide faults.
+            """
+
+            async def operation() -> ToolEnvelope:
+                validate_paths(
+                    [
+                        schema.path,
+                        *(ref.path for ref in documents),
+                        *(ref.path for ref in resources),
+                    ],
+                    services.settings.limits,
+                )
+                try:
+                    request = SchematronValidateDocumentsRequest(
+                        workspace_id=workspace_id,
+                        schema=schema,
+                        documents=documents,
+                        resources=resources,
+                        phase=phase,
+                        parameters={} if parameters is None else parameters,
+                        projection=projection,
+                    )
+                except ValidationError as exc:
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    raise ToolError(
+                        "invalid_argument", issue["msg"] or "Invalid Schematron request"
+                    ) from exc
+                return await run_schematron_validation_documents(services.exploration, request)
+
+            return await _invoke(services, operation)
+
         async def query_document(
             workspace_id: str,
             document: FileRef,
@@ -522,6 +629,12 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
         _register(server, "pyxsd_validate_document", validate_document, read_only=True)
         _register(server, "pyxsd_validate_documents", validate_documents, read_only=True)
         _register(server, "pyxsd_schematron_validate", schematron_validate, read_only=True)
+        _register(
+            server,
+            "pyxsd_schematron_validate_documents",
+            schematron_validate_documents,
+            read_only=True,
+        )
         _register(server, "pyxsd_query_document", query_document, read_only=True)
         _register(server, "pyxsd_explain_issue", explain_issue, read_only=True)
 

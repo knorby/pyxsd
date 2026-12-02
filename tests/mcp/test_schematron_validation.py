@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
@@ -25,8 +26,10 @@ from pyxsd.mcp.config import Limits
 from pyxsd.mcp.contracts import FileRef, InlineFile
 from pyxsd.mcp.errors import ToolError
 from pyxsd.mcp.schematron import (
+    SchematronDocumentsResult,
     SchematronValidationResult,
     run_schematron_validation,
+    run_schematron_validation_documents,
 )
 
 NS = "http://purl.oclc.org/dsdl/schematron"
@@ -97,6 +100,16 @@ IMPORT_LIBRARY = f"""<xsl:stylesheet xmlns:xsl="{XSLT}" version="2.0">
   <xsl:key name="k" match="item" use="@id"/>
 </xsl:stylesheet>"""
 IMPORT_DOCUMENT = '<root><item id="a"/></root>'
+
+EVALUATION_SCHEMA = f"""<schema xmlns="{NS}" queryBinding="xslt2">
+  <pattern id="p">
+    <rule context="/root">
+      <report id="ok" test="if (@bad) then error() else true()"/>
+    </rule>
+  </pattern>
+</schema>"""
+EVALUATION_GOOD = "<root/>"
+EVALUATION_BAD = '<root bad="1"/>'
 
 MALFORMED_SCHEMA = "<schema"
 
@@ -195,6 +208,27 @@ async def validate(
     return await run_schematron_validation(
         service, request(workspace_id, schema, document, **changes)
     )
+
+
+def batch_request(workspace_id, documents, *, schema="rules.sch", **changes):
+    from pyxsd.mcp.contracts import SchematronValidateDocumentsRequest
+
+    return SchematronValidateDocumentsRequest(
+        workspace_id=workspace_id,
+        schema=FileRef(path=schema),
+        documents=tuple(FileRef(path=document) for document in documents),
+        **changes,
+    )
+
+
+async def validate_batch(service, workspace_id, documents, *, schema="rules.sch", **changes):
+    return await run_schematron_validation_documents(
+        service, batch_request(workspace_id, documents, schema=schema, **changes)
+    )
+
+
+def batch_result_of(envelope):
+    return SchematronDocumentsResult.model_validate_json(json.dumps(envelope.data))
 
 
 async def artifact_bytes(outputs, reference):
@@ -298,6 +332,349 @@ def test_completed_validation_retains_exact_svrl_and_inline_native_json(tmp_path
             )
             invalid_content = await artifact_bytes(outputs, invalid_result.report.svrl)
             assert invalid_content == invalid_expected.to_svrl().encode()
+
+    anyio.run(scenario)
+
+
+def test_batch_results_keep_order_exact_artifacts_and_provenance(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "rules.sch": RULES,
+                    "first.xml": VALID_DOCUMENT,
+                    "second.xml": INVALID_DOCUMENT,
+                },
+            )
+            envelope = await validate_batch(service, workspace, ("first.xml", "second.xml"))
+            result = batch_result_of(envelope)
+            assert [item.document.path for item in result.items] == ["first.xml", "second.xml"]
+            assert result.items[0].outcome.valid is True
+            assert result.items[0].fault is None
+            assert result.items[1].outcome.valid is False
+            assert result.items[1].fault is None
+            assert [artifact.kind for artifact in envelope.artifacts] == [
+                "schematron-svrl",
+                "schematron-svrl",
+            ]
+            assert [Path(artifact.path).name for artifact in envelope.artifacts] == [
+                "report-1.svrl",
+                "report-2.svrl",
+            ]
+            for position, (item, artifact) in enumerate(
+                zip(result.items, envelope.artifacts, strict=True), start=1
+            ):
+                expected = native_report(
+                    tmp_path,
+                    {
+                        "rules.sch": RULES,
+                        item.document.path: (
+                            VALID_DOCUMENT
+                            if item.document.path == "first.xml"
+                            else INVALID_DOCUMENT
+                        ),
+                    },
+                    "rules.sch",
+                    item.document.path,
+                )
+                content = await artifact_bytes(outputs, artifact)
+                assert content == expected.to_svrl().encode()
+                assert artifact.digest == _sha(content)
+                assert artifact.media_type == "application/xml"
+                assert Path(artifact.path).name == f"report-{position}.svrl"
+            provenance = envelope.provenance
+            assert [entry["path"] for entry in provenance["documents"]] == [
+                "first.xml",
+                "second.xml",
+            ]
+            assert [entry["digest"] for entry in provenance["documents"]] == [
+                _sha(VALID_DOCUMENT.encode()),
+                _sha(INVALID_DOCUMENT.encode()),
+            ]
+            assert provenance["schema"]["digest"] == _sha(RULES.encode())
+            assert "parameters" not in provenance
+            rendered = json.dumps(provenance)
+            assert str(tmp_path) not in rendered
+            assert "/Users" not in rendered
+
+            retained, _next = await outputs.list()
+            assert [Path(reference.path).name for reference in retained] == [
+                "report-1.svrl",
+                "report-2.svrl",
+            ]
+
+    anyio.run(scenario)
+
+
+def test_batch_single_document_matches_single_validation(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(inputs, workspace, {"rules.sch": RULES, "bad.xml": INVALID_DOCUMENT})
+            single = await validate(service, workspace, document="bad.xml")
+            batch = await validate_batch(service, workspace, ("bad.xml",))
+            single_result = result_of(single)
+            batch_result = batch_result_of(batch)
+            assert len(batch_result.items) == 1
+            item = batch_result.items[0]
+            assert item.document.path == "bad.xml"
+            assert item.outcome == single_result.outcome
+            assert item.report is not None and single_result.report is not None
+            assert item.report.data == single_result.report.data
+            assert item.report.projection == single_result.report.projection
+            single_svrl = await artifact_bytes(outputs, single_result.report.svrl)
+            batch_svrl = await artifact_bytes(outputs, item.report.svrl)
+            assert batch_svrl == single_svrl
+            assert item.report.svrl.digest == single_result.report.svrl.digest
+            assert item.report.svrl.media_type == single_result.report.svrl.media_type
+            assert Path(item.report.svrl.path).name == "report-1.svrl"
+
+    anyio.run(scenario)
+
+
+def test_batch_item_fault_does_not_abort_completed_items(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "valid.xml": VALID_DOCUMENT, "bad.xml": INVALID_DOCUMENT},
+            )
+            envelope = await validate_batch(
+                service, workspace, ("valid.xml", "missing.xml", "bad.xml")
+            )
+            result = batch_result_of(envelope)
+            assert [item.document.path for item in result.items] == [
+                "valid.xml",
+                "missing.xml",
+                "bad.xml",
+            ]
+            assert result.items[0].outcome is not None
+            assert result.items[0].outcome.valid is True
+            assert result.items[0].report is not None
+            assert result.items[1].outcome is None and result.items[1].report is None
+            assert result.items[1].fault is not None
+            assert result.items[1].fault.code == "not_found"
+            assert result.items[1].fault.details == {
+                "role": "document",
+                "path": "missing.xml",
+                "missing": ["missing.xml"],
+            }
+            assert result.items[2].outcome is not None
+            assert result.items[2].outcome.valid is False
+            assert result.items[2].fault is None
+            assert [artifact.kind for artifact in envelope.artifacts] == [
+                "schematron-svrl",
+                "schematron-svrl",
+            ]
+            retained, _next = await outputs.list()
+            assert [reference.kind for reference in retained] == [
+                "schematron-svrl",
+                "schematron-svrl",
+            ]
+
+    anyio.run(scenario)
+
+
+def test_batch_compile_failure_faults_every_item_without_artifacts(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "bad.sch": MALFORMED_SCHEMA,
+                    "valid.xml": VALID_DOCUMENT,
+                    "bad.xml": INVALID_DOCUMENT,
+                },
+            )
+            envelope = await validate_batch(
+                service, workspace, ("valid.xml", "bad.xml"), schema="bad.sch"
+            )
+            result = batch_result_of(envelope)
+            assert [item.document.path for item in result.items] == ["valid.xml", "bad.xml"]
+            for item in result.items:
+                assert item.outcome is None and item.report is None
+                assert item.fault is not None
+                assert item.fault.code == "schematron_compile_error"
+                assert item.fault.details["stage"] == "compile"
+            assert envelope.artifacts == []
+            assert await outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
+def test_batch_resource_denial_faults_every_item_without_artifacts(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "network.sch": NETWORK_SCHEMA,
+                    "valid.xml": VALID_DOCUMENT,
+                    "bad.xml": INVALID_DOCUMENT,
+                },
+            )
+            envelope = await validate_batch(
+                service, workspace, ("valid.xml", "bad.xml"), schema="network.sch"
+            )
+            result = batch_result_of(envelope)
+            assert [item.fault.code for item in result.items if item.fault] == [
+                "resource_denied",
+                "resource_denied",
+            ]
+            rendered = json.dumps(envelope.data)
+            assert "example.test" not in rendered
+            assert envelope.artifacts == []
+            assert await outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
+def test_batch_evaluation_fault_is_item_local(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "eval.sch": EVALUATION_SCHEMA,
+                    "good.xml": EVALUATION_GOOD,
+                    "bad.xml": EVALUATION_BAD,
+                },
+            )
+            envelope = await validate_batch(
+                service, workspace, ("good.xml", "bad.xml"), schema="eval.sch"
+            )
+            result = batch_result_of(envelope)
+            assert result.items[0].outcome is not None
+            assert result.items[0].outcome.valid is True
+            assert result.items[0].report is not None
+            assert result.items[1].outcome is None and result.items[1].report is None
+            assert result.items[1].fault is not None
+            assert result.items[1].fault.code == "schematron_evaluation_error"
+            assert len(envelope.artifacts) == 1
+            assert envelope.artifacts[0].kind == "schematron-svrl"
+            rendered = json.dumps(envelope.data)
+            assert str(tmp_path) not in rendered
+            assert "/Users" not in rendered
+            retained, _next = await outputs.list()
+            assert [reference.kind for reference in retained] == ["schematron-svrl"]
+
+    anyio.run(scenario)
+
+
+def test_batch_limit_fault_is_item_local(tmp_path):
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, output_bytes=512)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "valid.xml": VALID_DOCUMENT, "bad.xml": INVALID_DOCUMENT},
+            )
+            envelope = await validate_batch(
+                service,
+                workspace,
+                ("valid.xml", "bad.xml"),
+                projection="svrl",
+            )
+            result = batch_result_of(envelope)
+            assert result.items[0].outcome is not None
+            assert result.items[0].outcome.valid is True
+            assert result.items[0].report is not None
+            assert result.items[1].outcome is None and result.items[1].report is None
+            assert result.items[1].fault is not None
+            assert result.items[1].fault.code == "limit_exceeded"
+            assert len(envelope.artifacts) == 1
+            retained, _next = await outputs.list()
+            assert [reference.kind for reference in retained] == ["schematron-svrl"]
+
+    anyio.run(scenario)
+
+
+def test_batch_small_budget_spills_each_native_json_and_stays_bounded(tmp_path):
+    from pyxsd.mcp import responses
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=8192)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "valid.xml": VALID_DOCUMENT, "bad.xml": INVALID_DOCUMENT},
+            )
+            envelope = await validate_batch(service, workspace, ("bad.xml", "valid.xml"))
+            result = batch_result_of(envelope)
+            for item in result.items:
+                assert item.report is not None
+                assert item.report.projection == "native-json"
+                assert item.report.native_json is not None
+                assert item.report.data is None
+                assert item.report.data_truncated is True
+                assert item.report.native_json.kind == "schematron-json"
+            assert [artifact.kind for artifact in envelope.artifacts] == [
+                "schematron-svrl",
+                "schematron-json",
+                "schematron-svrl",
+                "schematron-json",
+            ]
+            rendered = await responses.render_result(envelope, outputs)
+            encoded = json.dumps(rendered, ensure_ascii=False, separators=(",", ":")).encode()
+            assert len(encoded) <= outputs.limits.result_bytes
+
+    anyio.run(scenario)
+
+
+def test_batch_over_corpus_max_files_is_a_request_quota_fault(tmp_path):
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, corpus_files=1, corpus_max_files=1)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, "a.xml": VALID_DOCUMENT, "b.xml": VALID_DOCUMENT},
+            )
+            with pytest.raises(ToolError) as raised:
+                await validate_batch(service, workspace, ("a.xml", "b.xml"))
+            assert raised.value.fault.code == "quota_exceeded"
+            assert raised.value.fault.message == "Batch exceeds the operator file budget"
+            assert await outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
+def test_batch_rollback_helper_tolerates_an_unavailable_store():
+    from types import SimpleNamespace
+
+    from pyxsd.mcp import schematron as module
+
+    async def scenario():
+        await module._delete_created(SimpleNamespace(outputs=None), ["a" * 32])
+
+    anyio.run(scenario)
+
+
+def test_batch_empty_documents_is_a_request_fault(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, pool, workspace, outputs):
+            await upload(inputs, workspace, {"rules.sch": RULES})
+            calls = []
+            original = pool.run
+
+            async def spy(operation, *, deadline):
+                calls.append(operation)
+                return await original(operation, deadline=deadline)
+
+            pool.run = spy
+            with pytest.raises(ToolError) as raised:
+                await validate_batch(service, workspace, ())
+            assert raised.value.fault.code == "invalid_argument"
+            assert raised.value.fault.message == "Batch validation needs at least one item"
+            assert calls == []
+            assert await outputs.list() == ([], None)
 
     anyio.run(scenario)
 
@@ -666,7 +1043,7 @@ def test_real_stdio_tool_runs_with_disabled_execution_backend(tmp_path):
             assert saved.is_error is False
             names = {tool.name for tool in (await client.list_tools()).tools}
             assert "pyxsd_schematron_validate" in names
-            assert "pyxsd_schematron_validate_documents" not in names
+            assert "pyxsd_schematron_validate_documents" in names
 
             response = await client.call_tool(
                 "pyxsd_schematron_validate",
@@ -736,6 +1113,127 @@ def test_real_stdio_tool_runs_with_disabled_execution_backend(tmp_path):
                 ]
             }
             assert final == before
+
+    anyio.run(scenario)
+
+
+def test_real_stdio_batch_tool_returns_independent_documents(tmp_path):
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            assert services.settings.execution_backend == "disabled"
+            workspace = await create_workspace(client)
+            await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "rules.sch", "text": RULES},
+                        {"path": "valid.xml", "text": VALID_DOCUMENT},
+                        {"path": "bad.xml", "text": INVALID_DOCUMENT},
+                    ],
+                },
+            )
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            assert {
+                "pyxsd_schematron_validate",
+                "pyxsd_schematron_validate_documents",
+            } <= names
+            capabilities = structured(await client.call_tool("pyxsd_capabilities", {}))["data"]
+            assert capabilities["schema_languages"]["schematron"]["mcp"]["tools"] == [
+                "pyxsd_schematron_validate",
+                "pyxsd_schematron_validate_documents",
+            ]
+
+            response = await client.call_tool(
+                "pyxsd_schematron_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "documents": [
+                        {"path": "valid.xml"},
+                        {"path": "missing.xml"},
+                        {"path": "bad.xml"},
+                    ],
+                },
+            )
+            assert response.is_error is False, response
+            data = structured(response)["data"]
+            result = SchematronDocumentsResult.model_validate_json(json.dumps(data))
+            assert [item.document.path for item in result.items] == [
+                "valid.xml",
+                "missing.xml",
+                "bad.xml",
+            ]
+            assert result.items[0].outcome.valid is True
+            assert result.items[0].fault is None
+            assert result.items[1].fault.code == "not_found"
+            assert result.items[1].outcome is None and result.items[1].report is None
+            assert result.items[2].outcome.valid is False
+            assert result.items[2].fault is None
+            artifacts = structured(response)["artifacts"]
+            assert [artifact["kind"] for artifact in artifacts] == [
+                "schematron-svrl",
+                "schematron-svrl",
+            ]
+            expected_valid = native_report(
+                tmp_path / "native-batch",
+                {"rules.sch": RULES, "valid.xml": VALID_DOCUMENT},
+                "rules.sch",
+                "valid.xml",
+            )
+            read = await client.call_tool(
+                "pyxsd_read_artifact",
+                {"artifact_id": result.items[0].report.svrl.id},
+            )
+            assert base64.b64decode(structured(read)["data"]["data"]) == (
+                expected_valid.to_svrl().encode()
+            )
+
+            before = {
+                item["id"]
+                for item in structured(await client.call_tool("pyxsd_list_artifacts", {}))["data"][
+                    "artifacts"
+                ]
+            }
+            duplicate = await client.call_tool(
+                "pyxsd_schematron_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "documents": [{"path": "valid.xml"}, {"path": "valid.xml"}],
+                },
+            )
+            assert duplicate.is_error is True
+            assert structured(duplicate)["data"]["fault"]["code"] == "path_collision"
+            host_path = await client.call_tool(
+                "pyxsd_schematron_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "documents": [{"path": "/Users/example/document.xml"}],
+                },
+            )
+            assert host_path.is_error is True
+            assert structured(host_path)["data"]["fault"]["code"] == "invalid_path"
+            empty = await client.call_tool(
+                "pyxsd_schematron_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "documents": [],
+                },
+            )
+            assert empty.is_error is True
+            assert structured(empty)["data"]["fault"]["code"] == "invalid_argument"
+            after = {
+                item["id"]
+                for item in structured(await client.call_tool("pyxsd_list_artifacts", {}))["data"][
+                    "artifacts"
+                ]
+            }
+            assert after == before
 
     anyio.run(scenario)
 
@@ -977,6 +1475,41 @@ def test_tool_normalizes_a_model_validation_failure(tmp_path, monkeypatch):
     anyio.run(scenario)
 
 
+def test_batch_tool_normalizes_a_model_validation_failure(tmp_path, monkeypatch):
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    from pydantic import BaseModel, ValidationError
+    from pyxsd.mcp import tools as tools_module
+
+    class Required(BaseModel):
+        value: int
+
+    try:
+        Required()
+    except ValidationError as exc:
+        failure = exc
+
+    def reject(**_):
+        raise failure
+
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            monkeypatch.setattr(tools_module, "SchematronValidateDocumentsRequest", reject)
+            response = await client.call_tool(
+                "pyxsd_schematron_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "documents": [{"path": "document.xml"}],
+                },
+            )
+            assert response.is_error is True
+            assert structured(response)["data"]["fault"]["code"] == "invalid_argument"
+
+    anyio.run(scenario)
+
+
 def test_configured_schema_closure_limit_is_an_operational_fault(tmp_path):
     async def scenario():
         limits = Limits(enforced=True, workers=1, schema_closure_files=1)
@@ -1049,6 +1582,61 @@ def test_cancellation_after_svrl_publication_rolls_back(tmp_path, monkeypatch):
             assert scope.cancelled_caught is True
             references, _next = await outputs.list()
             assert references == []
+
+    anyio.run(scenario)
+
+
+def test_batch_cancellation_rolls_back_only_this_batchs_artifacts(tmp_path, monkeypatch):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            keep = await outputs.put_bytes(
+                b"keep",
+                name="keep.txt",
+                media_type="text/plain",
+                kind="test",
+            )
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "rules.sch": RULES,
+                    "first.xml": VALID_DOCUMENT,
+                    "second.xml": INVALID_DOCUMENT,
+                },
+            )
+            from pyxsd.mcp import schematron as module
+
+            original = module._validate_captured
+
+            with anyio.CancelScope() as scope:
+
+                async def validate_then_cancel(
+                    service,
+                    request,
+                    capture,
+                    *,
+                    name_prefix="report",
+                    budget=None,
+                    deadline=None,
+                ):
+                    envelope = await original(
+                        service,
+                        request,
+                        capture,
+                        name_prefix=name_prefix,
+                        budget=budget,
+                        deadline=deadline,
+                    )
+                    if request.document.path == "first.xml" and not scope.cancel_called:
+                        scope.cancel()
+                    return envelope
+
+                monkeypatch.setattr(module, "_validate_captured", validate_then_cancel)
+                await validate_batch(service, workspace, ("first.xml", "second.xml"))
+
+            assert scope.cancelled_caught is True
+            references, _next = await outputs.list()
+            assert [reference.id for reference in references] == [keep.id]
 
     anyio.run(scenario)
 

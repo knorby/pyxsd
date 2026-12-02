@@ -28,6 +28,7 @@ from .contracts import (
     ArtifactRef,
     FileRef,
     Nonempty,
+    SchematronValidateDocumentsRequest,
     SchematronValidateRequest,
     ToolEnvelope,
     ToolFault,
@@ -55,6 +56,7 @@ __all__ = [
     "SchematronValidationResult",
     "ensure_supported_parameters",
     "run_schematron_validation",
+    "run_schematron_validation_documents",
 ]
 
 SchematronProjection = Literal["native-json", "svrl"]
@@ -255,6 +257,22 @@ def _schematron_provenance(
     return cast(dict[str, JsonValue], redact_xslt_json(cast(JsonValue, data)))
 
 
+def _schematron_documents_provenance(
+    capture: "InputCapture", request: SchematronValidateDocumentsRequest
+) -> dict[str, JsonValue]:
+    """Name the shared schema/resources and every document in request order."""
+    data: dict[str, JsonValue] = {
+        "workspace_id": capture.workspace_id,
+        "generation": capture.generation,
+        "schema": _file_entry(capture, request.schema.path),
+        "resources": [_file_entry(capture, ref.path) for ref in request.resources],
+        "documents": [_file_entry(capture, ref.path) for ref in request.documents],
+        "phase": request.phase,
+        "projection": request.projection,
+    }
+    return cast(dict[str, JsonValue], redact_xslt_json(cast(JsonValue, data)))
+
+
 def _artifact(reference: OutputRef) -> ArtifactRef:
     return ArtifactRef(
         id=reference.id,
@@ -360,15 +378,23 @@ async def _publish(
     svrl: bytes,
     native_json: bytes | None,
     provenance: dict[str, JsonValue],
+    *,
+    name_prefix: str = "report",
+    budget: int | None = None,
 ) -> ToolEnvelope:
-    """Publish this call's artifacts, rolling back only its own new entries."""
+    """Publish this call's artifacts, rolling back only its own new entries.
+
+    ``name_prefix`` keeps batch artifact names safe and deterministic by item
+    position without using a document path. ``budget`` lets a batch bound each
+    item's inline native JSON to a share of the response budget.
+    """
     outputs = service.outputs
     assert outputs is not None
     created: list[OutputRef] = []
     try:
         svrl_reference = await outputs.put_bytes(
             svrl,
-            name="report.svrl",
+            name=f"{name_prefix}.svrl",
             media_type="application/xml",
             kind="schematron-svrl",
         )
@@ -384,10 +410,11 @@ async def _publish(
         )
         artifacts = [_artifact(svrl_reference)]
         envelope = _envelope(result, provenance, artifacts)
-        if native_json is not None and _spill_needed(envelope, outputs.limits.result_bytes):
+        response_budget = outputs.limits.result_bytes if budget is None else budget
+        if native_json is not None and _spill_needed(envelope, response_budget):
             json_reference = await outputs.put_bytes(
                 native_json,
-                name="report.json",
+                name=f"{name_prefix}.json",
                 media_type="application/json",
                 kind="schematron-json",
             )
@@ -417,6 +444,69 @@ async def _publish(
         raise
 
 
+def _require_ready(service: "ExplorationService", parameters: Mapping[str, JsonValue]) -> None:
+    """Reject request-wide faults before capturing or starting a worker."""
+    ensure_supported_parameters(parameters)
+    if service.outputs is None:
+        raise ToolError("state_closed", "Output store is unavailable")
+
+
+async def _validate_captured(
+    service: "ExplorationService",
+    request: SchematronValidateRequest,
+    capture: "InputCapture",
+    *,
+    name_prefix: str = "report",
+    budget: int | None = None,
+    deadline: float | None = None,
+) -> ToolEnvelope:
+    """Validate one declared document against an existing capture."""
+    _schematron_inputs(capture, request)
+    operation = SchematronValidateOperation(
+        request_id=secrets.token_hex(16),
+        capture=capture_to_wire(capture),
+        schema=request.schema,
+        document=request.document,
+        resources=request.resources,
+        phase=request.phase,
+        parameters=dict(request.parameters),
+        projection=request.projection,
+    )
+    reply = await service.pool.run(operation, deadline=deadline)
+    outcome, svrl, native_json = _worker_result(reply, request)
+    return await _publish(
+        service,
+        request,
+        outcome,
+        svrl,
+        native_json,
+        _schematron_provenance(capture, request),
+        name_prefix=name_prefix,
+        budget=budget,
+    )
+
+
+async def _delete_created(service: "ExplorationService", artifact_ids: list[str]) -> None:
+    """Best-effort batch rollback that survives cancellation."""
+    outputs = service.outputs
+    if outputs is None:
+        return
+    with anyio.CancelScope(shield=True):
+        for artifact_id in reversed(artifact_ids):
+            with suppress(BaseException):
+                await outputs.delete(artifact_id)
+
+
+def _batch_item_budget(service: "ExplorationService", count: int) -> int | None:
+    """Bound each batch item's inline report to a share of the response budget."""
+    outputs = service.outputs
+    assert outputs is not None
+    total = outputs.limits.result_bytes
+    if total is None:
+        return None
+    return max(1, total // max(1, count))
+
+
 async def run_schematron_validation(
     service: "ExplorationService", request: SchematronValidateRequest
 ) -> ToolEnvelope:
@@ -430,35 +520,13 @@ async def run_schematron_validation(
     capture: InputCapture | None = None
     status = "error"
     try:
-        ensure_supported_parameters(request.parameters)
-        if service.outputs is None:
-            raise ToolError("state_closed", "Output store is unavailable")
+        _require_ready(service, request.parameters)
         refs = (request.schema, request.document, *request.resources)
         async with service.inputs.operation_capture(request.workspace_id, refs) as captured:
             capture = captured
-            _schematron_inputs(captured, request)
-            operation = SchematronValidateOperation(
-                request_id=secrets.token_hex(16),
-                capture=capture_to_wire(captured),
-                schema=request.schema,
-                document=request.document,
-                resources=request.resources,
-                phase=request.phase,
-                parameters=dict(request.parameters),
-                projection=request.projection,
-            )
             seconds = service.pool.limits.compile_query_seconds
             deadline = None if seconds is None else time.monotonic() + seconds
-            reply = await service.pool.run(operation, deadline=deadline)
-            outcome, svrl, native_json = _worker_result(reply, request)
-            envelope = await _publish(
-                service,
-                request,
-                outcome,
-                svrl,
-                native_json,
-                _schematron_provenance(captured, request),
-            )
+            envelope = await _validate_captured(service, request, captured, deadline=deadline)
         status = "ok"
         return envelope
     finally:
@@ -476,4 +544,94 @@ async def run_schematron_validation(
                     None,
                 )
             ),
+        )
+
+
+async def run_schematron_validation_documents(
+    service: "ExplorationService", request: SchematronValidateDocumentsRequest
+) -> ToolEnvelope:
+    """Validate independent documents against one shared Schematron schema.
+
+    One capture and one worker operation per document preserve native compile
+    and validate semantics. A document's operational fault becomes its own
+    redacted item and never changes a peer's verdict. Completed items retain
+    their own exact SVRL and optional native JSON artifacts with deterministic
+    position-based names. Request-wide empty, duplicate, path, parameter and
+    output-store faults keep their existing typed semantics.
+    """
+    started = time.monotonic()
+    capture: InputCapture | None = None
+    status = "error"
+    created: list[str] = []
+    try:
+        if not request.documents:
+            raise ToolError("invalid_argument", "Batch validation needs at least one item")
+        _require_ready(service, request.parameters)
+        if (
+            service.pool.limits.corpus_max_files is not None
+            and len(request.documents) > service.pool.limits.corpus_max_files
+        ):
+            raise ToolError("quota_exceeded", "Batch exceeds the operator file budget")
+        refs = (request.schema, *request.documents, *request.resources)
+        seconds = service.pool.limits.batch_seconds
+        deadline = None if seconds is None else time.monotonic() + seconds
+        async with service.inputs.operation_capture(request.workspace_id, refs) as captured:
+            capture = captured
+            budget = _batch_item_budget(service, len(request.documents))
+            items: list[SchematronDocumentResult] = []
+            artifacts: list[ArtifactRef] = []
+            for position, document in enumerate(request.documents, start=1):
+                item_request = SchematronValidateRequest(
+                    workspace_id=request.workspace_id,
+                    schema=request.schema,
+                    document=document,
+                    resources=request.resources,
+                    phase=request.phase,
+                    parameters=request.parameters,
+                    projection=request.projection,
+                )
+                try:
+                    envelope = await _validate_captured(
+                        service,
+                        item_request,
+                        captured,
+                        name_prefix=f"report-{position}",
+                        budget=budget,
+                        deadline=deadline,
+                    )
+                except ToolError as exc:
+                    items.append(
+                        SchematronDocumentResult(
+                            document=document, fault=_redacted_fault(exc.fault)
+                        )
+                    )
+                    continue
+                created.extend(artifact.id for artifact in envelope.artifacts)
+                artifacts.extend(envelope.artifacts)
+                result = SchematronValidationResult.model_validate_json(
+                    json.dumps(envelope.data, ensure_ascii=False, allow_nan=False)
+                )
+                items.append(
+                    SchematronDocumentResult(
+                        document=document, outcome=result.outcome, report=result.report
+                    )
+                )
+            batch = SchematronDocumentsResult(items=tuple(items))
+            envelope = ToolEnvelope(
+                data=batch.model_dump(mode="json"),
+                provenance=_schematron_documents_provenance(captured, request),
+                artifacts=artifacts,
+            )
+        status = "ok"
+        return envelope
+    except BaseException:
+        await _delete_created(service, created)
+        raise
+    finally:
+        service.audit.emit(
+            operation="schematron_validate_documents",
+            status=status,
+            duration=time.monotonic() - started,
+            workspace_id=None if capture is None else capture.workspace_id,
+            generation=None if capture is None else capture.generation,
         )
