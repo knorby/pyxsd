@@ -946,6 +946,53 @@ def test_inline_native_json_is_redacted_but_svrl_artifact_stays_exact(tmp_path):
     anyio.run(scenario)
 
 
+def test_inline_native_json_redacts_adversarial_paths_and_credentials(tmp_path):
+    sensitive = (
+        "../Users/alice/private.txt ./Users/alice/private.txt "
+        "docs-/Users/alice/private.txt file:/Users/alice/private.xml "
+        'Authorization: Digest username="u", realm="r", nonce="n", '
+        'uri="/Users/alice/x", response="abc" '
+        "Authorization: Negotiate negotiated-token client_secret=client-value"
+    )
+    schema = f"""<schema xmlns="{NS}">
+  <pattern id="p">
+    <rule context="/root">
+      <assert id="adversarial" test="false()">{sensitive}</assert>
+    </rule>
+  </pattern>
+</schema>"""
+    files = {"adversarial.sch": schema, "bad.xml": INVALID_DOCUMENT}
+
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(inputs, workspace, files)
+            expected = native_report(tmp_path, files, "adversarial.sch", "bad.xml")
+            envelope = await validate(
+                service, workspace, schema="adversarial.sch", document="bad.xml"
+            )
+            result = result_of(envelope)
+            assert result.report.native_json is None
+            inline = json.dumps(result.report.data, ensure_ascii=False)
+            for raw in (
+                "../Users/alice",
+                "./Users/alice",
+                "docs-/Users",
+                "file:/Users/alice",
+                "username=",
+                "response=",
+                "negotiated-token",
+                "client_secret=",
+            ):
+                assert raw not in inline
+            assert "[redacted]" in inline
+            svrl = await artifact_bytes(outputs, result.report.svrl)
+            assert svrl == expected.to_svrl().encode()
+            assert b"negotiated-token" in svrl
+            assert b"../Users/alice" in svrl
+
+    anyio.run(scenario)
+
+
 def test_native_json_spill_keeps_exact_bytes_with_sensitive_content(tmp_path):
     async def scenario():
         limits = Limits(enforced=True, workers=1, result_bytes=6144)

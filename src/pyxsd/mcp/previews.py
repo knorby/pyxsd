@@ -7,21 +7,25 @@ import json
 import secrets
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
+
+import anyio
 
 from pydantic import JsonValue, model_validator
 
 from .audit import AuditLogger
 from .cache import xslt_preview_cache_key
 from .captures import CaptureFile, InputCapture
-from .contracts import ArtifactRef, FileRef, Nonempty, SchemaRef, WireModel
+from .contracts import ArtifactRef, FileRef, Nonempty, SchemaRef, ToolEnvelope, WireModel
 from .errors import ToolError
 from .execution import TrustedLocalExecution
 from .inputs import SessionInputs
 from .output_store import OutputRef, OutputStore
 from .redaction import redact_xslt_diagnostic
+from .responses import render_result
 from .safe_io import SafeDirectory, validate_paths
 from .transforms import (
     PipelineTransformSpec,
@@ -159,6 +163,63 @@ def _truncate_diff(content: bytes, limit: int | None) -> bytes:
     return content[: limit - len(_DIFF_TRUNCATED)] + _DIFF_TRUNCATED
 
 
+async def _delete_created(outputs: OutputStore, artifact_ids: list[str]) -> None:
+    """Best-effort reverse rollback that survives cancellation."""
+    with anyio.CancelScope(shield=True):
+        for artifact_id in reversed(artifact_ids):
+            with suppress(BaseException):
+                await outputs.delete(artifact_id)
+
+
+class _TrackedOutputs:
+    """Record response-spill artifacts for the surrounding publication rollback."""
+
+    def __init__(self, outputs: OutputStore, created: list[str]) -> None:
+        self._outputs = outputs
+        self._created = created
+        self.limits = outputs.limits
+
+    async def put_bytes(
+        self,
+        content: bytes,
+        *,
+        name: str,
+        media_type: str,
+        kind: str,
+        metadata: dict[str, JsonValue] | None = None,
+        limit: int | None = None,
+    ) -> OutputRef:
+        # Shield only the store commit.  The returned reference is recorded
+        # before the next checkpoint, so cancellation cannot orphan it.
+        with anyio.CancelScope(shield=True):
+            reference = await self._outputs.put_bytes(
+                content,
+                name=name,
+                media_type=media_type,
+                kind=kind,
+                metadata=metadata,
+                limit=limit,
+            )
+        self._created.append(reference.id)
+        await anyio.lowlevel.checkpoint()
+        return reference
+
+
+async def _render_summary(
+    envelope: ToolEnvelope, outputs: OutputStore, created: list[str]
+) -> ToolEnvelope:
+    """Render the exact XSLT response inside its rollback scope."""
+    tracked = cast(OutputStore, _TrackedOutputs(outputs, created))
+    rendered = await render_result(envelope, tracked, spill=True)
+    summary = ToolEnvelope.model_validate_json(
+        json.dumps(rendered["structuredContent"], ensure_ascii=False, allow_nan=False)
+    )
+    # The tool adapter renders the returned summary once more.  Verify that the
+    # exact summary, including any result-artifact path, is on the direct path.
+    await render_result(summary, tracked, spill=False)
+    return summary
+
+
 class PreviewOperation(Operation):
     kind: Literal["preview"] = "preview"
     role: Literal["execution"] = "execution"
@@ -190,7 +251,7 @@ class PreviewService:
 
     async def preview(
         self, workspace_id: str, request: PreviewTransformRequest
-    ) -> PreviewRecord | XsltPreviewRecord:
+    ) -> PreviewRecord | XsltPreviewRecord | ToolEnvelope:
         if isinstance(request.transform, XsltTransformSpec):
             return await self._preview_xslt(workspace_id, request, request.transform)
         if self.backend != "trusted-local":
@@ -235,7 +296,7 @@ class PreviewService:
 
     async def _preview_xslt(
         self, workspace_id: str, request: PreviewTransformRequest, spec: XsltTransformSpec
-    ) -> XsltPreviewRecord:
+    ) -> ToolEnvelope:
         if request.document is None and request.source_schema is not None:
             raise ToolError("invalid_argument", "Source validation requires a document")
         refs = (
@@ -270,6 +331,9 @@ class PreviewService:
             )
             cache_key = xslt_preview_cache_key(operation, self.limits, workspace_id=workspace_id)
             started = time.monotonic()
+            created: list[str] = []
+            candidate_digest: str | None = None
+            status = "error"
             try:
                 reply = await self.pool.run(
                     operation,
@@ -292,14 +356,23 @@ class PreviewService:
                         operation.document.path
                     ]
                 result = XsltPreviewResult.model_validate(reply.result)
-                record = await self._record_xslt(operation, capture, result, original)
+                record = await self._record_xslt(operation, capture, result, original, created)
+                envelope = ToolEnvelope(data=record.model_dump(mode="json"))
+                summary = await _render_summary(envelope, self.outputs, created)
+                candidate_digest = record.candidate.digest
+                status = "ok"
+                return summary
             except BaseException:
-                self._audit_xslt(cache_key, started, "error", capture)
+                await _delete_created(self.outputs, created)
                 raise
-            self._audit_xslt(
-                cache_key, started, "ok", capture, candidate_digest=record.candidate.digest
-            )
-            return record
+            finally:
+                self._audit_xslt(
+                    cache_key,
+                    started,
+                    status,
+                    capture,
+                    candidate_digest=candidate_digest if status == "ok" else None,
+                )
 
     def _audit_xslt(
         self,
@@ -328,77 +401,92 @@ class PreviewService:
         capture: InputCapture,
         result: XsltPreviewResult,
         original: bytes | None,
+        created: list[str],
     ) -> XsltPreviewRecord:
-        created: list[ArtifactRef] = []
-        try:
-            diff_ref = structural_ref = None
-            content = base64.b64decode(result.principal.data)
-            if original is not None:
-                diff_ref = await self._put_diff(
-                    original, content, limit=self.limits.result_bytes, redact=True
-                )
-                created.append(diff_ref)
-                structural_ref = await self._put_structural(
-                    result.structural_diff,
-                    limit=self.limits.result_bytes,
-                    ensure_ascii=False,
-                )
-                created.append(structural_ref)
-            report_ref = await self._put_report(
-                result.report, limit=self.limits.result_bytes, ensure_ascii=False
+        diff_ref = structural_ref = None
+        content = base64.b64decode(result.principal.data)
+        if original is not None:
+            diff_ref = await self._put_diff(
+                original,
+                content,
+                limit=self.limits.result_bytes,
+                redact=True,
+                tracked=created,
             )
-            created.append(report_ref)
-            candidate_ref = await self._put_xslt(
-                content, result.principal.serialization, "candidate", "preview-candidate"
+            structural_ref = await self._put_structural(
+                result.structural_diff,
+                limit=self.limits.result_bytes,
+                ensure_ascii=False,
+                tracked=created,
             )
-            created.append(candidate_ref)
-            secondary: list[XsltSecondaryArtifact] = []
-            for index, (uri, entry) in enumerate(
-                sorted(result.secondary.items(), key=lambda item: item[0]), start=1
-            ):
-                artifact = await self._put_xslt(
-                    base64.b64decode(entry.data),
-                    entry.serialization,
-                    f"secondary-{index}",
-                    "preview-secondary",
-                )
-                created.append(artifact)
-                secondary.append(
-                    XsltSecondaryArtifact(
-                        uri=uri,
-                        artifact=artifact,
-                        serialization=entry.serialization,
-                    )
-                )
-            return XsltPreviewRecord(
-                id=operation.request_id,
-                workspace_id=capture.workspace_id,
-                generation=capture.generation,
-                candidate=candidate_ref,
-                report=report_ref,
-                diff=diff_ref,
-                structural_diff=structural_ref,
-                valid=result.valid,
-                well_formed=result.well_formed,
-                xslt=XsltPreviewDetails(
-                    principal_uri=operation.transform.output_uri,
-                    initial_template=operation.transform.initial_template,
-                    initial_mode=operation.transform.initial_mode,
-                    serialization=result.principal.serialization,
-                    secondary=secondary,
-                    messages=result.messages,
-                ),
+        report_ref = await self._put_report(
+            result.report,
+            limit=self.limits.result_bytes,
+            ensure_ascii=False,
+            tracked=created,
+        )
+        candidate_ref = await self._put_xslt(
+            content,
+            result.principal.serialization,
+            "candidate",
+            "preview-candidate",
+            tracked=created,
+        )
+        secondary: list[XsltSecondaryArtifact] = []
+        for index, (uri, entry) in enumerate(
+            sorted(result.secondary.items(), key=lambda item: item[0]), start=1
+        ):
+            artifact = await self._put_xslt(
+                base64.b64decode(entry.data),
+                entry.serialization,
+                f"secondary-{index}",
+                "preview-secondary",
+                tracked=created,
             )
-        except BaseException:
-            for reference in reversed(created):
-                await self.outputs.delete(reference.id)
-            raise
+            secondary.append(
+                XsltSecondaryArtifact(
+                    uri=uri,
+                    artifact=artifact,
+                    serialization=entry.serialization,
+                )
+            )
+        return XsltPreviewRecord(
+            id=operation.request_id,
+            workspace_id=capture.workspace_id,
+            generation=capture.generation,
+            candidate=candidate_ref,
+            report=report_ref,
+            diff=diff_ref,
+            structural_diff=structural_ref,
+            valid=result.valid,
+            well_formed=result.well_formed,
+            xslt=XsltPreviewDetails(
+                principal_uri=operation.transform.output_uri,
+                initial_template=operation.transform.initial_template,
+                initial_mode=operation.transform.initial_mode,
+                serialization=result.principal.serialization,
+                secondary=secondary,
+                messages=result.messages,
+            ),
+        )
 
     async def _put_xslt(
-        self, content: bytes, serialization: XsltSerialization, stem: str, kind: str
+        self,
+        content: bytes,
+        serialization: XsltSerialization,
+        stem: str,
+        kind: str,
+        *,
+        tracked: list[str] | None = None,
     ) -> ArtifactRef:
         _, media = _XSLT_MEDIA[serialization.method]
-        return await self._put(content, media, name=_artifact_name(stem, serialization), kind=kind)
+        return await self._put(
+            content,
+            media,
+            name=_artifact_name(stem, serialization),
+            kind=kind,
+            tracked=tracked,
+        )
 
     async def _put(
         self,
@@ -408,12 +496,22 @@ class PreviewService:
         name: str,
         kind: str,
         limit: int | None = None,
+        tracked: list[str] | None = None,
     ) -> ArtifactRef:
-        return _artifact(
-            await self.outputs.put_bytes(
+        if tracked is None:
+            reference = await self.outputs.put_bytes(
                 content, name=name, media_type=media, kind=kind, limit=limit
             )
-        )
+        else:
+            # Shield only the store commit; record the returned reference before
+            # the next checkpoint so cancellation cannot orphan it.
+            with anyio.CancelScope(shield=True):
+                reference = await self.outputs.put_bytes(
+                    content, name=name, media_type=media, kind=kind, limit=limit
+                )
+            tracked.append(reference.id)
+            await anyio.lowlevel.checkpoint()
+        return _artifact(reference)
 
     async def _execute(
         self, operation: PreviewOperation, capture: InputCapture, *, deadline: float | None
@@ -637,6 +735,7 @@ class PreviewService:
         *,
         limit: int | None = None,
         ensure_ascii: bool = True,
+        tracked: list[str] | None = None,
     ) -> ArtifactRef:
         return await self._put(
             json.dumps(report, separators=(",", ":"), ensure_ascii=ensure_ascii).encode(),
@@ -644,6 +743,7 @@ class PreviewService:
             name="report.json",
             kind="preview-report",
             limit=limit,
+            tracked=tracked,
         )
 
     async def _put_diff(
@@ -653,6 +753,7 @@ class PreviewService:
         *,
         limit: int | None = None,
         redact: bool = False,
+        tracked: list[str] | None = None,
     ) -> ArtifactRef:
         diff = "".join(
             difflib.unified_diff(
@@ -670,6 +771,7 @@ class PreviewService:
             name="candidate.diff",
             kind="preview-diff",
             limit=limit,
+            tracked=tracked,
         )
 
     async def _put_structural(
@@ -678,6 +780,7 @@ class PreviewService:
         *,
         limit: int | None = None,
         ensure_ascii: bool = True,
+        tracked: list[str] | None = None,
     ) -> ArtifactRef:
         return await self._put(
             json.dumps(structural, separators=(",", ":"), ensure_ascii=ensure_ascii).encode(),
@@ -685,6 +788,7 @@ class PreviewService:
             name="structural.json",
             kind="preview-structural",
             limit=limit,
+            tracked=tracked,
         )
 
     @staticmethod

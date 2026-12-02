@@ -897,28 +897,41 @@ def test_xslt_reply_frame_budget_covers_bounded_sidecars(tmp_path):
 
 def test_xslt_message_redaction_covers_paths_and_secret_assignments():
     message = (
-        "open /Users/alice/private.txt and C:\\Users\\alice\\data.xml; "
+        "open /Users/alice/private.txt ../Users/alice/private.txt "
+        "./Users/alice/private.txt docs-/Users/alice/private.txt "
         "file:/Users/alice/private.xml C:/Users/alice/data.xml "
+        "C:\\Users\\alice\\data.xml "
         "path:/Users/alice/x access_token=abc123 password: hunter2 "
-        "client_secret=client-value refresh_token=refresh-value "
-        "Authorization: Bearer secret-token AUTHORIZATION: bearer MixedCase123 "
+        "client_secret=client-value refresh_token=refresh-value\n"
+        'Authorization: Digest username="u", realm="r", nonce="n", '
+        'uri="/Users/alice/x", response="abc"\n'
+        "AUTHORIZATION: Bearer secret-token\n"
+        "Authorization: Negotiate negotiated-token\n"
         "/Volumes/private /Applications/Secret.app /usr/local/private "
         "https://example.invalid/Users/alice "
         "https://example.com/home/index.html "
-        "https://example.com/docs/var/1.2 https://example.test/a/b"
+        "https://example.com/docs/var/1.2 "
+        "https://host//Users/alice "
+        "https://xn--r8jz45g.example/Users/alice "
+        "https://example.test/a/b"
     )
     redacted = worker_main._bound_messages(
         [XsltPreviewMessage(text=message, terminate=False)], Limits()
     )
     assert redacted[0].text == (
-        "open [redacted] and [redacted]; [redacted] [redacted] "
-        "path:[redacted] access_token=[redacted] password: [redacted] "
-        "client_secret=[redacted] refresh_token=[redacted] "
-        "Authorization: [redacted] AUTHORIZATION: [redacted] "
+        "open [redacted] ..[redacted] .[redacted] docs-[redacted] "
+        "[redacted] [redacted] [redacted] path:[redacted] access_token=[redacted] "
+        "password: [redacted] client_secret=[redacted] refresh_token=[redacted]\n"
+        "Authorization: [redacted]\n"
+        "AUTHORIZATION: [redacted]\n"
+        "Authorization: [redacted]\n"
         "[redacted] [redacted] [redacted] "
         "https://example.invalid/Users/alice "
         "https://example.com/home/index.html "
-        "https://example.com/docs/var/1.2 https://example.test/a/b"
+        "https://example.com/docs/var/1.2 "
+        "https://host//Users/alice "
+        "https://xn--r8jz45g.example/Users/alice "
+        "https://example.test/a/b"
     )
 
 

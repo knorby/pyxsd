@@ -108,9 +108,19 @@ async def _xslt_preview(service, workspace, style, **options):
     return await service.preview(workspace, request)
 
 
+async def _xslt_record(service, workspace, style, **options):
+    envelope = await _xslt_preview(service, workspace, style, **options)
+    data = envelope.data
+    if isinstance(data, dict) and "summary" in data:
+        reference = next(artifact for artifact in envelope.artifacts if artifact.kind == "result")
+        retained = await service.outputs.read(reference.id, offset=0, length=reference.size)
+        data = json.loads(retained)["data"]
+    return XsltPreviewRecord.model_validate(data)
+
+
 def test_xslt_derived_artifacts_are_bounded_by_result_bytes(tmp_path):
-    limits = Limits(enforced=True, workers=1, output_bytes=4096, result_bytes=256, page_items=50)
-    markup = "<root>" + "<i>x</i>" * 40 + "</root>"
+    limits = Limits(enforced=True, workers=1, output_bytes=8192, result_bytes=2048, page_items=50)
+    markup = "<root>" + "<i>x</i>" * 300 + "</root>"
     style = sheet(
         '<xsl:output omit-xml-declaration="yes" indent="no"/>'
         f'<xsl:template match="/">{markup}</xsl:template>'
@@ -121,13 +131,12 @@ def test_xslt_derived_artifacts_are_bounded_by_result_bytes(tmp_path):
             service,
             workspace,
         ):
-            record = await _xslt_preview(
+            record = await _xslt_record(
                 service,
                 workspace,
                 style,
                 document=FileRef(path="document.xml"),
             )
-            assert isinstance(record, XsltPreviewRecord)
             candidate = await service.outputs.read(record.candidate.id, offset=0, length=8192)
             assert candidate == markup.encode()
             assert record.candidate.size == len(candidate)
@@ -209,7 +218,7 @@ def test_xslt_sidecar_budget_marks_relaxng_diagnostics_incomplete(tmp_path):
             enforced=True,
             workers=1,
             output_bytes=4096,
-            result_bytes=700,
+            result_bytes=1600,
             page_items=50,
         )
         for format, schema, marked in (
@@ -223,14 +232,13 @@ def test_xslt_sidecar_budget_marks_relaxng_diagnostics_incomplete(tmp_path):
                 await service.inputs.put_files(
                     workspace, [InlineFile(path="schema.xml", text=schema)]
                 )
-                record = await _xslt_preview(
+                record = await _xslt_record(
                     service,
                     workspace,
                     style,
                     target_schema=SchemaRef(format=format, source=FileRef(path="schema.xml")),
                     recipe={"initial_template": "start"},
                 )
-                assert isinstance(record, XsltPreviewRecord)
                 report = json.loads(
                     await service.outputs.read(
                         record.report.id, offset=0, length=limits.result_bytes

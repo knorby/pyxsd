@@ -822,6 +822,8 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
                     )[0]
                     raise ToolError("invalid_argument", issue["msg"]) from exc
                 record = await services.previews.preview(workspace_id, request)
+                if isinstance(record, ToolEnvelope):
+                    return record
                 return ToolEnvelope(data=record.model_dump(mode="json"))
 
             return await _invoke(services, operation)

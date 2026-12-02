@@ -576,6 +576,9 @@ def test_successful_message_redacts_source_host_uri_and_keeps_principal_bytes(pr
     "value,expected",
     [
         ("file:/Users/alice/private.xml", "diagnostic [redacted]"),
+        ("../Users/alice/private.txt", "diagnostic ..[redacted]"),
+        ("./Users/alice/private.txt", "diagnostic .[redacted]"),
+        ("docs-/Users/alice/private.txt", "diagnostic docs-[redacted]"),
         ("C:/Users/alice/data.xml", "diagnostic [redacted]"),
         ("path:/Users/alice/x", "diagnostic path:[redacted]"),
         ("/Volumes/private/data.xml", "diagnostic [redacted]"),
@@ -583,6 +586,12 @@ def test_successful_message_redacts_source_host_uri_and_keeps_principal_bytes(pr
         ("/usr/local/private", "diagnostic [redacted]"),
         ("client_secret=client-value", "diagnostic client_secret=[redacted]"),
         ("refresh_token=refresh-value", "diagnostic refresh_token=[redacted]"),
+        (
+            'Authorization: Digest username="u", realm="r", nonce="n", '
+            'uri="/Users/alice/x", response="abc"',
+            "diagnostic Authorization: [redacted]",
+        ),
+        ("Authorization: Negotiate negotiated-token", "diagnostic Authorization: [redacted]"),
         ("Authorization: Bearer abc123", "diagnostic Authorization: [redacted]"),
         (
             "AUTHORIZATION: bearer MixedCase123",
@@ -617,6 +626,8 @@ def test_successful_message_redacts_common_diagnostic_bypass_spellings(preview, 
         "https://example.invalid/Users/alice",
         "https://example.com/home/index.html",
         "https://example.com/docs/var/1.2",
+        "https://host//Users/alice",
+        "https://xn--r8jz45g.example/Users/alice",
         "https://example.test/a/b?token=visible",
     ],
 )
@@ -763,6 +774,49 @@ def test_message_redaction_precedes_aggregate_budget(tmp_path):
             assert all(message["text"].count("[redacted]") == 100 for message in messages)
             assert "file://" not in retained.decode("utf-8")
             assert "/Users/alice" not in retained.decode("utf-8")
+
+    anyio.run(scenario)
+
+
+def test_xslt_tool_spill_keeps_one_result_artifact(tmp_path):
+    style = sheet(
+        '<xsl:template name="start">'
+        '<xsl:result-document href="first.txt" method="text">first</xsl:result-document>'
+        '<xsl:result-document href="second.txt" method="text">second</xsl:result-document>'
+        '<xsl:result-document href="third.txt" method="text">third</xsl:result-document>'
+        '<xsl:result-document href="fourth.txt" method="text">fourth</xsl:result-document>'
+        "<out/>"
+        "</xsl:template>"
+    )
+    limits = Limits(enforced=True, output_bytes=8192, result_bytes=2048)
+
+    async def scenario():
+        async with connected(
+            tmp_path,
+            enabled_groups={"workspaces", "execution"},
+            limits=limits,
+        ) as (client, services):
+            workspace = await create_workspace(client)
+            put = await client.call_tool(
+                "pyxsd_put_files",
+                {"workspace_id": workspace, "files": [{"path": "main.xsl", "text": style}]},
+            )
+            assert not put.is_error
+            err, data = await invoke(
+                client,
+                workspace,
+                recipe={
+                    "initial_template": "start",
+                    "output_uri": "https://results.invalid/base.xml",
+                },
+            )
+            assert not err, data
+            assert "summary" in data
+            entries, cursor = await services.outputs.list()
+            assert cursor is None
+            assert [entry.kind for entry in entries].count("result") == 1
+            result = next(entry for entry in entries if entry.kind == "result")
+            assert data["bytes"] == result.size
 
     anyio.run(scenario)
 
