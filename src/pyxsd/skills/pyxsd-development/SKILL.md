@@ -1,11 +1,17 @@
 ---
 name: pyxsd-development
-description: Build Python bindings from XML Schemas with pyxsd — compile once, parse many, repair exact occurrences, and revalidate fresh.
+description: Build Python bindings from XML Schemas with pyxsd — compile once, parse many, repair exact occurrences, and revalidate fresh. Also covers XSLT compile-once workflows and engine suites, and Schematron routing.
 ---
 
 # pyxsd development workflow
 
 Use this skill whenever you map XML documents to Python objects with pyxsd.
+
+For XSLT, use `pyxsd-xslt` to compile once and reuse the compiled stylesheet.
+In the source checkout, select `xslt-engine` for compiler and runtime changes
+or `xslt-operations` for scheduler, recovery, and limit changes with
+`python scripts/test_suite.py`. For standalone Schematron, follow `pyxsd-cli`
+or `pyxsd-mcp` to the dedicated command or tools.
 
 ## Core rules
 

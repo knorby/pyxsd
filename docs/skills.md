@@ -16,6 +16,11 @@ environment without the optional MCP dependencies installed.
 - **pyxsd-mcp** — drive pyxsd through MCP: session inputs, XSD or RELAX NG
   validation with exact occurrences, direct comparisons, transform previews,
   data conversion, exports, and retained local outputs.
+- **pyxsd-xslt** — compile a stylesheet once, validate source and target
+  documents when needed, and handle principal and secondary results.
+
+For standalone {doc}`schematron`, use `pyxsd-cli` for the `pyxsd schematron`
+command or `pyxsd-mcp` for the dedicated Schematron tools.
 
 ## Using skills
 
@@ -35,7 +40,7 @@ you name. There is no global home-directory install.
 ## Install with npx skills
 
 With Node.js 22.20 or newer, the [Vercel Skills CLI](https://github.com/vercel-labs/skills)
-discovers all four skills from the repository root. To inspect them without
+discovers all five skills from the repository root. To inspect them without
 installing anything:
 
 ```bash
@@ -71,7 +76,7 @@ optional dependencies and routes structured or occurrence-level work to Python
 or MCP. The MCP skill covers local stdio session inputs, cursor-paginated issues,
 direct results, schema comparison, transform previews, data conversion, retained
 output artifacts, and how each falls back to the Python/CLI workflow when the
-server is not installed. For XSLT, use {doc}`xslt`; it documents the Python,
+server is not installed. The XSLT skill points to {doc}`xslt` for the Python,
 command-line, and clean MCP routes and their measured capability limits.
 
 ## Evaluation status

@@ -20,7 +20,7 @@ pytest.importorskip("mcp")
 import anyio
 from mcp.client.stdio import stdio_client
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, StdioServerParameters, types
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -51,7 +51,13 @@ def _assert_wheel_resources(wheel: Path) -> None:
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
     skills = {skill.name for skill in list_skills()}
-    assert skills and not any("schematron" in name.lower() for name in skills)
+    assert skills == {
+        "pyxsd-cli",
+        "pyxsd-development",
+        "pyxsd-mcp",
+        "pyxsd-xml-doctor",
+        "pyxsd-xslt",
+    }
     for skill in skills:
         assert f"pyxsd/skills/{skill}/SKILL.md" in names
     assert any(
@@ -309,6 +315,8 @@ def test_documented_stdio_workflow_runs_against_the_installed_entry_point(tmp_pa
 
 @pytest.mark.parametrize("launch", ["module", "registry"])
 def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, launch):
+    fixtures = ROOT / "tests/fixtures/xslt/docs"
+
     async def scenario():
         if launch == "registry":
             if shutil.which("uvx") is None:
@@ -342,7 +350,21 @@ def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, 
                 initialized = await client.initialize()
                 assert initialized.capabilities.tools is not None
                 names = {tool.name for tool in (await client.list_tools()).tools}
-                assert "pyxsd_preview_transform" in names
+                assert {
+                    "pyxsd_preview_transform",
+                    "pyxsd_read_artifact",
+                    "pyxsd_schematron_validate",
+                    "pyxsd_schematron_validate_documents",
+                } <= names
+                uri = "pyxsd://skills/pyxsd-xslt/SKILL.md"
+                assert uri in {
+                    str(resource.uri) for resource in (await client.list_resources()).resources
+                }
+                (resource,) = (await client.read_resource(uri)).contents
+                assert isinstance(resource, types.TextResourceContents)
+                assert resource.text == (ROOT / "src/pyxsd/skills/pyxsd-xslt/SKILL.md").read_text(
+                    encoding="utf-8"
+                )
                 created = await client.call_tool(
                     "pyxsd_manage_workspace",
                     {"action": "create"},
@@ -353,22 +375,14 @@ def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, 
                     {
                         "workspace_id": workspace,
                         "files": [
-                            {
-                                "path": "order.xsd",
-                                "text": (
-                                    '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
-                                    '<xs:element name="order" type="xs:int"/></xs:schema>'
-                                ),
-                            },
-                            {"path": "order.xml", "text": "<order>42</order>"},
-                            {
-                                "path": "main.xsl",
-                                "text": (
-                                    '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" '
-                                    'version="3.0"><xsl:template name="start">'
-                                    "<out>installed</out></xsl:template></xsl:stylesheet>"
-                                ),
-                            },
+                            {"path": name, "text": (fixtures / name).read_text(encoding="utf-8")}
+                            for name in (
+                                "orders.xml",
+                                "orders.xsd",
+                                "summary.xsd",
+                                "report.xsl",
+                                "shared/common.xsl",
+                            )
                         ],
                     },
                 )
@@ -377,11 +391,16 @@ def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, 
                     "pyxsd_preview_transform",
                     {
                         "workspace_id": workspace,
+                        "document": {"path": "orders.xml"},
+                        "source_schema": {"source": {"path": "orders.xsd"}},
+                        "target_schema": {"source": {"path": "summary.xsd"}},
                         "transform": {
                             "kind": "xslt",
-                            "stylesheet": {"path": "main.xsl"},
-                            "initial_template": "start",
-                            "method": "text",
+                            "stylesheet": {"path": "report.xsl"},
+                            "resources": [{"path": "shared/common.xsl"}],
+                            "parameters": {"Q{urn:example}mode": "full"},
+                            "static_parameters": {"{urn:example}debug": "true"},
+                            "output_uri": "https://example.test/output/",
                         },
                     },
                 )
@@ -391,14 +410,22 @@ def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, 
                     "pyxsd_read_artifact", {"artifact_id": record["candidate"]["id"]}
                 )
                 content = base64.b64decode(artifact.structured_content["data"]["data"])
-                assert content == b"installed"
+                assert content == b"<summary>2</summary>"
+                assert record["valid"] is True
                 assert record["candidate"]["digest"] == hashlib.sha256(content).hexdigest()
+                (secondary,) = record["xslt"]["secondary"]
+                assert secondary["uri"] == "https://example.test/output/detail.txt"
+                assert len(record["xslt"]["messages"]) == 1
+                artifact = await client.call_tool(
+                    "pyxsd_read_artifact", {"artifact_id": secondary["artifact"]["id"]}
+                )
+                assert base64.b64decode(artifact.structured_content["data"]["data"]) == b"full"
                 refused = await client.call_tool(
                     "pyxsd_preview_transform",
                     {
                         "workspace_id": workspace,
-                        "document": {"path": "order.xml"},
-                        "source_schema": {"source": {"path": "order.xsd"}},
+                        "document": {"path": "orders.xml"},
+                        "source_schema": {"source": {"path": "orders.xsd"}},
                         "transform": {
                             "kind": "python",
                             "source": ("def transform(document, context):\n    return None\n"),
@@ -410,6 +437,7 @@ def test_installed_artifact_executes_clean_xslt_with_disabled_backend(tmp_path, 
                     "execution_unavailable"
                 )
         assert not (tmp_path / ".pyxsd").exists()
+        assert not (tmp_path / "detail.txt").exists()
 
     anyio.run(scenario)
 

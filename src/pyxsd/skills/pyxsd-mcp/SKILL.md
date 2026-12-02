@@ -9,7 +9,7 @@ Use this skill when an MCP client must use the pyxsd server. The primary launch
 method is `uvx --from 'pyxsd[mcp]' pyxsd-mcp`. Alternatively, install with
 `pip install 'pyxsd[mcp]'` and launch `pyxsd-mcp` directly. Install
 `pyxsd[mcp-all]` when Pydantic and Arrow tools should be available together;
-that install still leaves transform execution disabled. The server is local
+that install does not enable trusted-local execution. The server is local
 stdio only; there is no HTTP or remote mode. Everything below also has a
 Python/CLI fallback when the server is absent.
 
@@ -180,16 +180,25 @@ at the project's own schema/fixture tree; example families document their
 pinned sources in their READMEs.
 
 For a source-to-target migration: compare old/new with the corpus, preview a
-transform (`pyxsd_preview_transform` — validation happens in clean workers on
-the retained candidate bytes), and inspect the candidate, report, byte diff, and
-structural diff. There is no commit or publication tool. If the candidate should
+transform (`pyxsd_preview_transform`), and inspect the candidate, report, byte
+diff, and structural diff. There is no commit or publication tool. If the candidate should
 persist in a project, read its bytes and write the file with the client's own file
 tools.
 
 ## Previews and exports
 
-`pyxsd_preview_transform` requires explicit trusted-local execution. Select it
-with `pyxsd-mcp --execution-backend trusted-local`; with no CLI value,
+For stylesheets, call `pyxsd_preview_transform` with `"kind": "xslt"` in
+`transform`. It runs in a clean worker with `execution_backend=disabled`.
+Use `pyxsd-xslt` for declared resources, validation, and result artifacts.
+
+For standalone Schematron, use `pyxsd_schematron_validate` or
+`pyxsd_schematron_validate_documents`, separate from `SchemaRef` and
+`pyxsd_validate_document`. See the [MCP guide](https://pyxsd.knorby.com/mcp.html)
+for captured resources, phases, projections, and batch outcomes.
+
+Python and pipeline recipes in `pyxsd_preview_transform` require explicit
+trusted-local execution. Select it with `pyxsd-mcp --execution-backend trusted-local`;
+with no CLI value,
 `PYXSD_MCP_EXECUTION_BACKEND=trusted-local` does the same, and an explicit
 `disabled` value overrides it. It runs code with the launching user's
 privileges, not in a sandbox. Invalid and malformed candidates remain

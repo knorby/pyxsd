@@ -31,6 +31,13 @@ def test_final_discovery_and_atomic_manifests(tmp_path):
             assert response["ttlMs"] >= 0
             assert response["cacheScope"] == "public"
             assert len(response["skills"]) == len(list_skills())
+            assert {entry["frontmatter"]["name"] for entry in response["skills"]} == {
+                "pyxsd-cli",
+                "pyxsd-development",
+                "pyxsd-mcp",
+                "pyxsd-xml-doctor",
+                "pyxsd-xslt",
+            }
             for entry in response["skills"]:
                 name = entry["frontmatter"]["name"]
                 exported = export_skill(name, tmp_path)
