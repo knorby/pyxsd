@@ -425,3 +425,157 @@ def test_changed_capture_dependency_evicts_the_cached_schema(tmp_path):
         assert cache.info().entries == 0
     finally:
         cache.close()
+
+
+def _xslt_operation(tmp_path: Path):
+    from pyxsd.mcp.contracts import FileRef, SchemaRef
+    from pyxsd.mcp.transforms import XsltTransformSpec
+    from pyxsd.mcp.worker_protocol import (
+        CaptureFileMessage,
+        CaptureMessage,
+        XsltPreviewOperation,
+    )
+
+    files = {
+        "main.xsl": (
+            b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" '
+            b'version="3.0"><xsl:param name="mode"/><xsl:template name="start">'
+            b"<out/></xsl:template></xsl:stylesheet>"
+        ),
+        "dep.xsl": b"<dependency>one</dependency>",
+        "doc.xml": b"<root>17</root>",
+        "source.xsd": XSD.encode(),
+        "target.xsd": XSD.encode(),
+    }
+    manifest = tuple(
+        CaptureFileMessage(path=path, digest=hashlib.sha256(content).hexdigest(), size=len(content))
+        for path, content in sorted(files.items())
+    )
+    spec = XsltTransformSpec(
+        stylesheet=FileRef(path="main.xsl"),
+        resources=(FileRef(path="dep.xsl"),),
+        parameters={"mode": "full"},
+        static_parameters={"build": "release"},
+        initial_template="start",
+        initial_mode="mode",
+        output_uri="https://results.invalid/base.xml",
+        method="xml",
+        encoding="UTF-8",
+        indent=True,
+        omit_xml_declaration=False,
+    )
+    return XsltPreviewOperation(
+        request_id="request",
+        capture=CaptureMessage(root=str(tmp_path), files=manifest),
+        document=FileRef(path="doc.xml"),
+        source_schema=SchemaRef(source=FileRef(path="source.xsd")),
+        target_schema=SchemaRef(source=FileRef(path="target.xsd")),
+        transform=spec,
+    )
+
+
+def _replace_capture_file(operation, path: str, content: bytes):
+    from pyxsd.mcp.worker_protocol import CaptureFileMessage
+
+    files = tuple(
+        CaptureFileMessage(
+            path=item.path,
+            digest=hashlib.sha256(content).hexdigest(),
+            size=len(content),
+        )
+        if item.path == path
+        else item
+        for item in operation.capture.files
+    )
+    return operation.model_copy(
+        update={"capture": operation.capture.model_copy(update={"files": files})}
+    )
+
+
+def test_xslt_preview_cache_key_covers_every_input_independently(tmp_path):
+    from pyxsd.mcp.cache import xslt_preview_cache_key
+    from pyxsd.mcp.contracts import SchemaRef
+    from pyxsd.mcp.transforms import XsltTransformSpec
+
+    operation = _xslt_operation(tmp_path)
+    base = xslt_preview_cache_key(operation, Limits(enforced=True))
+    assert len(base) == 64 and int(base, 16) >= 0
+    assert xslt_preview_cache_key(operation, Limits(enforced=True)) == base
+
+    def _transform(**changes):
+        return operation.model_copy(
+            update={"transform": operation.transform.model_copy(update=changes)}
+        )
+
+    variants = {
+        "stylesheet": _replace_capture_file(operation, "main.xsl", b"<changed/>"),
+        "dependency": _replace_capture_file(operation, "dep.xsl", b"<dependency>two</dependency>"),
+        "source document": _replace_capture_file(operation, "doc.xml", b"<root>18</root>"),
+        "source schema bytes": _replace_capture_file(
+            operation, "source.xsd", XSD.replace("xs:int", "xs:long").encode()
+        ),
+        "target schema bytes": _replace_capture_file(
+            operation, "target.xsd", XSD.replace("xs:int", "xs:long").encode()
+        ),
+        "source schema identity": operation.model_copy(
+            update={
+                "source_schema": SchemaRef(format="relax-ng", source=operation.source_schema.source)
+            }
+        ),
+        "target schema identity": operation.model_copy(update={"target_schema": None}),
+        "source absence": operation.model_copy(update={"document": None, "source_schema": None}),
+        "runtime parameter": _transform(parameters={"mode": "short"}),
+        "static parameter": _transform(static_parameters={"build": "debug"}),
+        "initial template": _transform(initial_template="other"),
+        "initial mode": _transform(initial_mode="other"),
+        "output uri": _transform(output_uri="https://results.invalid/other.xml"),
+        "method": _transform(method="text"),
+        "encoding": _transform(encoding="UTF-16"),
+        "indent": _transform(indent=False),
+        "omit declaration": _transform(omit_xml_declaration=True),
+        "kind": operation.model_copy(
+            update={
+                "transform": XsltTransformSpec.model_construct(
+                    **{**operation.transform.__dict__, "kind": "xslt-alternate"}
+                )
+            }
+        ),
+    }
+    keys = {
+        name: xslt_preview_cache_key(value, Limits(enforced=True))
+        for name, value in variants.items()
+    }
+    profile = {
+        "language": "2.0",
+        "xpath": "2.0",
+        "schema_aware": True,
+        "xsd_version": "1.0",
+        "validation": "strip",
+    }
+    keys["engine profile"] = xslt_preview_cache_key(
+        operation, Limits(enforced=True), profile=profile
+    )
+    keys["limits changed"] = xslt_preview_cache_key(
+        operation, Limits(enforced=True, output_bytes=1234)
+    )
+    keys["workspace"] = xslt_preview_cache_key(
+        operation, Limits(enforced=True), workspace_id="workspace-a"
+    )
+    assert keys["workspace"] == xslt_preview_cache_key(
+        operation, Limits(enforced=True), workspace_id="workspace-a"
+    )
+    assert len(set(keys.values())) == len(keys)
+    assert base not in keys.values()
+    assert all(len(key) == 64 for key in keys.values())
+
+
+def test_xslt_preview_cache_key_ignores_the_host_capture_root(tmp_path):
+    from pyxsd.mcp.cache import xslt_preview_cache_key
+
+    operation = _xslt_operation(tmp_path)
+    moved = operation.model_copy(
+        update={"capture": operation.capture.model_copy(update={"root": "/different/host"})}
+    )
+    assert xslt_preview_cache_key(moved, Limits(enforced=True)) == xslt_preview_cache_key(
+        operation, Limits(enforced=True)
+    )

@@ -1254,6 +1254,183 @@ def test_xslt_candidate_is_not_subject_to_input_xml_budgets(preview, input_budge
     assert structural["available"] and structural["total"] == 16 * 12
 
 
+def test_xslt_cache_keys_and_artifacts_never_cross_workspaces(tmp_path):
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"workspaces", "execution"}) as (
+            client,
+            _services,
+        ):
+            recipe = {
+                "kind": "xslt",
+                "stylesheet": {"path": "main.xsl"},
+                "resources": [{"path": "dep.xml"}],
+                "initial_template": "start",
+                "method": "text",
+            }
+            records = []
+            for value in ("one", "two"):
+                workspace = await create_workspace(client)
+                saved = await client.call_tool(
+                    "pyxsd_put_files",
+                    {
+                        "workspace_id": workspace,
+                        "files": [
+                            {
+                                "path": "main.xsl",
+                                "text": sheet(
+                                    '<xsl:template name="start"><xsl:value-of '
+                                    "select=\"document('dep.xml')/dep/text()\"/>"
+                                    "</xsl:template>"
+                                ),
+                            },
+                            {"path": "dep.xml", "text": f"<dep>{value}</dep>"},
+                        ],
+                    },
+                )
+                assert not saved.is_error, saved
+                err, result = await invoke(client, workspace, recipe=recipe)
+                assert not err, result
+                records.append(result)
+            assert [candidate_bytes(record) for record in records] == [b"one", b"two"]
+            identifiers = [record["candidate"]["id"] for record in records]
+            digests = [record["candidate"]["digest"] for record in records]
+            assert len(set(identifiers)) == len(identifiers)
+            assert len(set(digests)) == len(digests)
+            for record in records:
+                assert record["report"]["id"] not in identifiers
+
+    anyio.run(scenario)
+
+
+def test_capability_and_tool_registry_advertise_only_the_clean_xslt_route(tmp_path):
+    from pyxsd.mcp.transforms import XsltTransformSpec
+
+    async def scenario():
+        async with connected(
+            tmp_path, enabled_groups={"execution"}, execution_backend="trusted-local"
+        ) as (client, _services):
+            caps = structured(await client.call_tool("pyxsd_capabilities", {}))["data"]
+            assert set(caps["xslt"]) == {
+                "experimental",
+                "profiles",
+                "execution_role",
+                "python_extensions",
+            }
+            assert caps["xslt"] == {
+                "experimental": True,
+                "profiles": ["xslt-1.0", "xslt-2.0", "xslt-3.0"],
+                "execution_role": "clean",
+                "python_extensions": False,
+            }
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            xslt_tools = {
+                name
+                for name, tool in tools.items()
+                if "xslt" in json.dumps(tool.input_schema, sort_keys=True).lower()
+            }
+            assert xslt_tools == {"pyxsd_preview_transform"}
+            transform = tools["pyxsd_preview_transform"].input_schema["properties"]["transform"]
+            assert set(transform["discriminator"]["mapping"]) == {
+                "python",
+                "pipeline",
+                "xslt",
+            }
+            assert set(XsltTransformSpec.model_fields) == {
+                "kind",
+                "stylesheet",
+                "resources",
+                "parameters",
+                "static_parameters",
+                "initial_template",
+                "initial_mode",
+                "output_uri",
+                "method",
+                "encoding",
+                "indent",
+                "omit_xml_declaration",
+            }
+
+    anyio.run(scenario)
+
+
+def test_xslt_is_not_reachable_through_trusted_python_execution(tmp_path, monkeypatch):
+    from pydantic import ValidationError
+    from pyxsd.mcp.errors import ToolError
+    from pyxsd.mcp.transforms import TrustedTransformSpec
+    from pyxsd.mcp.worker_protocol import (
+        CaptureMessage,
+        XsltPreviewOperation,
+        decode_operation,
+    )
+
+    capture = CaptureMessage(root="/capture", files=())
+    with pytest.raises(ValidationError):
+        XsltPreviewOperation(
+            request_id="request",
+            role="execution",
+            capture=capture,
+            transform={"kind": "xslt", "stylesheet": {"path": "main.xsl"}},
+        )
+    with pytest.raises(ToolError) as fault:
+        decode_operation(
+            json.dumps(
+                {
+                    "request_id": "request",
+                    "role": "clean",
+                    "capture": capture.model_dump(mode="json"),
+                    "kind": "xslt-execute",
+                }
+            ).encode()
+            + b"\n",
+            max_bytes=None,
+            role="clean",
+        )
+    assert fault.value.fault.code == "ipc_protocol"
+    from pydantic import TypeAdapter
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(TrustedTransformSpec).validate_python(
+            {"kind": "xslt", "stylesheet": {"path": "main.xsl"}}
+        )
+
+    async def scenario():
+        async with connected(
+            tmp_path,
+            enabled_groups={"workspaces", "execution"},
+            execution_backend="trusted-local",
+        ) as (client, services):
+            workspace = await create_workspace(client)
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {
+                            "path": "main.xsl",
+                            "text": sheet('<xsl:template name="start"><out/></xsl:template>'),
+                        }
+                    ],
+                },
+            )
+            assert not saved.is_error
+            called = []
+
+            async def forbidden(*args, **kwargs):
+                called.append(args)
+                raise AssertionError("trusted Python execution was reached")
+
+            monkeypatch.setattr(services.previews.execution, "run", forbidden)
+            err, result = await invoke(
+                client,
+                workspace,
+                recipe={"initial_template": "start"},
+            )
+            assert not err, result
+            assert called == []
+
+    anyio.run(scenario)
+
+
 @pytest.mark.parametrize("declaration", ['"never expand"', 'SYSTEM "file:///no-preview-read"'])
 def test_xslt_candidate_with_entities_is_retained_without_inspection(preview, declaration):
     candidate = f"<!DOCTYPE root [<!ENTITY entity {declaration}>]><root>&entity;</root>"

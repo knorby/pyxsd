@@ -1,10 +1,13 @@
 """Documented launch paths work from an installed distribution, not only source fixtures."""
 
+import base64
+import hashlib
 import json
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,33 @@ from mcp.client.stdio import stdio_client
 from mcp import ClientSession, StdioServerParameters
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _assert_wheel_resources(wheel: Path) -> None:
+    from pyxsd import __version__
+    from pyxsd.skills import list_skills
+
+    with zipfile.ZipFile(wheel) as archive:
+        names = set(archive.namelist())
+    skills = {skill.name for skill in list_skills()}
+    assert skills and not any("schematron" in name.lower() for name in skills)
+    for skill in skills:
+        assert f"pyxsd/skills/{skill}/SKILL.md" in names
+    assert any(
+        name.startswith("pyxsd/skills/references/") and name.endswith(".md") for name in names
+    )
+    for resource in (
+        "schema-for-xslt20.xsd",
+        "schema-for-xslt30.xsd",
+        "XMLSchema10.xsd",
+        "XMLSchema11.xsd",
+        "xml.xsd",
+        "LICENSE-W3C.txt",
+        "NOTICE.md",
+    ):
+        assert f"pyxsd/xslt/resources/{resource}" in names
+    assert f"pyxsd-{__version__}.dist-info/entry_points.txt" in names
+    assert "pyxsd/mcp/worker_main.py" in names
 
 
 def test_documented_module_launch_reports_version_and_help():
@@ -146,7 +176,13 @@ def test_documented_stdio_workflow_runs_against_the_installed_entry_point(tmp_pa
         state = tmp_path / "state"
         parameters = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "pyxsd.mcp", "--state-dir", str(state)],
+            args=[
+                "-m",
+                "pyxsd.mcp",
+                "--no-persist",
+                "--execution-backend",
+                "trusted-local",
+            ],
         )
         if launch == "registry":
             import os
@@ -164,8 +200,11 @@ def test_documented_stdio_workflow_runs_against_the_installed_entry_point(tmp_pa
                     capture_output=True,
                     timeout=120,
                 )
-            (wheel,) = directory.glob("pyxsd-*.whl")
+            from pyxsd import __version__
+
+            (wheel,) = directory.glob(f"pyxsd-{__version__}-*.whl")
             assert wheel.is_file()
+            _assert_wheel_resources(wheel)
             # Same argv as VS Code's McpServerManifestParser. A local index
             # supplies the not-yet-published wheel without overriding extras
             # or uvx's command-name and version parsing.
@@ -176,7 +215,12 @@ def test_documented_stdio_workflow_runs_against_the_installed_entry_point(tmp_pa
             arguments.extend(argument["value"] for argument in package["packageArguments"])
             parameters = StdioServerParameters(
                 command=shutil.which("uvx"),
-                args=[*arguments, "--state-dir", str(state)],
+                args=[
+                    *arguments,
+                    "--no-persist",
+                    "--execution-backend",
+                    "trusted-local",
+                ],
                 env={"UV_FIND_LINKS": str(directory), "UV_ISOLATED": "1"},
             )
         async with (
@@ -216,6 +260,43 @@ def test_documented_stdio_workflow_runs_against_the_installed_entry_point(tmp_pa
                     },
                 )
                 assert validated.structured_content["data"]["valid"] is True
+                saved = await client.call_tool(
+                    "pyxsd_put_files",
+                    {
+                        "workspace_id": workspace,
+                        "files": [
+                            {
+                                "path": "main.xsl",
+                                "text": (
+                                    '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" '
+                                    'version="3.0"><xsl:template name="start">'
+                                    "<out>installed</out></xsl:template></xsl:stylesheet>"
+                                ),
+                            }
+                        ],
+                    },
+                )
+                assert saved.is_error is False, saved
+                preview = await client.call_tool(
+                    "pyxsd_preview_transform",
+                    {
+                        "workspace_id": workspace,
+                        "transform": {
+                            "kind": "xslt",
+                            "stylesheet": {"path": "main.xsl"},
+                            "initial_template": "start",
+                            "method": "text",
+                        },
+                    },
+                )
+                assert preview.is_error is False, preview
+                record = preview.structured_content["data"]
+                artifact = await client.call_tool(
+                    "pyxsd_read_artifact", {"artifact_id": record["candidate"]["id"]}
+                )
+                content = base64.b64decode(artifact.structured_content["data"]["data"])
+                assert content == b"installed"
+                assert record["candidate"]["digest"] == hashlib.sha256(content).hexdigest()
         assert not state.exists()
 
     anyio.run(scenario)

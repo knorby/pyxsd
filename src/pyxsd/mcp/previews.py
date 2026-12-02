@@ -13,6 +13,8 @@ from typing import Literal, cast
 
 from pydantic import JsonValue, model_validator
 
+from .audit import AuditLogger
+from .cache import xslt_preview_cache_key
 from .captures import CaptureFile, InputCapture
 from .contracts import ArtifactRef, FileRef, Nonempty, SchemaRef, WireModel
 from .errors import ToolError
@@ -180,6 +182,7 @@ class PreviewService:
         self.limits = inputs.limits
         self.backend = backend
         self.registry = dict(registry or {})
+        self.audit = AuditLogger()
         self.staging = outputs.storage.scratch / "preview-staging"
         self.staging.mkdir(mode=0o700, exist_ok=True)
         self.execution = TrustedLocalExecution(self.staging, self.limits)
@@ -264,28 +267,59 @@ class PreviewService:
                 target_schema=request.target_schema,
                 transform=spec,
             )
-            reply = await self.pool.run(
-                operation,
-                deadline=(
-                    None
-                    if self.limits.transform_seconds is None
-                    else time.monotonic() + self.limits.transform_seconds
-                ),
-            )
-            if reply.fault is not None:
-                raise ToolError(
-                    reply.fault.code,
-                    reply.fault.message,
-                    retryable=reply.fault.retryable,
-                    details=reply.fault.details,
+            cache_key = xslt_preview_cache_key(operation, self.limits, workspace_id=workspace_id)
+            started = time.monotonic()
+            try:
+                reply = await self.pool.run(
+                    operation,
+                    deadline=(
+                        None
+                        if self.limits.transform_seconds is None
+                        else time.monotonic() + self.limits.transform_seconds
+                    ),
                 )
-            original = None
-            if operation.document is not None:
-                original = self._originals(capture, {operation.document.path})[
-                    operation.document.path
-                ]
-            result = XsltPreviewResult.model_validate(reply.result)
-        return await self._record_xslt(operation, capture, result, original)
+                if reply.fault is not None:
+                    raise ToolError(
+                        reply.fault.code,
+                        reply.fault.message,
+                        retryable=reply.fault.retryable,
+                        details=reply.fault.details,
+                    )
+                original = None
+                if operation.document is not None:
+                    original = self._originals(capture, {operation.document.path})[
+                        operation.document.path
+                    ]
+                result = XsltPreviewResult.model_validate(reply.result)
+                record = await self._record_xslt(operation, capture, result, original)
+            except BaseException:
+                self._audit_xslt(cache_key, started, "error", capture)
+                raise
+            self._audit_xslt(
+                cache_key, started, "ok", capture, candidate_digest=record.candidate.digest
+            )
+            return record
+
+    def _audit_xslt(
+        self,
+        cache_key: str,
+        started: float,
+        status: str,
+        capture: InputCapture,
+        *,
+        candidate_digest: str | None = None,
+    ) -> None:
+        """Emit bounded clean-worker metadata, never an input or host value."""
+        self.audit.emit(
+            operation="preview_xslt",
+            status=status,
+            duration=time.monotonic() - started,
+            workspace_id=capture.workspace_id,
+            generation=capture.generation,
+            cache="bypass",
+            cache_key=cache_key,
+            candidate_digest=candidate_digest,
+        )
 
     async def _record_xslt(
         self,

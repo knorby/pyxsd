@@ -23,6 +23,7 @@ class AuditLogger:
         workspace_id: str | None = None,
         generation: int | None = None,
         cache: str | None = None,
+        cache_key: str | None = None,
         input_digest: str | None = None,
         candidate_digest: str | None = None,
     ) -> None:
@@ -36,6 +37,7 @@ class AuditLogger:
             ("workspace", workspace_id),
             ("generation", generation),
             ("cache", cache),
+            ("cache_key", cache_key),
             ("input_digest", input_digest),
             ("candidate_digest", candidate_digest),
         ):
