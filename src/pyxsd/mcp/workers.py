@@ -39,6 +39,7 @@ from .worker_protocol import (
     ParseOperation,
     QueryOperation,
     RecordsOperation,
+    SchematronValidateOperation,
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
@@ -302,6 +303,7 @@ class WorkerPool:
                     ImportDataOperation,
                     DocumentJsonSchemaOperation,
                     XsltPreviewOperation,
+                    SchematronValidateOperation,
                 ),
             )
             or operation.role != "clean"

@@ -32,6 +32,7 @@ from .contracts import (
     QueryDocumentRequest,
     ReadArtifactRequest,
     SchemaRef,
+    SchematronValidateRequest,
     ToolEnvelope,
     ValidateDocumentRequest,
     ValidateDocumentsRequest,
@@ -40,6 +41,8 @@ from .errors import ToolError
 from .output_store import OutputRef
 from .previews import PreviewTransformRequest
 from .responses import render_result
+from .safe_io import validate_paths
+from .schematron import run_schematron_validation
 from .services.models import InspectModelRequest, ValidateDataRequest
 from .services.records import ExportRecordsRequest, PreviewRecordsRequest
 from .transforms import TransformSpec, normalize_transform
@@ -400,6 +403,72 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
             request = ValidateDocumentsRequest(workspace_id=workspace_id, documents=documents)
             return await _invoke(services, lambda: services.exploration.validate_documents(request))
 
+        async def schematron_validate(
+            workspace_id: str,
+            schema: FileRef,
+            document: FileRef,
+            resources: Annotated[
+                tuple[FileRef, ...],
+                Field(
+                    description=(
+                        "Declared includes, imports, and subordinate documents. "
+                        "Undeclared resources are refused; network access is denied."
+                    )
+                ),
+            ] = (),
+            phase: Annotated[
+                str | None,
+                Field(description="Declared phase, or a dynamic #ANY/#ALL/#DEFAULT selector."),
+            ] = None,
+            parameters: Annotated[
+                dict[str, JsonValue],
+                Field(
+                    description=(
+                        "External schema sch:param values: strings, numbers, booleans, "
+                        "or arrays; objects and null are rejected."
+                    )
+                ),
+            ]
+            | None = None,
+            projection: Literal["native-json", "svrl"] = "native-json",
+        ) -> types.CallToolResult:
+            """Validate one XML document against an ISO Schematron schema.
+
+            Compiles and validates once in a clean worker and projects only the
+            native report. A completed document always retains an SVRL artifact;
+            projection native-json also returns the deterministic native JSON
+            report inline or as a retained artifact. A well-formed document
+            with failed assertions is a successful call with outcome.valid false;
+            compile, evaluation, policy, resource-limit, and output failures are
+            typed faults with no validation artifact.
+            """
+
+            async def operation() -> ToolEnvelope:
+                validate_paths(
+                    [schema.path, document.path, *(ref.path for ref in resources)],
+                    services.settings.limits,
+                )
+                try:
+                    request = SchematronValidateRequest(
+                        workspace_id=workspace_id,
+                        schema=schema,
+                        document=document,
+                        resources=resources,
+                        phase=phase,
+                        parameters={} if parameters is None else parameters,
+                        projection=projection,
+                    )
+                except ValidationError as exc:
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    raise ToolError(
+                        "invalid_argument", issue["msg"] or "Invalid Schematron request"
+                    ) from exc
+                return await run_schematron_validation(services.exploration, request)
+
+            return await _invoke(services, operation)
+
         async def query_document(
             workspace_id: str,
             document: FileRef,
@@ -452,6 +521,7 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
         _register(server, "pyxsd_find_schema_components", find_schema_components, read_only=True)
         _register(server, "pyxsd_validate_document", validate_document, read_only=True)
         _register(server, "pyxsd_validate_documents", validate_documents, read_only=True)
+        _register(server, "pyxsd_schematron_validate", schematron_validate, read_only=True)
         _register(server, "pyxsd_query_document", query_document, read_only=True)
         _register(server, "pyxsd_explain_issue", explain_issue, read_only=True)
 

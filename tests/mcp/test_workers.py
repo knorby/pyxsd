@@ -251,3 +251,27 @@ def test_default_disabled_limits_run_without_slots_or_deadline(tmp_path):
             assert pool._dynamic
 
     anyio.run(scenario)
+
+
+def test_schematron_pool_dispatch_is_clean_only(tmp_path):
+    from pyxsd.mcp import worker_protocol, workers
+
+    async def scenario():
+        pool = workers.WorkerPool(Limits())
+        operation = worker_protocol.SchematronValidateOperation(
+            request_id="schematron",
+            capture=workers.capture_to_wire(InputCapture("workspace", 1, tmp_path, ())),
+            schema=FileRef(path="rules.sch"),
+            document=FileRef(path="document.xml"),
+        )
+        try:
+            reply = await pool.run(operation, deadline=None)
+            assert reply.role == "clean"
+            assert reply.fault is not None
+            assert reply.fault.code == "not_found"
+            with pytest.raises(ToolError, match="Unsupported clean-worker operation"):
+                await pool.run(operation.model_copy(update={"role": "execution"}), deadline=None)
+        finally:
+            await pool.aclose()
+
+    anyio.run(scenario)

@@ -11,13 +11,35 @@ The compact outcome is not a second implementation of Schematron semantics:
 the response envelope; the full native JSON projection is carried separately.
 """
 
+import base64
+import binascii
+import json
+import secrets
+import time
 from collections.abc import Mapping
-from typing import Annotated, Literal
+from contextlib import suppress
+from typing import TYPE_CHECKING, Annotated, Literal, cast
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, JsonValue, ValidationError, model_validator
 
-from .contracts import ArtifactRef, FileRef, Nonempty, ToolFault, WireModel
+from .contracts import (
+    ArtifactRef,
+    FileRef,
+    Nonempty,
+    SchematronValidateRequest,
+    ToolEnvelope,
+    ToolFault,
+    WireModel,
+)
 from .errors import ToolError
+from .output_store import OutputRef
+from .redaction import redact_xslt_diagnostic, redact_xslt_json
+from .worker_protocol import SchematronValidateOperation
+from .workers import capture_to_wire
+
+if TYPE_CHECKING:
+    from .captures import InputCapture
+    from .services.exploration import ExplorationService
 
 __all__ = [
     "SchematronCounts",
@@ -30,6 +52,7 @@ __all__ = [
     "SchematronValidationOutcome",
     "SchematronValidationResult",
     "ensure_supported_parameters",
+    "run_schematron_validation",
 ]
 
 SchematronProjection = Literal["native-json", "svrl"]
@@ -181,3 +204,269 @@ def _unsupported_parameter_shape(value: JsonValue) -> str | None:
         if isinstance(current, list):
             stack.extend(current)
     return None
+
+
+def _schematron_inputs(capture: "InputCapture", request: SchematronValidateRequest) -> None:
+    """Require every declared input in the admitted capture, with typed details."""
+    required = [
+        ("schema", request.schema.path),
+        ("document", request.document.path),
+        *(("resource", ref.path) for ref in request.resources),
+    ]
+    present = {item.path for item in capture.files}
+    missing = sorted({path for _, path in required if path not in present})
+    if missing:
+        role = next(role for role, path in required if path == missing[0])
+        raise ToolError(
+            "not_found",
+            "Required Schematron input is not present in the workspace inputs",
+            details={
+                "role": role,
+                "path": missing[0],
+                "missing": cast(list[JsonValue], missing),
+            },
+        )
+
+
+def _file_entry(capture: "InputCapture", path: str) -> dict[str, JsonValue]:
+    item = next((file for file in capture.files if file.path == path), None)
+    return {
+        "path": path,
+        "digest": None if item is None else item.digest,
+        "size": None if item is None else item.size,
+    }
+
+
+def _schematron_provenance(
+    capture: "InputCapture", request: SchematronValidateRequest
+) -> dict[str, JsonValue]:
+    """Name admitted logical inputs and digests, never host paths or values."""
+    data: dict[str, JsonValue] = {
+        "workspace_id": capture.workspace_id,
+        "generation": capture.generation,
+        "schema": _file_entry(capture, request.schema.path),
+        "document": _file_entry(capture, request.document.path),
+        "resources": [_file_entry(capture, ref.path) for ref in request.resources],
+        "phase": request.phase,
+        "projection": request.projection,
+    }
+    return cast(dict[str, JsonValue], redact_xslt_json(cast(JsonValue, data)))
+
+
+def _artifact(reference: OutputRef) -> ArtifactRef:
+    return ArtifactRef(
+        id=reference.id,
+        path=str(reference.path),
+        media_type=reference.media_type,
+        size=reference.size,
+        digest=reference.digest,
+        created_at=reference.created_at,
+        kind=reference.kind,
+    )
+
+
+def _redacted_fault(fault: ToolFault) -> ToolFault:
+    message = redact_xslt_diagnostic(fault.message)
+    details = redact_xslt_json(cast(JsonValue, fault.details))
+    return fault.model_copy(
+        update={"message": message, "details": cast(dict[str, JsonValue], details)}
+    )
+
+
+def _decode_report(value: object) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError("report data is not base64 text")
+    try:
+        return base64.b64decode(value.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError) as exc:
+        raise ValueError("report data is not base64 text") from exc
+
+
+def _worker_result(
+    reply: object, request: SchematronValidateRequest
+) -> tuple[SchematronValidationOutcome, bytes, bytes | None]:
+    """Normalize one clean-worker reply; wire damage is always an IPC fault."""
+    result = getattr(reply, "result", None)
+    status = getattr(reply, "status", None)
+    if status == "error":
+        fault = getattr(reply, "fault", None)
+        assert isinstance(fault, ToolFault)
+        safe = _redacted_fault(fault)
+        raise ToolError(
+            safe.code,
+            safe.message,
+            retryable=safe.retryable,
+            details=safe.details,
+        )
+    if not isinstance(result, dict):
+        raise ToolError("ipc_protocol", "Schematron worker returned malformed data")
+    try:
+        outcome = SchematronValidationOutcome.model_validate_json(
+            json.dumps(result["outcome"], ensure_ascii=False, allow_nan=False)
+        )
+        svrl = _decode_report(result["svrl"])
+        native_json = (
+            None if result.get("native_json") is None else _decode_report(result["native_json"])
+        )
+    except (KeyError, TypeError, ValueError, ValidationError) as exc:
+        raise ToolError("ipc_protocol", "Schematron worker returned malformed data") from exc
+    expected_json = request.projection == "native-json"
+    if (native_json is not None) != expected_json:
+        raise ToolError("ipc_protocol", "Schematron worker projection is inconsistent")
+    return outcome, svrl, native_json
+
+
+def _native_json_value(content: bytes) -> JsonValue:
+    try:
+        value = json.loads(content.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise ToolError("ipc_protocol", "Schematron worker returned malformed JSON") from exc
+    if not isinstance(value, dict):
+        raise ToolError("ipc_protocol", "Schematron worker returned malformed JSON")
+    return cast(JsonValue, value)
+
+
+def _envelope(
+    result: SchematronValidationResult,
+    provenance: dict[str, JsonValue],
+    artifacts: list[ArtifactRef],
+) -> ToolEnvelope:
+    return ToolEnvelope(
+        data=result.model_dump(mode="json"),
+        provenance=provenance,
+        artifacts=artifacts,
+    )
+
+
+def _spill_needed(envelope: ToolEnvelope, budget: int | None) -> bool:
+    if budget is None:
+        return False
+    body = json.dumps(
+        envelope.model_dump(mode="json"),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    # The response budget also carries a text mirror of structured content.
+    return len(body) > budget // 2
+
+
+async def _publish(
+    service: "ExplorationService",
+    request: SchematronValidateRequest,
+    outcome: SchematronValidationOutcome,
+    svrl: bytes,
+    native_json: bytes | None,
+    provenance: dict[str, JsonValue],
+) -> ToolEnvelope:
+    """Publish this call's artifacts, rolling back only its own new entries."""
+    outputs = service.outputs
+    assert outputs is not None
+    created: list[OutputRef] = []
+    try:
+        svrl_reference = await outputs.put_bytes(
+            svrl,
+            name="report.svrl",
+            media_type="application/xml",
+            kind="schematron-svrl",
+        )
+        created.append(svrl_reference)
+        report = SchematronReportProjection(
+            projection=request.projection,
+            svrl=_artifact(svrl_reference),
+        )
+        if native_json is not None:
+            report = report.model_copy(update={"data": _native_json_value(native_json)})
+        result = SchematronValidationResult(
+            document=request.document, outcome=outcome, report=report
+        )
+        artifacts = [_artifact(svrl_reference)]
+        envelope = _envelope(result, provenance, artifacts)
+        if native_json is not None and _spill_needed(envelope, outputs.limits.result_bytes):
+            json_reference = await outputs.put_bytes(
+                native_json,
+                name="report.json",
+                media_type="application/json",
+                kind="schematron-json",
+            )
+            created.append(json_reference)
+            report = report.model_copy(
+                update={
+                    "native_json": _artifact(json_reference),
+                    "data": None,
+                    "data_truncated": True,
+                }
+            )
+            result = SchematronValidationResult(
+                document=request.document, outcome=outcome, report=report
+            )
+            artifacts = [*artifacts, _artifact(json_reference)]
+            envelope = _envelope(result, provenance, artifacts)
+        return envelope
+    except BaseException:
+        for reference in reversed(created):
+            with suppress(Exception):
+                await outputs.delete(reference.id)
+        raise
+
+
+async def run_schematron_validation(
+    service: "ExplorationService", request: SchematronValidateRequest
+) -> ToolEnvelope:
+    """Validate one document through one native clean-worker operation.
+
+    The coordinator captures every declared input, rejects unsupported
+    parameter shapes before starting a worker, and publishes the SVRL artifact
+    only for a completed native report.  A fault carries no outcome or report.
+    """
+    started = time.monotonic()
+    capture: InputCapture | None = None
+    status = "error"
+    try:
+        ensure_supported_parameters(request.parameters)
+        if service.outputs is None:
+            raise ToolError("state_closed", "Output store is unavailable")
+        refs = (request.schema, request.document, *request.resources)
+        async with service.inputs.operation_capture(request.workspace_id, refs) as captured:
+            capture = captured
+            _schematron_inputs(captured, request)
+            operation = SchematronValidateOperation(
+                request_id=secrets.token_hex(16),
+                capture=capture_to_wire(captured),
+                schema=request.schema,
+                document=request.document,
+                resources=request.resources,
+                phase=request.phase,
+                parameters=dict(request.parameters),
+                projection=request.projection,
+            )
+            seconds = service.pool.limits.compile_query_seconds
+            deadline = None if seconds is None else time.monotonic() + seconds
+            reply = await service.pool.run(operation, deadline=deadline)
+            outcome, svrl, native_json = _worker_result(reply, request)
+            envelope = await _publish(
+                service,
+                request,
+                outcome,
+                svrl,
+                native_json,
+                _schematron_provenance(captured, request),
+            )
+        status = "ok"
+        return envelope
+    finally:
+        service.audit.emit(
+            operation="schematron_validate",
+            status=status,
+            duration=time.monotonic() - started,
+            workspace_id=None if capture is None else capture.workspace_id,
+            generation=None if capture is None else capture.generation,
+            input_digest=(
+                None
+                if capture is None
+                else next(
+                    (item.digest for item in capture.files if item.path == request.document.path),
+                    None,
+                )
+            ),
+        )

@@ -10,7 +10,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from typing import BinaryIO, Literal, NoReturn, Protocol, cast
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit
+from urllib.request import url2pathname
 from xml.etree import ElementTree as ET
 
 from defusedxml import ElementTree as DefusedET
@@ -49,8 +50,21 @@ from pyxsd.relaxng.introspection import (
 )
 from pyxsd.relaxng.resources import ResourceDependency
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.resource_refs import classify_resource
 from pyxsd.schema_base import SchemaBase
 from pyxsd.schema_context import last_components, remember_components
+from pyxsd.schematron import (
+    SchematronCompileError,
+    SchematronCompileLimits,
+    SchematronEvaluationError,
+    SchematronLimitError,
+    SchematronOutcome,
+    SchematronReport,
+    SchematronSerializationError,
+    SchematronValidationLimits,
+)
+from pyxsd.schematron import compile as compile_schematron
+from pyxsd.schematron.model import node_location_path
 from pyxsd.source_spans import SourceIndex
 from pyxsd.validation import ValidationReport
 from pyxsd.xdm import XdmArray, XdmFunction, XdmMap, XdmSequence
@@ -81,6 +95,12 @@ from .contracts import BatchValidationItem, SchemaRef, ToolFault
 from .encoding import encode_value
 from .errors import ToolError
 from .redaction import redact_xslt_diagnostic, redact_xslt_json
+from .safe_io import validate_paths
+from .schematron import (
+    SchematronCounts,
+    SchematronFinding,
+    SchematronValidationOutcome,
+)
 from .structural import compare_elements
 from .worker_protocol import (
     BatchParseOperation,
@@ -97,6 +117,7 @@ from .worker_protocol import (
     ParseOperation,
     QueryOperation,
     RecordsOperation,
+    SchematronValidateOperation,
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
@@ -157,6 +178,259 @@ class _XsltResources(InputResourcePolicy):
         if purpose != "text":
             self.parse(data, NamespaceContext())
         return ResourceData(uri, data.content)
+
+
+class _SchematronResources(InputResourcePolicy):
+    """Admit only the schema, instance, and declared Schematron resources."""
+
+    def __init__(
+        self, operation: SchematronValidateOperation, capture: InputCapture, limits: Limits
+    ) -> None:
+        super().__init__(capture, limits)
+        declared = (
+            operation.schema.path,
+            operation.document.path,
+            *(ref.path for ref in operation.resources),
+        )
+        try:
+            validate_paths(declared, limits)
+        except ToolError as error:
+            raise InputPolicyError(error.fault.code, "Invalid Schematron input paths") from error
+        present = {item.path for item in capture.files}
+        if not set(declared).issubset(present):
+            raise ToolError("not_found", "Declared Schematron input not found")
+        self._declared = frozenset(declared)
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        if source.startswith("file:"):
+            parts = urlsplit(source)
+            if parts.netloc or parts.query or parts.fragment:
+                raise ResourcePolicyError("Schematron file URL is not a capture path")
+            source = url2pathname(parts.path)
+        if classify_resource(source).kind == "remote":
+            raise ResourcePolicyError("Remote Schematron resources are denied")
+        path = self._path(source, base)
+        if path not in self._declared:
+            raise ResourcePolicyError("Resource is not declared in the Schematron capture")
+        return super().read(path, base=None, purpose=purpose)
+
+
+def _schematron_uri(path: str) -> str:
+    return "/workspace/" + path
+
+
+def _schematron_text(text: str, maximum: int | None) -> str:
+    redacted = redact_xslt_diagnostic(text)
+    if maximum is None:
+        return redacted
+    return redacted.encode("utf-8")[:maximum].decode("utf-8", errors="ignore")
+
+
+def _schematron_optional(text: str | None, maximum: int | None) -> str | None:
+    return None if text is None else _schematron_text(text, maximum)
+
+
+def _schematron_finding(outcome: SchematronOutcome, limits: Limits) -> SchematronFinding:
+    """Redact and bound one native outcome preview before it crosses the IPC."""
+    message = outcome.message
+    return SchematronFinding(
+        kind=outcome.kind,
+        test=_schematron_text(outcome.test, limits.message_bytes),
+        message=_schematron_text("" if message is None else message.text, limits.message_bytes),
+        context=_schematron_text(node_location_path(outcome.context), limits.path_bytes) or "/",
+        pattern_id=_schematron_optional(outcome.pattern_id, limits.message_bytes),
+        rule_id=_schematron_optional(outcome.rule_id, limits.message_bytes),
+        check_id=_schematron_optional(outcome.check_id, limits.message_bytes),
+        document_uri=_schematron_optional(outcome.document_uri, limits.message_bytes),
+        flags=tuple(_schematron_text(flag, limits.message_bytes) for flag in outcome.flags),
+        severity=_schematron_optional(outcome.severity, limits.message_bytes),
+    )
+
+
+def _schematron_findings_budget(limits: Limits) -> int | None:
+    if limits.result_bytes is None:
+        return None
+    # Leave room for the report artifact references and provenance inside one
+    # response, which carries both structured content and a text mirror.
+    return max(0, limits.result_bytes // 4)
+
+
+def _schematron_outcome(report: SchematronReport, limits: Limits) -> SchematronValidationOutcome:
+    findings: list[SchematronFinding] = []
+    truncated = False
+    budget = _schematron_findings_budget(limits)
+    used = 2
+    for outcome in report.outcomes:
+        if limits.page_items is not None and len(findings) >= limits.page_items:
+            truncated = True
+            break
+        finding = _schematron_finding(outcome, limits)
+        size = _json_size(finding.model_dump(mode="json")) + 1
+        if budget is not None and used + size > budget:
+            truncated = True
+            break
+        findings.append(finding)
+        used += size
+    return SchematronValidationOutcome(
+        valid=report.is_valid,
+        phase=report.phase,
+        resolved_phase=report.resolved_phase,
+        counts=SchematronCounts(
+            outcomes=len(report.outcomes),
+            failed_assertions=len(report.failed_assertions),
+            successful_reports=len(report.successful_reports),
+        ),
+        findings=tuple(findings),
+        findings_truncated=truncated,
+    )
+
+
+def _check_schematron_report(svrl: bytes, native_json: bytes | None, limits: Limits) -> None:
+    maximum = limits.output_bytes
+    if maximum is None:
+        return
+    for name, content in (("svrl", svrl), ("native-json", native_json)):
+        if content is not None and len(content) > maximum:
+            raise ToolError(
+                "limit_exceeded",
+                "Schematron report exceeds the output budget",
+                details={
+                    "budget": "output_bytes",
+                    "configured": maximum,
+                    "observed": len(content),
+                    "projection": name,
+                },
+            )
+
+
+def _raise_schematron_fault(error: BaseException, phase: str) -> NoReturn:
+    """Map native failure classes to redacted operational faults, never verdicts."""
+    cause = error
+    nested = getattr(cause, "cause", None)
+    while isinstance(nested, BaseException):
+        cause = nested
+        nested = getattr(cause, "cause", None)
+    if isinstance(cause, InputPolicyError):
+        if cause.code in ("schema_limit", "xml_limit"):
+            raise ToolError(
+                "limit_exceeded",
+                "Schematron input limit exceeded",
+                details={"code": cause.code},
+            ) from error
+        if cause.code == "source_changed":
+            raise ToolError(
+                "source_changed", "Schematron input changed during capture", retryable=True
+            ) from error
+        if cause.code == "path_collision":
+            raise ToolError(
+                "path_collision", "Schematron input paths collide", details={"code": cause.code}
+            ) from error
+        if cause.code in ("invalid_path", "unsafe_path"):
+            raise ToolError("invalid_argument", "Schematron input path is not admitted") from error
+        if cause.code == "dangerous_xml":
+            raise ToolError("invalid_xml", "Schematron XML is not admitted") from error
+        if cause.code == "quota_exceeded":
+            raise ToolError("quota_exceeded", "Schematron input byte budget exceeded") from error
+        raise ToolError("resource_denied", "Schematron input policy denied a resource") from error
+    if isinstance(cause, ResourcePolicyError):
+        raise ToolError("resource_denied", "Schematron resource access denied") from error
+    if isinstance(error, SchematronLimitError):
+        raise ToolError(
+            "limit_exceeded",
+            "Schematron work limit exceeded",
+            details={
+                "stage": error.stage,
+                "budget": error.budget,
+                "configured": error.configured,
+                "observed": error.observed,
+            },
+        ) from error
+    if isinstance(error, SchematronCompileError):
+        raise ToolError(
+            "schematron_compile_error",
+            "Schematron schema could not be compiled",
+            details={"stage": "compile"},
+        ) from error
+    if isinstance(error, SchematronEvaluationError):
+        details: dict[str, JsonValue] = {}
+        if error.stage is not None:
+            details["stage"] = error.stage
+        raise ToolError(
+            "schematron_evaluation_error", "Schematron evaluation failed", details=details
+        ) from error
+    if isinstance(error, SchematronSerializationError):
+        raise ToolError(
+            "schematron_output_error",
+            "Schematron report could not be serialized",
+            details={"stage": "output"},
+        ) from error
+    if phase == "compile":
+        raise ToolError(
+            "schematron_compile_error",
+            "Schematron schema could not be compiled",
+            details={"stage": "compile"},
+        ) from error
+    if phase == "output":
+        raise ToolError(
+            "schematron_output_error",
+            "Schematron report could not be serialized",
+            details={"stage": "output"},
+        ) from error
+    raise ToolError(
+        "invalid_xml", "Schematron instance XML could not be read", details={"stage": phase}
+    ) from error
+
+
+def _execute_schematron(
+    operation: SchematronValidateOperation, cache: SchemaCache
+) -> dict[str, JsonValue]:
+    """Compile once, validate once, and project only the native report."""
+    capture = capture_from_wire(operation.capture)
+    phase = "compile"
+    try:
+        resources = _SchematronResources(operation, capture, cache.limits)
+        schema = compile_schematron(
+            _schematron_uri(operation.schema.path),
+            resource_policy=resources,
+            limits=SchematronCompileLimits(max_resources=cache.limits.schema_closure_files),
+        )
+        phase = "validate"
+        report = schema.validate(
+            _schematron_uri(operation.document.path),
+            phase=operation.phase,
+            parameters=dict(operation.parameters),
+            resource_policy=resources,
+            limits=SchematronValidationLimits(max_outcomes=cache.limits.collected_issues),
+        )
+        phase = "output"
+        svrl = report.to_svrl().encode("utf-8")
+        native_json = (
+            report.to_json().encode("utf-8") if operation.projection == "native-json" else None
+        )
+        _check_schematron_report(svrl, native_json, cache.limits)
+        return {
+            "outcome": _schematron_outcome(report, cache.limits).model_dump(mode="json"),
+            "svrl": base64.b64encode(svrl).decode("ascii"),
+            "native_json": (
+                None if native_json is None else base64.b64encode(native_json).decode("ascii")
+            ),
+        }
+    except ToolError:
+        raise
+    except (
+        InputPolicyError,
+        ResourcePolicyError,
+        SchematronLimitError,
+        SchematronCompileError,
+        SchematronEvaluationError,
+        SchematronSerializationError,
+        PyXSDError,
+        ET.ParseError,
+        ValueError,
+        TypeError,
+        LookupError,
+    ) as error:
+        _raise_schematron_fault(error, phase)
 
 
 def _xslt_serialized(entry: ResultEntry) -> XsltSerializedResult:
@@ -1288,6 +1562,8 @@ def _execute(
     operation: Operation, cache: SchemaCache, processor_version: str
 ) -> dict[str, JsonValue]:
     operation = _with_request_defaults(operation, cache.limits)
+    if isinstance(operation, SchematronValidateOperation):
+        return _execute_schematron(operation, cache)
     if isinstance(operation, XsltPreviewOperation):
         return _execute_xslt(operation, cache, processor_version)
     if isinstance(operation, RecordsOperation):

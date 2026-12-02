@@ -5,6 +5,7 @@ and identity bindings; neither is accepted from a tool argument or worker reply.
 """
 
 import json
+import warnings
 from typing import Annotated, Literal, NoReturn, TypeVar
 
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
@@ -59,6 +60,28 @@ class XsltPreviewOperation(Operation):
     transform: XsltTransformSpec
 
 
+with warnings.catch_warnings():
+    # The wire field is deliberately named ``schema``; BaseModel still exposes
+    # its deprecated method of that name on the class only.
+    warnings.filterwarnings(
+        "ignore",
+        message='Field name "schema" in .* shadows an attribute in parent .*',
+        category=UserWarning,
+    )
+
+    class SchematronValidateOperation(Operation):
+        """One captured Schematron validation executed by a clean worker."""
+
+        kind: Literal["schematron-validate"] = "schematron-validate"
+        role: Literal["clean"] = "clean"
+        schema: FileRef  # type: ignore[assignment]
+        document: FileRef
+        resources: tuple[FileRef, ...] = ()
+        phase: str | None = None
+        parameters: dict[str, JsonValue] = Field(default_factory=dict)
+        projection: Literal["native-json", "svrl"] = "native-json"
+
+
 class XsltSerialization(WireModel):
     method: str
     encoding: str
@@ -89,8 +112,14 @@ class XsltPreviewResult(WireModel):
 
 
 def reply_frame_budget(limits: Limits, request: WireModel) -> int | None:
-    """Size the IPC envelope separately from the native XSLT output budget."""
+    """Size the IPC envelope separately from the native output budget."""
     output = limits.output_bytes
+    if output is not None and isinstance(request, SchematronValidateOperation):
+        # Two report bodies cross as base64 (at most 4 bytes per 3 native
+        # octets, each bounded by output_bytes) plus the bounded outcome
+        # preview, which may escape to six JSON bytes per source byte.
+        assert limits.result_bytes is not None
+        return 4 * output + 6 * limits.result_bytes + 4096
     if output is None or not isinstance(request, XsltPreviewOperation):
         return output
     # Base64 needs at most 4 bytes per octet across separately padded results.
@@ -307,7 +336,8 @@ CleanOperation = Annotated[
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
-    | XsltPreviewOperation,
+    | XsltPreviewOperation
+    | SchematronValidateOperation,
     Field(discriminator="kind"),
 ]
 _OPERATION: TypeAdapter[
@@ -326,6 +356,7 @@ _OPERATION: TypeAdapter[
     | ImportDataOperation
     | DocumentJsonSchemaOperation
     | XsltPreviewOperation
+    | SchematronValidateOperation
 ] = TypeAdapter(CleanOperation)
 
 
@@ -440,6 +471,7 @@ def decode_operation(
     | ImportDataOperation
     | DocumentJsonSchemaOperation
     | XsltPreviewOperation
+    | SchematronValidateOperation
 ):
     """Decode the closed operation union selected by the coordinator's worker role."""
     _decode_object(frame, max_bytes=max_bytes, expected={"role": role})
