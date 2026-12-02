@@ -9,9 +9,11 @@ byte-for-byte without inspecting the current failure totals.
 
 ``supported`` requires every selected case to pass in every claimed profile.
 ``partial`` requires at least one passing and one non-passing selected case.
-``unsupported`` requires explicit negative evidence and no passing selected
-case.  ``optional-not-claimed`` makes no selected-case claim at all and is used
-for features the declared profile deliberately excludes.
+``unsupported`` requires every selected execution to be a decisive negative
+(``fail``, ``wrong-error-code``, or ``unsupported-feature``) and no passing
+selected case; a harness gap, timeout, corpus dispute, or inapplicable result
+cannot certify it.  ``optional-not-claimed`` makes no selected-case claim at all
+and is used for features the declared profile deliberately excludes.
 """
 
 from __future__ import annotations
@@ -90,6 +92,7 @@ class EvidenceSummary:
     unsupported_feature: int
     not_applicable: int
     corpus_dispute: int
+    decisive_negative: int
     expected_errors: int
     unexpected_errors: int
     coverage: tuple[tuple[str, int], ...]
@@ -210,6 +213,11 @@ def summarize(evidence: CapabilityEvidence) -> EvidenceSummary:
         unsupported_feature=counts[Outcome.UNSUPPORTED_FEATURE],
         not_applicable=counts[Outcome.NOT_APPLICABLE],
         corpus_dispute=counts[Outcome.CORPUS_DISPUTE],
+        decisive_negative=(
+            counts[Outcome.FAIL]
+            + counts[Outcome.WRONG_ERROR_CODE]
+            + counts[Outcome.UNSUPPORTED_FEATURE]
+        ),
         expected_errors=expected_errors,
         unexpected_errors=unexpected_errors,
         coverage=tuple(sorted(coverage.items())),
@@ -246,16 +254,12 @@ def _claim_problems(capability: Capability, summary: EvidenceSummary) -> list[st
             problems.append(f"{label}: unsupported claim has no measured results")
         elif summary.passed:
             problems.append(f"{label}: unsupported cannot record a passing selected case")
-        elif not (
-            summary.failed
-            or summary.wrong_error_code
-            or summary.adapter_gap
-            or summary.unsupported_feature
-        ):
+        elif summary.decisive_negative != summary.total:
             problems.append(
-                f"{label}: unsupported requires explicit negative evidence "
-                "(fail, wrong-error-code, adapter-gap, or unsupported-feature); "
-                "timeouts and not-applicable rows are not support or failure evidence"
+                f"{label}: unsupported requires every selected execution to be a decisive "
+                "negative (fail, wrong-error-code, or unsupported-feature); adapter gaps, "
+                "timeouts, corpus disputes, and not-applicable results cannot certify "
+                "unsupported"
             )
     elif capability.status == "optional-not-claimed" and capability.selection:
         problems.append(f"{label}: optional-not-claimed makes no selected-case claim")
@@ -437,9 +441,13 @@ def render_matrix(
         "This matrix records explicitly selected XSLT test cases and the outcomes measured",
         "under the checked-in profiles. Each entry states only what its selected cases show:",
         "`supported` has no non-passing selected case, `partial` records both passing and",
-        "non-passing selected cases, and `unsupported` records explicit negative evidence.",
-        "`optional-not-claimed` marks an optional feature outside the declared profile; it",
+        "non-passing selected cases, and `unsupported` records decisive negative evidence",
+        "(fail, wrong-error-code, or unsupported-feature); a harness gap or timeout cannot",
+        "certify it. `optional-not-claimed` marks an optional feature outside the profile; it",
         "makes no support or failure claim.",
+        "",
+        "Counts distinguish unique selected case IDs from case-profile executions: a case",
+        "selected under three profiles contributes three executions.",
         "",
         "The selection is a bounded evidence probe, not a full conformance census. Each",
         f"selected case ran under a {timeout:g}-second per-case budget. Outcomes are measured",
@@ -450,8 +458,8 @@ def render_matrix(
         "",
         "### Summary",
         "",
-        "| Capability | Status | Profiles | Selected | Pass | Non-pass |",
-        "| --- | --- | --- | ---: | ---: | ---: |",
+        "| Capability | Status | Profiles | Cases | Executions | Pass | Non-pass |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: |",
     ]
     summaries: dict[str, EvidenceSummary] = {}
     for capability in capabilities:
@@ -461,7 +469,8 @@ def render_matrix(
         profiles = ", ".join(f"`{profile}`" for profile in _ordered_profiles(capability))
         lines.append(
             f"| {_cell(capability.feature)} | `{capability.status}` | {profiles} | "
-            f"{summary.total} | {summary.passed} | {summary.total - summary.passed} |"
+            f"{len(capability.selection)} | {summary.total} | {summary.passed} | "
+            f"{summary.total - summary.passed} |"
         )
 
     disposition_ids = _disposition_ids(dispositions)
@@ -483,23 +492,25 @@ def render_matrix(
         if summary.total:
             lines.extend(
                 (
-                    f"- Selected cases: {summary.total} "
+                    f"- Selected cases: {len(capability.selection)} unique",
+                    f"- Case-profile executions: {summary.total} "
                     f"({summary.passed} pass, {summary.total - summary.passed} non-pass)",
-                    f"- Expected-error cases: {summary.expected_errors} "
+                    f"- Expected-error executions: {summary.expected_errors} "
                     f"(wrong error code: {summary.wrong_error_code}; "
                     f"unexpected errors: {summary.unexpected_errors})",
-                    f"- Timeouts: {summary.timeout}; adapter gaps: {summary.adapter_gap}; "
-                    f"unsupported-feature: {summary.unsupported_feature}; "
-                    f"not-applicable: {summary.not_applicable}; "
-                    f"corpus-disputes: {summary.corpus_dispute}",
+                    f"- Outcome executions: {summary.timeout} timeout, "
+                    f"{summary.adapter_gap} adapter-gap, "
+                    f"{summary.unsupported_feature} unsupported-feature, "
+                    f"{summary.not_applicable} not-applicable, "
+                    f"{summary.corpus_dispute} corpus-dispute",
                 )
             )
             coverage = ", ".join(f"`{name}` ({count})" for name, count in summary.coverage)
             lines.append(f"- Assertion families exercised: {coverage or 'none'}")
             covered = sum(1 for _, entry_result in item.results if entry_result.coverage)
-            lines.append(f"- Cases with assertion coverage: {covered} of {summary.total}")
+            lines.append(f"- Executions with assertion coverage: {covered} of {summary.total}")
         else:
-            lines.append("- Selected cases: none")
+            lines.extend(("- Selected cases: none", "- Case-profile executions: none"))
         lines.append(f"- Limitations: {capability.limitations}")
         if summary.total:
             lines.extend(

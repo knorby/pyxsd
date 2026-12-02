@@ -248,11 +248,58 @@ def test_unsupported_claim_accepts_explicit_negative_evidence() -> None:
     validate_evidence(failing_evidence(cap))
 
 
-def test_unsupported_claim_accepts_an_adapter_gap() -> None:
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        Outcome.ADAPTER_GAP,
+        Outcome.TIMEOUT,
+        Outcome.CORPUS_DISPUTE,
+        Outcome.NOT_APPLICABLE,
+    ],
+)
+def test_unsupported_claim_rejects_non_decisive_outcomes(outcome: Outcome) -> None:
     cap = make_cap(status="unsupported")
-    evidence = replace_result(failing_evidence(cap), "xslt30", "case/a", Outcome.ADAPTER_GAP)
+    evidence = replace_result(failing_evidence(cap), "xslt30", "case/a", outcome)
+
+    with pytest.raises(CapabilityError, match="decisive negative"):
+        validate_evidence(evidence)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        Outcome.ADAPTER_GAP,
+        Outcome.TIMEOUT,
+        Outcome.CORPUS_DISPUTE,
+        Outcome.NOT_APPLICABLE,
+    ],
+)
+def test_unsupported_claim_rejects_mixed_decisive_and_unresolved(other: Outcome) -> None:
+    cap = make_cap(status="unsupported", selection=("case/a", "case/b"))
+    evidence = CapabilityEvidence(
+        cap,
+        (
+            ("xslt30", result("case/a", Outcome.FAIL)),
+            ("xslt30", result("case/b", other)),
+        ),
+    )
+
+    with pytest.raises(CapabilityError, match="decisive negative"):
+        validate_evidence(evidence)
+
+
+def test_unsupported_claim_accepts_mixed_decisive_negatives() -> None:
+    cap = make_cap(status="unsupported", selection=("case/a", "case/b"))
+    evidence = CapabilityEvidence(
+        cap,
+        (
+            ("xslt30", result("case/a", Outcome.FAIL)),
+            ("xslt30", result("case/b", Outcome.UNSUPPORTED_FEATURE)),
+        ),
+    )
 
     validate_evidence(evidence)
+    assert summarize(evidence).decisive_negative == 2
 
 
 def test_unsupported_claim_rejects_a_passing_case() -> None:
@@ -266,7 +313,7 @@ def test_unsupported_claim_rejects_timeout_only_evidence() -> None:
     cap = make_cap(status="unsupported")
     evidence = replace_result(failing_evidence(cap), "xslt30", "case/a", Outcome.TIMEOUT)
 
-    with pytest.raises(CapabilityError, match="unsupported requires explicit negative evidence"):
+    with pytest.raises(CapabilityError, match="decisive negative"):
         validate_evidence(evidence)
 
 
@@ -551,6 +598,7 @@ def test_summary_counts_every_measured_bucket() -> None:
     assert summary.adapter_gap == 1
     assert summary.timeout == 1
     assert summary.unsupported_feature == 1
+    assert summary.decisive_negative == 3
     assert summary.not_applicable == 1
     assert summary.corpus_dispute == 1
     assert summary.expected_errors == 2
@@ -583,6 +631,8 @@ def test_render_states_an_include_only_machine_dependent_bounded_probe() -> None
     assert "generating interpreter and machine" in flat
     assert "does not promise identical outcomes or totals on another machine" in flat
     assert "non-default `--timeout` is not a supported check" in flat
+    assert "unique selected case IDs from case-profile executions" in flat
+    assert "a harness gap or timeout cannot certify it" in flat
     assert "byte-identical" not in flat
 
 
@@ -600,8 +650,18 @@ def test_render_is_independent_of_failure_totals() -> None:
 
     assert passing.index("#### Zeta") < passing.index("#### Alpha")
     assert failing.index("#### Zeta") < failing.index("#### Alpha")
-    assert "| 1 | 1 | 0 |" in passing
-    assert "| 1 | 0 | 1 |" in failing
+    assert "| 1 | 1 | 1 | 0 |" in passing
+    assert "| 1 | 1 | 0 | 1 |" in failing
+
+
+def test_render_separates_unique_cases_from_case_profile_executions() -> None:
+    cap = make_cap(selection=("case/a", "case/b"), profiles=("xslt30", "xslt20"))
+
+    text = render_matrix((cap,), (passing_evidence(cap),))
+
+    assert "| 2 | 4 | 4 | 0 |" in text
+    assert "Selected cases: 2 unique" in text
+    assert "Case-profile executions: 4 (4 pass, 0 non-pass)" in text
 
 
 @pytest.mark.parametrize(
@@ -638,11 +698,13 @@ def test_render_shows_measured_counts_and_coverage() -> None:
 
     text = render_matrix((cap,), (evidence,))
 
-    assert "Selected cases: 4 (1 pass, 3 non-pass)" in text
-    assert "Expected-error cases: 2 (wrong error code: 1; unexpected errors: 0)" in text
-    assert "Timeouts: 1; adapter gaps: 1" in text
+    assert "| 4 | 4 | 1 | 3 |" in text
+    assert "Selected cases: 4 unique" in text
+    assert "Case-profile executions: 4 (1 pass, 3 non-pass)" in text
+    assert "Expected-error executions: 2 (wrong error code: 1; unexpected errors: 0)" in text
+    assert "Outcome executions: 1 timeout, 1 adapter-gap" in text
     assert "Assertion families exercised: `assert-equal` (1), `assert-xml` (1)" in text
-    assert "Cases with assertion coverage: 2 of 4" in text
+    assert "Executions with assertion coverage: 2 of 4" in text
     assert "wrong error code" not in text.split("### Evidence")[0]
 
 
@@ -900,6 +962,33 @@ def test_run_rejects_a_non_positive_timeout(tmp_path: Path, argv: tuple[str, ...
 @pytest.mark.parametrize("jobs", ["0", "-1"])
 def test_run_rejects_a_non_positive_job_count(tmp_path: Path, jobs: str) -> None:
     assert write_run(tmp_path, argv=("--write", "--jobs", jobs)) == 2
+
+
+def test_run_rejects_a_non_default_check_budget_before_execution(tmp_path: Path) -> None:
+    calls: list[float] = []
+
+    def runner(cases, profile, timeout):
+        calls.append(timeout)
+        return passing_runner(cases, profile, timeout)
+
+    assert write_run(tmp_path, argv=("--check", "--timeout", "4"), runner=runner) == 2
+    assert calls == []
+
+
+def test_run_accepts_the_default_check_budget(tmp_path: Path) -> None:
+    assert write_run(tmp_path) == 0
+    assert write_run(tmp_path, argv=("--check", "--timeout", "5")) == 0
+
+
+def test_run_allows_a_non_default_write_budget(tmp_path: Path) -> None:
+    seen: list[float] = []
+
+    def runner(cases, profile, timeout):
+        seen.append(timeout)
+        return passing_runner(cases, profile, timeout)
+
+    assert write_run(tmp_path, argv=("--write", "--timeout", "4"), runner=runner) == 0
+    assert seen == [4.0]
 
 
 def test_run_write_then_check_is_byte_stable(tmp_path: Path) -> None:

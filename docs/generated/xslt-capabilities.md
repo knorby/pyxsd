@@ -3,9 +3,13 @@
 This matrix records explicitly selected XSLT test cases and the outcomes measured
 under the checked-in profiles. Each entry states only what its selected cases show:
 `supported` has no non-passing selected case, `partial` records both passing and
-non-passing selected cases, and `unsupported` records explicit negative evidence.
-`optional-not-claimed` marks an optional feature outside the declared profile; it
+non-passing selected cases, and `unsupported` records decisive negative evidence
+(fail, wrong-error-code, or unsupported-feature); a harness gap or timeout cannot
+certify it. `optional-not-claimed` marks an optional feature outside the profile; it
 makes no support or failure claim.
+
+Counts distinguish unique selected case IDs from case-profile executions: a case
+selected under three profiles contributes three executions.
 
 The selection is a bounded evidence probe, not a full conformance census. Each
 selected case ran under a 5-second per-case budget. Outcomes are measured
@@ -16,28 +20,28 @@ non-default `--timeout` is not a supported check.
 
 ### Summary
 
-| Capability | Status | Profiles | Selected | Pass | Non-pass |
-| --- | --- | --- | ---: | ---: | ---: |
-| XSLT 3.0 non-streaming processing | `partial` | `xslt30` | 4 | 3 | 1 |
-| XSLT 2.0 processing | `partial` | `xslt20` | 4 | 3 | 1 |
-| XSLT 1.0 processing | `partial` | `xslt10` | 4 | 3 | 1 |
-| XPath 3.1 | `partial` | `xslt30` | 4 | 3 | 1 |
-| XSD 1.1 | `partial` | `xslt30` | 4 | 3 | 1 |
-| Schema-aware processing | `partial` | `xslt30`, `xslt20` | 8 | 6 | 2 |
-| Serialization | `partial` | `xslt30`, `xslt20` | 8 | 7 | 1 |
-| Higher-order functions | `partial` | `xslt30` | 4 | 3 | 1 |
-| Dynamic evaluation | `partial` | `xslt30` | 4 | 3 | 1 |
-| Backwards compatibility | `partial` | `xslt30`, `xslt20` | 8 | 7 | 1 |
-| DTD handling | `partial` | `xslt30`, `xslt20`, `xslt10` | 12 | 9 | 3 |
-| Namespace axis | `partial` | `xslt30`, `xslt20`, `xslt10` | 12 | 9 | 3 |
-| Disabling output escaping | `partial` | `xslt30`, `xslt20`, `xslt10` | 6 | 5 | 1 |
-| Built-in derived types | `supported` | `xslt30`, `xslt20` | 6 | 6 | 0 |
-| HTML4 output | `partial` | `xslt30` | 3 | 2 | 1 |
-| HTML5 output | `partial` | `xslt30` | 3 | 1 | 2 |
-| XML 1.1 | `unsupported` | `xslt30` | 2 | 0 | 2 |
-| Stylesheet processing instructions | `unsupported` | `xslt30` | 2 | 0 | 2 |
-| Streaming | `optional-not-claimed` | `xslt30` | 0 | 0 | 0 |
-| Streaming fallback | `optional-not-claimed` | `xslt30` | 0 | 0 | 0 |
+| Capability | Status | Profiles | Cases | Executions | Pass | Non-pass |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| XSLT 3.0 non-streaming processing | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
+| XSLT 2.0 processing | `partial` | `xslt20` | 4 | 4 | 3 | 1 |
+| XSLT 1.0 processing | `partial` | `xslt10` | 4 | 4 | 3 | 1 |
+| XPath 3.1 | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
+| XSD 1.1 | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
+| Schema-aware processing | `partial` | `xslt30`, `xslt20` | 4 | 8 | 6 | 2 |
+| Serialization | `partial` | `xslt30`, `xslt20` | 4 | 8 | 7 | 1 |
+| Higher-order functions | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
+| Dynamic evaluation | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
+| Backwards compatibility | `partial` | `xslt30`, `xslt20` | 4 | 8 | 7 | 1 |
+| DTD handling | `partial` | `xslt30`, `xslt20`, `xslt10` | 4 | 12 | 9 | 3 |
+| Namespace axis | `partial` | `xslt30`, `xslt20`, `xslt10` | 4 | 12 | 9 | 3 |
+| Disabling output escaping | `partial` | `xslt30`, `xslt20`, `xslt10` | 2 | 6 | 5 | 1 |
+| Built-in derived types | `supported` | `xslt30`, `xslt20` | 3 | 6 | 6 | 0 |
+| HTML4 output | `partial` | `xslt30` | 3 | 3 | 2 | 1 |
+| HTML5 output | `partial` | `xslt30` | 3 | 3 | 1 | 2 |
+| XML 1.1 | `unsupported` | `xslt30` | 2 | 2 | 0 | 2 |
+| Stylesheet processing instructions | `unsupported` | `xslt30` | 2 | 2 | 0 | 2 |
+| Streaming | `optional-not-claimed` | `xslt30` | 0 | 0 | 0 | 0 |
+| Streaming fallback | `optional-not-claimed` | `xslt30` | 0 | 0 | 0 | 0 |
 
 ### Evidence
 
@@ -46,11 +50,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xslt-30/>
-- Selected cases: 4 (3 pass, 1 non-pass)
-- Expected-error cases: 1 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 4 (3 pass, 1 non-pass)
+- Expected-error executions: 1 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `expected-error` (1), `xml` (1), `xpath` (1)
-- Cases with assertion coverage: 3 of 4
+- Executions with assertion coverage: 3 of 4
 - Limitations: Selected XSLT 3.0 cases pass; one selected deep-recursion case is non-passing (disposition `deep-recursion-resource-limit`). Streaming is outside this profile.
 
 | Profile | Case | Outcome | Disposition |
@@ -65,11 +70,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt20`
 - Reference: <https://www.w3.org/TR/xslt20/>
-- Selected cases: 4 (3 pass, 1 non-pass)
-- Expected-error cases: 4 (wrong error code: 1; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 4 (3 pass, 1 non-pass)
+- Expected-error executions: 4 (wrong error code: 1; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `expected-error` (4)
-- Cases with assertion coverage: 4 of 4
+- Executions with assertion coverage: 4 of 4
 - Limitations: Selected XSLT 2.0 cases pass; one selected format-number case reports a different error code than the catalog requires (disposition `xslt20-format-number-error-taxonomy`).
 
 | Profile | Case | Outcome | Disposition |
@@ -84,11 +90,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt10`
 - Reference: <https://www.w3.org/TR/xslt>
-- Selected cases: 4 (3 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 4 (3 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xml` (3)
-- Cases with assertion coverage: 3 of 4
+- Executions with assertion coverage: 3 of 4
 - Limitations: Selected XSLT 1.0 cases pass; one selected case is non-passing because the declared xslt10 profile excludes an XSLT 2.0 instruction (disposition `xslt10-profile-excludes-xslt-2-0-instructions`). That is a declared profile non-goal, not a measured XSLT 1.0 defect.
 
 | Profile | Case | Outcome | Disposition |
@@ -103,11 +110,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xpath-31/>
-- Selected cases: 4 (3 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 4 (3 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `serialization` (4)
-- Cases with assertion coverage: 4 of 4
+- Executions with assertion coverage: 4 of 4
 - Limitations: Selected XPath 3.1 cases pass; one selected JSON/HTML serialization case is non-passing (disposition `json-node-html-serialization`).
 
 | Profile | Case | Outcome | Disposition |
@@ -122,11 +130,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xmlschema11-1/>
-- Selected cases: 4 (3 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 4 (3 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xml` (1), `xpath` (2)
-- Cases with assertion coverage: 3 of 4
+- Executions with assertion coverage: 3 of 4
 - Limitations: Selected XSD 1.1 cases pass; one selected regex-syntax validation case is non-passing (disposition `regex-syntax-validation-residuals-xslt30`).
 
 | Profile | Case | Outcome | Disposition |
@@ -141,11 +150,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`
 - Reference: <https://www.w3.org/TR/xslt-30/#schema-aware>
-- Selected cases: 8 (6 pass, 2 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 8 (6 pass, 2 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xml` (4), `xpath` (4)
-- Cases with assertion coverage: 8 of 8
+- Executions with assertion coverage: 8 of 8
 - Limitations: Selected schema-aware cases pass in both profiles; one selected typed-match case is non-passing in both profiles (dispositions `schema-aware-typed-processing-xslt30` and `schema-aware-typed-processing-xslt20`).
 
 | Profile | Case | Outcome | Disposition |
@@ -164,11 +174,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`
 - Reference: <https://www.w3.org/TR/xslt-xquery-serialization-31/>
-- Selected cases: 8 (7 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 8 (7 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `serialization` (7)
-- Cases with assertion coverage: 7 of 8
+- Executions with assertion coverage: 7 of 8
 - Limitations: Selected serialization cases pass in both profiles; one selected character-map case is non-passing in xslt20 (disposition `xslt20-native-profile-excludes-xpath-3-0-syntax`).
 
 | Profile | Case | Outcome | Disposition |
@@ -187,11 +198,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xpath-functions-31/#higher-order-functions>
-- Selected cases: 4 (3 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 4 (3 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xpath` (3)
-- Cases with assertion coverage: 3 of 4
+- Executions with assertion coverage: 3 of 4
 - Limitations: Selected higher-order-function cases pass; one selected deep-recursion case is non-passing (disposition `deep-recursion-resource-limit`).
 
 | Profile | Case | Outcome | Disposition |
@@ -206,11 +218,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xslt-30/#element-evaluate>
-- Selected cases: 4 (3 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 4 (3 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xml` (2), `xpath` (1)
-- Cases with assertion coverage: 3 of 4
+- Executions with assertion coverage: 3 of 4
 - Limitations: Selected xsl:evaluate cases pass; one selected dynamic-evaluation case is non-passing (disposition `evaluate-residuals`).
 
 | Profile | Case | Outcome | Disposition |
@@ -225,11 +238,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`
 - Reference: <https://www.w3.org/TR/xslt-30/#backwards-compatibility>
-- Selected cases: 8 (7 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 8 (7 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xml` (7)
-- Cases with assertion coverage: 7 of 8
+- Executions with assertion coverage: 7 of 8
 - Limitations: Selected backwards-compatibility cases pass in xslt30 and xslt20; one selected format-number case is non-passing in xslt20 (disposition `xslt20-native-profile-function-surface`).
 
 | Profile | Case | Outcome | Disposition |
@@ -248,11 +262,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`, `xslt10`
 - Reference: <https://www.w3.org/TR/xml/#dt-doctype>
-- Selected cases: 12 (9 pass, 3 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 12 (9 pass, 3 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xml` (6), `xpath` (3)
-- Cases with assertion coverage: 9 of 12
+- Executions with assertion coverage: 9 of 12
 - Limitations: Selected DTD-backed cases pass in all three profiles; one selected external-entity case is non-passing in all three profiles (dispositions `external-entities-not-retrieved-xslt30`, `external-entities-not-retrieved-xslt20`, and `external-entities-not-retrieved-xslt10`).
 
 | Profile | Case | Outcome | Disposition |
@@ -275,11 +290,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`, `xslt10`
 - Reference: <https://www.w3.org/TR/xpath-31/#axes>
-- Selected cases: 12 (9 pass, 3 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 4 unique
+- Case-profile executions: 12 (9 pass, 3 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xml` (12)
-- Cases with assertion coverage: 12 of 12
+- Executions with assertion coverage: 12 of 12
 - Limitations: Selected namespace-axis cases pass in all three profiles; one selected case is non-passing in all three profiles and remains unclassified in the checked-in dispositions.
 
 | Profile | Case | Outcome | Disposition |
@@ -302,11 +318,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`, `xslt10`
 - Reference: <https://www.w3.org/TR/xslt-30/#disable-output-escaping>
-- Selected cases: 6 (5 pass, 1 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 2 unique
+- Case-profile executions: 6 (5 pass, 1 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `serialization` (5)
-- Cases with assertion coverage: 5 of 6
+- Executions with assertion coverage: 5 of 6
 - Limitations: One selected case passes in all three profiles; one selected case passes in xslt30 and xslt20 but is non-passing in xslt10 (disposition `xslt10-profile-excludes-xslt-2-0-instructions`).
 
 | Profile | Case | Outcome | Disposition |
@@ -323,11 +340,12 @@ non-default `--timeout` is not a supported check.
 - Status: `supported`
 - Profiles: `xslt30`, `xslt20`
 - Reference: <https://www.w3.org/TR/xmlschema-2/#built-in-derived>
-- Selected cases: 6 (6 pass, 0 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 3 unique
+- Case-profile executions: 6 (6 pass, 0 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `xpath` (6)
-- Cases with assertion coverage: 6 of 6
+- Executions with assertion coverage: 6 of 6
 - Limitations: All selected built-in-derived-type cases pass in both profiles; this is a bounded probe, not a full conformance claim.
 
 | Profile | Case | Outcome | Disposition |
@@ -344,11 +362,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xslt-30/#HTML-output>
-- Selected cases: 3 (2 pass, 1 non-pass)
-- Expected-error cases: 1 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 3 unique
+- Case-profile executions: 3 (2 pass, 1 non-pass)
+- Expected-error executions: 1 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `expected-error` (1), `serialization` (2)
-- Cases with assertion coverage: 3 of 3
+- Executions with assertion coverage: 3 of 3
 - Limitations: Two selected HTML4 cases pass; one selected JSON-node HTML serialization case is non-passing in xslt30 (disposition `json-node-html-serialization`). Evidence covers xslt30 only.
 
 | Profile | Case | Outcome | Disposition |
@@ -362,11 +381,12 @@ non-default `--timeout` is not a supported check.
 - Status: `partial`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML-output>
-- Selected cases: 3 (1 pass, 2 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 3 unique
+- Case-profile executions: 3 (1 pass, 2 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: `serialization` (2)
-- Cases with assertion coverage: 2 of 3
+- Executions with assertion coverage: 2 of 3
 - Limitations: One selected HTML5 case passes; two selected cases are non-passing in xslt30 (dispositions `default-html-version-applicability` and `json-node-html-serialization`).
 
 | Profile | Case | Outcome | Disposition |
@@ -380,11 +400,12 @@ non-default `--timeout` is not a supported check.
 - Status: `unsupported`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xml11/>
-- Selected cases: 2 (0 pass, 2 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 2; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 2 unique
+- Case-profile executions: 2 (0 pass, 2 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 2 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: none
-- Cases with assertion coverage: 0 of 2
+- Executions with assertion coverage: 0 of 2
 - Limitations: The selected XML 1.1 cases report unsupported-feature in xslt30; XML 1.1 documents are outside the declared profile.
 
 | Profile | Case | Outcome | Disposition |
@@ -397,11 +418,12 @@ non-default `--timeout` is not a supported check.
 - Status: `unsupported`
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xslt-30/#stylesheet-processing-instruction>
-- Selected cases: 2 (0 pass, 2 non-pass)
-- Expected-error cases: 0 (wrong error code: 0; unexpected errors: 0)
-- Timeouts: 0; adapter gaps: 0; unsupported-feature: 2; not-applicable: 0; corpus-disputes: 0
+- Selected cases: 2 unique
+- Case-profile executions: 2 (0 pass, 2 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 2 unsupported-feature, 0 not-applicable, 0 corpus-dispute
 - Assertion families exercised: none
-- Cases with assertion coverage: 0 of 2
+- Executions with assertion coverage: 0 of 2
 - Limitations: The selected embedded-stylesheet cases report unsupported-feature in xslt30; stylesheet processing instructions are outside the declared profile.
 
 | Profile | Case | Outcome | Disposition |
@@ -415,6 +437,7 @@ non-default `--timeout` is not a supported check.
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xslt-30/#streaming>
 - Selected cases: none
+- Case-profile executions: none
 - Limitations: Streaming is explicitly outside the non-streaming declared profile; no streaming case is claimed.
 
 #### Streaming fallback
@@ -423,4 +446,5 @@ non-default `--timeout` is not a supported check.
 - Profiles: `xslt30`
 - Reference: <https://www.w3.org/TR/xslt-30/#streaming-fallback>
 - Selected cases: none
+- Case-profile executions: none
 - Limitations: Streaming fallback is outside the non-streaming declared profile; no fallback case is claimed.

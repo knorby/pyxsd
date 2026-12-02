@@ -9,7 +9,9 @@ Examples::
 ``--write`` executes every selected case under every claimed profile and writes
 ``docs/generated/xslt-capabilities.md``.  ``--check`` executes the same
 selection and compares the regenerated document with the checked-in file; a
-stale or missing document exits nonzero.
+stale or missing document exits nonzero.  ``--check`` accepts only the default
+five-second budget and rejects a non-default ``--timeout`` before running any
+case; ``--write`` may use another budget.
 
 The selected cases run with a five-second per-case budget by default and with
 ``PYXSD_XSLT_OPT=1`` set, so the evidence records the same execution mode for
@@ -66,7 +68,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="execute the selected cases and compare the regenerated matrix",
+        help=(
+            "execute the selected cases and compare the regenerated matrix; "
+            f"requires the default {DEFAULT_TIMEOUT:g}-second budget"
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -107,6 +112,13 @@ def run(
         return 2
     if args.timeout <= 0:
         print(f"error: --timeout must be positive, got {args.timeout:g}", file=sys.stderr)
+        return 2
+    if args.check and args.timeout != DEFAULT_TIMEOUT:
+        print(
+            f"error: --check is supported only with the default {DEFAULT_TIMEOUT:g}-second "
+            f"budget; got {args.timeout:g}",
+            file=sys.stderr,
+        )
         return 2
     if args.jobs is not None and args.jobs < 1:
         print(f"error: --jobs must be at least 1, got {args.jobs}", file=sys.stderr)
