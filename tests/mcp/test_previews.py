@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 
@@ -63,7 +64,61 @@ async def preview(service, workspace, source):
     return await service.preview(workspace, request)
 
 
-def test_xslt_target_binding_does_not_capture_a_second_xdm_view(tmp_path, monkeypatch):
+def test_xslt_artifact_publication_rolls_back_new_entries(tmp_path, monkeypatch, caplog):
+    from pyxsd.mcp.previews import PreviewTransformRequest
+    from pyxsd.mcp.transforms import normalize_transform
+
+    style = (
+        '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="3.0">'
+        '<xsl:template name="start">'
+        '<xsl:result-document href="first.txt" method="text">first</xsl:result-document>'
+        '<xsl:result-document href="second.txt" method="text">second</xsl:result-document>'
+        "<out/>"
+        "</xsl:template></xsl:stylesheet>"
+    )
+
+    async def scenario(target):
+        async with harness(tmp_path / target, backend="disabled") as (service, workspace):
+            preexisting = await service.outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="result"
+            )
+            await service.inputs.put_files(workspace, [InlineFile(path="main.xsl", text=style)])
+            original = service.outputs.put_bytes
+
+            async def failing(content, *, name, **options):
+                if name == target:
+                    raise ToolError("state_io", "injected publication failure")
+                return await original(content, name=name, **options)
+
+            monkeypatch.setattr(service.outputs, "put_bytes", failing)
+            request = PreviewTransformRequest(
+                workspace_id=workspace,
+                document=FileRef(path="document.xml"),
+                transform=normalize_transform(
+                    {
+                        "kind": "xslt",
+                        "stylesheet": {"path": "main.xsl"},
+                        "initial_template": "start",
+                        "output_uri": "https://results.invalid/base.xml",
+                    },
+                    service.limits,
+                ),
+            )
+            with (
+                caplog.at_level(logging.INFO, logger="pyxsd.mcp.audit"),
+                pytest.raises(ToolError, match="state_io"),
+            ):
+                await service.preview(workspace, request)
+            entries, cursor = await service.outputs.list()
+            assert cursor is None
+            assert [entry.id for entry in entries] == [preexisting.id]
+            events = [json.loads(record.message) for record in caplog.records]
+            event = next(event for event in events if event["operation"] == "preview_xslt")
+            assert event["status"] == "error"
+            assert "candidate_digest" not in event
+
+    for target in ("candidate.xml", "secondary-2.txt"):
+        anyio.run(scenario, target)
     from pyxsd.mcp.cache import SchemaCache
     from pyxsd.mcp.worker_main import _execute
     from pyxsd.mcp.worker_protocol import XsltPreviewOperation

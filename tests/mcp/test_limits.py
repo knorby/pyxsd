@@ -183,6 +183,70 @@ def test_xslt_diff_truncation_keeps_the_configured_byte_bound():
     assert len(bounded) == 32
 
 
+def test_xslt_sidecar_budget_marks_relaxng_diagnostics_incomplete(tmp_path):
+    xsd = (
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="root"><xs:complexType><xs:sequence>'
+        '<xs:element name="i" type="xs:int" maxOccurs="unbounded"/>'
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>"
+    )
+    rng = (
+        '<element xmlns="http://relaxng.org/ns/structure/1.0" name="root">'
+        '<oneOrMore><element name="i">'
+        '<data type="integer" '
+        'datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes"/>'
+        "</element></oneOrMore></element>"
+    )
+    style = sheet(
+        '<xsl:output omit-xml-declaration="yes" indent="no"/>'
+        '<xsl:template name="start"><root>'
+        + "".join(f"<i>bad-{index}</i>" for index in range(12))
+        + "</root></xsl:template>"
+    )
+
+    async def scenario():
+        limits = Limits(
+            enforced=True,
+            workers=1,
+            output_bytes=4096,
+            result_bytes=700,
+            page_items=50,
+        )
+        for format, schema, marked in (
+            ("xsd", xsd, False),
+            ("relax-ng", rng, True),
+        ):
+            async with preview_harness(tmp_path / format, backend="disabled", limits=limits) as (
+                service,
+                workspace,
+            ):
+                await service.inputs.put_files(
+                    workspace, [InlineFile(path="schema.xml", text=schema)]
+                )
+                record = await _xslt_preview(
+                    service,
+                    workspace,
+                    style,
+                    target_schema=SchemaRef(format=format, source=FileRef(path="schema.xml")),
+                    recipe={"initial_template": "start"},
+                )
+                assert isinstance(record, XsltPreviewRecord)
+                report = json.loads(
+                    await service.outputs.read(
+                        record.report.id, offset=0, length=limits.result_bytes
+                    )
+                )
+                target = report["target"]
+                assert target["counts"]["error"] == 12
+                assert len(target["issues"]) < 12
+                assert target["suppressed_count"] == 12 - len(target["issues"])
+                assert ("diagnostics_complete" in target) is marked
+                if marked:
+                    assert target["diagnostics_complete"] is False
+
+    anyio.run(scenario)
+
+
 def test_xslt_secondary_count_and_uri_length_use_existing_budgets(tmp_path):
     style = sheet(
         '<xsl:template name="start">'

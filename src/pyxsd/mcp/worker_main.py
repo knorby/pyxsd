@@ -80,6 +80,7 @@ from .config import Limits
 from .contracts import BatchValidationItem, SchemaRef, ToolFault
 from .encoding import encode_value
 from .errors import ToolError
+from .redaction import redact_xslt_diagnostic, redact_xslt_json
 from .structural import compare_elements
 from .worker_protocol import (
     BatchParseOperation,
@@ -121,20 +122,6 @@ _RELAXNG_COMPONENT_KINDS = frozenset(
 )
 _XSLT_CAPTURE_ORIGIN = "https://capture.invalid/"
 _MALFORMED_CANDIDATE = "Candidate is not well-formed XML"
-_XSLT_MESSAGE_FILE_URI = re.compile(r"(?i)file:[^\s\"'<>;,)\]}]+")
-_XSLT_MESSAGE_PATH = re.compile(
-    r"(?:"
-    r"(?<![A-Za-z0-9._-])"
-    r"/(?:Users|home|private|tmp|var|etc|opt|srv|root|mnt)/[^\s\"'<>;,)\]}]+"
-    r"|(?<!\w)[A-Za-z]:[/\\](?![\\/])[^\s\"'<>;,)\]}]*"
-    r"|\\\\[^\s\"'<>;,)\]}]+"
-    r")"
-)
-_XSLT_MESSAGE_SECRET = re.compile(
-    r"(?i)\b(access[_-]?token|api[_-]?key|password|passwd|secret|credential|authorization)"
-    r"\b(\s*[:=]\s*)"
-    r"(?:(?:Bearer|Basic|Digest|Token|Bot)\s+[^\s,;]+|\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-)
 
 
 class _XsltMessageLike(Protocol):
@@ -267,11 +254,14 @@ def _xslt_schema(
 
 
 def _xslt_report(report: ValidationReport, limits: Limits) -> dict[str, JsonValue]:
-    data = cast(dict[str, JsonValue], report.to_dict())
+    data = cast(dict[str, JsonValue], redact_xslt_json(cast(JsonValue, report.to_dict())))
     issues = cast(list[JsonValue], data["issues"])
     retained = issues[: limits.page_items]
     data["issues"] = retained
-    data["suppressed_count"] = report.suppressed_count + len(issues) - len(retained)
+    dropped = len(issues) - len(retained)
+    data["suppressed_count"] = report.suppressed_count + dropped
+    if dropped and isinstance(data.get("diagnostics_complete"), bool):
+        data["diagnostics_complete"] = False
     return data
 
 
@@ -298,10 +288,11 @@ def _bound_validation_report(report: dict[str, JsonValue], limits: Limits) -> No
             if not isinstance(issues, list) or not issues:
                 continue
             keep = len(issues) // 2
-            section["suppressed_count"] = (
-                cast(int, section.get("suppressed_count", 0)) + len(issues) - keep
-            )
+            dropped = len(issues) - keep
+            section["suppressed_count"] = cast(int, section.get("suppressed_count", 0)) + dropped
             section["issues"] = issues[:keep]
+            if isinstance(section.get("diagnostics_complete"), bool):
+                section["diagnostics_complete"] = False
             shrank = True
         if not shrank:
             break
@@ -328,22 +319,13 @@ def _bound_structural(
     raise ToolError("ipc_limit", "XSLT structural diff exceeds the reply budget")
 
 
-def _redact_xslt_message(text: str) -> str:
-    """Apply the fixed diagnostic policy before truncation or aggregate budgeting."""
-    redacted = _XSLT_MESSAGE_FILE_URI.sub("[redacted]", text)
-    redacted = _XSLT_MESSAGE_PATH.sub("[redacted]", redacted)
-    return _XSLT_MESSAGE_SECRET.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}[redacted]", redacted
-    )
-
-
 def _bound_messages(
     messages: Iterable[_XsltMessageLike], limits: Limits
 ) -> list[XsltPreviewMessage]:
     """Redact, then bound native messages inside one bounded reply sidecar."""
     retained: list[XsltPreviewMessage] = []
     for message in messages:
-        text = _redact_xslt_message(message.text)
+        text = redact_xslt_diagnostic(message.text)
         if limits.message_bytes is not None:
             text = text.encode("utf-8")[: limits.message_bytes].decode("utf-8", errors="ignore")
         retained.append(XsltPreviewMessage(text=text, terminate=message.terminate))

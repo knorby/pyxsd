@@ -21,6 +21,7 @@ from .errors import ToolError
 from .execution import TrustedLocalExecution
 from .inputs import SessionInputs
 from .output_store import OutputRef, OutputStore
+from .redaction import redact_xslt_diagnostic
 from .safe_io import SafeDirectory, validate_paths
 from .transforms import (
     PipelineTransformSpec,
@@ -328,55 +329,70 @@ class PreviewService:
         result: XsltPreviewResult,
         original: bytes | None,
     ) -> XsltPreviewRecord:
-        diff_ref = structural_ref = None
-        content = base64.b64decode(result.principal.data)
-        if original is not None:
-            diff_ref = await self._put_diff(original, content, limit=self.limits.result_bytes)
-            structural_ref = await self._put_structural(
-                result.structural_diff,
-                limit=self.limits.result_bytes,
-                ensure_ascii=False,
+        created: list[ArtifactRef] = []
+        try:
+            diff_ref = structural_ref = None
+            content = base64.b64decode(result.principal.data)
+            if original is not None:
+                diff_ref = await self._put_diff(
+                    original, content, limit=self.limits.result_bytes, redact=True
+                )
+                created.append(diff_ref)
+                structural_ref = await self._put_structural(
+                    result.structural_diff,
+                    limit=self.limits.result_bytes,
+                    ensure_ascii=False,
+                )
+                created.append(structural_ref)
+            report_ref = await self._put_report(
+                result.report, limit=self.limits.result_bytes, ensure_ascii=False
             )
-        report_ref = await self._put_report(
-            result.report, limit=self.limits.result_bytes, ensure_ascii=False
-        )
-        candidate_ref = await self._put_xslt(
-            content, result.principal.serialization, "candidate", "preview-candidate"
-        )
-        secondary = [
-            XsltSecondaryArtifact(
-                uri=uri,
-                artifact=await self._put_xslt(
+            created.append(report_ref)
+            candidate_ref = await self._put_xslt(
+                content, result.principal.serialization, "candidate", "preview-candidate"
+            )
+            created.append(candidate_ref)
+            secondary: list[XsltSecondaryArtifact] = []
+            for index, (uri, entry) in enumerate(
+                sorted(result.secondary.items(), key=lambda item: item[0]), start=1
+            ):
+                artifact = await self._put_xslt(
                     base64.b64decode(entry.data),
                     entry.serialization,
                     f"secondary-{index}",
                     "preview-secondary",
+                )
+                created.append(artifact)
+                secondary.append(
+                    XsltSecondaryArtifact(
+                        uri=uri,
+                        artifact=artifact,
+                        serialization=entry.serialization,
+                    )
+                )
+            return XsltPreviewRecord(
+                id=operation.request_id,
+                workspace_id=capture.workspace_id,
+                generation=capture.generation,
+                candidate=candidate_ref,
+                report=report_ref,
+                diff=diff_ref,
+                structural_diff=structural_ref,
+                valid=result.valid,
+                well_formed=result.well_formed,
+                xslt=XsltPreviewDetails(
+                    principal_uri=operation.transform.output_uri,
+                    initial_template=operation.transform.initial_template,
+                    initial_mode=operation.transform.initial_mode,
+                    serialization=result.principal.serialization,
+                    secondary=secondary,
+                    messages=result.messages,
                 ),
-                serialization=entry.serialization,
             )
-            for index, (uri, entry) in enumerate(
-                sorted(result.secondary.items(), key=lambda item: item[0]), start=1
-            )
-        ]
-        return XsltPreviewRecord(
-            id=operation.request_id,
-            workspace_id=capture.workspace_id,
-            generation=capture.generation,
-            candidate=candidate_ref,
-            report=report_ref,
-            diff=diff_ref,
-            structural_diff=structural_ref,
-            valid=result.valid,
-            well_formed=result.well_formed,
-            xslt=XsltPreviewDetails(
-                principal_uri=operation.transform.output_uri,
-                initial_template=operation.transform.initial_template,
-                initial_mode=operation.transform.initial_mode,
-                serialization=result.principal.serialization,
-                secondary=secondary,
-                messages=result.messages,
-            ),
-        )
+        except BaseException:
+            for reference in reversed(created):
+                await self.outputs.delete(reference.id)
+            raise
 
     async def _put_xslt(
         self, content: bytes, serialization: XsltSerialization, stem: str, kind: str
@@ -631,7 +647,12 @@ class PreviewService:
         )
 
     async def _put_diff(
-        self, original: bytes, candidate: bytes, *, limit: int | None = None
+        self,
+        original: bytes,
+        candidate: bytes,
+        *,
+        limit: int | None = None,
+        redact: bool = False,
     ) -> ArtifactRef:
         diff = "".join(
             difflib.unified_diff(
@@ -640,9 +661,11 @@ class PreviewService:
                 fromfile="original",
                 tofile="candidate",
             )
-        ).encode()
+        )
+        if redact:
+            diff = redact_xslt_diagnostic(diff)
         return await self._put(
-            _truncate_diff(diff, limit),
+            _truncate_diff(diff.encode(), limit),
             "text/x-diff",
             name="candidate.diff",
             kind="preview-diff",

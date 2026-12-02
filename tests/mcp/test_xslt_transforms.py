@@ -524,6 +524,11 @@ def test_successful_message_redacts_source_host_uri_and_keeps_principal_bytes(pr
         ("file:/Users/alice/private.xml", "diagnostic [redacted]"),
         ("C:/Users/alice/data.xml", "diagnostic [redacted]"),
         ("path:/Users/alice/x", "diagnostic path:[redacted]"),
+        ("/Volumes/private/data.xml", "diagnostic [redacted]"),
+        ("/Applications/Secret.app", "diagnostic [redacted]"),
+        ("/usr/local/private", "diagnostic [redacted]"),
+        ("client_secret=client-value", "diagnostic client_secret=[redacted]"),
+        ("refresh_token=refresh-value", "diagnostic refresh_token=[redacted]"),
         ("Authorization: Bearer abc123", "diagnostic Authorization: [redacted]"),
         (
             "AUTHORIZATION: bearer MixedCase123",
@@ -577,6 +582,45 @@ def test_safe_http_message_is_not_redacted_as_a_host_path(preview, safe):
     (message,) = result["xslt"]["messages"]
     assert message["text"] == f"diagnostic {safe}"
     assert candidate_bytes(result) == b"exact-bytes"
+
+
+def test_xslt_report_and_diff_artifacts_redact_sensitive_diagnostics(preview):
+    host_uri = "file:///Users/alice/private/data.xml"
+    credential = "client_secret=topsecret"
+    schema = (
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="root"><xs:complexType><xs:sequence>'
+        '<xs:element name="i" type="xs:int" maxOccurs="unbounded"/>'
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>"
+    )
+    source = f"<root><i>{host_uri}</i><i>{credential}</i></root>"
+    style = sheet(
+        '<xsl:output omit-xml-declaration="yes"/>'
+        '<xsl:template match="/"><root>'
+        '<i>candidate <xsl:value-of select="/root/i[1]"/></i>'
+        '<i>candidate <xsl:value-of select="/root/i[2]"/></i>'
+        "</root></xsl:template>"
+    )
+    err, result = preview(
+        {"main.xsl": style, "in.xml": source, "schema.xsd": schema},
+        document={"path": "in.xml"},
+        target_schema={"source": {"path": "schema.xsd"}},
+    )
+    assert not err, result
+    candidate = artifact(
+        result, "candidate", "candidate.xml", "application/xml", "preview-candidate"
+    )
+    assert host_uri.encode() in candidate and credential.encode() in candidate
+    assert result["report"]["size"] <= 24 * 2**10
+    report_bytes = Path(result["report"]["path"]).read_bytes()
+    diff_bytes = Path(result["diff"]["path"]).read_bytes()
+    for retained in (report_bytes, diff_bytes):
+        assert host_uri.encode() not in retained
+        assert credential.encode() not in retained
+        assert b"topsecret" not in retained
+        assert b"[redacted]" in retained
+    report = json.loads(report_bytes)
+    assert report["target"]["counts"]["error"] == 2
 
 
 def test_message_redaction_precedes_truncation_at_the_boundary(preview):
@@ -1060,6 +1104,49 @@ def test_xslt_invalid_target_keeps_candidate_and_native_report(preview, format, 
     assert changes == [("root", "removed"), ("wrong", "added")][:page_size]
 
 
+def test_xslt_target_report_marks_incomplete_after_page_truncation(preview):
+    xsd = (
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="root"><xs:complexType><xs:sequence>'
+        '<xs:element name="i" type="xs:int" maxOccurs="unbounded"/>'
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>"
+    )
+    rng = (
+        '<element xmlns="http://relaxng.org/ns/structure/1.0" name="root">'
+        '<oneOrMore><element name="i">'
+        '<data type="integer" '
+        'datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes"/>'
+        "</element></oneOrMore></element>"
+    )
+    style = sheet(
+        '<xsl:output omit-xml-declaration="yes" indent="no"/>'
+        '<xsl:template name="start"><root>'
+        "<i>bad</i><i>worse</i><i>still-bad</i>"
+        "</root></xsl:template>"
+    )
+    for format, schema, marked in (
+        ("xsd", xsd, False),
+        ("relax-ng", rng, True),
+    ):
+        err, result = preview(
+            {"main.xsl": style, "schema.xml": schema},
+            target_schema={"format": format, "source": {"path": "schema.xml"}},
+            limits=Limits(enforced=True, page_items=1),
+            recipe={"initial_template": "start"},
+        )
+        assert not err, result
+        report = json.loads(
+            artifact(result, "report", "report.json", "application/json", "preview-report")
+        )
+        target = report["target"]
+        assert target["counts"]["error"] == 3
+        assert len(target["issues"]) == 1
+        assert target["suppressed_count"] >= 2
+        assert ("diagnostics_complete" in target) is marked
+        if marked:
+            assert target["diagnostics_complete"] is False
+
+
 def test_xslt_malformed_serialization_retains_exact_candidate_and_text_diff(preview):
     err, result = preview(
         {
@@ -1449,7 +1536,12 @@ def test_xslt_candidate_with_entities_is_retained_without_inspection(preview, de
     assert not err, result
     assert result["well_formed"] is None and result["valid"] is None
     assert candidate_bytes(result) == candidate.encode()
-    assert b"+" + candidate.encode() in Path(result["diff"]["path"]).read_bytes()
+    diff = Path(result["diff"]["path"]).read_bytes()
+    if "file:" in declaration:
+        assert b"file:///no-preview-read" not in diff
+        assert b"[redacted]" in diff
+    else:
+        assert b"+" + candidate.encode() in diff
     report = json.loads(Path(result["report"]["path"]).read_bytes())
     assert report == {"source": None, "target": None}
     structural = json.loads(Path(result["structural_diff"]["path"]).read_bytes())
