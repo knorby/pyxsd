@@ -37,6 +37,7 @@ from .contracts import (
 from .errors import ToolError
 from .output_store import OutputRef
 from .redaction import redact_xslt_diagnostic, redact_xslt_json
+from .responses import render_result
 from .worker_protocol import SchematronValidateOperation
 from .workers import capture_to_wire
 
@@ -64,6 +65,9 @@ SchematronProjection = Literal["native-json", "svrl"]
 
 SchematronOutcomeKind = Literal["failed_assert", "successful_report"]
 """The two native outcome kinds; successful reports never invalidate a document."""
+
+_REQUEST_WIDE_STATE_CODES = frozenset({"state_closed", "state_io", "allocation_conflict"})
+"""Store/state faults are batch-wide, not independent document outcomes."""
 
 
 class SchematronCounts(WireModel):
@@ -579,7 +583,6 @@ async def run_schematron_validation_documents(
             capture = captured
             budget = _batch_item_budget(service, len(request.documents))
             items: list[SchematronDocumentResult] = []
-            artifacts: list[ArtifactRef] = []
             for position, document in enumerate(request.documents, start=1):
                 item_request = SchematronValidateRequest(
                     workspace_id=request.workspace_id,
@@ -600,6 +603,8 @@ async def run_schematron_validation_documents(
                         deadline=deadline,
                     )
                 except ToolError as exc:
+                    if exc.fault.code in _REQUEST_WIDE_STATE_CODES:
+                        raise
                     items.append(
                         SchematronDocumentResult(
                             document=document, fault=_redacted_fault(exc.fault)
@@ -607,7 +612,6 @@ async def run_schematron_validation_documents(
                     )
                     continue
                 created.extend(artifact.id for artifact in envelope.artifacts)
-                artifacts.extend(envelope.artifacts)
                 result = SchematronValidationResult.model_validate_json(
                     json.dumps(envelope.data, ensure_ascii=False, allow_nan=False)
                 )
@@ -620,10 +624,21 @@ async def run_schematron_validation_documents(
             envelope = ToolEnvelope(
                 data=batch.model_dump(mode="json"),
                 provenance=_schematron_documents_provenance(captured, request),
-                artifacts=artifacts,
             )
+            # Render while this call still owns every newly published report.
+            # Each item carries its own report refs, so the top-level envelope
+            # must not duplicate them.  A response or store failure rolls back
+            # all new reports (and any new result spill) instead of orphaning
+            # them outside the service boundary.
+            outputs = service.outputs
+            assert outputs is not None
+            rendered = await render_result(envelope, outputs, spill=True)
+            summary = ToolEnvelope.model_validate_json(
+                json.dumps(rendered["structuredContent"], ensure_ascii=False, allow_nan=False)
+            )
+            created.extend(artifact.id for artifact in summary.artifacts)
         status = "ok"
-        return envelope
+        return summary
     except BaseException:
         await _delete_created(service, created)
         raise

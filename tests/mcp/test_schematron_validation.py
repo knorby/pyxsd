@@ -355,17 +355,10 @@ def test_batch_results_keep_order_exact_artifacts_and_provenance(tmp_path):
             assert result.items[0].fault is None
             assert result.items[1].outcome.valid is False
             assert result.items[1].fault is None
-            assert [artifact.kind for artifact in envelope.artifacts] == [
-                "schematron-svrl",
-                "schematron-svrl",
-            ]
-            assert [Path(artifact.path).name for artifact in envelope.artifacts] == [
-                "report-1.svrl",
-                "report-2.svrl",
-            ]
-            for position, (item, artifact) in enumerate(
-                zip(result.items, envelope.artifacts, strict=True), start=1
-            ):
+            assert envelope.artifacts == []
+            for position, item in enumerate(result.items, start=1):
+                assert item.report is not None
+                artifact = item.report.svrl
                 expected = native_report(
                     tmp_path,
                     {
@@ -464,10 +457,9 @@ def test_batch_item_fault_does_not_abort_completed_items(tmp_path):
             assert result.items[2].outcome is not None
             assert result.items[2].outcome.valid is False
             assert result.items[2].fault is None
-            assert [artifact.kind for artifact in envelope.artifacts] == [
-                "schematron-svrl",
-                "schematron-svrl",
-            ]
+            assert envelope.artifacts == []
+            assert result.items[0].report.svrl.kind == "schematron-svrl"
+            assert result.items[2].report.svrl.kind == "schematron-svrl"
             retained, _next = await outputs.list()
             assert [reference.kind for reference in retained] == [
                 "schematron-svrl",
@@ -555,8 +547,8 @@ def test_batch_evaluation_fault_is_item_local(tmp_path):
             assert result.items[1].outcome is None and result.items[1].report is None
             assert result.items[1].fault is not None
             assert result.items[1].fault.code == "schematron_evaluation_error"
-            assert len(envelope.artifacts) == 1
-            assert envelope.artifacts[0].kind == "schematron-svrl"
+            assert envelope.artifacts == []
+            assert result.items[0].report.svrl.kind == "schematron-svrl"
             rendered = json.dumps(envelope.data)
             assert str(tmp_path) not in rendered
             assert "/Users" not in rendered
@@ -588,7 +580,8 @@ def test_batch_limit_fault_is_item_local(tmp_path):
             assert result.items[1].outcome is None and result.items[1].report is None
             assert result.items[1].fault is not None
             assert result.items[1].fault.code == "limit_exceeded"
-            assert len(envelope.artifacts) == 1
+            assert envelope.artifacts == []
+            assert result.items[0].report.svrl.kind == "schematron-svrl"
             retained, _next = await outputs.list()
             assert [reference.kind for reference in retained] == ["schematron-svrl"]
 
@@ -615,15 +608,252 @@ def test_batch_small_budget_spills_each_native_json_and_stays_bounded(tmp_path):
                 assert item.report.data is None
                 assert item.report.data_truncated is True
                 assert item.report.native_json.kind == "schematron-json"
-            assert [artifact.kind for artifact in envelope.artifacts] == [
+            retained, _next = await outputs.list()
+            assert [reference.kind for reference in retained] == [
                 "schematron-svrl",
                 "schematron-json",
                 "schematron-svrl",
                 "schematron-json",
             ]
+            assert envelope.artifacts == []
             rendered = await responses.render_result(envelope, outputs)
             encoded = json.dumps(rendered, ensure_ascii=False, separators=(",", ":")).encode()
             assert len(encoded) <= outputs.limits.result_bytes
+
+    anyio.run(scenario)
+
+
+def test_batch_response_limit_rolls_back_reports_and_audits_error(tmp_path):
+    events = []
+    documents = ("a.xml", "b.xml", "c.xml", "d.xml")
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=2000)
+        audit = AuditLogger(metrics=events.append)
+        async with harness(tmp_path, limits=limits, audit=audit) as (
+            service,
+            inputs,
+            _pool,
+            workspace,
+            outputs,
+        ):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, **dict.fromkeys(documents, VALID_DOCUMENT)},
+            )
+            with pytest.raises(ToolError) as raised:
+                await validate_batch(service, workspace, documents, projection="svrl")
+            assert raised.value.fault.code == "response_limit"
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate_documents"
+
+
+def test_batch_render_quota_rolls_back_reports_and_audits_error(tmp_path):
+    events = []
+    documents = ("a.xml", "b.xml", "c.xml", "d.xml")
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=2000, output_bytes=2500)
+        audit = AuditLogger(metrics=events.append)
+        async with harness(tmp_path, limits=limits, audit=audit) as (
+            service,
+            inputs,
+            _pool,
+            workspace,
+            outputs,
+        ):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, **dict.fromkeys(documents, VALID_DOCUMENT)},
+            )
+            with pytest.raises(ToolError) as raised:
+                await validate_batch(service, workspace, documents, projection="svrl")
+            assert raised.value.fault.code == "quota_exceeded"
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate_documents"
+
+
+def test_batch_result_store_failure_rolls_back_and_keeps_preexisting(tmp_path, monkeypatch):
+    events = []
+    documents = ("a.xml", "b.xml", "c.xml", "d.xml")
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        audit = AuditLogger(metrics=events.append)
+        async with harness(tmp_path, limits=limits, audit=audit) as (
+            service,
+            inputs,
+            _pool,
+            workspace,
+            outputs,
+        ):
+            keep = await outputs.put_bytes(
+                b"keep", name="keep.txt", media_type="text/plain", kind="test"
+            )
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, **dict.fromkeys(documents, VALID_DOCUMENT)},
+            )
+            original = outputs.put_bytes
+
+            async def fail_result(content, *, name, media_type, kind, metadata=None, limit=None):
+                if name == "result.json":
+                    raise ToolError("state_io", "Unable to retain local output")
+                return await original(
+                    content,
+                    name=name,
+                    media_type=media_type,
+                    kind=kind,
+                    metadata=metadata,
+                    limit=limit,
+                )
+
+            monkeypatch.setattr(outputs, "put_bytes", fail_result)
+            with pytest.raises(ToolError) as raised:
+                await validate_batch(service, workspace, documents, projection="svrl")
+            assert raised.value.fault.code == "state_io"
+            retained, _next = await outputs.list()
+            assert [reference.id for reference in retained] == [keep.id]
+
+    anyio.run(scenario)
+    assert [event["status"] for event in events] == ["error"]
+    assert events[0]["operation"] == "schematron_validate_documents"
+
+
+def test_batch_many_documents_spill_once_without_duplicate_top_level_refs(tmp_path):
+    documents = tuple(f"document-{index:02d}.xml" for index in range(40))
+
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, **dict.fromkeys(documents, VALID_DOCUMENT)},
+            )
+            envelope = await validate_batch(service, workspace, documents)
+            assert [artifact.kind for artifact in envelope.artifacts] == ["result"]
+            assert envelope.data["bytes"] > outputs.limits.result_bytes
+            assert "items" not in envelope.data
+
+            retained = []
+            cursor = None
+            while True:
+                page, cursor = await outputs.list(after=cursor, limit=50)
+                retained.extend(page)
+                if cursor is None:
+                    break
+            kinds = [reference.kind for reference in retained]
+            assert kinds.count("result") == 1
+            assert kinds.count("schematron-svrl") == len(documents)
+            assert kinds.count("schematron-json") == len(documents)
+
+            result_ref = envelope.artifacts[0]
+            recovered = json.loads(
+                await outputs.read(result_ref.id, offset=0, length=result_ref.size)
+            )
+            assert [item["document"]["path"] for item in recovered["data"]["items"]] == list(
+                documents
+            )
+            assert all(
+                item["report"]["svrl"]["kind"] == "schematron-svrl"
+                and item["report"]["native_json"]["kind"] == "schematron-json"
+                for item in recovered["data"]["items"]
+            )
+
+    anyio.run(scenario)
+
+
+def test_batch_large_response_limit_rolls_back_every_new_artifact(tmp_path):
+    documents = tuple(f"document-{index:02d}.xml" for index in range(40))
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=256)
+        async with harness(tmp_path, limits=limits) as (service, inputs, _pool, workspace, outputs):
+            await upload(
+                inputs,
+                workspace,
+                {"rules.sch": RULES, **dict.fromkeys(documents, VALID_DOCUMENT)},
+            )
+            with pytest.raises(ToolError) as raised:
+                await validate_batch(service, workspace, documents)
+            assert raised.value.fault.code == "response_limit"
+            assert await outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("code", ["state_closed", "state_io", "allocation_conflict"])
+def test_batch_store_failure_after_first_item_is_request_wide(tmp_path, monkeypatch, code):
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "rules.sch", "text": RULES},
+                        {"path": "first.xml", "text": VALID_DOCUMENT},
+                        {"path": "second.xml", "text": VALID_DOCUMENT},
+                    ],
+                },
+            )
+            outputs = services.outputs
+            original = outputs.put_bytes
+
+            async def fail_second(content, *, name, media_type, kind, metadata=None, limit=None):
+                if name.startswith("report-2."):
+                    raise ToolError(code, "Output store is unavailable")
+                return await original(
+                    content,
+                    name=name,
+                    media_type=media_type,
+                    kind=kind,
+                    metadata=metadata,
+                    limit=limit,
+                )
+
+            monkeypatch.setattr(outputs, "put_bytes", fail_second)
+            events = []
+            monkeypatch.setattr(
+                services.exploration.audit, "emit", lambda **event: events.append(event)
+            )
+            response = await client.call_tool(
+                "pyxsd_schematron_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "documents": [{"path": "first.xml"}, {"path": "second.xml"}],
+                },
+            )
+            assert response.is_error is True
+            data = structured(response)["data"]
+            assert data["fault"]["code"] == code
+            assert "items" not in data
+            assert structured(response)["status"] == "error"
+            assert len(events) == 1
+            assert events[0]["operation"] == "schematron_validate_documents"
+            assert events[0]["status"] == "error"
+            assert await outputs.list() == ([], None)
 
     anyio.run(scenario)
 
@@ -1172,8 +1402,11 @@ def test_real_stdio_batch_tool_returns_independent_documents(tmp_path):
             assert result.items[1].outcome is None and result.items[1].report is None
             assert result.items[2].outcome.valid is False
             assert result.items[2].fault is None
-            artifacts = structured(response)["artifacts"]
-            assert [artifact["kind"] for artifact in artifacts] == [
+            assert structured(response)["artifacts"] == []
+            listed = structured(await client.call_tool("pyxsd_list_artifacts", {}))["data"][
+                "artifacts"
+            ]
+            assert [artifact["kind"] for artifact in listed] == [
                 "schematron-svrl",
                 "schematron-svrl",
             ]
@@ -1234,6 +1467,49 @@ def test_real_stdio_batch_tool_returns_independent_documents(tmp_path):
                 ]
             }
             assert after == before
+
+    anyio.run(scenario)
+
+
+def test_real_stdio_batch_spills_once_without_duplicate_result(tmp_path):
+    from tests.mcp.test_server import connected, create_workspace, structured
+
+    documents = ("a.xml", "b.xml", "c.xml", "d.xml")
+
+    async def scenario():
+        limits = Limits(enforced=True, workers=1, result_bytes=3000)
+        async with connected(tmp_path, limits=limits) as (client, services):
+            workspace = await create_workspace(client)
+            await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "rules.sch", "text": RULES},
+                        *({"path": document, "text": VALID_DOCUMENT} for document in documents),
+                    ],
+                },
+            )
+            response = await client.call_tool(
+                "pyxsd_schematron_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "schema": {"path": "rules.sch"},
+                    "documents": [{"path": document} for document in documents],
+                    "projection": "svrl",
+                },
+            )
+            assert response.is_error is False, response
+            data = structured(response)["data"]
+            assert data["bytes"] > 3000
+            assert "items" not in data
+            assert [artifact["kind"] for artifact in structured(response)["artifacts"]] == [
+                "result"
+            ]
+            listed, _next = await services.outputs.list(limit=None)
+            kinds = [artifact.kind for artifact in listed]
+            assert kinds.count("result") == 1
+            assert kinds.count("schematron-svrl") == len(documents)
 
     anyio.run(scenario)
 
