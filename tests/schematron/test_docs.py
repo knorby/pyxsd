@@ -259,6 +259,12 @@ def test_page_documents_2025_typed_values_parameters_and_templates() -> None:
         assert phrase in flat, phrase
 
 
+def test_public_support_matrix_anchor_targets_matrix_heading() -> None:
+    _, section = page_text().split("\n(schematron-2025-support-matrix)=\n")
+    next_heading = re.findall(r"^#{1,6} .+$", section, re.M)[0]
+    assert next_heading == "## 2025 support matrix"
+
+
 def test_public_support_matrix_matches_the_executed_registry() -> None:
     text = page_text()
     block = text.split("<!-- support-matrix:start -->", 1)[1].split(

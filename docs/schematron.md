@@ -68,8 +68,6 @@ identifiers, the matched context node, `subjects`, structured message parts,
 diagnostics, properties, flags, language, role, link metadata, and the owning
 document URI.
 
-(schematron-2025-support-matrix)=
-
 (schematron-workflow-files)=
 ## CLI and MCP workflows
 
@@ -91,6 +89,7 @@ For the command and tool examples, save these files together:
   behavior. Schematron does not extend `SchemaRef.format` or
   `pyxsd_validate_document`.
 
+(schematron-2025-support-matrix)=
 ## 2025 support matrix
 
 Each row is executed by `tests/schematron/test_2025_features.py` and recorded
