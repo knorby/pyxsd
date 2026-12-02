@@ -222,6 +222,8 @@ Upload `orders.xml`, the two XSD files, `report.xsl`, and
 `shared/common.xsl` from the {ref}`XSLT workflow files <xslt-workflow-files>`. Call
 `pyxsd_preview_transform` with the returned workspace ID. The preview
 retains `<summary>2</summary>` and the text `full` as separate artifacts.
+The static parameter enables conditional compilation of an `xsl:message`,
+so `xslt.messages` contains `{"text": "Debug output", "terminate": false}`.
 
 [example: xslt-mcp-results]: #
 ```json
@@ -235,7 +237,7 @@ retains `<summary>2</summary>` and the text `full` as separate artifacts.
     "stylesheet": {"path": "report.xsl"},
     "resources": [{"path": "shared/common.xsl"}],
     "parameters": {"{urn:example}mode": "full"},
-    "static_parameters": {"Q{urn:example}debug": "false"},
+    "static_parameters": {"{urn:example}debug": "true"},
     "initial_template": null,
     "initial_mode": null,
     "output_uri": "https://example.test/out/",
@@ -396,9 +398,13 @@ memory until the caller writes them or the CLI or MCP route materializes them.
 
 ## Namespaces and resolvers
 
-XSLT namespace bindings come from the stylesheet modules. Parameter names in the
-library use expanded names; the CLI expands Clark names, EQNames, and lexical
-QNames the same way. Element and attribute matching use expanded names.
+XSLT namespace bindings come from the stylesheet modules. Elements and
+attributes match by expanded name. In Python and MCP, use Clark names
+(`{uri}local`) or supported lexical names for static parameter keys. Static
+EQNames (`Q{uri}local`) do not currently bind in Python or MCP; runtime EQNames
+do. The CLI accepts both Clark names and EQNames for static and runtime
+parameters. On the CLI, lexical QNames resolve against the principal
+stylesheet root.
 
 `resource_policy` owns stylesheet module loads, includes, imports, and runtime
 document reads. `remote_resource_policy` separately authorizes stylesheet-driven

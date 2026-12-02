@@ -211,6 +211,8 @@ def test_skill_cli_examples_run_with_declared_inputs_and_outputs(
                 "--static-param",
                 "parameters",
                 "static_parameters",
+                "Static EQNames do not bind in Python or MCP",
+                "runtime EQNames do bind",
             ),
         ),
         (

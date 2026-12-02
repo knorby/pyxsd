@@ -237,6 +237,7 @@ def test_xslt_mcp(name: str, tmp_path: Path) -> None:
             if name == "xslt-mcp-results":
                 assert record["valid"] is True
                 assert record["well_formed"] is True
+                assert record["xslt"]["messages"] == [{"text": "Debug output", "terminate": False}]
                 assert await read_artifact(client, record["candidate"]) == PRINCIPAL
                 empty = {"issues": [], "counts": {"error": 0, "warning": 0}, "suppressed_count": 0}
                 assert report == {"source": empty, "target": empty}

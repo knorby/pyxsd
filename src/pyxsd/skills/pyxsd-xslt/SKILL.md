@@ -28,9 +28,9 @@ the values in the MCP parameter maps are literal string values. On the CLI,
 a lexical QName resolves against the principal stylesheet root, independent
 of the input XML's prefixes or bindings declared only inside a stylesheet
 module. Use an EQName (`Q{uri}local`) or Clark name (`{uri}local`) on the CLI
-to avoid that dependency. Use Clark names for prefix-independent static
-and runtime keys in Python and MCP. Match XML names by namespace URI and
-local name.
+to avoid that dependency. Use Clark names or supported lexical names for
+static keys in Python and MCP. Static EQNames do not bind in Python or MCP;
+runtime EQNames do bind. Match XML names by namespace URI and local name.
 
 ## Validate the tree and handle results
 
