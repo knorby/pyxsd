@@ -379,6 +379,7 @@ def test_schematron_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.parametrize("name", MCP_CASES)
 def test_schematron_mcp(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("mcp")
+    pytest.importorskip("anyio")
     import anyio
     from tests.mcp.test_schematron_validation import native_report
     from tests.mcp.test_server import connected, create_workspace, structured

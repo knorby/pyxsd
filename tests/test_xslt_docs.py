@@ -212,6 +212,7 @@ def test_xslt_cli(name: str, statuses: tuple[int, ...], tmp_path: Path) -> None:
 @pytest.mark.parametrize("name", MCP_CASES)
 def test_xslt_mcp(name: str, tmp_path: Path) -> None:
     pytest.importorskip("mcp")
+    pytest.importorskip("anyio")
     import anyio
     from tests.mcp.test_server import connected, create_workspace, structured
 
