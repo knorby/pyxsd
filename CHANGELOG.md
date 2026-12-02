@@ -24,7 +24,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   validation, subordinate `pattern/@documents`, explicit root-level `svrl:error`
   serialization, and compile/validation budgets including a sequence-size bound.
   XQuery, XPath-only, QT4, STX, and EXSLT bindings are typed compile errors, and
-  no ISO certification or official 2025 corpus result is claimed.
+  no ISO certification or official 2025 corpus result is claimed. The dedicated
+  `pyxsd schematron` command emits SVRL or native JSON, and
+  `pyxsd_schematron_validate` / `pyxsd_schematron_validate_documents` run
+  captured clean-worker validations.
 
 - A `pyxsd.schemaless` document family loads XML without a grammar as an
   editable lexical tree and stores native JSON with arbitrary-precision
@@ -45,9 +48,16 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   `regex` follows Python `re` semantics rather than ECMA-262, unlisted formats
   remain environment-dependent, and native storage and JSON output never
   change. Validation and conversion each require their own opt-in.
-- A native XSLT transformation engine covering XSLT 1.0, 2.0, and 3.0
-  (non-streaming): templates, modes, keys, attribute sets, `xsl:number`
-  formatting, result documents, packages, and the XPath 3.1 function library.
+- An experimental native XSLT processor with XSLT 3.0 (XPath 3.1), XSLT 2.0,
+  and XSLT 1.0 profiles. It is non-streaming and covers templates, modes, keys,
+  attribute sets, `xsl:number` formatting, result documents, packages, and the
+  XPath 3.1 function library. The generated capability matrix records the
+  selected measured profiles and their limitations; it is a bounded evidence
+  probe, not a full-conformance claim, and streaming and streaming fallback are
+  `optional-not-claimed`. The dedicated `pyxsd xslt` command supports optional
+  XSD or RELAX NG source and target validation, and MCP
+  `pyxsd_preview_transform` runs XSLT in a clean worker with the trusted-local
+  backend disabled.
 - XSLT results convert directly into validated XSD or RELAX NG documents,
   independent schemaless XML documents, or native JSON documents.
   `CompiledStylesheet.as_transform()` accepts the same XML target choices;

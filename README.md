@@ -10,10 +10,11 @@
 
 pyxsd compiles XML Schema (XSD) into Python classes, then validates and binds
 XML documents into typed object trees. It combines structured validation
-reports, XPath and ElementTree queries, user-defined transforms, and XML
-serialization, with optional Pydantic and Arrow/Parquet integrations. Use it
-when you need schema-driven validation and XML processing, not just an XML
-parser: compile a schema once, then inspect, transform, or export many documents.
+reports, XPath and ElementTree queries, user-defined transforms, experimental
+XSLT processing, and XML serialization, with optional Pydantic and Arrow/Parquet
+integrations. Use it when you need schema-driven validation and XML processing,
+not just an XML parser: compile a schema once, then inspect, transform, or
+export many documents.
 
 ## Install
 
@@ -26,7 +27,8 @@ pip install pyxsd
 For the MCP server, `pip install 'pyxsd[mcp]'` provides the `pyxsd-mcp`
 command, or configure your client to launch the server with `uvx`. Install
 `pyxsd[mcp-all]` instead when the server should also project records through
-Arrow; transformation execution remains disabled by default.
+Arrow; trusted-local Python transformation execution remains disabled by
+default. Clean XSLT previews still run.
 
 ```json
 {
@@ -47,7 +49,8 @@ npx skills add knorby/pyxsd
 
 See [MCP setup](https://pyxsd.knorby.com/mcp.html) for storage and trust
 options and [agent skills](https://pyxsd.knorby.com/skills.html) for other
-clients. MCP transformation execution is disabled by default.
+clients. MCP Python transformation execution is disabled by default; clean
+XSLT previews still run.
 
 ## Quickstart
 
@@ -95,6 +98,9 @@ makes validation errors fail the command; a bare run does not write XML.
   XML or compact-syntax grammars and reuse the validation and export workflows.
 - [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
   standalone ISO/IEC 19757-3:2025 schemas and read native reports, SVRL, or JSON.
+- [Run experimental XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
+  1.0/2.0/3.0 stylesheets, read the measured capability matrix, validate
+  XSD/RELAX NG sources and targets, and use Python, CLI, or clean MCP workers.
 - [Query and edit documents](https://pyxsd.knorby.com/quickstart.html#query-the-document):
   use XPath or ElementTree paths, export dictionaries/JSON, and revalidate edits.
 - [Convert JSON data](https://pyxsd.knorby.com/data-conversion.html): import and
@@ -107,8 +113,9 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Connect Pydantic and Arrow](https://pyxsd.knorby.com/integrations.html):
   generate access models or schema-derived tables and Parquet with optional extras.
 - [Use MCP tools](https://pyxsd.knorby.com/mcp.html): explore schemas and inspect
-  XML diagnostics through a local stdio server. Transform execution is disabled
-  by default; trusted-local previews require explicit opt-in.
+  XML diagnostics through a local stdio server. Trusted-local Python transform
+  execution is disabled by default; clean XSLT previews still run, and
+  trusted-local previews require explicit opt-in.
 
 For runnable applications, browse the [examples](examples/README.md): GPX
 statistics, document and diagram rendering, healthcare conversion and diagnosis,
@@ -116,8 +123,11 @@ and analytical workflows. Each family documents its inputs and setup.
 
 ## Scope and limits
 
-pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0, and
-standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings.
+pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0,
+standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings, and an
+experimental non-streaming XSLT 1.0/2.0/3.0 processor. The XSLT capability
+matrix records bounded selected-case evidence, not full-conformance
+certification; streaming is not claimed.
 Namespace-aware binding is the default (`ParseModes.NAMESPACED` and CLI
 `--namespaces strict`). Pass `ParseModes.STRICT`, `ParseModes.LAX`, or
 `--namespaces legacy` explicitly when a document needs the historical

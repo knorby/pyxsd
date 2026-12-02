@@ -71,7 +71,8 @@ optional dependencies and routes structured or occurrence-level work to Python
 or MCP. The MCP skill covers local stdio session inputs, cursor-paginated issues,
 direct results, schema comparison, transform previews, data conversion, retained
 output artifacts, and how each falls back to the Python/CLI workflow when the
-server is not installed.
+server is not installed. For XSLT, use {doc}`xslt`; it documents the Python,
+command-line, and clean MCP routes and their measured capability limits.
 
 ## Evaluation status
 

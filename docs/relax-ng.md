@@ -11,7 +11,11 @@ derivative validator, and keeps one authoritative lexical XML tree. It does
 not translate RELAX NG into XSD, invent global declarations, or route RELAX NG
 work through the XSD compiler. It shares pyxsd's reports, resource policies,
 XML limits, XPath, writers, transforms, batch orchestration, data conversion,
-and optional integrations where their semantics are defined.
+and optional integrations where their semantics are defined. XSLT can consume a
+RELAX NG document through its XDM view and validate a principal result against a
+compiled `RelaxNGSchema`; see {doc}`xslt` for the source and target schema
+options. RELAX NG annotations are not XSD type annotations, so schema-aware XSLT
+remains outside this profile.
 
 ```{note}
 RELAX NG is a separate schema language with a separate compiler and document

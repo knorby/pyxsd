@@ -432,7 +432,7 @@ def render_matrix(
         raise CapabilityError(f"no evidence for capability {missing[0]!r}")
 
     lines = [
-        "# XSLT capability matrix",
+        "## Measured capability matrix",
         "",
         "This matrix records explicitly selected XSLT test cases and the outcomes measured",
         "under the checked-in profiles. Each entry states only what its selected cases show:",
@@ -442,9 +442,13 @@ def render_matrix(
         "makes no support or failure claim.",
         "",
         "The selection is a bounded evidence probe, not a full conformance census. Each",
-        f"selected case ran under a {timeout:g}-second per-case budget.",
+        f"selected case ran under a {timeout:g}-second per-case budget. Outcomes are measured",
+        "on the generating interpreter and machine; a disposition can identify a platform",
+        "resource limit, so the document does not promise identical outcomes or totals on",
+        "another machine. `--check` is supported only with the default budget; a",
+        "non-default `--timeout` is not a supported check.",
         "",
-        "## Summary",
+        "### Summary",
         "",
         "| Capability | Status | Profiles | Selected | Pass | Non-pass |",
         "| --- | --- | --- | ---: | ---: | ---: |",
@@ -461,7 +465,7 @@ def render_matrix(
         )
 
     disposition_ids = _disposition_ids(dispositions)
-    lines.extend(("", "## Evidence", ""))
+    lines.extend(("", "### Evidence", ""))
     for capability in capabilities:
         item = by_feature[capability.feature]
         summary = summaries[capability.feature]
@@ -469,7 +473,7 @@ def render_matrix(
         profiles = ", ".join(f"`{profile}`" for profile in _ordered_profiles(capability))
         lines.extend(
             (
-                f"## {capability.feature}",
+                f"#### {capability.feature}",
                 "",
                 f"- Status: `{capability.status}`",
                 f"- Profiles: {profiles}",
@@ -574,8 +578,9 @@ CAPABILITIES: tuple[Capability, ...] = (
             "apply-templates/conflict-resolution-1202a",
         ),
         "Selected XSLT 1.0 cases pass; one selected case is non-passing because the "
-        "profile excludes an XSLT 2.0 instruction (disposition "
-        "`xslt10-profile-excludes-xslt-2-0-instructions`).",
+        "declared xslt10 profile excludes an XSLT 2.0 instruction (disposition "
+        "`xslt10-profile-excludes-xslt-2-0-instructions`). That is a declared profile "
+        "non-goal, not a measured XSLT 1.0 defect.",
         "https://www.w3.org/TR/xslt",
     ),
     Capability(

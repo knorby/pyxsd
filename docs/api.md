@@ -127,6 +127,93 @@ See {doc}`schematron` for the executed 2025 support matrix, schema/library compo
 .. autofunction:: pyxsd.schematron.schematron_error_to_svrl
 ```
 
+## XSLT
+
+`pyxsd.xslt` is the experimental, non-streaming XSLT processor. It compiles a
+stylesheet once and runs independent transformations from the immutable result.
+The default identity is XSLT 3.0 with XPath 3.1; pass
+`XsltProcessor(language="2.0", xpath="2.0")` for native XSLT 2.0 or
+`XsltProcessor(language="1.0", xpath="1.0")` for native XSLT 1.0. See
+{doc}`xslt` for the measured profiles, support boundaries, CLI/MCP distinction,
+resources, and concurrency rules.
+
+The main signatures are:
+
+```text
+XsltProcessor.compile(
+    source, *, static_parameters=None, schema=None, extensions=None,
+) -> CompiledStylesheet
+
+CompiledStylesheet.transform(
+    source=<omitted>, *, parameters=None, global_context_item=<omitted>,
+    initial_match_selection=<omitted>, template_parameters=None,
+    tunnel_parameters=None, initial_template=None, initial_mode=None,
+    initial_function=None, initial_function_arguments=(), output_uri=None,
+    delivery="stylesheet", principal_serialization=None, limits=None,
+    validation=None, validation_type=None,
+) -> TransformationResult
+
+TransformationResult.to_document(schema, *, uri=None) -> Document
+TransformationResult.to_json_document(*, uri=None) -> JsonDocument
+TransformationResult.serialize(uri=None, *, parameters=None) -> str
+TransformationResult.write(destination, uri=None, *, parameters=None) -> None
+```
+
+`compile()` accepts a path, bytes-like value, readable stream, or an
+`EffectiveModule` prepared by the compiler. `transform()` also accepts an XDM
+document or subtree, or a common `Document` through its coherent XDM tree.
+Omit the source for an initial-template invocation. `delivery="stylesheet"`
+serializes the principal and every secondary result; `"document"` builds a
+document tree for tree-shaped results; `"raw"` retains the raw XDM sequence.
+`principal_serialization` overrides principal output attributes for one call.
+
+`CompiledStylesheet.as_transform(target_schema=..., on_result=...)` adapts the
+compiled stylesheet for `Document.transform()`. `target_schema` is a compiled
+`Schema`, `RelaxNGSchema`, or `None`; `on_result` receives the complete
+`TransformationResult`.
+
+`TransformationResult` keeps the principal entry, a mapping of absolute
+secondary URIs, messages, and warnings. A result performs no I/O.
+`to_document()` validates the selected result against the supplied schema and
+raises `ValidationError` when it is invalid; pass `None` for a schemaless
+document. `to_json_document()` converts raw XDM to a native JSON document.
+`serialize()` returns a string. `write()` is an explicit write after the output
+policy authorizes the destination again, and it spends the same
+`max_output_bytes` budget as delivery.
+
+`ExecutionLimits(max_frames=100_000, max_steps=None, max_documents=None,
+max_output_nodes=None, max_output_bytes=None, max_resource_bytes=None,
+max_annotations=262_144)` bounds one transformation and its nested
+`fn:transform` calls. Nested calls share the ledger and may narrow but not
+loosen a limit. `None` disables that limit; a non-positive integer is invalid.
+Exhaustion raises an uncatchable `XsltDynamicError` with code
+`PYXSD-XSLT-001`.
+
+`OutputPolicy` is a protocol with one method,
+`authorize(uri, *, principal)`. It authorizes an absolute output URI before the
+principal or secondary content is constructed and again in
+`TransformationResult.write()`. Authorization does not write.
+
+The CLI's `pyxsd xslt` command and MCP `pyxsd_preview_transform` also use these
+types, but each keeps its own output and worker boundaries. See {doc}`cli` and
+{doc}`mcp`.
+
+```{eval-rst}
+.. autosummary::
+   :signatures: none
+
+   ~pyxsd.xslt.XsltProcessor.compile
+   ~pyxsd.xslt.CompiledStylesheet.transform
+   ~pyxsd.xslt.CompiledStylesheet.as_transform
+   ~pyxsd.xslt.TransformationResult.to_document
+   ~pyxsd.xslt.TransformationResult.to_json_document
+   ~pyxsd.xslt.TransformationResult.serialize
+   ~pyxsd.xslt.TransformationResult.write
+   ~pyxsd.xslt.ExecutionLimits
+   ~pyxsd.xslt.OutputPolicy
+   ~pyxsd.xslt.ResultShapeError
+```
+
 ## XDM values and document transforms
 
 `Document.to_xdm()` exposes the stored tree as XDM nodes, and

@@ -566,7 +566,24 @@ def test_render_preserves_declaration_order() -> None:
     second = make_cap("Alpha", selection=("case/b",))
     text = render_matrix((first, second), (passing_evidence(first), passing_evidence(second)))
 
-    assert text.index("## Zeta") < text.index("## Alpha")
+    assert text.index("#### Zeta") < text.index("#### Alpha")
+
+
+def test_render_states_an_include_only_machine_dependent_bounded_probe() -> None:
+    cap = make_cap()
+    text = render_matrix((cap,), (passing_evidence(cap),))
+    flat = " ".join(text.split())
+
+    assert text.startswith("## Measured capability matrix\n")
+    assert not text.startswith("# ")
+    assert "### Summary" in text
+    assert "### Evidence" in text
+    assert "#### Feature" in text
+    assert "bounded evidence probe, not a full conformance census" in flat
+    assert "generating interpreter and machine" in flat
+    assert "does not promise identical outcomes or totals on another machine" in flat
+    assert "non-default `--timeout` is not a supported check" in flat
+    assert "byte-identical" not in flat
 
 
 def test_render_is_independent_of_failure_totals() -> None:
@@ -581,8 +598,8 @@ def test_render_is_independent_of_failure_totals() -> None:
         ),
     )
 
-    assert passing.index("## Zeta") < passing.index("## Alpha")
-    assert failing.index("## Zeta") < failing.index("## Alpha")
+    assert passing.index("#### Zeta") < passing.index("#### Alpha")
+    assert failing.index("#### Zeta") < failing.index("#### Alpha")
     assert "| 1 | 1 | 0 |" in passing
     assert "| 1 | 0 | 1 |" in failing
 
@@ -626,7 +643,7 @@ def test_render_shows_measured_counts_and_coverage() -> None:
     assert "Timeouts: 1; adapter gaps: 1" in text
     assert "Assertion families exercised: `assert-equal` (1), `assert-xml` (1)" in text
     assert "Cases with assertion coverage: 2 of 4" in text
-    assert "wrong error code" not in text.split("## Evidence")[0]
+    assert "wrong error code" not in text.split("### Evidence")[0]
 
 
 def test_render_shows_an_expected_error_that_never_occurred() -> None:

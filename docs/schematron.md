@@ -682,9 +682,11 @@ validation.
   implemented behavior. The pinned SchXslt corpus is a separate 2016-compatible
   regression corpus, not an official 2025 conformance suite, and passing it
   establishes no ISO certification.
-- **No embedded, CLI, or MCP claim.** Embedded Schematron in XSD `appinfo` or
-  RELAX NG annotations, CLI commands, and MCP tools are outside this
-  standalone API.
+- **No embedded claim.** Embedded Schematron in XSD `appinfo` or RELAX NG
+  annotations is outside this standalone API. The dedicated `pyxsd schematron`
+  command and the `pyxsd_schematron_validate` /
+  `pyxsd_schematron_validate_documents` MCP tools call this processor; see
+  {doc}`cli` and {doc}`mcp` for their entry points.
 - **No large real-world schema result.** No production rule set of the size of
   EN 16931 (XRechnung) or a large vocabulary's Schematron has been run through
   the processor. The support matrix, the pinned SchXslt cases, and the unit

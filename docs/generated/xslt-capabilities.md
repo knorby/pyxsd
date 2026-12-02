@@ -1,4 +1,4 @@
-# XSLT capability matrix
+## Measured capability matrix
 
 This matrix records explicitly selected XSLT test cases and the outcomes measured
 under the checked-in profiles. Each entry states only what its selected cases show:
@@ -8,9 +8,13 @@ non-passing selected cases, and `unsupported` records explicit negative evidence
 makes no support or failure claim.
 
 The selection is a bounded evidence probe, not a full conformance census. Each
-selected case ran under a 5-second per-case budget.
+selected case ran under a 5-second per-case budget. Outcomes are measured
+on the generating interpreter and machine; a disposition can identify a platform
+resource limit, so the document does not promise identical outcomes or totals on
+another machine. `--check` is supported only with the default budget; a
+non-default `--timeout` is not a supported check.
 
-## Summary
+### Summary
 
 | Capability | Status | Profiles | Selected | Pass | Non-pass |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -35,9 +39,9 @@ selected case ran under a 5-second per-case budget.
 | Streaming | `optional-not-claimed` | `xslt30` | 0 | 0 | 0 |
 | Streaming fallback | `optional-not-claimed` | `xslt30` | 0 | 0 | 0 |
 
-## Evidence
+### Evidence
 
-## XSLT 3.0 non-streaming processing
+#### XSLT 3.0 non-streaming processing
 
 - Status: `partial`
 - Profiles: `xslt30`
@@ -56,7 +60,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `declared-modes/declared-modes-001` | `pass (expected XTSE3085; got XTSE3085)` | - |
 | `xslt30` | `function/function-1031` | `fail` | `deep-recursion-resource-limit` |
 
-## XSLT 2.0 processing
+#### XSLT 2.0 processing
 
 - Status: `partial`
 - Profiles: `xslt20`
@@ -75,7 +79,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt20` | `function/function-1023` | `pass (expected XPST0017; got XPST0017)` | - |
 | `xslt20` | `format-number/format-number-057` | `wrong-error-code (expected XTDE1310; got FODF1310)` | `xslt20-format-number-error-taxonomy` |
 
-## XSLT 1.0 processing
+#### XSLT 1.0 processing
 
 - Status: `partial`
 - Profiles: `xslt10`
@@ -85,7 +89,7 @@ selected case ran under a 5-second per-case budget.
 - Timeouts: 0; adapter gaps: 0; unsupported-feature: 0; not-applicable: 0; corpus-disputes: 0
 - Assertion families exercised: `xml` (3)
 - Cases with assertion coverage: 3 of 4
-- Limitations: Selected XSLT 1.0 cases pass; one selected case is non-passing because the profile excludes an XSLT 2.0 instruction (disposition `xslt10-profile-excludes-xslt-2-0-instructions`).
+- Limitations: Selected XSLT 1.0 cases pass; one selected case is non-passing because the declared xslt10 profile excludes an XSLT 2.0 instruction (disposition `xslt10-profile-excludes-xslt-2-0-instructions`). That is a declared profile non-goal, not a measured XSLT 1.0 defect.
 
 | Profile | Case | Outcome | Disposition |
 | --- | --- | --- | --- |
@@ -94,7 +98,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt10` | `apply-templates/conflict-resolution-0108a` | `pass` | - |
 | `xslt10` | `apply-templates/conflict-resolution-1202a` | `fail` | `xslt10-profile-excludes-xslt-2-0-instructions` |
 
-## XPath 3.1
+#### XPath 3.1
 
 - Status: `partial`
 - Profiles: `xslt30`
@@ -113,7 +117,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `output/output-0704` | `pass` | - |
 | `xslt30` | `output/output-0702` | `fail` | `json-node-html-serialization` |
 
-## XSD 1.1
+#### XSD 1.1
 
 - Status: `partial`
 - Profiles: `xslt30`
@@ -132,7 +136,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `type-available/type-available-0151a` | `pass` | - |
 | `xslt30` | `regex-syntax/regex-syntax-0056a` | `fail` | `regex-syntax-validation-residuals-xslt30` |
 
-## Schema-aware processing
+#### Schema-aware processing
 
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`
@@ -155,7 +159,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt20` | `as/as-1702` | `pass` | - |
 | `xslt20` | `match/match-148` | `fail` | `schema-aware-typed-processing-xslt20` |
 
-## Serialization
+#### Serialization
 
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`
@@ -178,7 +182,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt20` | `character-map/character-map-001` | `pass` | - |
 | `xslt20` | `character-map/character-map-026` | `fail` | `xslt20-native-profile-excludes-xpath-3-0-syntax` |
 
-## Higher-order functions
+#### Higher-order functions
 
 - Status: `partial`
 - Profiles: `xslt30`
@@ -197,7 +201,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `accumulator/accumulator-066` | `pass` | - |
 | `xslt30` | `higher-order-functions/higher-order-functions-068` | `fail` | `deep-recursion-resource-limit` |
 
-## Dynamic evaluation
+#### Dynamic evaluation
 
 - Status: `partial`
 - Profiles: `xslt30`
@@ -216,7 +220,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `evaluate/evaluate-003` | `pass` | - |
 | `xslt30` | `evaluate/evaluate-015` | `fail` | `evaluate-residuals` |
 
-## Backwards compatibility
+#### Backwards compatibility
 
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`
@@ -239,7 +243,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt20` | `select/select-3401` | `pass` | - |
 | `xslt20` | `format-number/format-number-038` | `fail` | `xslt20-native-profile-function-surface` |
 
-## DTD handling
+#### DTD handling
 
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`, `xslt10`
@@ -266,7 +270,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt10` | `id/id-004` | `pass` | - |
 | `xslt10` | `copy/copy-1301` | `fail` | `external-entities-not-retrieved-xslt10` |
 
-## Namespace axis
+#### Namespace axis
 
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`, `xslt10`
@@ -293,7 +297,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt10` | `axes/axes-170` | `pass` | - |
 | `xslt10` | `axes/axes-052` | `fail` | unclassified |
 
-## Disabling output escaping
+#### Disabling output escaping
 
 - Status: `partial`
 - Profiles: `xslt30`, `xslt20`, `xslt10`
@@ -314,7 +318,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt10` | `bug/bug-3201` | `pass` | - |
 | `xslt10` | `bug/bug-1203` | `fail` | `xslt10-profile-excludes-xslt-2-0-instructions` |
 
-## Built-in derived types
+#### Built-in derived types
 
 - Status: `supported`
 - Profiles: `xslt30`, `xslt20`
@@ -335,7 +339,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt20` | `as/as-0144` | `pass` | - |
 | `xslt20` | `as/as-0145` | `pass` | - |
 
-## HTML4 output
+#### HTML4 output
 
 - Status: `partial`
 - Profiles: `xslt30`
@@ -353,7 +357,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `result-document/result-document-0235` | `pass` | - |
 | `xslt30` | `result-document/result-document-1402` | `fail` | `json-node-html-serialization` |
 
-## HTML5 output
+#### HTML5 output
 
 - Status: `partial`
 - Profiles: `xslt30`
@@ -371,7 +375,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `output/output-0195a` | `fail` | `default-html-version-applicability` |
 | `xslt30` | `result-document/result-document-1402b` | `fail` | `json-node-html-serialization` |
 
-## XML 1.1
+#### XML 1.1
 
 - Status: `unsupported`
 - Profiles: `xslt30`
@@ -388,7 +392,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `xml-to-json/xml-to-json-D015` | `unsupported-feature` | unclassified |
 | `xslt30` | `xml-to-json/xml-to-json-D017` | `unsupported-feature` | unclassified |
 
-## Stylesheet processing instructions
+#### Stylesheet processing instructions
 
 - Status: `unsupported`
 - Profiles: `xslt30`
@@ -405,7 +409,7 @@ selected case ran under a 5-second per-case budget.
 | `xslt30` | `embedded-stylesheet/embedded-stylesheet-001` | `unsupported-feature` | unclassified |
 | `xslt30` | `embedded-stylesheet/embedded-stylesheet-002` | `unsupported-feature` | unclassified |
 
-## Streaming
+#### Streaming
 
 - Status: `optional-not-claimed`
 - Profiles: `xslt30`
@@ -413,7 +417,7 @@ selected case ran under a 5-second per-case budget.
 - Selected cases: none
 - Limitations: Streaming is explicitly outside the non-streaming declared profile; no streaming case is claimed.
 
-## Streaming fallback
+#### Streaming fallback
 
 - Status: `optional-not-claimed`
 - Profiles: `xslt30`
