@@ -119,6 +119,9 @@ def test_xslt_artifact_publication_rolls_back_new_entries(tmp_path, monkeypatch,
 
     for target in ("candidate.xml", "secondary-2.txt"):
         anyio.run(scenario, target)
+
+
+def test_xslt_target_binding_does_not_capture_a_second_xdm_view(tmp_path, monkeypatch):
     from pyxsd.mcp.cache import SchemaCache
     from pyxsd.mcp.worker_main import _execute
     from pyxsd.mcp.worker_protocol import XsltPreviewOperation
