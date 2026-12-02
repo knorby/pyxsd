@@ -86,6 +86,18 @@ NETWORK_SCHEMA = f"""<schema xmlns="{NS}">
   <include href="https://example.test/library.sch"/>
 </schema>"""
 
+XSLT = "http://www.w3.org/1999/XSL/Transform"
+IMPORT_SCHEMA = f"""<schema xmlns="{NS}" xmlns:xsl="{XSLT}" queryBinding="xslt2">
+  <xsl:import href="library.xsl"/>
+  <pattern id="p">
+    <rule context="/root"><assert id="keyed" test="key('k', 'a')">key was not imported</assert></rule>
+  </pattern>
+</schema>"""
+IMPORT_LIBRARY = f"""<xsl:stylesheet xmlns:xsl="{XSLT}" version="2.0">
+  <xsl:key name="k" match="item" use="@id"/>
+</xsl:stylesheet>"""
+IMPORT_DOCUMENT = '<root><item id="a"/></root>'
+
 MALFORMED_SCHEMA = "<schema"
 
 
@@ -260,6 +272,12 @@ def test_completed_validation_retains_exact_svrl_and_inline_native_json(tmp_path
             content = await artifact_bytes(outputs, result.report.svrl)
             assert content == expected.to_svrl().encode()
             assert svrl.digest == _sha(content)
+            provenance = json.dumps(envelope.provenance)
+            assert envelope.provenance["schema"]["digest"] == _sha(RULES.encode())
+            assert envelope.provenance["document"]["digest"] == _sha(VALID_DOCUMENT.encode())
+            assert envelope.provenance["resources"] == []
+            assert "parameters" not in provenance
+            assert "/Users" not in provenance
 
             invalid = await validate(service, workspace, document="invalid.xml")
             invalid_result = result_of(invalid)
@@ -411,6 +429,33 @@ def test_declared_include_and_subordinate_document_are_captured(tmp_path):
                 resources=(FileRef(path="sub.xml"),),
             )
             assert result_of(subordinate).outcome.valid is True
+
+    anyio.run(scenario)
+
+
+def test_declared_xslt_import_is_part_of_the_captured_closure(tmp_path):
+    async def scenario():
+        async with harness(tmp_path) as (service, inputs, _pool, workspace, _outputs):
+            await upload(
+                inputs,
+                workspace,
+                {
+                    "import.sch": IMPORT_SCHEMA,
+                    "library.xsl": IMPORT_LIBRARY,
+                    "document.xml": IMPORT_DOCUMENT,
+                },
+            )
+            imported = await validate(
+                service,
+                workspace,
+                schema="import.sch",
+                resources=(FileRef(path="library.xsl"),),
+            )
+            assert result_of(imported).outcome.valid is True
+
+            with pytest.raises(ToolError) as undeclared:
+                await validate(service, workspace, schema="import.sch")
+            assert undeclared.value.fault.code == "resource_denied"
 
     anyio.run(scenario)
 
