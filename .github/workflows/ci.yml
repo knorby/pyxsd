@@ -70,6 +70,7 @@ jobs:
               "pyxsd-development",
               "pyxsd-mcp",
               "pyxsd-xml-doctor",
+              "pyxsd-xslt",
           }
           if os.environ["EXTRA"] == "mcp-all":
               assert importlib.util.find_spec("pyarrow") is not None
