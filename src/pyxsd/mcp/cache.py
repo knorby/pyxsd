@@ -204,7 +204,7 @@ def xslt_preview_cache_key(
     operation: "XsltPreviewOperation",
     limits: Limits,
     *,
-    workspace_id: str | None = None,
+    workspace_id: str,
     profile: Mapping[str, JsonValue] | None = None,
 ) -> str:
     """Identify one clean XSLT execution from every input a cache would need.

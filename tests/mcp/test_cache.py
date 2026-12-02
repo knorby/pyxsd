@@ -498,9 +498,11 @@ def test_xslt_preview_cache_key_covers_every_input_independently(tmp_path):
     from pyxsd.mcp.transforms import XsltTransformSpec
 
     operation = _xslt_operation(tmp_path)
-    base = xslt_preview_cache_key(operation, Limits(enforced=True))
+    base = xslt_preview_cache_key(operation, Limits(enforced=True), workspace_id="workspace")
     assert len(base) == 64 and int(base, 16) >= 0
-    assert xslt_preview_cache_key(operation, Limits(enforced=True)) == base
+    assert (
+        xslt_preview_cache_key(operation, Limits(enforced=True), workspace_id="workspace") == base
+    )
 
     def _transform(**changes):
         return operation.model_copy(
@@ -542,7 +544,7 @@ def test_xslt_preview_cache_key_covers_every_input_independently(tmp_path):
         ),
     }
     keys = {
-        name: xslt_preview_cache_key(value, Limits(enforced=True))
+        name: xslt_preview_cache_key(value, Limits(enforced=True), workspace_id="workspace")
         for name, value in variants.items()
     }
     profile = {
@@ -553,10 +555,10 @@ def test_xslt_preview_cache_key_covers_every_input_independently(tmp_path):
         "validation": "strip",
     }
     keys["engine profile"] = xslt_preview_cache_key(
-        operation, Limits(enforced=True), profile=profile
+        operation, Limits(enforced=True), workspace_id="workspace", profile=profile
     )
     keys["limits changed"] = xslt_preview_cache_key(
-        operation, Limits(enforced=True, output_bytes=1234)
+        operation, Limits(enforced=True, output_bytes=1234), workspace_id="workspace"
     )
     keys["workspace"] = xslt_preview_cache_key(
         operation, Limits(enforced=True), workspace_id="workspace-a"
@@ -576,6 +578,45 @@ def test_xslt_preview_cache_key_ignores_the_host_capture_root(tmp_path):
     moved = operation.model_copy(
         update={"capture": operation.capture.model_copy(update={"root": "/different/host"})}
     )
-    assert xslt_preview_cache_key(moved, Limits(enforced=True)) == xslt_preview_cache_key(
-        operation, Limits(enforced=True)
+    assert xslt_preview_cache_key(
+        moved, Limits(enforced=True), workspace_id="workspace"
+    ) == xslt_preview_cache_key(operation, Limits(enforced=True), workspace_id="workspace")
+
+
+def test_xslt_capability_profile_matches_the_processor_and_changes_the_default_key(
+    tmp_path, monkeypatch
+):
+    from pyxsd.mcp import cache
+    from pyxsd.xslt import XsltProcessor
+
+    processor = XsltProcessor()
+    profile = cache.xslt_capability_profile()
+    assert profile == {
+        "language": processor.language,
+        "xpath": processor.xpath,
+        "schema_aware": processor.schema_aware,
+        "xsd_version": processor.xsd_version,
+        "validation": processor.validation,
+        "validation_type": processor.validation_type,
+        "default_collation": processor.default_collation,
+        "static_options": dict(processor.static_options),
+    }
+    operation = _xslt_operation(tmp_path)
+    base = cache.xslt_preview_cache_key(operation, Limits(enforced=True), workspace_id="workspace")
+    monkeypatch.setattr(
+        cache,
+        "xslt_capability_profile",
+        lambda: {**profile, "language": "2.0", "xpath": "2.0"},
     )
+    assert (
+        cache.xslt_preview_cache_key(operation, Limits(enforced=True), workspace_id="workspace")
+        != base
+    )
+
+
+def test_xslt_preview_cache_key_requires_a_workspace(tmp_path):
+    from pyxsd.mcp.cache import xslt_preview_cache_key
+
+    operation = _xslt_operation(tmp_path)
+    with pytest.raises(TypeError):
+        xslt_preview_cache_key(operation, Limits(enforced=True))  # type: ignore[call-arg]
