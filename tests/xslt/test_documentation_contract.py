@@ -210,6 +210,10 @@ def test_xslt_guide_documents_the_api_cli_and_mcp_boundaries() -> None:
         assert phrase in mcp_flat, phrase
 
 
+@pytest.mark.skipif(
+    not (ROOT / "tests/xslt/corpus/catalog.xml").is_file(),
+    reason="XSLT corpus not checked out",
+)
 def test_capability_declarations_match_the_pinned_catalog_without_running_cases() -> None:
     catalog = load_catalog(ROOT / "tests/xslt/corpus/catalog.xml")
 
