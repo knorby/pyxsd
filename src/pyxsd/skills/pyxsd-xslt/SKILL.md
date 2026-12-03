@@ -19,7 +19,7 @@ constructing their results and again on write. Pass `ExecutionLimits` before
 invocation to bound execution, resources, and cumulative output. A policy
 denial or exhausted budget is a fault, not a partial result. See the
 [XSLT guide](https://pyxsd.knorby.com/xslt.html) for policy hooks, defaults,
-and the measured limits of this experimental, non-streaming processor.
+and the measured capability matrix.
 
 Keep `static_parameters` at compile time and `parameters` at runtime: static
 values can change conditional compilation; runtime values supply a compiled

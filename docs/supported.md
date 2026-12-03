@@ -6,11 +6,11 @@ pyxsd is an XSD 1.1 processor with an optional XSD 1.0 mode
 RELAX NG 1.0 processor through `pyxsd.relaxng`; {doc}`relax-ng` is its
 capability reference. A standalone native ISO/IEC 19757-3:2025 Schematron processor for the XSLT
 1.0/2.0/3.0 query-binding profiles is available through `pyxsd.schematron`;
-{doc}`schematron` is its capability reference. An experimental, non-streaming
-XSLT 1.0/2.0/3.0 processor is available through `pyxsd.xslt`; {doc}`xslt` is its
-capability reference and measured matrix. This page summarizes XSD coverage,
-the RELAX NG profile boundaries, the Schematron scope, and the XSLT evidence
-boundary, and what is deliberately not supported.
+{doc}`schematron` is its capability reference. Python-native XSLT 1.0/2.0/3.0 processing is available
+through `pyxsd.xslt`, including schema-aware XSLT 2.0 and 3.0 profiles;
+{doc}`xslt` is its capability reference and measured matrix. This page
+summarizes XSD coverage, the RELAX NG and Schematron profiles, and the XSLT
+evidence boundary.
 
 The W3C XML Schema Test Suite (XSTS) measures agreement on catalogued schema
 and instance validity verdicts, not complete feature coverage or certification.
@@ -109,20 +109,17 @@ and local-only loading.
 
 `pyxsd.xslt` runs ordinary, simplified, and package stylesheets under three
 processor identities: XSLT 3.0 with XPath 3.1 (default), native XSLT 2.0 with
-XPath 2.0, and native XSLT 1.0 with XPath 1.0. It is experimental and
-non-streaming. Compile once, run independent transformations from the immutable
-compiled sheet, validate optional XSD or RELAX NG sources and targets, and
-inspect principal and secondary results without implicit I/O.
+XPath 2.0, and native XSLT 1.0 with XPath 1.0. Schema-aware XSLT 2.0 and 3.0
+profiles use XSD 1.1 types and `xsl:import-schema`. Compile once, run independent
+transformations from the immutable compiled sheet, validate optional XSD or
+RELAX NG sources and targets, and inspect principal and secondary results
+without implicit I/O.
 
 {doc}`xslt` publishes the generated matrix and its method. The measured profiles
 are `xslt30`, `xslt20`, and `xslt10`. Selected-case rows are `supported`,
-`partial`, or `unsupported` according to their measured evidence. Streaming and
-streaming fallback are `optional-not-claimed`: neither is part of the declared
-profile and neither is measured. The XSLT 1.0 row is `partial` because the
-declared `xslt10` profile excludes an XSLT 2.0 instruction selected by the
-catalog; that is a declared profile non-goal, not a measured XSLT 1.0 defect.
-The matrix is a bounded evidence probe, not full-conformance certification, and
-it does not promise identical outcomes on another interpreter or machine.
+`partial`, or `unsupported` according to their measured evidence. The matrix
+records profile boundaries, generating-machine details, and the exact cases
+behind each row; streaming and streaming fallback are `optional-not-claimed`.
 
 Python extensions are library-only and are not exposed through MCP. The
 dedicated CLI command is `pyxsd xslt`; MCP previews use

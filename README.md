@@ -8,13 +8,14 @@
 [![Docs](https://img.shields.io/badge/docs-pyxsd.knorby.com-blue)](https://pyxsd.knorby.com/)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-pyxsd compiles XML Schema (XSD) into Python classes, then validates and binds
-XML documents into typed object trees. It combines structured validation
-reports, XPath and ElementTree queries, user-defined transforms, experimental
-XSLT processing, and XML serialization, with optional Pydantic and Arrow/Parquet
-integrations. Use it when you need schema-driven validation and XML processing,
-not just an XML parser: compile a schema once, then inspect, transform, or
-export many documents.
+pyxsd compiles XML Schema (XSD) into Python classes, validates and binds XML
+documents into typed object trees, and runs schema-aware XSLT without leaving
+Python. It combines XSLT 1.0/2.0/3.0 processing, structured validation reports,
+XPath and ElementTree queries, user-defined transforms, and XML serialization,
+with optional Pydantic and Arrow/Parquet integrations. XSD types,
+`xsl:import-schema`, and source/target validation connect transformation to the
+same schema model used for binding. Compile a schema or stylesheet once, then
+inspect, transform, or export many documents.
 
 ## Install
 
@@ -101,8 +102,8 @@ makes validation errors fail the command; a bare run does not write XML.
   `pyxsd schematron`, or validate captured inputs with
   `pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents`.
   Completed validations produce native reports, SVRL, or JSON.
-- [Run experimental XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
-  1.0/2.0/3.0 stylesheets, read the measured capability matrix, validate
+- [Run schema-aware XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
+  1.0/2.0/3.0 stylesheets, use XSD types and `xsl:import-schema`, validate
   XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or
   `pyxsd_preview_transform` with `kind: xslt` in clean MCP workers.
 - [Query and edit documents](https://pyxsd.knorby.com/quickstart.html#query-the-document):
@@ -128,12 +129,12 @@ and analytical workflows. Each family documents its inputs and setup.
 ## Scope and limits
 
 pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0,
-standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings, and an
-experimental non-streaming XSLT 1.0/2.0/3.0 processor. The XSLT capability
-matrix records bounded selected-case evidence, not full-conformance
-certification; streaming is not claimed. Schematron support is standalone
-and evidence-backed for the documented XSLT query-binding profiles; it does
-not claim ISO certification or add a format to generic MCP validation.
+standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings, and
+Python-native XSLT 1.0/2.0/3.0 with schema-aware XSLT 2.0 and 3.0 profiles.
+The XSLT capability matrix identifies the measured profiles and selected-case
+results; streaming is outside the declared profiles. Schematron support is
+standalone and evidence-backed for the documented XSLT query-binding profiles;
+it does not claim ISO certification or add a format to generic MCP validation.
 Namespace-aware binding is the default (`ParseModes.NAMESPACED` and CLI
 `--namespaces strict`). Pass `ParseModes.STRICT`, `ParseModes.LAX`, or
 `--namespaces legacy` explicitly when a document needs the historical

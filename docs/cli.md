@@ -97,7 +97,7 @@ other value, and any use of `-c`, is a usage error.
 
 ## XSLT command
 
-The experimental XSLT processor has its own command. Its syntax is:
+The XSLT processor has its own command. Its syntax is:
 
 ```text
 pyxsd xslt [options] STYLESHEET [INPUT]

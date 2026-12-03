@@ -2,14 +2,14 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Run pyxsd as a local MCP server to inspect XSD or RELAX NG schemas, validate XML with XSD, RELAX NG, or Schematron, preview experimental XSLT, and retain bounded output artifacts.
+   :description: Run pyxsd as a local MCP server to inspect XSD or RELAX NG schemas, validate XML with XSD, RELAX NG, or Schematron, preview schema-aware XSLT, and retain bounded output artifacts.
 ```
 
 pyxsd can run as a local [Model Context Protocol](https://modelcontextprotocol.io/)
 server. MCP clients can load schema and XML inputs for a session, explore compiled
 XSD or RELAX NG schemas, validate XML with XSD, RELAX NG, or Schematron, and
 follow diagnostics to exact source occurrences. Clients can also run bounded
-XPath queries, preview experimental XSLT, run trusted Python transforms,
+XPath queries, preview schema-aware XSLT, run trusted Python transforms,
 convert document data, compare schemas, export records, and read retained
 outputs.
 
@@ -763,9 +763,8 @@ from the request, limits, and workspace. **No result cache is implemented**:
 the key identifies the operation for audit and invalidation analysis, not a
 reusable transformation result. Repeating a request runs the worker again.
 
-`pyxsd_capabilities` reports XSLT as experimental with the
-`xslt-1.0`, `xslt-2.0`, and `xslt-3.0` profiles, `execution_role: "clean"`, and
-`python_extensions: false`.
+`pyxsd_capabilities` lists the `xslt-1.0`, `xslt-2.0`, and `xslt-3.0` profiles
+with `execution_role: "clean"` and `python_extensions: false`.
 
 The worker is a clean subprocess boundary, not a security sandbox. XSLT is
 executable code, and the process runs with the launching user's privileges.

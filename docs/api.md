@@ -129,7 +129,9 @@ See {doc}`schematron` for the executed 2025 support matrix, schema/library compo
 
 ## XSLT
 
-`pyxsd.xslt` is the experimental, non-streaming XSLT processor. It compiles a
+`pyxsd.xslt` is a Python-native XSLT processor with schema-aware XSLT 2.0 and
+3.0 profiles. XSD 1.1 types, `xsl:import-schema`, and typed XPath expressions
+use the same schema model as validation and Python binding. It compiles a
 stylesheet once and runs independent transformations from the immutable result.
 The default identity is XSLT 3.0 with XPath 3.1; pass
 `XsltProcessor(language="2.0", xpath="2.0")` for native XSLT 2.0 or

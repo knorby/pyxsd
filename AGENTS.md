@@ -28,6 +28,16 @@
 - Self-contained duplication between families is preferred over a shared
   example umbrella.
 
+## Documentation leads with capabilities
+
+- Introduce features by what they enable and what distinguishes them. Keep
+  support boundaries, evidence limits, and non-goals in the relevant reference
+  or matrix instead of repeating them across overview, guide, CLI, MCP, and
+  changelog summaries.
+- For XSLT, lead with Python-native schema-aware processing and integration
+  with XSD and Python bindings. Do not make experimental or non-streaming
+  status the headline or opening description.
+
 ## Documentation matches the project, not the work stream
 
 - A docs page named for a capability (rendering, data workflows, batch)

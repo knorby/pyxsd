@@ -51,14 +51,14 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   `regex` follows Python `re` semantics rather than ECMA-262, unlisted formats
   remain environment-dependent, and native storage and JSON output never
   change. Validation and conversion each require their own opt-in.
-- An experimental native XSLT processor with XSLT 3.0 (XPath 3.1), XSLT 2.0,
-  and XSLT 1.0 profiles. It is non-streaming and covers templates, modes, keys,
-  attribute sets, `xsl:number` formatting, result documents, packages, and the
-  XPath 3.1 function library. The generated capability matrix records the
-  selected measured profiles and their limitations; it is a bounded evidence
-  probe, not a full-conformance claim, and streaming and streaming fallback are
-  `optional-not-claimed`. The dedicated `pyxsd xslt` command supports optional
-  XSD or RELAX NG source and target validation, and MCP
+- A Python-native, schema-aware XSLT processor with XSLT 3.0 (XPath 3.1),
+  XSLT 2.0, and XSLT 1.0 profiles. XSD 1.1 types, `xsl:import-schema`, typed
+  XPath expressions, and source/target validation share the schema model used
+  for Python binding. The engine covers templates, modes, keys, attribute sets,
+  `xsl:number` formatting, result documents, packages, and the XPath 3.1
+  function library. The generated capability matrix records the measured
+  profiles and selected-case results. The dedicated `pyxsd xslt` command
+  supports optional XSD or RELAX NG source and target validation, and MCP
   `pyxsd_preview_transform` runs XSLT in a clean worker with the trusted-local
   backend disabled.
 - XSLT results convert directly into validated XSD or RELAX NG documents,

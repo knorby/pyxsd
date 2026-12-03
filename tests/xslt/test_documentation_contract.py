@@ -95,25 +95,40 @@ def test_xslt_guide_is_indexed_and_links_public_references() -> None:
         assert name in api, name
 
 
-def test_xslt_guide_preserves_the_experimental_and_measured_boundary() -> None:
+def test_xslt_guide_leads_with_native_schema_aware_processing() -> None:
     text = GUIDE.read_text(encoding="utf-8")
     flat = _flat(text)
+    introduction = text.split("[example: xslt-schemaless]: #", 1)[0]
 
+    assert text.startswith("# XSLT processing\n")
     for phrase in (
-        "experimental",
-        "non-streaming",
+        "Python-native",
+        "schema-aware XSLT 2.0 and 3.0",
+        "XSD 1.1 types",
+        "`xsl:import-schema`",
+        "Saxon",
+        "compile once",
+    ):
+        assert phrase in flat, phrase
+    for phrase in ("experimental", "non-streaming", "bounded evidence probe"):
+        assert phrase not in introduction.lower(), phrase
+
+    matrix_include = "```{include} generated/xslt-capabilities.md\n```"
+    assert text.index("[example: xslt-schemaless]: #") < text.index(matrix_include)
+    assert text.index(matrix_include) < text.index("## Conformance methodology")
+
+    matrix = _flat(MATRIX.read_text(encoding="utf-8"))
+    for phrase in (
         "xslt10",
         "xslt20",
         "xslt30",
         "optional-not-claimed",
-        "bounded evidence probe",
-        "not a full conformance census",
         "declared profile non-goal",
         "not a measured XSLT 1.0 defect",
         "generating interpreter and machine",
         "non-default `--timeout` is not a supported check",
     ):
-        assert phrase in flat, phrase
+        assert phrase in matrix, phrase
 
     for phrase in (
         "streaming is supported",
@@ -265,13 +280,15 @@ def test_broad_capability_pages_reconcile_xslt_without_overclaiming() -> None:
     relaxng = _flat(_doc("relax-ng.md"))
     security = _flat(_doc("xml-security.md"))
 
-    assert "experimental non-streaming XSLT" in readme
+    assert "schema-aware XSLT" in readme
+    assert "Python-native" in readme
     assert "xslt.html" in readme
-    assert "experimental native XSLT" in changelog
-    assert "bounded evidence probe" in changelog
-    assert "not a full-conformance claim" in changelog
-    assert "`optional-not-claimed`" in changelog
-    assert "experimental and non-streaming" in supported
+    assert "experimental non-streaming XSLT" not in readme
+    assert "schema-aware XSLT" in changelog
+    assert "Python-native" in changelog
+    assert "experimental native XSLT" not in changelog
+    assert "schema-aware XSLT 2.0 and 3.0" in supported
+    assert "experimental and non-streaming" not in supported
     assert "No Schematron CLI command" not in supported
     assert "pyxsd_schematron_validate" in supported
     assert "For XSLT, use {doc}`xslt`" in skills

@@ -1,13 +1,19 @@
-# Experimental XSLT processing
+# XSLT processing
 
 ```{eval-rst}
 .. meta::
-   :description: Run experimental non-streaming XSLT 1.0, 2.0, and 3.0 stylesheets with pyxsd from Python, the pyxsd xslt command, or a clean MCP worker, with optional XSD or RELAX NG source and target validation.
+   :description: Run Python-native XSLT 1.0, 2.0, and 3.0 stylesheets with schema-aware XSLT 2.0 and 3.0, XSD or RELAX NG source and target validation, a dedicated CLI, and clean MCP workers.
 ```
 
-`pyxsd.xslt` is an experimental, non-streaming XSLT processor. It compiles
-ordinary, simplified, and package stylesheets and runs them under three explicit
-processor identities:
+`pyxsd.xslt` is a Python-native XSLT processor with schema-aware XSLT 2.0 and
+3.0 profiles. XSD 1.1 types, `xsl:import-schema`, typed XPath expressions, and
+source/target validation use the same schema model as pyxsd's Python bindings.
+Validation, transformation, and typed object construction stay in one workflow.
+This brings a capability often associated with Saxon into a pure-Python XML
+stack.
+
+The processor compiles ordinary, simplified, and package stylesheets and runs
+them under three explicit processor identities:
 
 - XSLT 3.0 with XPath 3.1, the default `XsltProcessor()`;
 - native XSLT 2.0 with XPath 2.0,
@@ -15,30 +21,12 @@ processor identities:
 - native XSLT 1.0 with XPath 1.0,
   `XsltProcessor(language="1.0", xpath="1.0")`.
 
-The tested status is experimental. The matrix below records the selected cases
-that back its profiles; it is a bounded evidence probe, not a full conformance
-census. Python callers use {doc}`api` for signatures, {doc}`cli` for the
-dedicated command, and {doc}`mcp` for clean-worker previews. {doc}`xml-security`
-covers parser, resource, and output boundaries; {doc}`supported` places XSLT
-beside the XSD, RELAX NG, and Schematron capability pages.
-
-```{include} generated/xslt-capabilities.md
-```
-
-The generated evidence uses the profile names `xslt30`, `xslt20`, and `xslt10`.
-The XSLT 1.0 row is `partial` because the declared `xslt10` profile excludes an
-XSLT 2.0 instruction selected by the catalog. That is a declared profile
-non-goal, not a measured XSLT 1.0 defect. Streaming and streaming fallback are
-`optional-not-claimed`: the matrix measures neither, and this page makes no
-streaming claim. `optional-not-claimed` does not mean the feature is rejected;
-it means no support or failure claim is made.
-
-Outcomes are measured on the generating interpreter and machine. A disposition
-can identify a platform resource limit, so the matrix does not promise
-identical outcomes or totals on another machine. The generator writes and
-checks the document at the default five-second case budget. A non-default
-`--timeout` produced a different document, so non-default `--timeout` is not a
-supported check. See [Conformance methodology](#conformance-methodology).
+Python callers use {doc}`api` for signatures, {doc}`cli` for the dedicated
+command, and {doc}`mcp` for clean-worker previews. {doc}`xml-security` covers
+parser, resource, and output boundaries. The measured capability matrix after
+the usage sections identifies the selected catalog cases behind each profile;
+{doc}`supported` places those results beside the XSD, RELAX NG, and Schematron
+capability pages.
 
 ## Python: compile once, transform many
 
@@ -286,8 +274,8 @@ The reply retains exact bytes and references:
 read that is not a declared capture entry and denies remote resources; there is
 no host or network fallback. Declaring an include is therefore part of preparing
 the request, not an optimization. `pyxsd_capabilities` reports
-`execution_role: "clean"`, `python_extensions: false`, and the experimental XSLT
-profiles.
+`execution_role: "clean"`, `python_extensions: false`, and the XSLT 1.0, 2.0,
+and 3.0 profiles.
 
 The worker validates the captured source and target and returns native
 serialized results with bounded reports and sidecars. Validation report issue
@@ -476,6 +464,9 @@ and compile, evaluation, policy, shape, serialization, or I/O failures to `3`.
 MCP maps faults to typed tool errors and keeps invalid targets as successful
 `valid=false` records. The library raises; it does not convert a budget, policy,
 or validation failure into a partial result.
+
+```{include} generated/xslt-capabilities.md
+```
 
 ## Conformance methodology
 
