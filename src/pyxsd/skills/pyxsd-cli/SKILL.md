@@ -84,6 +84,12 @@ accepted; `-c/--overlayClassesFile` is also XSD-only.
 
 ## Run transforms
 
+For stylesheets, use `pyxsd xslt` and the `pyxsd-xslt` skill for source
+selection, validation, and result delivery. For standalone Schematron, use
+`pyxsd schematron --schema RULES INSTANCE`; see the
+[CLI guide](https://pyxsd.knorby.com/cli.html) for phases, parameters, reports,
+and exit statuses.
+
 Use `-t 'Class(args...)'` for literal arguments and chain top-level calls with
 `>`. Alternatively, put calls in a UTF-8 text file and pass `-T FILE`; `-t` and
 `-T` are mutually exclusive. `-k` retains the pre-transform tree alongside the

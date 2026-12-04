@@ -74,7 +74,10 @@ def resource_base(source_id: str | os.PathLike[str] | None) -> str | None:
 
 
 def resolve_reference(
-    location: str | os.PathLike[str], *, base: str | os.PathLike[str] | None
+    location: str | os.PathLike[str],
+    *,
+    base: str | os.PathLike[str] | None,
+    resolve_symlinks: bool = True,
 ) -> str:
     """Resolve *location* to a canonical reference against *base*.
 
@@ -94,13 +97,22 @@ def resolve_reference(
     policy). A ``<memory>`` base has no directory, so a relative reference
     against it raises :class:`~pyxsd.resource_policy.ResourcePolicyError`
     instead of silently borrowing the process cwd.
+
+    Set ``resolve_symlinks=False`` to normalize local paths lexically, before
+    a resource policy has admitted them.
     """
+
+    def local_path(path: Path) -> str:
+        if resolve_symlinks:
+            return str(path.resolve())
+        return os.path.abspath(path)
+
     text = os.fspath(location)
     target = classify_resource(text)
     if base is None:
         if target.kind == "remote":
             return text
-        return str(Path(text).resolve())
+        return local_path(Path(text))
     base_text = os.fspath(base)
     base_ref = classify_resource(base_text)
     if base_ref.kind == "memory":
@@ -108,15 +120,15 @@ def resolve_reference(
             return text
         if not Path(text).is_absolute():
             raise ResourcePolicyError("a relative schema dependency needs a named source base")
-        return str(Path(text).resolve())
+        return local_path(Path(text))
     if base_ref.kind == "remote":
         return urljoin(base_text, text)
     if target.kind == "remote":
         return text
     path = Path(text)
     if path.is_absolute():
-        return str(path.resolve())
-    return str((Path(base_text).parent / path).resolve())
+        return local_path(path)
+    return local_path(Path(base_text).parent / path)
 
 
 def require_local_reference(

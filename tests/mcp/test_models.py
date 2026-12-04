@@ -21,6 +21,139 @@ XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 </xs:complexType></xs:element></xs:schema>"""
 
 
+@pytest.mark.parametrize("backend", ["disabled", "trusted-local"])
+def test_xslt_capabilities_and_sourceless_preview_wire_schema(tmp_path, backend):
+    from tests.mcp.test_server import connected, structured
+
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"execution"}, execution_backend=backend) as (
+            client,
+            _services,
+        ):
+            caps = structured(await client.call_tool("pyxsd_capabilities", {}))["data"]
+            assert caps["execution_backend"] == backend
+            xslt = caps["xslt"]
+            assert xslt["experimental"] is True
+            assert xslt["profiles"] == ["xslt-1.0", "xslt-2.0", "xslt-3.0"]
+            assert xslt["execution_role"] == "clean"
+            assert xslt["python_extensions"] is False
+            tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+            preview = tools["pyxsd_preview_transform"]
+            assert set(preview["required"]) == {"workspace_id", "transform"}
+            assert set(preview["properties"]["transform"]["discriminator"]["mapping"]) == {
+                "python",
+                "pipeline",
+                "xslt",
+            }
+            reply = await client.call_tool(
+                "pyxsd_preview_transform",
+                {
+                    "workspace_id": "workspace",
+                    "transform": {
+                        "kind": "xslt",
+                        "stylesheet": {"path": "main.xsl"},
+                        "resources": [{"path": "lib/dependency.xsl"}],
+                        "initial_template": "start",
+                    },
+                },
+            )
+            assert reply.is_error is True
+            assert structured(reply)["data"]["fault"]["code"] == "not_found"
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize(
+    "recipe,changes,location,reason",
+    [
+        ("xslt", {"unexpected": True}, ["xslt", "unexpected"], "Extra inputs"),
+        ("xslt", {"method": "yaml"}, ["xslt", "method"], "Input should be"),
+        (
+            "xslt",
+            {"encoding": "not-a-codec"},
+            ["xslt", "encoding"],
+            "Unsupported XSLT serialization encoding",
+        ),
+        ("python", {"unexpected": True}, ["python", "unexpected"], "Extra inputs"),
+        ("python", {"method": "xml"}, ["python", "method"], "Extra inputs"),
+        ("python", {"encoding": "UTF-8"}, ["python", "encoding"], "Extra inputs"),
+        ("python", {"source": 42}, ["python", "source"], "valid string"),
+        ("pipeline", {"unexpected": True}, ["pipeline", "unexpected"], "Extra inputs"),
+        ("pipeline", {"method": "xml"}, ["pipeline", "method"], "Extra inputs"),
+        ("pipeline", {"encoding": "UTF-8"}, ["pipeline", "encoding"], "Extra inputs"),
+        (
+            "pipeline",
+            {"steps": [{"name": "step", "checkpoint": "yes"}]},
+            ["pipeline", "steps", 0, "checkpoint"],
+            "valid boolean",
+        ),
+    ],
+)
+def test_preview_transform_returns_structured_recipe_fault(
+    tmp_path, caplog, recipe, changes, location, reason
+):
+    from tests.mcp.test_server import connected, structured
+
+    fields = {
+        "xslt": {"stylesheet": {"path": "main.xsl"}},
+        "python": {"source": "pass"},
+        "pipeline": {"steps": [{"name": "step"}]},
+    }
+
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"execution"}) as (client, _services):
+            reply = await client.call_tool(
+                "pyxsd_preview_transform",
+                {
+                    "workspace_id": "workspace",
+                    "document": {"path": "input.xml"},
+                    "source_schema": {"source": {"path": "input.xsd"}},
+                    "transform": {"kind": recipe, **fields[recipe], **changes},
+                },
+            )
+            assert reply.is_error is True
+            assert not any(record.exc_info for record in caplog.records), caplog.text
+            fault = structured(reply)["data"]["fault"]
+            assert fault["code"] == "invalid_transform"
+            assert fault["details"]["location"] == location
+            assert reason in fault["details"]["reason"]
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [{"kind": "python", "source": "pass"}, {"kind": "pipeline", "steps": [{"name": "step"}]}],
+)
+@pytest.mark.parametrize("field", ["document", "source_schema"])
+@pytest.mark.parametrize("null", [False, True])
+def test_preview_transform_returns_structured_missing_source_fault(
+    tmp_path, caplog, transform, field, null
+):
+    from tests.mcp.test_server import connected, structured
+
+    arguments = {
+        "workspace_id": "workspace",
+        "document": {"path": "input.xml"},
+        "source_schema": {"source": {"path": "input.xsd"}},
+        "transform": transform,
+    }
+    del arguments[field]
+    if null:
+        arguments[field] = None
+
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"execution"}) as (client, _services):
+            reply = await client.call_tool("pyxsd_preview_transform", arguments)
+            assert reply.is_error is True
+            assert not any(record.exc_info for record in caplog.records), caplog.text
+            fault = structured(reply)["data"]["fault"]
+            assert fault["code"] == "invalid_argument"
+            assert field in fault["message"]
+
+    anyio.run(scenario)
+
+
 def test_inspect_and_validate_exact_projected_contract(tmp_path):
     from pyxsd.mcp.services.models import InspectModelRequest, ModelService, ValidateDataRequest
 
@@ -452,6 +585,55 @@ def test_default_disabled_limits_preserve_large_projection_candidates(tmp_path):
             ]
 
     anyio.run(scenario)
+
+
+def test_schematron_result_contracts_encode_as_explicit_json():
+    import json
+
+    from pyxsd.mcp.contracts import ArtifactRef, ToolFault
+    from pyxsd.mcp.encoding import encode_value
+    from pyxsd.mcp.schematron import (
+        SchematronCounts,
+        SchematronDocumentResult,
+        SchematronDocumentsResult,
+        SchematronReportProjection,
+        SchematronValidationOutcome,
+    )
+
+    artifact = ArtifactRef(
+        id="a" * 32,
+        path="artifacts/report.svrl",
+        media_type="application/xml",
+        size=1,
+        digest="0" * 64,
+        created_at=0.0,
+        kind="svrl",
+    )
+    result = SchematronDocumentsResult(
+        items=(
+            SchematronDocumentResult(
+                document=FileRef(path="one.xml"),
+                outcome=SchematronValidationOutcome(
+                    valid=True,
+                    phase=None,
+                    counts=SchematronCounts(outcomes=0, failed_assertions=0, successful_reports=0),
+                ),
+                report=SchematronReportProjection(projection="svrl", svrl=artifact),
+            ),
+            SchematronDocumentResult(
+                document=FileRef(path="two.xml"),
+                fault=ToolFault(
+                    code="invalid_schema",
+                    message="compile failed",
+                    details={"stage": "compile"},
+                ),
+            ),
+        )
+    )
+    encoded = encode_value(result)
+    assert encoded == json.loads(result.model_dump_json())
+    assert encoded["items"][1]["fault"]["details"] == {"stage": "compile"}
+    assert encoded["items"][0]["outcome"]["valid"] is True
 
 
 def test_pydantic_input_validation_stays_a_validation_verdict(tmp_path):

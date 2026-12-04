@@ -94,3 +94,69 @@ def test_non_models_and_unencodable_values_are_not_transported():
         fault.details["value"] = value
         with pytest.raises(ToolError, match="ipc_protocol"):
             worker_protocol.encode_frame(fault, max_bytes=256)
+
+
+def test_xslt_operation_is_clean_only_and_strict():
+    protocol = importlib.import_module("pyxsd.mcp.worker_protocol")
+    frame = (
+        b'{"kind":"xslt-preview","role":"clean","request_id":"xslt",'
+        b'"capture":{"root":"/private","files":[]},'
+        b'"transform":{"kind":"xslt","stylesheet":{"path":"main.xsl"}}}\n'
+    )
+    operation = protocol.decode_operation(frame, max_bytes=len(frame), role="clean")
+    assert operation.kind == "xslt-preview"
+    assert operation.document is operation.source_schema is operation.target_schema is None
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"clean"', b'"execution"'), max_bytes=None, role="execution"
+        )
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"stylesheet"', b'"extensions":{},"stylesheet"'),
+            max_bytes=None,
+            role="clean",
+        )
+
+
+def test_schematron_operation_is_clean_only_strict_and_bounded():
+    protocol = importlib.import_module("pyxsd.mcp.worker_protocol")
+    limits_module = importlib.import_module("pyxsd.mcp.config")
+    frame = (
+        b'{"kind":"schematron-validate","role":"clean","request_id":"schematron",'
+        b'"capture":{"root":"/private","files":[]},'
+        b'"schema":{"path":"rules.sch"},"document":{"path":"document.xml"},'
+        b'"resources":[{"path":"library.sch"}],"phase":"#ANY",'
+        b'"parameters":{"wanted":"chosen","count":3},'
+        b'"projection":"native-json"}\n'
+    )
+    operation = protocol.decode_operation(frame, max_bytes=len(frame), role="clean")
+    assert isinstance(operation, protocol.SchematronValidateOperation)
+    assert operation.schema.path == "rules.sch"
+    assert operation.document.path == "document.xml"
+    assert operation.resources[0].path == "library.sch"
+    assert operation.phase == "#ANY"
+    assert operation.parameters == {"wanted": "chosen", "count": 3}
+    assert operation.projection == "native-json"
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"clean"', b'"execution"'), max_bytes=None, role="execution"
+        )
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"document":', b'"stylesheet_parameters":{},"document":'),
+            max_bytes=None,
+            role="clean",
+        )
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"native-json"', b'"bogus"'), max_bytes=None, role="clean"
+        )
+    limits = limits_module.Limits(
+        enforced=True,
+        output_bytes=512,
+        message_bytes=64,
+        result_bytes=1024,
+        page_items=50,
+        path_bytes=4096,
+    )
+    assert protocol.reply_frame_budget(limits, operation) == (4 * 512 + 6 * 1024 + 4096)

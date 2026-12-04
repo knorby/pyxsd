@@ -152,3 +152,89 @@ def test_operator_budgets_and_explicit_registry_resolution():
     assert resolve_sources(explicit, {"X": source}, Limits(enforced=True))["X"] == source + "\n"
     with pytest.raises(ToolError, match="invalid_transform"):
         resolve_sources(spec, {"X": "x" * 65537}, Limits(enforced=True))
+
+
+def test_minimal_xslt_recipe_defaults_and_model_normalization():
+    from pyxsd.mcp.transforms import normalize_transform
+
+    raw = {"kind": "xslt", "stylesheet": {"path": "main.xsl"}}
+    spec = normalize_transform(raw, Limits(enforced=True))
+    assert type(spec).__name__ == "XsltTransformSpec"
+    assert spec.model_dump(mode="json") == {
+        **raw,
+        "resources": [],
+        "parameters": {},
+        "static_parameters": {},
+        "initial_template": None,
+        "initial_mode": None,
+        "output_uri": None,
+        "method": None,
+        "encoding": None,
+        "indent": None,
+        "omit_xml_declaration": None,
+    }
+    assert normalize_transform(spec, Limits(enforced=True)) == spec
+
+
+@pytest.mark.parametrize("method", ["xml", "xhtml", "html", "text", "json", "adaptive"])
+def test_full_xslt_recipe_preserves_wire_values(method):
+    from pyxsd.mcp.transforms import normalize_transform
+
+    raw = {
+        "kind": "xslt",
+        "stylesheet": {"path": "main.xsl"},
+        "resources": [{"path": "lib/one.xsl"}, {"path": "lib/two.xml"}],
+        "parameters": {"Q{urn:config}title": "café"},
+        "static_parameters": {"debug": "false"},
+        "initial_template": "Q{urn:config}start",
+        "initial_mode": "Q{urn:config}main",
+        "output_uri": "results/principal.xml",
+        "method": method,
+        "encoding": "UTF-16",
+        "indent": False,
+        "omit_xml_declaration": True,
+    }
+    spec = normalize_transform(raw, Limits(enforced=True))
+    assert spec.model_dump(mode="json") == raw
+
+
+@pytest.mark.parametrize(
+    "changes,location,error",
+    [
+        ({"unexpected": True}, "unexpected", "extra_forbidden"),
+        ({"host_path": "/tmp"}, "host_path", "extra_forbidden"),
+        ({"allow_network": True}, "allow_network", "extra_forbidden"),
+        ({"callable": "run"}, "callable", "extra_forbidden"),
+        ({"extensions": {}}, "extensions", "extra_forbidden"),
+        ({"parameters": {"count": 1}}, "parameters", "string_type"),
+        ({"static_parameters": {"debug": False}}, "static_parameters", "string_type"),
+        ({"parameters": {"number": float("inf")}}, "parameters", "string_type"),
+        ({"method": "HTML"}, "method", "literal_error"),
+        ({"encoding": 1}, "encoding", "string_type"),
+        ({"encoding": "not-a-codec"}, "encoding", "value_error"),
+        ({"encoding": "base64"}, "encoding", "value_error"),
+        ({"encoding": ""}, "encoding", "value_error"),
+        ({"indent": "yes"}, "indent", "bool_type"),
+        ({"omit_xml_declaration": 1}, "omit_xml_declaration", "bool_type"),
+        ({"stylesheet": {"path": ""}}, "stylesheet", "string_too_short"),
+        ({"stylesheet": {"path": "/main.xsl"}}, None, "value_error"),
+        ({"stylesheet": "main.xsl"}, "stylesheet", "model_type"),
+        ({"resources": ({"path": 1},)}, "resources", "string_type"),
+        ({"resources": ({"path": "../main.xsl"},)}, None, "value_error"),
+        ({"resources": ({"path": "https://example.org/a.xml"},)}, None, "value_error"),
+        ({"resources": ({"path": "main.xsl"},)}, None, "value_error"),
+        ({"resources": ({"path": "data.xml"}, {"path": "data.xml"})}, None, "value_error"),
+        ({"resources": ({"path": "MAIN.xsl"},)}, None, "value_error"),
+    ],
+)
+def test_xslt_specs_reject_invalid_wire_values(changes, location, error):
+    from pydantic import TypeAdapter, ValidationError
+    from pyxsd.mcp.transforms import TransformSpec
+
+    with pytest.raises(ValidationError) as exc:
+        TypeAdapter(TransformSpec).validate_python(
+            {"kind": "xslt", "stylesheet": {"path": "main.xsl"}, **changes}
+        )
+    [issue] = exc.value.errors()
+    assert issue["type"] == error
+    assert issue["loc"][:2] == (("xslt",) if location is None else ("xslt", location))

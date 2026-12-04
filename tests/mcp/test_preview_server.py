@@ -10,6 +10,7 @@ pytest.importorskip("defusedxml")
 
 import anyio
 from tests.mcp.test_server import connected, create_workspace, structured, upload
+from tests.mcp.test_xslt_transforms import invoke, sheet
 
 
 def test_stdio_preview_returns_retained_artifacts(tmp_path):
@@ -70,5 +71,44 @@ def test_disabled_preview_tool_returns_a_typed_refusal(tmp_path):
             )
             assert refused.is_error is True
             assert structured(refused)["data"]["fault"]["code"] == "execution_unavailable"
+
+    anyio.run(scenario)
+
+
+def test_sourceless_preview_dispatch_has_no_dummy_document(tmp_path, monkeypatch):
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"workspaces", "execution"}) as (
+            client,
+            services,
+        ):
+            workspace = await create_workspace(client)
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {
+                            "path": "main.xsl",
+                            "text": sheet('<xsl:template name="start"><out/></xsl:template>'),
+                        }
+                    ],
+                },
+            )
+            assert not saved.is_error
+            original = services.pool.run
+            observed = []
+
+            async def capture(operation, *, deadline):
+                observed.append(operation)
+                return await original(operation, deadline=deadline)
+
+            monkeypatch.setattr(services.pool, "run", capture)
+            err, result = await invoke(client, workspace, recipe={"initial_template": "start"})
+            assert not err, result
+            (operation,) = observed
+            assert operation.kind == "xslt-preview"
+            assert operation.role == "clean"
+            assert operation.document is None
+            assert [item.path for item in operation.capture.files] == ["main.xsl"]
 
     anyio.run(scenario)

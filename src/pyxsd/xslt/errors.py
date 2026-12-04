@@ -26,6 +26,7 @@ from pyxsd.locations import IssueLocation
 from pyxsd.xdm import XdmItem
 
 if TYPE_CHECKING:
+    from pyxsd.xslt.results import Message
     from pyxsd.xslt.runtime.frames import FrameDiagnostic
 
 #: Namespace of every specification-defined XSLT and XPath error code.
@@ -286,6 +287,8 @@ class XsltError(PyXSDError):
         self.description = message if description is None else description
         self.has_description = has_description
         self.value: tuple[XdmItem, ...] = typed_items
+        self.messages: tuple[Message, ...] = ()
+        self.warnings: tuple[str, ...] = ()
         self.line_number = line_number
         self.column_number = column_number
         self.attach_diagnostics(stack, module=module, package=package)
@@ -358,6 +361,21 @@ class XsltError(PyXSDError):
             self.location = frames[-1].location
         if self.uri is None:
             self.uri = self.module
+
+    def attach_messages(
+        self,
+        messages: Sequence[Message],
+        warnings: Sequence[str],
+    ) -> None:
+        """Retain messages and warnings emitted before this failure.
+
+        A failed transformation never returns a result, so its diagnostics
+        would otherwise be lost at the host boundary.  Messages already
+        attached by an inner invocation stay first; the outer invocation's
+        own messages follow.
+        """
+        self.messages = (*self.messages, *messages)
+        self.warnings = (*self.warnings, *warnings)
 
     def __str__(self) -> str:
         message = self.args[0] if self.args else ""

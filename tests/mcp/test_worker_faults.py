@@ -5,6 +5,7 @@ import io
 import sys
 import time
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -22,12 +23,17 @@ from pyxsd.mcp.config import Limits
 from pyxsd.mcp.contracts import FileRef, SchemaRef, ToolFault
 from pyxsd.mcp.errors import ToolError
 from pyxsd.mcp.runtimes.local import LocalRuntime
+from pyxsd.mcp.transforms import XsltTransformSpec
 from pyxsd.mcp.worker_protocol import (
+    CaptureMessage,
     Operation,
     WorkerConfig,
     WorkerReply,
+    XsltPreviewMessage,
+    XsltPreviewOperation,
     decode_operation,
     encode_frame,
+    reply_frame_budget,
 )
 
 
@@ -866,3 +872,457 @@ def test_query_subtree_empty_page_and_summary_skip_the_source_index(tmp_path, mo
     assert "source_faithful" not in item
     assert "text" in item
     assert "data" not in item
+
+
+def test_xslt_reply_frame_budget_covers_bounded_sidecars(tmp_path):
+    limits = Limits(
+        enforced=True,
+        output_bytes=512,
+        message_bytes=64,
+        result_bytes=24 * 2**10,
+        page_items=50,
+        path_bytes=4096,
+    )
+    operation = XsltPreviewOperation(
+        request_id="frame",
+        capture=CaptureMessage(root=str(tmp_path), files=()),
+        transform=XsltTransformSpec(stylesheet=FileRef(path="main.xsl")),
+    )
+    budget = reply_frame_budget(limits, operation)
+    assert budget == (10 * 512 + 6 * 64 + 24 * (24 * 2**10) + 50 * (6 * 4096 + 512) + 4096)
+    assert budget > 10 * 512 + 6 * 64 + 4096
+    snapshot = make_snapshot(tmp_path)
+    assert reply_frame_budget(limits, base_operation(snapshot)) == 512
+
+
+def test_xslt_message_redaction_covers_paths_and_secret_assignments():
+    message = (
+        "open /Users/alice/private.txt ../Users/alice/private.txt "
+        "./Users/alice/private.txt docs-/Users/alice/private.txt "
+        "file:/Users/alice/private.xml C:/Users/alice/data.xml "
+        "C:\\Users\\alice\\data.xml "
+        "path:/Users/alice/x access_token=abc123 password: hunter2 "
+        "client_secret=client-value refresh_token=refresh-value\n"
+        'Authorization: Digest username="u", realm="r", nonce="n", '
+        'uri="/Users/alice/x", response="abc"\n'
+        "AUTHORIZATION: Bearer secret-token\n"
+        "Authorization: Negotiate negotiated-token\n"
+        "/Volumes/private /Applications/Secret.app /usr/local/private "
+        "https://example.invalid/Users/alice "
+        "https://example.com/home/index.html "
+        "https://example.com/docs/var/1.2 "
+        "https://host//Users/alice "
+        "https://xn--r8jz45g.example/Users/alice "
+        "https://example.test/a/b"
+    )
+    redacted = worker_main._bound_messages(
+        [XsltPreviewMessage(text=message, terminate=False)], Limits()
+    )
+    assert redacted[0].text == (
+        "open [redacted] ..[redacted] .[redacted] docs-[redacted] "
+        "[redacted] [redacted] [redacted] path:[redacted] access_token=[redacted] "
+        "password: [redacted] client_secret=[redacted] refresh_token=[redacted]\n"
+        "Authorization: [redacted]\n"
+        "AUTHORIZATION: [redacted]\n"
+        "Authorization: [redacted]\n"
+        "[redacted] [redacted] [redacted] "
+        "https://example.invalid/Users/alice "
+        "https://example.com/home/index.html "
+        "https://example.com/docs/var/1.2 "
+        "https://host//Users/alice "
+        "https://xn--r8jz45g.example/Users/alice "
+        "https://example.test/a/b"
+    )
+
+
+def test_xslt_sidecar_bounds_shrink_or_fail_within_the_reply_budget():
+    limits = Limits(enforced=True, result_bytes=200, page_items=50, message_bytes=64)
+    report = {
+        "source": None,
+        "target": {
+            "counts": {"error": 20, "warning": 0},
+            "suppressed_count": 0,
+            "issues": [{"message": "x" * 40, "phase": "instance"} for _ in range(20)],
+        },
+    }
+    worker_main._bound_validation_report(report, limits)
+    assert len(report["target"]["issues"]) < 20
+    assert report["target"]["suppressed_count"] == 20 - len(report["target"]["issues"])
+
+    structural = {
+        "available": True,
+        "identity": "positional-expanded-name",
+        "changes": [
+            {
+                "path": [{"name": "item", "index": index}],
+                "kind": "changed",
+                "before_digest": "a" * 64,
+                "after_digest": "b" * 64,
+            }
+            for index in range(20)
+        ],
+        "total": 20,
+        "truncated": False,
+    }
+    worker_main._bound_structural(structural, limits)
+    assert structural["total"] == 20
+    assert len(structural["changes"]) < 20
+    assert structural["truncated"] is True
+
+    messages = [XsltPreviewMessage(text="m" * 64, terminate=False) for _ in range(20)]
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_messages(messages, limits)
+    small = Limits(enforced=True, result_bytes=2048, page_items=50, message_bytes=64)
+    assert len(worker_main._bound_messages(messages[:4], small)) == 4
+
+    tiny = Limits(enforced=True, result_bytes=1)
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_validation_report({"source": None, "target": None}, tiny)
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_validation_report(
+            {"source": {"issues": []}, "target": {"issues": None}}, tiny
+        )
+    with pytest.raises(ToolError, match="ipc_limit"):
+        worker_main._bound_structural(
+            {"available": True, "changes": [], "total": 0, "truncated": False}, tiny
+        )
+
+
+SCHEMATRON_NS = "http://purl.oclc.org/dsdl/schematron"
+SCHEMATRON_RULES = f"""<schema xmlns="{SCHEMATRON_NS}">
+  <pattern id="p"><rule context="/root"><assert id="a" test="count(item) > 0">needs item</assert></rule></pattern>
+</schema>""".encode()
+SCHEMATRON_DOCUMENT = b"<root/>"
+SCHEMATRON_REMOTE = f"""<schema xmlns="{SCHEMATRON_NS}">
+  <include href="https://example.test/rules.sch"/>
+</schema>""".encode()
+
+
+def schematron_snapshot(tmp_path, files):
+    from pyxsd.mcp.captures import CaptureFile, InputCapture
+
+    manifest = []
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content)
+        manifest.append(
+            CaptureFile(name, __import__("hashlib").sha256(content).hexdigest(), len(content))
+        )
+    return InputCapture("workspace", 1, tmp_path, tuple(manifest))
+
+
+def schematron_operation(snapshot, **changes):
+    from pyxsd.mcp.worker_protocol import SchematronValidateOperation
+
+    values = {
+        "request_id": "schematron",
+        "capture": workers.capture_to_wire(snapshot),
+        "schema": FileRef(path="rules.sch"),
+        "document": FileRef(path="document.xml"),
+    }
+    values.update(changes)
+    return SchematronValidateOperation(**values)
+
+
+def test_schematron_worker_success_is_native_and_exact(tmp_path):
+    from pyxsd.mcp.cache import SchemaCache
+
+    snapshot = schematron_snapshot(
+        tmp_path, {"rules.sch": SCHEMATRON_RULES, "document.xml": SCHEMATRON_DOCUMENT}
+    )
+    cache = SchemaCache(Limits(enforced=True))
+    try:
+        result = worker_main._execute_schematron(schematron_operation(snapshot), cache)
+    finally:
+        cache.close()
+
+    assert result["outcome"]["valid"] is False
+    assert result["outcome"]["counts"]["failed_assertions"] == 1
+    svrl = base64.b64decode(result["svrl"])
+    assert b"svrl:failed-assert" in svrl
+    assert result["native_json"] is not None
+    assert b'"valid": false' in base64.b64decode(result["native_json"])
+
+
+def test_schematron_worker_faults_are_typed_and_redacted(tmp_path):
+    from pyxsd.mcp.cache import SchemaCache
+
+    snapshot = schematron_snapshot(
+        tmp_path,
+        {
+            "bad.sch": b"<schema",
+            "rules.sch": SCHEMATRON_RULES,
+            "remote.sch": SCHEMATRON_REMOTE,
+            "document.xml": SCHEMATRON_DOCUMENT,
+        },
+    )
+    cache = SchemaCache(Limits(enforced=True))
+    try:
+        cases = [
+            (
+                schematron_operation(snapshot, schema=FileRef(path="bad.sch")),
+                "schematron_compile_error",
+            ),
+            (schematron_operation(snapshot, phase="missing"), "schematron_evaluation_error"),
+            (schematron_operation(snapshot, schema=FileRef(path="remote.sch")), "resource_denied"),
+        ]
+        for operation, code in cases:
+            with pytest.raises(ToolError) as raised:
+                worker_main._execute_schematron(operation, cache)
+            assert raised.value.fault.code == code
+            assert "example.test" not in raised.value.fault.message
+            assert "/Users" not in raised.value.fault.message
+        with pytest.raises(ToolError) as missing:
+            worker_main._execute_schematron(
+                schematron_operation(snapshot, schema=FileRef(path="absent.sch")), cache
+            )
+        assert missing.value.fault.code == "not_found"
+        assert "absent.sch" not in missing.value.fault.message
+    finally:
+        cache.close()
+
+
+def test_schematron_worker_report_budget_and_output_faults(tmp_path, monkeypatch):
+    from pyxsd.mcp.cache import SchemaCache
+    from pyxsd.schematron import SchematronSerializationError
+
+    snapshot = schematron_snapshot(
+        tmp_path, {"rules.sch": SCHEMATRON_RULES, "document.xml": b"<root><item/></root>"}
+    )
+    limits = Limits(enforced=True, output_bytes=16)
+    cache = SchemaCache(limits)
+    try:
+        with pytest.raises(ToolError) as raised:
+            worker_main._execute_schematron(schematron_operation(snapshot), cache)
+        assert raised.value.fault.code == "limit_exceeded"
+        assert raised.value.fault.details["budget"] == "output_bytes"
+
+        class FakeReport:
+            def to_svrl(self):
+                raise SchematronSerializationError("/Users/alice/secret.report")
+
+            to_json = mock.Mock(side_effect=AssertionError("native JSON must not be serialized"))
+
+        class FakeSchema:
+            def validate(self, *args, **kwargs):
+                return FakeReport()
+
+        monkeypatch.setattr(worker_main, "compile_schematron", lambda *args, **kwargs: FakeSchema())
+        with pytest.raises(ToolError) as output:
+            worker_main._execute_schematron(schematron_operation(snapshot), cache)
+        assert output.value.fault.code == "schematron_output_error"
+        assert "/Users" not in output.value.fault.message
+        FakeReport.to_json.assert_not_called()
+
+        class JsonReport:
+            def to_svrl(self):
+                return "<svrl/>"
+
+            def to_json(self):
+                raise SchematronSerializationError("/Users/alice/secret.json")
+
+        class JsonSchema:
+            def validate(self, *args, **kwargs):
+                return JsonReport()
+
+        monkeypatch.setattr(worker_main, "compile_schematron", lambda *args, **kwargs: JsonSchema())
+        with pytest.raises(ToolError) as json_output:
+            worker_main._execute_schematron(
+                schematron_operation(snapshot, projection="native-json"), cache
+            )
+        assert json_output.value.fault.code == "schematron_output_error"
+    finally:
+        cache.close()
+
+
+def test_schematron_policy_rejects_undeclared_host_and_remote_reads(tmp_path):
+    from pyxsd.resource_policy import ResourcePolicyError
+
+    snapshot = schematron_snapshot(
+        tmp_path,
+        {
+            "rules.sch": SCHEMATRON_RULES,
+            "document.xml": SCHEMATRON_DOCUMENT,
+            "extra.sch": SCHEMATRON_RULES,
+        },
+    )
+    policy = worker_main._SchematronResources(
+        schematron_operation(snapshot), snapshot, Limits(enforced=True)
+    )
+    with pytest.raises(ResourcePolicyError):
+        policy.read("/workspace/extra.sch", base=None, purpose="schema")
+    with pytest.raises(ResourcePolicyError):
+        policy.read("https://example.test/rules.sch", base=None, purpose="schema")
+    with pytest.raises(ResourcePolicyError):
+        policy.read("/Users/alice/rules.sch", base=None, purpose="schema")
+    assert (
+        policy.read("/workspace/rules.sch", base=None, purpose="schema").content == SCHEMATRON_RULES
+    )
+
+
+def test_schematron_fault_mapping_redacts_compile_locations():
+    from pyxsd.schematron import SchematronCompileError, SchematronLimitError
+
+    with pytest.raises(ToolError) as compile_fault:
+        worker_main._raise_schematron_fault(
+            SchematronCompileError("/Users/alice/private/rules.sch: bad"), "compile"
+        )
+    assert compile_fault.value.fault.code == "schematron_compile_error"
+    assert "/Users" not in compile_fault.value.fault.message
+
+    with pytest.raises(ToolError) as limit_fault:
+        worker_main._raise_schematron_fault(
+            SchematronLimitError("compile", "max_resources", 1, 2), "compile"
+        )
+    assert limit_fault.value.fault.code == "limit_exceeded"
+    assert limit_fault.value.fault.details == {
+        "stage": "compile",
+        "budget": "max_resources",
+        "configured": 1,
+        "observed": 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("schema_limit", "limit_exceeded"),
+        ("xml_limit", "limit_exceeded"),
+        ("source_changed", "source_changed"),
+        ("path_collision", "path_collision"),
+        ("invalid_path", "invalid_argument"),
+        ("unsafe_path", "invalid_argument"),
+        ("dangerous_xml", "invalid_xml"),
+        ("quota_exceeded", "quota_exceeded"),
+        ("other", "resource_denied"),
+    ],
+)
+def test_schematron_input_policy_faults_map_to_typed_codes(code, expected):
+    from pyxsd.mcp.captures import InputPolicyError
+
+    with pytest.raises(ToolError) as raised:
+        worker_main._raise_schematron_fault(InputPolicyError(code, "denied"), "validate")
+    assert raised.value.fault.code == expected
+
+
+def test_schematron_fault_fallbacks_and_stageless_evaluation():
+    from pyxsd.mcp.captures import InputPolicyError
+    from pyxsd.schematron import SchematronEvaluationError
+
+    wrapped = SchematronEvaluationError(
+        "wrapped", cause=InputPolicyError("path_collision", "collision"), stage="documents"
+    )
+    with pytest.raises(ToolError) as collision:
+        worker_main._raise_schematron_fault(wrapped, "validate")
+    assert collision.value.fault.code == "path_collision"
+
+    with pytest.raises(ToolError) as compile_phase:
+        worker_main._raise_schematron_fault(PyXSDError("opaque"), "compile")
+    assert compile_phase.value.fault.code == "schematron_compile_error"
+
+    with pytest.raises(ToolError) as validate_phase:
+        worker_main._raise_schematron_fault(PyXSDError("opaque"), "validate")
+    assert validate_phase.value.fault.code == "invalid_xml"
+
+    with pytest.raises(ToolError) as output_phase:
+        worker_main._raise_schematron_fault(ValueError("opaque"), "output")
+    assert output_phase.value.fault.code == "schematron_output_error"
+
+    stageless = SchematronEvaluationError("opaque")
+    with pytest.raises(ToolError) as evaluation:
+        worker_main._raise_schematron_fault(stageless, "validate")
+    assert evaluation.value.fault.code == "schematron_evaluation_error"
+    assert evaluation.value.fault.details == {}
+
+
+def test_schematron_policy_duplicate_and_file_url_branches(tmp_path):
+    from pyxsd.mcp.captures import InputPolicyError
+    from pyxsd.resource_policy import ResourcePolicyError
+
+    snapshot = schematron_snapshot(
+        tmp_path,
+        {"rules.sch": SCHEMATRON_RULES, "document.xml": SCHEMATRON_DOCUMENT},
+    )
+    duplicate = schematron_operation(snapshot, resources=(FileRef(path="rules.sch"),))
+    with pytest.raises(InputPolicyError) as collision:
+        worker_main._SchematronResources(duplicate, snapshot, Limits(enforced=True))
+    assert collision.value.code == "path_collision"
+
+    policy = worker_main._SchematronResources(
+        schematron_operation(snapshot), snapshot, Limits(enforced=True)
+    )
+    for source in (
+        "file://host/workspace/rules.sch",
+        "file:///workspace/rules.sch?query",
+        "file:///workspace/rules.sch#fragment",
+    ):
+        with pytest.raises(ResourcePolicyError):
+            policy.read(source, base=None, purpose="schema")
+
+
+def test_schematron_outcome_bounds_findings_by_count_and_budget():
+    from types import SimpleNamespace
+
+    outcome = SimpleNamespace(
+        kind="failed_assert",
+        test="true()",
+        message=SimpleNamespace(text="m"),
+        context=SimpleNamespace(),
+        pattern_id=None,
+        rule_id=None,
+        check_id=None,
+        document_uri=None,
+        flags=(),
+        severity=None,
+    )
+
+    def fake_path(node):
+        return "/root[1]"
+
+    report = SimpleNamespace(
+        outcomes=(outcome, outcome),
+        failed_assertions=(outcome, outcome),
+        successful_reports=(),
+        is_valid=False,
+        phase=None,
+        resolved_phase=None,
+    )
+    original = worker_main.node_location_path
+    worker_main.node_location_path = fake_path
+    try:
+        counted = worker_main._schematron_outcome(report, Limits(enforced=True, page_items=1))
+        assert counted.findings_truncated is True
+        assert len(counted.findings) == 1
+        bounded = worker_main._schematron_outcome(report, Limits(enforced=True, result_bytes=16))
+        assert bounded.findings_truncated is True
+        assert bounded.findings == ()
+    finally:
+        worker_main.node_location_path = original
+
+
+def test_schematron_native_json_output_limit_is_checked(tmp_path, monkeypatch):
+    from pyxsd.mcp.cache import SchemaCache
+
+    snapshot = schematron_snapshot(
+        tmp_path, {"rules.sch": SCHEMATRON_RULES, "document.xml": SCHEMATRON_DOCUMENT}
+    )
+
+    class FakeReport:
+        def to_svrl(self):
+            return "x" * 10
+
+        def to_json(self):
+            return "y" * 20
+
+    class FakeSchema:
+        def validate(self, *args, **kwargs):
+            return FakeReport()
+
+    monkeypatch.setattr(worker_main, "compile_schematron", lambda *args, **kwargs: FakeSchema())
+    cache = SchemaCache(Limits(enforced=True, output_bytes=15))
+    try:
+        with pytest.raises(ToolError) as raised:
+            worker_main._execute_schematron(schematron_operation(snapshot), cache)
+    finally:
+        cache.close()
+    assert raised.value.fault.code == "limit_exceeded"
+    assert raised.value.fault.details["projection"] == "native-json"

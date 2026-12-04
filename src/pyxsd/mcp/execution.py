@@ -23,7 +23,7 @@ from .errors import ToolError
 from .transforms import (
     PipelineTransformSpec,
     PythonTransformSpec,
-    TransformSpec,
+    TrustedTransformSpec,
     normalize_transform,
     resolve_sources,
 )
@@ -36,7 +36,7 @@ class ExecutionRequest(WireModel):
     capture: CaptureMessage
     schema_ref: SchemaRef
     document: FileRef
-    transform: TransformSpec
+    transform: TrustedTransformSpec
     sources: dict[str, str]
     output_directory: str
     limits: Limits

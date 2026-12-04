@@ -671,6 +671,26 @@ class RelaxNGSchema:
             limits=limits,
         )
 
+    def _bind_result_tree(self, element: ET.Element, *, capture: bool = True) -> RelaxNGDocument:
+        """Bind one library-built result tree without a policy re-read.
+
+        XSLT result binding materializes *element* from an already admitted
+        XDM tree. Re-reading it through a trusted resource policy would parse
+        bytes that policy never admitted, so this path binds the tree directly
+        instead. External pre-parsed elements still take :meth:`parse`, which
+        keeps rejecting them when a policy owns parsing.
+        """
+        return self._parse_guarded_instance(
+            element,
+            xml_policy=None,
+            xml_limits=None,
+            typed=True,
+            capture="none",
+            capture_xdm=capture,
+            limits=None,
+            contexts={},
+        )
+
     def from_data(
         self,
         data: JsonValue,

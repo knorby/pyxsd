@@ -10,12 +10,13 @@ multi-tenant service, and no network listener is included.
 - Clean workers are Python subprocesses with bounded JSON IPC, per-schema
   serialization, deadlines, recycling and process-group cleanup, but no
   operating-system security boundary.
-- Execution is disabled by default. Trusted-local transformation previews require
-  an explicit `--execution-backend trusted-local` opt-in, or
+- The trusted-local execution backend is disabled by default. Clean XSLT
+  previews still run in clean workers; Python and pipeline transformation
+  previews require an explicit `--execution-backend trusted-local` opt-in, or
   `PYXSD_MCP_EXECUTION_BACKEND=trusted-local` when no CLI value is supplied.
   An explicit `disabled` value overrides either. Invalid values abort startup.
-  Trusted-local previews run with the launching user's privileges, not in a
-  sandbox. Do not use them for untrusted code, and there is no fallback to
+  Trusted-local and XSLT previews run with the launching user's privileges, not
+  in a sandbox. Do not use them for untrusted code, and there is no fallback to
   another execution mode.
 - Arrow record preview and export run in clean workers whenever PyArrow is
   available (`pyxsd[mcp-all]` for the complete server install). Preview returns

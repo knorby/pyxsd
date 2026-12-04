@@ -11,6 +11,31 @@ pytest.importorskip("pydantic")
 from pyxsd.mcp.errors import ToolError
 
 
+def test_xslt_result_uris_are_logical_data_not_artifact_paths():
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.previews import _secondary_name
+    from pyxsd.mcp.safe_io import validate_paths
+    from pyxsd.mcp.worker_protocol import XsltSerialization
+
+    serialization = XsltSerialization(
+        method="text",
+        encoding="UTF-8",
+        indent=False,
+        omit_xml_declaration=False,
+        byte_order_mark=False,
+    )
+    name = _secondary_name(2, serialization)
+    assert name == "secondary-2.txt"
+    assert validate_paths([name], Limits(enforced=True)) == ("secondary-2.txt",)
+    for uri in (
+        "../../escape.txt",
+        "/Users/alice/private.txt",
+        "file:///Users/alice/private.txt",
+    ):
+        with pytest.raises(ToolError, match="invalid_path"):
+            validate_paths([uri], Limits(enforced=True))
+
+
 @pytest.mark.parametrize(
     "path",
     [

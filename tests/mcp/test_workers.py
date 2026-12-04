@@ -23,6 +23,29 @@ from pyxsd.mcp.errors import ToolError
 XSD = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="root"><xs:complexType><xs:sequence><xs:element name="item" type="xs:int" minOccurs="0" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element></xs:schema>'
 
 
+def test_xslt_pool_dispatch_uses_only_the_clean_role(tmp_path):
+    from pyxsd.mcp import worker_protocol, workers
+    from pyxsd.mcp.transforms import XsltTransformSpec
+
+    async def scenario():
+        pool = workers.WorkerPool(Limits())
+        operation = worker_protocol.XsltPreviewOperation(
+            request_id="xslt",
+            capture=workers.capture_to_wire(InputCapture("workspace", 1, tmp_path, ())),
+            transform=XsltTransformSpec(stylesheet=FileRef(path="missing.xsl")),
+        )
+        try:
+            reply = await pool.run(operation, deadline=None)
+            assert reply.role == "clean"
+            assert reply.fault.code == "not_found"
+            with pytest.raises(ToolError, match="Unsupported clean-worker operation"):
+                await pool.run(operation.model_copy(update={"role": "execution"}), deadline=None)
+        finally:
+            await pool.aclose()
+
+    anyio.run(scenario)
+
+
 def make_snapshot(tmp_path: Path, *, large: bool = False):
     files = {"schema.xsd": XSD, "document.xml": b"<root><item>3</item></root>"}
     if large:
@@ -226,5 +249,29 @@ def test_default_disabled_limits_run_without_slots_or_deadline(tmp_path):
             reply = await pool.run(parse_operation(workers, snapshot), deadline=None)
             assert reply.status == "ok"
             assert pool._dynamic
+
+    anyio.run(scenario)
+
+
+def test_schematron_pool_dispatch_is_clean_only(tmp_path):
+    from pyxsd.mcp import worker_protocol, workers
+
+    async def scenario():
+        pool = workers.WorkerPool(Limits())
+        operation = worker_protocol.SchematronValidateOperation(
+            request_id="schematron",
+            capture=workers.capture_to_wire(InputCapture("workspace", 1, tmp_path, ())),
+            schema=FileRef(path="rules.sch"),
+            document=FileRef(path="document.xml"),
+        )
+        try:
+            reply = await pool.run(operation, deadline=None)
+            assert reply.role == "clean"
+            assert reply.fault is not None
+            assert reply.fault.code == "not_found"
+            with pytest.raises(ToolError, match="Unsupported clean-worker operation"):
+                await pool.run(operation.model_copy(update={"role": "execution"}), deadline=None)
+        finally:
+            await pool.aclose()
 
     anyio.run(scenario)

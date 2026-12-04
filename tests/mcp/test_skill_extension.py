@@ -121,24 +121,25 @@ def test_no_extension_client_still_works(tmp_path):
     anyio.run(scenario)
 
 
-def test_export_matches_get_bytes(tmp_path):
+@pytest.mark.parametrize("name", ["pyxsd-development", "pyxsd-xslt"])
+def test_export_matches_get_bytes(tmp_path, name):
     destination = tmp_path / "export"
     destination.mkdir()
-    export_skill("pyxsd-development", destination)
+    export_skill(name, destination)
 
     async def scenario():
         async with connected(tmp_path) as (client, _services, _initialized):
             fetched = await client.send_request(
                 types.Request(
                     method="skills/get",
-                    params=SkillsGetParams(uri="pyxsd://skills/pyxsd-development/SKILL.md"),
+                    params=SkillsGetParams(uri=f"pyxsd://skills/{name}/SKILL.md"),
                 ),
                 _RESULT,
             )
             for entry in fetched["skill"]["resources"]:
-                path = entry["uri"].removeprefix("pyxsd://skills/pyxsd-development/")
+                path = entry["uri"].removeprefix(f"pyxsd://skills/{name}/")
                 content = (await client.read_resource(entry["uri"])).contents[0].text
-                exported = (destination / "pyxsd-development" / path).read_text(encoding="utf-8")
+                exported = (destination / name / path).read_text(encoding="utf-8")
                 assert exported == content
 
     anyio.run(scenario)

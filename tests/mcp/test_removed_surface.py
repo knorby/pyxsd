@@ -77,6 +77,71 @@ def test_fresh_store_has_only_the_artifact_table(tmp_path):
     anyio.run(scenario)
 
 
+def test_xslt_is_absent_from_the_trusted_python_surface():
+    from pydantic import TypeAdapter, ValidationError
+    from pyxsd.mcp.contracts import FileRef, SchemaRef
+    from pyxsd.mcp.execution import ExecutionRequest
+    from pyxsd.mcp.transforms import TransformSpec, TrustedTransformSpec, XsltTransformSpec
+    from pyxsd.mcp.worker_protocol import CaptureMessage
+
+    assert set(TypeAdapter(TrustedTransformSpec).json_schema()["discriminator"]["mapping"]) == {
+        "python",
+        "pipeline",
+    }
+    assert set(TypeAdapter(TransformSpec).json_schema()["discriminator"]["mapping"]) == {
+        "python",
+        "pipeline",
+        "xslt",
+    }
+    for forbidden in (
+        "extensions",
+        "callable",
+        "host_path",
+        "allow_network",
+        "network",
+        "trusted",
+    ):
+        assert forbidden not in XsltTransformSpec.model_fields
+    request = {
+        "request_id": "execution",
+        "capture": CaptureMessage(root="/capture", files=()),
+        "schema_ref": SchemaRef(source=FileRef(path="schema.xsd")),
+        "document": FileRef(path="doc.xml"),
+        "transform": {"kind": "xslt", "stylesheet": {"path": "main.xsl"}},
+        "sources": {},
+        "output_directory": "/tmp",
+        "limits": Limits(),
+    }
+    with pytest.raises(ValidationError):
+        ExecutionRequest.model_validate(request)
+    request["transform"] = {
+        "kind": "python",
+        "source": "def transform(document, context):\n    return None\n",
+    }
+    assert ExecutionRequest.model_validate(request).transform.kind == "python"
+
+
+def test_trusted_execution_rejects_xslt_before_launch(tmp_path):
+    from pydantic import ValidationError
+    from pyxsd.mcp.captures import InputCapture
+    from pyxsd.mcp.contracts import FileRef, SchemaRef
+    from pyxsd.mcp.execution import TrustedLocalExecution
+    from pyxsd.mcp.transforms import XsltTransformSpec
+
+    execution = TrustedLocalExecution(tmp_path / "staging", Limits())
+    with pytest.raises(ValidationError):
+        anyio.run(
+            lambda: execution.run(
+                InputCapture("workspace", 1, tmp_path, ()),
+                SchemaRef(source=FileRef(path="schema.xsd")),
+                FileRef(path="doc.xml"),
+                XsltTransformSpec(stylesheet=FileRef(path="main.xsl")),
+                registry={},
+                deadline=None,
+            )
+        )
+
+
 def test_advertised_tools_have_no_removed_parameters(tmp_path):
     from tests.mcp.test_server import connected
 

@@ -6,9 +6,11 @@ pyxsd is an XSD 1.1 processor with an optional XSD 1.0 mode
 RELAX NG 1.0 processor through `pyxsd.relaxng`; {doc}`relax-ng` is its
 capability reference. A standalone native ISO/IEC 19757-3:2025 Schematron processor for the XSLT
 1.0/2.0/3.0 query-binding profiles is available through `pyxsd.schematron`;
-{doc}`schematron` is its capability reference. This page summarizes XSD
-coverage, the RELAX NG profile boundaries, and the Schematron scope, and what
-is deliberately not supported.
+{doc}`schematron` is its capability reference. Python-native XSLT 1.0/2.0/3.0 processing is available
+through `pyxsd.xslt`, including schema-aware XSLT 2.0 and 3.0 profiles;
+{doc}`xslt` is its capability reference and measured matrix. This page
+summarizes XSD coverage, the RELAX NG and Schematron profiles, and the XSLT
+evidence boundary.
 
 The W3C XML Schema Test Suite (XSTS) measures agreement on catalogued schema
 and instance validity verdicts, not complete feature coverage or certification.
@@ -83,8 +85,8 @@ error. The registry is `tests/schematron/dispositions-2025.toml`.
   - unsupported
   - XSD `appinfo` and RELAX NG annotation adapters are not part of this standalone core.
 * - CLI and MCP
-  - unsupported
-  - No Schematron CLI command or MCP tool is claimed by this core.
+  - dedicated
+  - The `pyxsd schematron` command emits SVRL or native JSON. `pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents` run captured clean-worker validations; Schematron is not a `SchemaRef` format. See {doc}`schematron` and {doc}`mcp`.
 * - Certification
   - not claimed
   - The executed matrix and the separate pinned SchXslt regression corpus establish implemented behavior, not ISO/IEC 19757-3:2025 certification.
@@ -102,6 +104,28 @@ manifest-driven regression corpus backs the integration paths
 Parser profiles, structural limits, remote schema rules, and the untrusted-input
 boundary are covered in {doc}`xml-security`. The defaults remain stdlib parsing
 and local-only loading.
+
+## XSLT
+
+`pyxsd.xslt` runs ordinary, simplified, and package stylesheets under three
+processor identities: XSLT 3.0 with XPath 3.1 (default), native XSLT 2.0 with
+XPath 2.0, and native XSLT 1.0 with XPath 1.0. Schema-aware XSLT 2.0 and 3.0
+profiles use XSD 1.1 types and `xsl:import-schema`. Compile once, run independent
+transformations from the immutable compiled sheet, validate optional XSD or
+RELAX NG sources and targets, and inspect principal and secondary results
+without implicit I/O.
+
+{doc}`xslt` publishes the generated matrix and its method. The measured profiles
+are `xslt30`, `xslt20`, and `xslt10`. Selected-case rows are `supported`,
+`partial`, or `unsupported` according to their measured evidence. The matrix
+records profile boundaries, generating-machine details, and the exact cases
+behind each row; streaming and streaming fallback are `optional-not-claimed`.
+
+Python extensions are library-only and are not exposed through MCP. The
+dedicated CLI command is `pyxsd xslt`; MCP previews use
+`pyxsd_preview_transform` with `XsltTransformSpec` in a clean worker, while
+Python and pipeline recipes remain trusted-local. See {doc}`cli`, {doc}`mcp`,
+and {doc}`xml-security`.
 
 ## Built-in type lattice
 

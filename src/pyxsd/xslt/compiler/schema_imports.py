@@ -344,12 +344,16 @@ def _compile_schema_declaration(
     result: list[Any] = []
     for location in declaration.locations:
         try:
-            target = _local_schema_reference(resolve_reference(location, base=declaration.base_uri))
+            target = _local_schema_reference(
+                resolve_reference(
+                    location, base=declaration.base_uri, resolve_symlinks=policy is None
+                ),
+                resolve_symlinks=policy is None,
+            )
             kind = classify_resource(target).kind
-            if kind == "local" and not os.path.exists(target):
-                # ``schema-location`` is a hint.  A missing document is not
-                # an error unless a stylesheet reference later needs a name
-                # from its namespace.
+            if policy is None and kind == "local" and not os.path.exists(target):
+                # Only the trusted loader can treat a missing local document
+                # as a hint. An explicit policy decides which locations exist.
                 continue
             if kind == "remote" and policy is None:
                 continue
@@ -379,7 +383,7 @@ def _compile_schema_declaration(
     return tuple(result)
 
 
-def _local_schema_reference(reference: str) -> str:
+def _local_schema_reference(reference: str, *, resolve_symlinks: bool = True) -> str:
     """Turn a ``file:`` URI into the local path pyxsd's policy contract uses."""
     parts = urlsplit(reference)
     if parts.scheme != "file":
@@ -387,7 +391,10 @@ def _local_schema_reference(reference: str) -> str:
     from pathlib import Path
     from urllib.request import url2pathname
 
-    return str(Path(url2pathname(parts.path)).resolve())
+    path = url2pathname(parts.path)
+    if resolve_symlinks:
+        return str(Path(path).resolve())
+    return os.path.abspath(path)
 
 
 def _schema_resource_policy(policy: Any) -> Any:

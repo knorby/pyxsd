@@ -220,13 +220,15 @@ def test_capabilities_add_schema_languages_without_changing_old_keys(tmp_path):
                     },
                 },
             }
-            assert {key: value for key, value in data.items() if key != "schema_languages"} == (
-                expected
-            )
-            assert list(data) == [*expected, "schema_languages"]
+            assert list(data) == [*expected, "schema_languages", "xslt"]
+            assert {key: data[key] for key in expected} == expected
 
             languages = data["schema_languages"]
-            assert set(languages) == {"xsd", "relax-ng"}
+            assert set(languages) == {"xsd", "relax-ng", "schematron"}
+            assert languages["schematron"]["mcp"]["tools"] == [
+                "pyxsd_schematron_validate",
+                "pyxsd_schematron_validate_documents",
+            ]
             assert languages["xsd"] == {
                 "syntax": {"xml": True, "compact": False, "dtd": False},
                 "library": {

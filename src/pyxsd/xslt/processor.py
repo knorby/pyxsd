@@ -959,7 +959,7 @@ def _serialize_result_entry(
     except XsltSerializationError as error:
         error.secondary = secondary
         raise
-    return replace(entry, serialized=serialized)
+    return replace(entry, serialized=serialized, effective_serialization=parameters)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1083,12 +1083,20 @@ class CompiledStylesheet:
         initial_function_arguments: Sequence[Any] = (),
         output_uri: str | None = None,
         delivery: str = "stylesheet",
+        principal_serialization: Mapping[str, Any] | None = None,
         limits: Any = None,
         validation: str | None = None,
         validation_type: str | None = None,
+        _budget: ExecutionBudget | None = None,
+        _check_principal: Callable[[XdmSequence], None] | None = None,
     ) -> TransformationResult:
-        """Run one fresh invocation of this compiled stylesheet."""
-        budget = ExecutionBudget(limits)
+        """Run one fresh invocation of this compiled stylesheet.
+
+        For stylesheet delivery, *principal_serialization* overrides the
+        principal output attributes before serialization and byte accounting.
+        Secondary results keep their own output attributes.
+        """
+        budget = ExecutionBudget(limits) if _budget is None else _budget
         options = _prepare_invocation(
             self,
             source=source,
@@ -1107,7 +1115,21 @@ class CompiledStylesheet:
             validation_type=validation_type,
             budget=budget,
         )
-        return _Invocation(self, options, budget=budget).run()
+        invocation = _Invocation(self, options, budget=budget)
+        try:
+            return invocation.run(
+                principal_serialization=principal_serialization, check_principal=_check_principal
+            )
+        except XsltError as error:
+            error.attach_messages(invocation.messages, invocation.warnings)
+            raise
+        except ResourcePolicyError as error:
+            # A policy denial is not a catchable stylesheet error, but it
+            # carries the same already-emitted diagnostics at the host boundary.
+            error.__dict__.update(
+                messages=tuple(invocation.messages), warnings=tuple(invocation.warnings)
+            )
+            raise
 
     def as_transform(
         self,
@@ -6522,7 +6544,10 @@ class _Invocation(Transformation):
     # -- top level ---------------------------------------------------------
 
     def run(
-        self, *, principal_serialization: Mapping[str, Any] | None = None
+        self,
+        *,
+        principal_serialization: Mapping[str, Any] | None = None,
+        check_principal: Callable[[XdmSequence], None] | None = None,
     ) -> TransformationResult:
         policy = self.stylesheet.processor.output_policy
         if policy is not None and self.options.output_uri is not None:
@@ -6530,6 +6555,8 @@ class _Invocation(Transformation):
         sequence = self._execute_entry()
         self._check_output_budget(sequence)
         self._check_principal_result_uri(sequence)
+        if check_principal is not None:
+            check_principal(sequence)
         tree = None
         if self.options.delivery == "document" or (
             self.options.delivery == "stylesheet"
@@ -8187,8 +8214,22 @@ class _Invocation(Transformation):
 
     def _secondary_uri(self, href: str) -> str:
         base = self.options.output_uri
-        target = base or "" if not href else urljoin(base, href) if base is not None else href
-        if not target or not urlsplit(target).scheme:
+        # A host mapping URI references to paths may need evidence that
+        # urljoin discards (for example, traversal in the authored href).
+        check_reference = getattr(
+            self.stylesheet.processor.output_policy, "_authorize_secondary_reference", None
+        )
+        if check_reference is not None:
+            check_reference(href)
+        try:
+            target = base or "" if not href else urljoin(base, href) if base is not None else href
+            absolute = bool(urlsplit(target).scheme)
+        except ValueError as error:
+            raise XsltDynamicError(
+                f"invalid xsl:result-document URI for href {href!r}: {error}",
+                code="XTDE1480",
+            ) from error
+        if not absolute:
             raise XsltDynamicError(
                 f"cannot determine an absolute URI for xsl:result-document href {href!r}",
                 code="XTDE1480",

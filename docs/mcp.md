@@ -2,19 +2,22 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Run pyxsd as a local MCP server to inspect XSD or RELAX NG schemas, validate XML, follow diagnostics, convert data, compare schemas, and retain bounded output artifacts.
+   :description: Run pyxsd as a local MCP server to inspect XSD or RELAX NG schemas, validate XML with XSD, RELAX NG, or Schematron, preview schema-aware XSLT, and retain bounded output artifacts.
 ```
 
 pyxsd can run as a local [Model Context Protocol](https://modelcontextprotocol.io/)
 server. MCP clients can load schema and XML inputs for a session, explore compiled
-XSD or RELAX NG schemas, validate XML, and follow diagnostics to exact source
-occurrences. Clients can also run bounded XPath queries, transform XML, convert
-document data, compare schemas, export records, and read retained outputs.
+XSD or RELAX NG schemas, validate XML with XSD, RELAX NG, or Schematron, and
+follow diagnostics to exact source occurrences. Clients can also run bounded
+XPath queries, preview schema-aware XSLT, run trusted Python transforms,
+convert document data, compare schemas, export records, and read retained
+outputs.
 
-The server is **stdio-only** and runs beside the MCP client. Execution is disabled
-by default. Local transformation previews require an explicit opt-in and run with
-the launching user's privileges, not in a sandbox. See {doc}`mcp-deployment` for
-the worker boundary.
+The server is **stdio-only** and runs beside the MCP client. The trusted-local
+execution backend is disabled by default; XSLT previews run in a clean worker
+without it, while Python and pipeline previews require explicit opt-in. No
+preview path is a security sandbox, and workers run with the launching user's
+privileges. See {doc}`mcp-deployment` for the worker boundary.
 
 ## Install and launch
 
@@ -72,7 +75,8 @@ cannot be combined with `--state-dir`.
 Execution is configured at launch. An explicit `--execution-backend
 disabled|trusted-local` wins over `PYXSD_MCP_EXECUTION_BACKEND`, which wins
 over the default `disabled`. An invalid environment value aborts startup.
-This setting applies to `pyxsd_preview_transform` only:
+This setting controls Python and pipeline recipes in `pyxsd_preview_transform`;
+clean XSLT previews remain available with the backend disabled:
 
 ```bash
 PYXSD_MCP_EXECUTION_BACKEND=disabled pyxsd-mcp
@@ -252,11 +256,75 @@ both schemas. MCP supports the built-in and XSD datatype libraries; custom
 factories are available only through Python. MCP rejects XSD-only compile options
 before reading the input. See {doc}`relax-ng` for details.
 
+(mcp-schematron)=
 ## Schematron schemas
 
-The server exposes no Schematron tool, and `SchemaRef.format` accepts only
-`xsd` and `relax-ng`. Validate Schematron schemas from Python with
-`pyxsd.schematron`; see {doc}`schematron`.
+`pyxsd_schematron_validate` validates one captured document;
+`pyxsd_schematron_validate_documents` validates independent documents against a
+shared schema reference. Both run in clean workers with
+`execution_backend=disabled`. `schema` is a file reference, and `resources`
+declares workspace-relative dependencies such as includes or subordinate
+documents. Reads outside that captured set, including network reads, are
+denied. `phase` accepts authored names and selectors such as `#ANY`.
+`parameters` supplies JSON values for declared schema parameters. The native
+JSON projection (`projection: "native-json"`, the default) supplies JSON
+report data inline when it fits and may retain it separately under the response
+budget. The `"svrl"` projection skips native JSON. Each completed validation
+retains exact SVRL.
+
+Upload the {ref}`Schematron workflow files <schematron-workflow-files>` to a
+workspace. Insert its ID and call `pyxsd_schematron_validate`. This request
+sets `minimum` to the JSON number `3`; `ready.xml` has two items, so the call
+succeeds with `outcome.valid=false` and a `ready` finding.
+
+[example: sch-mcp-single]: #
+```json
+{
+  "workspace_id": "<workspace ID>",
+  "schema": {"path": "rules.sch"},
+  "document": {"path": "ready.xml"},
+  "resources": [{"path": "readiness.sch"}],
+  "phase": "checked",
+  "parameters": {"mode": "checked", "minimum": 3},
+  "projection": "native-json"
+}
+```
+
+Call `pyxsd_schematron_validate_documents` with the same workspace. The batch
+returns a valid verdict, a `not_found` fault, and an invalid verdict, in that
+order. The missing item has neither `outcome` nor `report`.
+
+[example: sch-mcp-batch]: #
+```json
+{
+  "workspace_id": "<workspace ID>",
+  "schema": {"path": "rules.sch"},
+  "documents": [{"path": "ready.xml"}, {"path": "missing.xml"}, {"path": "empty.xml"}],
+  "resources": [{"path": "readiness.sch"}],
+  "phase": "#ANY",
+  "parameters": {"mode": "checked", "minimum": 2},
+  "projection": "svrl"
+}
+```
+
+Read retained reports with `pyxsd_read_artifact`. Compile, evaluation, policy,
+and resource-limit failures are operational faults; a shared-schema or policy
+fault can affect every item. Store faults such as `state_io` fail the whole
+request and roll back the batch's new artifacts. Very large batches can also
+fail with `response_limit` after rollback. The validator compiles the schema
+once per item, rather than sharing a compiled schema across the batch.
+
+The worker checks report bytes after native serialization: it serializes and
+checks SVRL first and skips native JSON if SVRL exceeds the budget. When
+configured, the validation deadline covers worker execution including both
+projections, and all items in a batch share that deadline. MCP does not
+configure native step, frame, or document budgets. Exact report artifacts are
+intentionally unredacted; inline diagnostics and provenance are redacted.
+
+`pyxsd_capabilities` advertises Schematron under `schema_languages` when the
+dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
+`pyxsd_validate_document` does not dispatch to Schematron. See
+{doc}`schematron` for the processor contract.
 
 ## Tool catalog
 
@@ -269,6 +337,8 @@ The server exposes no Schematron tool, and `SchemaRef.format` accepts only
 | `pyxsd_find_schema_components` | Searches literal text, kind, name and namespace filters, or traverses `uses` / `used_by` relationships. |
 | `pyxsd_validate_document` | Returns verdicts, exact issue locations, aggregate counts, paged issues, and fingerprints; retains a report artifact only for invalid documents. |
 | `pyxsd_validate_documents` | Validates a batch with per-document schemas and outcomes in one capture and worker call; retains reports only for invalid documents. |
+| `pyxsd_schematron_validate` | Validates one document against a standalone ISO Schematron schema and retains SVRL plus an optional native JSON report. |
+| `pyxsd_schematron_validate_documents` | Validates independent documents against one Schematron schema with per-item outcomes and faults. |
 | `pyxsd_query_document` | Runs XPath over the bound projection and returns scalars, node summaries, exact locations, or exact source subtrees. |
 | `pyxsd_export_data` | Exports a validated document under `pyxsd`, `pyxsd-json`, Parker, BadgerFish, or JsonML with explicit fidelity. |
 | `pyxsd_import_data` | Imports JSON-compatible data under one of the five formats, validates it, and returns the document report. |
@@ -279,7 +349,7 @@ The server exposes no Schematron tool, and `SchemaRef.format` accepts only
 | `pyxsd_preview_records` | Projects document rows through Arrow with a 20-row preview cap and optional contextual columns. |
 | `pyxsd_export_records` | Writes Parquet or a manifested dataset as retained, digest-verified outputs. |
 | `pyxsd_compare_schemas` | Diffs two schemas and validates an explicit corpus or a bounded `corpus_glob` selection under both. |
-| `pyxsd_preview_transform` | Runs a trusted-local transform, independently validates the candidate, and retains candidate/report/diff outputs. |
+| `pyxsd_preview_transform` | Runs a clean XSLT preview or a trusted-local Python/pipeline transform, independently validates the candidate, and retains candidate/report/diff outputs. |
 | `pyxsd_list_artifacts` | Lists retained outputs in stable creation order with an opaque cursor. |
 | `pyxsd_read_artifact` | Returns bytes from an offset as base64 with digest, media type, and local path; omitted `length` uses the configured read default when limits are enabled and reads through EOF otherwise. |
 | `pyxsd_delete_artifact` | Explicitly deletes one retained output; repeating the call is harmless. |
@@ -590,9 +660,18 @@ Clients without extension support can list and read the same files as ordinary
 `python -m pyxsd.skills export NAME DEST`. Reading content does not activate a
 skill; the client decides whether to apply it.
 
-## Local transformation previews
+## Transformation previews
 
-Enable local previews only for code you trust:
+`pyxsd_preview_transform` has two execution paths with different trust
+requirements:
+
+- **XSLT** runs in a clean worker. It does not require the trusted-local
+  backend, and it is registered while the execution backend is `disabled`.
+- **Python and pipeline recipes** run only in the trusted-local backend. Without
+  opt-in they return `execution_unavailable` and never fall back to another
+  execution path.
+
+Enable the trusted-local backend only for code you trust:
 
 ```bash
 pyxsd-mcp --execution-backend trusted-local
@@ -601,15 +680,100 @@ pyxsd-mcp --execution-backend trusted-local
 For scripted launches, `PYXSD_MCP_EXECUTION_BACKEND=trusted-local` selects the
 same backend when no CLI value is supplied. An explicit `disabled` CLI option
 or environment value overrides it; record preview and export are unaffected
-either way.
+either way. The server is stdio-only. Remote execution and untrusted-code
+execution are not supported.
 
-This enables `pyxsd_preview_transform`. The server is stdio-only; remote or
-untrusted-code execution is not supported, and an unavailable backend never falls
-back to another execution mode.
+### XSLT previews
 
-Call `pyxsd_preview_transform` with `workspace_id`, `document`, `source_schema`
-and `transform`. An optional `target_schema` supports migration previews. Python
-transforms use this form:
+An XSLT request uses `XsltTransformSpec`. For a source-less preview, upload
+`report.xsl` and `shared/common.xsl` from the
+{ref}`XSLT workflow files <xslt-workflow-files>`. Set the workspace ID and call
+`pyxsd_preview_transform`. The candidate is the text `ready`; neither diff has
+a source to compare.
+
+[example: xslt-mcp-source-less]: #
+```json
+{
+  "workspace_id": "<workspace ID>",
+  "transform": {
+    "kind": "xslt",
+    "stylesheet": {"path": "report.xsl"},
+    "resources": [{"path": "shared/common.xsl"}],
+    "initial_template": "ready",
+    "method": "text"
+  }
+}
+```
+
+For XSLT only, `document` and `source_schema` are optional. Omit both to run an
+initial-template stylesheet. Python and pipeline recipes require both. There is
+no XSLT target=source fallback: an omitted `target_schema` means no target
+validation. Python and pipeline previews default an omitted target to the source
+schema; XSLT does not.
+
+`source_schema` validates the captured source before the stylesheet runs. An
+invalid source is an `invalid_source` fault and the transform does not run. An
+invalid target is a successful request with `valid=false`; the candidate and
+target report remain available for inspection. A target-schema request requires
+a document element. A bare atomic value produces a text-only document, so
+target binding returns `xslt_validation_error` with code `result_shape`.
+Arrays, maps, and function items also fail the shape check. An atomic value
+inside a document element validates normally. A non-XML serialization method
+reports `well_formed=null`. If an input exists, the structural diff artifact
+reports `available: false`; without an input, `structural_diff` is null.
+Only a malformed XML candidate reports `well_formed=false`.
+
+The reply retains exact artifacts:
+
+- `candidate` is an `ArtifactRef` for the principal result bytes.
+- `report` holds the source and target validation reports as JSON.
+- `diff` is a byte diff when a document was supplied.
+- `structural_diff` is an element-level comparison when both sides are XML.
+- `xslt.secondary` lists each secondary URI with its own artifact and
+  serialization, sorted by URI.
+- `xslt.serialization` holds the principal serialization.
+- `xslt.principal_uri`, `initial_template`, `initial_mode`, and `messages`
+  describe the invocation. Transformation warnings are not exposed by the XSLT
+  preview reply.
+
+`XsltTransformSpec.resources` is the declared closure for includes, imports,
+package modules, and runtime document reads. The worker resolves only declared
+capture entries and denies every other read, including remote resources. There
+is no host or network fallback. Declaring an include is part of preparing the
+request.
+
+The worker validates the captured source and target, then returns native
+serialized results with bounded reports and sidecars. The output budget applies
+to encoded principal and secondary bytes. Validation report issue lists can be
+shortened to fit the reply; `suppressed_count` and `diagnostics_complete` mark
+that truncation, while structural changes can be marked `truncated`. A reply
+that cannot fit its sidecar budget faults with `ipc_limit` rather than being
+silently dropped. Messages are redacted and bounded before they cross the worker
+boundary.
+
+If artifact packaging fails after a successful worker reply, the coordinator
+performs a rollback: it deletes the candidate, report, diff, structural diff,
+and secondary artifacts it created for that request. It retains artifacts
+without revalidating the result. The rollback does not delete artifacts from
+earlier requests or any source input. Retained artifacts from a successful call
+remain until `pyxsd_delete_artifact` removes them.
+
+The audit event records `cache=bypass` and an audit-facing `cache_key` derived
+from the request, limits, and workspace. **No result cache is implemented**:
+the key identifies the operation for audit and invalidation analysis, not a
+reusable transformation result. Repeating a request runs the worker again.
+
+`pyxsd_capabilities` lists the `xslt-1.0`, `xslt-2.0`, and `xslt-3.0` profiles
+with `execution_role: "clean"` and `python_extensions: false`.
+
+The worker is a clean subprocess boundary, not a security sandbox. XSLT is
+executable code, and the process runs with the launching user's privileges.
+Use resource limits, declared inputs, and the process boundary according to the
+trust you place in the stylesheet and its data.
+
+### Python and pipeline previews
+
+Python transforms use this form:
 
 ```json
 {
@@ -625,18 +789,18 @@ directory. Source is capped at 64 KiB and recipes at 32 steps when resource
 limits are enabled, or lower operator limits.
 
 The call returns a preview record immediately. It contains the workspace and
-generation, input/schema/code digests, candidate/report/diff/structural-diff output
-references, checkpoint references, validity flags, and warnings. The candidate,
-report, byte diff and structural diff are retained artifacts; inspect the exact
-candidate bytes with `pyxsd_read_artifact`.
+generation, input/schema/code digests, candidate/report/diff/structural-diff
+output references, checkpoint references, validity flags, and warnings. The
+candidate, report, byte diff and structural diff are retained artifacts; inspect
+the exact candidate bytes with `pyxsd_read_artifact`.
 
-Execution terminates before candidate capture. Separate clean workers validate the
-retained bytes and checkpoints; executed code's validity claims do not determine
-the verdict. Invalid and malformed candidates remain inspectable. Serialization
-may change prefixes, layout, mixed-content presentation and comments; review the
-byte diff, not only structural changes. Original input bytes are kept solely in
-private temporary capture space through validation and structural comparison, and
-are discarded afterward.
+Execution terminates before candidate capture. Separate clean workers validate
+the retained bytes and checkpoints; executed code's validity claims do not
+determine the verdict. Invalid and malformed candidates remain inspectable.
+Serialization may change prefixes, layout, mixed-content presentation and
+comments; review the byte diff, not only structural changes. Original input
+bytes are kept solely in private temporary capture space through validation and
+structural comparison, and are discarded afterward.
 
 There is no commit or publication tool. If a candidate should become part of a
 project, read its bytes and write the file with the client's file tools. The

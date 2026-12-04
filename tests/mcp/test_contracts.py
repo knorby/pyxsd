@@ -134,7 +134,15 @@ def test_each_budget_is_a_strict_positive_integer(field, bad):
 def test_configuration_and_wire_models_reject_unknown_or_coerced_fields(tmp_path):
     from pydantic import ValidationError
     from pyxsd.mcp.config import Limits, Settings
-    from pyxsd.mcp.contracts import CompileOptions, FileRef, Page, SchemaRef, ToolEnvelope
+    from pyxsd.mcp.contracts import (
+        CompileOptions,
+        FileRef,
+        Page,
+        SchemaRef,
+        SchematronValidateDocumentsRequest,
+        SchematronValidateRequest,
+        ToolEnvelope,
+    )
 
     settings = Settings(state_dir=tmp_path)
     assert settings.execution_backend == "disabled"
@@ -159,9 +167,141 @@ def test_configuration_and_wire_models_reject_unknown_or_coerced_fields(tmp_path
         (CompileOptions, {"facets": "off"}),
         (Page, {"limit": 0}),
         (Settings, {"state_dir": tmp_path, "execution_backend": "unsafe"}),
+        (
+            SchematronValidateRequest,
+            {
+                "workspace_id": "workspace",
+                "schema": {"path": "rules.sch"},
+                "document": {"path": "document.xml"},
+                "schema_ref": {"source": {"path": "rules.sch"}},
+            },
+        ),
+        (
+            SchematronValidateDocumentsRequest,
+            {
+                "workspace_id": "workspace",
+                "schema": {"path": "rules.sch"},
+                "documents": ({"path": "document.xml"},),
+                "unknown": True,
+            },
+        ),
     ]:
         with pytest.raises(ValidationError):
             cls.model_validate(values)
+
+
+def test_schematron_requests_use_shared_strict_wire_rules():
+    from pydantic import ValidationError
+    from pyxsd.mcp.contracts import SchematronValidateRequest
+
+    payload = {
+        "workspace_id": "workspace",
+        "schema": {"path": "rules.sch"},
+        "document": {"path": "document.xml"},
+        "parameters": {"text": "value", "count": 2, "ratio": 0.5, "flag": True},
+    }
+    request = SchematronValidateRequest.model_validate(payload)
+    assert request.parameters == payload["parameters"]
+    assert type(request.parameters["count"]) is int
+    with pytest.raises(ValidationError, match="finite_number"):
+        SchematronValidateRequest.model_validate({**payload, "parameters": {"count": float("nan")}})
+
+
+@pytest.mark.parametrize(
+    "source,invocation",
+    [
+        ({}, {"initial_template": "start"}),
+        ({"document": {"path": "input.xml"}}, {}),
+    ],
+)
+def test_xslt_preview_allows_missing_source_schema_and_preserves_source_absence(source, invocation):
+    from pyxsd.mcp.contracts import FileRef
+    from pyxsd.mcp.previews import PreviewTransformRequest
+
+    request = PreviewTransformRequest.model_validate_json(
+        json.dumps(
+            {
+                "workspace_id": "workspace",
+                "transform": {
+                    "kind": "xslt",
+                    "stylesheet": {"path": "main.xsl"},
+                    **invocation,
+                },
+                **source,
+            }
+        )
+    )
+    assert request.source_schema is None
+    assert request.document == (FileRef(path="input.xml") if source else None)
+    assert request.transform.initial_template == invocation.get("initial_template")
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [{"kind": "python", "source": "pass"}, {"kind": "pipeline", "steps": [{"name": "step"}]}],
+)
+@pytest.mark.parametrize("field", ["document", "source_schema"])
+@pytest.mark.parametrize("null", [False, True])
+def test_trusted_preview_still_requires_both_source_inputs(transform, field, null):
+    from pydantic import ValidationError
+    from pyxsd.mcp.previews import PreviewTransformRequest
+
+    payload = {
+        "workspace_id": "workspace",
+        "transform": transform,
+        "document": {"path": "input.xml"},
+        "source_schema": {"source": {"path": "source.xsd"}},
+    }
+    del payload[field]
+    if null:
+        payload[field] = None
+    with pytest.raises(ValidationError):
+        PreviewTransformRequest.model_validate_json(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    "transform,default_target",
+    [
+        ({"kind": "python", "source": "pass"}, "source.xsd"),
+        ({"kind": "pipeline", "steps": [{"name": "step"}]}, "source.xsd"),
+        ({"kind": "xslt", "stylesheet": {"path": "main.xsl"}}, None),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_preview_effective_target_schema_depends_on_transform_kind(
+    transform, default_target, explicit
+):
+    from pyxsd.mcp.contracts import FileRef, SchemaRef
+    from pyxsd.mcp.previews import PreviewTransformRequest
+
+    target = SchemaRef(source=FileRef(path="target.rng"), format="relax-ng")
+    source = SchemaRef(source=FileRef(path="source.xsd"))
+    payload = {
+        "workspace_id": "workspace",
+        "transform": transform,
+        "document": {"path": "input.xml"},
+        "source_schema": source.model_dump(mode="json"),
+    }
+    if explicit:
+        payload["target_schema"] = target.model_dump(mode="json")
+    request = PreviewTransformRequest.model_validate_json(json.dumps(payload))
+    assert request.target_schema == (target if explicit else None)
+    assert request.effective_target_schema == (
+        target if explicit else source if default_target else None
+    )
+
+
+def test_xslt_transform_is_frozen_and_excluded_from_the_trusted_wire_contract():
+    from pydantic import ValidationError
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.execution import ExecutionRequest
+    from pyxsd.mcp.transforms import normalize_transform
+
+    spec = normalize_transform({"kind": "xslt", "stylesheet": {"path": "main.xsl"}}, Limits())
+    with pytest.raises(ValidationError, match="frozen_instance"):
+        spec.indent = True
+    transform = ExecutionRequest.model_json_schema()["properties"]["transform"]
+    assert set(transform["discriminator"]["mapping"]) == {"python", "pipeline"}
 
 
 @pytest.mark.parametrize(

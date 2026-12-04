@@ -35,14 +35,15 @@ stream. An instance may be any of those raw forms, an XDM document or subtree,
 or a captured common `Document`. A `str` is a path, never inline XML, so pass
 `b"<order/>"` or a stream for an in-memory document.
 
+[example: sch-quick-start]: #
 ```python
 from pyxsd.schematron import compile as compile_schematron
 
 SCHEMA = b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron">
   <pattern id="order">
     <rule context="/order">
-      <assert id="positive-total" test="total > 0">Total must be positive.</assert>
-      <report id="large" test="total > 100">Large order: <value-of select="total"/>.</report>
+      <assert id="positive-total" test="@total > 0">Total must be positive.</assert>
+      <report id="large" test="@total > 100">Large order: <value-of select="@total"/>.</report>
     </rule>
   </pattern>
 </schema>"""
@@ -67,8 +68,28 @@ identifiers, the matched context node, `subjects`, structured message parts,
 diagnostics, properties, flags, language, role, link metadata, and the owning
 document URI.
 
-(schematron-2025-support-matrix)=
+(schematron-workflow-files)=
+## CLI and MCP workflows
 
+For the command and tool examples, save these files together:
+{download}`rules.sch <../tests/schematron/fixtures/docs/rules.sch>`,
+{download}`readiness.sch <../tests/schematron/fixtures/docs/readiness.sch>`,
+{download}`ready.xml <../tests/schematron/fixtures/docs/ready.xml>`, and
+{download}`empty.xml <../tests/schematron/fixtures/docs/empty.xml>`.
+
+- The dedicated {ref}`pyxsd schematron command <schematron-command>` pairs a
+  local schema with one document. It accepts named phases and `#ANY`, literal
+  string parameters, and SVRL or native JSON output. Both valid (`0`) and
+  invalid (`1`) verdicts write a report; usage errors (`2`) and operational
+  faults (`3`) do not.
+- The dedicated MCP tools, `pyxsd_schematron_validate` and
+  `pyxsd_schematron_validate_documents`, accept declared resources, phases and
+  JSON parameters for one document or an ordered batch. See
+  {ref}`mcp-schematron` for requests, projections, and fault and retention
+  behavior. Schematron does not extend `SchemaRef.format` or
+  `pyxsd_validate_document`.
+
+(schematron-2025-support-matrix)=
 ## 2025 support matrix
 
 Each row is executed by `tests/schematron/test_2025_features.py` and recorded
@@ -137,6 +158,7 @@ the table below is evidence, not a roadmap.
 
 ## A 2025 schema, phase, group, parameter, and visit-each example
 
+[example: sch-dynamic-phase]: #
 ```python
 from pyxsd.schematron import compile as compile_schematron
 
@@ -205,6 +227,7 @@ a capture, with a replaced root, or with an edited bound tree raises
 `XdmInputError` before validation. `xml_policy` and `xml_limits` configure raw
 instance parsing only; passing them with already-parsed input is rejected.
 
+[example: sch-captured-document]: #
 ```python
 from io import StringIO
 
@@ -222,7 +245,7 @@ XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 SCHEMA = b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron">
   <pattern id="order">
     <rule context="/order">
-      <assert id="positive-total" test="total > 0">Total must be positive.</assert>
+      <assert id="positive-total" test="@total > 0">Total must be positive.</assert>
     </rule>
   </pattern>
 </schema>"""
@@ -635,6 +658,9 @@ closure is a compile error.
 
 Compilation and validation have separate immutable budget types:
 
+These constructor signatures summarize the available limits; they are not
+invocations:
+
 ```text
 SchematronCompileLimits(
     max_resources=None,
@@ -682,9 +708,11 @@ validation.
   implemented behavior. The pinned SchXslt corpus is a separate 2016-compatible
   regression corpus, not an official 2025 conformance suite, and passing it
   establishes no ISO certification.
-- **No embedded, CLI, or MCP claim.** Embedded Schematron in XSD `appinfo` or
-  RELAX NG annotations, CLI commands, and MCP tools are outside this
-  standalone API.
+- **No embedded claim.** Embedded Schematron in XSD `appinfo` or RELAX NG
+  annotations is outside this standalone API. The dedicated `pyxsd schematron`
+  command and the `pyxsd_schematron_validate` /
+  `pyxsd_schematron_validate_documents` MCP tools call this processor; see
+  {doc}`cli` and {doc}`mcp` for their entry points.
 - **No large real-world schema result.** No production rule set of the size of
   EN 16931 (XRechnung) or a large vocabulary's Schematron has been run through
   the processor. The support matrix, the pinned SchXslt cases, and the unit

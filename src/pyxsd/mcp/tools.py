@@ -7,10 +7,11 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Annotated, Literal, cast
 
 from mcp import types
-from pydantic import ConfigDict, Field, JsonValue
+from pydantic import ConfigDict, Field, JsonValue, SkipValidation, ValidationError
 from pyxsd.data_conversion.contracts import _FIDELITY_NAMES, _FORMAT_NAMES
 
 from .. import __version__
+from .config import Limits, Settings
 from .contracts import (
     ArtifactRef,
     BatchValidationItem,
@@ -31,6 +32,8 @@ from .contracts import (
     QueryDocumentRequest,
     ReadArtifactRequest,
     SchemaRef,
+    SchematronValidateDocumentsRequest,
+    SchematronValidateRequest,
     ToolEnvelope,
     ValidateDocumentRequest,
     ValidateDocumentsRequest,
@@ -39,9 +42,11 @@ from .errors import ToolError
 from .output_store import OutputRef
 from .previews import PreviewTransformRequest
 from .responses import render_result
+from .safe_io import validate_paths
+from .schematron import run_schematron_validation, run_schematron_validation_documents
 from .services.models import InspectModelRequest, ValidateDataRequest
 from .services.records import ExportRecordsRequest, PreviewRecordsRequest
-from .transforms import TransformSpec
+from .transforms import TransformSpec, normalize_transform
 from .worker_protocol import FieldSourceSpec
 
 if TYPE_CHECKING:
@@ -50,6 +55,11 @@ if TYPE_CHECKING:
     from .server import Services
 
 _PAGE = Page()
+
+_SCHEMATRON_TOOLS = (
+    "pyxsd_schematron_validate",
+    "pyxsd_schematron_validate_documents",
+)
 
 
 def _conversion_tools() -> dict[str, JsonValue]:
@@ -64,7 +74,7 @@ def _conversion_tools() -> dict[str, JsonValue]:
     }
 
 
-def _schema_languages() -> dict[str, JsonValue]:
+def _schema_languages(*, schematron: bool = False) -> dict[str, JsonValue]:
     """Advertise implemented per-language contracts with explicit scopes.
 
     ``library`` describes the public Python schema library; ``mcp`` describes
@@ -72,8 +82,13 @@ def _schema_languages() -> dict[str, JsonValue]:
     instances and pattern capture exist in the library, while MCP validation
     parses lexical trees only.  Python datatype factories are a library
     capability and are never accepted through MCP wire options.
+
+    Schematron is emitted only when ``schematron`` is true, meaning the
+    exploration group registered its two dedicated tools.  The entry names
+    those tools explicitly and marks ``SchemaRef`` and the generic
+    ``validate_document``/``validate_documents`` tools as not accepting it.
     """
-    return {
+    languages: dict[str, JsonValue] = {
         "xsd": {
             "syntax": {"xml": True, "compact": False, "dtd": False},
             "library": {
@@ -131,6 +146,25 @@ def _schema_languages() -> dict[str, JsonValue]:
             },
         },
     }
+    if schematron:
+        languages["schematron"] = {
+            "syntax": {"xml": True},
+            "library": {"native": True, "svrl": True, "native_json": True},
+            "mcp": {
+                "tools": list(_SCHEMATRON_TOOLS),
+                "batch": True,
+                "projections": ["native-json", "svrl"],
+                "schema_ref": False,
+                "validate_document": False,
+                "validate_documents": False,
+            },
+        }
+    return languages
+
+
+def _schematron_registered(settings: Settings) -> bool:
+    """Whether the exploration group registers both dedicated Schematron tools."""
+    return "exploration" in settings.enabled_groups
 
 
 def capability_data(services: "Services") -> dict[str, JsonValue]:
@@ -156,7 +190,13 @@ def capability_data(services: "Services") -> dict[str, JsonValue]:
                 "available": services.arrow_available,
             },
         },
-        "schema_languages": _schema_languages(),
+        "schema_languages": _schema_languages(schematron=_schematron_registered(settings)),
+        "xslt": {
+            "experimental": True,
+            "profiles": ["xslt-1.0", "xslt-2.0", "xslt-3.0"],
+            "execution_role": "clean",
+            "python_extensions": False,
+        },
     }
 
 
@@ -393,6 +433,149 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
             request = ValidateDocumentsRequest(workspace_id=workspace_id, documents=documents)
             return await _invoke(services, lambda: services.exploration.validate_documents(request))
 
+        async def schematron_validate(
+            workspace_id: str,
+            schema: FileRef,
+            document: FileRef,
+            resources: Annotated[
+                tuple[FileRef, ...],
+                Field(
+                    description=(
+                        "Declared includes, imports, and subordinate documents. "
+                        "Undeclared resources are refused; network access is denied."
+                    )
+                ),
+            ] = (),
+            phase: Annotated[
+                str | None,
+                Field(description="Declared phase, or a dynamic #ANY/#ALL/#DEFAULT selector."),
+            ] = None,
+            parameters: Annotated[
+                dict[str, JsonValue],
+                Field(
+                    description=(
+                        "External schema sch:param values: strings, numbers, booleans, "
+                        "or arrays; objects and null are rejected."
+                    )
+                ),
+            ]
+            | None = None,
+            projection: Literal["native-json", "svrl"] = "native-json",
+        ) -> types.CallToolResult:
+            """Validate one XML document against an ISO Schematron schema.
+
+            Compiles and validates once in a clean worker and projects only the
+            native report. A completed document always retains an SVRL artifact;
+            projection native-json also returns the deterministic native JSON
+            report inline or as a retained artifact. A well-formed document
+            with failed assertions is a successful call with outcome.valid false;
+            compile, evaluation, policy, resource-limit, and output failures are
+            typed faults with no validation artifact.
+            """
+
+            async def operation() -> ToolEnvelope:
+                validate_paths(
+                    [schema.path, document.path, *(ref.path for ref in resources)],
+                    services.settings.limits,
+                )
+                try:
+                    request = SchematronValidateRequest(
+                        workspace_id=workspace_id,
+                        schema=schema,
+                        document=document,
+                        resources=resources,
+                        phase=phase,
+                        parameters={} if parameters is None else parameters,
+                        projection=projection,
+                    )
+                except ValidationError as exc:
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    raise ToolError(
+                        "invalid_argument", issue["msg"] or "Invalid Schematron request"
+                    ) from exc
+                return await run_schematron_validation(services.exploration, request)
+
+            return await _invoke(services, operation)
+
+        async def schematron_validate_documents(
+            workspace_id: str,
+            schema: FileRef,
+            documents: Annotated[
+                tuple[FileRef, ...],
+                Field(
+                    description=(
+                        "Independent documents validated against the shared schema; "
+                        "results keep request order and per-item faults."
+                    )
+                ),
+            ],
+            resources: Annotated[
+                tuple[FileRef, ...],
+                Field(
+                    description=(
+                        "Declared includes, imports, and subordinate documents shared by "
+                        "every item. Undeclared resources are refused; network access is denied."
+                    )
+                ),
+            ] = (),
+            phase: Annotated[
+                str | None,
+                Field(description="Declared phase, or a dynamic #ANY/#ALL/#DEFAULT selector."),
+            ] = None,
+            parameters: Annotated[
+                dict[str, JsonValue],
+                Field(
+                    description=(
+                        "External schema sch:param values: strings, numbers, booleans, "
+                        "or arrays; objects and null are rejected."
+                    )
+                ),
+            ]
+            | None = None,
+            projection: Literal["native-json", "svrl"] = "native-json",
+        ) -> types.CallToolResult:
+            """Validate many XML documents against one ISO Schematron schema.
+
+            Every document is an independent clean-worker validation. Results
+            keep request order: a completed item carries its native outcome and
+            exact SVRL/report artifacts, while an item's compile, evaluation,
+            resource, policy, or limit failure returns a typed fault without
+            changing any other item's verdict. Empty, duplicate, malformed, and
+            path-admission failures remain request-wide faults.
+            """
+
+            async def operation() -> ToolEnvelope:
+                validate_paths(
+                    [
+                        schema.path,
+                        *(ref.path for ref in documents),
+                        *(ref.path for ref in resources),
+                    ],
+                    services.settings.limits,
+                )
+                try:
+                    request = SchematronValidateDocumentsRequest(
+                        workspace_id=workspace_id,
+                        schema=schema,
+                        documents=documents,
+                        resources=resources,
+                        phase=phase,
+                        parameters={} if parameters is None else parameters,
+                        projection=projection,
+                    )
+                except ValidationError as exc:
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    raise ToolError(
+                        "invalid_argument", issue["msg"] or "Invalid Schematron request"
+                    ) from exc
+                return await run_schematron_validation_documents(services.exploration, request)
+
+            return await _invoke(services, operation)
+
         async def query_document(
             workspace_id: str,
             document: FileRef,
@@ -445,6 +628,13 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
         _register(server, "pyxsd_find_schema_components", find_schema_components, read_only=True)
         _register(server, "pyxsd_validate_document", validate_document, read_only=True)
         _register(server, "pyxsd_validate_documents", validate_documents, read_only=True)
+        _register(server, "pyxsd_schematron_validate", schematron_validate, read_only=True)
+        _register(
+            server,
+            "pyxsd_schematron_validate_documents",
+            schematron_validate_documents,
+            read_only=True,
+        )
         _register(server, "pyxsd_query_document", query_document, read_only=True)
         _register(server, "pyxsd_explain_issue", explain_issue, read_only=True)
 
@@ -603,26 +793,37 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
 
         async def preview_transform(
             workspace_id: str,
-            document: FileRef,
-            source_schema: SchemaRef,
-            transform: TransformSpec,
+            transform: SkipValidation[TransformSpec],
+            document: FileRef | None = None,
+            source_schema: SchemaRef | None = None,
             target_schema: SchemaRef | None = None,
         ) -> types.CallToolResult:
-            """Preview a document transformed under a source schema (optionally retargeted).
+            """Preview a transform with optional target validation.
 
-            Runs a named pipeline of transforms and returns the projected
-            result, including the steps that were applied.
+            Python and pipeline recipes require a document and a source schema.
+            XSLT runs in a clean worker and can invoke a template without a document.
             """
-            request = PreviewTransformRequest(
-                workspace_id=workspace_id,
-                document=document,
-                source_schema=source_schema,
-                target_schema=target_schema,
-                transform=transform,
-            )
 
             async def operation() -> ToolEnvelope:
+                # Keep the advertised schema, but validate decoded recipes here
+                # so wire arrays use JSON rules and faults reach the envelope.
+                spec = normalize_transform(transform, Limits())
+                try:
+                    request = PreviewTransformRequest(
+                        workspace_id=workspace_id,
+                        document=document,
+                        source_schema=source_schema,
+                        target_schema=target_schema,
+                        transform=spec,
+                    )
+                except ValidationError as exc:
+                    issue = exc.errors(
+                        include_input=False, include_context=False, include_url=False
+                    )[0]
+                    raise ToolError("invalid_argument", issue["msg"]) from exc
                 record = await services.previews.preview(workspace_id, request)
+                if isinstance(record, ToolEnvelope):
+                    return record
                 return ToolEnvelope(data=record.model_dump(mode="json"))
 
             return await _invoke(services, operation)

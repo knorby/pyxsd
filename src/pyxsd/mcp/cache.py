@@ -11,9 +11,10 @@ import json
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 from pyxsd import Schema
@@ -27,6 +28,9 @@ from .config import Limits, relaxng_limits_for_mcp
 from .contracts import CompileOptions, SchemaRef
 from .errors import ToolError
 from .safe_io import validate_paths
+
+if TYPE_CHECKING:
+    from .worker_protocol import XsltPreviewOperation
 
 CompiledSchema = Schema | RelaxNGSchema
 
@@ -177,6 +181,66 @@ def _key(request: CompileRequest, limits: Limits) -> str:
         ).hexdigest(),
     }
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def xslt_capability_profile() -> dict[str, JsonValue]:
+    """Return the clean worker's actual, non-extensible XSLT engine identity."""
+    from pyxsd.xslt import XsltProcessor
+
+    processor = XsltProcessor()
+    return {
+        "language": processor.language,
+        "xpath": processor.xpath,
+        "schema_aware": processor.schema_aware,
+        "xsd_version": processor.xsd_version,
+        "validation": processor.validation,
+        "validation_type": processor.validation_type,
+        "default_collation": processor.default_collation,
+        "static_options": dict(processor.static_options),
+    }
+
+
+def xslt_preview_cache_key(
+    operation: "XsltPreviewOperation",
+    limits: Limits,
+    *,
+    workspace_id: str,
+    profile: Mapping[str, JsonValue] | None = None,
+) -> str:
+    """Identify one clean XSLT execution from every input a cache would need.
+
+    No preview result or compiled stylesheet is currently cached: the key is
+    audit-facing identity, so a later cache cannot reuse an entry whose
+    workspace, transform kind, retained bytes, schema, parameters, invocation
+    options, engine profile or limits differ. Capture paths are logical and the
+    host capture root is never part of the identity.
+    """
+    data: dict[str, JsonValue] = {
+        "workspace": workspace_id,
+        "operation": operation.kind,
+        "role": operation.role,
+        "transform": operation.transform.model_dump(mode="json"),
+        "capture": [
+            {"path": item.path, "digest": item.digest, "size": item.size}
+            for item in sorted(operation.capture.files, key=lambda item: item.path)
+        ],
+        "document": None
+        if operation.document is None
+        else operation.document.model_dump(mode="json"),
+        "source_schema": None
+        if operation.source_schema is None
+        else operation.source_schema.model_dump(mode="json"),
+        "target_schema": None
+        if operation.target_schema is None
+        else operation.target_schema.model_dump(mode="json"),
+        "profile": dict(xslt_capability_profile() if profile is None else profile),
+        "limits": hashlib.sha256(
+            json.dumps(limits.model_dump(mode="json"), sort_keys=True).encode()
+        ).hexdigest(),
+    }
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
 
 
 class SchemaCache:

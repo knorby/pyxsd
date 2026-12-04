@@ -134,8 +134,9 @@ def _document_from_xdm(
     target_schema: Schema | RelaxNGSchema | None,
     *,
     result_kind: str = "principal",
+    capture: bool = True,
 ) -> Document:
-    """Bind an XDM document to the selected target with a fresh XDM view."""
+    """Bind an XDM document, with optional XDM capture for schema-bound targets."""
     root_element = tree.root_element
     if root_element is None:
         raise ResultShapeError(
@@ -150,7 +151,7 @@ def _document_from_xdm(
             root, ValidationReport(diagnostics_complete=True)
         )
     element = element_from_xdm(root_element, target_schema.namespace_context)
-    return target_schema.parse(element, capture_xdm=True)
+    return target_schema._bind_result_tree(element, capture=capture)
 
 
 def _ancillary_message(result: TransformationResult) -> str:

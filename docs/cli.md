@@ -52,10 +52,10 @@ pyxsd [options]
   `schemaLocation`/`noNamespaceSchemaLocation` hint, so `-s/--inputXsd` is
   required; omitting it is a usage error.
 
-Schematron has no CLI language. A Schematron schema passed to the default
-`xsd` language is compiled as XSD and fails with XSD structure errors. Compile
-and validate Schematron schemas from Python with `pyxsd.schematron.compile`;
-see {doc}`schematron`.
+XSLT and Schematron are not `--schema-language` values. XSLT has a dedicated
+`pyxsd xslt` command, and Schematron has a dedicated `pyxsd schematron` command
+documented in {doc}`schematron`. A Schematron schema passed to the default `xsd`
+language is compiled as XSD and fails with XSD structure errors.
 
 `--schema-syntax` is the RELAX NG root-frontend selector. `auto` (the
 default) selects compact only for a root path ending in `.rnc`,
@@ -94,6 +94,132 @@ pyxsd -i instance.xml -s schema.rng --schema-language relax-ng -t 'PrintData()'
 XSD-only. With `--schema-language relax-ng`, the default values (`--mode strict`,
 `--namespaces strict`, and `--xsd-version 1.1`) are accepted and ignored; any
 other value, and any use of `-c`, is a usage error.
+
+## XSLT command
+
+The XSLT processor has its own command. Its syntax is:
+
+```text
+pyxsd xslt [options] STYLESHEET [INPUT]
+```
+
+`STYLESHEET` is required. An omitted source means the source is absent, which
+is valid for a stylesheet that invokes an initial template. `-` reads XML from
+stdin; any other INPUT is a source path. `--initial-mode` and `--source-schema`
+require INPUT.
+
+With the {ref}`XSLT workflow files <xslt-workflow-files>`, run these commands
+individually. The first writes `<summary>2</summary>` to stdout and `full` to
+`results/detail.txt`. The remaining commands demonstrate exits `1`, `2`, and
+`3`: an invalid target, a missing stylesheet argument, and an unknown initial
+template. They write no result bytes.
+
+[example: xslt-cli-results]: #
+```bash
+pyxsd xslt report.xsl orders.xml --param ex:mode=full --result-dir results
+pyxsd xslt report.xsl orders.xml --target-schema orders.xsd --result-dir rejected
+pyxsd xslt
+pyxsd xslt report.xsl --initial-template missing
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-o PATH` | Write the principal result to PATH instead of stdout. |
+| `--result-dir DIR` | Write secondary results beneath DIR. Without it, they stay in memory and their URIs are printed to stderr. |
+| `--overwrite` | Replace an existing output destination. |
+| `--output-uri URI` | Absolute base URI for principal and secondary result identities. |
+| `--base-uri URI` | Base URI for the source document. |
+| `--param NAME=VALUE` | Repeatable runtime stylesheet parameter. The value is a string, not an XPath expression. |
+| `--static-param NAME=VALUE` | Repeatable static stylesheet parameter. The value is a string. |
+| `--initial-template NAME` | Invoke a named template. Mutually exclusive with `--initial-mode`. |
+| `--initial-mode NAME` | Apply templates in a mode; requires INPUT. |
+| `--source-schema PATH` | Validate INPUT before execution; requires INPUT. |
+| `--source-schema-format FORMAT` | Source schema language: `xsd` (default) or `relax-ng`. |
+| `--target-schema PATH` | Validate the principal result before publishing output. |
+| `--target-schema-format FORMAT` | Target schema language: `xsd` (default) or `relax-ng`. |
+| `--method METHOD` | Principal method: `xml`, `xhtml`, `html`, `text`, `json`, or `adaptive`. |
+| `--encoding NAME` | Principal output encoding. |
+| `--indent yes\|no` | Indent serialized markup. |
+| `--omit-xml-declaration yes\|no` | Omit the XML declaration from serialized markup. |
+| `--allow-network` | Permit bounded HTTPS retrieval; the default is local-only. |
+| `--wall-time SECONDS` | Bound the whole command with an interval timer on the main thread. |
+| `--max-frames N` | Maximum live execution frames. |
+| `--max-steps N` | Maximum scheduler dispatches; it does not interrupt one dispatch. |
+| `--max-documents N` | Maximum runtime documents. |
+| `--max-output-nodes N` | Maximum result nodes. |
+| `--max-output-bytes N` | Maximum encoded bytes across delivery and writes. |
+| `--max-resource-bytes N` | Maximum runtime input bytes and bytes per stylesheet module. |
+| `--max-annotations N` | Maximum runtime type annotations. |
+
+The numeric limits are the `ExecutionLimits` fields. A CLI limit must be a
+positive integer; `None` is a library-only setting that disables a limit.
+
+Parameter names may use a Clark name (`{uri}local`), an EQName
+(`Q{uri}local`), or a lexical QName whose prefix the principal stylesheet binds.
+The value remains a string. A duplicate name within one channel, or the same
+expanded name across `--param` and `--static-param`, exits `2`.
+
+`--source-schema` validates the exact admitted source tree; invalid source
+prevents execution and exits `1`. `--target-schema` validates the principal
+document after transformation and before output; invalid target writes no CLI
+output and exits `1`. A bare atomic sequence with no document element
+normalizes to a text-only document, so target binding fails with `result_shape`
+and exits `3`. Arrays, maps, and function items also fail the document-shape
+check. An atomic value inside a result element validates normally (`0` or `1`).
+A schema that fails to compile exits `3`.
+
+The command uses native output and resource policies. `--allow-network` selects
+bounded HTTPS; `--result-dir` governs secondary destinations; and
+`--max-resource-bytes` bounds runtime input and stylesheet-module bytes. The
+command completes serialization and byte-budget checks for every requested
+destination before publishing any file. With `--result-dir`, it rejects
+traversal, symlinks, non-regular files, destination collisions, and existing
+files unless `--overwrite` is set. Without `--result-dir`, it writes no secondary
+file.
+
+Exit statuses for `pyxsd xslt`:
+
+- `0` — the command completed, including help output.
+- `1` — a completed source or target validation verdict is invalid.
+- `2` — argument or usage error.
+- `3` — stylesheet or schema compilation, transformation, serialization,
+  resource/policy, or I/O failure.
+
+See {doc}`xslt` for the processor contract, results, resources, and limits.
+
+(schematron-command)=
+## Schematron command
+
+`pyxsd schematron --schema RULES INSTANCE` validates a local XML file with a
+standalone Schematron schema. `--phase` accepts an authored name or a selector
+such as `#ANY` (quote it in a shell); omitting the option uses the default
+phase behavior. Repeat `--param NAME=VALUE` to supply declared schema
+parameters as literal strings. `--report svrl` is the default;
+`--report json` writes native JSON. Use `-o PATH` to write the report to a
+file instead of stdout. The command reads local includes and subordinate
+resources through the native policies and denies network access.
+
+Download the {ref}`Schematron workflow files <schematron-workflow-files>`
+and run these commands individually. They return `0`, `1`, `2`, and `3`,
+in order. The first writes `report.svrl`; the second writes a native JSON
+report with the failed `ready` assertion.
+
+[example: sch-cli-verdicts]: #
+```bash
+pyxsd schematron --schema rules.sch ready.xml --phase '#ANY' --param mode=checked -o report.svrl
+pyxsd schematron --schema rules.sch empty.xml --phase checked --param mode=checked --report json
+pyxsd schematron ready.xml
+pyxsd schematron --schema rules.sch ready.xml --phase missing
+```
+
+| Status | Meaning |
+| --- | --- |
+| `0` | Valid instance; writes the report (or prints help when requested). |
+| `1` | Invalid instance; still writes the report. |
+| `2` | Usage error; writes a diagnostic to stderr. |
+| `3` | Compile, evaluation, policy, resource limit, serialization, or I/O failure; writes a diagnostic to stderr without a verdict or report. |
+
+See {doc}`schematron` for phases, reports, and support boundaries.
 
 ## Schema location
 

@@ -5,6 +5,7 @@ and identity bindings; neither is accepted from a tool argument or worker reply.
 """
 
 import json
+import warnings
 from typing import Annotated, Literal, NoReturn, TypeVar
 
 from pydantic import Field, JsonValue, TypeAdapter, model_validator
@@ -19,6 +20,7 @@ from .contracts import (
     WireModel,
 )
 from .errors import ToolError
+from .transforms import XsltTransformSpec
 
 T = TypeVar("T", bound=WireModel)
 
@@ -47,6 +49,94 @@ class Operation(WireModel):
     request_id: Nonempty
     role: Literal["clean", "execution"] = "clean"
     capture: CaptureMessage
+
+
+class XsltPreviewOperation(Operation):
+    kind: Literal["xslt-preview"] = "xslt-preview"
+    role: Literal["clean"] = "clean"
+    document: FileRef | None = None
+    source_schema: SchemaRef | None = None
+    target_schema: SchemaRef | None = None
+    transform: XsltTransformSpec
+
+
+with warnings.catch_warnings():
+    # The wire field is deliberately named ``schema``; BaseModel still exposes
+    # its deprecated method of that name on the class only.
+    warnings.filterwarnings(
+        "ignore",
+        message='Field name "schema" in .* shadows an attribute in parent .*',
+        category=UserWarning,
+    )
+
+    class SchematronValidateOperation(Operation):
+        """One captured Schematron validation executed by a clean worker."""
+
+        kind: Literal["schematron-validate"] = "schematron-validate"
+        role: Literal["clean"] = "clean"
+        schema: FileRef  # type: ignore[assignment]
+        document: FileRef
+        resources: tuple[FileRef, ...] = ()
+        phase: str | None = None
+        parameters: dict[str, JsonValue] = Field(default_factory=dict)
+        projection: Literal["native-json", "svrl"] = "native-json"
+
+
+class XsltSerialization(WireModel):
+    method: str
+    encoding: str
+    indent: bool
+    omit_xml_declaration: bool
+    byte_order_mark: bool
+
+
+class XsltSerializedResult(WireModel):
+    text: str
+    data: str  # Base64 of the native serializer's exact encoded bytes.
+    serialization: XsltSerialization
+
+
+class XsltPreviewMessage(WireModel):
+    text: str
+    terminate: bool
+
+
+class XsltPreviewResult(WireModel):
+    principal: XsltSerializedResult
+    secondary: dict[str, XsltSerializedResult]
+    messages: list[XsltPreviewMessage]
+    valid: bool | None
+    well_formed: bool | None
+    report: dict[str, JsonValue]
+    structural_diff: dict[str, JsonValue] | None
+
+
+def reply_frame_budget(limits: Limits, request: WireModel) -> int | None:
+    """Size the IPC envelope separately from the native output budget."""
+    output = limits.output_bytes
+    if output is not None and isinstance(request, SchematronValidateOperation):
+        # Two report bodies cross as base64 (at most 4 bytes per 3 native
+        # octets, each bounded by output_bytes) plus the bounded outcome
+        # preview, which may escape to six JSON bytes per source byte.
+        assert limits.result_bytes is not None
+        return 4 * output + 6 * limits.result_bytes + 4096
+    if output is None or not isinstance(request, XsltPreviewOperation):
+        return output
+    # Base64 needs at most 4 bytes per octet across separately padded results.
+    # Allow up to 6 JSON bytes per native octet for the ordinary display-text
+    # expansion and one full escaped message. The four JSON sidecars (messages,
+    # source report, target report and structural diff) are each capped to
+    # result_bytes and can escape to at most six bytes per source byte. Entry
+    # metadata is bounded by page_items, path_bytes and fixed serialization
+    # fields. This remains a finite transport budget derived from configured
+    # limits, not an aggregate quota that grows with the request.
+    assert limits.message_bytes is not None
+    assert limits.result_bytes is not None
+    assert limits.page_items is not None
+    assert limits.path_bytes is not None
+    sidecars = 24 * limits.result_bytes
+    entries = limits.page_items * (6 * limits.path_bytes + 512)
+    return 10 * output + 6 * limits.message_bytes + sidecars + entries + 4096
 
 
 class ParseOperation(Operation):
@@ -245,7 +335,9 @@ CleanOperation = Annotated[
     | ComparisonOperation
     | ExportDataOperation
     | ImportDataOperation
-    | DocumentJsonSchemaOperation,
+    | DocumentJsonSchemaOperation
+    | XsltPreviewOperation
+    | SchematronValidateOperation,
     Field(discriminator="kind"),
 ]
 _OPERATION: TypeAdapter[
@@ -263,6 +355,8 @@ _OPERATION: TypeAdapter[
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
+    | XsltPreviewOperation
+    | SchematronValidateOperation
 ] = TypeAdapter(CleanOperation)
 
 
@@ -376,6 +470,8 @@ def decode_operation(
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
+    | XsltPreviewOperation
+    | SchematronValidateOperation
 ):
     """Decode the closed operation union selected by the coordinator's worker role."""
     _decode_object(frame, max_bytes=max_bytes, expected={"role": role})

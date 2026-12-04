@@ -1630,7 +1630,22 @@ class SchemaBase:
         ``xsi:type`` values are recorded on the validation report and
         the declared type is kept. Returns ``None`` when no type can
         be resolved.
+
+        An element reference with no recorded target declaration has no
+        declaration for an ``xsi:type`` override to refine: the override
+        cannot make the occurrence valid, so it is not dispatched. The
+        caller reports the unknown type and drops the occurrence. A
+        reference whose target exists but whose declared type does not
+        resolve still reaches the dispatch: ``is_valid_xsi_type``
+        deliberately accepts a ``None`` declared type, and the override
+        supplies the type the declaration could not.
         """
+        if (
+            descriptor is not None
+            and getattr(descriptor, "isElementRef", False)
+            and descriptor._referredElement() is None
+        ):
+            return None
         subElCls = descriptor.getType() if descriptor is not None else None
         xsiTypeName = xsi.xsi_type_name(subElement)
         if xsiTypeName is None:
@@ -1778,7 +1793,19 @@ class SchemaBase:
                 instance._children_.append(subInstance)
                 if descriptorBound:
                     bound = getattr(type(instance), accessor, None)
-                    if aggregate:
+                    if storage.getType() is None:
+                        # The declaration has no type of its own: the
+                        # occurrence was validated through the
+                        # ``xsi:type``-selected class, and there is no
+                        # declared type for ``bind`` to check the value
+                        # against. Store it in the descriptor's slot
+                        # directly, preserving the aggregate slot.
+                        key = storage._storageKey()
+                        if aggregate:
+                            instance.__dict__.setdefault(key, []).append(subInstance)
+                        else:
+                            instance.__dict__[key] = subInstance
+                    elif aggregate:
                         # Several particles use this declaration: every
                         # occurrence aggregates through the leader's slot.
                         storage.bind(instance, subInstance, append=True)

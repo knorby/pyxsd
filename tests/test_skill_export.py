@@ -9,7 +9,7 @@ import pytest
 
 from pyxsd.skills import SkillInfo, export_skill, list_skills
 
-EXPECTED = {"pyxsd-cli", "pyxsd-development", "pyxsd-mcp", "pyxsd-xml-doctor"}
+EXPECTED = {"pyxsd-cli", "pyxsd-development", "pyxsd-mcp", "pyxsd-xml-doctor", "pyxsd-xslt"}
 
 
 @pytest.mark.parametrize("declared", ["different-name", ""])
@@ -250,6 +250,8 @@ def test_npx_repository_root_discovers_all_packaged_skills():
     for document in (Path("SKILLS.md"), Path("docs/skills.md")):
         text = document.read_text(encoding="utf-8")
         assert command in text
+        assert "all five skills" in text
+        assert "pyxsd-xslt" in text
         assert "/tree/develop/src/pyxsd/skills/" not in text
     for name in EXPECTED:
         assert (Path("src/pyxsd/skills") / name / "SKILL.md").is_file()

@@ -126,6 +126,8 @@ class ResultEntry:
     ``character_maps`` holds the resolved ``(character, replacement)`` pairs for
     the effective output, so an explicit ``serialize()`` or ``write()``
     reproduces the transformation's own serialization.
+    ``effective_serialization`` records the parameters used for the delivered
+    string, including defaults and invocation overrides, when available.
     """
 
     raw: XdmSequence
@@ -136,6 +138,7 @@ class ResultEntry:
     character_maps: tuple[tuple[str, str], ...] = ()
     legacy: bool = False
     messages: tuple[Message, ...] = ()
+    effective_serialization: SerializationParameters | None = None
 
     def __post_init__(self) -> None:
         raw = tuple(self.raw)
@@ -389,6 +392,12 @@ class TransformationResult:
         :raises TypeError: The schema is neither a compiled XSD or RELAX NG
             schema nor ``None``.
         """
+        return self._to_document(schema, uri=uri, capture=True)
+
+    def _to_document(
+        self, schema: Schema | RelaxNGSchema | None, *, uri: str | None, capture: bool
+    ) -> Document:
+        """Bind a result, optionally omitting the schema-bound XDM view for verdicts."""
         from pyxsd.relaxng import RelaxNGSchema
         from pyxsd.schema import Schema
         from pyxsd.xslt.adapter import _document_from_xdm, _document_tree
@@ -398,7 +407,7 @@ class TransformationResult:
             raise TypeError("schema must be a compiled pyxsd Schema, RelaxNGSchema, or None")
         result_kind = "principal" if uri is None else "secondary"
         tree = _document_tree(entry, result_kind=result_kind)
-        document = _document_from_xdm(tree, schema, result_kind=result_kind)
+        document = _document_from_xdm(tree, schema, result_kind=result_kind, capture=capture)
         if not document.is_valid:
             raise ValidationError(
                 "the transformation result is not valid against the target schema: "
@@ -499,8 +508,15 @@ class TransformationResult:
         if policy is not None:
             policy.authorize(entry.output_uri, principal=uri is None)
         resolved = serialization_parameters(entry, parameters)
+        resolved = _with_default_method(resolved, entry, parameters)
         try:
-            Serializer.write(entry.raw, resolved, destination, _budget=self._budget)
+            Serializer.write(
+                entry.raw,
+                resolved,
+                destination,
+                _budget=self._budget,
+                _result_tree=entry.tree is not None,
+            )
         except OSError as error:
             if is_budget_alarm(error):
                 raise

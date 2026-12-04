@@ -285,6 +285,40 @@ their supported XPath subsets during validation. These are not sandboxes:
 - To contain untrusted queries or schemas, run them behind a process boundary
   with an external timeout, or validate/limit the inputs before querying.
 
+## XSLT processing
+
+An XSLT stylesheet is executable code. It runs in-process with the caller's
+privileges, and a resource policy is not a sandbox. The default module loader
+reads local files and refuses remote references; `remote_resource_policy`
+separately authorizes stylesheet-driven remote runtime reads with its own origins,
+redirects, timeouts, and byte budgets. `collection_resolver` supplies
+`fn:collection` values, and `output_policy` authorizes absolute output URIs
+before content is constructed and again on an explicit write. Parser profiles
+and limits for stylesheet modules are separate from runtime resource budgets,
+and `resource_policy` cannot be combined with `xml_policy` or `xml_limits`.
+
+`ExecutionLimits` bounds frames, scheduler dispatches, documents, output nodes
+and bytes, resource bytes, and runtime annotations for the transformation and
+nested calls. `max_steps` cannot interrupt work inside one XPath dispatch, and
+`max_frames` is interpreter-dependent. A budget denial is not catchable by the
+stylesheet.
+
+The `pyxsd xslt` command is local-only by default. `--allow-network` opts into
+bounded HTTPS retrieval for stylesheet resources and runtime reads. Output is
+limited to the explicit principal path and, when requested, destinations
+beneath `--result-dir`; the command rejects traversal, symlinks, non-regular
+files, collisions, and existing files without `--overwrite`. These checks
+protect output publication, not the process from a hostile stylesheet.
+
+The MCP XSLT path runs in a clean worker, but that worker is not a security
+sandbox. `XsltTransformSpec.resources` is the declared closure: reads outside
+the captured stylesheet and resource files are denied, remote reads are denied,
+and there is no host or network fallback. The output budget bounds candidate and
+secondary bytes, report issue lists can be shortened with
+`diagnostics_complete` and `suppressed_count` markers, and oversized sidecars
+fault instead of spilling silently. Python extension instructions are not
+accepted through MCP.
+
 ## MCP servers
 
 The packaged MCP server is local, offline, and does not use

@@ -112,10 +112,11 @@ class Serializer:
         destination: Any,
         *,
         _budget: ExecutionBudget | None = None,
+        _result_tree: bool = False,
     ) -> None:
         """Encode and write one serialized sequence to a binary destination."""
         resolved = cls._parameters(parameters)
-        value = cls.serialize(sequence, resolved)
+        value = cls.serialize(sequence, resolved, result_tree=_result_tree)
         chunks: Iterable[bytes]
         if _budget is None or _budget.limits.max_output_bytes is None:
             chunks = (cls.encode(value, resolved),)

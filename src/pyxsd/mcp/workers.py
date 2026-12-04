@@ -39,11 +39,14 @@ from .worker_protocol import (
     ParseOperation,
     QueryOperation,
     RecordsOperation,
+    SchematronValidateOperation,
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
+    XsltPreviewOperation,
     decode_frame,
     encode_frame,
+    reply_frame_budget,
 )
 
 WORKER_BOOTSTRAP = (
@@ -167,15 +170,16 @@ class _Worker:
             await self.process.stdin.send(frame)
         except (anyio.BrokenResourceError, anyio.ClosedResourceError, OSError) as exc:
             raise ToolError("worker_died", "Clean worker is unavailable", retryable=True) from exc
+        reply_bytes = reply_frame_budget(self.limits, message)
         data = await _receive_frame(
             self.process.stdout,
-            self.limits.output_bytes,
+            reply_bytes,
             self.limits.io_chunk_bytes or 65536,
         )
         return decode_frame(
             data,
             WorkerReply,
-            max_bytes=self.limits.output_bytes,
+            max_bytes=reply_bytes,
             expected={"request_id": request_id, "role": role},
         )
 
@@ -298,6 +302,8 @@ class WorkerPool:
                     ExportDataOperation,
                     ImportDataOperation,
                     DocumentJsonSchemaOperation,
+                    XsltPreviewOperation,
+                    SchematronValidateOperation,
                 ),
             )
             or operation.role != "clean"

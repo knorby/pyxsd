@@ -1,5 +1,6 @@
 """Preview boundary contracts: serialization, hostile workers, safe IPC."""
 
+import base64
 import hashlib
 import json
 import pickle
@@ -13,6 +14,8 @@ pytest.importorskip("defusedxml")
 
 import anyio
 from tests.mcp.test_previews import harness, preview
+from tests.mcp.test_server import connected, create_workspace, structured
+from tests.mcp.test_xslt_transforms import XSD, invoke, sheet
 
 from pyxsd.mcp.contracts import FileRef, InlineFile, SchemaRef
 from pyxsd.mcp.errors import ToolError
@@ -163,3 +166,101 @@ def test_ipc_decode_refuses_executable_deserialization(tmp_path):
             expected={"request_id": "execution", "role": "execution"},
         )
     assert protocol is not None
+
+
+@pytest.mark.parametrize(
+    "output,body,method",
+    [
+        ("", "<xsl:sequence select=\"map {'private': 17}\"/>", "xml"),
+        (
+            "",
+            "<xsl:variable name='node'><root>17</root></xsl:variable><xsl:sequence select='[$node/*]'/>",
+            "json",
+        ),
+        ("", "<xsl:sequence select='function($value) {$value}'/>", "xml"),
+        ("", "<xsl:text>no document element</xsl:text>", "text"),
+        (
+            '<xsl:output method="adaptive"/>',
+            "<xsl:attribute name='value'>17</xsl:attribute>",
+            "adaptive",
+        ),
+    ],
+)
+def test_xslt_target_shape_fault_does_not_publish_artifacts(tmp_path, output, body, method):
+    async def scenario():
+        async with connected(tmp_path, enabled_groups={"workspaces", "execution"}) as (
+            client,
+            services,
+        ):
+            workspace = await create_workspace(client)
+            files = {
+                "main.xsl": sheet(
+                    f'{output}<xsl:template name="start">'
+                    '<xsl:result-document href="part.txt" method="text">private</xsl:result-document>'
+                    f"{body}</xsl:template>"
+                ),
+                "schema.xsd": XSD,
+            }
+            put = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [{"path": k, "text": v} for k, v in files.items()],
+                },
+            )
+            assert not put.is_error
+            err, data = await invoke(
+                client,
+                workspace,
+                recipe={
+                    "initial_template": "start",
+                    "method": method,
+                    "output_uri": "https://results.invalid/main",
+                },
+                target_schema={"source": {"path": "schema.xsd"}},
+            )
+            assert err, data
+            assert data["fault"]["code"] == "xslt_validation_error"
+            assert data["fault"]["details"] == {"phase": "validation", "code": "result_shape"}
+            assert "private" not in str(data)
+            assert await services.outputs.list() == ([], None)
+
+    anyio.run(scenario)
+
+
+def test_xslt_large_candidate_uses_the_artifact_range_tool(tmp_path):
+    from pyxsd.mcp.config import Limits
+
+    async def scenario():
+        async with connected(
+            tmp_path, enabled_groups={"workspaces", "execution"}, limits=Limits(enforced=True)
+        ) as (client, services):
+            workspace = await create_workspace(client)
+            expected = b"a" * 30_000
+            style = sheet(f'<xsl:template name="start">{expected.decode()}</xsl:template>')
+            put = await client.call_tool(
+                "pyxsd_put_files",
+                {"workspace_id": workspace, "files": [{"path": "main.xsl", "text": style}]},
+            )
+            assert not put.is_error
+            err, result = await invoke(
+                client, workspace, recipe={"initial_template": "start", "method": "text"}
+            )
+            assert not err, result
+            candidate = result["candidate"]
+            assert candidate["size"] == len(expected)
+            assert candidate["digest"] == hashlib.sha256(expected).hexdigest()
+            restored = bytearray()
+            for offset in range(0, len(expected), 4096):
+                read = await client.call_tool(
+                    "pyxsd_read_artifact",
+                    {"artifact_id": candidate["id"], "offset": offset, "length": 4096},
+                )
+                assert not read.is_error
+                restored.extend(base64.b64decode(structured(read)["data"]["data"]))
+            assert restored == expected
+            entries, cursor = await services.outputs.list()
+            assert cursor is None
+            assert {entry.kind for entry in entries} == {"preview-report", "preview-candidate"}
+
+    anyio.run(scenario)

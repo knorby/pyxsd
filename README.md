@@ -8,12 +8,14 @@
 [![Docs](https://img.shields.io/badge/docs-pyxsd.knorby.com-blue)](https://pyxsd.knorby.com/)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-pyxsd compiles XML Schema (XSD) into Python classes, then validates and binds
-XML documents into typed object trees. It combines structured validation
-reports, XPath and ElementTree queries, user-defined transforms, and XML
-serialization, with optional Pydantic and Arrow/Parquet integrations. Use it
-when you need schema-driven validation and XML processing, not just an XML
-parser: compile a schema once, then inspect, transform, or export many documents.
+pyxsd compiles XML Schema (XSD) into Python classes, validates and binds XML
+documents into typed object trees, and runs schema-aware XSLT without leaving
+Python. It combines XSLT 1.0/2.0/3.0 processing, structured validation reports,
+XPath and ElementTree queries, user-defined transforms, and XML serialization,
+with optional Pydantic and Arrow/Parquet integrations. XSD types,
+`xsl:import-schema`, and source/target validation connect transformation to the
+same schema model used for binding. Compile a schema or stylesheet once, then
+inspect, transform, or export many documents.
 
 ## Install
 
@@ -26,7 +28,8 @@ pip install pyxsd
 For the MCP server, `pip install 'pyxsd[mcp]'` provides the `pyxsd-mcp`
 command, or configure your client to launch the server with `uvx`. Install
 `pyxsd[mcp-all]` instead when the server should also project records through
-Arrow; transformation execution remains disabled by default.
+Arrow; trusted-local Python transformation execution remains disabled by
+default. Clean XSLT previews still run.
 
 ```json
 {
@@ -47,7 +50,8 @@ npx skills add knorby/pyxsd
 
 See [MCP setup](https://pyxsd.knorby.com/mcp.html) for storage and trust
 options and [agent skills](https://pyxsd.knorby.com/skills.html) for other
-clients. MCP transformation execution is disabled by default.
+clients. MCP Python transformation execution is disabled by default; clean
+XSLT previews still run.
 
 ## Quickstart
 
@@ -94,7 +98,14 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
   XML or compact-syntax grammars and reuse the validation and export workflows.
 - [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
-  standalone ISO/IEC 19757-3:2025 schemas and read native reports, SVRL, or JSON.
+  standalone ISO/IEC 19757-3:2025 schemas with `pyxsd.schematron` or
+  `pyxsd schematron`, or validate captured inputs with
+  `pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents`.
+  Completed validations produce native reports, SVRL, or JSON.
+- [Run schema-aware XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
+  1.0/2.0/3.0 stylesheets, use XSD types and `xsl:import-schema`, validate
+  XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or
+  `pyxsd_preview_transform` with `kind: xslt` in clean MCP workers.
 - [Query and edit documents](https://pyxsd.knorby.com/quickstart.html#query-the-document):
   use XPath or ElementTree paths, export dictionaries/JSON, and revalidate edits.
 - [Convert JSON data](https://pyxsd.knorby.com/data-conversion.html): import and
@@ -107,8 +118,9 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Connect Pydantic and Arrow](https://pyxsd.knorby.com/integrations.html):
   generate access models or schema-derived tables and Parquet with optional extras.
 - [Use MCP tools](https://pyxsd.knorby.com/mcp.html): explore schemas and inspect
-  XML diagnostics through a local stdio server. Transform execution is disabled
-  by default; trusted-local previews require explicit opt-in.
+  XML diagnostics through a local stdio server. Trusted-local Python transform
+  execution is disabled by default; clean XSLT previews still run, and
+  trusted-local previews require explicit opt-in.
 
 For runnable applications, browse the [examples](examples/README.md): GPX
 statistics, document and diagram rendering, healthcare conversion and diagnosis,
@@ -116,8 +128,13 @@ and analytical workflows. Each family documents its inputs and setup.
 
 ## Scope and limits
 
-pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0, and
-standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings.
+pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0,
+standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings, and
+Python-native XSLT 1.0/2.0/3.0 with schema-aware XSLT 2.0 and 3.0 profiles.
+The XSLT capability matrix identifies the measured profiles and selected-case
+results; streaming is outside the declared profiles. Schematron support is
+standalone and evidence-backed for the documented XSLT query-binding profiles;
+it does not claim ISO certification or add a format to generic MCP validation.
 Namespace-aware binding is the default (`ParseModes.NAMESPACED` and CLI
 `--namespaces strict`). Pass `ParseModes.STRICT`, `ParseModes.LAX`, or
 `--namespaces legacy` explicitly when a document needs the historical

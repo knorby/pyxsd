@@ -226,6 +226,92 @@ def test_artifact_range_length_reports_clamping(tmp_path):
     anyio.run(scenario)
 
 
+def test_output_store_artifact_byte_limit_can_be_overridden_for_derived_results(tmp_path):
+    from pyxsd.mcp.config import Limits
+
+    async def scenario():
+        async with connected(tmp_path, limits=Limits(enforced=True, output_bytes=8)) as (
+            _client,
+            services,
+        ):
+            with pytest.raises(ToolError, match="quota_exceeded"):
+                await services.outputs.put_bytes(
+                    b"0123456789", name="large.bin", media_type="text/plain", kind="result"
+                )
+            with pytest.raises(ToolError, match="quota_exceeded"):
+                await services.outputs.put_bytes(
+                    b"0123",
+                    name="large.bin",
+                    media_type="text/plain",
+                    kind="result",
+                    limit=3,
+                )
+            retained = await services.outputs.put_bytes(
+                b"0123456789",
+                name="derived.bin",
+                media_type="text/plain",
+                kind="result",
+                limit=10,
+            )
+            assert retained.size == 10
+            unlimited = await services.outputs.put_bytes(
+                b"", name="empty.bin", media_type="text/plain", kind="result"
+            )
+            assert unlimited.size == 0
+
+    anyio.run(scenario)
+
+
+def test_xslt_secondary_artifacts_are_counted_and_path_safe(tmp_path):
+    from tests.mcp.test_xslt_transforms import invoke, sheet
+
+    from pyxsd.mcp.config import Limits
+
+    host = tmp_path / "host" / "escaped.txt"
+
+    async def scenario():
+        async with connected(
+            tmp_path,
+            enabled_groups={"workspaces", "execution"},
+            limits=Limits(enforced=True, output_bytes=1024, result_bytes=24 * 2**10, page_items=10),
+        ) as (client, services):
+            workspace = await create_workspace(client)
+            style = sheet(
+                '<xsl:template name="start">'
+                f'<xsl:result-document href="file://{host}" method="text">host</xsl:result-document>'
+                '<xsl:result-document href="https://results.invalid/a.xml"><a/></xsl:result-document>'
+                '<xsl:result-document href="https://results.invalid/b.txt" method="text">beta</xsl:result-document>'
+                "<out/>"
+                "</xsl:template>"
+            )
+            put = await client.call_tool(
+                "pyxsd_put_files",
+                {"workspace_id": workspace, "files": [{"path": "main.xsl", "text": style}]},
+            )
+            assert not put.is_error
+            err, data = await invoke(client, workspace, recipe={"initial_template": "start"})
+            assert not err, data
+            assert len(data["xslt"]["secondary"]) == 3
+            entries, cursor = await services.outputs.list()
+            assert cursor is None
+            assert len(entries) == 5
+            assert sorted(entry.kind for entry in entries) == [
+                "preview-candidate",
+                "preview-report",
+                "preview-secondary",
+                "preview-secondary",
+                "preview-secondary",
+            ]
+            artifact_root = services.outputs.storage.artifacts.resolve()
+            for entry in entries:
+                assert entry.path.resolve().is_relative_to(artifact_root)
+                assert entry.size <= 24 * 2**10
+                assert host.name not in entry.path.parts
+            assert not host.exists()
+
+    anyio.run(scenario)
+
+
 def test_spilled_list_keeps_cursor_in_envelope_page(tmp_path):
     from pyxsd.mcp.config import Limits
 

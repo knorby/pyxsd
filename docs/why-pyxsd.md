@@ -112,6 +112,16 @@ emission, while the optional local MCP server adds schema exploration,
 source-linked diagnostics, queries, and exports for agent clients. See
 {doc}`cli` and {doc}`mcp`.
 
+For standalone ISO/IEC 19757-3:2025 Schematron, see {doc}`schematron`.
+Use `pyxsd.schematron`, the dedicated `pyxsd schematron` command, or the
+`pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents` tools.
+The {doc}`XSLT processor <xslt>` brings schema-aware XSLT 2.0 and 3.0 into the
+same Python-native workflow: XSD types and `xsl:import-schema` participate in
+compilation and XPath evaluation, while validated source and result trees can
+feed Python bindings directly. This combines a capability often associated
+with Saxon with pyxsd's runtime-generated Python classes. Use `pyxsd.xslt`, the
+`pyxsd xslt` command, or `pyxsd_preview_transform` with `kind: xslt` in MCP.
+
 ## Choose for your workflow
 
 Choose pyxsd when you want the XSD to drive a Python object model and the

@@ -729,6 +729,23 @@ class Schema:
             capture_xdm=capture_xdm,
         )
 
+    def _bind_result_tree(self, element: ET.Element, *, capture: bool = True) -> "Document":
+        """Bind one library-built result tree without a policy re-read.
+
+        XSLT result binding materializes *element* from an already admitted
+        XDM tree. Re-reading it through a trusted resource policy would parse
+        bytes that policy never admitted, so this path binds the tree directly
+        instead. The XDM capture is grounded from that same bound tree, never
+        from a serialization of it. External pre-parsed elements still take
+        :meth:`parse`, which keeps rejecting them when a policy owns parsing.
+        """
+        return self._bind_tree(
+            element,
+            element,
+            source_id=source_identifier(element),
+            structural_capture=capture,
+        )
+
     def from_data(
         self,
         data: JsonValue,
@@ -1002,6 +1019,7 @@ class Schema:
         source_id: str | None,
         declarations: DocumentDeclarations | None = None,
         xdm_source: Any = None,
+        structural_capture: bool = False,
     ) -> "Document":
         """Bind an already verified tree; public policy inputs cannot use this path.
 
@@ -1009,6 +1027,9 @@ class Schema:
         ``None`` for lexical-only ENTITY/ENTITIES validation); it is
         installed around ``bind_instance`` only, never left behind.
         ``xdm_source`` enables this parse's coherent XDM capture.
+        ``structural_capture`` builds that capture from the bound tree
+        directly, for a result tree whose source bytes are not the thing
+        being validated and must not be serialized.
         """
 
         instance_report = new_validation_report(self.resource_policy)
@@ -1049,7 +1070,11 @@ class Schema:
         # the binding run; generated classes keep their ``cls.schema``
         # stamp, whose report is the frozen compilation report.
         capture_context: Any = nullcontext()
-        if xdm_source is not None:
+        if structural_capture:
+            from pyxsd.xdm.annotations import capturing_occurrences
+
+            capture_context = capturing_occurrences()
+        elif xdm_source is not None:
             from pyxsd.xdm.annotations import capturing_occurrences
 
             capture_context = capturing_occurrences(source_digest=xdm_source.digest)
@@ -1093,10 +1118,16 @@ class Schema:
         merged.extend(instance_report)
         xdm_capture = None
         if capture is not None:
-            from pyxsd.xdm.document import capture_document
-
             capture.finish(merged)
-            xdm_capture = capture_document(xdm_source, root, annotations=capture)
+            if structural_capture:
+                from pyxsd.xdm.document import _capture_element
+
+                xdm_capture = _capture_element(tree, root, self.namespace_context)
+                capture.apply(xdm_capture.xdm)
+            else:
+                from pyxsd.xdm.document import capture_document
+
+                xdm_capture = capture_document(xdm_source, root, annotations=capture)
         return Document(
             schema=self,
             root=root,

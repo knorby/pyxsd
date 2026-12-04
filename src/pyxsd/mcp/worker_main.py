@@ -6,17 +6,23 @@ import json
 import re
 import sys
 from collections import Counter
-from contextlib import ExitStack
-from typing import BinaryIO, Literal, NoReturn, cast
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from typing import BinaryIO, Literal, NoReturn, Protocol, cast
+from urllib.parse import quote, urljoin, urlsplit
+from urllib.request import url2pathname
 from xml.etree import ElementTree as ET
 
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 from elementpath.exceptions import ElementPathError
 
 from pydantic import JsonValue
 from pyxsd import parse as parse_document
 from pyxsd.binding import ParseModes
 from pyxsd.document import Document
-from pyxsd.exceptions import PyXSDError
+from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.introspection import (
     describe_component,
     describe_schema,
@@ -43,10 +49,37 @@ from pyxsd.relaxng.introspection import (
     related_components as relaxng_related_components,
 )
 from pyxsd.relaxng.resources import ResourceDependency
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.resource_refs import classify_resource
 from pyxsd.schema_base import SchemaBase
 from pyxsd.schema_context import last_components, remember_components
+from pyxsd.schematron import (
+    SchematronCompileError,
+    SchematronCompileLimits,
+    SchematronEvaluationError,
+    SchematronLimitError,
+    SchematronOutcome,
+    SchematronReport,
+    SchematronSerializationError,
+    SchematronValidationLimits,
+)
+from pyxsd.schematron import compile as compile_schematron
+from pyxsd.schematron.model import node_location_path
 from pyxsd.source_spans import SourceIndex
+from pyxsd.validation import ValidationReport
+from pyxsd.xdm import XdmArray, XdmFunction, XdmMap, XdmSequence
+from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy, XmlTreeLimitError
+from pyxsd.xslt import ExecutionLimits, ResultEntry, XsltInvocationError, XsltProcessor
+from pyxsd.xslt.errors import (
+    ERROR_NAMESPACE,
+    IMPLEMENTATION_BUDGET_CODE,
+    XsltDynamicError,
+    XsltError,
+)
+from pyxsd.xslt.results import ResultShapeError, TransformationResult
+from pyxsd.xslt.runtime.builder import build_result_tree
+from pyxsd.xslt.serialization import Serializer
 
 from .cache import (
     CompiledSchema,
@@ -56,11 +89,19 @@ from .cache import (
     require_complete_schema,
     require_xsd_schema,
 )
-from .captures import CaptureDependency, InputPolicyError, InputResourcePolicy
+from .captures import CaptureDependency, InputCapture, InputPolicyError, InputResourcePolicy
 from .config import Limits
 from .contracts import BatchValidationItem, SchemaRef, ToolFault
 from .encoding import encode_value
 from .errors import ToolError
+from .redaction import redact_xslt_diagnostic, redact_xslt_json
+from .safe_io import validate_paths
+from .schematron import (
+    SchematronCounts,
+    SchematronFinding,
+    SchematronValidationOutcome,
+)
+from .structural import compare_elements
 from .worker_protocol import (
     BatchParseOperation,
     ComparisonOperation,
@@ -76,12 +117,19 @@ from .worker_protocol import (
     ParseOperation,
     QueryOperation,
     RecordsOperation,
+    SchematronValidateOperation,
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
+    XsltPreviewMessage,
+    XsltPreviewOperation,
+    XsltPreviewResult,
+    XsltSerialization,
+    XsltSerializedResult,
     decode_frame,
     decode_operation,
     encode_frame,
+    reply_frame_budget,
 )
 from .workers import capture_from_wire
 
@@ -93,6 +141,671 @@ _PARSER_POSITION = re.compile(r"line (\d+), column (\d+)")
 _RELAXNG_COMPONENT_KINDS = frozenset(
     {"grammar", "define", "pattern", "name-class", "datatype", "route", "resource"}
 )
+_XSLT_CAPTURE_ORIGIN = "https://capture.invalid/"
+_MALFORMED_CANDIDATE = "Candidate is not well-formed XML"
+
+
+class _XsltMessageLike(Protocol):
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def terminate(self) -> bool: ...
+
+
+def _xslt_uri(path: str) -> str:
+    return _XSLT_CAPTURE_ORIGIN + quote(path)
+
+
+class _XsltResources(InputResourcePolicy):
+    """Resolve virtual URIs exclusively to declared capture entries."""
+
+    def __init__(
+        self, operation: XsltPreviewOperation, capture: InputCapture, limits: Limits
+    ) -> None:
+        super().__init__(capture, limits)
+        declared = (operation.transform.stylesheet, *operation.transform.resources)
+        self._uris = {_xslt_uri(ref.path): ref.path for ref in declared}
+        if not set(self._uris.values()).issubset(item.path for item in capture.files):
+            raise ToolError("not_found", "Declared stylesheet resource not found")
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        uri = urljoin(base or "", source)
+        path = self._uris.get(uri)
+        if path is None:
+            raise ResourcePolicyError("Resource is not declared in the stylesheet capture")
+        data = super().read(path, base=None, purpose="instance" if purpose == "text" else purpose)
+        if purpose != "text":
+            self.parse(data, NamespaceContext())
+        return ResourceData(uri, data.content)
+
+
+class _SchematronResources(InputResourcePolicy):
+    """Admit only the schema, instance, and declared Schematron resources."""
+
+    def __init__(
+        self, operation: SchematronValidateOperation, capture: InputCapture, limits: Limits
+    ) -> None:
+        super().__init__(capture, limits)
+        declared = (
+            operation.schema.path,
+            operation.document.path,
+            *(ref.path for ref in operation.resources),
+        )
+        try:
+            validate_paths(declared, limits)
+        except ToolError as error:
+            raise InputPolicyError(error.fault.code, "Invalid Schematron input paths") from error
+        present = {item.path for item in capture.files}
+        if not set(declared).issubset(present):
+            raise ToolError("not_found", "Declared Schematron input not found")
+        self._declared = frozenset(declared)
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        if source.startswith("file:"):
+            parts = urlsplit(source)
+            if parts.netloc or parts.query or parts.fragment:
+                raise ResourcePolicyError("Schematron file URL is not a capture path")
+            source = url2pathname(parts.path)
+        if classify_resource(source).kind == "remote":
+            raise ResourcePolicyError("Remote Schematron resources are denied")
+        path = self._path(source, base)
+        if path not in self._declared:
+            raise ResourcePolicyError("Resource is not declared in the Schematron capture")
+        return super().read(path, base=None, purpose=purpose)
+
+
+def _schematron_uri(path: str) -> str:
+    return "/workspace/" + path
+
+
+def _schematron_text(text: str, maximum: int | None) -> str:
+    redacted = redact_xslt_diagnostic(text)
+    if maximum is None:
+        return redacted
+    return redacted.encode("utf-8")[:maximum].decode("utf-8", errors="ignore")
+
+
+def _schematron_optional(text: str | None, maximum: int | None) -> str | None:
+    return None if text is None else _schematron_text(text, maximum)
+
+
+def _schematron_finding(outcome: SchematronOutcome, limits: Limits) -> SchematronFinding:
+    """Redact and bound one native outcome preview before it crosses the IPC."""
+    message = outcome.message
+    return SchematronFinding(
+        kind=outcome.kind,
+        test=_schematron_text(outcome.test, limits.message_bytes),
+        message=_schematron_text("" if message is None else message.text, limits.message_bytes),
+        context=_schematron_text(node_location_path(outcome.context), limits.path_bytes) or "/",
+        pattern_id=_schematron_optional(outcome.pattern_id, limits.message_bytes),
+        rule_id=_schematron_optional(outcome.rule_id, limits.message_bytes),
+        check_id=_schematron_optional(outcome.check_id, limits.message_bytes),
+        document_uri=_schematron_optional(outcome.document_uri, limits.message_bytes),
+        flags=tuple(_schematron_text(flag, limits.message_bytes) for flag in outcome.flags),
+        severity=_schematron_optional(outcome.severity, limits.message_bytes),
+    )
+
+
+def _schematron_findings_budget(limits: Limits) -> int | None:
+    if limits.result_bytes is None:
+        return None
+    # Leave room for the report artifact references and provenance inside one
+    # response, which carries both structured content and a text mirror.
+    return max(0, limits.result_bytes // 4)
+
+
+def _schematron_outcome(report: SchematronReport, limits: Limits) -> SchematronValidationOutcome:
+    findings: list[SchematronFinding] = []
+    truncated = False
+    budget = _schematron_findings_budget(limits)
+    used = 2
+    for outcome in report.outcomes:
+        if limits.page_items is not None and len(findings) >= limits.page_items:
+            truncated = True
+            break
+        finding = _schematron_finding(outcome, limits)
+        size = _json_size(finding.model_dump(mode="json")) + 1
+        if budget is not None and used + size > budget:
+            truncated = True
+            break
+        findings.append(finding)
+        used += size
+    return SchematronValidationOutcome(
+        valid=report.is_valid,
+        phase=report.phase,
+        resolved_phase=report.resolved_phase,
+        counts=SchematronCounts(
+            outcomes=len(report.outcomes),
+            failed_assertions=len(report.failed_assertions),
+            successful_reports=len(report.successful_reports),
+        ),
+        findings=tuple(findings),
+        findings_truncated=truncated,
+    )
+
+
+def _schematron_max_outcomes(limits: Limits) -> int | None:
+    """Derive a conservative retained-outcome count from existing budgets.
+
+    One outcome carries a compiled test, message text, context path, optional
+    document URI, identifiers, and flags.  Four ``message_bytes`` slots plus
+    512 bytes of structural overhead is a conservative per-outcome allowance;
+    the operator's ``collected_issues`` cap remains an independent ceiling.
+    """
+    candidates: list[int] = []
+    if limits.collected_issues is not None:
+        candidates.append(limits.collected_issues)
+    if limits.output_bytes is not None:
+        per_outcome = 512 + 4 * (limits.message_bytes or 0)
+        candidates.append(limits.output_bytes // per_outcome)
+    if not candidates:
+        return None
+    return max(0, min(candidates))
+
+
+def _schematron_validation_limits(limits: Limits) -> SchematronValidationLimits:
+    """Map the operation budgets onto native Schematron work budgets.
+
+    ``max_sequence_items`` uses the configured XML element budget: every
+    native ``visit-each`` or schema-parameter sequence is bounded by the same
+    document-size posture.  ``execution.max_output_bytes`` uses the operation's
+    output byte budget.  MCP has no configured native step/frame/document
+    count, so those execution fields retain their native defaults or ``None``
+    and the operation deadline remains the wall-clock bound.
+    """
+    return SchematronValidationLimits(
+        max_outcomes=_schematron_max_outcomes(limits),
+        max_sequence_items=limits.xml_elements,
+        execution=ExecutionLimits(max_output_bytes=limits.output_bytes),
+    )
+
+
+def _check_schematron_report(name: str, content: bytes, limits: Limits) -> None:
+    maximum = limits.output_bytes
+    if maximum is None:
+        return
+    if len(content) > maximum:
+        raise ToolError(
+            "limit_exceeded",
+            "Schematron report exceeds the output budget",
+            details={
+                "budget": "output_bytes",
+                "configured": maximum,
+                "observed": len(content),
+                "projection": name,
+            },
+        )
+
+
+def _raise_schematron_fault(error: BaseException, phase: str) -> NoReturn:
+    """Map native failure classes to redacted operational faults, never verdicts."""
+    cause = error
+    nested = getattr(cause, "cause", None)
+    while isinstance(nested, BaseException):
+        cause = nested
+        nested = getattr(cause, "cause", None)
+    if isinstance(cause, InputPolicyError):
+        if cause.code in ("schema_limit", "xml_limit"):
+            raise ToolError(
+                "limit_exceeded",
+                "Schematron input limit exceeded",
+                details={"code": cause.code},
+            ) from error
+        if cause.code == "source_changed":
+            raise ToolError(
+                "source_changed", "Schematron input changed during capture", retryable=True
+            ) from error
+        if cause.code == "path_collision":
+            raise ToolError(
+                "path_collision", "Schematron input paths collide", details={"code": cause.code}
+            ) from error
+        if cause.code in ("invalid_path", "unsafe_path"):
+            raise ToolError("invalid_argument", "Schematron input path is not admitted") from error
+        if cause.code == "dangerous_xml":
+            raise ToolError("invalid_xml", "Schematron XML is not admitted") from error
+        if cause.code == "quota_exceeded":
+            raise ToolError("quota_exceeded", "Schematron input byte budget exceeded") from error
+        raise ToolError("resource_denied", "Schematron input policy denied a resource") from error
+    if isinstance(cause, ResourcePolicyError):
+        raise ToolError("resource_denied", "Schematron resource access denied") from error
+    if isinstance(error, SchematronLimitError):
+        raise ToolError(
+            "limit_exceeded",
+            "Schematron work limit exceeded",
+            details={
+                "stage": error.stage,
+                "budget": error.budget,
+                "configured": error.configured,
+                "observed": error.observed,
+            },
+        ) from error
+    if isinstance(error, SchematronCompileError):
+        raise ToolError(
+            "schematron_compile_error",
+            "Schematron schema could not be compiled",
+            details={"stage": "compile"},
+        ) from error
+    if isinstance(error, SchematronEvaluationError):
+        details: dict[str, JsonValue] = {}
+        if error.stage is not None:
+            details["stage"] = error.stage
+        raise ToolError(
+            "schematron_evaluation_error", "Schematron evaluation failed", details=details
+        ) from error
+    if isinstance(error, SchematronSerializationError):
+        raise ToolError(
+            "schematron_output_error",
+            "Schematron report could not be serialized",
+            details={"stage": "output"},
+        ) from error
+    if phase == "compile":
+        raise ToolError(
+            "schematron_compile_error",
+            "Schematron schema could not be compiled",
+            details={"stage": "compile"},
+        ) from error
+    if phase == "output":
+        raise ToolError(
+            "schematron_output_error",
+            "Schematron report could not be serialized",
+            details={"stage": "output"},
+        ) from error
+    raise ToolError(
+        "invalid_xml", "Schematron instance XML could not be read", details={"stage": phase}
+    ) from error
+
+
+def _execute_schematron(
+    operation: SchematronValidateOperation, cache: SchemaCache
+) -> dict[str, JsonValue]:
+    """Compile once, validate once, and project only the native report."""
+    capture = capture_from_wire(operation.capture)
+    phase = "compile"
+    try:
+        resources = _SchematronResources(operation, capture, cache.limits)
+        schema = compile_schematron(
+            _schematron_uri(operation.schema.path),
+            resource_policy=resources,
+            limits=SchematronCompileLimits(max_resources=cache.limits.schema_closure_files),
+        )
+        phase = "validate"
+        report = schema.validate(
+            _schematron_uri(operation.document.path),
+            phase=operation.phase,
+            parameters=dict(operation.parameters),
+            resource_policy=resources,
+            limits=_schematron_validation_limits(cache.limits),
+        )
+        phase = "output"
+        # Native validation has no report-byte budget; retained outcome
+        # count/sequence/execution work is bounded above.  Serialize and check
+        # one projection at a time so a report that already exceeds
+        # output_bytes never triggers native JSON serialization.  A single
+        # oversized native message can still allocate before these checks;
+        # that residual native-contract boundary is documented, not claimed
+        # as absolute pre-allocation safety.
+        svrl = report.to_svrl().encode("utf-8")
+        _check_schematron_report("svrl", svrl, cache.limits)
+        svrl_data = base64.b64encode(svrl).decode("ascii")
+        del svrl
+        native_json_data: str | None = None
+        if operation.projection == "native-json":
+            native_json = report.to_json().encode("utf-8")
+            _check_schematron_report("native-json", native_json, cache.limits)
+            native_json_data = base64.b64encode(native_json).decode("ascii")
+            del native_json
+        return {
+            "outcome": _schematron_outcome(report, cache.limits).model_dump(mode="json"),
+            "svrl": svrl_data,
+            "native_json": native_json_data,
+        }
+    except ToolError:
+        raise
+    except (
+        InputPolicyError,
+        ResourcePolicyError,
+        SchematronLimitError,
+        SchematronCompileError,
+        SchematronEvaluationError,
+        SchematronSerializationError,
+        PyXSDError,
+        ET.ParseError,
+        ValueError,
+        TypeError,
+        LookupError,
+    ) as error:
+        _raise_schematron_fault(error, phase)
+
+
+def _xslt_serialized(entry: ResultEntry) -> XsltSerializedResult:
+    text, params = entry.serialized, entry.effective_serialization
+    assert text is not None and params is not None  # Native stylesheet delivery.
+    return XsltSerializedResult(
+        text=text,
+        data=base64.b64encode(Serializer.encode(text, params)).decode("ascii"),
+        serialization=XsltSerialization(
+            method=params.method,
+            encoding=params.encoding,
+            indent=params.indent,
+            omit_xml_declaration=params.omit_xml_declaration,
+            byte_order_mark=params.byte_order_mark,
+        ),
+    )
+
+
+def _raise_xslt_fault(error: BaseException, phase: str) -> NoReturn:
+    """Keep only safe engine diagnostics; never relay authored values or paths."""
+    cause = error
+    while isinstance(cause, XsltError) and cause.cause is not None:
+        cause = cause.cause
+    if isinstance(cause, InputPolicyError):
+        fault = _operational_fault(cause, "resource_denied", None)
+        raise ToolError(
+            fault.code, "XSLT capture resource rejected", details={"code": cause.code}
+        ) from error
+    if isinstance(cause, ResourcePolicyError):
+        raise ToolError("resource_denied", "XSLT resource access denied") from error
+    if isinstance(error, XsltInvocationError):
+        raise ToolError("invalid_argument", "Invalid XSLT invocation") from error
+    if isinstance(error, XsltError):
+        phase = error.phase or phase
+        code = (error.expanded_code or "").removeprefix(f"{{{ERROR_NAMESPACE}}}")
+        if code == IMPLEMENTATION_BUDGET_CODE:
+            raise ToolError(
+                "limit_exceeded",
+                "XSLT execution limit exceeded",
+                details={"phase": phase, "code": code},
+            ) from error
+        details: dict[str, JsonValue] = {"phase": phase}
+        if re.fullmatch(r"[A-Z]{4}[0-9]{4}", code):
+            details["code"] = code
+        raise ToolError(f"xslt_{phase}_error", "XSLT failed", details=details) from error
+    raise ToolError(f"xslt_{phase}_error", "XSLT failed", details={"phase": phase}) from error
+
+
+def _xslt_source(
+    operation: XsltPreviewOperation, capture: InputCapture, cache: SchemaCache, version: str
+) -> tuple[tuple[XdmDocument, ...], ET.Element | None, dict[str, JsonValue] | None]:
+    if operation.document is None:
+        return (), None, None
+    path = operation.document.path
+    policy = InputResourcePolicy(capture, cache.limits)
+    try:
+        data = policy.read(path, base=None, purpose="instance")
+        root = policy.parse(data, NamespaceContext())
+        uri = _xslt_uri(path)
+        source = XdmDocument.parse(data.content, document_uri=uri, source_name=uri)
+    except (FileNotFoundError, PyXSDError, ET.ParseError) as error:
+        if isinstance(error, InputPolicyError):
+            _raise_xslt_fault(error, "source")
+        raise ToolError("invalid_xml", "XSLT source XML could not be read") from error
+    if operation.source_schema is not None:
+        with _xslt_schema(operation, operation.source_schema, cache, version, "source") as schema:
+            document = _schema_parse(schema, data.source_id)
+        if not document.is_valid:
+            raise ToolError("invalid_source", "XSLT source document failed schema validation")
+        return (source,), root, _xslt_report(document.report, cache.limits)
+    return (source,), root, None
+
+
+@contextmanager
+def _xslt_schema(
+    operation: XsltPreviewOperation,
+    ref: SchemaRef,
+    cache: SchemaCache,
+    version: str,
+    stage: Literal["source", "target"],
+) -> Iterator[CompiledSchema]:
+    """Lease a complete schema and keep authored paths out of operational faults."""
+    with ExitStack() as stack:
+        try:
+            schema = stack.enter_context(cache.acquire(_for_schema(operation, ref, version)))
+            require_complete_schema(schema)
+            yield schema
+        except ToolError as error:
+            raise ToolError(error.fault.code, f"XSLT {stage} schema rejected") from error
+        except ResultShapeError:
+            raise
+        except PyXSDError as error:
+            fault = _operational_fault(error, "invalid_schema", None)
+            raise ToolError(fault.code, f"XSLT {stage} schema rejected") from error
+
+
+def _xslt_report(report: ValidationReport, limits: Limits) -> dict[str, JsonValue]:
+    data = cast(dict[str, JsonValue], redact_xslt_json(cast(JsonValue, report.to_dict())))
+    issues = cast(list[JsonValue], data["issues"])
+    retained = issues[: limits.page_items]
+    data["issues"] = retained
+    dropped = len(issues) - len(retained)
+    data["suppressed_count"] = report.suppressed_count + dropped
+    if dropped and isinstance(data.get("diagnostics_complete"), bool):
+        data["diagnostics_complete"] = False
+    return data
+
+
+def _json_size(value: JsonValue) -> int:
+    return len(
+        json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
+
+
+def _bound_validation_report(report: dict[str, JsonValue], limits: Limits) -> None:
+    """Keep source/target reports inside the bounded IPC sidecar budget."""
+    budget = limits.result_bytes
+    if budget is None or _json_size(report) <= budget:
+        return
+    while True:
+        shrank = False
+        for stage in ("source", "target"):
+            section = report.get(stage)
+            if not isinstance(section, dict):
+                continue
+            issues = section.get("issues")
+            if not isinstance(issues, list) or not issues:
+                continue
+            keep = len(issues) // 2
+            dropped = len(issues) - keep
+            section["suppressed_count"] = cast(int, section.get("suppressed_count", 0)) + dropped
+            section["issues"] = issues[:keep]
+            if isinstance(section.get("diagnostics_complete"), bool):
+                section["diagnostics_complete"] = False
+            shrank = True
+        if not shrank:
+            break
+        if _json_size(report) <= budget:
+            return
+    raise ToolError("ipc_limit", "XSLT validation report exceeds the reply budget")
+
+
+def _bound_structural(
+    structural: dict[str, JsonValue] | None, limits: Limits
+) -> dict[str, JsonValue] | None:
+    """Keep a structural diff inside the bounded IPC sidecar budget."""
+    budget = limits.result_bytes
+    if structural is None or budget is None or _json_size(structural) <= budget:
+        return structural
+    changes = structural.get("changes")
+    while isinstance(changes, list) and changes:
+        keep = len(changes) // 2
+        structural["changes"] = changes[:keep]
+        structural["truncated"] = True
+        if _json_size(structural) <= budget:
+            return structural
+        changes = structural["changes"]
+    raise ToolError("ipc_limit", "XSLT structural diff exceeds the reply budget")
+
+
+def _bound_messages(
+    messages: Iterable[_XsltMessageLike], limits: Limits
+) -> list[XsltPreviewMessage]:
+    """Redact, then bound native messages inside one bounded reply sidecar."""
+    retained: list[XsltPreviewMessage] = []
+    for message in messages:
+        text = redact_xslt_diagnostic(message.text)
+        if limits.message_bytes is not None:
+            text = text.encode("utf-8")[: limits.message_bytes].decode("utf-8", errors="ignore")
+        retained.append(XsltPreviewMessage(text=text, terminate=message.terminate))
+    budget = limits.result_bytes
+    if (
+        budget is not None
+        and _json_size([message.model_dump(mode="json") for message in retained]) > budget
+    ):
+        raise ToolError("ipc_limit", "XSLT messages exceed the reply budget")
+    return retained
+
+
+def _check_xslt_secondaries(entries: Mapping[str, ResultEntry], limits: Limits) -> None:
+    """Apply the existing result-count and path budgets to logical result URIs."""
+    if limits.page_items is not None and len(entries) > limits.page_items:
+        raise ToolError(
+            "limit_exceeded",
+            "XSLT result count exceeds its budget",
+            details={
+                "budget": "page_items",
+                "configured": limits.page_items,
+                "observed": len(entries),
+            },
+        )
+    if limits.path_bytes is not None:
+        for uri in entries:
+            size = len(uri.encode("utf-8"))
+            if size > limits.path_bytes:
+                raise ToolError(
+                    "limit_exceeded",
+                    "XSLT result URI exceeds its budget",
+                    details={
+                        "budget": "path_bytes",
+                        "configured": limits.path_bytes,
+                        "observed": size,
+                    },
+                )
+
+
+def _check_xslt_principal(sequence: XdmSequence) -> None:
+    # Native document delivery can flatten arrays; a raw function item is never XML.
+    if any(isinstance(item, (XdmArray, XdmMap, XdmFunction)) for item in sequence):
+        raise ResultShapeError("Target schema validation requires a document result")
+
+
+def _xslt_target(
+    result: TransformationResult,
+    operation: XsltPreviewOperation,
+    ref: SchemaRef,
+    cache: SchemaCache,
+    version: str,
+) -> tuple[bool, dict[str, JsonValue]]:
+    entry = result.principal_entry
+    try:
+        _ = result.principal_tree
+    except ResultShapeError:
+        # JSON/adaptive stylesheet delivery may omit the document view. Build
+        # it only after serialization so it cannot change the native bytes.
+        try:
+            tree = build_result_tree(entry.raw, output_uri=entry.output_uri)
+        except XsltDynamicError as error:
+            raise ResultShapeError("Target schema validation requires a document result") from error
+        result = replace(result, principal_entry=replace(entry, tree=tree))
+    with _xslt_schema(operation, ref, cache, version, "target") as schema:
+        try:
+            document = result._to_document(schema, uri=None, capture=False)
+        except ValidationError as error:
+            return False, _xslt_report(error.report, cache.limits)
+        return True, _xslt_report(document.report, cache.limits)
+
+
+def _xslt_candidate_xml(
+    principal: XsltSerializedResult,
+) -> tuple[bool | None, ET.Element | None, str | None]:
+    if principal.serialization.method not in {"xml", "xhtml"}:
+        return None, None, "Candidate serialization is not XML"
+    try:
+        # Inspect the serialized markup, which can differ from the raw XDM
+        # tree. A DOCTYPE identifier is inert here: never load external
+        # subsets or expand entities. Only the native output budget applies.
+        root = DefusedET.fromstring(
+            principal.text, forbid_dtd=False, forbid_entities=True, forbid_external=True
+        )
+        return True, root, None
+    except DefusedXmlException:
+        return None, None, "Candidate XML cannot be inspected safely"
+    except ET.ParseError:
+        return False, None, _MALFORMED_CANDIDATE
+
+
+def _execute_xslt(
+    operation: XsltPreviewOperation, cache: SchemaCache, version: str
+) -> dict[str, JsonValue]:
+    capture = capture_from_wire(operation.capture)
+    spec = operation.transform
+    source, source_root, source_report = _xslt_source(operation, capture, cache, version)
+    phase = "static"
+    try:
+        resources = _XsltResources(operation, capture, cache.limits)
+        stylesheet = XsltProcessor(
+            resource_policy=resources, remote_resource_policy=resources
+        ).compile(_xslt_uri(spec.stylesheet.path), static_parameters=spec.static_parameters)
+        phase = "dynamic"
+        overrides = {
+            key.replace("_", "-"): value
+            for key, value in spec.model_dump(
+                include={"method", "encoding", "indent", "omit_xml_declaration"}, exclude_none=True
+            ).items()
+        }
+        result = stylesheet.transform(
+            *source,
+            parameters=spec.parameters,
+            initial_template=spec.initial_template,
+            initial_mode=spec.initial_mode,
+            output_uri=spec.output_uri,
+            principal_serialization=overrides,
+            limits=ExecutionLimits(max_output_bytes=cache.limits.output_bytes),
+            _check_principal=_check_xslt_principal if operation.target_schema is not None else None,
+        )
+        _check_xslt_secondaries(result.secondary, cache.limits)
+        valid, target_report = (
+            (None, None)
+            if operation.target_schema is None
+            else _xslt_target(result, operation, operation.target_schema, cache, version)
+        )
+        principal = _xslt_serialized(result.principal_entry)
+        well_formed, candidate_root, reason = _xslt_candidate_xml(principal)
+        report: dict[str, JsonValue] = {"source": source_report, "target": target_report}
+        if well_formed is False:
+            report["fault"] = ToolFault(
+                code="invalid_xml", message=_MALFORMED_CANDIDATE
+            ).model_dump(mode="json")
+        _bound_validation_report(report, cache.limits)
+        structural: dict[str, JsonValue] | None = None
+        if source_root is not None:
+            structural = (
+                {"available": False, "reason": reason}
+                if candidate_root is None
+                else compare_elements(source_root, candidate_root, limit=cache.limits.page_items)
+            )
+        structural = _bound_structural(structural, cache.limits)
+        return cast(
+            dict[str, JsonValue],
+            XsltPreviewResult(
+                principal=principal,
+                secondary={uri: _xslt_serialized(entry) for uri, entry in result.secondary.items()},
+                messages=_bound_messages(result.messages, cache.limits),
+                valid=valid,
+                well_formed=well_formed,
+                report=report,
+                structural_diff=structural,
+            ).model_dump(mode="json"),
+        )
+    except ResultShapeError as error:
+        raise ToolError(
+            "xslt_validation_error",
+            "Target schema validation requires a document result",
+            details={"phase": "validation", "code": "result_shape"},
+        ) from error
+    except (PyXSDError, ValueError, ET.ParseError, LookupError) as error:
+        _raise_xslt_fault(error, phase)
 
 
 def _read_frame(stream: BinaryIO, max_bytes: int | None) -> bytes:
@@ -894,6 +1607,10 @@ def _execute(
     operation: Operation, cache: SchemaCache, processor_version: str
 ) -> dict[str, JsonValue]:
     operation = _with_request_defaults(operation, cache.limits)
+    if isinstance(operation, SchematronValidateOperation):
+        return _execute_schematron(operation, cache)
+    if isinstance(operation, XsltPreviewOperation):
+        return _execute_xslt(operation, cache, processor_version)
     if isinstance(operation, RecordsOperation):
         from .services.records import execute_records
 
@@ -1155,6 +1872,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         while True:
             operation = None
+            reply_bytes = config.limits.output_bytes
             fatal = False
             try:
                 frame = _read_frame(sys.stdin.buffer, config.limits.request_bytes)
@@ -1163,6 +1881,7 @@ def main(argv: list[str] | None = None) -> int:
                 operation = decode_operation(
                     frame, max_bytes=config.limits.request_bytes, role=arguments.role
                 )
+                reply_bytes = reply_frame_budget(config.limits, operation)
                 result = _execute(operation, cache, config.processor_version)
                 operations += 1
                 _reply(
@@ -1172,7 +1891,7 @@ def main(argv: list[str] | None = None) -> int:
                     status="ok",
                     result=result,
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             except ToolError as exc:
                 operations += 1
@@ -1182,7 +1901,7 @@ def main(argv: list[str] | None = None) -> int:
                     role=arguments.role,
                     fault=exc.fault,
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             except (InputPolicyError, PyXSDError) as exc:
                 operations += 1
@@ -1196,7 +1915,7 @@ def main(argv: list[str] | None = None) -> int:
                     role=arguments.role,
                     fault=_operational_fault(exc, code, config.limits.message_bytes),
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             except Exception:
                 operations += 1
@@ -1211,7 +1930,7 @@ def main(argv: list[str] | None = None) -> int:
                         retryable=True,
                     ),
                     operations=operations,
-                    max_bytes=config.limits.output_bytes,
+                    max_bytes=reply_bytes,
                 )
             if fatal:
                 return 1
