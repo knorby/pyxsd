@@ -45,52 +45,13 @@ report, SVRL, and JSON case, the explicit-error row exercises both
 grammar-valid error forms, and every rejected row names an exact typed compile
 error. The registry is `tests/schematron/dispositions-2025.toml`.
 
-```{list-table}
-:header-rows: 1
+The dedicated `pyxsd schematron` CLI and clean-worker MCP tools emit SVRL or
+native JSON. Validation distinguishes invalid documents from operational
+failures; resource policies and compile/validation budgets control execution.
+See {doc}`schematron` for those contracts, supported 2025 constructs, and
+standalone/embedded and certification boundaries.
 
-* - Capability
-  - Status
-  - Detail
-* - Compile and validate
-  - supported
-  - Path, bytes, or stream schema sources; `sch:include`, internal and external `sch:extends`, `sch:library` sources, abstract patterns and groups with required/default `sch:param` values, `sch:rules` containers, phases, variables, diagnostics, properties, `pattern/@documents`, and `sch:param` schema parameters. Imported library/extends titles and prose never replace the schema's own identity; fragment includes keep their source language; a schema and its imports carry at most one diagnostics and one properties section; unused abstract definitions still receive structural validation, ID checks, and compilation of rule contexts, subjects, visit-each, let values, check tests/subjects, pattern documents, and message parts; their `sch:let/@as` sequence types, abstract `sch:param/@value` fragments, and dynamic metadata AVTs are not validated until used.
-* - XSLT query profiles
-  - `xslt` (default), `xslt2`, `xslt3`
-  - Select XSLT/XPath 1.0, 2.0, and 3.0/3.1 profiles. `xpath`, `xpath2`, `xpath3`, `xquery`, `xquery3`, `xquery30`, `xquery31`, `stx`, and `exslt` are recognized and rejected. Unknown names, including QT4-era names, are rejected as unknown. No XQuery and no XPath-only or schema-aware XPath binding.
-* - 2025 constructs
-  - supported
-  - Typed `sch:let/@as` (xslt2/xslt3), schema-level `sch:param` defaults with `validate(..., parameters=...)` overrides and typed conversion, separate `validate(..., stylesheet_parameters=...)` values for top-level `xsl:param` declarations, dynamic check/rule/pattern/group/diagnostic/property metadata, `xslt3` text value templates, independent `sch:group` rule sets, `sch:rule/@visit-each` with an item-count bound and bounded preview, dynamic `sch:phase/@when` with `#ANY`, partial `sch:phase/@from`, and top-level/internal library composition. A standalone `sch:library` validation root is rejected; a library as an include/extends source is supported.
-* - Inputs
-  - raw, XDM, captured document
-  - Raw paths, bytes, and streams; XDM documents and subtrees unchanged; a common `Document` through its coherent `to_xdm()` tree only when captured with `capture_xdm=True`.
-* - Reports
-  - native, 2025 SVRL, JSON, generic
-  - `SchematronReport` with `failed_assert` and `successful_report` outcomes; ISO 2025 SVRL and deterministic JSON contain no generator or library marker; generic issues use `schematron-failed-assert` and `schematron-successful-report`.
-* - Validity
-  - assertion-based
-  - A successful report never invalidates an instance. Compilation, dynamic, resource, and limit failures raise typed errors and return no verdict.
-* - Explicit errors
-  - root-level SVRL
-  - `schematron_error_to_svrl` serializes one caught native error as a grammar-valid root-level `svrl:error`; normal validation still raises and errors never become reports.
-* - Resources
-  - local-only by default
-  - Compilation and validation accept independent `resource_policy` values. A compile policy is never reused for validation, and a remote read needs an explicit remote-capable policy such as `RemoteResourcePolicy`.
-* - Limits
-  - compile and validation budgets
-  - `SchematronCompileLimits` bounds resources, expanded elements, and expressions; `SchematronValidationLimits` bounds retained outcomes, one sequence-valued expression (`max_sequence_items`), and shared execution work. `max_steps` cannot interrupt one XPath dispatch, so `max_sequence_items` is the sequence-size bound. Exhaustion raises and never returns a partial report.
-* - Concurrency
-  - distinct documents
-  - One immutable compiled schema opens a fresh expression session, variables, key indexes, document registry, parameters, and budget for every validation.
-* - Embedded Schematron
-  - unsupported
-  - XSD `appinfo` and RELAX NG annotation adapters are not part of this standalone core.
-* - CLI and MCP
-  - dedicated
-  - The `pyxsd schematron` command emits SVRL or native JSON. `pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents` run captured clean-worker validations; Schematron is not a `SchemaRef` format. See {doc}`schematron` and {doc}`mcp`.
-* - Certification
-  - not claimed
-  - The executed matrix and the separate pinned SchXslt regression corpus establish implemented behavior, not ISO/IEC 19757-3:2025 certification.
-```
+## XSD conformance evidence
 
 ```{include} generated/xsts-headline.md
 :start-after: <!-- generated by: uv run python tests/report_xsts_docs.py -->

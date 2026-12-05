@@ -1,8 +1,11 @@
-"""pyxsd: schema-guided XML-to-Python object mapping with a transform pipeline."""
+"""XML schema processing in Python.
+
+XSD and RELAX NG bindings, Schematron validation, and schema-aware XSLT.
+"""
 
 from typing import TYPE_CHECKING
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "AddressResolver",

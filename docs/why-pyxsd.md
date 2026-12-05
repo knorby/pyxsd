@@ -130,8 +130,10 @@ compares with {doc}`xmlschema <comparison-xmlschema>`,
 {doc}`lxml <comparison-lxml>`, and {doc}`libxml2 <comparison-libxml2>`.
 
 Check the boundaries before adopting it: pyxsd builds a full instance tree,
-parses one document at a time per compiled `Schema`, and requires a schema
-for Python/JSON-to-XML conversion. Some parsed complex-child descriptors
+parses one document at a time per compiled `Schema`, and uses the compiled
+schema for its bound Python/JSON-to-XML codecs. The separate
+{doc}`schemaless-data` API projects JSON into XML through explicit mappings or
+JSON Schema/OpenAPI guidance without an XML schema. Some parsed complex-child descriptors
 require document queries. Namespace-aware binding
 is the default with `ParseModes.NAMESPACED`; explicit `ParseModes.STRICT`,
 `ParseModes.LAX`, or `--namespaces legacy` restores local-name matching. For

@@ -3693,6 +3693,22 @@ def test_to_data_transform_is_root_based():
     assert ToData(document.root, format="badgerfish")() == document.to_data(format="badgerfish")
 
 
+def test_materialized_to_data_keeps_an_explicit_root_override():
+    from pyxsd.cli import _materialize
+
+    schema = pyxsd.Schema.compile(
+        StringIO(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+            '<xs:element name="value" type="xs:int"/></xs:schema>'
+        )
+    )
+    document = schema.parse(StringIO("<value>12</value>"))
+    other = schema.parse(StringIO("<value>34</value>"))
+    fn, args, kwargs = _materialize('ToData(format="jsonml")', document=document)
+
+    assert fn(document.root, other.root, *args, **kwargs) == ["value", 34]
+
+
 def test_to_data_transform_call_keywords_override_construction():
     from pyxsd.transforms import ToData
 

@@ -27,6 +27,7 @@ non-default `--timeout` is not a supported check.
 | XSLT 1.0 processing | `partial` | `xslt10` | 4 | 4 | 3 | 1 |
 | XPath 3.1 | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
 | XSD 1.1 | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
+| JSON conversion functions | `supported` | `xslt30` | 4 | 4 | 4 | 0 |
 | Schema-aware processing | `partial` | `xslt30`, `xslt20` | 4 | 8 | 6 | 2 |
 | Serialization | `partial` | `xslt30`, `xslt20` | 4 | 8 | 7 | 1 |
 | Higher-order functions | `partial` | `xslt30` | 4 | 4 | 3 | 1 |
@@ -144,6 +145,26 @@ non-default `--timeout` is not a supported check.
 | `xslt30` | `import-schema/import-schema-164` | `pass` | - |
 | `xslt30` | `type-available/type-available-0151a` | `pass` | - |
 | `xslt30` | `regex-syntax/regex-syntax-0056a` | `fail` | `regex-syntax-validation-residuals-xslt30` |
+
+#### JSON conversion functions
+
+- Status: `supported`
+- Profiles: `xslt30`
+- Reference: <https://www.w3.org/TR/xpath-functions-31/#json-functions>
+- Selected cases: 4 unique
+- Case-profile executions: 4 (4 pass, 0 non-pass)
+- Expected-error executions: 0 (wrong error code: 0; unexpected errors: 0)
+- Outcome executions: 0 timeout, 0 adapter-gap, 0 unsupported-feature, 0 not-applicable, 0 corpus-dispute
+- Assertion families exercised: `xml` (2), `xpath` (2)
+- Executions with assertion coverage: 4 of 4
+- Limitations: All selected JSON/XML conversion cases pass. This bounded probe does not claim the full JSON function suite or schema-validated json-to-xml output.
+
+| Profile | Case | Outcome | Disposition |
+| --- | --- | --- | --- |
+| `xslt30` | `json-to-xml/json-to-xml-001` | `pass` | - |
+| `xslt30` | `json-to-xml/json-to-xml-003` | `pass` | - |
+| `xslt30` | `xml-to-json/xml-to-json-A001` | `pass` | - |
+| `xslt30` | `xml-to-json/xml-to-json-A011` | `pass` | - |
 
 #### Schema-aware processing
 

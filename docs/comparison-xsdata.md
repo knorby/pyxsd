@@ -34,8 +34,8 @@ two scores on one validator benchmark.
 | Validation | Direct schema and instance validation with a `ValidationReport`, stable issue codes, phases, and optional occurrence locations | Data binding and generation are the primary APIs; its native W3C harness delegates output validation to xmlschema |
 | Parsing | Bind against the compiled schema without a generated application module | Bind to a target class or discover one through the model context; native and lxml handlers are available |
 | XML output | Write an existing bound tree; call `revalidate()` explicitly after edits | Serialize objects with namespace, wrapper, and mixed-content controls; native and lxml writers are available |
-| JSON | `to_json()` exports a bound document | JSON parsers and serializers bind generated models in both directions |
-| Generator inputs | XSD | XSD, DTD, WSDL 1.1/SOAP 1.1, XML, and JSON |
+| JSON | `Document.to_data()` / `to_json()` and `Schema.from_data()` / `from_json()` convert five schema-bound formats in both directions | JSON parsers and serializers bind generated models in both directions |
+| Binding schemas | XSD and native RELAX NG XML/compact syntax | Generator inputs include XSD, DTD, WSDL 1.1/SOAP 1.1, XML, and JSON |
 | Application extensions | Compile-time mixins add methods and validation hooks to runtime classes | Configured base classes, mixins, decorators, and binding metadata extend generated dataclasses |
 | Data retention and repair | Strict or lax binding modes separate retained data from validation findings | Wildcard and generic models, plus unknown-property controls, support configurable binding behavior |
 | Agent interface | CLI, Python API, and an optional documented local stdio MCP server | Official documentation presents a Python API and CLI |
@@ -105,10 +105,12 @@ integrations.
   it and builds extensible application classes directly from the current schema.
 - **XML and JSON object serialization.** xsdata documents parsers and
   serializers for both formats, including native and lxml handlers and
-  writers. pyxsd exports a bound document to JSON but does not provide the
-  same general object-codec API.
+  writers. pyxsd also imports and exports JSON, but its
+  {doc}`data-conversion` codecs bind schema-defined documents rather than
+  arbitrary generated-class instances.
 - **More generator inputs.** xsdata can generate models from XSD, DTD, WSDL
-  1.1/SOAP 1.1, XML samples, and JSON samples. pyxsd's compiler consumes XSD.
+  1.1/SOAP 1.1, XML samples, and JSON samples. pyxsd compiles XSD and RELAX NG
+  schemas; its {doc}`schemaless-data` APIs handle XML and JSON without one.
 - **Configurable model generation.** xsdata's generator and binding metadata
   suit projects that need a tailored source model rather than classes derived
   directly during each schema compilation.
@@ -177,10 +179,11 @@ PSVI behavior, security, W3C certification, or correctness on untested inputs.
 
 ## Limitations of pyxsd
 
-- **No WSDL or DTD model generator.** pyxsd compiles XSD, not the wider set of
+- **No WSDL or DTD model generator.** pyxsd compiles XSD and RELAX NG, not the wider set of
   xsdata generator inputs.
-- **No general JSON-to-object binding API.** `to_dict()` and `to_json()` export
-  a bound XML document; they are not xsdata-style bidirectional JSON codecs.
+- **Schema-bound rather than general object codecs.** JSON import/export
+  reconstructs a schema-defined document, not an arbitrary application class.
+  See {doc}`data-conversion` for formats and fidelity controls.
 - **A full bound tree is retained.** pyxsd does not provide xsdata's choice of
   native and lxml parsing handlers or a general streaming object-binding API.
   One `Schema` also supports only one parse at a time.

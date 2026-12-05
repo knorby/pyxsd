@@ -13,12 +13,9 @@ properties, and document provenance. The same report serializes to 2025 SVRL,
 deterministic JSON, or the shared {class}`~pyxsd.validation.ValidationReport`
 used by the XSD and RELAX NG processors.
 
-XQuery and the QT4 XQuery/XPath test-suite bindings are not implemented and are
-rejected explicitly. This page describes the executed feature surface; it is
-not an ISO certification or a claim that an official 2025 conformance corpus
-has been passed. The pinned SchXslt corpus described by {doc}`supported`
-exercises the 2016-compatible core and many shared constructs; it is not a 2025
-conformance certification.
+The [2025 support matrix](#2025-support-matrix) records implemented constructs
+and query-binding boundaries; the limitations section explains the evidence
+and certification boundary.
 
 ```{note}
 Schematron is a separate schema language with its own compiler and report

@@ -287,10 +287,11 @@ def test_broad_capability_pages_reconcile_xslt_without_overclaiming() -> None:
     assert "schema-aware XSLT" in changelog
     assert "Python-native" in changelog
     assert "experimental native XSLT" not in changelog
-    assert "schema-aware XSLT 2.0 and 3.0" in supported
+    assert "schema-aware xslt 2.0 and 3.0" in supported.lower()
     assert "experimental and non-streaming" not in supported
     assert "No Schematron CLI command" not in supported
-    assert "pyxsd_schematron_validate" in supported
+    assert "{doc}`schematron`" in supported
+    assert "pyxsd_schematron_validate" in _doc("schematron.md")
     assert "For XSLT, use {doc}`xslt`" in skills
     assert "{doc}`xslt`" in relaxng
     assert "XsltTransformSpec.resources" in security

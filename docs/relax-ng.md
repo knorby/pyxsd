@@ -6,16 +6,14 @@
 ```
 
 `pyxsd.relaxng` is a native RELAX NG 1.0 processor for XML and compact syntax.
-It compiles grammars into a pattern graph, validates instances with a
-derivative validator, and keeps one authoritative lexical XML tree. It does
-not translate RELAX NG into XSD, invent global declarations, or route RELAX NG
-work through the XSD compiler. It shares pyxsd's reports, resource policies,
-XML limits, XPath, writers, transforms, batch orchestration, data conversion,
-and optional integrations where their semantics are defined. XSLT can consume a
+Compile a grammar once to validate documents, inspect its structure, and bind
+typed projections while retaining the lexical XML tree. The same document
+supports XPath queries, edits, XML/JSON conversion, and optional Pydantic and
+Arrow projections. It shares pyxsd's reports, resource policies, XML limits,
+writers, transforms, and batch orchestration. XSLT can consume a
 RELAX NG document through its XDM view and validate a principal result against a
 compiled `RelaxNGSchema`; see {doc}`xslt` for the source and target schema
-options. RELAX NG annotations are not XSD type annotations, so schema-aware XSLT
-remains outside this profile.
+options.
 
 ```{note}
 RELAX NG is a separate schema language with a separate compiler and document
@@ -818,12 +816,13 @@ Validation, parsed output, transforms through the shared document pipeline, and
 stub emission work. `PrintData()` and `ToDict()` work on RELAX NG documents.
 Native `ToData()` (the default `format="pyxsd"`) also works on RELAX NG and
 writes the generic lexical grouped export; it does not produce RELAX NG typed
-wrappers or tags. Use `RelaxNGDocument.to_data()` for typed or schema-directed
-RELAX NG output. `fidelity="strict"` reports representation losses instead of
-applying best-effort fallbacks. The schema-directed formats `"pyxsd-json"`,
-`"parker"`, `"badgerfish"`, and `"jsonml"` are XSD-only and fail explicitly;
-use `RelaxNGDocument.to_data(format=...)` or MCP `pyxsd_export_data` for RELAX
-NG. The CLI has no separate JSON-input, model, or record commands.
+wrappers or tags. The CLI supplies the current document's grammar context to
+`ToData(format=...)` for `"pyxsd-json"`, `"parker"`, `"badgerfish"`, and
+`"jsonml"`, using the same codec as `RelaxNGDocument.to_data()`.
+`fidelity="strict"` reports representation losses instead of applying
+best-effort fallbacks. Direct root-only `ToData` calls lack that grammar
+context; use the document method for schema-directed Python export. The CLI
+has no separate JSON-input, model, or record commands.
 
 `--schema-syntax auto|xml|compact` selects the RELAX NG root frontend with the
 same rules as the Python argument: `auto` (the default) uses a case-insensitive
@@ -854,13 +853,13 @@ pyxsd -i note.xml -s note.rng --schema-language relax-ng --strict
 pyxsd -i note.xml -s note.rng --schema-language relax-ng -t 'PrintData()' -o printed.xml
 pyxsd --emit-stubs -s note.rng --schema-language relax-ng --stubs-compact
 pyxsd -i note.xml -s note.rng --schema-language relax-ng -t 'ToData()' -o data.json
-pyxsd -i note.xml -s note.rng --schema-language relax-ng -t 'ToData(format="parker")' -o data.json
+pyxsd -i note.xml -s note.rng --schema-language relax-ng -t 'ToData(format="parker")' -o parker.json
 pyxsd -i broken.xml -s note.rng --schema-language relax-ng --strict
 ```
 
-In the first block, the last two commands are expected to exit `1`: the
-schema-directed `ToData` case prints the RELAX NG boundary error, and the
-invalid document prints an `unexpected-element` finding. The default values of
+In the first block, `data.json` contains `{"$": "hello"}` and `parker.json`
+contains `"hello"`. Only the invalid document command is expected to exit `1`,
+with an `unexpected-element` finding. The default values of
 `--mode`, `--namespaces`, and `--xsd-version` are accepted; only non-default
 values are rejected with RELAX NG. `-c/--overlayClassesFile` is always XSD-only and rejected. See
 {doc}`cli` for all flags and exit codes.

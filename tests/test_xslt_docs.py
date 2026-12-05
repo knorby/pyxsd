@@ -132,10 +132,11 @@ MCP_CASES = ("xslt-mcp-results", "xslt-mcp-source-less")
 def test_xslt_example_inventory() -> None:
     assert {name: lang for name, (lang, _) in examples("xslt").items()} == {
         **dict.fromkeys(PYTHON_CASES, "python"),
+        "xslt-json": "python",  # Executed by xslt/test_json_documentation.py.
         **dict.fromkeys(CLI_CASES, "bash"),
         **dict.fromkeys(MCP_CASES, "json"),
     }
-    assert len(PYTHON_CASES) == (DOCS / "xslt.md").read_text(encoding="utf-8").count(
+    assert len(PYTHON_CASES) + 1 == (DOCS / "xslt.md").read_text(encoding="utf-8").count(
         "\n```python\n"
     )
     total = 0

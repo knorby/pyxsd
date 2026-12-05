@@ -283,6 +283,14 @@ def test_generated_python_api(docs_build):
         ("pyxsd.relaxng", ("compile", "RelaxNGSchema.compile")),
         ("pyxsd.schemaless", ("from_json",)),
         ("pyxsd.xslt", ("XsltProcessor",)),
+        ("pyxsd.skills", ("list_skills", "export_skill")),
+        ("pyxsd.relaxng.datatypes", ("Datatype", "DatatypeLibraryRegistry")),
+        ("pyxsd.relaxng.comparison", ("compare_relaxng_structure",)),
+        ("pyxsd.relaxng.introspection", ("describe_schema",)),
+        ("pyxsd.integrations.pydantic", ("models", "ModelSet")),
+        ("pyxsd.integrations.arrow", ("records", "RecordProjection")),
+        ("pyxsd.integrations.projection", ("FieldSource",)),
+        ("pyxsd.integrations.dataset", ("DatasetResult", "DatasetExportError")),
     ):
         page = docs_build / "autoapi" / module.replace(".", "/") / "index.html"
         html = page.read_text(encoding="utf-8")
@@ -291,6 +299,7 @@ def test_generated_python_api(docs_build):
 
     assert not (docs_build / "autoapi/pyxsd/xslt/compiler/index.html").exists()
     assert not (docs_build / "autoapi/pyxsd/_lexical/index.html").exists()
+    assert not (docs_build / "autoapi/pyxsd/data_conversion/index.html").exists()
 
     with (docs_build / "objects.inv").open("rb") as stream:
         inventory = InventoryFile.load(stream, "", urljoin)

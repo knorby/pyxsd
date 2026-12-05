@@ -13,7 +13,7 @@ mapping insertion order.  Locations and origins are evidence beside those
 identities: relocating or recompiling identical resource content changes
 locations, not IDs.  Name classes use a canonical, alternative-ordered
 presentation. Every pattern component, including an interior shared by a
-legal reference cycle, uses :func:`pyxsd.relaxng.contracts.pattern_identity`.
+legal reference cycle, has a structural identity.
 Route components use the projection planner's route ID directly.
 
 """

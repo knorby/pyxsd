@@ -492,10 +492,9 @@ def test_cli_snippets_run_against_ascii_fixtures(tmp_path):
     assert "AlternativeValue" in results[2].stdout
     assert results[3].returncode == 0, results[3].stderr
     assert json.loads((tmp_path / "data.json").read_text(encoding="utf-8")) == {"$": "hello"}
-    assert results[4].returncode == 1
-    assert "ToData schema-directed formats" in results[4].stderr
-    assert "RelaxNGDocument.to_data(format=...)" in results[4].stderr
-    assert "plan_layout" not in results[4].stderr
+    assert results[4].returncode == 0, results[4].stderr
+    assert results[4].stderr == ""
+    assert json.loads((tmp_path / "parker.json").read_text(encoding="utf-8")) == "hello"
     assert results[5].returncode == 1
     assert "unexpected-element" in results[5].stderr
     for result in results[6:]:

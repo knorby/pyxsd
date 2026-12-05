@@ -81,6 +81,68 @@ transformation result.
 
 The complete signatures and defaults are in {doc}`api`.
 
+## JSON in stylesheets
+
+XSLT 3.0 stylesheets can read JSON into XPath maps and arrays with
+`parse-json()` and `json-doc()`. `json-to-xml()` produces the standard XML
+representation of JSON in `http://www.w3.org/2005/xpath-functions`;
+`xml-to-json()` writes that vocabulary back to JSON text. This lets templates
+process JSON as XML without imposing an application's XML schema on it.
+
+This example writes a local JSON resource beside its stylesheet, reads it
+relative to the stylesheet's base URI, and returns JSON from a named template:
+
+[example: xslt-json]: #
+```python
+import json
+from pathlib import Path
+
+from pyxsd.xslt import XsltProcessor
+
+Path("values.json").write_text('{"values":[1,true,null]}', encoding="utf-8")
+stylesheet = Path("json-workflow.xsl")
+stylesheet.write_text(
+    """<xsl:stylesheet version="3.0"
+    xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:output method="json"/>
+  <xsl:template name="main">
+    <xsl:variable name="text" select="'{&quot;values&quot;:[1,true,null]}'"/>
+    <xsl:sequence select="map{
+      'inline': parse-json($text),
+      'file': json-doc('values.json'),
+      'roundtrip': parse-json(xml-to-json(json-to-xml($text)))
+    }"/>
+  </xsl:template>
+</xsl:stylesheet>""",
+    encoding="utf-8",
+)
+
+sheet = XsltProcessor().compile(stylesheet)
+result = sheet.transform(initial_template="main")
+data = json.loads(result.serialize())
+assert data["file"] == {"values": [1, True, None]}
+assert data["inline"] == data["roundtrip"] == data["file"]
+```
+
+`json-doc()` uses the processor's resource policy and runtime resource budgets,
+not an unrestricted network fetch. Relative URIs need a stylesheet base URI;
+the file-based compilation above supplies one. Configure resource authorization
+as described under [namespaces and resolvers](#namespaces-and-resolvers).
+
+`parse-json()` and `json-doc()` accept `liberal`, `duplicates`, `escape`, and
+`fallback` options. Duplicate keys default to `use-first`; `use-last` and
+`reject` are also available. `json-to-xml()` accepts the same parsing options,
+but defaults to retaining duplicate members and accepts `retain`, `use-first`,
+or `reject`, not `use-last`. Its `validate=true()` option reports `FOJS0004`;
+it does not construct schema-validated JSON-vocabulary nodes.
+`escape=true()` cannot be combined with `fallback`. `xml-to-json()` supports
+the boolean `indent` option; other options are ignored.
+
+The XPath JSON mapping uses `xs:double` numbers and an empty sequence for JSON
+`null`. For Python-native JSON with `int`/`Decimal` numbers, or JSON Schema and
+OpenAPI-driven XML mapping, use {doc}`schemaless-data`. For bidirectional JSON
+formats derived from an XSD or RELAX NG schema, use {doc}`data-conversion`.
+
 ## Command line
 
 The dedicated `pyxsd xslt` command has this syntax (`INPUT` is optional):

@@ -39,6 +39,16 @@ from tests.xslt.suite import SuiteProfile
 REF = "https://www.w3.org/TR/xslt-30/"
 
 
+def test_json_capability_selects_positive_conversion_evidence() -> None:
+    entries = [entry for entry in CAPABILITIES if entry.feature == "JSON conversion functions"]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry.profiles == ("xslt30",)
+    assert entry.status == "supported"
+    assert {case.split("/")[0] for case in entry.selection} == {"json-to-xml", "xml-to-json"}
+    assert "bounded" in entry.limitations
+
+
 def make_cap(
     feature: str = "Feature",
     *,

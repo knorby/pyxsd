@@ -113,17 +113,17 @@ def test_page_is_indexed_and_support_matrix_names_it() -> None:
     assert "## Schematron" in supported
     for phrase in (
         "standalone ISO/IEC 19757-3:2025 Schematron",
-        "`xslt` (default",
-        "`xslt2`",
-        "`xslt3`",
         "SVRL",
         "JSON",
-        "local-only",
-        "Embedded Schematron",
         "CLI",
         "MCP",
+        "{doc}`schematron`",
+        "standalone/embedded and certification boundaries",
     ):
         assert phrase in supported, phrase
+    reference = " ".join(page_text().split())
+    for phrase in ("`xslt` (default", "`xslt2`", "`xslt3`", "local-only", "Embedded Schematron"):
+        assert phrase in reference, phrase
 
 
 def test_page_documents_the_complete_core_contract() -> None:
@@ -227,8 +227,9 @@ def test_2025_constructs_and_non_core_scope_are_explicit() -> None:
     assert "embedded" in flat.lower()
     assert "CLI" in text
     assert "MCP" in text
-    assert "not an ISO certification" in flat
-    assert "not a 2025 conformance certification" in flat
+    limitations = flat.split("## Deliberate scope limits", 1)[1]
+    assert "No official 2025 certification" in limitations
+    assert "establishes no ISO certification" in limitations
     assert "2016-compatible" in flat
     assert "XQuery" in text
     assert "QT4" in text

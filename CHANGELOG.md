@@ -11,85 +11,48 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-04
+
 ### Added
 
-- A native ISO/IEC 19757-3:2025 Schematron processor in `pyxsd.schematron` for
-  the XSLT 1.0/2.0/3.0 query-binding profiles. It compiles one immutable schema
-  and returns native outcomes with document provenance, ISO 2025 SVRL,
-  deterministic JSON, and generic issues. The executed surface covers
-  `sch:library` composition, independent `sch:group` rule sets,
-  `sch:rule/@visit-each`, typed `sch:let/@as`, schema parameters and separate
-  top-level `xsl:param` values, dynamic check/rule/pattern/group metadata,
-  XSLT 3.0 text value templates, dynamic `#ANY` phases, partial `sch:phase/@from`
-  validation, subordinate `pattern/@documents`, explicit root-level `svrl:error`
-  serialization, and compile/validation budgets including a sequence-size bound.
-  XQuery, XPath-only, QT4, STX, and EXSLT bindings are typed compile errors, and
-  no ISO certification or official 2025 corpus result is claimed. The dedicated
-  `pyxsd schematron` command emits SVRL or native JSON for valid and invalid
-  verdicts, and
-  `pyxsd_schematron_validate` / `pyxsd_schematron_validate_documents` run
-  captured clean-worker validations with declared resources. The MCP tools
-  distinguish invalid verdicts from operational faults and do not widen
-  `SchemaRef` or `pyxsd_validate_document`.
-
-- A `pyxsd.schemaless` document family loads XML without a grammar as an
-  editable lexical tree and stores native JSON with arbitrary-precision
-  numbers. It exposes untyped XML and native maps and arrays as XDM for XSLT,
-  supports conservative inference, explicit type pins, profiles, and node
-  mappings, and projects JSON into XML through explicit, JSON Schema, or
-  OpenAPI-derived rules. JSON Schema and OpenAPI guidance require the optional
-  `pyxsd[jsonschema]` extra, which `pyxsd[mcp-all]` also installs; native XML
-  and native JSON remain available without it.
-  Opt-in format assertion uses pyxsd's deterministic RFC 3339 checks for
-  `date`, `date-time`, and `time`, and owns deterministic checks for `uuid`,
-  `ipv4`, `ipv6`, `json-pointer`, `regex`, `int32`, `int64`, `float`, `double`,
-  and legacy `byte`, without requiring `rfc3339-validator`, `jsonpointer`, or a
-  format-validation extra. A separate opt-in `format_typing` supplies
-  `uuid.UUID`, `ipaddress.IPv4Address`, `ipaddress.IPv6Address`, `xs:int`,
-  `xs:long`, `xs:float`, `xs:double`, and `xs:base64Binary` views for valid
-  annotated values, including in JSON Schema and OpenAPI XML projection.
-  `regex` follows Python `re` semantics rather than ECMA-262, unlisted formats
-  remain environment-dependent, and native storage and JSON output never
-  change. Validation and conversion each require their own opt-in.
-- A Python-native, schema-aware XSLT processor with XSLT 3.0 (XPath 3.1),
-  XSLT 2.0, and XSLT 1.0 profiles. XSD 1.1 types, `xsl:import-schema`, typed
-  XPath expressions, and source/target validation share the schema model used
-  for Python binding. The engine covers templates, modes, keys, attribute sets,
-  `xsl:number` formatting, result documents, packages, and the XPath 3.1
-  function library. The generated capability matrix records the measured
-  profiles and selected-case results. The dedicated `pyxsd xslt` command
-  supports optional XSD or RELAX NG source and target validation, and MCP
-  `pyxsd_preview_transform` runs XSLT in a clean worker with the trusted-local
-  backend disabled.
-- XSLT results convert directly into validated XSD or RELAX NG documents,
-  independent schemaless XML documents, or native JSON documents.
-  `CompiledStylesheet.as_transform()` accepts the same XML target choices;
-  conversion preserves exact result URIs and native JSON integer/decimal
-  precision without implicit serialization or I/O.
-- A conformance harness with per-profile baselines (`tests/xslt/baselines/`),
-  family/exact `--filter` slices, `--skip-timeouts` fast censuses, and a
-  self-describing partial-census format.
-- Value-level parser and XDM-adapter reuse within a transformation, a
-  process-scoped cache for elementpath's regex translation, and one-pass
-  `xsl:number` sibling counting.
+- [Schema-driven JSON conversion](https://pyxsd.knorby.com/data-conversion.html):
+  bidirectional `to_data()` / `to_json()` and `from_data()` / `from_json()`
+  codecs for five formats, fidelity controls, Draft 2020-12 JSON Schema, and
+  CLI `ToData` export.
+- [Native RELAX NG 1.0](https://pyxsd.knorby.com/relax-ng.html): compile XML
+  or compact-syntax grammars, validate and bind typed projections, inspect
+  alternatives, and reuse queries, conversion, models, records, CLI, and MCP.
+- [Schemaless XML and native JSON](https://pyxsd.knorby.com/schemaless-data.html):
+  editable lexical XML trees, arbitrary-precision JSON numbers, XDM views,
+  inference and type pins, and JSON-to-XML projection through explicit or
+  JSON Schema/OpenAPI-guided mappings.
+- [Python-native XSLT 1.0/2.0/3.0](https://pyxsd.knorby.com/xslt.html), including
+  schema-aware XSLT 2.0/3.0 with XSD types and `xsl:import-schema`, source/target
+  validation, packages, secondary results, and native JSON functions.
+  Result APIs return bound XML, schemaless XML, or native JSON documents.
+  Immutable compiled sheets support independent runs with resource and
+  execution controls; CLI and clean-worker MCP previews share the processor.
+  A generated capability matrix and per-profile conformance baselines record
+  measured behavior.
+- [ISO/IEC 19757-3:2025 Schematron](https://pyxsd.knorby.com/schematron.html):
+  compile standalone schemas for XSLT query bindings, validate with phases and
+  parameters, and inspect native reports, SVRL, or JSON through Python, CLI,
+  and clean-worker MCP tools.
+- Generated public API reference pages and a bundled `pyxsd-xslt` agent skill.
 
 ### Fixed
 
 - Temporal XDM map keys distinguish timezone presence consistently for map
   construction, dynamic lookup, `map:put`, and `map:remove`, including values
   supplied by elementpath with a UTC timezone.
-- Integer-only `floor($x div $y)` evaluation avoids a decimal round-trip, pure
-  integer arithmetic comparisons avoid generic sequence atomization, and regex
-  intersection with singleton character sets no longer enumerates the entire
-  non-matching Unicode range.
-- Repeated XPath evaluations within a transformation reuse non-closure parsed
-  expressions and resolved function-override symbols while keeping dynamic
-  callbacks and inline-function closure state evaluation-local.
-- `xsl:analyze-string` advances directly to the next match and preserves skipped
-  input as one non-matching run instead of retrying and appending per character.
+- Repeated XPath parsing, regex translation and matching, integer arithmetic,
+  XDM adaptation, and `xsl:number` sibling counting avoid redundant work while
+  keeping dynamic callback and closure state evaluation-local.
 - A `key()` name resolves against the namespaces in scope at the expression
   rather than the package-wide ones, so a prefix that an inner element
   redeclares selects the key that scope names.
+- CLI `ToData` exports schema-directed RELAX NG formats with the current
+  document's codec, preserving typed values and fidelity checks.
 
 ## [1.4.0] - 2026-11-08
 

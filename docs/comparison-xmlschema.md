@@ -34,7 +34,7 @@ case, read {doc}`why-pyxsd`.
 | Application extensions | Compile-time mixins with methods and validation hooks | Custom converters and data-binding classes |
 | Pydantic / Arrow | Optional schema-derived Pydantic models and Arrow/Parquet record projections | Python/JSON conversion; no equivalent built-in adapters documented |
 | XPath/lookup | `Document.xpath()` / `find()` / `findall()` return bound nodes; declaration introspection is separate | XPath-based schema component API; `ElementPathMixin` on components and `XMLResource` |
-| Transform workflow | Python callables over the bound tree, available through the CLI | Custom converters and ordinary Python processing of decoded data |
+| Transform workflow | Native XSLT 1.0/2.0/3.0, schema-aware 2.0/3.0, and Python callables; CLI and MCP entry points | Custom converters and ordinary Python processing of decoded data |
 | Validation output | `ValidationReport` with stable codes, phases, and optional occurrence locations | Exception hierarchy, `iter_errors()`, and lax decoding with collected errors |
 | Lazy / incremental | no | `XMLResource` lazy modes (`lazy`, `thin_lazy`) |
 | Resource hardening | opt-in parser profiles (`protected` / `strict`), `XmlLimits`, and an opt-in HTTPS remote schema policy with finite budgets; not a sandbox | entity-forbidding parser, `allow`/`defuse` resource policy, timeouts, processing limits |
