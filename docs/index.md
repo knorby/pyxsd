@@ -1,20 +1,23 @@
 (pyxsd-documentation)=
 
-# pyxsd: XML Schema validation and Python bindings
+# pyxsd: XML schema processing in Python
 
 ```{eval-rst}
 .. meta::
-   :description: Validate XML against XSD, native RELAX NG, or ISO Schematron in Python, run schema-aware XSLT, query and edit bound objects, inspect validation reports, and export records with pyxsd.
+   :description: XML schema processing in Python: XSD and RELAX NG bindings, Schematron validation, and schema-aware XSLT.
 ```
 
-pyxsd validates XML against XSD and native RELAX NG 1.0, checks it against
-standalone ISO/IEC 19757-3:2025 Schematron rules, runs XSLT 1.0/2.0/3.0
-stylesheets with schema-aware XSLT 2.0 and 3.0 profiles, and binds documents to
-Python objects. XSD types and `xsl:import-schema` connect XPath and XSLT to the
-same schema model used for validation and binding. The schema supplies the
-classes at runtime, so you can query, extend, and transform typed data without
-maintaining generated Python source. Read {doc}`why-pyxsd` for the strengths of
-this approach and when to choose it. Start with {doc}`quickstart` to parse,
+pyxsd compiles and inspects XSD and RELAX NG schemas, validates XML, and binds
+documents to Python objects. XSD compilation derives runtime classes from the
+schema's type hierarchy, without generated Python source. XSD types and
+`xsl:import-schema` connect XPath and schema-aware XSLT to the same model used
+for validation and binding. Schematron supplies rule-based validation and SVRL;
+XSLT 1.0/2.0/3.0 and Python callables transform the resulting documents.
+
+Schema-bound JSON codecs, schemaless XML trees, native JSON documents, and
+optional Pydantic and Arrow adapters extend that model into data workflows.
+Read {doc}`why-pyxsd` for the strengths of this approach and when to choose it.
+Start with {doc}`quickstart` to parse,
 query, edit, and save a document with supplied inputs. For a runnable custom
 transform, follow {doc}`demo`.
 
@@ -29,6 +32,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Inspect errors and their source occurrences: {doc}`validation`.
 - Understand namespaces and retained data: {doc}`binding` and {doc}`data-model`.
 - Load XML without a schema or work with native JSON: {doc}`schemaless-data`.
+- Import or export XML/JSON conventions and generate JSON Schema:
+  {doc}`data-conversion`.
 - Use native RELAX NG schemas, alternatives, and grammar introspection:
   {doc}`relax-ng`.
 - Validate standalone ISO Schematron schemas and inspect native outcomes:

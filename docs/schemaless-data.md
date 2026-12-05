@@ -212,7 +212,9 @@ These are separate entry points with deliberately different numeric contracts:
 
 Use `JsonDocument` when numeric value and precision must survive. Do not
 transfer its precision claim to standardized `parse-json`, and do not expect
-the schemaless parser to change `parse-json` behavior.
+the schemaless parser to change `parse-json` behavior. See
+[JSON in stylesheets](xslt.md#json-in-stylesheets) for a workflow using all four
+XPath JSON functions.
 
 ### Native maps and arrays for XDM and XSLT
 

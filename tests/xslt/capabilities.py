@@ -618,6 +618,20 @@ CAPABILITIES: tuple[Capability, ...] = (
         "https://www.w3.org/TR/xmlschema11-1/",
     ),
     Capability(
+        "JSON conversion functions",
+        ("xslt30",),
+        "supported",
+        (
+            "json-to-xml/json-to-xml-001",
+            "json-to-xml/json-to-xml-003",
+            "xml-to-json/xml-to-json-A001",
+            "xml-to-json/xml-to-json-A011",
+        ),
+        "All selected JSON/XML conversion cases pass. This bounded probe does not "
+        "claim the full JSON function suite or schema-validated json-to-xml output.",
+        "https://www.w3.org/TR/xpath-functions-31/#json-functions",
+    ),
+    Capability(
         "Schema-aware processing",
         ("xslt30", "xslt20"),
         "partial",

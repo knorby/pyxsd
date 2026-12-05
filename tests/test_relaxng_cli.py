@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -252,21 +253,120 @@ def test_native_to_data_strict_rejects_mixed_content_loss(
 
 
 @pytest.mark.parametrize("format", ["pyxsd-json", "parker", "badgerfish", "jsonml"])
-def test_to_data_schema_directed_formats_fail_explicitly_on_relaxng(
-    format: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("compact", [False, True])
+def test_to_data_schema_directed_formats_use_the_relaxng_document(
+    format: str, compact: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema = tmp_path / ("schema.rnc" if compact else "schema.rng")
+    schema.write_text(
+        "start = element note { attribute lang { text }, element item { xsd:integer }+ }"
+        if compact
+        else f'<element xmlns="{RNG_NS}" name="note" '
+        'datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">'
+        '<attribute name="lang"><text/></attribute><oneOrMore>'
+        '<element name="item"><data type="integer"/></element></oneOrMore></element>',
+        encoding="utf-8",
+    )
+    instance = tmp_path / "note.xml"
+    instance.write_text('<note lang="en"><item>12</item><item>34</item></note>', encoding="utf-8")
+
+    with (
+        pytest.warns(UserWarning, match="attributes-lost") if format == "parker" else nullcontext()
+    ):
+        main([*_relaxng_args(schema, instance), "-t", f'ToData(format="{format}")'])
+
+    expected = {
+        "pyxsd-json": {"note": {"@lang": "en", "item": [12, 34]}},
+        "parker": {"item": [12, 34]},
+        "badgerfish": {"note": {"@lang": "en", "item": [12, 34]}},
+        "jsonml": ["note", {"lang": "en"}, ["item", 12], ["item", 34]],
+    }
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    data = json.loads(captured.out)
+    if format == "pyxsd-json":
+        tag = data["note"].pop("@lang")["#value"]
+        assert tag["version"] == 1
+        assert tag["lexical"] == "en"
+        assert tag["context"] == {"base_uri": str(instance), "namespaces": {}}
+        assert tag["grammar"].startswith("pyxsd.relaxng.grammar/1:")
+        assert tag["candidates"]
+        data["note"]["@lang"] = tag["lexical"]
+    assert data == expected[format]
+
+
+def test_schema_directed_to_data_preserves_mixed_content(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     schema, instance = _mixed_attributed_files(tmp_path)
 
-    with pytest.raises(SystemExit) as exitInfo:
-        main([*_relaxng_args(schema, instance), "-t", f'ToData(format="{format}")'])
+    main([*_relaxng_args(schema, instance), "-t", 'ToData(format="jsonml", fidelity="strict")'])
 
-    assert exitInfo.value.code == 1
-    err = capsys.readouterr().err
-    assert "ToData schema-directed formats" in err
-    assert "XSD-only" in err
-    assert "RelaxNGDocument.to_data(format=...)" in err
-    assert "pyxsd_export_data" in err
-    assert "plan_layout" not in err
+    assert json.loads(capsys.readouterr().out) == [
+        "doc",
+        {"lang": "en"},
+        "hello",
+        ["extra"],
+        "tail",
+    ]
+
+
+def test_schema_directed_to_data_rejects_fidelity_loss(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema, instance = _mixed_attributed_files(tmp_path)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main([*_relaxng_args(schema, instance), "-t", 'ToData(format="parker", fidelity="strict")'])
+
+    assert exit_info.value.code == 1
+    assert "attribute" in capsys.readouterr().err
+
+
+def test_to_data_subclass_keeps_its_custom_call(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema, instance = _compact_files(tmp_path)
+    (tmp_path / "custom_export.py").write_text(
+        "from pyxsd.transforms.to_data import ToData\n"
+        "class CustomExport(ToData):\n"
+        "    def __call__(self, root=None, **kwargs):\n"
+        "        return {'custom': kwargs['format']}\n",
+        encoding="utf-8",
+    )
+
+    main([*_relaxng_args(schema, instance), "-t", 'CustomExport(format="jsonml")'])
+
+    assert json.loads(capsys.readouterr().out) == {"custom": "jsonml"}
+
+
+@pytest.mark.parametrize("format", ["pyxsd", "jsonml"])
+def test_to_data_uses_the_latest_pipeline_root(
+    format: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schema, instance = _compact_files(tmp_path)
+    (tmp_path / "replace_note.py").write_text(
+        "from pyxsd import relaxng\n"
+        "from io import StringIO\n"
+        "def ReplaceNote(root):\n"
+        f"    return relaxng.compile({str(schema)!r}).parse("
+        "StringIO('<note>changed</note>'), typed=False).root\n",
+        encoding="utf-8",
+    )
+
+    arguments = [
+        *_relaxng_args(schema, instance),
+        "-t",
+        f'ReplaceNote() > ToData(format="{format}")',
+    ]
+    if format == "pyxsd":
+        main(arguments)
+
+        assert json.loads(capsys.readouterr().out) == {"$": "changed"}
+    else:
+        main(arguments)
+
+        assert json.loads(capsys.readouterr().out) == ["note", "changed"]
 
 
 def test_to_data_transform_native_and_schema_directed_boundary(tmp_path: Path) -> None:

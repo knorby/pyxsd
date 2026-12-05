@@ -40,8 +40,8 @@ pip install 'pyxsd[mcp]'
 pyxsd-mcp
 ```
 
-`pyxsd[mcp]` is the minimal server install. For the projected-record tools,
-install the complete integration set instead:
+`pyxsd[mcp]` is the minimal server install. For Pydantic models, Arrow records,
+and the optional JSON Schema integration, install the complete set instead:
 
 ```bash
 pip install 'pyxsd[mcp-all]'
@@ -51,6 +51,9 @@ pyxsd-mcp
 The equivalent isolated launch is `uvx --from 'pyxsd[mcp-all]' pyxsd-mcp`.
 Arrow preview and export still run in clean workers; installing `mcp-all`
 does not enable trusted-local transforms.
+Native XML and JSON processing needs no integration extra. The Python
+{doc}`schemaless-data` API documents schema-free loading and JSON projection;
+it is not a separate set of native JSON MCP tools.
 
 `python -m pyxsd.mcp` is equivalent after installation. The default store is
 `<project-root>/.pyxsd/mcp`, created only when an artifact is retained. The project

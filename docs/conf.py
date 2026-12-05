@@ -67,9 +67,9 @@ copybutton_exclude = ".linenos"
 # llms.txt links to the raw MyST sources copied into _sources/; llms-full.txt
 # concatenates those sources. Autodoc output is not expanded in the full file.
 llms_txt_summary = (
-    "Validate XML against XSD and bind documents to Python objects. Inspect "
-    "structured validation reports, query and transform trees, and export data "
-    "with optional Pydantic and Arrow/Parquet integrations."
+    "XML schema processing in Python: XSD and RELAX NG bindings, Schematron "
+    "validation, and schema-aware XSLT. Compile and inspect schemas, work with "
+    "runtime classes, convert XML/JSON data, and project models and records."
 )
 
 # --- External links (scheduled/manual only, never a per-PR gate) -------------
@@ -84,7 +84,7 @@ linkcheck_ignore = [
 
 # --- HTML theme -------------------------------------------------------------
 html_theme = "furo"
-html_title = "pyxsd: XML Schema validation and Python bindings"
+html_title = "pyxsd: XML schema processing in Python"
 html_short_title = "pyxsd"
 html_baseurl = "https://pyxsd.knorby.com/"
 html_static_path = ["_static"]
@@ -116,8 +116,15 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd",
         "pyxsd.batch",
         "pyxsd.integrations",
+        "pyxsd.integrations.arrow",
+        "pyxsd.integrations.dataset",
+        "pyxsd.integrations.projection",
+        "pyxsd.integrations.pydantic",
         "pyxsd.introspection",
         "pyxsd.relaxng",
+        "pyxsd.relaxng.comparison",
+        "pyxsd.relaxng.datatypes",
+        "pyxsd.relaxng.introspection",
         "pyxsd.resource_policy",
         "pyxsd.schemaless",
         "pyxsd.schematron",
@@ -127,6 +134,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.schematron.schema",
         "pyxsd.schematron.svrl",
         "pyxsd.stubs",
+        "pyxsd.skills",
         "pyxsd.transforms",
         "pyxsd.validation",
         "pyxsd.xdm",

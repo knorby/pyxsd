@@ -8,14 +8,21 @@
 [![Docs](https://img.shields.io/badge/docs-pyxsd.knorby.com-blue)](https://pyxsd.knorby.com/)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-pyxsd compiles XML Schema (XSD) into Python classes, validates and binds XML
-documents into typed object trees, and runs schema-aware XSLT without leaving
-Python. It combines XSLT 1.0/2.0/3.0 processing, structured validation reports,
-XPath and ElementTree queries, user-defined transforms, and XML serialization,
-with optional Pydantic and Arrow/Parquet integrations. XSD types,
-`xsl:import-schema`, and source/target validation connect transformation to the
-same schema model used for binding. Compile a schema or stylesheet once, then
-inspect, transform, or export many documents.
+**XML schema processing in Python: XSD and RELAX NG bindings, Schematron
+validation, and schema-aware XSLT.**
+
+pyxsd compiles and inspects XSD and RELAX NG schemas, validates XML, and binds
+documents to Python objects without generated source files. XSD compilation
+builds runtime classes from the schema's type hierarchy. The same XSD type
+model connects validation and binding to XPath, `xsl:import-schema`, and
+schema-aware XSLT 2.0/3.0. Schematron adds rule-based validation with native
+reports and SVRL; XSLT 1.0/2.0/3.0 and Python callables transform documents.
+Compile once, then query, edit, revalidate, or export many documents.
+
+The document APIs also import and export five XML/JSON conventions, load XML
+without a schema, and retain native JSON numbers without precision loss.
+Optional Pydantic and Arrow/Parquet adapters project the schema model into
+application models and analytical records.
 
 ## Install
 
@@ -27,9 +34,9 @@ pip install pyxsd
 
 For the MCP server, `pip install 'pyxsd[mcp]'` provides the `pyxsd-mcp`
 command, or configure your client to launch the server with `uvx`. Install
-`pyxsd[mcp-all]` instead when the server should also project records through
-Arrow; trusted-local Python transformation execution remains disabled by
-default. Clean XSLT previews still run.
+`pyxsd[mcp-all]` instead for Pydantic, Arrow, and JSON Schema integrations.
+Native XML/JSON processing needs no integration extra. Trusted-local Python
+transformation execution remains disabled by default; clean XSLT previews still run.
 
 ```json
 {
@@ -110,7 +117,11 @@ makes validation errors fail the command; a bare run does not write XML.
   use XPath or ElementTree paths, export dictionaries/JSON, and revalidate edits.
 - [Convert JSON data](https://pyxsd.knorby.com/data-conversion.html): import and
   export [Parker][parker], [BadgerFish][badgerfish], [JsonML][jsonml], native
-  `pyxsd`, and schema-driven `pyxsd-json` formats, and generate JSON Schema from XSD.
+  `pyxsd`, and `pyxsd-json` formats, and generate JSON Schema. `pyxsd-json`
+  uses the schema for value types and tags ambiguous alternatives.
+- [Work without an XML schema](https://pyxsd.knorby.com/schemaless-data.html):
+  edit lexical XML trees, work with native JSON, and project JSON into XML
+  using explicit mappings or JSON Schema/OpenAPI guidance.
 - [Write transforms](https://pyxsd.knorby.com/transforms/writing.html): apply
   Python functions or reusable transform classes to the bound tree.
 - [Process multiple documents](https://pyxsd.knorby.com/batch.html): reuse a

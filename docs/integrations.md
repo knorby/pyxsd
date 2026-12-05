@@ -19,8 +19,8 @@ pip install 'pyxsd[mcp-all]'         # Server plus Pydantic, Arrow, and JSON Sch
 `pyxsd[mcp]` is the minimal server install. `pyxsd[mcp-all]` is its complete
 counterpart: the server dependencies plus both integration extras and the
 optional JSON Schema capability (`jsonschema>=4.25,<5`, also available alone as
-`pyxsd[jsonschema]`), so projected-model, Arrow record, and schema-guided JSON
-tools are available together. Native schemaless XML and native JSON need none
+`pyxsd[jsonschema]`), making projected-model and Arrow tools available alongside
+the Python JSON Schema/OpenAPI workflows. Native schemaless XML and native JSON need none
 of these extras; {doc}`schemaless-data` describes that base path. The aggregate
 still does not enable trusted-local transform execution.
 

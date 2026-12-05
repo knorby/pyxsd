@@ -93,7 +93,21 @@ deliberate exclusions.
 
 ## Schematron
 
-Schematron has its own compiler and report type. `pyxsd.schematron.compile(source, *, query_binding=None, resource_policy=None, xml_policy=None, xml_limits=None, limits=None)` returns a `SchematronSchema` for standalone ISO/IEC 19757-3:2025 schemas using the `xslt`, `xslt2`, or `xslt3` query-binding profile. XQuery and XPath-only bindings are rejected. `SchematronSchema.validate(instance, *, phase=None, parameters=None, stylesheet_parameters=None, resource_policy=None, xml_policy=None, xml_limits=None, limits=None)` returns a `SchematronReport` with native outcomes, `to_svrl()`, `to_json()`, and `to_validation_report()`. `parameters` supplies top-level `sch:param` values, while `stylesheet_parameters` is the separate channel for the schema's top-level library `xsl:param` declarations, whose expanded names can collide with schema parameter names; each value is converted through its own declaration's type. `schematron_error_to_svrl(error)` explicitly serializes one caught native error as a root-level `svrl:error`; validation itself never turns an error into a report.
+Schematron has its own compiler and report type.
+{py:func}`pyxsd.schematron.compile` returns a `SchematronSchema` for standalone
+ISO/IEC 19757-3:2025 schemas using the `xslt`, `xslt2`, or `xslt3` query-binding
+profile. The {doc}`schematron` guide records binding support and composition rules.
+
+`SchematronSchema.validate()` runs the selected phase and returns a
+`SchematronReport`. Its `parameters` channel supplies top-level `sch:param`
+values; `stylesheet_parameters` supplies top-level library `xsl:param` values.
+These declarations can share an expanded name because the channels are
+separate. Each value is converted through its declaration's type.
+
+The report exposes native outcomes, `to_svrl()`, `to_json()`, and
+`to_validation_report()`. {py:func}`pyxsd.schematron.schematron_error_to_svrl`
+serializes a caught native error as a root-level `svrl:error`; validation
+itself never turns an error into a report.
 
 See {doc}`schematron` for the executed 2025 support matrix, schema/library composition, typed parameters, groups, visit-each, phases, serializers, and deliberate limits.
 

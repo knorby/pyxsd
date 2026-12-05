@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pyxsd"
 dynamic = ["version"]
-description = "Schema-guided XML-to-Python object mapping with a transform pipeline"
+description = "XML schema processing in Python: XSD and RELAX NG bindings, Schematron validation, and schema-aware XSLT."
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
@@ -16,7 +16,7 @@ requires-python = ">=3.11"
 # supplies the XSD regular-expression translator used to enforce the
 # xs:pattern facet.
 dependencies = ["defusedxml>=0.7.1,<1", "elementpath>=4.7,<6"]
-keywords = ["xml", "xsd", "schema", "parser", "transform", "validation"]
+keywords = ["xml", "xsd", "relaxng", "schematron", "xslt", "schema", "validation"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",

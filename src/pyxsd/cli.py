@@ -14,13 +14,16 @@ import tokenize
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import IO, Any, Literal
+from typing import IO, TYPE_CHECKING, Any, Literal
 from xml.etree import ElementTree as ET
 
 from pyxsd import __version__
 from pyxsd.binding import ParseModes
 from pyxsd.exceptions import PyXSDError
 from pyxsd.resource_policy import ResourcePurpose
+
+if TYPE_CHECKING:
+    from pyxsd.document import Document
 
 logger = logging.getLogger(__name__)
 
@@ -274,6 +277,8 @@ def split_transform_chain(chain: str) -> list[str]:
 def _materialize(
     spec: str,
     search_paths: Sequence[Path | str] | Path | str | None = None,
+    *,
+    document: "Document | None" = None,
 ) -> tuple[Any, list[Any], dict[str, Any]]:
     """Resolves one ``Name(args)`` CLI transform spec to a callable.
 
@@ -311,7 +316,16 @@ def _materialize(
         # ``Any`` rather than ``type[Transform]``: mypy treats a class
         # with an abstract ``__init__`` as not callable.
         transformCls: Any = obj
-        return (lambda root, *a, **k: transformCls(root)(*a, **k)), args, kwargs
+
+        def invoke(root: Any, *a: Any, **k: Any) -> Any:
+            from pyxsd.transforms.to_data import ToData
+
+            transform = transformCls(root)
+            if document is not None and transformCls is ToData:
+                return transform._call_with_document(document, *a, **k)
+            return transform(*a, **k)
+
+        return invoke, args, kwargs
     return obj, args, kwargs
 
 
@@ -769,7 +783,7 @@ def main(argv: list[str] | None = None) -> None:
         lastWasDocument = False
         lastResult: Any = None
         for spec in transforms:
-            fn, args, kwargs = _materialize(spec, search_paths=searchPaths)
+            fn, args, kwargs = _materialize(spec, search_paths=searchPaths, document=document)
             result = document.transform(fn, *args, **kwargs)
             lastResult = result
             if isinstance(result, Document):

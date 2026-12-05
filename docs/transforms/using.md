@@ -142,6 +142,12 @@ The first command writes a JSON array to stdout. For the note example above,
 the result is `["note", ["body", "HELLO"]]`. The second writes JSON to
 `result.json`; omitting `-o` writes to stdout.
 
+With `--schema-language relax-ng`, the same CLI formats use the current
+document's RELAX NG codec. Native `ToData()` remains a lexical grouped
+export. For schema-directed RELAX NG export in Python, call
+`document.to_data(format=...)`: root-only `ToData` calls do not carry the
+grammar context. See {doc}`../relax-ng`.
+
 Parker can return a top-level scalar or `null`, not just an object or array:
 
 ```sh

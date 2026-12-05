@@ -78,9 +78,10 @@ documents. Native `ToData()` (the default `format="pyxsd"`) also works on RELAX
 NG and writes the generic lexical grouped export, without RELAX NG typed
 wrappers or tags; `fidelity="strict"` reports representation losses. The
 schema-directed formats `"pyxsd-json"`, `"parker"`, `"badgerfish"`, and
-`"jsonml"` are XSD-only on a RELAX NG tree and fail explicitly. Use
-`RelaxNGDocument.to_data(format=...)` in Python or MCP `pyxsd_export_data` for
-RELAX NG conversion. The CLI does not expose RELAX NG model, record, or
+`"jsonml"` use the current document's RELAX NG codec:
+`-t 'ToData(format="jsonml")'`. In Python, use
+`RelaxNGDocument.to_data(format=...)`; a root-only `ToData` call lacks the
+grammar context for these formats. The CLI does not expose RELAX NG model, record, or
 JSON-input commands. See {doc}`relax-ng` for the full capability contract.
 
 Given an instance document and a RELAX NG schema supplied by the caller:
