@@ -16,10 +16,10 @@ apart:
 - `TomlDocument` owns a native TOML root table and addresses it with the same
   RFC 6901 pointer syntax.
 
-None of the types converts another's values unless an explicit mapping asks
-for it. XPath and XML occurrence paths address the XML tree; pointers address
-the JSON or TOML value. See {doc}`data-model` for the shared storage rules and
-{doc}`validation` for reports and locations.
+None of the types converts another's values unless an explicit mapping or
+projection policy asks for it. XPath and XML occurrence paths address the XML
+tree; pointers address the JSON or TOML value. See {doc}`data-model` for the
+shared storage rules and {doc}`validation` for reports and locations.
 
 ## Install and choose a representation
 
@@ -282,10 +282,11 @@ assert rendered == "3"
 
 ## Native TOML
 
-`from_toml()` parses TOML text, bytes, or a stream with the standard library's
-`tomllib`. A TOML document is a root table, so the root must be a table and
-never an arbitrary scalar or array. Tables stay mappings with string keys,
-arrays stay lists, and every scalar keeps its native TOML kind:
+`from_toml()` parses TOML text, bytes, `bytearray`, `memoryview`, or a stream
+with the standard library's `tomllib`. A TOML document is a root table, so the
+root must be a table and never an arbitrary scalar or array. Tables stay
+mappings with string keys, arrays stay lists, and every scalar keeps its native
+TOML kind:
 
 | TOML kind | Native value | XDM item |
 | --- | --- | --- |

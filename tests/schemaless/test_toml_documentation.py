@@ -37,7 +37,7 @@ def _python_blocks(markdown: str) -> list[str]:
 
 
 def test_native_toml_is_documented_with_explicit_json_projection():
-    text = Path("docs/schemaless-data.md").read_text(encoding="utf-8")
+    text = GUIDE.read_text(encoding="utf-8")
     assert "Native TOML" in text
     assert "TomlJsonProjection" in text
     assert "signed 64-bit" in text
@@ -62,6 +62,46 @@ def test_capability_lists_include_native_toml():
     assert "JSON Schema/OpenAPI guidance evaluates a JSON document" in guide
     assert "JSON Schema/OpenAPI guidance for JSON documents" in readme
     assert "schema-guided XML mapping also takes a JSON document" in guide
+
+
+def test_every_matching_capability_list_names_native_toml():
+    def flat(name):
+        return " ".join((DOCS / name).read_text(encoding="utf-8").split())
+
+    api = flat("api.md")
+    workflows = flat("data-workflows.md")
+    comparison = flat("comparison-xsdata.md")
+    integrations = flat("integrations.md")
+    guide = flat("schemaless-data.md")
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    conf = (DOCS / "conf.py").read_text(encoding="utf-8")
+
+    assert "## Schemaless XML, native JSON, and native TOML" in api
+    assert "schemaless XML, native JSON, native TOML" in api
+    for name in (
+        "TomlDocument",
+        "from_toml",
+        "from_toml_data",
+        "TomlLimits",
+        "TomlJsonProjection",
+        "TomlParseError",
+        "TomlLimitError",
+        "TomlProjectionError",
+    ):
+        assert name in api
+    assert "Root name and per-pointer rules for native JSON/TOML-to-XML projection." in api
+
+    assert "keep native JSON or TOML" in workflows
+    assert "explicit XML or JSON projection" in workflows
+    assert "APIs handle XML, JSON, and TOML without generated bindings or a schema." in comparison
+    assert "Native schemaless XML, native JSON, and native TOML need none of these extras" in (
+        integrations
+    )
+    assert "Native XML/JSON/TOML processing needs no integration extra" in readme
+    assert "convert XML/JSON/TOML data" in conf
+
+    assert "explicit mapping or projection policy" in guide
+    assert "`from_toml()` parses TOML text, bytes, `bytearray`, `memoryview`, or a stream" in guide
 
 
 def test_documented_toml_examples_are_runnable():

@@ -319,7 +319,7 @@ def test_existing_api_page_has_contents(docs_build):
     for target in (
         "schema-and-documents",
         "relax-ng",
-        "schemaless-xml-and-native-json",
+        "schemaless-xml-native-json-and-native-toml",
         "transforms",
     ):
         assert f'href="#{target}"' in contents[0]

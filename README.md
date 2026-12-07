@@ -36,7 +36,7 @@ pip install pyxsd
 For the MCP server, `pip install 'pyxsd[mcp]'` provides the `pyxsd-mcp`
 command, or configure your client to launch the server with `uvx`. Install
 `pyxsd[mcp-all]` instead for Pydantic, Arrow, and JSON Schema integrations.
-Native XML/JSON processing needs no integration extra. Trusted-local Python
+Native XML/JSON/TOML processing needs no integration extra. Trusted-local Python
 transformation execution remains disabled by default; clean XSLT previews still run.
 
 ```json
