@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum, auto
 from graphlib import CycleError, TopologicalSorter
@@ -137,9 +137,15 @@ class BindNode(_AdapterNode):
 
 @dataclass(frozen=True, slots=True)
 class TransformNode(_AdapterNode):
-    """Transform a document after evaluating its gates in order."""
+    """Transform a document with optional gates and named binding and view inputs.
+
+    Binding and view names are their producing node IDs. Gates, bindings,
+    and views are unordered inputs to the transform.
+    """
 
     gates: tuple[str, ...] = ()
+    bindings: tuple[str, ...] = ()
+    views: tuple[str, ...] = ()
     kind: ClassVar[str] = "transform"
 
     def __post_init__(self) -> None:
@@ -147,11 +153,16 @@ class TransformNode(_AdapterNode):
         object.__setattr__(
             self, "gates", _copy_names(self.id, "gates", self.gates, allow_empty=True)
         )
+        for port in ("bindings", "views"):
+            names = _copy_names(self.id, port, getattr(self, port), allow_empty=True)
+            if len(names) != len(set(names)):
+                raise PlanDefinitionError(f"{self.id!r}: {port} contains a duplicate node ID")
+            object.__setattr__(self, port, names)
 
     @property
     def dependencies(self) -> tuple[str, ...]:
-        """Gate IDs followed by the source node ID, if any."""
-        return self.gates + _upstream(self.source)
+        """Gate, binding, and view IDs, followed by the source node ID, if any."""
+        return self.gates + self.bindings + self.views + _upstream(self.source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +269,12 @@ _PORTS: dict[type[_Node], dict[str, tuple[type, ...]]] = {
     ImportNode: {"source": (SelectNode,)},
     ValidateNode: {"source": (NoneType, TransformNode, SelectNode, ImportNode, ValidateNode)},
     BindNode: {"source": (ValidateNode,)},
-    TransformNode: {"gates": (GateNode,), "source": (NoneType, TransformNode)},
+    TransformNode: {
+        "gates": (GateNode,),
+        "bindings": (BindNode,),
+        "views": (ValidateNode,),
+        "source": (NoneType, TransformNode),
+    },
     GateNode: {"action": (ValidateNode, GroupNode)},
     GroupNode: {"children": (ValidateNode, GroupNode)},
     CapabilityFallbackNode: {"alternatives": (ValidateNode, GroupNode)},
@@ -267,16 +283,18 @@ _PORTS: dict[type[_Node], dict[str, tuple[type, ...]]] = {
 
 
 def _normalize_node_table(nodes: Mapping[str, PlanNode]) -> dict[str, PlanNode]:
-    seen: set[str] = set()
-    entries = []
+    entries = list(nodes.items())
+    invalid_keys = [_name_label(key) for key, node in entries if type(node) not in _PORTS]
+    if invalid_keys:
+        raise TypeError(f"{min(invalid_keys)}: expected a processing plan node")
+
     # Check duplicate node IDs before validating or normalizing mapping keys.
-    for raw_key, node in nodes.items():
-        if type(node) not in _PORTS:
-            raise TypeError(f"{_name_label(raw_key)}: expected a processing plan node")
+    entries.sort(key=lambda entry: entry[1].id)
+    seen: set[str] = set()
+    for _, node in entries:
         if node.id in seen:
             raise PlanDefinitionError(f"{node.id!r}: duplicate node ID")
         seen.add(node.id)
-        entries.append((raw_key, node))
     normalized = {}
     for raw_key, node in entries:
         key = _name(raw_key, "node table key")
@@ -298,7 +316,7 @@ def _check_ports(
             value = getattr(node, port)
             for reference in (value,) if isinstance(value, str) else value:
                 references.append((node.id, port, reference, allowed))
-    for gate, target in gate_targets.items():
+    for gate, target in sorted(gate_targets.items()):
         references.append((gate, "transform", target, (TransformNode,)))
 
     for node_id, port, reference, _ in references:
@@ -347,7 +365,43 @@ def _check_ownership(nodes: Mapping[str, PlanNode], terminal: str) -> None:
         )
 
 
-def _check_cycles_and_reachability(nodes: Mapping[str, PlanNode], terminal: str) -> None:
+def _dependency_closure(graph: Mapping[str, tuple[str, ...]], roots: Iterable[str]) -> set[str]:
+    pending = list(roots)
+    reachable: set[str] = set()
+    while pending:
+        node_id = pending.pop()
+        if node_id not in reachable:
+            reachable.add(node_id)
+            pending.extend(graph[node_id])
+    return reachable
+
+
+def _check_short_circuit_order(
+    nodes: Mapping[str, PlanNode], graph: Mapping[str, tuple[str, ...]]
+) -> None:
+    for node in nodes.values():
+        if isinstance(node, GroupNode) and node.mode is GroupMode.FIRST_VALID:
+            positions = {child: index for index, child in enumerate(node.children)}
+            for index, child in enumerate(node.children):
+                siblings = _dependency_closure(graph, graph[child]) & positions.keys()
+                for sibling in sorted(siblings, key=positions.__getitem__):
+                    if positions[sibling] >= index:
+                        raise PlanDefinitionError(
+                            f"{child!r} depends on later sibling {sibling!r} "
+                            f"in first_valid group {node.id!r}"
+                        )
+        elif isinstance(node, CapabilityFallbackNode):
+            alternatives = set(node.alternatives)
+            for alternative in node.alternatives:
+                siblings = _dependency_closure(graph, graph[alternative]) & alternatives
+                if siblings:
+                    raise PlanDefinitionError(
+                        f"{alternative!r} depends on alternative {min(siblings)!r} "
+                        f"in capability fallback {node.id!r}"
+                    )
+
+
+def _check_graph(nodes: Mapping[str, PlanNode], terminal: str) -> None:
     graph = {node.id: node.dependencies for node in nodes.values()}
     try:
         TopologicalSorter(graph).prepare()
@@ -355,14 +409,9 @@ def _check_cycles_and_reachability(nodes: Mapping[str, PlanNode], terminal: str)
         cycle = " -> ".join(map(repr, error.args[1]))
         raise PlanDefinitionError(f"cycle in processing plan: {cycle}") from None
 
-    pending = [terminal]
-    reachable: set[str] = set()
-    while pending:
-        node_id = pending.pop()
-        if node_id not in reachable:
-            reachable.add(node_id)
-            pending.extend(graph[node_id])
-    unreachable = nodes.keys() - reachable
+    _check_short_circuit_order(nodes, graph)
+    roots = [terminal, *(node.id for node in nodes.values() if isinstance(node, SinkNode))]
+    unreachable = nodes.keys() - _dependency_closure(graph, roots)
     if unreachable:
         names = ", ".join(map(repr, sorted(unreachable)))
         raise PlanDefinitionError(f"{names}: unreachable from terminal {terminal!r}")
@@ -383,20 +432,22 @@ def _component_identity(node: PlanNode, component: object) -> tuple[str, str | N
 # The digest payload is a JSON object with "nodes" and "terminal". Nodes are
 # sorted by ID. Each record contains its kind and dataclass fields, with an
 # adapter or selector represented by [adapter_id, config_digest] (null for an
-# absent digest). Sort object keys, codes, capabilities and gates; preserve
-# child and alternative order. Use compact, non-ASCII-escaping JSON encoded
+# absent digest). Sort object keys, codes, capabilities, and transform inputs;
+# preserve child and alternative order. Use compact, non-ASCII-escaping JSON encoded
 # as UTF-8 with surrogatepass, so astral code points and surrogate spellings
 # remain distinct in the bytes fed to SHA-256.
 def _plan_identity(nodes: Mapping[str, PlanNode], terminal: str) -> str:
     records = []
-    for _, node in sorted(nodes.items()):
+    for node in nodes.values():
         record: dict[str, object] = {"kind": node.kind}
         for node_field in fields(node):
             name = node_field.name
             value = getattr(node, name)
             if name in ("adapter", "selector"):
                 value = _component_identity(node, value)
-            elif name in ("codes", "capabilities", "gates"):
+            elif name in ("gates", "bindings", "views"):
+                value = sorted(set(value))
+            elif name in ("codes", "capabilities"):
                 value = sorted(value)
             record[name] = value
         records.append(record)
@@ -413,9 +464,15 @@ def _plan_identity(nodes: Mapping[str, PlanNode], terminal: str) -> str:
 class ProcessingPlan:
     """A checked, immutable graph of processing nodes with one terminal.
 
-    The node table is a read-only snapshot. The identity is a SHA-256 digest
-    of the plan structure and the components' declared identities at
+    The node table is a read-only snapshot in ascending node-ID order. The
+    terminal and all sinks are execution roots. The identity is a SHA-256
+    digest of the plan structure and the components' declared identities at
     construction. Adapters and selectors themselves are retained by reference.
+
+    Execution follows the canonical structure: dependencies run first,
+    independent nodes run in ascending node-ID order, and gates are evaluated
+    in ascending gate-ID order. Plans with equal identity produce equal
+    execution records.
 
     :raises PlanDefinitionError: The graph or a component identity is invalid.
     """
@@ -441,12 +498,13 @@ class ProcessingPlan:
         if not isinstance(terminal, str):
             raise TypeError("terminal must be a string")
         terminal = str.__str__(terminal)
+        nodes = dict(sorted(nodes.items()))
         _check_ports(nodes, terminal, gate_targets)
         for gate, target in gate_targets.items():
             transform = cast(TransformNode, nodes[target])
             nodes[target] = replace(transform, gates=(*transform.gates, gate))
         _check_ownership(nodes, terminal)
-        _check_cycles_and_reachability(nodes, terminal)
+        _check_graph(nodes, terminal)
         object.__setattr__(self, "nodes", MappingProxyType(nodes))
         object.__setattr__(self, "terminal", terminal)
         object.__setattr__(self, "identity", _plan_identity(nodes, terminal))
@@ -525,14 +583,21 @@ class PlanBuilder:
         return self._add(BindNode(id, source, using))
 
     def transform(
-        self, id: str, *, using: object, source: str, require_valid: bool | str = True
+        self,
+        id: str,
+        *,
+        using: object,
+        source: str,
+        require_valid: bool | str = True,
+        bindings: Sequence[str] = (),
+        views: Sequence[str] = (),
     ) -> PlanBuilder:
         """Transform a document with the given adapter.
 
         ``True`` derives gates from unowned validations and groups with the
         same source. ``False`` disables derived gates. A string names one
-        validation or group. Derived gates precede any explicitly authored
-        gates, which are preserved in declaration order.
+        validation or group. ``bindings`` names bind nodes; ``views`` names
+        ungrouped validation nodes.
         """
         if isinstance(require_valid, str):
             require_valid = _name(require_valid, f"{_name_label(id)}: require_valid")
@@ -542,7 +607,13 @@ class PlanBuilder:
             raise PlanDefinitionError(
                 f"{_name_label(id)}: require_valid must be True, False, or a node ID"
             )
-        node = TransformNode(id, source, using)
+        node = TransformNode(
+            id,
+            source,
+            using,
+            bindings=_copy_names(id, "bindings", bindings, allow_empty=True),
+            views=_copy_names(id, "views", views, allow_empty=True),
+        )
         self._add(node)
         self._require_valid[node.id] = require_valid
         return self
@@ -593,14 +664,14 @@ class PlanBuilder:
         return self._add(SinkNode(id, source, using, destination))
 
     def build(self, terminal: str) -> ProcessingPlan:
-        """Resolve gates and freeze a graph reachable from ``terminal``.
+        """Resolve gates and freeze a graph reachable from ``terminal`` and its sinks.
 
         :raises PlanDefinitionError: A node reference, connection, or other
             plan definition is invalid.
         """
         nodes = dict(self._nodes)
         owned = {member for member, _ in _members_and_owners(self._nodes)}
-        for transform_id, policy in self._require_valid.items():
+        for transform_id, policy in sorted(self._require_valid.items()):
             transform = cast(TransformNode, self._nodes[transform_id])
             if isinstance(policy, str):
                 actions = [policy]

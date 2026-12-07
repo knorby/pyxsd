@@ -28,6 +28,83 @@ def test_format_rejects_invalid_text_fields(field, value, error):
         FormatRef(**({"media_type": "application/xml"} | {field: value}))
 
 
+class MisleadingText(str):
+    def __str__(self):
+        return "different text"
+
+    def strip(self):
+        return self if str.strip(self) else "not blank"
+
+    def lower(self):
+        return "not lowercase"
+
+    def __len__(self):
+        return 0
+
+    def __eq__(self, other):
+        return False
+
+    __hash__ = str.__hash__
+
+
+def test_format_stores_plain_underlying_text():
+    format = FormatRef(*(MisleadingText(text) for text in (" TEXT/XML ", "P", "V", "B", "C")))
+    for name, text in (
+        ("media_type", "text/xml"),
+        ("profile", "P"),
+        ("version", "V"),
+        ("packaging", "B"),
+        ("catalog_id", "C"),
+    ):
+        assert type(getattr(format, name)) is str
+        assert getattr(format, name) == text
+    with pytest.raises(ValueError, match="profile"):
+        FormatRef("text/xml", profile=MisleadingText(" \t"))
+
+
+def test_source_stores_plain_underlying_text():
+    source = SourceRef(
+        MisleadingText("invoice"), MisleadingText("file:///invoice"), MisleadingText("a" * 64)
+    )
+    for value, text in (
+        (source.source_id, "invoice"),
+        (source.base_uri, "file:///invoice"),
+        (source.sha256, "a" * 64),
+    ):
+        assert type(value) is str
+        assert value == text
+    with pytest.raises(ValueError, match="sha256"):
+        SourceRef("invoice", " ", MisleadingText("A" * 64))
+
+
+@pytest.mark.parametrize(("base_uri", "error"), [(" ", ValueError), (42, TypeError)])
+def test_source_rejects_invalid_base_uri(base_uri, error):
+    with pytest.raises(error, match="base_uri"):
+        SourceRef("source", base_uri)
+
+
+@pytest.mark.parametrize(("action_id", "error"), [("", ValueError), (42, TypeError)])
+def test_provenance_rejects_invalid_action_id(action_id, error):
+    with pytest.raises(error, match="action_id"):
+        DocumentProvenance(SourceRef("source"), action_id=action_id)
+
+
+def test_provenance_stores_plain_underlying_text():
+    provenance = DocumentProvenance(
+        SourceRef("source"),
+        action_id=MisleadingText("transform"),
+        details={MisleadingText("profile"): MisleadingText("invoice")},
+    )
+    assert type(provenance.action_id) is str
+    assert provenance.action_id == "transform"
+    assert provenance.details == {"profile": "invoice"}
+    ((key, value),) = provenance.details.items()
+    assert type(key) is type(value) is str
+    assert provenance == DocumentProvenance(
+        provenance.source, action_id="transform", details={"profile": "invoice"}
+    )
+
+
 def test_source_records_identity_uri_and_digest():
     assert SourceRef("memory").sha256 is None
     digest = "0123456789abcdef" * 4
@@ -139,22 +216,21 @@ def test_provenance_repr_omits_deep_parent_history():
     assert "first-action" not in text
 
 
-def test_provenance_compares_shared_ancestry_without_repeating_pairs():
+def test_provenance_compares_shared_ancestry_without_repeating_pairs(monkeypatch):
     depth = 12
     comparisons = 0
 
-    class CountingSource(SourceRef):
-        __slots__ = ()
-        __hash__ = SourceRef.__hash__
+    compare = SourceRef.__eq__
 
-        def __eq__(self, other: object) -> bool:
-            nonlocal comparisons
-            comparisons += 1
-            assert comparisons <= depth + 1
-            return super().__eq__(other)
+    def count(left, right):
+        nonlocal comparisons
+        comparisons += 1
+        assert comparisons <= depth + 1
+        return compare(left, right)
 
-    left = DocumentProvenance(CountingSource("source"))
-    right = DocumentProvenance(CountingSource("source"))
+    monkeypatch.setattr(SourceRef, "__eq__", count)
+    left = DocumentProvenance(SourceRef("source"))
+    right = DocumentProvenance(SourceRef("source"))
     for _ in range(depth):
         left = DocumentProvenance(left.source, (left, left))
         right = DocumentProvenance(right.source, (right, right))
@@ -186,7 +262,9 @@ class TaggedProvenance(DocumentProvenance):
 @pytest.fixture(scope="module")
 def deep_tagged_histories():
     source = SourceRef("memory")
-    return _deep_history(TaggedProvenance(source)), _deep_history(TaggedProvenance(source))
+    return tuple(
+        TaggedProvenance(source, (_deep_history(DocumentProvenance(source)),)) for _ in range(2)
+    )
 
 
 def test_provenance_compares_deep_tagged_histories(deep_tagged_histories):
@@ -197,9 +275,8 @@ def test_provenance_compares_deep_tagged_histories(deep_tagged_histories):
 
 def test_provenance_looks_up_deep_tagged_history_keys(deep_tagged_histories):
     original, equal = deep_tagged_histories
-    first_key = DocumentProvenance(original.source, (original,))
-    equal_key = DocumentProvenance(equal.source, (equal,))
-    assert {first_key: "latest"}[equal_key] == "latest"
+    assert DocumentProvenance.__hash__(original) == DocumentProvenance.__hash__(equal)
+    assert {original: "latest"}[equal] == "latest"
 
 
 def test_provenance_requires_the_same_class():
@@ -208,7 +285,8 @@ def test_provenance_requires_the_same_class():
     tagged = TaggedProvenance(source)
     assert base != tagged
     assert tagged != base
-    assert DocumentProvenance(source, (base,)) != DocumentProvenance(source, (tagged,))
+    with pytest.raises(TypeError, match="parents"):
+        DocumentProvenance(source, (tagged,))
 
 
 @pytest.mark.parametrize(
@@ -221,11 +299,11 @@ def test_provenance_requires_the_same_class():
     ],
     ids=["source", "action_id", "details", "parent_count"],
 )
-def test_provenance_compares_base_fields_of_subclass_parents(changes):
+def test_provenance_compares_subclass_roots_by_base_fields(changes):
     source = SourceRef("memory")
     original = TaggedProvenance(source)
     changed = TaggedProvenance(**({"source": source} | changes))
-    assert DocumentProvenance(source, (original,)) != DocumentProvenance(source, (changed,))
+    assert DocumentProvenance.__eq__(original, changed) is False
 
 
 def test_provenance_equality_ignores_subclass_fields():
@@ -234,24 +312,38 @@ def test_provenance_equality_ignores_subclass_fields():
     second = TaggedProvenance(source, tag=2)
     assert first != second
     assert DocumentProvenance.__eq__(first, second) is True
-    assert DocumentProvenance(source, (first,)) == DocumentProvenance(source, (second,))
 
 
-def test_provenance_hash_ignores_parent_subclass_hash_overrides():
+def test_provenance_base_hash_ignores_subclass_fields():
     source = SourceRef("memory")
     first = TaggedProvenance(source, tag=1)
     second = TaggedProvenance(source, tag=2)
     assert hash(first) != hash(second)
     assert DocumentProvenance.__hash__(first) == DocumentProvenance.__hash__(second)
 
-    first_key = DocumentProvenance(source, (first,))
-    equal_key = DocumentProvenance(source, (second,))
-    assert hash(first_key) == hash(equal_key)
-    assert {first_key: "value"}[equal_key] == "value"
+
+class DerivedSource(SourceRef):
+    pass
+
+
+@pytest.mark.parametrize(
+    "source", [DerivedSource("source"), DocumentProvenance(SourceRef("source")), object()]
+)
+def test_provenance_sources_require_exact_source_ref(source):
+    with pytest.raises(TypeError, match="source"):
+        DocumentProvenance(source)
+    with pytest.raises(TypeError, match="source"):
+        SectionProvenance("items", "validate", source, 0)
+
+
+def test_provenance_documents_construction_cost_and_cycle_recheck():
+    text = DocumentProvenance.__doc__.lower()
+    for concept in ("iterative", "quadratic", "cycle"):
+        assert concept in text
 
 
 def test_section_provenance_records_element_node_ids(xml_document, memory_provenance):
-    source = memory_provenance()
+    source = memory_provenance().source
     root = xml_document.root_element
     assert root is not None
     first, second = root.children
@@ -270,11 +362,31 @@ def test_section_provenance_records_element_node_ids(xml_document, memory_proven
 
 @pytest.mark.parametrize("bad_id", [True, "1"])
 def test_section_provenance_rejects_invalid_node_ids(memory_provenance, bad_id):
-    source = memory_provenance()
+    source = memory_provenance().source
     with pytest.raises(TypeError, match="candidate_node_id"):
         SectionProvenance("items", "validate", source, bad_id)
     with pytest.raises(TypeError, match="source_node_ids"):
         SectionProvenance("items", "validate", source, 0, [1, bad_id])
+
+
+def test_section_provenance_stores_plain_underlying_text():
+    section = SectionProvenance(
+        MisleadingText("items"), MisleadingText("validate"), SourceRef("source"), 0
+    )
+    assert type(section.section_id) is type(section.action_id) is str
+    assert (section.section_id, section.action_id) == ("items", "validate")
+
+
+@pytest.mark.parametrize("field", ["section_id", "action_id"])
+def test_section_provenance_rejects_non_string_ids(field):
+    fields = {
+        "section_id": "items",
+        "action_id": "validate",
+        "source": SourceRef("source"),
+        "candidate_node_id": 0,
+    }
+    with pytest.raises(TypeError, match=field):
+        SectionProvenance(**(fields | {field: 42}))
 
 
 def test_validity_has_exactly_three_members():
@@ -288,7 +400,7 @@ def test_validity_has_exactly_three_members():
         (SourceRef("a"), "source_id", "b"),
         (DocumentProvenance(SourceRef("a")), "action_id", "validate"),
         (
-            SectionProvenance("a", "validate", DocumentProvenance(SourceRef("a")), 0),
+            SectionProvenance("a", "validate", SourceRef("a"), 0),
             "section_id",
             "b",
         ),

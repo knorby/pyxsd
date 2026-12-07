@@ -31,10 +31,11 @@ class PipelineDocument:
     """An immutable snapshot of an XDM sequence, format, and provenance.
 
     The sequence is copied into a tuple. The XDM items and any resources are
-    retained by identity. Native mappings, text and byte strings, non-iterable
-    input, and sequence members that are not :class:`XdmItem` instances raise
-    :exc:`TypeError`. Convert native values with :func:`pyxsd.xdm.as_xdm` before
-    constructing a snapshot.
+    retained by identity. The format, provenance, and any resource bag must
+    have the exact declared types. Native mappings, text and byte strings,
+    non-iterable input, and sequence members that are not :class:`XdmItem`
+    instances raise :exc:`TypeError`. Convert native values with
+    :func:`pyxsd.xdm.as_xdm` before constructing a snapshot.
     """
 
     _xdm: XdmSequence
@@ -62,6 +63,15 @@ class PipelineDocument:
         for position, item in enumerate(items):
             if not isinstance(item, XdmItem):
                 raise TypeError(f"xdm member at position {position} must be an XDM item")
+        if type(format) is not FormatRef:
+            raise TypeError("format must be a FormatRef")
+        if type(provenance) is not DocumentProvenance:
+            raise TypeError("provenance must be a DocumentProvenance")
+        if resources is not None:
+            from pyxsd.pipeline.resources import ResourceBag
+
+            if type(resources) is not ResourceBag:
+                raise TypeError("resources must be a ResourceBag or None")
         object.__setattr__(self, "_xdm", items)
         object.__setattr__(self, "format", format)
         object.__setattr__(self, "provenance", provenance)
@@ -88,10 +98,11 @@ class PipelineDocument:
         """Create a derived snapshot with this snapshot's provenance as parent.
 
         The new snapshot shares the original source and resources, and keeps
-        the format unless one is supplied. A non-string action ID raises
-        :exc:`TypeError`; an empty action ID raises :exc:`ValueError`.
+        the format unless an exact :class:`FormatRef` is supplied. A non-string
+        action ID raises :exc:`TypeError`; an empty action ID raises
+        :exc:`ValueError`.
         """
-        _nonempty_string(action_id, "action_id")
+        action_id = _nonempty_string(action_id, "action_id")
         provenance = DocumentProvenance(
             source=self.provenance.source, parents=(self.provenance,), action_id=action_id
         )
@@ -108,8 +119,9 @@ class ValidatedXdmView:
     """An action's independent validated tree and optional schema pool.
 
     The view holds one :class:`XdmDocument` or :class:`XdmNode` by identity and
-    tuples the supplied section mappings in order. Non-node XDM or non-section
-    mappings raise :exc:`TypeError`.
+    tuples the supplied section mappings in order. The source and section
+    mappings must have the exact declared pipeline value types. Invalid field
+    types raise :exc:`TypeError`; an empty action ID raises :exc:`ValueError`.
     """
 
     action_id: str
@@ -123,9 +135,12 @@ class ValidatedXdmView:
             raise TypeError(_TREE_REQUIRED)
         sections = tuple(self.sections)
         for section in sections:
-            if not isinstance(section, SectionProvenance):
+            if type(section) is not SectionProvenance:
                 raise TypeError("sections must contain SectionProvenance values")
+        if type(self.source) is not DocumentProvenance:
+            raise TypeError("source must be a DocumentProvenance")
         object.__setattr__(self, "sections", sections)
+        object.__setattr__(self, "action_id", _nonempty_string(self.action_id, "action_id"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,11 +166,14 @@ class Occurrence:
             raise TypeError("item must be an XDM item")
         if not isinstance(self.action_id, str):
             raise TypeError("action_id must be a string")
-        if not isinstance(self.origin, DocumentProvenance):
+        object.__setattr__(self, "action_id", str.__str__(self.action_id))
+        if type(self.origin) is not DocumentProvenance:
             raise TypeError("origin must be a DocumentProvenance")
         _require_integer(self.ordinal, "ordinal")
-        if self.ordinal < 0:
+        ordinal = int.__int__(self.ordinal)
+        if ordinal < 0:
             raise ValueError("ordinal must be non-negative")
+        object.__setattr__(self, "ordinal", ordinal)
         if self.node_id is not None:
             _require_integer(self.node_id, "node_id")
             if not isinstance(self.item, XdmNode):

@@ -44,9 +44,10 @@ def _validate_uri(uri: str) -> None:
         raise ResourceUriError(f"resource URI contains a dot segment: {uri!r}")
 
 
-def _uri_key(uri: str) -> str:
+def _checked_uri(uri: str) -> tuple[str, str]:
     if not isinstance(uri, str):
         raise TypeError("uri must be a string")
+    uri = str.__str__(uri)
     try:
         uri.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -55,7 +56,7 @@ def _uri_key(uri: str) -> str:
     normalized = normalize("NFKC", uri)
     if normalized != uri:
         _validate_uri(normalized)
-    return normalized.casefold()
+    return uri, normalized.casefold()
 
 
 @contextmanager
@@ -87,8 +88,10 @@ class ResourceBagLimits:
         ):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise TypeError(f"{name} must be an integer")
+            value = int.__int__(value)
             if value < 0:
                 raise ValueError(f"{name} must be non-negative")
+            object.__setattr__(self, name, value)
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -119,18 +122,18 @@ class PipelineResource:
         format: FormatRef | None = None,
         origin: SourceRef,
     ) -> None:
-        key = _uri_key(uri)
+        uri, key = _checked_uri(uri)
         buffer_type = type(data)
         if not issubclass(buffer_type, (bytes, bytearray, memoryview)):
             raise TypeError("data must be bytes, bytearray, or memoryview")
-        if not isinstance(origin, SourceRef):
+        if type(origin) is not SourceRef:
             raise TypeError("origin must be a SourceRef")
-        if format is not None and not isinstance(format, FormatRef):
+        if format is not None and type(format) is not FormatRef:
             raise TypeError("format must be a FormatRef or None")
         if media_type is not None:
             if not isinstance(media_type, str):
                 raise TypeError("media_type must be a string or None")
-            media_type = media_type.strip().lower()
+            media_type = str.__str__(media_type).strip().lower()
         # Snapshot the backing bytes using the built-in buffer methods. The
         # real type keeps subclass hooks out of both dispatch and conversion.
         if issubclass(buffer_type, bytes):
@@ -215,6 +218,8 @@ class ResourceBag:
 
     URIs are indexed by their NFKC and case-folded spelling. Limits are
     checked during admission, including on replacement; ``None`` is unlimited.
+    Admission stores the counted bytes of the base payload, so only exact
+    :class:`PipelineResource` values are admitted.
 
     :raises ResourceUriError: If two entries have the same URI key.
     :raises ResourceLimitError: If admission would exceed any supplied limit.
@@ -228,13 +233,13 @@ class ResourceBag:
     def __init__(
         self, resources: Iterable[PipelineResource] = (), *, limits: ResourceBagLimits | None = None
     ) -> None:
-        if limits is not None and not isinstance(limits, ResourceBagLimits):
+        if limits is not None and type(limits) is not ResourceBagLimits:
             raise TypeError("limits must be a ResourceBagLimits or None")
         admitted: list[PipelineResource] = []
         positions: dict[str, int] = {}
         total_bytes = 0
         for resource in resources:
-            if not isinstance(resource, PipelineResource):
+            if type(resource) is not PipelineResource:
                 raise TypeError("resource must be a PipelineResource")
             prior_position = positions.get(resource._key)
             if prior_position is not None:
@@ -272,7 +277,8 @@ class ResourceBag:
         :raises ResourceUriError: If the URI or its NFKC form is unsafe.
         :raises KeyError: If the URI key is not in the bag.
         """
-        return self.resources[self._positions[_uri_key(uri)]]
+        _, key = _checked_uri(uri)
+        return self.resources[self._positions[key]]
 
     def replace(self, resource: PipelineResource) -> ResourceBag:
         """Return a new bag with the matching URI key replaced in place.
@@ -281,7 +287,7 @@ class ResourceBag:
         :raises KeyError: If the replacement URI key is not in the bag.
         :raises ResourceLimitError: If the new bag would exceed a limit.
         """
-        if not isinstance(resource, PipelineResource):
+        if type(resource) is not PipelineResource:
             raise TypeError("resource must be a PipelineResource")
         position = self._positions[resource._key]
         return ResourceBag(

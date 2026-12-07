@@ -15,6 +15,7 @@ from pyxsd.pipeline import (
     Occurrence,
     OccurrenceSet,
     PipelineDocument,
+    ResourceBag,
     SectionProvenance,
     SourceRef,
     ValidatedXdmView,
@@ -24,7 +25,7 @@ from pyxsd.xdm import XdmArray, as_xdm
 
 def test_transform_provenance_preserves_original_source(xml_document):
     source = DocumentProvenance(SourceRef("invoice.xml", sha256="a" * 64))
-    resources = object()
+    resources = ResourceBag()
     original = PipelineDocument(
         (xml_document,), FormatRef("application/xml"), provenance=source, resources=resources
     )
@@ -66,6 +67,67 @@ def test_replace_xdm_requires_nonempty_string_action_id(memory_provenance, actio
     original = PipelineDocument((), FormatRef("application/xml"), provenance=memory_provenance())
     with pytest.raises(error, match="action_id"):
         original.replace_xdm((), action_id=action_id)
+
+
+class MisleadingAction(str):
+    def __len__(self):
+        return 0
+
+    def __str__(self):
+        return "wrong action"
+
+
+def test_actions_store_plain_underlying_text(xml_document, memory_provenance):
+    source = memory_provenance()
+    action = MisleadingAction("process")
+    document = PipelineDocument((), FormatRef("text/xml"), provenance=source)
+    replacement = document.replace_xdm((), action_id=action)
+    for value in (
+        replacement.provenance.action_id,
+        ValidatedXdmView(action, xml_document, source).action_id,
+        Occurrence(xml_document, action, source, 0, None, None).action_id,
+    ):
+        assert type(value) is str
+        assert value == "process"
+
+
+class DerivedFormat(FormatRef):
+    pass
+
+
+class DerivedBag(ResourceBag):
+    pass
+
+
+class DerivedProvenance(DocumentProvenance):
+    pass
+
+
+class DerivedSection(SectionProvenance):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("format", DerivedFormat("text/xml")),
+        ("format", object()),
+        ("resources", DerivedBag()),
+        ("resources", object()),
+        ("provenance", DerivedProvenance(SourceRef("source"))),
+        ("provenance", object()),
+    ],
+)
+def test_document_metadata_has_exact_pipeline_types(memory_provenance, field, value):
+    fields = {"format": FormatRef("text/xml"), "provenance": memory_provenance()}
+    with pytest.raises(TypeError, match=field):
+        PipelineDocument((), **(fields | {field: value}))
+
+
+def test_replace_xdm_rejects_derived_format(memory_provenance):
+    document = PipelineDocument((), FormatRef("text/xml"), provenance=memory_provenance())
+    with pytest.raises(TypeError, match="format"):
+        document.replace_xdm((), action_id="replace", format=DerivedFormat("text/xml"))
 
 
 def test_tree_rejects_non_tree_and_multi_item_values(memory_provenance):
@@ -143,7 +205,7 @@ def test_validated_view_is_a_separate_snapshot(xml_document, memory_provenance):
     snapshot = PipelineDocument((xml_document,), FormatRef("application/xml"), provenance=source)
     root = xml_document.root_element
     assert root is not None
-    section = SectionProvenance("items", "validate", source, root.node_id)
+    section = SectionProvenance("items", "validate", source.source, root.node_id)
     sections = [section]
     pool = object()
     view = ValidatedXdmView("validate", root, source, pool, sections)
@@ -174,6 +236,22 @@ def test_validated_view_rejects_xdm_sequences_and_non_node_items(xml_document, m
 def test_validated_view_rejects_non_section_members(xml_document, memory_provenance):
     with pytest.raises(TypeError, match="sections"):
         ValidatedXdmView("validate", xml_document, memory_provenance(), sections=["items"])
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("source", DerivedProvenance(SourceRef("source")), TypeError),
+        ("source", object(), TypeError),
+        ("sections", (DerivedSection("items", "validate", SourceRef("source"), 0),), TypeError),
+        ("action_id", None, TypeError),
+        ("action_id", "", ValueError),
+    ],
+)
+def test_validated_view_checks_metadata(xml_document, memory_provenance, field, value, error):
+    fields = {"action_id": "validate", "xdm": xml_document, "source": memory_provenance()}
+    with pytest.raises(error, match=field):
+        ValidatedXdmView(**(fields | {field: value}))
 
 
 def test_occurrence_retains_exact_selection_and_copies_its_path(xml_document, memory_provenance):
@@ -216,6 +294,7 @@ def test_occurrence_supports_a_frozen_slotted_subclass(memory_provenance):
         ("item", "text", TypeError),
         ("action_id", None, TypeError),
         ("origin", SourceRef("memory"), TypeError),
+        ("origin", DerivedProvenance(SourceRef("memory")), TypeError),
         ("ordinal", "0", TypeError),
         ("ordinal", True, TypeError),
         ("ordinal", -1, ValueError),
@@ -243,6 +322,31 @@ def test_occurrence_rejects_invalid_fields(xml_document, memory_provenance, fiel
 def test_occurrence_rejects_a_node_id_for_an_atomic_item(memory_provenance):
     with pytest.raises(TypeError, match="node_id"):
         Occurrence(as_xdm(42)[0], "select", memory_provenance(), 0, 1, None)
+
+
+def test_occurrence_reads_plain_ordinal_before_validation_and_position_check(memory_provenance):
+    class MisleadingOrdinal(int):
+        def __lt__(self, other):
+            return False
+
+        def __int__(self):
+            return 0
+
+        def __index__(self):
+            return 0
+
+        def __ne__(self, other):
+            return False
+
+    item = as_xdm("value")[0]
+    source = memory_provenance()
+    occurrence = Occurrence(item, "select", source, MisleadingOrdinal(1), None, None)
+    assert type(occurrence.ordinal) is int
+    assert occurrence.ordinal == 1
+    with pytest.raises(ValueError, match="position 0"):
+        OccurrenceSet((occurrence,))
+    with pytest.raises(ValueError, match="ordinal"):
+        Occurrence(item, "select", source, MisleadingOrdinal(-1), None, None)
 
 
 def test_occurrence_set_is_an_immutable_ordered_sequence(memory_provenance):
@@ -315,9 +419,20 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 for name in documents:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.documents"
                 assert "pyxsd.pipeline.errors" not in sys.modules
+                assert "pyxsd.pipeline.resources" not in sys.modules
+                before_documents = set(sys.modules)
+                format = pipeline.FormatRef("text/xml")
+                source = pipeline.DocumentProvenance(pipeline.SourceRef("source"))
+                pipeline.PipelineDocument((), format, provenance=source)
+                pipeline.PipelineDocument(
+                    (), format, provenance=source, resources=pipeline.ResourceBag()
+                )
+                assert {
+                    name for name in set(sys.modules) - before_documents
+                    if name.startswith("pyxsd.")
+                } == {"pyxsd.pipeline.errors", "pyxsd.pipeline.resources"}
                 for name in errors:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.errors"
-                assert "pyxsd.pipeline.resources" not in sys.modules
                 for name in resources:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.resources"
                 assert "pyxsd.pipeline.plans" not in sys.modules

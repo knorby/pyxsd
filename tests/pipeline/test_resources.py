@@ -76,6 +76,70 @@ def test_resource_uris_must_be_strings(uri):
         PipelineResource.from_bytes(uri, b"x", origin=memory_source())
 
 
+class MisleadingResourceText(str):
+    def __str__(self):
+        return "substituted"
+
+    def split(self, *args, **kwargs):
+        return ["hidden"]
+
+    def startswith(self, *args, **kwargs):
+        return False
+
+    def encode(self, *args, **kwargs):
+        return b"substituted"
+
+    def strip(self):
+        return self
+
+    def lower(self):
+        return "not lowercase"
+
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+    __hash__ = str.__hash__
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("dir/../doc", "dot segment"),
+        ("dir/\uff0e\uff0e/doc", "dot segment"),
+        ("/absolute", "absolute path"),
+        ("dir/\ud800", "UTF-8"),
+    ],
+)
+def test_uri_rules_apply_to_underlying_text_in_admission_and_lookup(text, reason):
+    uri = MisleadingResourceText(text)
+    with pytest.raises(ResourceUriError, match=reason):
+        text_resource(uri, "data")
+    with pytest.raises(ResourceUriError, match=reason):
+        ResourceBag().get(uri)
+
+
+def test_resources_store_plain_underlying_text_and_lookup_by_it():
+    resource = PipelineResource.from_bytes(
+        MisleadingResourceText("Dir/\uff38.xml"),
+        b"x",
+        media_type=MisleadingResourceText(" TEXT/XML "),
+        origin=SourceRef(MisleadingResourceText("origin")),
+    )
+    assert type(resource.uri) is type(resource.media_type) is type(resource.origin.source_id) is str
+    assert (resource.uri, resource.media_type, resource.origin.source_id) == (
+        "Dir/\uff38.xml",
+        "text/xml",
+        "origin",
+    )
+    bag = ResourceBag([resource])
+    assert bag.get(MisleadingResourceText("dir/x.XML")) is resource
+    with pytest.raises(ResourceUriError, match="collision"):
+        ResourceBag([resource, text_resource("dir/x.xml", "other")])
+
+
 def test_materialized_path_expires_and_neutralizes_unicode_collisions():
     first = text_resource("word/document.xml", "<document/>")
     second = text_resource("word/\N{FULLWIDTH LATIN CAPITAL LETTER D}ocument.xml", "<other/>")
@@ -237,6 +301,26 @@ def test_origin_is_checked_before_snapshotting_a_released_view():
         PipelineResource.from_bytes("document.xml", view, origin="memory")
 
 
+def test_resource_constructor_checks_uri_before_other_arguments():
+    with pytest.raises(ResourceUriError, match="dot segment"):
+        PipelineResource.from_bytes(MisleadingResourceText("dir/../file"), None, origin=None)
+
+
+def test_resource_metadata_rejects_subclasses():
+    class DerivedOrigin(SourceRef):
+        pass
+
+    class DerivedFormat(FormatRef):
+        pass
+
+    with pytest.raises(TypeError, match="origin"):
+        PipelineResource.from_bytes("file", b"x", origin=DerivedOrigin("source"))
+    with pytest.raises(TypeError, match="format"):
+        PipelineResource.from_bytes(
+            "file", b"x", origin=memory_source(), format=DerivedFormat("text/xml")
+        )
+
+
 @pytest.mark.parametrize(("name", "value"), [("media_type", 7), ("format", "application/xml")])
 def test_optional_resource_metadata_has_the_declared_type(name, value):
     with pytest.raises(TypeError, match=name):
@@ -334,6 +418,40 @@ def test_limits_are_frozen_and_slotted():
         limits.max_entries = 1
 
 
+def test_bag_budgets_use_plain_underlying_integers():
+    class MisleadingLimit(int):
+        def __lt__(self, other):
+            return False
+
+        def __int__(self):
+            return 100
+
+        def __index__(self):
+            return 100
+
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return 0
+
+    limits = ResourceBagLimits(MisleadingLimit(1), MisleadingLimit(2), MisleadingLimit(2))
+    assert all(
+        type(value) is int
+        for value in (limits.max_entries, limits.max_entry_bytes, limits.max_total_bytes)
+    )
+    assert limits == ResourceBagLimits(1, 2, 2)
+    assert hash(limits) == hash(ResourceBagLimits(1, 2, 2))
+    assert (
+        ResourceBag([text_resource("first", "ab")], limits=limits).get("first").read_bytes()
+        == b"ab"
+    )
+    with pytest.raises(ResourceLimitError, match="max_entry_bytes=2"):
+        ResourceBag([text_resource("first", "abc")], limits=limits)
+    with pytest.raises(ValueError, match="max_entries"):
+        ResourceBagLimits(MisleadingLimit(-1), 0, 0)
+
+
 def test_empty_bag_honors_zero_limits():
     assert ResourceBag().resources == ()
     assert ResourceBag(limits=ResourceBagLimits(0, 0, 0)).resources == ()
@@ -391,6 +509,23 @@ def test_bag_rejects_members_and_limits_outside_their_contracts():
         ResourceBag(limits=object())
     with pytest.raises(TypeError, match="PipelineResource"):
         ResourceBag().replace(memory_source())
+
+
+def test_bag_rejects_subclass_limits_and_resources_on_admission_and_replace():
+    class DerivedLimits(ResourceBagLimits):
+        pass
+
+    class DerivedResource(PipelineResource):
+        def read_bytes(self):
+            return b"not the payload counted at admission"
+
+    resource = DerivedResource.from_bytes("file", b"x", origin=memory_source())
+    with pytest.raises(TypeError, match="limits"):
+        ResourceBag(limits=DerivedLimits(1, 1, 1))
+    with pytest.raises(TypeError, match="resource"):
+        ResourceBag([resource])
+    with pytest.raises(TypeError, match="resource"):
+        ResourceBag([text_resource("file", "old")]).replace(resource)
 
 
 def test_replace_preserves_order_and_original_resource_and_updates_digest():
