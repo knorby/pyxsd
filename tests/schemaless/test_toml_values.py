@@ -628,6 +628,7 @@ def test_a_parser_value_error_that_is_not_a_decode_error_is_still_a_parse_error(
     with pytest.raises(TomlParseError) as caught:
         decode_toml("a = 1")
     assert caught.value.__cause__ is failure
+    assert (caught.value.line, caught.value.column) == (None, None)
 
 
 # --- Malformed text, duplicates, and positions ---------------------------------
@@ -714,19 +715,26 @@ def test_anonymous_sources_report_the_memory_source_without_a_name_prefix():
         assert not str(caught.value).startswith("<memory>")
 
 
+def _decode_failure(text):
+    """Return the genuine ``TOMLDecodeError`` the parser raises for *text*."""
+    with pytest.raises(tomllib.TOMLDecodeError) as caught:
+        tomllib.loads(text)
+    return caught.value
+
+
 def test_parse_error_keeps_the_position_the_parser_exposes(monkeypatch):
-    for attributes, expected in (({"lineno": 3, "colno": 7}, (3, 7)), ({}, (None, None))):
-        failure = tomllib.TOMLDecodeError("Invalid statement")
+    # Set the attributes an exposing interpreter provides; constructing the
+    # error directly is deprecated where those attributes exist.
+    failure = _decode_failure("a = 1\nb = ")
+    failure.lineno, failure.colno = 3, 7
 
-        def fail(text, failure=failure):
-            raise failure
+    def fail(text):
+        raise failure
 
-        for name, value in attributes.items():
-            setattr(failure, name, value)
-        monkeypatch.setattr(tomllib, "loads", fail)
-        with pytest.raises(TomlParseError) as caught:
-            decode_toml("a = 1")
-        assert (caught.value.line, caught.value.column) == expected
+    monkeypatch.setattr(tomllib, "loads", fail)
+    with pytest.raises(TomlParseError) as caught:
+        decode_toml("a = 1")
+    assert (caught.value.line, caught.value.column) == (3, 7)
 
 
 def test_real_parser_positions_are_absent_or_a_pair_of_positive_integers():
