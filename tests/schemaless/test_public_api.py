@@ -27,9 +27,11 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "SchemalessParseError",
         "SchemalessRevision",
         "TomlDocument",
+        "TomlJsonProjection",
         "TomlLimitError",
         "TomlLimits",
         "TomlParseError",
+        "TomlProjectionError",
         "TypeCandidate",
         "TypePolicy",
         "XmlMapping",
@@ -48,6 +50,7 @@ DESIGNED_PUBLIC_NAMES = frozenset(
 
 INTERNAL_NAMES = frozenset(
     {
+        "_project_json",
         "SchemaGuidance",
         "SchemaOccurrence",
         "compile_openapi_mapping",
@@ -77,6 +80,9 @@ document = s.from_json('{"n": 1.5}')
 assert document.to_json() == '{"n": 1.5}'
 toml = s.from_toml("n = 1.5")
 assert toml.to_toml() == "n = 1.5\\n"
+assert toml.to_json_document(s.TomlJsonProjection()).to_data() == {"n": 1.5}
+assert "jsonschema" not in sys.modules
+assert "referencing" not in sys.modules
 xml = s.parse_xml(io.StringIO("<r><x>1</x></r>"))
 assert xml.to_string() == "<r><x>1</x></r>"
 """

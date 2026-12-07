@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pyxsd.exceptions import PyXSDError
-from pyxsd.locations import IssueLocation
+from pyxsd.locations import DataLocation, IssueLocation
 from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.validation import ValidationReport
 
@@ -65,6 +65,24 @@ class TomlLimitError(ResourcePolicyError):
     """Native TOML input exceeded one of its structural or byte budgets."""
 
 
+class TomlProjectionError(PyXSDError):
+    """A native TOML value has no encoding under the selected JSON projection.
+
+    ``report`` contains one ``toml-json-projection`` error at the exact data
+    location of the first rejected value in document order.
+    """
+
+    def __init__(self, message: str, *, location: DataLocation) -> None:
+        self.report = ValidationReport(diagnostics_complete=True)
+        self.report.add_error(
+            message,
+            code="toml-json-projection",
+            location=location,
+            location_precision="exact",
+        )
+        super().__init__(self.report.issues[0].format())
+
+
 class JsonSchemaError(PyXSDError):
     """JSON Schema could not be compiled or evaluated for this document."""
 
@@ -78,12 +96,11 @@ class ScalarTypeError(PyXSDError):
 
 
 class XmlMappingError(PyXSDError):
-    """A native JSON value cannot be projected with the supplied mapping.
+    """A native JSON or TOML value cannot be projected with the supplied XML mapping.
 
-    ``report`` carries the structured diagnostics: each issue names the JSON
-    Pointer, the projected XML path, and any other evidence needed to repair
-    the mapping. Projection stops at the first fatal issue, so a failed
-    projection never returns a partial document.
+    ``report`` carries the structured diagnostics, including RFC 6901 data
+    pointers and projected XML paths where available. Projection stops at the
+    first fatal issue, so a failed projection never returns a partial document.
     """
 
     def __init__(self, report: ValidationReport) -> None:

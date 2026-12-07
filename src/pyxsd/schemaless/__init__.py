@@ -15,6 +15,7 @@ from pyxsd.schemaless.errors import (
     SchemalessParseError,
     TomlLimitError,
     TomlParseError,
+    TomlProjectionError,
     XmlMappingError,
 )
 from pyxsd.schemaless.json_document import JsonDocument, from_data, from_json
@@ -24,6 +25,7 @@ from pyxsd.schemaless.nodes import NodeMapping, attribute, child, children, text
 from pyxsd.schemaless.parser import parse_xml
 from pyxsd.schemaless.profile import DocumentProfile, PathProfile, ProfileLimits, TypeCandidate
 from pyxsd.schemaless.toml_document import TomlDocument, from_toml, from_toml_data
+from pyxsd.schemaless.toml_projection import TomlJsonProjection
 from pyxsd.schemaless.toml_values import NativeTomlValue, TomlLimits
 from pyxsd.schemaless.tree import SchemalessElement, SchemalessRevision
 from pyxsd.schemaless.types import ScalarAdapter, TypePolicy
@@ -48,9 +50,11 @@ __all__ = [
     "SchemalessParseError",
     "SchemalessRevision",
     "TomlDocument",
+    "TomlJsonProjection",
     "TomlLimitError",
     "TomlLimits",
     "TomlParseError",
+    "TomlProjectionError",
     "TypeCandidate",
     "TypePolicy",
     "XmlMapping",

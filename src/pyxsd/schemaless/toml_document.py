@@ -1,4 +1,4 @@
-"""A native TOML document: owned storage, RFC 6901 reads, XDM views, XML projection.
+"""A native TOML document: RFC 6901 reads, XDM views, and XML and JSON projection.
 
 A :class:`TomlDocument` owns one root table of the native TOML data model. It
 is deliberately not an XML :class:`~pyxsd.document.Document` and not a
@@ -6,7 +6,8 @@ is deliberately not an XML :class:`~pyxsd.document.Document` and not a
 lists, and every scalar keeps its TOML kind until a view asks for another
 form. No schema evaluates it, so it has no validation report. An explicit
 :class:`~pyxsd.schemaless.XmlMapping` projects the table into a separate XML
-document and never changes it.
+document. A :class:`~pyxsd.schemaless.TomlJsonProjection` controls the
+encodings used to build a separate JSON document.
 
 The document owns a private copy of its table. :meth:`~TomlDocument.value_at`
 and :meth:`~TomlDocument.to_data` return independent containers, so a caller
@@ -21,6 +22,8 @@ from typing import TYPE_CHECKING, Any
 from pyxsd.locations import DataLocation
 from pyxsd.schemaless.data_pointers import pointer_syntax, resolve_pointer
 from pyxsd.schemaless.errors import ScalarTypeError
+from pyxsd.schemaless.json_document import JsonDocument
+from pyxsd.schemaless.toml_projection import TomlJsonProjection, _project_json
 from pyxsd.schemaless.toml_values import (
     NativeTomlValue,
     TomlLimits,
@@ -247,7 +250,7 @@ class TomlDocument:
         against a JSON document, so applying it here raises
         :class:`~pyxsd.schemaless.errors.XmlMappingError` with the code
         ``json-projection-required``. Project this table with
-        ``to_json_document()`` first, then project that JSON document.
+        :meth:`to_json_document` first, then project that JSON document.
 
         Pass *node_mapping* to add Python mixins to matching projected
         occurrences; descriptor ``type=`` entries become occurrence pins on the
@@ -265,6 +268,26 @@ class TomlDocument:
         if not isinstance(mapping, XmlMapping):
             raise TypeError("mapping must be an XmlMapping")
         return _project_document(self, mapping, node_mapping=node_mapping)
+
+    def to_json_document(self, projection: TomlJsonProjection | None = None) -> JsonDocument:
+        """Project native TOML values into a new JSON document with the same source.
+
+        Tables, arrays, strings, booleans, integers, and finite floats retain
+        their values. A :class:`~pyxsd.schemaless.TomlJsonProjection` can opt
+        into string encodings for temporal values and non-finite floats;
+        by default those values are rejected. Offset date-times keep their
+        numeric offset (``Z`` for UTC), including offsets outside the XSD range.
+
+        The result owns its own data and starts with a native JSON scalar
+        policy. To validate it against a JSON Schema, pass its data to
+        :func:`~pyxsd.schemaless.from_data` with ``json_schema=``.
+
+        :raises TomlProjectionError: The policy rejects a value. The report
+            identifies the first rejected value by its exact RFC 6901 pointer.
+        """
+        policy = TomlJsonProjection() if projection is None else projection
+        value = _project_json(self._value, self.source, policy)
+        return JsonDocument._from_owned(value, source=self.source, types=None)
 
     def _xml_lexical(self) -> _ScalarLexical:
         """Return the XSD-compatible scalar spellings of an XML projection."""
