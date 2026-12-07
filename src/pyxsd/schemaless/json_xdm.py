@@ -26,6 +26,7 @@ from typing import TypeVar
 from elementpath.datatypes import UntypedAtomic
 
 from pyxsd.namespaces import XSD_NS
+from pyxsd.schemaless.data_pointers import escape_pointer_segment
 from pyxsd.schemaless.errors import JsonParseError
 from pyxsd.schemaless.json_values import NativeJsonValue
 from pyxsd.xdm.values import (
@@ -252,11 +253,6 @@ def _fold_json(
                 return member
             store(member, parent_key, stack[-1][1])
             segments.pop()
-
-
-def escape_pointer_segment(segment: str) -> str:
-    """Escape one RFC 6901 pointer segment."""
-    return segment.replace("~", "~0").replace("/", "~1")
 
 
 def _atomic(value: NativeJsonValue) -> XdmAtomic:

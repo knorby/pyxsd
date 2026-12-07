@@ -69,7 +69,7 @@ copybutton_exclude = ".linenos"
 llms_txt_summary = (
     "XML schema processing in Python: XSD and RELAX NG bindings, Schematron "
     "validation, and schema-aware XSLT. Compile and inspect schemas, work with "
-    "runtime classes, convert XML/JSON data, and project models and records."
+    "runtime classes, convert XML/JSON/TOML data, and project models and records."
 )
 
 # --- External links (scheduled/manual only, never a per-PR gate) -------------

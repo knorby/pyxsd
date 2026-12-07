@@ -14,8 +14,8 @@ schema's type hierarchy, without generated Python source. XSD types and
 for validation and binding. Schematron supplies rule-based validation and SVRL;
 XSLT 1.0/2.0/3.0 and Python callables transform the resulting documents.
 
-Schema-bound JSON codecs, schemaless XML trees, native JSON documents, and
-optional Pydantic and Arrow adapters extend that model into data workflows.
+Schema-bound JSON codecs, schemaless XML trees, native JSON and TOML documents,
+and optional Pydantic and Arrow adapters extend that model into data workflows.
 Read {doc}`why-pyxsd` for the strengths of this approach and when to choose it.
 Start with {doc}`quickstart` to parse,
 query, edit, and save a document with supplied inputs. For a runnable custom
@@ -31,7 +31,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 
 - Inspect errors and their source occurrences: {doc}`validation`.
 - Understand namespaces and retained data: {doc}`binding` and {doc}`data-model`.
-- Load XML without a schema or work with native JSON: {doc}`schemaless-data`.
+- Load XML without a schema or work with native JSON or TOML:
+  {doc}`schemaless-data`.
 - Import or export XML/JSON conventions and generate JSON Schema:
   {doc}`data-conversion`.
 - Use native RELAX NG schemas, alternatives, and grammar introspection:

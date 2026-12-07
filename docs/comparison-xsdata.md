@@ -110,7 +110,8 @@ integrations.
   arbitrary generated-class instances.
 - **More generator inputs.** xsdata can generate models from XSD, DTD, WSDL
   1.1/SOAP 1.1, XML samples, and JSON samples. pyxsd compiles XSD and RELAX NG
-  schemas; its {doc}`schemaless-data` APIs handle XML and JSON without one.
+  schemas; its {doc}`schemaless-data` APIs handle XML, JSON, and TOML without
+  generated bindings or a schema.
 - **Configurable model generation.** xsdata's generator and binding metadata
   suit projects that need a tailored source model rather than classes derived
   directly during each schema compilation.

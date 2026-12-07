@@ -318,20 +318,24 @@ runtime entry points:
    float, string, list of such values, or string-keyed dictionary of them.
 ```
 
-## Schemaless XML and native JSON
+## Schemaless XML, native JSON, and native TOML
 
-See {doc}`schemaless-data` for schemaless XML, native JSON, XDM maps and
-arrays, typing and profiles, node mappings, explicit XML projection, JSON
-Schema guidance, and OpenAPI XML metadata.
+See {doc}`schemaless-data` for schemaless XML, native JSON, native TOML, XDM
+maps and arrays, typing and profiles, node mappings, explicit XML projection,
+explicit JSON projection, JSON Schema guidance, and OpenAPI XML metadata.
 
-`pyxsd.schemaless` exports `parse_xml`, `from_json`, `from_data`,
-`SchemalessDocument`, `JsonDocument`, `TypePolicy`, `XmlMapping`,
-`MappingRule`, `NodeMapping`, the `attribute`/`text`/`child`/`children`
-descriptors, profile records, scalar adapters, and the family's error types.
+`pyxsd.schemaless` exports `parse_xml`, `from_json`, `from_data`, `from_toml`,
+`from_toml_data`, `SchemalessDocument`, `JsonDocument`, `TomlDocument`,
+`TypePolicy`, `TomlLimits`, `TomlJsonProjection`, `XmlMapping`, `MappingRule`,
+`NodeMapping`, the `attribute`/`text`/`child`/`children` descriptors, profile
+records, scalar adapters, and the family's error types, including
+`TomlParseError`, `TomlLimitError`, and `TomlProjectionError`.
 `SchemalessDocument.schema` is `None`; schema-directed operations fail
 explicitly rather than implying validation. Native JSON values remain
 mappings, lists, `int`/`Decimal`, booleans, strings, or null until
-`to_xdm()` or an explicit `to_xml()` projection is requested.
+`to_xdm()` or an explicit `to_xml()` projection is requested. Native TOML
+values keep their TOML scalar kinds, including native temporals and non-finite
+floats, until the same explicit views are requested.
 
 ```{eval-rst}
 .. py:function:: pyxsd.schemaless.parse_xml
@@ -346,6 +350,15 @@ mappings, lists, `int`/`Decimal`, booleans, strings, or null until
 
    Copy Python data into a native JSON document.
 
+.. py:function:: pyxsd.schemaless.from_toml
+
+   Decode TOML text, bytes, bytearray, memoryview, or a stream into a native
+   TOML document.
+
+.. py:function:: pyxsd.schemaless.from_toml_data
+
+   Copy Python data into a native TOML document.
+
 .. py:class:: pyxsd.schemaless.SchemalessDocument
 
    Editable lexical XML document with no XSD or RELAX NG binding.
@@ -354,13 +367,37 @@ mappings, lists, `int`/`Decimal`, booleans, strings, or null until
 
    Native JSON document addressed by RFC 6901 JSON Pointers.
 
+.. py:class:: pyxsd.schemaless.TomlDocument
+
+   Native TOML root table addressed by the shared RFC 6901 pointer syntax.
+
 .. py:class:: pyxsd.schemaless.TypePolicy
 
    Immutable, document-local scalar interpretation policy.
 
+.. py:class:: pyxsd.schemaless.TomlLimits
+
+   Optional byte, depth, and value budgets for native TOML input.
+
+.. py:class:: pyxsd.schemaless.TomlJsonProjection
+
+   Explicit policy for encoding TOML temporals and non-finite floats as JSON.
+
 .. py:class:: pyxsd.schemaless.XmlMapping
 
-   Root name and per-pointer rules for JSON-to-XML projection.
+   Root name and per-pointer rules for native JSON/TOML-to-XML projection.
+
+.. py:class:: pyxsd.schemaless.TomlParseError
+
+   Malformed, non-native, or unrepresentable TOML input or output.
+
+.. py:class:: pyxsd.schemaless.TomlLimitError
+
+   A native TOML input that exceeds a configured byte, depth, or value budget.
+
+.. py:class:: pyxsd.schemaless.TomlProjectionError
+
+   A native TOML value that the selected JSON projection policy rejects.
 
 .. py:class:: pyxsd.schemaless.NodeMapping
 

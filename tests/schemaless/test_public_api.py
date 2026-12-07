@@ -16,6 +16,7 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "JsonSchemaError",
         "MappingRule",
         "NativeJsonValue",
+        "NativeTomlValue",
         "NodeMapping",
         "PathProfile",
         "ProfileLimits",
@@ -25,6 +26,12 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "SchemalessElement",
         "SchemalessParseError",
         "SchemalessRevision",
+        "TomlDocument",
+        "TomlJsonProjection",
+        "TomlLimitError",
+        "TomlLimits",
+        "TomlParseError",
+        "TomlProjectionError",
         "TypeCandidate",
         "TypePolicy",
         "XmlMapping",
@@ -34,6 +41,8 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "children",
         "from_data",
         "from_json",
+        "from_toml",
+        "from_toml_data",
         "parse_xml",
         "text",
     }
@@ -41,15 +50,20 @@ DESIGNED_PUBLIC_NAMES = frozenset(
 
 INTERNAL_NAMES = frozenset(
     {
+        "_project_json",
         "SchemaGuidance",
         "SchemaOccurrence",
         "compile_openapi_mapping",
         "copy_native_data",
+        "copy_toml_data",
         "decode_json",
+        "decode_toml",
         "encode_json",
+        "encode_toml",
         "escape_pointer_segment",
         "json_to_xdm",
         "resolve_pointer",
+        "toml_to_xdm",
     }
 )
 
@@ -61,9 +75,14 @@ import pyxsd.schemaless as s
 
 assert "jsonschema" not in sys.modules
 assert "referencing" not in sys.modules
-assert {"parse_xml", "from_json", "from_data", "TypePolicy", "XmlMapping"} <= set(s.__all__)
+assert {"parse_xml", "from_json", "from_data", "from_toml", "from_toml_data", "TypePolicy", "XmlMapping"} <= set(s.__all__)
 document = s.from_json('{"n": 1.5}')
 assert document.to_json() == '{"n": 1.5}'
+toml = s.from_toml("n = 1.5")
+assert toml.to_toml() == "n = 1.5\\n"
+assert toml.to_json_document(s.TomlJsonProjection()).to_data() == {"n": 1.5}
+assert "jsonschema" not in sys.modules
+assert "referencing" not in sys.modules
 xml = s.parse_xml(io.StringIO("<r><x>1</x></r>"))
 assert xml.to_string() == "<r><x>1</x></r>"
 """
@@ -90,7 +109,15 @@ def _hide_installed_jsonschema(monkeypatch):
 def test_public_schemaless_exports_and_cold_import():
     import pyxsd.schemaless as s
 
-    assert {"parse_xml", "from_json", "from_data", "TypePolicy", "XmlMapping"} <= set(s.__all__)
+    assert {
+        "parse_xml",
+        "from_json",
+        "from_data",
+        "from_toml",
+        "from_toml_data",
+        "TypePolicy",
+        "XmlMapping",
+    } <= set(s.__all__)
     assert "jsonschema" not in sys.modules  # use a subprocess for reliable cold import
 
 
@@ -110,6 +137,21 @@ def test_guidance_and_projection_machinery_stays_private():
         assert name not in s.__all__
         assert not hasattr(s, name)
     assert not any(name.startswith("_") for name in s.__all__)
+
+
+def test_internal_toml_emitter_is_named_only_in_its_module_surface():
+    import pyxsd.schemaless as s
+    from pyxsd.schemaless import toml_values
+
+    assert set(toml_values.__all__) == {
+        "NativeTomlValue",
+        "TomlLimits",
+        "copy_toml_data",
+        "decode_toml",
+        "encode_toml",
+    }
+    assert "encode_toml" not in s.__all__
+    assert not hasattr(s, "encode_toml")
 
 
 def test_cold_import_in_a_fresh_interpreter():

@@ -1,4 +1,4 @@
-"""Explicit projection from native JSON into XML.
+"""Explicit projection from native JSON or native TOML into XML.
 
 A :class:`~pyxsd.schemaless.json_document.JsonDocument` never turns its native
 value into XML on its own. :meth:`JsonDocument.to_xml` asks for one explicit
@@ -6,37 +6,47 @@ value into XML on its own. :meth:`JsonDocument.to_xml` asks for one explicit
 Pointer. Element-first is the conservative default. Compact mapping turns
 scalar object properties into attributes unless a rule selects another kind.
 
+A :class:`~pyxsd.schemaless.toml_document.TomlDocument` projects through the
+same mapping, rules, and projector with :meth:`TomlDocument.to_xml`. Its
+scalars take their XSD-compatible lexical forms, and only a mapping without
+JSON Schema or OpenAPI guidance applies, because that guidance is evaluated
+against a JSON document.
+
 The projection is one-way. It reads authoritative native storage, builds a
 fresh :class:`~pyxsd.schemaless.document.SchemalessDocument` with no source
-bytes, and never writes edits back to the JSON document. JSON Pointer pins are
-a separate addressing language and are not carried into the XML tree. Fatal
-mapping problems raise :class:`~pyxsd.schemaless.errors.XmlMappingError` with
-structured diagnostics; information the XML shape cannot retain is reported as
-a non-fatal warning on the derived document's report.
+bytes, and never writes edits back to the native document. JSON Pointer pins
+are a separate addressing language and are not carried into the XML tree.
+Fatal mapping problems raise
+:class:`~pyxsd.schemaless.errors.XmlMappingError` with structured diagnostics;
+information the XML shape cannot retain is reported as a non-fatal warning on
+the derived document's report.
 """
 
 from __future__ import annotations
 
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from decimal import Decimal
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, TypeAlias, cast
 from xml.etree import ElementTree as ET
 from xml.parsers import expat
 
 from pyxsd.locations import DataLocation
 from pyxsd.namespaces import XML_NS, XSI_NS, NamespaceContext, clark, namespace_of
+from pyxsd.schemaless.data_pointers import pointer_syntax
 from pyxsd.schemaless.document import SchemalessDocument
 from pyxsd.schemaless.errors import ScalarTypeError, XmlMappingError
 from pyxsd.schemaless.format_types import schema_format_adapter
 from pyxsd.schemaless.json_document import _typed_scalar
 from pyxsd.schemaless.json_values import NativeJsonValue, encode_json
-from pyxsd.schemaless.json_xdm import _schema_scalar_text, escape_pointer_segment
+from pyxsd.schemaless.json_xdm import _ScalarValue, _schema_scalar_text, escape_pointer_segment
 from pyxsd.schemaless.nodes import NodeMapping
+from pyxsd.schemaless.toml_document import TomlDocument
+from pyxsd.schemaless.toml_values import NativeTomlValue
+from pyxsd.schemaless.toml_xdm import _TomlScalar
 from pyxsd.schemaless.tree import SchemalessElement
-from pyxsd.schemaless.types import _PARSE_ERRORS, TypePolicy, TypeRef
+from pyxsd.schemaless.types import _PARSE_ERRORS, ScalarAdapter, TypePolicy, TypeRef
 from pyxsd.validation import ValidationReport
 
 if TYPE_CHECKING:
@@ -50,8 +60,13 @@ if TYPE_CHECKING:
 
 _XSI_NIL = f"{{{XSI_NS}}}nil"
 _XMLNS_NS = "http://www.w3.org/2000/xmlns/"
-_POINTER_BAD_ESCAPE = re.compile(r"~(?:[^01]|$)")
 _Scalar = bool | int | float | Decimal | str
+#: One scalar of either native data model: a JSON scalar, or a TOML scalar
+#: including its temporal kinds.
+_NativeScalar: TypeAlias = _Scalar | _TomlScalar
+#: One value of either native data model the projector walks: a JSON value, or
+#: a native TOML value with its temporal kinds.
+_NativeValue: TypeAlias = NativeJsonValue | NativeTomlValue
 
 #: ASCII characters XLink 1.0 section 5.4 percent-escapes. A namespace name is
 #: a literal identifier, never an escaped ``xs:anyURI`` value, so these cannot
@@ -75,7 +90,8 @@ class MappingRule:
     unless ``item_name`` supplies a separate name. ``order`` lists object
     keys to emit first. By default null emits ``xsi:nil`` for elements and
     is omitted with a warning for attributes and text. ``type`` formats a
-    scalar's lexical value without annotating the XML or changing the JSON.
+    scalar's lexical value without annotating the XML or changing the native
+    data. The same rules project native JSON and native TOML.
     """
 
     name: str | None = None
@@ -105,6 +121,39 @@ class MappingRule:
 
 
 _DEFAULT_RULE = MappingRule()
+
+
+@dataclass(frozen=True, slots=True)
+class _ScalarLexical:
+    """How one native data model spells its scalars for XML. Internal only.
+
+    ``text`` returns the lexical text of a scalar that no rule type formats.
+    ``typed`` parses one scalar for *adapter*, for the ``type`` of a rule or for
+    schema format typing, and returns the value the adapter then formats; a
+    rejected value raises :class:`~pyxsd.schemaless.errors.ScalarTypeError`
+    naming its pointer. ``model`` is the data model's name in diagnostics, so a
+    projection never reports a value as JSON when the document is TOML.
+    """
+
+    model: str
+    text: Callable[[Any], str]
+    typed: Callable[[str, str, ScalarAdapter, Any, bool], Any]
+
+
+def _json_scalar_text(value: NativeJsonValue) -> str:
+    """Return one native JSON scalar's JSON-compatible lexical text."""
+    return value if isinstance(value, str) else encode_json(value)
+
+
+def _json_typed_scalar(
+    source: str, pointer: str, adapter: ScalarAdapter, value: Any, asserted: bool
+) -> Any:
+    """Parse one native JSON scalar; an asserted type keeps decimal exponents."""
+    return _typed_scalar(source, pointer, adapter, value, asserted=asserted)
+
+
+#: The projector's default: JSON lexical forms and JSON diagnostics.
+_JSON_LEXICAL = _ScalarLexical("JSON", _json_scalar_text, _json_typed_scalar)
 
 
 class XmlMapping:
@@ -143,7 +192,10 @@ class XmlMapping:
         for pointer, rule in (rules or {}).items():
             if not isinstance(pointer, str):
                 raise TypeError("mapping rule pointers must be strings")
-            problem = _pointer_problem(pointer)
+            # The reason strings keep their established JSON wording even when
+            # the same mapping projects native TOML, so existing diagnostics
+            # and their consumers stay unchanged.
+            problem = pointer_syntax(pointer)
             if problem:
                 _fail(
                     "invalid-json-pointer",
@@ -215,6 +267,11 @@ class XmlMapping:
         mapped XSD SimpleTypes or canonical UUID and IP text. Explicit rules
         take precedence, rejected values keep the native spelling, and schema
         defaults are not applied.
+
+        The guidance is evaluated against a
+        :class:`~pyxsd.schemaless.json_document.JsonDocument`. A native TOML
+        document rejects this mapping with the code ``json-projection-required``
+        until it is projected to JSON explicitly.
         """
         from pyxsd.schemaless.json_schema import SchemaGuidance
 
@@ -253,6 +310,11 @@ class XmlMapping:
         ``format_typing`` independently formats compatible values through the
         mapped XSD SimpleTypes unless an explicit rule provides a type, and
         rejected values keep the native spelling.
+
+        The guidance is evaluated against a
+        :class:`~pyxsd.schemaless.json_document.JsonDocument`. A native TOML
+        document rejects this mapping with the code ``json-projection-required``
+        until it is projected to JSON explicitly.
         """
         from pyxsd.schemaless.openapi import compile_openapi_mapping
 
@@ -280,7 +342,7 @@ class XmlMapping:
         self,
         pointer: str,
         schema: _AppliedSchema | None,
-        value: NativeJsonValue,
+        value: _NativeValue,
         source: str,
         xml_path: str,
         *,
@@ -292,18 +354,11 @@ class XmlMapping:
         if self._derived is None:
             return (_DEFAULT_RULE if explicit is None else explicit), ()
         assert schema is not None  # from_openapi always projects with a validated schema.
+        # Derived rules are schema-guided, and only a JSON document reaches them.
+        document = cast(NativeJsonValue, value)
         return self._derived(
-            pointer, schema, value, explicit, item_name, wrapper_item_name, source, xml_path
+            pointer, schema, document, explicit, item_name, wrapper_item_name, source, xml_path
         )
-
-
-def _pointer_problem(pointer: str) -> str:
-    """Return why *pointer* is not RFC 6901 syntax, or the empty string."""
-    if pointer and not pointer.startswith("/"):
-        return "must be empty or start with '/'"
-    if any(_POINTER_BAD_ESCAPE.search(raw) for raw in pointer.split("/")[1:]):
-        return "contains an invalid escape"
-    return ""
 
 
 def _split_name(name: str) -> tuple[str, str]:
@@ -405,9 +460,9 @@ def _check_xml_name(name: str, pointer: str, xml_path: str, source: str | None) 
 def _check_local_name(name: str, pointer: str, xml_path: str, source: str | None) -> None:
     """Reject a data-derived object key that is not a local XML name.
 
-    Only explicit mapping names may be Clark expanded names. A JSON object key
-    is data, not namespace policy, so `{urn:x}id` is an invalid key rather than
-    a namespaced element.
+    Only explicit mapping names may be Clark expanded names. A native object
+    key, whether a JSON member or a TOML table key, is data and not namespace
+    policy, so `{urn:x}id` is an invalid key rather than a namespaced element.
     """
     if not _is_xml_ncname(name):
         _fail(
@@ -419,15 +474,18 @@ def _check_local_name(name: str, pointer: str, xml_path: str, source: str | None
         )
 
 
-def _check_xml_text(text: str, pointer: str, xml_path: str, source: str) -> None:
-    """Reject a JSON string XML 1.0 cannot represent as character data."""
+def _check_xml_text(text: str, pointer: str, xml_path: str, source: str, *, model: str) -> None:
+    """Reject a native string XML 1.0 cannot represent as character data.
+
+    *model* names the native data model in the diagnostic.
+    """
     for character in text:
         code = ord(character)
         if not _is_xml_char(code):
             marker = f"U+{code:04X}"
             _fail(
                 "invalid-xml-text",
-                f"the JSON string at pointer {pointer!r} contains {marker}, "
+                f"the {model} string at pointer {pointer!r} contains {marker}, "
                 "which XML 1.0 cannot represent",
                 pointer,
                 xml_path,
@@ -473,7 +531,7 @@ class _Target:
 
 @dataclass(frozen=True, slots=True)
 class _Name:
-    """A candidate XML name plus whether it comes from policy or a JSON key."""
+    """A candidate XML name plus whether it comes from policy or a native key."""
 
     value: str
     explicit: bool = True
@@ -483,8 +541,34 @@ class _Name:
 _ITEM = _Name("item")
 
 
+@dataclass(frozen=True, slots=True)
+class _FillTask:
+    """Emit one value into an element that already exists."""
+
+    target: _Target
+    rule: MappingRule
+    value: _NativeValue
+    pointer: str
+
+
+@dataclass(frozen=True, slots=True)
+class _EmitTask:
+    """One occurrence to place under *parent*, addressed by *pointer*."""
+
+    parent: _Target
+    default: _Name
+    value: _NativeValue
+    pointer: str
+    origin: str
+    item_name: str | None = None
+    wrapper_item_name: str | None = None
+
+
+_ProjectorTask: TypeAlias = _FillTask | _EmitTask
+
+
 class _Projector:
-    """Apply one immutable mapping, tracking XML and JSON addresses separately."""
+    """Apply one immutable mapping, tracking XML and JSON Pointer addresses."""
 
     def __init__(
         self,
@@ -492,17 +576,20 @@ class _Projector:
         source: str,
         report: ValidationReport,
         schema: _AppliedSchema | None,
+        # ``None`` keeps the JSON scalar forms, the default for every JSON document.
+        lexical_forms: _ScalarLexical | None = None,
     ) -> None:
         self._mapping = mapping
         self._source = source
         self._report = report
         self._schema = schema
+        self._lexical_forms = _JSON_LEXICAL if lexical_forms is None else lexical_forms
         self._bindings: dict[ET.Element, dict[str, str]] = {}
         self._name_prefixes: dict[ET.Element, dict[str | None, str]] = {}
         self._uses_xsi = False
-        self._document_value: NativeJsonValue = None
+        self._document_value: _NativeValue = None
 
-    def build(self, value: NativeJsonValue) -> SchemalessElement:
+    def build(self, value: _NativeValue) -> SchemalessElement:
         self._document_value = value
         rule, warnings = self._mapping._rule_at("", self._schema, value, self._source, "/")
         root_name = self._mapping.root_name if rule.name is None else rule.name
@@ -553,27 +640,51 @@ class _Projector:
             stack.extend((child, frame) for child in reversed(node))
         return context
 
-    def _fill(
-        self, target: _Target, rule: MappingRule, value: NativeJsonValue, pointer: str
-    ) -> None:
+    def _fill(self, target: _Target, rule: MappingRule, value: _NativeValue, pointer: str) -> None:
+        """Emit *value* and its descendants without one Python frame per level.
+
+        ``frames`` holds one member iterator per open container, so each level
+        costs one stack entry instead of one call frame and a wide container
+        never materializes all of its siblings. Each member task is taken in
+        document order and its whole subtree is taken before the next member,
+        which keeps element creation, text, attributes, and the first fatal
+        diagnostic in exactly the recursive walk's order.
+        """
+        frames: list[Iterator[_ProjectorTask]] = [iter((_FillTask(target, rule, value, pointer),))]
+        while frames:
+            task = next(frames[-1], None)
+            if task is None:
+                frames.pop()
+            elif isinstance(task, _FillTask):
+                self._fill_step(task, frames)
+            else:
+                self._emit(task, frames)
+
+    def _fill_step(self, task: _FillTask, frames: list[Iterator[_ProjectorTask]]) -> None:
+        """Descend into one container, or spell one scalar or null."""
+        target, rule, value = task.target, task.rule, task.value
         if isinstance(value, (dict, list)):
             # Only an emitted array property has a wrapper name to use as an
             # OpenAPI default. The XML document root does not name root items.
             wrapper_item_name = (
                 _split_name(target.element.tag)[1]
-                if pointer and isinstance(value, list) and self._mapping._derived is not None
+                if task.pointer and isinstance(value, list) and self._mapping._derived is not None
                 else None
             )
-            self._children(target, rule, value, pointer, wrapper_item_name=wrapper_item_name)
+            frames.append(
+                self._children(
+                    target, rule, value, task.pointer, wrapper_item_name=wrapper_item_name
+                )
+            )
         elif value is None:
             if rule.null == "empty":
-                self._warn_null("empty", "element", pointer, target.path)
+                self._warn_null("empty", "element", task.pointer, target.path)
                 target.element.text = ""
             else:
                 target.element.set(_XSI_NIL, "true")
                 self._uses_xsi = True
         else:
-            target.element.text = self._lexical(value, rule, pointer, target.path)
+            target.element.text = self._lexical(value, rule, task.pointer, target.path)
 
     def _check_null_shape(self, pointer: str, path: str) -> None:
         """Reject incompatible structural hints where the instance has no shape.
@@ -618,12 +729,14 @@ class _Projector:
         self,
         target: _Target,
         rule: MappingRule,
-        value: dict[str, NativeJsonValue] | list[NativeJsonValue],
+        # Read-only: either data model's narrowed container is accepted as is.
+        value: Mapping[str, _NativeValue] | Sequence[_NativeValue],
         pointer: str,
         item_default: _Name = _ITEM,
         *,
         wrapper_item_name: str | None = None,
-    ) -> None:
+    ) -> Iterator[_EmitTask]:
+        """Yield one occurrence task per member, in document order."""
         if isinstance(value, dict):
             if not value:
                 self._warn_empty("object", pointer, target.path)
@@ -631,7 +744,7 @@ class _Projector:
             for key in dict.fromkeys((*(rule.order or ()), *value)):
                 if key in value:
                     member_pointer = f"{pointer}/{escape_pointer_segment(key)}"
-                    self._emit(
+                    yield _EmitTask(
                         target,
                         _Name(key, explicit=False),
                         value[key],
@@ -653,7 +766,7 @@ class _Projector:
         if not value:
             self._warn_empty("array", pointer, target.path)
         for index, member in enumerate(value):
-            self._emit(
+            yield _EmitTask(
                 target,
                 item,
                 member,
@@ -663,29 +776,21 @@ class _Projector:
                 wrapper_item_name=wrapper_item_name,
             )
 
-    def _emit(
-        self,
-        parent: _Target,
-        default: _Name,
-        value: NativeJsonValue,
-        pointer: str,
-        origin: str,
-        *,
-        item_name: str | None = None,
-        wrapper_item_name: str | None = None,
-    ) -> None:
+    def _emit(self, task: _EmitTask, frames: list[Iterator[_ProjectorTask]]) -> None:
+        """Place one occurrence, scheduling a container's members for later."""
+        parent, value, pointer = task.parent, task.value, task.pointer
         rule, warnings = self._mapping._rule_at(
             pointer,
             self._schema,
             self._document_value,
             self._source,
             parent.path,
-            item_name=item_name,
-            wrapper_item_name=wrapper_item_name,
+            item_name=task.item_name,
+            wrapper_item_name=task.wrapper_item_name,
         )
         kind = rule.kind
         if kind is None:
-            compact_property = self._mapping.default == "compact" and not default.explicit
+            compact_property = self._mapping.default == "compact" and not task.default.explicit
             kind = (
                 "attribute"
                 if compact_property and not isinstance(value, (dict, list))
@@ -694,7 +799,7 @@ class _Projector:
         if kind in ("text", "none"):
             path = f"{parent.path}/text()" if kind == "text" else parent.path
         else:
-            name, path = self._resolve_name(default, rule, pointer, parent, kind)
+            name, path = self._resolve_name(task.default, rule, pointer, parent, kind)
         self._check_rule(rule, value, kind, pointer, path)
         self._emit_metadata_warnings(warnings, pointer, path)
         if value is None:
@@ -702,9 +807,14 @@ class _Projector:
 
         if kind == "none":
             if isinstance(value, (dict, list)):
-                self._children(parent, rule, value, pointer)
+                frames.append(self._children(parent, rule, value, pointer))
             else:
-                self._warn("unmapped-scalar", "the JSON scalar has no XML node", pointer, path)
+                self._warn(
+                    "unmapped-scalar",
+                    f"the {self._lexical_forms.model} scalar has no XML node",
+                    pointer,
+                    path,
+                )
             return
         if kind == "text":
             self._text(parent, rule, value, pointer, path)
@@ -713,7 +823,7 @@ class _Projector:
             self._attribute(parent, name, rule, value, pointer, path)
             return
         if rule.array == "unwrapped" and isinstance(value, list):
-            self._children(parent, rule, value, pointer, name)
+            frames.append(self._children(parent, rule, value, pointer, item_default=name))
             return
         if value is None and rule.null == "omit":
             self._warn_null("omit", kind, pointer, path)
@@ -721,16 +831,17 @@ class _Projector:
         child = ET.SubElement(parent.element, name.value)
         parent.counts[name.value] = parent.counts.get(name.value, 0) + 1
         origins = parent.origins.setdefault(name.value, set())
-        if origins and origin not in origins:
+        if origins and task.origin not in origins:
             self._warn(
                 "repeated-element-name",
-                "distinct JSON members project to sibling elements with the same name",
+                f"distinct {self._lexical_forms.model} members project to sibling elements "
+                "with the same name",
                 pointer,
                 path,
             )
-        origins.add(origin)
+        origins.add(task.origin)
         self._bind(child, name, pointer, path)
-        self._fill(_Target(child, path), rule, value, pointer)
+        frames.append(iter((_FillTask(_Target(child, path), rule, value, pointer),)))
 
     def _resolve_name(
         self, default: _Name, rule: MappingRule, pointer: str, parent: _Target | None, kind: str
@@ -778,7 +889,7 @@ class _Projector:
         return _Name(clark(uri, local), prefix=prefix), path
 
     def _check_rule(
-        self, rule: MappingRule, value: NativeJsonValue, kind: str, pointer: str, path: str
+        self, rule: MappingRule, value: _NativeValue, kind: str, pointer: str, path: str
     ) -> None:
         if kind not in ("element", "attribute", "text", "none"):
             self._invalid(f"unsupported node kind {kind!r}", pointer, path)
@@ -828,9 +939,10 @@ class _Projector:
         key = name.value if attribute else None
         self._name_prefixes.setdefault(element, {})[key] = name.prefix
 
-    def _lexical(self, value: _Scalar, rule: MappingRule, pointer: str, path: str) -> str:
+    def _lexical(self, value: _NativeScalar, rule: MappingRule, pointer: str, path: str) -> str:
+        model = self._lexical_forms.model
         if isinstance(value, str):
-            _check_xml_text(value, pointer, path, self._source)
+            _check_xml_text(value, pointer, path, self._source, model=model)
         type_ref = rule.type
         if type_ref is None and self._mapping._format_typing:
             assert self._schema is not None  # Only schema-guided mappings opt in.
@@ -839,13 +951,15 @@ class _Projector:
                 for item in self._schema.occurrences_at(pointer)
                 if isinstance(item.schema, dict)
             )
-            type_ref = schema_format_adapter(schemas, value, lambda: _schema_scalar_text(value))
+            # Schema format typing projects JSON documents only.
+            scalar = cast(_ScalarValue, value)
+            type_ref = schema_format_adapter(schemas, scalar, lambda: _schema_scalar_text(scalar))
         if type_ref is None:
-            return value if isinstance(value, str) else encode_json(value)
+            return self._lexical_forms.text(value)
         try:
             adapter = TypePolicy.resolve(type_ref)
             lexical = adapter.format(
-                _typed_scalar(self._source, pointer, adapter, value, asserted=rule.type is None)
+                self._lexical_forms.typed(self._source, pointer, adapter, value, rule.type is None)
             )
             if not isinstance(lexical, str):
                 raise TypeError("the scalar formatter did not return a string")
@@ -857,11 +971,11 @@ class _Projector:
                 path,
                 self._source,
             )
-        _check_xml_text(lexical, pointer, path, self._source)
+        _check_xml_text(lexical, pointer, path, self._source, model=model)
         return lexical
 
     def _scalar_content(
-        self, rule: MappingRule, value: NativeJsonValue, kind: str, pointer: str, path: str
+        self, rule: MappingRule, value: _NativeValue, kind: str, pointer: str, path: str
     ) -> str | None:
         if value is None:
             policy = "empty" if rule.null == "empty" else "omit"
@@ -875,7 +989,7 @@ class _Projector:
         parent: _Target,
         name: _Name,
         rule: MappingRule,
-        value: NativeJsonValue,
+        value: _NativeValue,
         pointer: str,
         path: str,
     ) -> None:
@@ -894,7 +1008,7 @@ class _Projector:
         parent.element.set(name.value, lexical)
 
     def _text(
-        self, parent: _Target, rule: MappingRule, value: NativeJsonValue, pointer: str, path: str
+        self, parent: _Target, rule: MappingRule, value: _NativeValue, pointer: str, path: str
     ) -> None:
         lexical = self._scalar_content(rule, value, "text", pointer, path)
         if lexical is None:
@@ -923,7 +1037,8 @@ class _Projector:
     def _warn_empty(self, kind: str, pointer: str, path: str) -> None:
         self._warn(
             f"empty-{kind}",
-            f"an empty JSON {kind} has no XML children, so the container kind is not recoverable",
+            f"an empty {self._lexical_forms.model} {kind} has no XML children, "
+            "so the container kind is not recoverable",
             pointer,
             path,
             json_kind=kind,
@@ -957,7 +1072,7 @@ class _Projector:
 
 
 def _project_document(
-    document: JsonDocument,
+    document: JsonDocument | TomlDocument,
     mapping: XmlMapping,
     *,
     node_mapping: NodeMapping | None,
@@ -966,7 +1081,23 @@ def _project_document(
     if node_mapping is not None and not isinstance(node_mapping, NodeMapping):
         raise TypeError("node_mapping must be a NodeMapping or None")
     applied = None
-    if mapping._guidance is not None:
+    lexical_forms: _ScalarLexical | None = None
+    if isinstance(document, TomlDocument):
+        # JSON Schema and OpenAPI guidance is evaluated against a JSON document
+        # and its schema evidence. A TOML table has neither, so no projection
+        # may pretend that the guidance evaluated it.
+        if mapping._guidance is not None:
+            _fail(
+                "json-projection-required",
+                "the XmlMapping carries JSON Schema or OpenAPI guidance, which is evaluated "
+                "against a JSON document; call TomlDocument.to_json_document() first and "
+                "project that JSON document",
+                "",
+                "/",
+                document.source,
+            )
+        lexical_forms = document._xml_lexical()
+    elif mapping._guidance is not None:
         applied = document._applied_schema
         if applied is None or not mapping._guidance._matches(applied.guidance):
             validation, applied = mapping._guidance._evaluate(
@@ -975,7 +1106,9 @@ def _project_document(
             if applied is None:
                 raise XmlMappingError(validation)
     report = ValidationReport(diagnostics_complete=True)
-    root = _Projector(mapping, document.source, report, applied).build(document._value)
+    root = _Projector(mapping, document.source, report, applied, lexical_forms).build(
+        document._value
+    )
     compiled: _CompiledNodeMapping | None = None
     if node_mapping is not None:
         compiled = node_mapping._compiled

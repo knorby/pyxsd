@@ -1,5 +1,6 @@
 """Explicit element-first projection of native JSON into XML."""
 
+import sys
 from decimal import Decimal
 
 import pytest
@@ -347,12 +348,27 @@ def test_invalid_root_and_rule_names_raise_mapping_errors():
 
 @pytest.mark.parametrize("pointer", ["a", "/a~2", "/a~"])
 def test_invalid_rule_pointers_are_rejected_at_construction(pointer):
+    from pyxsd.schemaless.data_pointers import pointer_syntax
+
     with pytest.raises(XmlMappingError) as caught:
         XmlMapping("root", rules={pointer: MappingRule()})
 
     issue = caught.value.report.issues[0]
     assert issue.code == "invalid-json-pointer"
     assert issue.details["json_pointer"] == pointer
+    assert issue.message == f"invalid JSON Pointer {pointer!r}: {pointer_syntax(pointer)}"
+
+
+def test_mapping_rule_pointer_syntax_uses_the_shared_checker(monkeypatch):
+    import pyxsd.schemaless.mapping as mapping_module
+
+    monkeypatch.setattr(mapping_module, "pointer_syntax", lambda pointer: "shared reason")
+    with pytest.raises(XmlMappingError) as caught:
+        XmlMapping("root", rules={"anything": MappingRule()})
+
+    issue = caught.value.report.issues[0]
+    assert issue.code == "invalid-json-pointer"
+    assert issue.message == "invalid JSON Pointer 'anything': shared reason"
 
 
 def test_mapping_argument_types_and_defaults_are_explicit():
@@ -443,3 +459,84 @@ def test_projection_is_deterministic_across_documents():
     assert (
         from_data(value).to_xml(mapping).to_string() == from_data(value).to_xml(mapping).to_string()
     )
+
+
+def test_deeply_nested_json_projects_without_interpreter_recursion_errors():
+    # The shared projector must not spend one Python frame per nesting level.
+    depth = sys.getrecursionlimit() + 50
+    value: object = "leaf"
+    for _ in range(depth):
+        value = [value]
+    xml = from_data({"deep": value}).to_xml(XmlMapping.elements("root"))
+
+    node = xml.root.children[0]
+    for _ in range(depth):
+        (node,) = node.children
+    assert node._name_ == "item"
+    assert node.text_value() == "leaf"
+    assert node.children == ()
+    assert xml.is_valid and xml.report.issues == []
+
+
+def test_the_projector_defaults_to_json_scalar_lexical_forms():
+    from pyxsd.schemaless.mapping import _JSON_LEXICAL, _Projector
+
+    # Without a supplied hook the projector spells scalars as JSON, text and typed alike.
+    projector = _Projector(
+        XmlMapping.elements("root"), "<memory>", ValidationReport(diagnostics_complete=True), None
+    )
+    assert projector._lexical_forms is _JSON_LEXICAL
+    assert projector.build(Decimal("1E+2")).text_value() == "1E+2"
+    assert projector.build("hi").text_value() == "hi"
+    assert [_JSON_LEXICAL.text(value) for value in ("hi", True, 7, 1.5, -0.0, Decimal("1.20"))] == [
+        "hi",
+        "true",
+        "7",
+        "1.5",
+        "-0.0",
+        "1.20",
+    ]
+    xml = from_data(
+        {
+            "s": "hi",
+            "b": True,
+            "n": 7,
+            "f": 1.5,
+            "z": -0.0,
+            "d": Decimal("1.20"),
+            "e": Decimal("1E+2"),
+        }
+    ).to_xml(XmlMapping.elements("root"))
+    assert (
+        xml.to_string()
+        == "<root><s>hi</s><b>true</b><n>7</n><f>1.5</f><z>-0.0</z><d>1.20</d><e>1E+2</e></root>"
+    )
+
+
+def test_json_projection_diagnostics_still_name_json_values():
+    with pytest.raises(XmlMappingError) as caught:
+        from_data({"s": "a\x00b"}).to_xml(XmlMapping.elements("root"))
+    assert caught.value.report.issues[0].message == (
+        "the JSON string at pointer '/s' contains U+0000, which XML 1.0 cannot represent"
+    )
+
+    empty = from_data({}).to_xml(XmlMapping.elements("root")).report.issues[0]
+    assert empty.message == (
+        "an empty JSON object has no XML children, so the container kind is not recoverable"
+    )
+    empty = from_data([]).to_xml(XmlMapping.elements("root")).report.issues[0]
+    assert empty.message == (
+        "an empty JSON array has no XML children, so the container kind is not recoverable"
+    )
+
+    unmapped = from_data({"a/b": 1}).to_xml(
+        XmlMapping("r", rules={"/a~1b": MappingRule(kind="none")})
+    )
+    assert unmapped.report.issues[0].message == "the JSON scalar has no XML node"
+
+    repeated = from_data({"a": 1, "b": 2}).to_xml(
+        XmlMapping("r", rules={"/a": MappingRule(name="x"), "/b": MappingRule(name="x")})
+    )
+    issue = repeated.report.issues[0]
+    assert issue.code == "repeated-element-name"
+    assert issue.message == "distinct JSON members project to sibling elements with the same name"

@@ -11,6 +11,14 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ## [Unreleased]
 
+### Added
+
+- [Native TOML documents](https://pyxsd.knorby.com/schemaless-data.html):
+  parse TOML with `tomllib`, retain native scalar kinds, address values with
+  RFC 6901 pointers, inspect XDM and profiles, emit deterministic semantic
+  TOML, project explicitly into XML or JSON, and validate the projected JSON
+  against Draft 2020-12.
+
 ## [1.5.0] - 2026-12-04
 
 ### Added

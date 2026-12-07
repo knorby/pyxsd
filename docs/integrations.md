@@ -20,9 +20,9 @@ pip install 'pyxsd[mcp-all]'         # Server plus Pydantic, Arrow, and JSON Sch
 counterpart: the server dependencies plus both integration extras and the
 optional JSON Schema capability (`jsonschema>=4.25,<5`, also available alone as
 `pyxsd[jsonschema]`), making projected-model and Arrow tools available alongside
-the Python JSON Schema/OpenAPI workflows. Native schemaless XML and native JSON need none
-of these extras; {doc}`schemaless-data` describes that base path. The aggregate
-still does not enable trusted-local transform execution.
+the Python JSON Schema/OpenAPI workflows. Native schemaless XML, native JSON,
+and native TOML need none of these extras; {doc}`schemaless-data` describes that
+base path. The aggregate still does not enable trusted-local transform execution.
 
 These extras support Python 3.11–3.15. The minimum versions above target
 3.11–3.14; on 3.15 the first releases with wheels for the compiled parts are

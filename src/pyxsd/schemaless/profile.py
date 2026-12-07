@@ -1,8 +1,8 @@
-"""Bounded, immutable profiles of one XML or native JSON document revision.
+"""Bounded, immutable profiles of XML, native JSON, and native TOML.
 
 A profile walks the document's current authoritative storage once and records
 per-path evidence: occurrence cardinality, null, empty, and mixed-content
-counts, observed native JSON kinds, bounded value lists, ranked scalar
+counts, observed native kinds, bounded value lists, ranked scalar
 candidates, and the source of the current interpretation. Profiles are evidence
 only: they never replace the scalar policy, edit lexical or native storage, or
 add validation-derived XDM annotations, and a returned snapshot never changes
@@ -15,20 +15,26 @@ order. Exceeding one sets ``complete=False`` (and the affected row's
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from pyxsd.locations import DataLocation, IssueLocation, PathStep
+from pyxsd.schemaless.errors import TomlParseError
 from pyxsd.schemaless.json_values import NativeJsonValue
 from pyxsd.schemaless.json_xdm import _scalar_text, escape_pointer_segment
+from pyxsd.schemaless.toml_values import NativeTomlValue
+from pyxsd.schemaless.toml_xdm import _members as _toml_members
+from pyxsd.schemaless.toml_xdm import _scalar_text as _toml_scalar_text
 from pyxsd.schemaless.tree import SchemalessElement, SchemalessRevision, _current_path
 from pyxsd.schemaless.types import ScalarAdapter, TypePolicy, _ranked_candidates
 
 if TYPE_CHECKING:
     from pyxsd.schemaless.document import SchemalessDocument
     from pyxsd.schemaless.json_document import JsonDocument
+    from pyxsd.schemaless.toml_document import TomlDocument
 
 _Infer = Callable[[tuple[PathStep, ...], str | None], ScalarAdapter | None]
 
@@ -38,7 +44,7 @@ _VALUE = "value"
 _ARRAY_ITEMS = "array-items"
 
 #: Deterministic report order for the observed native JSON storage kinds.
-_NATIVE_KINDS = (
+_JSON_KINDS = (
     "boolean",
     "integer",
     "decimal",
@@ -48,6 +54,30 @@ _NATIVE_KINDS = (
     "object",
     "null",
 )
+
+_TOML_KINDS = (
+    "boolean",
+    "integer",
+    "double",
+    "string",
+    "offset-datetime",
+    "local-datetime",
+    "date",
+    "time",
+    "array",
+    "table",
+)
+
+_TOML_KIND_BY_TYPE = {
+    bool: "boolean",
+    int: "integer",
+    float: "double",
+    str: "string",
+    date: "date",
+    time: "time",
+    list: "array",
+    dict: "table",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +112,7 @@ class TypeCandidate:
 
     ``first_failure`` is the first rejecting occurrence in document order, in
     the same location family the document uses for diagnostics: an XML
-    :class:`~pyxsd.locations.IssueLocation` or a JSON
+    :class:`~pyxsd.locations.IssueLocation` or a native data
     :class:`~pyxsd.locations.DataLocation`. ``from_schema_annotation`` is
     true when at least one applied JSON Schema annotation suggested the type.
     """
@@ -96,27 +126,27 @@ class TypeCandidate:
 
 @dataclass(frozen=True, slots=True)
 class PathProfile:
-    """Bounded evidence for one structural XML path or exact JSON pointer.
+    """Bounded evidence for one structural XML path or exact data pointer.
 
     ``kind`` is ``"element"`` or ``"attribute"`` for XML, ``"value"`` for one
-    exact JSON address, and ``"array-items"`` for the aggregate member evidence
-    of a JSON array at that same pointer. An XML path spells expanded names
+    exact JSON or TOML address, and ``"array-items"`` for the aggregate member
+    evidence of an array at that same pointer. An XML path spells expanded names
     without same-name occurrence indexes, exactly as a path-wide pin does.
     ``occurrences`` counts every value at the path; ``parents`` counts the
     containing occurrences (one document context for a root row) and
     ``min_occurs``/``max_occurs`` describe how many occurrences each parent
     holds; ``missing`` counts parents holding none. ``empties`` counts empty
-    elements, empty attributes, empty strings, and empty JSON containers;
+    elements, empty attributes, empty strings, and empty native containers;
     ``nulls`` counts JSON nulls; ``mixed`` counts XML occurrences that mix
     character data with element children.
 
     ``distinct_values`` and ``samples`` hold bounded lexical text in document
-    order (samples may repeat), ``native_kinds`` holds the observed native JSON
+    order (samples may repeat), ``native_kinds`` holds the observed native
     kinds, and ``candidates`` holds the ranked built-in scalar types followed
     by any extra schema-suggested types, with their pass/fail evidence.
     A row without scalar evidence reports zero candidate
     counts: an XML occurrence with element children contributes character data
-    only through ``mixed``, and a JSON array aggregate evaluates its scalar
+    only through ``mixed``, and an array aggregate evaluates its scalar
     members while nulls and containers contribute only kinds and counts.
     Candidate counts always evaluate the whole lexical value; only the stored
     value lists are bounded. ``interpretations`` lists the distinct sources of
@@ -172,8 +202,8 @@ class DocumentProfile:
     """One immutable profile snapshot of a document's current revision.
 
     ``revision_id`` is the XML revision identifier and ``revision_dirty`` its
-    edited state at snapshot time; a native JSON document has no revision
-    counter, so it records ``None`` and ``False``. ``rows`` follows document
+    edited state at snapshot time. Native JSON and TOML documents record
+    ``None`` and ``False`` for those fields. ``rows`` follows document
     order, and ``complete`` is false whenever a limit truncated evidence.
     """
 
@@ -185,8 +215,8 @@ class DocumentProfile:
     def at(self, path: str, kind: str | None = None) -> PathProfile:
         """Return the row for *path*, preferring its own row over an aggregate.
 
-        ``kind`` selects one row when a path owns more than one, as a JSON
-        array does with ``"value"`` and ``"array-items"``. Without ``kind`` the
+        ``kind`` selects one row when a path owns more than one, as an array
+        does with ``"value"`` and ``"array-items"``. Without ``kind`` the
         first row at the path wins, which is the exact address's own row
         because an aggregate row always follows the row it aggregates.
         """
@@ -233,12 +263,14 @@ class _Row:
 class _Builder:
     """Collect row evidence under one budget and freeze it into models."""
 
-    __slots__ = ("_candidates", "_infer", "_inferred", "limits", "rows", "truncated")
+    __slots__ = ("_candidates", "_infer", "_inferred", "_kinds", "limits", "rows", "truncated")
 
     def __init__(
         self,
         limits: ProfileLimits,
         infer: _Infer | None = None,
+        *,
+        kinds: tuple[str, ...] = _JSON_KINDS,
     ) -> None:
         self.limits = limits
         self.rows: dict[tuple[str, str], _Row] = {}
@@ -246,6 +278,7 @@ class _Builder:
         self._candidates = _ranked_candidates()
         self._infer = infer
         self._inferred: dict[tuple[str, str], ScalarAdapter | None] = {}
+        self._kinds = kinds
 
     def row(self, path: str, kind: str, parent: tuple[str, str] | None) -> _Row | None:
         """Return the row for this address, or ``None`` once the path budget ends."""
@@ -342,7 +375,7 @@ class _Builder:
             nulls=row.nulls,
             empties=row.empties,
             mixed=row.mixed,
-            native_kinds=tuple(kind for kind in _NATIVE_KINDS if kind in row.kinds),
+            native_kinds=tuple(kind for kind in self._kinds if kind in row.kinds),
             distinct_values=tuple(row.distinct),
             samples=tuple(row.samples),
             candidates=tuple(
@@ -589,6 +622,65 @@ def _xml_profile(document: SchemalessDocument, limits: ProfileLimits | None) -> 
 def _json_profile(document: JsonDocument, limits: ProfileLimits | None) -> DocumentProfile:
     """Profile one native JSON document value."""
     return _JsonWalk(document, limits or ProfileLimits()).run()
+
+
+def _toml_profile(document: TomlDocument, limits: ProfileLimits | None) -> DocumentProfile:
+    """Profile the owned table in document order without recursing."""
+    builder = _Builder(limits or ProfileLimits(), kinds=_TOML_KINDS)
+    pending: list[Iterator[tuple[str, NativeTomlValue]]] = [iter((("", document._value),))]
+    while pending:
+        child = next(pending[-1], None)
+        if child is None:
+            pending.pop()
+            continue
+        pointer, value = child
+        row = builder.row(pointer, _VALUE, None)
+        if row is None:
+            break
+        row.occurrences = 1
+        _observe_toml(document, builder, row, pointer, value)
+        if isinstance(value, list):
+            aggregate = builder.row(pointer, _ARRAY_ITEMS, None)
+            if aggregate is None:
+                break
+            aggregate.occurrences = len(value)
+            for index, member in enumerate(value):
+                _observe_toml(document, builder, aggregate, f"{pointer}/{index}", member)
+        if isinstance(value, (dict, list)):
+            pending.append(_toml_children(pointer, value))
+    return builder.finish(None, False)
+
+
+def _toml_children(
+    pointer: str, value: dict[str, NativeTomlValue] | list[NativeTomlValue]
+) -> Iterator[tuple[str, NativeTomlValue]]:
+    for key, member in _toml_members(value):
+        yield f"{pointer}/{escape_pointer_segment(str(key))}", member
+
+
+def _observe_toml(
+    document: TomlDocument, builder: _Builder, row: _Row, pointer: str, value: NativeTomlValue
+) -> None:
+    if isinstance(value, datetime):
+        kind = "local-datetime" if value.tzinfo is None else "offset-datetime"
+    else:
+        known = _TOML_KIND_BY_TYPE.get(type(value))
+        if known is None:
+            raise TomlParseError(
+                f"unsupported native TOML value at pointer {pointer!r}: {type(value).__name__}",
+                source=document.source,
+            )
+        kind = known
+    row.kinds.add(kind)
+    if isinstance(value, (dict, list)):
+        if not value:
+            row.empties += 1
+        row.add_interpretation("native")
+    else:
+        if value == "":
+            row.empties += 1
+        row.add_interpretation(document._resolution_at(pointer, value)[1])
+        builder.observe_text(row, _toml_scalar_text(value), DataLocation(document.source, pointer))
 
 
 __all__ = [
