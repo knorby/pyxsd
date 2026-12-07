@@ -1,5 +1,6 @@
 """Explicit element-first projection of native JSON into XML."""
 
+import sys
 from decimal import Decimal
 
 import pytest
@@ -443,6 +444,23 @@ def test_projection_is_deterministic_across_documents():
     assert (
         from_data(value).to_xml(mapping).to_string() == from_data(value).to_xml(mapping).to_string()
     )
+
+
+def test_deeply_nested_json_projects_without_interpreter_recursion_errors():
+    # The shared projector must not spend one Python frame per nesting level.
+    depth = sys.getrecursionlimit() + 50
+    value: object = "leaf"
+    for _ in range(depth):
+        value = [value]
+    xml = from_data({"deep": value}).to_xml(XmlMapping.elements("root"))
+
+    node = xml.root.children[0]
+    for _ in range(depth):
+        (node,) = node.children
+    assert node._name_ == "item"
+    assert node.text_value() == "leaf"
+    assert node.children == ()
+    assert xml.is_valid and xml.report.issues == []
 
 
 def test_the_projector_defaults_to_json_scalar_lexical_forms():

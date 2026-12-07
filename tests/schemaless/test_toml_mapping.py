@@ -1,6 +1,7 @@
 """Explicit projection of native TOML into XML through the shared mapper."""
 
 import math
+import sys
 import tomllib
 from datetime import date, datetime, timedelta, timezone
 
@@ -756,6 +757,27 @@ def test_toml_projection_is_deterministic_across_documents():
 
     first = from_toml(source).to_xml(mapping).to_string()
     assert first == from_toml(source).to_xml(mapping).to_string()
+
+
+@pytest.mark.parametrize("container", ["array", "table"])
+def test_deeply_nested_toml_projects_without_interpreter_recursion_errors(container):
+    # One nesting level must cost the projector no Python frame, whatever the
+    # active budget is: the depth is derived from the interpreter, not pinned.
+    depth = sys.getrecursionlimit() + 50
+    value: object = "leaf"
+    for _ in range(depth):
+        value = [value] if container == "array" else {"a": value}
+    doc = from_toml_data({"deep": value})
+
+    xml = doc.to_xml(XmlMapping.elements("root"))
+
+    node = xml.root.children[0]
+    for _ in range(depth):
+        (node,) = node.children
+    assert node._name_ == ("item" if container == "array" else "a")
+    assert node.text_value() == "leaf"
+    assert node.children == ()
+    assert xml.is_valid and xml.report.issues == []
 
 
 _GUIDED = {

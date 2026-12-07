@@ -25,7 +25,7 @@ the derived document's report.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from decimal import Decimal
 from types import MappingProxyType
@@ -548,6 +548,32 @@ class _Name:
 _ITEM = _Name("item")
 
 
+@dataclass(frozen=True, slots=True)
+class _FillTask:
+    """Emit one value into an element that already exists."""
+
+    target: _Target
+    rule: MappingRule
+    value: _NativeValue
+    pointer: str
+
+
+@dataclass(frozen=True, slots=True)
+class _EmitTask:
+    """One occurrence to place under *parent*, addressed by *pointer*."""
+
+    parent: _Target
+    default: _Name
+    value: _NativeValue
+    pointer: str
+    origin: str
+    item_name: str | None = None
+    wrapper_item_name: str | None = None
+
+
+_ProjectorTask: TypeAlias = _FillTask | _EmitTask
+
+
 class _Projector:
     """Apply one immutable mapping, tracking XML and JSON Pointer addresses."""
 
@@ -622,24 +648,50 @@ class _Projector:
         return context
 
     def _fill(self, target: _Target, rule: MappingRule, value: _NativeValue, pointer: str) -> None:
+        """Emit *value* and its descendants without one Python frame per level.
+
+        ``frames`` holds one member iterator per open container, so each level
+        costs one stack entry instead of one call frame and a wide container
+        never materializes all of its siblings. Each member task is taken in
+        document order and its whole subtree is taken before the next member,
+        which keeps element creation, text, attributes, and the first fatal
+        diagnostic in exactly the recursive walk's order.
+        """
+        frames: list[Iterator[_ProjectorTask]] = [iter((_FillTask(target, rule, value, pointer),))]
+        while frames:
+            task = next(frames[-1], None)
+            if task is None:
+                frames.pop()
+            elif isinstance(task, _FillTask):
+                self._fill_step(task, frames)
+            else:
+                self._emit(task, frames)
+
+    def _fill_step(self, task: _FillTask, frames: list[Iterator[_ProjectorTask]]) -> None:
+        """Descend into one container, or spell one scalar or null."""
+        target, rule, value = task.target, task.rule, task.value
         if isinstance(value, (dict, list)):
             # Only an emitted array property has a wrapper name to use as an
             # OpenAPI default. The XML document root does not name root items.
             wrapper_item_name = (
                 _split_name(target.element.tag)[1]
-                if pointer and isinstance(value, list) and self._mapping._derived is not None
+                if task.pointer and isinstance(value, list) and self._mapping._derived is not None
                 else None
             )
-            self._children(target, rule, value, pointer, wrapper_item_name=wrapper_item_name)
+            frames.append(
+                self._children(
+                    target, rule, value, task.pointer, wrapper_item_name=wrapper_item_name
+                )
+            )
         elif value is None:
             if rule.null == "empty":
-                self._warn_null("empty", "element", pointer, target.path)
+                self._warn_null("empty", "element", task.pointer, target.path)
                 target.element.text = ""
             else:
                 target.element.set(_XSI_NIL, "true")
                 self._uses_xsi = True
         else:
-            target.element.text = self._lexical(value, rule, pointer, target.path)
+            target.element.text = self._lexical(value, rule, task.pointer, target.path)
 
     def _check_null_shape(self, pointer: str, path: str) -> None:
         """Reject incompatible structural hints where the instance has no shape.
@@ -690,7 +742,8 @@ class _Projector:
         item_default: _Name = _ITEM,
         *,
         wrapper_item_name: str | None = None,
-    ) -> None:
+    ) -> Iterator[_EmitTask]:
+        """Yield one occurrence task per member, in document order."""
         if isinstance(value, dict):
             if not value:
                 self._warn_empty("object", pointer, target.path)
@@ -698,7 +751,7 @@ class _Projector:
             for key in dict.fromkeys((*(rule.order or ()), *value)):
                 if key in value:
                     member_pointer = f"{pointer}/{escape_pointer_segment(key)}"
-                    self._emit(
+                    yield _EmitTask(
                         target,
                         _Name(key, explicit=False),
                         value[key],
@@ -720,7 +773,7 @@ class _Projector:
         if not value:
             self._warn_empty("array", pointer, target.path)
         for index, member in enumerate(value):
-            self._emit(
+            yield _EmitTask(
                 target,
                 item,
                 member,
@@ -730,29 +783,21 @@ class _Projector:
                 wrapper_item_name=wrapper_item_name,
             )
 
-    def _emit(
-        self,
-        parent: _Target,
-        default: _Name,
-        value: _NativeValue,
-        pointer: str,
-        origin: str,
-        *,
-        item_name: str | None = None,
-        wrapper_item_name: str | None = None,
-    ) -> None:
+    def _emit(self, task: _EmitTask, frames: list[Iterator[_ProjectorTask]]) -> None:
+        """Place one occurrence, scheduling a container's members for later."""
+        parent, value, pointer = task.parent, task.value, task.pointer
         rule, warnings = self._mapping._rule_at(
             pointer,
             self._schema,
             self._document_value,
             self._source,
             parent.path,
-            item_name=item_name,
-            wrapper_item_name=wrapper_item_name,
+            item_name=task.item_name,
+            wrapper_item_name=task.wrapper_item_name,
         )
         kind = rule.kind
         if kind is None:
-            compact_property = self._mapping.default == "compact" and not default.explicit
+            compact_property = self._mapping.default == "compact" and not task.default.explicit
             kind = (
                 "attribute"
                 if compact_property and not isinstance(value, (dict, list))
@@ -761,7 +806,7 @@ class _Projector:
         if kind in ("text", "none"):
             path = f"{parent.path}/text()" if kind == "text" else parent.path
         else:
-            name, path = self._resolve_name(default, rule, pointer, parent, kind)
+            name, path = self._resolve_name(task.default, rule, pointer, parent, kind)
         self._check_rule(rule, value, kind, pointer, path)
         self._emit_metadata_warnings(warnings, pointer, path)
         if value is None:
@@ -769,7 +814,7 @@ class _Projector:
 
         if kind == "none":
             if isinstance(value, (dict, list)):
-                self._children(parent, rule, value, pointer)
+                frames.append(self._children(parent, rule, value, pointer))
             else:
                 self._warn(
                     "unmapped-scalar",
@@ -785,7 +830,7 @@ class _Projector:
             self._attribute(parent, name, rule, value, pointer, path)
             return
         if rule.array == "unwrapped" and isinstance(value, list):
-            self._children(parent, rule, value, pointer, name)
+            frames.append(self._children(parent, rule, value, pointer, item_default=name))
             return
         if value is None and rule.null == "omit":
             self._warn_null("omit", kind, pointer, path)
@@ -793,7 +838,7 @@ class _Projector:
         child = ET.SubElement(parent.element, name.value)
         parent.counts[name.value] = parent.counts.get(name.value, 0) + 1
         origins = parent.origins.setdefault(name.value, set())
-        if origins and origin not in origins:
+        if origins and task.origin not in origins:
             self._warn(
                 "repeated-element-name",
                 f"distinct {self._lexical_forms.model} members project to sibling elements "
@@ -801,9 +846,9 @@ class _Projector:
                 pointer,
                 path,
             )
-        origins.add(origin)
+        origins.add(task.origin)
         self._bind(child, name, pointer, path)
-        self._fill(_Target(child, path), rule, value, pointer)
+        frames.append(iter((_FillTask(_Target(child, path), rule, value, pointer),)))
 
     def _resolve_name(
         self, default: _Name, rule: MappingRule, pointer: str, parent: _Target | None, kind: str
