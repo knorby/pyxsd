@@ -35,6 +35,36 @@ class JsonLimitError(ResourcePolicyError):
     """Native JSON input exceeded one of its structural or byte budgets."""
 
 
+class TomlParseError(PyXSDError):
+    """Malformed or non-native TOML input or output.
+
+    ``source`` is the recorded input name: a stream's string ``name``, or
+    ``"<memory>"`` for anonymous text, bytes, streams without a name, and host
+    data. ``line`` and ``column`` carry the parser's one-based text position
+    for malformed TOML text when the running interpreter's ``tomllib`` exposes
+    it, and are ``None`` otherwise, including for value-model failures. A
+    parser failure keeps the original ``tomllib.TOMLDecodeError`` as its
+    cause.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        source: str = "<memory>",
+        line: int | None = None,
+        column: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.source = source
+        self.line = line
+        self.column = column
+
+
+class TomlLimitError(ResourcePolicyError):
+    """Native TOML input exceeded one of its structural or byte budgets."""
+
+
 class JsonSchemaError(PyXSDError):
     """JSON Schema could not be compiled or evaluated for this document."""
 
