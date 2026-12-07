@@ -7,7 +7,15 @@ import pytest
 
 from pyxsd._lexical import clone_lexical, serialize_lexical
 from pyxsd.locations import DataLocation
-from pyxsd.schemaless import MappingRule, ScalarAdapter, XmlMapping, XmlMappingError, from_data
+from pyxsd.schemaless import (
+    MappingRule,
+    ScalarAdapter,
+    ScalarTypeError,
+    TypePolicy,
+    XmlMapping,
+    XmlMappingError,
+    from_data,
+)
 from pyxsd.xdm.annotations import UNTYPED, UNTYPED_ATOMIC
 
 XSI_NIL = "{http://www.w3.org/2001/XMLSchema-instance}nil"
@@ -468,6 +476,21 @@ def test_rule_types_format_through_the_existing_scalar_adapters_only():
     assert dict(doc.root.revision.types.pins) == {}
     assert source.value_at("/number") == "0007"
     assert doc.root.attribute_value("number") == "7"
+
+
+def test_the_default_typed_hook_keeps_json_pin_and_schema_spellings():
+    from pyxsd.schemaless.mapping import _JSON_LEXICAL
+
+    decimal = TypePolicy.resolve("xs:decimal")
+    # An explicit rule type parses the pin spelling, which expands a decimal exponent.
+    assert str(_JSON_LEXICAL.typed("data.json", "/n", decimal, Decimal("1E+2"), False)) == "100"
+    # A schema-asserted type keeps the exponent, which xs:decimal rejects.
+    with pytest.raises(ScalarTypeError) as caught:
+        _JSON_LEXICAL.typed("data.json", "/n", decimal, Decimal("1E+2"), True)
+    assert str(caught.value).startswith(
+        "the JSON value at pointer '/n' is not valid for the selected scalar type"
+    )
+    assert caught.value.location == DataLocation("data.json", "/n")
 
 
 @pytest.mark.parametrize(

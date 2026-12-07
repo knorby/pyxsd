@@ -1,10 +1,12 @@
-"""A native TOML document: owned storage, RFC 6901 reads, and XDM views.
+"""A native TOML document: owned storage, RFC 6901 reads, XDM views, XML projection.
 
 A :class:`TomlDocument` owns one root table of the native TOML data model. It
 is deliberately not an XML :class:`~pyxsd.document.Document` and not a
 :class:`~pyxsd.schemaless.JsonDocument`: tables stay mappings, arrays stay
 lists, and every scalar keeps its TOML kind until a view asks for another
-form. No schema evaluates it, so it has no validation report.
+form. No schema evaluates it, so it has no validation report. An explicit
+:class:`~pyxsd.schemaless.XmlMapping` projects the table into a separate XML
+document and never changes it.
 
 The document owns a private copy of its table. :meth:`~TomlDocument.value_at`
 and :meth:`~TomlDocument.to_data` return independent containers, so a caller
@@ -35,6 +37,9 @@ from pyxsd.xdm.values import XdmAtomic, XdmSequence
 from pyxsd.xsd_data_types import qname_context
 
 if TYPE_CHECKING:
+    from pyxsd.schemaless.document import SchemalessDocument
+    from pyxsd.schemaless.mapping import XmlMapping, _ScalarLexical
+    from pyxsd.schemaless.nodes import NodeMapping
     from pyxsd.schemaless.profile import DocumentProfile, ProfileLimits
 
 
@@ -203,6 +208,77 @@ class TomlDocument:
             self._convert_scalar if self._types.pins or self._types.mode == "infer" else None
         )
         return toml_to_xdm(self._value, converter)
+
+    def to_xml(
+        self, mapping: XmlMapping, *, node_mapping: NodeMapping | None = None
+    ) -> SchemalessDocument:
+        """Project this native table into a fresh XML document.
+
+        *mapping* names the root element and may rename occurrences by RFC 6901
+        pointer with the same rules as
+        :meth:`JsonDocument.to_xml <pyxsd.schemaless.JsonDocument.to_xml>`:
+        element-first projection turns table keys and array members into
+        elements, compact mapping turns scalar properties into attributes, and
+        explicit rules are shared with JSON. The root is always one element.
+        TOML has no null, so no ``xsi:nil`` is ever written.
+
+        A scalar without a rule ``type`` takes its XSD-compatible lexical
+        form. A string is unchanged character data, an integer is base 10, a
+        finite float is its shortest round-trip spelling, a non-finite float is
+        ``NaN``, ``INF``, or ``-INF``, and a boolean is ``true`` or ``false``.
+        A temporal value is ISO 8601 and carries an offset exactly when the
+        stored value does, so a local value never acquires one. A date-time
+        whose offset lies beyond the ±14:00 that ``xs:dateTime`` admits is the
+        same instant in UTC, as in :meth:`to_xdm`. A rule ``type`` parses that
+        same text through its scalar adapter.
+
+        The result has no source bytes and its report is current. Invalid
+        names, string characters XML 1.0 cannot represent, and unusable rules
+        raise :class:`~pyxsd.schemaless.errors.XmlMappingError` instead of
+        being repaired. Information the XML shape cannot retain, such as an
+        empty table, is a warning on the derived report.
+
+        The source table, its scalar policy, and its TOML spelling never
+        change, and an edit to the derived XML does not write back. The
+        projected tree starts from a lexical policy: the pins and inference of
+        this document's :attr:`types` do not apply to it.
+
+        A mapping compiled with JSON Schema or OpenAPI guidance is evaluated
+        against a JSON document, so applying it here raises
+        :class:`~pyxsd.schemaless.errors.XmlMappingError` with the code
+        ``json-projection-required``. Project this table with
+        ``to_json_document()`` first, then project that JSON document.
+
+        Pass *node_mapping* to add Python mixins to matching projected
+        occurrences; descriptor ``type=`` entries become occurrence pins on the
+        derived document's policy, just as they do for :func:`parse_xml`.
+
+        :raises TypeError: *mapping* is not an
+            :class:`~pyxsd.schemaless.XmlMapping`, or *node_mapping* is not a
+            :class:`~pyxsd.schemaless.NodeMapping`.
+        :raises XmlMappingError: The mapping carries schema guidance, or an
+            occurrence cannot be projected. ``report`` holds the diagnostics
+            and nothing is partially projected.
+        """
+        from pyxsd.schemaless.mapping import XmlMapping, _project_document
+
+        if not isinstance(mapping, XmlMapping):
+            raise TypeError("mapping must be an XmlMapping")
+        return _project_document(self, mapping, node_mapping=node_mapping)
+
+    def _xml_lexical(self) -> _ScalarLexical:
+        """Return the XSD-compatible scalar spellings of an XML projection."""
+        from pyxsd.schemaless.mapping import _ScalarLexical
+
+        def typed(
+            source: str, pointer: str, adapter: ScalarAdapter, value: Any, asserted: bool
+        ) -> Any:
+            # This document names its own source, and no schema ever asserts a
+            # scalar type for TOML, so there is one spelling and no asserted
+            # variant.
+            return self._adapt_scalar(pointer, value, adapter)
+
+        return _ScalarLexical("TOML", _scalar_text, typed)
 
     def profile(self, limits: ProfileLimits | None = None) -> DocumentProfile:
         """Return a bounded, immutable profile of the native table.

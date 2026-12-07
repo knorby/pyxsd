@@ -210,6 +210,10 @@ def _scalar_text(value: _TomlScalar) -> str:
     ``xs:dateTime`` carries an offset only within ±14:00. A date-time whose
     TOML offset lies beyond that is the same instant in UTC: it keeps an
     offset and its value, in a form XSD admits.
+
+    Typed reads, profiles, and an XML projection all read this one spelling:
+    :meth:`TomlDocument.to_xml <pyxsd.schemaless.TomlDocument.to_xml>` writes
+    it for a scalar that no rule ``type`` formats.
     """
     if isinstance(value, str):
         return value

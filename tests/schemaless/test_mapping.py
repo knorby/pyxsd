@@ -443,3 +443,67 @@ def test_projection_is_deterministic_across_documents():
     assert (
         from_data(value).to_xml(mapping).to_string() == from_data(value).to_xml(mapping).to_string()
     )
+
+
+def test_the_projector_defaults_to_json_scalar_lexical_forms():
+    from pyxsd.schemaless.mapping import _JSON_LEXICAL, _Projector
+
+    # Without a supplied hook the projector spells scalars as JSON, text and typed alike.
+    projector = _Projector(
+        XmlMapping.elements("root"), "<memory>", ValidationReport(diagnostics_complete=True), None
+    )
+    assert projector._lexical_forms is _JSON_LEXICAL
+    assert projector.build(Decimal("1E+2")).text_value() == "1E+2"
+    assert projector.build("hi").text_value() == "hi"
+    assert [_JSON_LEXICAL.text(value) for value in ("hi", True, 7, 1.5, -0.0, Decimal("1.20"))] == [
+        "hi",
+        "true",
+        "7",
+        "1.5",
+        "-0.0",
+        "1.20",
+    ]
+    xml = from_data(
+        {
+            "s": "hi",
+            "b": True,
+            "n": 7,
+            "f": 1.5,
+            "z": -0.0,
+            "d": Decimal("1.20"),
+            "e": Decimal("1E+2"),
+        }
+    ).to_xml(XmlMapping.elements("root"))
+    assert (
+        xml.to_string()
+        == "<root><s>hi</s><b>true</b><n>7</n><f>1.5</f><z>-0.0</z><d>1.20</d><e>1E+2</e></root>"
+    )
+
+
+def test_json_projection_diagnostics_still_name_json_values():
+    with pytest.raises(XmlMappingError) as caught:
+        from_data({"s": "a\x00b"}).to_xml(XmlMapping.elements("root"))
+    assert caught.value.report.issues[0].message == (
+        "the JSON string at pointer '/s' contains U+0000, which XML 1.0 cannot represent"
+    )
+
+    empty = from_data({}).to_xml(XmlMapping.elements("root")).report.issues[0]
+    assert empty.message == (
+        "an empty JSON object has no XML children, so the container kind is not recoverable"
+    )
+    empty = from_data([]).to_xml(XmlMapping.elements("root")).report.issues[0]
+    assert empty.message == (
+        "an empty JSON array has no XML children, so the container kind is not recoverable"
+    )
+
+    unmapped = from_data({"a/b": 1}).to_xml(
+        XmlMapping("r", rules={"/a~1b": MappingRule(kind="none")})
+    )
+    assert unmapped.report.issues[0].message == "the JSON scalar has no XML node"
+
+    repeated = from_data({"a": 1, "b": 2}).to_xml(
+        XmlMapping("r", rules={"/a": MappingRule(name="x"), "/b": MappingRule(name="x")})
+    )
+    issue = repeated.report.issues[0]
+    assert issue.code == "repeated-element-name"
+    assert issue.message == "distinct JSON members project to sibling elements with the same name"
