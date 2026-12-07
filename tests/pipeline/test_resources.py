@@ -131,10 +131,81 @@ def test_byte_reads_and_digest_are_stable_after_admission(as_buffer):
     assert resource.read_bytes() == resource.read_bytes() == b"<root/>"
 
 
+class _MisreportedBytes(bytes):
+    def __len__(self):
+        return 0
+
+    def __bytes__(self):
+        return self
+
+    def __buffer__(self, flags):
+        return memoryview(b"redirected buffer")
+
+
+class _MisreportedByteArray(bytearray):
+    def __len__(self):
+        return 0
+
+    def __bytes__(self):
+        return b"redirected bytes"
+
+    def __buffer__(self, flags):
+        return memoryview(b"redirected buffer")
+
+
+@pytest.mark.parametrize("as_buffer", [_MisreportedBytes, _MisreportedByteArray])
+def test_buffer_subclass_snapshot_uses_the_backing_bytes(as_buffer):
+    payload = b"<actual-data/>"
+    resource = PipelineResource.from_bytes(
+        "document.xml", as_buffer(payload), origin=memory_source()
+    )
+    snapshot = resource.read_bytes()
+    assert type(snapshot) is bytes
+    assert snapshot == payload
+    assert resource.sha256 == sha256(payload).hexdigest()
+    with resource.materialize() as path:
+        assert path.read_bytes() == payload
+
+
+@pytest.mark.parametrize(
+    ("entry_budget", "limit"),
+    [(0, "max_entry_bytes"), (14, "max_total_bytes")],
+)
+def test_bag_checks_actual_bytes_subclass_size_on_admission_and_replace(entry_budget, limit):
+    payload = b"<actual-data/>"
+    resource = PipelineResource.from_bytes(
+        "document.xml", _MisreportedBytes(payload), origin=memory_source()
+    )
+    empty = text_resource("document.xml", "")
+    limits = ResourceBagLimits(1, entry_budget, 0)
+    with pytest.raises(ResourceLimitError, match=limit):
+        ResourceBag([resource], limits=limits)
+    with pytest.raises(ResourceLimitError, match=limit):
+        ResourceBag([empty], limits=limits).replace(resource)
+
+    exact_limits = ResourceBagLimits(1, len(payload), len(payload))
+    assert ResourceBag([resource], limits=exact_limits).get("document.xml") is resource
+    replaced = ResourceBag([empty], limits=exact_limits).replace(resource)
+    assert replaced.get("document.xml") is resource
+
+
 @pytest.mark.parametrize("data", ["<root/>", 7, [1, 2, 3]])
 def test_rejects_input_other_than_supported_byte_buffers(data):
     with pytest.raises(TypeError, match="data"):
         PipelineResource.from_bytes("document.xml", data, origin=memory_source())
+
+
+def test_rejects_object_that_only_reports_itself_as_a_memoryview():
+    class PretendView:
+        @property
+        def __class__(self):
+            return memoryview
+
+        def tobytes(self):
+            return b"not a buffer"
+
+    with pytest.raises(TypeError, match="data"):
+        PipelineResource.from_bytes("document.xml", PretendView(), origin=memory_source())
 
 
 def test_origin_is_required_and_must_be_a_source_ref():

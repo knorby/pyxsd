@@ -120,7 +120,15 @@ class PipelineResource:
         origin: SourceRef,
     ) -> None:
         key = _uri_key(uri)
-        if not isinstance(data, (bytes, bytearray, memoryview)):
+        # Use the built-in implementations so subclass hooks cannot change
+        # the snapshot or its length.
+        if isinstance(data, bytes):
+            content = bytes.__bytes__(data)
+        elif isinstance(data, bytearray):
+            content = bytes(bytearray.copy(data))
+        elif type(data) is memoryview:
+            content = data.tobytes()
+        else:
             raise TypeError("data must be bytes, bytearray, or memoryview")
         if not isinstance(origin, SourceRef):
             raise TypeError("origin must be a SourceRef")
@@ -130,7 +138,6 @@ class PipelineResource:
             if not isinstance(media_type, str):
                 raise TypeError("media_type must be a string or None")
             media_type = media_type.strip().lower()
-        content = bytes(data)
         object.__setattr__(self, "uri", uri)
         object.__setattr__(self, "media_type", media_type)
         object.__setattr__(self, "format", format)
