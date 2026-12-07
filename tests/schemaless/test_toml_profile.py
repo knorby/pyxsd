@@ -1,11 +1,19 @@
 """Bounded profile evidence for TOML storage and policy."""
 
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 
 from pyxsd.locations import DataLocation
-from pyxsd.schemaless import ProfileLimits, TomlDocument, TypePolicy, from_toml, from_toml_data
+from pyxsd.schemaless import (
+    ProfileLimits,
+    TomlDocument,
+    TomlParseError,
+    TypePolicy,
+    from_toml,
+    from_toml_data,
+)
 
 
 def test_profile_reports_toml_kinds_occurrences_and_interpretations():
@@ -149,3 +157,12 @@ def test_profile_walk_does_not_recurse_and_keeps_the_exact_deep_pointer():
         value = {"~/": value}
     row = from_toml_data(value).profile().at("/~0~1" * 1_100)
     assert row.samples == ("deep",)
+
+
+def test_a_value_outside_the_native_model_is_rejected_by_the_profile_walk():
+    # Validation normally owns this boundary; the walk keeps a deliberate
+    # guard so a future native kind cannot surface as a bare KeyError.
+    doc = TomlDocument._from_owned({"bad": Decimal("1.5")}, source="bad.toml", types=None)
+    with pytest.raises(TomlParseError, match=r"pointer '/bad': Decimal") as caught:
+        doc.profile()
+    assert caught.value.source == "bad.toml"

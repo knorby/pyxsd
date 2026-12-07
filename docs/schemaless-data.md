@@ -1,44 +1,48 @@
-# Schemaless XML and native JSON
+# Schemaless XML, native JSON, and native TOML
 
 ```{eval-rst}
 .. meta::
-   :description: Load XML without a grammar, keep native JSON values, type and profile either input, expose native XDM to XSLT 3.0, and project JSON into XML with explicit, JSON Schema, or OpenAPI mappings.
+   :description: Load XML without a grammar, keep native JSON or TOML values, type and profile any input, expose native XDM to XSLT 3.0, and project data into XML or JSON with explicit, JSON Schema, or OpenAPI mappings.
 ```
 
 `pyxsd.schemaless` is the schema-optional document family. "Schemaless" means
 that XSD or RELAX NG is not required to ingest the document; it does not mean
-that constraints are impossible. Two document types keep the input models
+that constraints are impossible. Three document types keep the input models
 apart:
 
 - `SchemalessDocument` owns an editable lexical XML tree;
 - `JsonDocument` owns native JSON data and addresses it with RFC 6901 JSON
-  Pointers.
+  Pointers;
+- `TomlDocument` owns a native TOML root table and addresses it with the same
+  RFC 6901 pointer syntax.
 
-Neither type converts the other's values unless an explicit mapping asks for
-it. XPath and XML occurrence paths address the XML tree; JSON Pointers address
-the JSON value. See {doc}`data-model` for the shared storage rules and
+None of the types converts another's values unless an explicit mapping asks
+for it. XPath and XML occurrence paths address the XML tree; pointers address
+the JSON or TOML value. See {doc}`data-model` for the shared storage rules and
 {doc}`validation` for reports and locations.
 
 ## Install and choose a representation
 
-The base installation includes schemaless XML, native JSON, and explicit XML
-projection. JSON Schema and OpenAPI guidance are optional:
+The base installation includes schemaless XML, native JSON, native TOML, and
+explicit XML and JSON projection. JSON Schema and OpenAPI guidance are
+optional:
 
 ```bash
-pip install pyxsd                    # schemaless XML, native JSON, XML projection
+pip install pyxsd                    # schemaless XML/JSON/TOML and explicit projection
 pip install 'pyxsd[jsonschema]'      # adds JSON Schema and OpenAPI guidance
 pip install 'pyxsd[mcp-all]'         # adds the optional JSON Schema capability to the MCP set
 ```
 
-Native XML and native JSON work without `jsonschema`; the import stays lazy
-until an operation asks for schema guidance. The optional extra is
+Native XML, native JSON, and native TOML work without `jsonschema`; the import
+stays lazy until an operation asks for schema guidance. The optional extra is
 `jsonschema>=4.25,<5`.
 
 | Input | Document | Authoritative storage | Primary transform route |
 | --- | --- | --- | --- |
 | XML without a grammar | `SchemalessDocument` | Expanded names, attributes, ordered children, text and tails | Untyped nodes from `to_xdm()`; `xpath()`; XSLT |
 | JSON text or Python data | `JsonDocument` | Native mappings, lists, `int`/`Decimal`, booleans, strings, and null | Maps, arrays, and atomics from `to_xdm()`; XSLT 3.0 |
-| JSON that must be XML | `SchemalessDocument` from `to_xml()` | Projected lexical XML | Node-oriented XSLT, including XSLT 2.0 |
+| TOML text or Python data | `TomlDocument` | Native tables, arrays, strings, booleans, signed 64-bit integers, binary64 floats, and local or offset temporals | Maps, arrays, and atomics from `to_xdm()`; XSLT 3.0 |
+| Native JSON or TOML that must be XML | `SchemalessDocument` from `to_xml()` | Projected lexical XML | Node-oriented XSLT, including XSLT 2.0 |
 
 ## Schemaless XML
 
@@ -73,7 +77,7 @@ capability error because no schema selects their layout. Edits such as
 `set_text()` and `set_attribute()` dirty the lexical revision; see
 {doc}`data-model` for the full node protocol.
 
-## Typing, profiles, and mixins
+## Schemaless XML typing, profiles, and mixins
 
 The default scalar policy is `TypePolicy.lexical()`: every XML scalar reads as
 a string. `TypePolicy.infer()` is opt-in conservative inference, and
@@ -274,15 +278,304 @@ rendered = stylesheet.transform(
 assert rendered == "3"
 ```
 
+## Native TOML
+
+`from_toml()` parses TOML text, bytes, or a stream with the standard library's
+`tomllib`. A TOML document is a root table, so the root must be a table and
+never an arbitrary scalar or array. Tables stay mappings with string keys,
+arrays stay lists, and every scalar keeps its native TOML kind:
+
+| TOML kind | Native value | XDM item |
+| --- | --- | --- |
+| string | `str` | `xs:string` |
+| integer | `int` in the signed 64-bit range | `xs:integer` |
+| float | binary64 `float`, including `nan` and the infinities | `xs:double` |
+| boolean | `bool` | `xs:boolean` |
+| offset date-time | aware `datetime.datetime` | `xs:dateTime` with the offset |
+| local date-time | naive `datetime.datetime` | `xs:dateTime` without an offset |
+| local date | `datetime.date` | `xs:date` |
+| local time | `datetime.time` | `xs:time` |
+
+TOML has no null. No native value produces an empty XDM sequence, and no
+`None` enters native storage.
+
+```python
+from pyxsd.schemaless import from_toml
+
+config = from_toml(
+    'title = "pyxsd"\n'
+    "published = 1979-05-27T07:32:00+05:30\n"
+    "ratio = 1.0\n"
+    'limits = {max = 9223372036854775807, tags = ["a", "b"]}\n'
+)
+
+assert config.source == "<memory>"
+assert config.value_at("/title") == "pyxsd"
+assert config.value_at("/published").utcoffset() is not None
+assert type(config.value_at("/ratio")) is float
+assert config.value_at("/limits/tags/1") == "b"
+assert config.to_data()["limits"]["max"] == 9223372036854775807
+```
+
+`from_toml_data()` and `TomlDocument(...)` copy host data into the same model.
+Both reject a value outside the model with `TomlParseError` at its exact
+pointer: `None`, `Decimal`, bytes, sets, non-string keys, scalar subclasses,
+sub-minute or out-of-range offsets, an aware time, and a container that is its
+own ancestor. A stream's string `name` becomes `config.source`; anonymous text,
+bytes, streams without a name, and host data use `"<memory>"`.
+
+`TomlLimits` supplies independent byte, depth, and value budgets. `max_bytes`
+counts source bytes before UTF-8 decoding and text is charged as UTF-8;
+`max_depth` counts the root table as depth one; `max_values` counts every
+table, array, and scalar but not key names. Exceeding a budget raises
+`TomlLimitError`. Bytes must be strict UTF-8, a byte order mark is not
+stripped, and malformed TOML or a duplicate key raises `TomlParseError` with
+the parser error as its cause. Parser line and column attributes vary by
+Python version; do not require them.
+
+TOML pointers use the same RFC 6901 syntax as native JSON: `~0` and `~1`
+escape `~` and `/`, array members use canonical zero-based indices, and the
+empty pointer addresses the root. `value_at()` copies containers, so a read
+cannot change authoritative storage. A pointer failure is both a `TypeError`
+and a `ValueError` with `invalid-toml-pointer` or `unknown-toml-pointer` as
+its code.
+
+### Native TOML scalar policy and profiles
+
+The default scalar policy is `TypePolicy.native()`, which keeps every native
+TOML kind. `TypePolicy.infer()` refines string leaves only: a native integer,
+float, boolean, or temporal value never undergoes inference, and table keys
+are never interpreted. `pin_type()` installs an explicit occurrence pin.
+`test_type()` reports without changing the policy, and a failed pin remains
+installed, so later typed reads or XDM conversion raise `ScalarTypeError` at
+that pointer.
+
+```python
+from pyxsd.schemaless import ScalarTypeError, TypePolicy, from_toml
+
+typed = from_toml("count = '12'\nactive = true\n", types=TypePolicy.infer())
+assert typed.value_at("/count", typed=True) == 12
+
+report = typed.pin_type("/active", "xs:integer")
+assert report.has_errors
+pin_failure = None
+try:
+    typed.value_at("/active", typed=True)
+except ScalarTypeError as error:
+    pin_failure = error
+assert pin_failure is not None
+```
+
+`profile()` walks one revision and reports exact pointers. Each address has a
+`"value"` row, and an array also has an `"array-items"` aggregate. `nulls` is
+always zero. Native kinds use one deterministic order: `boolean`, `integer`,
+`double`, `string`, `offset-datetime`, `local-datetime`, `date`, `time`,
+`array`, `table`. Samples and distinct values use the XSD-compatible lexical
+text below, including the wide-offset normalization, and the existing
+`ProfileLimits` truncation rules apply. A TOML profile has no revision
+identifier and is never dirty.
+
+```python
+from pyxsd.schemaless import from_toml
+
+profile = from_toml("at = 1979-05-27T07:32:00\nratio = 1.0\nflags = [true, false]\n").profile()
+row = profile.at("/flags", kind="array-items")
+assert profile.at("/at").native_kinds == ("local-datetime",)
+assert profile.at("/ratio").native_kinds == ("double",)
+assert (row.occurrences, row.native_kinds, row.nulls) == (2, ("boolean",), 0)
+assert profile.at("/at").samples == ("1979-05-27T07:32:00",)
+```
+
+### Native TOML as XDM
+
+`to_xdm()` returns one root `XdmMap` with `xs:string` keys, never an XML
+document wrapper. A nested table becomes a map and an array becomes an
+`XdmArray` whose members keep their nesting. A scalar becomes an atomic item
+of its exact TOML kind. Temporal values use the existing built-in adapters, so
+a local value has no offset and an in-range offset value keeps it.
+
+```python
+from pyxsd.schemaless import from_toml
+from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap
+
+sales = from_toml('total = 3\nparts = [{sku = "A"}, {sku = "B"}]')
+[root] = sales.to_xdm()
+assert isinstance(root, XdmMap)
+assert root.get(XdmAtomic.string("total")) == (XdmAtomic.integer(3),)
+[parts] = root.get(XdmAtomic.string("parts"))
+assert isinstance(parts, XdmArray) and parts.size == 2
+```
+
+TOML offsets range from -23:59 to +23:59, while `xs:dateTime` admits only
+±14:00. Native storage and TOML output keep the original offset. XDM and XML
+lexical views normalize **only** an offset beyond the XSD range to the same
+instant in UTC; an in-range offset keeps its offset and a local value never
+gains one. This rule is the same for parsed and host-supplied values.
+
+```python
+from pyxsd.schemaless import TomlJsonProjection, from_toml
+from pyxsd.xdm import XdmAtomic
+
+wide = from_toml("at = 1979-05-27T07:32:00+23:59")
+assert wide.value_at("/at").utcoffset().total_seconds() == 23 * 3600 + 59 * 60
+assert wide.to_toml() == "at = 1979-05-27T07:32:00+23:59\n"
+[item] = wide.to_xdm()[0].get(XdmAtomic.string("at"))
+assert str(item.value) == "1979-05-26T07:33:00Z"
+
+projected = wide.to_json_document(TomlJsonProjection(offset_datetimes="rfc3339"))
+assert projected.value_at("/at") == "1979-05-27T07:32:00+23:59"
+```
+
+### Deterministic TOML output
+
+`to_toml()` implements a small semantic emitter, not a lexical round-trip
+writer. Root keys sort by Unicode code point, nested tables and arrays are
+inline, a bare key is used only for ASCII letters, digits, `_`, and `-`, and
+every other key is a quoted basic string. A finite float keeps its binary64
+value with the shortest round-trip spelling that has a decimal point or
+exponent; the fixed and exponential forms compete and the fixed form wins a
+tie. `1.0` stays a float and writes `1.0`, negative zero keeps its sign, and
+non-finite floats write `nan`, `inf`, and `-inf`. UTC writes the canonical
+`Z`. Emission applies no size or depth budget.
+
+Native TOML does not preserve comments, whitespace, key spelling style,
+table-header layout, or the original numeric spelling. It preserves semantic
+values and kinds. Compare a round trip with NaN-aware equality: every NaN
+counts as equal to every other NaN, because Python's `NaN != NaN`, and compare
+the sign of zero explicitly.
+
+```python
+from pyxsd.schemaless import from_toml
+
+doc = from_toml(
+    'z = [1, true, { "a/b" = "x" }]\n'
+    "published = 1979-05-27T07:32:00Z\n"
+    "negative_zero = -0.0\n"
+    "whole = 1.0\n"
+)
+assert doc.to_toml() == (
+    "negative_zero = -0.0\n"
+    "published = 1979-05-27T07:32:00Z\n"
+    "whole = 1.0\n"
+    'z = [1, true, {"a/b" = "x"}]\n'
+)
+assert from_toml(doc.to_toml()).to_data()["whole"] == 1.0
+```
+
+### Native TOML XML projection
+
+`TomlDocument.to_xml()` is the same one-way projection as native JSON's. A
+plain `XmlMapping.elements()` or `.compact()` accepts TOML, rules address TOML
+values by RFC 6901 pointer, and the root is always one element. TOML has no
+null, so no `xsi:nil` is written. A scalar without a rule `type` uses the XSD
+lexical form: strings are character data, integers are base 10, finite floats
+are shortest round-trip text, non-finite floats are `NaN`, `INF`, and `-INF`,
+booleans are `true` or `false`, and temporal values are ISO 8601 with an
+offset exactly when the native value has one. The wide-offset rule above
+applies. Invalid XML names and characters raise `XmlMappingError`; an empty
+table is a warning because XML cannot retain the container kind.
+
+```python
+from pyxsd.schemaless import MappingRule, XmlMapping, from_toml
+
+config = from_toml("id = 7\nat = 1979-05-27T07:32:00\nlines = [1, 2]\n")
+xml = config.to_xml(
+    XmlMapping.compact("order", rules={"/lines": MappingRule(array="wrapped", item_name="line")})
+)
+assert xml.to_string() == (
+    '<order at="1979-05-27T07:32:00" id="7"><lines><line>1</line><line>2</line></lines></order>'
+)
+```
+
+An `XmlMapping` that carries JSON Schema or OpenAPI guidance is evaluated
+against a JSON document, not TOML. Applying it to TOML raises
+`XmlMappingError` with code `json-projection-required`; project explicitly
+first. Native TOML has no schema validation shortcut and no `report` or
+`is_valid`.
+
+```python
+from pyxsd.schemaless import TomlJsonProjection, XmlMapping, XmlMappingError, from_toml
+
+schema = {"type": "object", "properties": {"at": {"type": "string"}}}
+guided = XmlMapping.from_json_schema(schema, root_name="config")
+try:
+    from_toml("at = 1979-05-27T07:32:00Z").to_xml(guided)
+except XmlMappingError as error:
+    assert error.report.issues[0].code == "json-projection-required"
+
+projected = from_toml("at = 1979-05-27T07:32:00Z").to_json_document(
+    TomlJsonProjection(offset_datetimes="rfc3339")
+)
+assert projected.to_xml(guided).to_string() == ("<config><at>1979-05-27T07:32:00Z</at></config>")
+```
+
+### Explicit native TOML JSON projection
+
+`to_json_document()` builds a new `JsonDocument` with the same source label.
+Tables, arrays, strings, booleans, integers, and finite floats map directly,
+and every whole-number float remains a JSON `float`. It never manufactures
+`null`. By default every temporal value and every non-finite float is rejected
+at its exact pointer with `TomlProjectionError` and code
+`toml-json-projection`.
+
+`TomlJsonProjection` has three independent fields, each defaulting to
+`"reject"`:
+
+| Field | Opt-in | Encoding |
+| --- | --- | --- |
+| `offset_datetimes` | `"rfc3339"` | RFC 3339 string with numeric offset, canonical `Z` for UTC, fractional seconds retained |
+| `local_temporals` | `"iso8601"` | ISO 8601 string without an invented offset |
+| `non_finite` | `"string"` | `"NaN"`, `"Infinity"`, `"-Infinity"` |
+
+The opt-ins are independent. Enabling one leaves the other kinds rejected.
+
+```python
+from pyxsd.schemaless import TomlJsonProjection, TomlProjectionError, from_toml
+
+config = from_toml("at = 1979-05-27T07:32:00Z\nratio = nan")
+try:
+    config.to_json_document()
+except TomlProjectionError as error:
+    issue = error.report.issues[0]
+    assert (issue.location.pointer, issue.code) == ("/at", "toml-json-projection")
+
+encoded = config.to_json_document(
+    TomlJsonProjection(offset_datetimes="rfc3339", local_temporals="iso8601", non_finite="string")
+)
+assert encoded.to_data() == {"at": "1979-05-27T07:32:00Z", "ratio": "NaN"}
+```
+
+JSON Schema evaluates the projected `JsonDocument`, never native TOML. Pass
+the projected data to `from_data(..., json_schema=...)`; schema-derived types
+and reports belong to that document only. A temporal value must be encoded (or
+rejected) by the projection policy before a JSON Schema format can see it.
+
+```python
+from pyxsd.schemaless import TomlJsonProjection, from_data, from_toml
+
+schema = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": ["at"],
+    "properties": {"at": {"type": "string", "format": "date-time"}},
+}
+projected = from_toml("at = 1979-05-27T07:32:00Z").to_json_document(
+    TomlJsonProjection(offset_datetimes="rfc3339")
+)
+validated = from_data(projected.to_data(), json_schema=schema, format_assertion=True)
+assert validated.is_valid
+```
+
 ## XML projection
 
-`JsonDocument.to_xml()` is a one-way projection from unchanged native storage
-into a fresh `SchemalessDocument`. `XmlMapping.elements()` is the conservative
-default: object properties become elements, arrays get wrappers, and nothing
-becomes an attribute without a rule. `XmlMapping.compact()` is the opt-in
-data-centric alternative: scalar object properties default to attributes while
-objects and arrays remain elements. Explicit `MappingRule` values override
-either policy.
+`JsonDocument.to_xml()` and `TomlDocument.to_xml()` are one-way projections
+from unchanged native storage into a fresh `SchemalessDocument`.
+`XmlMapping.elements()` is the conservative default: object properties become
+elements, arrays get wrappers, and nothing becomes an attribute without a rule.
+`XmlMapping.compact()` is the opt-in data-centric alternative: scalar object
+properties default to attributes while objects and arrays remain elements.
+Explicit `MappingRule` values override either policy. The TOML section above
+shows its scalar lexical forms and its schema-guidance boundary.
 
 ```python
 from pyxsd.schemaless import MappingRule, XmlMapping, from_data
@@ -305,8 +598,8 @@ A rule controls the node `kind` (`element`, `attribute`, `text`, or `none`),
 expanded `name` and optional serialization `prefix`, array `wrapped`/unwrapped
 behavior with item and wrapper names, null handling, emission `order`, and an
 optional scalar `type` used only for lexical formatting. Invalid XML names and
-characters XML 1.0 cannot represent raise `XmlMappingError` with both the JSON
-Pointer and the resulting XML path; names are never silently sanitized.
+characters XML 1.0 cannot represent raise `XmlMappingError` with both the data
+pointer and the resulting XML path; names are never silently sanitized.
 
 The derived report identifies information the XML shape cannot retain. These
 are warnings, not validation failures:
@@ -324,12 +617,13 @@ assert lossy.report.issues[0].code == "null-attribute-omitted"
 A null attribute or text node is omitted, which is indistinguishable from a
 missing property. A `none` rule drops a scalar with a warning, an empty
 container cannot be represented without a wrapper, and CDATA has text-node
-semantics rather than a preserved lexical spelling. Fatal ambiguity or an
+semantics rather than a preserved lexical spelling. Native TOML has no null,
+so its projections never warn about an omitted null. Fatal ambiguity or an
 invalid name raises `XmlMappingError` instead of guessing.
 
 ### XSLT 2.0 and XML projection
 
-XSLT 2.0 can consume the projected nodes through ordinary axes. The nodes are
+XSLT 2.0 can consume either projection through ordinary axes. The nodes are
 untyped, because no XSD or RELAX NG validation established their types.
 The same projection is also available when an XSLT 3.0 stylesheet is naturally
 node-oriented.
@@ -356,12 +650,17 @@ assert rendered == "02138"
 
 ## JSON Schema
 
-Passing `json_schema=` evaluates a real Draft 2020-12 schema: boolean schemas,
-`$ref`, `$defs`, `$id`, applicators, `prefixItems`, and object property
-applicators are handled by the evaluator rather than a local keyword subset.
-Schema mappings, boolean schemas, and strict JSON text are accepted. An invalid
-instance still supports native reads and native XDM; `require_valid()` raises
-`ValidationError`.
+Native JSON evaluates a real Draft 2020-12 schema when `json_schema=` is
+passed: boolean schemas, `$ref`, `$defs`, `$id`, applicators, `prefixItems`,
+and object property applicators are handled by the evaluator rather than a
+local keyword subset. Schema mappings, boolean schemas, and strict JSON text
+are accepted. An invalid instance still supports native reads and native XDM;
+`require_valid()` raises `ValidationError`.
+
+Native TOML does not evaluate a schema itself. Project it with
+`to_json_document()` as described above, then validate the projected data with
+`from_data(..., json_schema=...)`. Schema-derived types and reports stay on
+that JSON document.
 
 ```python
 from pyxsd.schemaless import from_json

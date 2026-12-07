@@ -20,7 +20,8 @@ reports and SVRL; XSLT 1.0/2.0/3.0 and Python callables transform documents.
 Compile once, then query, edit, revalidate, or export many documents.
 
 The document APIs also import and export five XML/JSON conventions, load XML
-without a schema, and retain native JSON numbers without precision loss.
+without a schema, and retain native JSON numbers and native TOML values,
+including temporal kinds and exact float identity, without precision loss.
 Optional Pydantic and Arrow/Parquet adapters project the schema model into
 application models and analytical records.
 
@@ -120,8 +121,9 @@ makes validation errors fail the command; a bare run does not write XML.
   `pyxsd`, and `pyxsd-json` formats, and generate JSON Schema. `pyxsd-json`
   uses the schema for value types and tags ambiguous alternatives.
 - [Work without an XML schema](https://pyxsd.knorby.com/schemaless-data.html):
-  edit lexical XML trees, work with native JSON, and project JSON into XML
-  using explicit mappings or JSON Schema/OpenAPI guidance.
+  edit lexical XML trees, work with native JSON or TOML, and project native
+  data into XML or JSON using explicit mappings or JSON Schema/OpenAPI
+  guidance.
 - [Write transforms](https://pyxsd.knorby.com/transforms/writing.html): apply
   Python functions or reusable transform classes to the bound tree.
 - [Process multiple documents](https://pyxsd.knorby.com/batch.html): reuse a

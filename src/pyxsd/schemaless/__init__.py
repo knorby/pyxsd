@@ -1,4 +1,4 @@
-"""Schemaless XML and native JSON documents with explicit XML projection.
+"""Schemaless XML, native JSON, and native TOML with explicit XML and JSON projection.
 
 The native TOML value model, its budgets, and its documents share the same
 package. Optional JSON Schema and OpenAPI guidance loads only when requested,

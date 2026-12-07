@@ -130,14 +130,31 @@ def test_empty_toml_table_projects_as_empty_json_object():
 )
 def test_offset_policy_preserves_clock_fraction_and_numeric_offset(text, expected):
     doc = from_toml(f"at = {text}")
-    native = doc.value_at("/at")
     toml = doc.to_toml()
     projected = doc.to_json_document(TomlJsonProjection(offset_datetimes="rfc3339"))
 
     assert projected.to_data() == {"at": expected}
-    assert isinstance(doc.value_at("/at"), datetime)
-    assert doc.value_at("/at").isoformat() == native.isoformat()
+    assert doc.value_at("/at") == datetime.fromisoformat(text)
+    assert type(doc.value_at("/at")) is datetime
     assert doc.to_toml() == toml
+
+
+def test_to_json_document_rejects_a_non_projection_argument_before_touching_values():
+    error = "projection must be a TomlJsonProjection"
+    for document in (from_toml("x = 1"), from_toml("")):
+        for projection in (object(), TomlJsonProjection, "reject"):
+            with pytest.raises(TypeError, match=error):
+                document.to_json_document(projection)
+    assert from_toml("x = 1").to_json_document(None).to_data() == {"x": 1}
+
+
+def test_a_whole_number_float_keeps_float_identity_in_toml_and_json():
+    doc = from_toml("f = 1.0")
+    assert type(doc.value_at("/f")) is float
+    assert doc.to_toml() == "f = 1.0\n"
+    projected = doc.to_json_document()
+    assert type(projected.value_at("/f")) is float
+    assert projected.to_data() == {"f": 1.0}
 
 
 def test_wide_offset_has_separate_native_json_and_xsd_spellings():

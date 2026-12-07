@@ -228,69 +228,58 @@ def test_nested_array_members_are_addressed_by_index_and_escaped_key():
 @pytest.mark.parametrize(
     ("pointer", "code", "message"),
     [
-        (7, "invalid-toml-pointer", "must be a string"),
-        ("d", "invalid-toml-pointer", "must be empty or start with '/'"),
-        ("/a~2", "invalid-toml-pointer", "invalid escape"),
-        ("/a~", "invalid-toml-pointer", "invalid escape"),
-        ("/missing", "unknown-toml-pointer", "present member"),
-        ("/a/1", "unknown-toml-pointer", "out-of-range"),
-        ("/a/01", "unknown-toml-pointer", "leading zero"),
-        ("/a/-", "unknown-toml-pointer", "append position"),
-        ("/a/¹", "unknown-toml-pointer", "canonical array index"),
-        ("/s/x", "unknown-toml-pointer", "scalar value"),
+        (7, "invalid-toml-pointer", "a TOML pointer must be a string"),
+        ("d", "invalid-toml-pointer", "the TOML pointer 'd' must be empty or start with '/'"),
+        ("/a~2", "invalid-toml-pointer", "the TOML pointer '/a~2' contains an invalid escape"),
+        ("/a~", "invalid-toml-pointer", "the TOML pointer '/a~' contains an invalid escape"),
+        ("/a~/b", "invalid-toml-pointer", "the TOML pointer '/a~/b' contains an invalid escape"),
+        (
+            "/missing",
+            "unknown-toml-pointer",
+            "the TOML pointer '/missing' does not address a present member",
+        ),
+        (
+            "/a/1",
+            "unknown-toml-pointer",
+            "the TOML pointer '/a/1' names an out-of-range array index",
+        ),
+        (
+            "/a/01",
+            "unknown-toml-pointer",
+            "the TOML pointer '/a/01' uses a leading zero in an array index",
+        ),
+        (
+            "/a/-",
+            "unknown-toml-pointer",
+            "the TOML pointer '/a/-' names the append position '-'",
+        ),
+        (
+            "/a/¹",
+            "unknown-toml-pointer",
+            "the TOML pointer '/a/¹' does not contain a canonical array index",
+        ),
+        (
+            "/s/x",
+            "unknown-toml-pointer",
+            "the TOML pointer '/s/x' traverses a scalar value",
+        ),
     ],
 )
-def test_pointer_failures_carry_toml_diagnostic_codes(pointer, code, message):
+def test_pointer_failures_name_toml_with_exact_messages_and_codes(pointer, code, message):
     doc = from_toml_data({"a": [1], "s": "x"})
     for typed in (False, True):
-        with pytest.raises(_TomlPointerError, match=message) as caught:
+        with pytest.raises(_TomlPointerError) as caught:
             doc.value_at(pointer, typed=typed)
         error = caught.value
         assert error.code == code
+        assert str(error) == message
         # The shared RFC 6901 mechanics raise TypeError for a pointer that is
         # not a string and ValueError otherwise; both keep catching it.
         assert isinstance(error, TypeError)
         assert isinstance(error, ValueError)
         # Public TOML text names TOML; the shared JSON wording stays the cause.
-        assert "TOML pointer" in str(error)
         assert "JSON Pointer" not in str(error)
-        assert "JSON Pointer" in str(error.__cause__)
-
-
-@pytest.mark.parametrize(
-    ("pointer", "message"),
-    [
-        (7, "a TOML pointer must be a string"),
-        ("missing", "the TOML pointer 'missing' must be empty or start with '/'"),
-        ("/a~2", "the TOML pointer '/a~2' contains an invalid escape"),
-        ("/a~/b", "the TOML pointer '/a~/b' contains an invalid escape"),
-    ],
-)
-def test_invalid_pointer_wording_names_toml(pointer, message):
-    doc = from_toml("a = 1\n")
-    with pytest.raises(_TomlPointerError) as caught:
-        doc.value_at(pointer)
-    error = caught.value
-    assert str(error) == message
-    assert error.code == "invalid-toml-pointer"
-    assert str(error.__cause__).replace("JSON Pointer", "TOML pointer") == message
-
-
-@pytest.mark.parametrize(
-    ("pointer", "message"),
-    [
-        ("/missing", "the TOML pointer '/missing' does not address a present member"),
-        ("/a/x", "the TOML pointer '/a/x' traverses a scalar value"),
-    ],
-)
-def test_unknown_pointer_wording_names_toml(pointer, message):
-    doc = from_toml("a = 1\n")
-    with pytest.raises(_TomlPointerError) as caught:
-        doc.value_at(pointer)
-    error = caught.value
-    assert str(error) == message
-    assert error.code == "unknown-toml-pointer"
-    assert str(error.__cause__).replace("JSON Pointer", "TOML pointer") == message
+        assert str(error.__cause__).replace("JSON Pointer", "TOML pointer") == message
 
 
 def test_unknown_pointer_wording_keeps_json_pointer_as_a_literal_key():

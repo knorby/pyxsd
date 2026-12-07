@@ -98,7 +98,8 @@ class TomlLimits:
 
 
 def decode_toml(
-    source: _TomlSource, limits: TomlLimits | None = None
+    source: str | bytes | bytearray | memoryview | IO[str] | IO[bytes],
+    limits: TomlLimits | None = None,
 ) -> dict[str, NativeTomlValue]:
     """Decode TOML text, UTF-8 bytes, or a readable stream into a native table.
 
@@ -175,10 +176,26 @@ def copy_toml_data(
 def encode_toml(value: Mapping[str, NativeTomlValue]) -> str:
     """Emit deterministic TOML 1.0 for a native root table.
 
-    Tables are sorted by Unicode code point and nested tables and arrays are
-    written inline. A nonempty document ends with one newline. Values are
-    checked and copied first as in :func:`copy_toml_data`; data outside the
-    native model raises :class:`~pyxsd.schemaless.errors.TomlParseError`.
+    Root keys are sorted by Unicode code point, and nested tables and arrays
+    are written inline. A nonempty document ends with one newline. A key is
+    bare only for TOML's unambiguous ASCII letters, digits, ``_``, and ``-``;
+    every other key is a quoted basic string. Strings and keys escape controls,
+    quotes, and backslashes, while other Unicode text is written as itself.
+
+    A finite float keeps its binary64 value with the shortest round-trip
+    spelling that has a decimal point or exponent: the fixed and exponential
+    forms are compared and the shorter wins, with the fixed form kept on a tie.
+    Negative zero keeps its sign, and non-finite floats are ``nan``, ``inf``,
+    and ``-inf``. A date-time, date, or time is ISO 8601, and UTC is written
+    with the canonical ``Z``.
+
+    The result is a semantic spelling, not the source formatting: comments,
+    whitespace, key spelling, table layout, and original numeric spelling are
+    not kept. NaN never compares equal to itself, so a semantic round-trip
+    comparison must treat every NaN as equal and compare zero signs
+    explicitly. Emission applies no size or depth budget. Values are checked
+    and copied first as in :func:`copy_toml_data`; data outside the native
+    model raises :class:`~pyxsd.schemaless.errors.TomlParseError`.
     """
     table = copy_toml_data(value)
     if not table:
@@ -231,10 +248,12 @@ def _array_tokens(array: list[NativeTomlValue]) -> Iterator[_EmitToken]:
 
 
 def _encode_key(key: str) -> str:
+    """Write a bare key only in TOML's unambiguous ASCII subset."""
     return key if _BARE_KEY.fullmatch(key) else _encode_string(key)
 
 
 def _encode_string(value: str) -> str:
+    """Write one quoted basic string, escaping controls, quotes, and ``\\``."""
     return '"' + value.translate(_BASIC_ESCAPES) + '"'
 
 
@@ -251,6 +270,7 @@ def _encode_scalar(value: str | bool | int | float | datetime | date | time) -> 
 
 
 def _encode_temporal(value: date | datetime | time) -> str:
+    """Write ISO 8601 text, spelling UTC as the canonical ``Z``."""
     text = value.isoformat()
     if text.endswith("+00:00"):
         return text[:-6] + "Z"
@@ -258,6 +278,12 @@ def _encode_temporal(value: date | datetime | time) -> str:
 
 
 def _encode_float(value: float) -> str:
+    """Write the shorter of the fixed and exponential TOML float spellings.
+
+    Both zero spellings keep float identity and sign, and the non-finite
+    values use TOML's lowercase ``nan``, ``inf``, and ``-inf``. Among finite
+    spellings that round-trip, the fixed form wins a length tie.
+    """
     if math.isnan(value):
         return "nan"
     if math.isinf(value):
@@ -299,7 +325,15 @@ def _parse_error(
 
 
 def _read_source(source: _TomlSource, limits: TomlLimits, source_name: str) -> str:
-    """Materialize *source* as decoded text under the byte budget."""
+    """Materialize *source* as decoded text under the byte budget.
+
+    A binary in-memory source is measured and decoded from one memoryview. The
+    exact ``bytes(view)`` copy is deliberate: it is the buffer that was
+    measured, so a ``bytes`` subclass's ``__bytes__`` cannot substitute other
+    content, and it detaches the decoded text from a mutable ``bytearray``. It
+    costs one input-sized buffer after the budget check, never a second copy
+    of the decoded document.
+    """
     if isinstance(source, str):
         return _checked_text(source, limits.max_bytes, source_name)
     if isinstance(source, (bytes, bytearray, memoryview)):

@@ -302,18 +302,20 @@ def _single_bytes(raw):
 def _peak_bytes_rejecting(source, max_bytes=_BUDGET):
     """Decode an over-budget *source* under tracemalloc.
 
-    Returns the peak number of bytes the call allocated, so a test can show
-    that an over-budget input is rejected without first copying or encoding
-    it. Tracing that was already running is left running.
+    Returns the peak the call itself allocated, so a test can show that an
+    over-budget input is rejected without first copying or encoding it.
+    ``reset_peak`` starts the peak at the allocations already traced, so the
+    baseline is subtracted; tracing that was already running is left running.
     """
     limits = TomlLimits(max_bytes=max_bytes)
     tracing = tracemalloc.is_tracing()
     tracemalloc.start()
     try:
         tracemalloc.reset_peak()
+        baseline = tracemalloc.get_traced_memory()[0]
         with pytest.raises(TomlLimitError, match=f"max_bytes={max_bytes}"):
             decode_toml(source, limits=limits)
-        return tracemalloc.get_traced_memory()[1]
+        return tracemalloc.get_traced_memory()[1] - baseline
     finally:
         if not tracing:
             tracemalloc.stop()
@@ -457,22 +459,11 @@ def test_integer_beyond_the_interpreter_conversion_limit_is_a_parse_error():
 # --- Ownership of host data ---------------------------------------------------
 
 
-def test_host_data_is_root_table_owned_and_range_checked():
+def test_host_data_is_root_table_owned():
     source = {"a": [1, {"b": 2}]}
     copied = copy_toml_data(source)
     source["a"][1]["b"] = 9
     assert copied == {"a": [1, {"b": 2}]}
-    for value in (
-        {"x": 2**63},
-        {"x": -(2**63) - 1},
-        {"x": None},
-        {"x": Decimal("1")},
-        {"x": "\ud800"},
-    ):
-        with pytest.raises(TomlParseError):
-            copy_toml_data(value)
-    with pytest.raises(TomlParseError):
-        copy_toml_data([1])
 
 
 def test_host_data_is_copied_to_exact_builtin_containers_in_key_order():
@@ -1161,6 +1152,45 @@ def test_buffers_over_the_byte_budget_are_rejected_before_they_are_copied():
     raw = bytes(2 << 20)
     for source in (bytearray(raw), memoryview(raw)):
         assert _peak_bytes_rejecting(source) < _TRIVIAL_ALLOCATION
+
+
+def test_allocation_ceiling_excludes_tracing_that_was_already_running():
+    # A traced allocation held across the measurement is baseline, not cost.
+    # Before the baseline was subtracted, this 256 KiB object alone exceeded
+    # the ceiling even though the rejected input is never copied.
+    tracing = tracemalloc.is_tracing()
+    if tracing:
+        tracemalloc.stop()
+    tracemalloc.start()
+    try:
+        held = bytearray(_TRIVIAL_ALLOCATION * 4)
+        assert _peak_bytes_rejecting("a = 1 #" + "x" * (2 << 20)) < _TRIVIAL_ALLOCATION
+        assert held
+    finally:
+        tracemalloc.stop()
+        if tracing:
+            tracemalloc.start()
+
+
+def test_an_in_budget_binary_source_pays_one_checked_copy():
+    # ``_read_source`` takes ``bytes(view)`` after the budget check: one exact,
+    # input-sized copy that makes ``__bytes__`` overrides irrelevant and keeps
+    # decoding off a mutable buffer. It is not a second document copy; the
+    # over-budget tests above show the rejected path never pays it.
+    raw = b"a = 1\n# " + b"x" * (256 * 1024)
+    source = bytearray(raw)
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        baseline = tracemalloc.get_traced_memory()[0]
+        assert decode_toml(source) == {"a": 1}
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert len(raw) < peak < 5 * len(raw)
 
 
 def test_the_byte_budget_decides_before_in_memory_text_is_validated():

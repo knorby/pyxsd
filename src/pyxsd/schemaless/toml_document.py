@@ -17,7 +17,7 @@ cannot change authoritative storage through a read.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from pyxsd.locations import DataLocation
 from pyxsd.schemaless.data_pointers import pointer_syntax, resolve_pointer
@@ -29,7 +29,6 @@ from pyxsd.schemaless.toml_values import (
     TomlLimits,
     _decode_toml,
     _source_name,
-    _TomlSource,
     copy_toml_data,
     encode_toml,
 )
@@ -153,7 +152,7 @@ class TomlDocument:
             The error names the exact failing pointer.
         """
         selected = self._select(pointer)
-        if typed and (self._types.pins or self._types.mode == "infer"):
+        if typed and self._has_scalar_policy():
             return _fold_toml(
                 selected,
                 pointer,
@@ -180,8 +179,11 @@ class TomlDocument:
         Keys are sorted by Unicode code point, a nested table or array is
         written inline, and an empty table yields an empty string. The text is
         a semantic spelling, not a round trip of the source formatting:
-        ``from_toml(document.to_toml()).to_data()`` equals
-        ``document.to_data()``.
+        comments, whitespace, key spelling, and table layout are not
+        preserved. ``from_toml(document.to_toml()).to_data()`` reads back every
+        value and native kind; NaN does not compare equal to itself, so compare
+        NaN values explicitly and keep the sign of zero. Emission applies no
+        size or depth budget.
         """
         return encode_toml(self._value)
 
@@ -207,9 +209,7 @@ class TomlDocument:
         :raises ScalarTypeError: A scalar rejects its pinned type. The error
             names the exact failing pointer.
         """
-        converter = (
-            self._convert_scalar if self._types.pins or self._types.mode == "infer" else None
-        )
+        converter = self._convert_scalar if self._has_scalar_policy() else None
         return toml_to_xdm(self._value, converter)
 
     def to_xml(
@@ -273,18 +273,24 @@ class TomlDocument:
         """Project native TOML values into a new JSON document with the same source.
 
         Tables, arrays, strings, booleans, integers, and finite floats retain
-        their values. A :class:`~pyxsd.schemaless.TomlJsonProjection` can opt
-        into string encodings for temporal values and non-finite floats;
-        by default those values are rejected. Offset date-times keep their
-        numeric offset (``Z`` for UTC), including offsets outside the XSD range.
+        their values and kinds. A :class:`~pyxsd.schemaless.TomlJsonProjection`
+        can opt into string encodings for temporal values and non-finite
+        floats; by default those values are rejected. Offset date-times keep
+        their numeric offset, including offsets outside the XSD range, and UTC
+        uses the canonical ``Z``.
 
         The result owns its own data and starts with a native JSON scalar
         policy. To validate it against a JSON Schema, pass its data to
-        :func:`~pyxsd.schemaless.from_data` with ``json_schema=``.
+        :func:`~pyxsd.schemaless.from_data` with ``json_schema=``. Native TOML
+        has no schema shortcut and never evaluates a schema itself.
 
+        :raises TypeError: *projection* is neither ``None`` nor a
+            :class:`~pyxsd.schemaless.TomlJsonProjection`.
         :raises TomlProjectionError: The policy rejects a value. The report
             identifies the first rejected value by its exact RFC 6901 pointer.
         """
+        if projection is not None and not isinstance(projection, TomlJsonProjection):
+            raise TypeError("projection must be a TomlJsonProjection")
         policy = TomlJsonProjection() if projection is None else projection
         value = _project_json(self._value, self.source, policy)
         return JsonDocument._from_owned(value, source=self.source, types=None)
@@ -372,6 +378,10 @@ class TomlDocument:
             )
         return report, adapter
 
+    def _has_scalar_policy(self) -> bool:
+        """Return whether typed reads and XDM must consult the scalar policy."""
+        return bool(self._types.pins) or self._types.mode == "infer"
+
     def _resolution_at(self, pointer: str, value: _TomlScalar) -> tuple[ScalarAdapter | None, str]:
         """Resolve one scalar using explicit pins and shared string inference."""
         return self._types._json_adapter_source(pointer, value)
@@ -436,7 +446,10 @@ def _copy_member(value: dict[str, NativeTomlValue] | list[NativeTomlValue]) -> N
 
 
 def from_toml(
-    source: _TomlSource, *, limits: TomlLimits | None = None, types: TypePolicy | None = None
+    source: str | bytes | bytearray | memoryview | IO[str] | IO[bytes],
+    *,
+    limits: TomlLimits | None = None,
+    types: TypePolicy | None = None,
 ) -> TomlDocument:
     """Decode TOML text, bytes, or a stream into a new native TOML document.
 

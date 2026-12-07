@@ -22,6 +22,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from pyxsd.locations import DataLocation, IssueLocation, PathStep
+from pyxsd.schemaless.errors import TomlParseError
 from pyxsd.schemaless.json_values import NativeJsonValue
 from pyxsd.schemaless.json_xdm import _scalar_text, escape_pointer_segment
 from pyxsd.schemaless.toml_values import NativeTomlValue
@@ -663,7 +664,13 @@ def _observe_toml(
     if isinstance(value, datetime):
         kind = "local-datetime" if value.tzinfo is None else "offset-datetime"
     else:
-        kind = _TOML_KIND_BY_TYPE[type(value)]
+        known = _TOML_KIND_BY_TYPE.get(type(value))
+        if known is None:
+            raise TomlParseError(
+                f"unsupported native TOML value at pointer {pointer!r}: {type(value).__name__}",
+                source=document.source,
+            )
+        kind = known
     row.kinds.add(kind)
     if isinstance(value, (dict, list)):
         if not value:
