@@ -11,7 +11,11 @@ TOML_WORKFLOWS = {
     "XML mapping": ("XmlMapping.compact(", "to_xml("),
     "deterministic TOML output": ("negative_zero = -0.0", "doc.to_toml()"),
     "explicit JSON projection": ("config.to_json_document(", "encoded.to_data()"),
-    "projected JSON Schema": ("validated = from_data(", "json_schema="),
+    "projected JSON Schema": (
+        "to_json_document(",
+        "validated = from_data(",
+        "json_schema=",
+    ),
 }
 
 
