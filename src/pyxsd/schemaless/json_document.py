@@ -17,12 +17,12 @@ spelling, and the untyped data export never change because of a policy.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from typing import IO, TYPE_CHECKING, Any, Literal, overload
 
 from pyxsd.exceptions import ValidationError
 from pyxsd.locations import DataLocation
+from pyxsd.schemaless.data_pointers import pointer_syntax
 from pyxsd.schemaless.errors import JsonParseError, ScalarTypeError
 from pyxsd.schemaless.format_types import format_annotation_types, schema_format_adapter
 from pyxsd.schemaless.json_values import (
@@ -64,7 +64,6 @@ if TYPE_CHECKING:
 
 _JsonSource = str | bytes | bytearray | memoryview | IO[str] | IO[bytes]
 _JsonSchemaInput = bool | Mapping[str, object] | str
-_POINTER_BAD_ESCAPE = re.compile(r"~(?:[^01]|$)")
 
 
 def _source_name(source: object) -> str:
@@ -81,15 +80,6 @@ def _source_error(source_name: str, error: JsonParseError) -> JsonParseError:
         column=error.column,
         position=error.position,
     )
-
-
-def _pointer_syntax(pointer: str) -> str:
-    """Return why *pointer* is not RFC 6901 syntax, or the empty string."""
-    if pointer and not pointer.startswith("/"):
-        return "must be empty or start with '/'"
-    if any(_POINTER_BAD_ESCAPE.search(raw) for raw in pointer.split("/")[1:]):
-        return "contains an invalid escape"
-    return ""
 
 
 def _typed_scalar(
@@ -329,7 +319,7 @@ class JsonDocument:
             report.add_error(str(exc), code="invalid-json-pointer")
             return report, None
         except ValueError as exc:
-            reason = _pointer_syntax(pointer)
+            reason = pointer_syntax(pointer)
             code = "invalid-json-pointer" if reason else "unknown-json-pointer"
             report.add_error(
                 f"invalid JSON Pointer {pointer!r}: {reason}" if reason else str(exc),

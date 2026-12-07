@@ -20,6 +20,9 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import IO, Any, TypeAlias
 
+# ``_pointer_token`` stays importable here for the OpenAPI ancestor-name helper.
+from pyxsd.schemaless.data_pointers import _pointer_token as _pointer_token
+from pyxsd.schemaless.data_pointers import resolve_pointer
 from pyxsd.schemaless.errors import JsonLimitError, JsonParseError
 from pyxsd.xsd_data_types import _integer_from_digits, integer_to_decimal
 
@@ -455,66 +458,6 @@ def _container_tokens(
     if value and unit is not None:
         yield "\n" + unit * level
     yield closing
-
-
-def resolve_pointer(value: NativeJsonValue, pointer: str) -> NativeJsonValue:
-    """Resolve an RFC 6901 JSON Pointer against native *value*.
-
-    The empty pointer names the root. ``~1`` and ``~0`` are the only escapes,
-    array indices are canonical zero-based decimals without leading zeros, and
-    ``-`` is not a readable index. Returns the stored value (containers are not
-    copied), or raises ``ValueError`` for an absent or ambiguous address and
-    ``TypeError`` for a non-string pointer.
-    """
-    if not isinstance(pointer, str):
-        raise TypeError("a JSON Pointer must be a string")
-    if pointer == "":
-        return value
-    if not pointer.startswith("/"):
-        raise ValueError(f"the JSON Pointer {pointer!r} must be empty or start with '/'")
-    current: NativeJsonValue = value
-    for raw in pointer.split("/")[1:]:
-        token = _pointer_token(raw, pointer)
-        if isinstance(current, dict):
-            if token not in current:
-                raise ValueError(f"the JSON Pointer {pointer!r} does not address a present member")
-            current = current[token]
-        elif isinstance(current, list):
-            current = current[_array_index(token, pointer, len(current))]
-        else:
-            raise ValueError(f"the JSON Pointer {pointer!r} traverses a scalar value")
-    return current
-
-
-def _pointer_token(raw: str, pointer: str) -> str:
-    if "~" not in raw:
-        return raw
-    token: list[str] = []
-    index = 0
-    while index < len(raw):
-        character = raw[index]
-        if character != "~":
-            token.append(character)
-            index += 1
-            continue
-        if index + 1 >= len(raw) or raw[index + 1] not in "01":
-            raise ValueError(f"the JSON Pointer {pointer!r} contains an invalid escape")
-        token.append("~" if raw[index + 1] == "0" else "/")
-        index += 2
-    return "".join(token)
-
-
-def _array_index(token: str, pointer: str, length: int) -> int:
-    if token == "-":
-        raise ValueError(f"the JSON Pointer {pointer!r} names the append position '-'")
-    if not token.isascii() or not token.isdigit():
-        raise ValueError(f"the JSON Pointer {pointer!r} does not contain a canonical array index")
-    if len(token) > 1 and token[0] == "0":
-        raise ValueError(f"the JSON Pointer {pointer!r} uses a leading zero in an array index")
-    index = int(token)
-    if index >= length:
-        raise ValueError(f"the JSON Pointer {pointer!r} names an out-of-range array index")
-    return index
 
 
 __all__ = [
