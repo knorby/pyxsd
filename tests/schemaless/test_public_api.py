@@ -26,6 +26,7 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "SchemalessElement",
         "SchemalessParseError",
         "SchemalessRevision",
+        "TomlDocument",
         "TomlLimitError",
         "TomlLimits",
         "TomlParseError",
@@ -38,6 +39,8 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "children",
         "from_data",
         "from_json",
+        "from_toml",
+        "from_toml_data",
         "parse_xml",
         "text",
     }
@@ -57,6 +60,7 @@ INTERNAL_NAMES = frozenset(
         "escape_pointer_segment",
         "json_to_xdm",
         "resolve_pointer",
+        "toml_to_xdm",
     }
 )
 
@@ -68,9 +72,11 @@ import pyxsd.schemaless as s
 
 assert "jsonschema" not in sys.modules
 assert "referencing" not in sys.modules
-assert {"parse_xml", "from_json", "from_data", "TypePolicy", "XmlMapping"} <= set(s.__all__)
+assert {"parse_xml", "from_json", "from_data", "from_toml", "from_toml_data", "TypePolicy", "XmlMapping"} <= set(s.__all__)
 document = s.from_json('{"n": 1.5}')
 assert document.to_json() == '{"n": 1.5}'
+toml = s.from_toml("n = 1.5")
+assert toml.to_toml() == "n = 1.5\\n"
 xml = s.parse_xml(io.StringIO("<r><x>1</x></r>"))
 assert xml.to_string() == "<r><x>1</x></r>"
 """
@@ -97,7 +103,15 @@ def _hide_installed_jsonschema(monkeypatch):
 def test_public_schemaless_exports_and_cold_import():
     import pyxsd.schemaless as s
 
-    assert {"parse_xml", "from_json", "from_data", "TypePolicy", "XmlMapping"} <= set(s.__all__)
+    assert {
+        "parse_xml",
+        "from_json",
+        "from_data",
+        "from_toml",
+        "from_toml_data",
+        "TypePolicy",
+        "XmlMapping",
+    } <= set(s.__all__)
     assert "jsonschema" not in sys.modules  # use a subprocess for reliable cold import
 
 
