@@ -1,21 +1,34 @@
-"""XDM snapshots and provenance for document processing."""
+"""Typed plans, XDM snapshots, and provenance for document processing."""
 
 from typing import TYPE_CHECKING, Any
 
 __all__ = [
+    "BindNode",
+    "CapabilityFallbackNode",
     "DocumentProvenance",
     "FormatRef",
+    "GateNode",
+    "GroupMode",
+    "GroupNode",
+    "ImportNode",
     "Occurrence",
     "OccurrenceSet",
     "PipelineDocument",
     "PipelineResource",
+    "PlanBuilder",
+    "PlanDefinitionError",
+    "ProcessingPlan",
     "ResourceBag",
     "ResourceBagLimits",
     "ResourceFormatError",
     "ResourceLimitError",
     "ResourceUriError",
     "SectionProvenance",
+    "SelectNode",
+    "SinkNode",
     "SourceRef",
+    "TransformNode",
+    "ValidateNode",
     "ValidatedXdmView",
     "Validity",
 ]
@@ -27,7 +40,26 @@ if TYPE_CHECKING:
         PipelineDocument,
         ValidatedXdmView,
     )
-    from pyxsd.pipeline.errors import ResourceFormatError, ResourceLimitError, ResourceUriError
+    from pyxsd.pipeline.errors import (
+        PlanDefinitionError,
+        ResourceFormatError,
+        ResourceLimitError,
+        ResourceUriError,
+    )
+    from pyxsd.pipeline.plans import (
+        BindNode,
+        CapabilityFallbackNode,
+        GateNode,
+        GroupMode,
+        GroupNode,
+        ImportNode,
+        PlanBuilder,
+        ProcessingPlan,
+        SelectNode,
+        SinkNode,
+        TransformNode,
+        ValidateNode,
+    )
     from pyxsd.pipeline.resources import PipelineResource, ResourceBag, ResourceBagLimits
     from pyxsd.pipeline.values import (
         DocumentProvenance,
@@ -47,7 +79,12 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import documents
 
         return getattr(documents, name)
-    if name in ("ResourceFormatError", "ResourceLimitError", "ResourceUriError"):
+    if name in (
+        "PlanDefinitionError",
+        "ResourceFormatError",
+        "ResourceLimitError",
+        "ResourceUriError",
+    ):
         from pyxsd.pipeline import errors
 
         return getattr(errors, name)
@@ -55,4 +92,21 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import resources
 
         return getattr(resources, name)
+    if name in (
+        "BindNode",
+        "CapabilityFallbackNode",
+        "GateNode",
+        "GroupMode",
+        "GroupNode",
+        "ImportNode",
+        "PlanBuilder",
+        "ProcessingPlan",
+        "SelectNode",
+        "SinkNode",
+        "TransformNode",
+        "ValidateNode",
+    ):
+        from pyxsd.pipeline import plans
+
+        return getattr(plans, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

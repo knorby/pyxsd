@@ -1,8 +1,12 @@
-"""Exceptions raised when admitting or viewing pipeline resources."""
+"""Exceptions raised when defining plans or handling pipeline resources."""
 
 from pyxsd.exceptions import PyXSDError
 
-__all__ = ["ResourceFormatError", "ResourceLimitError", "ResourceUriError"]
+__all__ = ["PlanDefinitionError", "ResourceFormatError", "ResourceLimitError", "ResourceUriError"]
+
+
+class PlanDefinitionError(PyXSDError):
+    """A processing plan violates a node or graph definition rule."""
 
 
 class ResourceFormatError(PyXSDError):

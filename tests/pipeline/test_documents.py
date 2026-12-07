@@ -297,8 +297,16 @@ def test_pipeline_import_only_loads_the_package_until_access():
                           "Validity"}
                 documents = {"PipelineDocument", "ValidatedXdmView", "Occurrence", "OccurrenceSet"}
                 resources = {"PipelineResource", "ResourceBag", "ResourceBagLimits"}
-                errors = {"ResourceUriError", "ResourceLimitError", "ResourceFormatError"}
-                exports = values | documents | resources | errors
+                errors = {
+                    "PlanDefinitionError", "ResourceUriError", "ResourceLimitError",
+                    "ResourceFormatError",
+                }
+                plans = {
+                    "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
+                    "GroupNode", "ImportNode", "PlanBuilder", "ProcessingPlan",
+                    "SelectNode", "SinkNode", "TransformNode", "ValidateNode",
+                }
+                exports = values | documents | resources | errors | plans
                 assert set(pipeline.__all__) == exports
                 assert len(pipeline.__all__) == len(exports)
                 for name in values:
@@ -312,6 +320,9 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert "pyxsd.pipeline.resources" not in sys.modules
                 for name in resources:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.resources"
+                assert "pyxsd.pipeline.plans" not in sys.modules
+                for name in plans:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.plans"
                 """
             ),
         ],

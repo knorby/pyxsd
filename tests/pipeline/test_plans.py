@@ -1,0 +1,767 @@
+import os
+import subprocess
+import sys
+from dataclasses import FrozenInstanceError
+from textwrap import dedent
+
+import pytest
+
+from pyxsd.exceptions import PyXSDError
+from pyxsd.pipeline import (
+    BindNode,
+    CapabilityFallbackNode,
+    GateNode,
+    GroupMode,
+    GroupNode,
+    ImportNode,
+    PlanBuilder,
+    PlanDefinitionError,
+    ProcessingPlan,
+    SelectNode,
+    SinkNode,
+    TransformNode,
+    ValidateNode,
+)
+
+
+class Adapter:
+    def __init__(self, adapter_id="test"):
+        self.adapter_id = adapter_id
+
+
+class ConfiguredAdapter(Adapter):
+    def __init__(self, adapter_id, config_digest):
+        super().__init__(adapter_id)
+        self.config_digest = config_digest
+
+
+def test_builder_freezes_node_table_and_resolves_auto_gate():
+    adapter = Adapter()
+    builder = PlanBuilder().transform("render", using=adapter, source="input")
+    assert builder.validate("xsd", using=adapter, source="input") is builder
+    plan = builder.build("render")
+
+    assert plan.nodes["render"].gates == ("render.gate.xsd",)
+    assert plan.nodes["render.gate.xsd"].action == "xsd"
+    assert plan.nodes["render"].dependencies == ("render.gate.xsd",)
+    assert plan.nodes["render"].adapter is adapter
+    assert plan.terminal == "render"
+    assert not hasattr(plan, "__dict__")
+    with pytest.raises(TypeError):
+        plan.nodes["render"] = plan.nodes["xsd"]
+    with pytest.raises(FrozenInstanceError):
+        plan.terminal = "xsd"
+    builder.sink("out", source="render", using=adapter, destination="file")
+    assert "out" not in plan.nodes
+    assert builder.build("out").nodes["render"] == plan.nodes["render"]
+
+
+def test_nodes_expose_kind_fields_and_dependencies():
+    adapter, selector = Adapter("adapter"), Adapter("xpath")
+    cases = [
+        (SelectNode("select", "render", selector), "select", ("render",)),
+        (ImportNode("import", "select", adapter), "import", ("select",)),
+        (ValidateNode("validate", "input", adapter), "validate", ()),
+        (BindNode("bind", "validate", adapter), "bind", ("validate",)),
+        (
+            TransformNode("transform", "render", adapter, ("derived", "authored")),
+            "transform",
+            ("derived", "authored", "render"),
+        ),
+        (GateNode("gate", "validate"), "gate", ("validate",)),
+        (GroupNode("group", GroupMode.ALL, ("second", "first")), "group", ("second", "first")),
+        (
+            CapabilityFallbackNode("fallback", ("group", "validate"), ("code",), ("feature",)),
+            "capability_fallback",
+            ("group", "validate"),
+        ),
+        (SinkNode("sink", "bind", adapter, "file"), "sink", ("bind",)),
+    ]
+    for node, kind, dependencies in cases:
+        assert node.kind == type(node).kind == kind
+        assert node.dependencies == dependencies
+        assert not hasattr(node, "__dict__")
+        with pytest.raises(FrozenInstanceError):
+            node.id = "replacement"
+    assert cases[0][0].selector is selector
+    assert cases[-1][0].destination == "file"
+    assert TransformNode("plain", "input", adapter).dependencies == ()
+
+
+def test_builder_copies_sequences_and_retains_declared_order():
+    adapter = Adapter()
+    alternatives, codes, capabilities = ["choice", "c"], ["z", "a"], ["y", "b"]
+    children = ["b", "a"]
+    builder = PlanBuilder()
+    for action in ("a", "b", "c"):
+        builder.validate(action, using=adapter, source="input")
+    assert builder.first_valid("choice", children=children) is builder
+    assert (
+        builder.capability_fallback(
+            "fallback", alternatives=alternatives, codes=codes, capabilities=capabilities
+        )
+        is builder
+    )
+    for values in (alternatives, codes, capabilities, children):
+        values.reverse()
+    plan = builder.build("fallback")
+    assert plan.nodes["choice"].mode is GroupMode.FIRST_VALID
+    assert plan.nodes["choice"].children == ("b", "a")
+    assert plan.nodes["fallback"].alternatives == ("choice", "c")
+    assert plan.nodes["fallback"].codes == ("z", "a")
+    assert plan.nodes["fallback"].capabilities == ("y", "b")
+    assert (GroupMode.ALL.value, GroupMode.ANY.value, GroupMode.FIRST_VALID.value) == (
+        "all",
+        "any",
+        "first_valid",
+    )
+
+
+def test_builder_supports_select_import_validate_bind_and_sink():
+    adapter, selector = Adapter("engine"), Adapter("selector")
+    builder = PlanBuilder()
+    assert builder.select("pick", source="input", selector=selector) is builder
+    assert builder.import_occurrences("import", source="pick", using=adapter) is builder
+    assert builder.validate("first", using=adapter, source="import") is builder
+    assert builder.validate("second", using=adapter, source="first") is builder
+    assert builder.bind("bind", using=adapter, source="second") is builder
+    assert builder.sink("sink", source="bind", using=adapter, destination="out") is builder
+    plan = builder.build("sink")
+    assert plan.nodes["pick"].selector is selector
+    assert plan.nodes["pick"].dependencies == ()
+    assert plan.nodes["import"].adapter is adapter
+    assert plan.nodes["first"].dependencies == ("import",)
+    assert plan.nodes["second"].dependencies == ("first",)
+    assert plan.nodes["bind"].dependencies == ("second",)
+    assert plan.nodes["sink"].dependencies == ("bind",)
+
+
+def test_duplicate_authored_ids_fail_at_method_call():
+    builder = PlanBuilder().validate("same", using=Adapter(), source="input")
+    with pytest.raises(PlanDefinitionError, match=r"same.*duplicate") as error:
+        builder.gate("same", action="validation", transform="render")
+    assert isinstance(error.value, PyXSDError)
+    assert builder.build("same").nodes["same"].kind == "validate"
+
+
+def test_direct_plan_rejects_duplicate_node_ids_before_mismatched_keys():
+    node = ValidateNode("same", "input", Adapter())
+    with pytest.raises(PlanDefinitionError, match=r"same.*duplicate"):
+        ProcessingPlan({"alias": node, "same": node}, "missing")
+
+
+def test_direct_plan_rejects_key_that_does_not_match_node_id():
+    node = ValidateNode("actual", "input", Adapter())
+    with pytest.raises(PlanDefinitionError, match=r"alias.*actual"):
+        ProcessingPlan({"alias": node}, "alias")
+
+
+def test_direct_plan_requires_string_keys_and_terminal():
+    node = ValidateNode("actual", "input", Adapter())
+    with pytest.raises(TypeError, match="key"):
+        ProcessingPlan({1: node}, "actual")
+    with pytest.raises(TypeError, match="terminal"):
+        ProcessingPlan({"actual": node}, [])
+
+
+def test_reserved_node_id_is_rejected():
+    with pytest.raises(PlanDefinitionError, match=r"input.*reserved"):
+        PlanBuilder().validate("input", using=Adapter(), source="input")
+
+
+@pytest.mark.parametrize("terminal", ["missing", "input", ""])
+def test_unknown_terminal_is_rejected(terminal):
+    with pytest.raises(PlanDefinitionError, match=r"terminal.*unknown"):
+        PlanBuilder().build(terminal)
+
+
+@pytest.mark.parametrize(
+    ("node", "port"),
+    [
+        (SelectNode("node", "missing", Adapter()), "source"),
+        (TransformNode("node", "input", Adapter(), ("missing",)), "gates"),
+        (GateNode("node", "missing"), "action"),
+        (GroupNode("node", GroupMode.ANY, ("missing",)), "children"),
+        (CapabilityFallbackNode("node", ("missing",), ("code",), ("cap",)), "alternatives"),
+    ],
+)
+def test_unknown_dependencies_name_the_node_and_port(node, port):
+    with pytest.raises(PlanDefinitionError, match=rf"node.*{port}.*unknown.*missing"):
+        ProcessingPlan({"node": node}, "node")
+
+
+@pytest.mark.parametrize(
+    ("node", "port"),
+    [
+        (SelectNode("node", "valid", Adapter()), "source"),
+        (ImportNode("node", "valid", Adapter()), "source"),
+        (ValidateNode("node", "group", Adapter()), "source"),
+        (BindNode("node", "input", Adapter()), "source"),
+        (TransformNode("node", "valid", Adapter()), "source"),
+        (TransformNode("node", "input", Adapter(), ("valid",)), "gates"),
+        (GateNode("node", "input"), "action"),
+        (GroupNode("node", GroupMode.ANY, ("render",)), "children"),
+        (CapabilityFallbackNode("node", ("render",), ("code",), ("cap",)), "alternatives"),
+        (SinkNode("node", "valid", Adapter(), "out"), "source"),
+    ],
+)
+def test_port_types_are_checked_before_ownership_or_reachability(node, port):
+    adapter = Adapter()
+    nodes = {
+        "node": node,
+        "valid": ValidateNode("valid", "input", adapter),
+        "group": GroupNode("group", GroupMode.ALL, ("valid",)),
+        "render": TransformNode("render", "input", adapter),
+    }
+    with pytest.raises(PlanDefinitionError, match=rf"node.*{port}.*port"):
+        ProcessingPlan(nodes, "node")
+
+
+@pytest.mark.parametrize(
+    ("terminal", "expected"),
+    [
+        ("pick", ("render",)),
+        ("check-pick", ("pick",)),
+        ("check-render", ("render",)),
+        ("sink-render", ("render",)),
+        ("sink-input", ()),
+    ],
+)
+def test_supported_document_ports(terminal, expected):
+    adapter = Adapter()
+    builder = PlanBuilder()
+    if terminal != "sink-input":
+        builder.transform("render", using=adapter, source="input", require_valid=False)
+    if terminal in ("pick", "check-pick"):
+        builder.select("pick", source="render", selector=adapter)
+    if terminal == "check-pick":
+        builder.validate("check-pick", using=adapter, source="pick")
+    if terminal == "check-render":
+        builder.validate("check-render", using=adapter, source="render")
+    if terminal.startswith("sink-"):
+        builder.sink(
+            terminal, using=adapter, source=terminal.removeprefix("sink-"), destination="out"
+        )
+    assert builder.build(terminal).nodes[terminal].dependencies == expected
+
+
+def test_plan_rejects_external_reference_into_first_valid_group():
+    adapter = Adapter()
+    builder = (
+        PlanBuilder()
+        .validate("a", using=adapter, source="input")
+        .validate("b", using=adapter, source="input")
+        .first_valid("choice", children=["a", "b"])
+        .bind("leak", using=adapter, source="b")
+    )
+    with pytest.raises(PlanDefinitionError, match=r"leak.*b.*outside its group.*choice"):
+        builder.build("leak")
+
+
+def test_fallback_owns_each_alternative():
+    adapter = Adapter()
+    builder = PlanBuilder().validate("a", using=adapter, source="input")
+    builder.capability_fallback(
+        "fallback", alternatives=["a"], codes=["code"], capabilities=["cap"]
+    )
+    with pytest.raises(PlanDefinitionError, match=r"terminal.*a.*outside its group.*fallback"):
+        builder.build("a")
+
+
+def test_two_owners_are_rejected_as_ambiguous_group_membership():
+    builder = PlanBuilder().validate("a", using=Adapter(), source="input")
+    builder.all("one", children=["a"]).any("two", children=["a"])
+    with pytest.raises(PlanDefinitionError, match=r"a.*ambiguous group membership.*one.*two"):
+        builder.build("one")
+
+
+def test_a_group_can_share_a_validation_within_its_nested_subgraph():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .validate("a", using=adapter, source="input")
+        .validate("b", using=adapter, source="a")
+        .any("inner", children=["b"])
+        .all("outer", children=["a", "inner"])
+        .build("outer")
+    )
+    assert plan.nodes["outer"].mode is GroupMode.ALL
+    assert plan.nodes["inner"].mode is GroupMode.ANY
+    assert plan.nodes["b"].dependencies == ("a",)
+
+
+def test_plan_rejects_a_real_cycle():
+    adapter = Adapter()
+    nodes = {"a": ValidateNode("a", "b", adapter), "b": ValidateNode("b", "a", adapter)}
+    with pytest.raises(PlanDefinitionError, match=r"cycle.*a.*b"):
+        ProcessingPlan(nodes, "a")
+
+
+def test_auto_resolution_does_not_hide_a_group_cycle():
+    builder = PlanBuilder().all("choice", children=["choice"])
+    builder.transform("render", using=Adapter(), source="input")
+    with pytest.raises(PlanDefinitionError, match=r"cycle.*choice"):
+        builder.build("render")
+
+
+def test_auto_resolution_does_not_hide_a_malformed_group():
+    builder = PlanBuilder().all("choice", children=["missing"])
+    builder.transform("render", using=Adapter(), source="input")
+    with pytest.raises(PlanDefinitionError, match=r"choice.*children.*unknown.*missing"):
+        builder.build("render")
+
+
+def test_ownership_check_terminates_even_if_the_ownership_chain_cycles():
+    adapter = Adapter()
+    builder = (
+        PlanBuilder()
+        .all("outer", children=["inner", "a"])
+        .all("inner", children=["outer"])
+        .all("other", children=["b"])
+        .validate("a", source="b", using=adapter)
+        .validate("b", source="input", using=adapter)
+    )
+    with pytest.raises(PlanDefinitionError, match=r"a.*b.*outside its group.*other"):
+        builder.build("other")
+
+
+def test_unreachable_node_is_rejected():
+    adapter = Adapter()
+    builder = PlanBuilder().validate("unused", using=adapter, source="input")
+    builder.sink("sink", source="input", using=adapter, destination="out")
+    with pytest.raises(PlanDefinitionError, match=r"unused.*unreachable"):
+        builder.build("sink")
+
+
+def test_first_failure_wins_in_graph_validation_order():
+    adapter = Adapter()
+    builder = (
+        PlanBuilder()
+        .validate("a", using=adapter, source="a")
+        .validate("b", using=adapter, source="input")
+        .all("group", children=["b"])
+        .bind("leak", using=adapter, source="b")
+        .bind("port", using=adapter, source="group")
+        .validate("missing", using=adapter, source="unknown")
+    )
+    with pytest.raises(PlanDefinitionError, match=r"missing.*source.*unknown"):
+        builder.build("leak")
+
+    nodes = {
+        "a": ValidateNode("a", "a", adapter),
+        "b": ValidateNode("b", "input", adapter),
+        "group": GroupNode("group", GroupMode.ALL, ("b",)),
+        "leak": BindNode("leak", "b", adapter),
+        "port": BindNode("port", "group", adapter),
+    }
+    with pytest.raises(PlanDefinitionError, match=r"port.*source.*port"):
+        ProcessingPlan(nodes, "leak")
+    del nodes["port"]
+    with pytest.raises(PlanDefinitionError, match="outside its group"):
+        ProcessingPlan(nodes, "leak")
+    del nodes["leak"]
+    with pytest.raises(PlanDefinitionError, match=r"cycle.*a"):
+        ProcessingPlan(nodes, "group")
+
+
+@pytest.mark.parametrize("field", ["alternatives", "codes", "capabilities"])
+def test_fallback_requires_nonempty_declarations(field):
+    fields = {"alternatives": ["a"], "codes": ["code"], "capabilities": ["cap"]}
+    fields[field] = []
+    with pytest.raises(PlanDefinitionError, match=rf"fallback.*{field}.*empty"):
+        PlanBuilder().capability_fallback("fallback", **fields)
+
+
+def test_group_requires_children():
+    with pytest.raises(PlanDefinitionError, match=r"group.*children.*empty"):
+        PlanBuilder().all("group", children=[])
+
+
+@pytest.mark.parametrize("destination", ["", 42])
+def test_sink_requires_a_nonempty_destination_key(destination):
+    with pytest.raises(PlanDefinitionError, match=r"sink.*destination"):
+        PlanBuilder().sink("sink", source="input", using=Adapter(), destination=destination)
+
+
+@pytest.mark.parametrize("value", ["", 42])
+@pytest.mark.parametrize("field", ["id", "source", "action", "transform", "gates"])
+def test_names_must_be_nonempty_strings(field, value):
+    with pytest.raises(TypeError, match=field):
+        match field:
+            case "id":
+                PlanBuilder().validate(value, source="input", using=Adapter())
+            case "source":
+                ValidateNode("check", value, Adapter())
+            case "action":
+                GateNode("gate", value)
+            case "transform":
+                PlanBuilder().gate("gate", action="check", transform=value)
+            case "gates":
+                TransformNode("render", "input", Adapter(), (value,))
+
+
+@pytest.mark.parametrize("value", ["word", {"item"}, [""], [None], b"bytes"])
+@pytest.mark.parametrize("field", ["children", "alternatives", "codes", "capabilities", "gates"])
+def test_name_sequences_are_validated(field, value):
+    with pytest.raises(TypeError, match=field):
+        if field == "children":
+            PlanBuilder().all("group", children=value)
+        elif field == "gates":
+            TransformNode("render", "input", Adapter(), value)
+        else:
+            fields = {"alternatives": ["a"], "codes": ["code"], "capabilities": ["cap"]}
+            PlanBuilder().capability_fallback("fallback", **(fields | {field: value}))
+
+
+def test_direct_group_requires_a_group_mode():
+    with pytest.raises(TypeError, match="mode"):
+        GroupNode("group", "all", ("check",))
+
+
+def test_direct_plan_requires_node_values():
+    with pytest.raises(TypeError, match=r"check.*node"):
+        ProcessingPlan({"check": object()}, "check")
+
+
+@pytest.mark.parametrize("policy", ["auto", None])
+def test_old_require_valid_spellings_are_rejected(policy):
+    with pytest.raises(PlanDefinitionError, match=r"render.*require_valid.*True.*False.*ID"):
+        PlanBuilder().transform("render", using=Adapter(), source="input", require_valid=policy)
+
+
+def test_require_valid_rejects_wrong_type():
+    with pytest.raises(TypeError, match="require_valid"):
+        PlanBuilder().transform("render", using=Adapter(), source="input", require_valid=1)
+
+
+def test_require_valid_names_must_be_nonempty():
+    with pytest.raises(TypeError, match="require_valid"):
+        PlanBuilder().transform("render", using=Adapter(), source="input", require_valid="")
+
+
+def test_auto_gate_uses_all_ungrouped_matches_in_sorted_order():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .validate("z", using=adapter, source="input")
+        .transform("render", using=adapter, source="input", require_valid=True)
+        .validate("a", using=adapter, source="input")
+        .build("render")
+    )
+    assert plan.nodes["render"].gates == ("render.gate.a", "render.gate.z")
+
+
+def test_transform_can_gate_on_a_validation_of_its_transformed_source():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .transform("prepare", using=adapter, source="input")
+        .transform("render", using=adapter, source="prepare")
+        .validate("check", using=adapter, source="prepare")
+        .build("render")
+    )
+    assert plan.nodes["prepare"].gates == ()
+    assert plan.nodes["render"].dependencies == ("render.gate.check", "prepare")
+    assert plan.nodes["render.gate.check"].action == "check"
+    assert ProcessingPlan(plan.nodes, "render").identity == plan.identity
+
+
+def test_auto_gate_uses_same_source_outer_group_and_ignores_owned_children():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .transform("render", using=adapter, source="input")
+        .validate("a", using=adapter, source="input")
+        .validate("b", using=adapter, source="input")
+        .any("inner", children=["b"])
+        .all("outer", children=["a", "inner"])
+        .build("render")
+    )
+    assert plan.nodes["render"].gates == ("render.gate.outer",)
+    assert plan.nodes["render.gate.outer"].action == "outer"
+
+
+def test_auto_gate_uses_one_group_gate_when_that_group_repeats_a_child():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .transform("render", using=adapter, source="input")
+        .validate("a", using=adapter, source="input")
+        .all("choice", children=["a", "a"])
+        .build("render")
+    )
+    assert plan.nodes["choice"].children == ("a", "a")
+    assert plan.nodes["render"].gates == ("render.gate.choice",)
+
+
+def test_auto_gate_ignores_mixed_source_group_and_its_children():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .transform("render", using=adapter, source="input")
+        .validate("a", using=adapter, source="input")
+        .validate("b", using=adapter, source="a")
+        .all("choice", children=["a", "b"])
+        .gate("authored", action="choice", transform="render")
+        .build("render")
+    )
+    assert plan.nodes["render"].gates == ("authored",)
+
+
+def test_auto_gate_ignores_validation_owned_by_fallback():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .transform("render", using=adapter, source="input")
+        .validate("a", using=adapter, source="input")
+        .validate("result", using=adapter, source="render")
+        .capability_fallback(
+            "fallback", alternatives=["a", "result"], codes=["code"], capabilities=["cap"]
+        )
+        .build("fallback")
+    )
+    assert plan.nodes["render"].gates == ()
+
+
+def test_auto_gate_ignores_validation_on_another_source():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .transform("render", using=adapter, source="input")
+        .validate("after", using=adapter, source="render")
+        .build("after")
+    )
+    assert plan.nodes["render"].gates == ()
+    assert set(plan.nodes) == {"render", "after"}
+
+
+def test_default_transform_has_no_gate_when_there_are_no_validators():
+    plan = PlanBuilder().transform("render", using=Adapter(), source="input").build("render")
+    assert plan.nodes["render"].gates == ()
+    assert set(plan.nodes) == {"render"}
+
+
+def test_false_disables_auto_gate_even_with_matching_validation():
+    adapter = Adapter()
+    plan = (
+        PlanBuilder()
+        .validate("before", using=adapter, source="input")
+        .transform("render", using=adapter, source="input", require_valid=False)
+        .gate("manual", action="before", transform="render")
+        .build("render")
+    )
+    assert plan.nodes["render"].gates == ("manual",)
+    assert "render.gate.before" not in plan.nodes
+
+
+@pytest.mark.parametrize("action", ["validate", "group"])
+def test_string_require_valid_names_one_validation_or_group(action):
+    adapter = Adapter()
+    builder = PlanBuilder().transform("render", using=adapter, source="input", require_valid=action)
+    builder.validate("validate", using=adapter, source="input")
+    if action == "group":
+        builder.first_valid("group", children=["validate"])
+    plan = builder.build("render")
+    assert plan.nodes["render"].gates == (f"render.gate.{action}",)
+    assert plan.nodes[f"render.gate.{action}"].action == action
+
+
+def test_string_require_valid_obeys_group_ownership():
+    adapter = Adapter()
+    builder = PlanBuilder().transform("render", using=adapter, source="input", require_valid="a")
+    builder.validate("a", using=adapter, source="input").all("group", children=["a"])
+    with pytest.raises(PlanDefinitionError, match=r"render\.gate\.a.*outside its group"):
+        builder.build("render")
+
+
+@pytest.mark.parametrize(("action", "rule"), [("missing", "unknown"), ("input", "port")])
+def test_string_require_valid_checks_the_action_port(action, rule):
+    builder = PlanBuilder().transform(
+        "render", using=Adapter(), source="input", require_valid=action
+    )
+    with pytest.raises(PlanDefinitionError, match=rf"render\.gate\.{action}.*action.*{rule}"):
+        builder.build("render")
+
+
+def test_derived_gate_id_collision_wins_before_unknown_references():
+    adapter = Adapter()
+    builder = PlanBuilder().transform("render", using=adapter, source="input")
+    builder.validate("a", using=adapter, source="input")
+    builder.gate("render.gate.a", action="missing", transform="render")
+    with pytest.raises(PlanDefinitionError, match=r"render\.gate\.a.*duplicate"):
+        builder.build("missing")
+
+
+def test_authored_gates_preserve_call_order_after_derived_gates():
+    adapter = Adapter()
+    builder = PlanBuilder()
+    assert builder.gate("z", action="a", transform="render") is builder
+    assert builder.gate("b", action="a", transform="render") is builder
+    builder.transform("render", using=adapter, source="input")
+    builder.validate("a", using=adapter, source="input")
+    plan = builder.build("render")
+    assert plan.nodes["render"].gates == ("render.gate.a", "z", "b")
+    assert plan.nodes["z"] == GateNode("z", "a")
+
+
+@pytest.mark.parametrize(
+    ("target", "rule"), [("missing", "unknown"), ("a", "port"), ("input", "port")]
+)
+def test_authored_gate_target_is_a_checked_transform_port(target, rule):
+    builder = PlanBuilder().gate("gate", action="a", transform=target)
+    builder.validate("a", using=Adapter(), source="input")
+    with pytest.raises(PlanDefinitionError, match=rf"gate.*transform.*{rule}"):
+        builder.build("a")
+
+
+def test_authored_gate_action_obeys_group_ownership():
+    adapter = Adapter()
+    builder = PlanBuilder().gate("gate", action="a", transform="render")
+    builder.validate("a", using=adapter, source="input").all("group", children=["a"])
+    builder.transform("render", using=adapter, source="input", require_valid=False)
+    with pytest.raises(PlanDefinitionError, match=r"gate.*a.*outside its group"):
+        builder.build("render")
+
+
+@pytest.mark.parametrize("adapter", [object(), Adapter(""), Adapter(42)])
+def test_adapter_id_is_required_and_must_be_a_nonempty_string(adapter):
+    with pytest.raises(PlanDefinitionError, match=r"check.*adapter_id"):
+        PlanBuilder().validate("check", source="input", using=adapter).build("check")
+
+
+@pytest.mark.parametrize("digest", [None, 42])
+def test_present_config_digest_must_be_a_string(digest):
+    selector = ConfiguredAdapter("xpath", digest)
+    with pytest.raises(PlanDefinitionError, match=r"pick.*config_digest"):
+        ProcessingPlan({"pick": SelectNode("pick", "input", selector)}, "pick")
+
+
+def test_direct_plan_snapshots_mapping_and_computes_identity_once():
+    adapter = Adapter()
+    nodes = {"check": ValidateNode("check", "input", adapter)}
+    plan = ProcessingPlan(nodes, "check")
+    identity = plan.identity
+    nodes.clear()
+    adapter.adapter_id = "different"
+    assert plan.nodes["check"].adapter is adapter
+    assert plan.identity == identity
+    assert plan.identity != ProcessingPlan(plan.nodes, "check").identity
+    assert len(bytes.fromhex(identity)) == 32
+
+
+def test_equivalent_builds_have_the_same_identity_in_any_declaration_order():
+    def build(order):
+        builder = PlanBuilder()
+        for name in order:
+            builder.validate(name, using=Adapter(), source="input")
+        return builder.transform("render", using=Adapter(), source="input").build("render")
+
+    first, second = build(["a", "b"]), build(["b", "a"])
+    assert first.nodes["a"].adapter is not second.nodes["a"].adapter
+    assert first.identity == second.identity
+
+
+def test_identity_is_independent_of_python_hash_seed():
+    script = dedent(
+        """
+        import sys
+        from pyxsd.pipeline import PlanBuilder
+
+        assert not any(
+            name.startswith("pyxsd.") and not name.startswith("pyxsd.pipeline")
+            and name != "pyxsd.exceptions" for name in sys.modules
+        )
+        assert {name for name in sys.modules if name.startswith("pyxsd.pipeline.")} == {
+            "pyxsd.pipeline.errors", "pyxsd.pipeline.plans",
+        }
+
+        class Adapter:
+            adapter_id = "engine"
+
+        builder = PlanBuilder()
+        for action in {"first", "second", "third"}:
+            builder.validate(action, source="input", using=Adapter())
+        builder.transform("render", source="input", using=Adapter())
+        print(builder.build("render").identity)
+        """
+    )
+    identities = [
+        subprocess.check_output(
+            [sys.executable, "-c", script],
+            env=os.environ | {"PYTHONHASHSEED": seed},
+            text=True,
+        ).strip()
+        for seed in ("1", "2")
+    ]
+    assert identities[0] == identities[1]
+    assert len(bytes.fromhex(identities[0])) == 32
+
+
+@pytest.mark.parametrize("field", ["adapter_id", "config_digest"])
+def test_identity_includes_selector_and_adapter_configuration(field):
+    def build(selector, adapter):
+        return (
+            PlanBuilder()
+            .select("pick", source="input", selector=selector)
+            .validate("check", source="pick", using=adapter)
+            .build("check")
+            .identity
+        )
+
+    same = ConfiguredAdapter("same", "original")
+    changed = ConfiguredAdapter("same", "original")
+    setattr(changed, field, "changed")
+    assert build(same, same) != build(changed, same)
+    assert build(same, same) != build(same, changed)
+
+
+def test_identity_preserves_child_and_alternative_order():
+    def build(children, alternatives):
+        adapter = Adapter()
+        return (
+            PlanBuilder()
+            .validate("a", source="input", using=adapter)
+            .validate("b", source="input", using=adapter)
+            .validate("c", source="input", using=adapter)
+            .first_valid("choice", children=children)
+            .capability_fallback(
+                "fallback", alternatives=alternatives, codes=["code"], capabilities=["cap"]
+            )
+            .build("fallback")
+            .identity
+        )
+
+    original = build(["a", "b"], ["choice", "c"])
+    assert original != build(["b", "a"], ["choice", "c"])
+    assert original != build(["a", "b"], ["c", "choice"])
+
+
+def test_identity_ignores_order_of_gates_codes_and_capabilities():
+    def build(gates, codes, capabilities):
+        adapter = Adapter()
+        builder = PlanBuilder().transform(
+            "render", source="input", using=adapter, require_valid=False
+        )
+        builder.validate("a", source="input", using=adapter)
+        for gate in gates:
+            builder.gate(gate, action="a", transform="render")
+        builder.validate("b", source="render", using=adapter)
+        return builder.capability_fallback(
+            "fallback", alternatives=["b"], codes=codes, capabilities=capabilities
+        ).build("fallback")
+
+    first = build(["one", "two"], ["z", "a"], ["y", "b"])
+    second = build(["two", "one"], ["a", "z"], ["b", "y"])
+    assert first.nodes["render"].gates == ("one", "two")
+    assert second.nodes["render"].gates == ("two", "one")
+    assert first.identity == second.identity
+
+
+def test_identity_includes_terminal():
+    adapter = Adapter()
+    builder = PlanBuilder().validate("a", source="input", using=adapter)
+    first = builder.build("a")
+    second = builder.bind("bind", source="a", using=adapter).build("bind")
+    assert first.terminal == "a"
+    assert second.terminal == "bind"
+    assert first.identity != second.identity
