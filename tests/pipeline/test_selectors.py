@@ -334,18 +334,61 @@ def test_compile_requires_a_string_expression(expression) -> None:
         XPathSelector.compile(expression)
 
 
+class EqualityLiar(str):
+    """Claim equality with every value while carrying its own text."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = str.__hash__
+
+
 @pytest.mark.parametrize(
     ("keyword", "value"),
     [
         ("cardinality", "two"),
-        ("cardinality", 1),
         ("on_empty", "ignore"),
-        ("on_empty", None),
     ],
 )
 def test_compile_rejects_unknown_literals(keyword, value) -> None:
     with pytest.raises(ValueError, match=keyword):
         XPathSelector.compile("//item", **{keyword: value})
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value"),
+    [
+        ("cardinality", 1),
+        ("on_empty", None),
+    ],
+)
+def test_compile_requires_string_literals(keyword, value) -> None:
+    with pytest.raises(TypeError, match=keyword):
+        XPathSelector.compile("//item", **{keyword: value})
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value"),
+    [
+        ("cardinality", EqualityLiar("two")),
+        ("on_empty", EqualityLiar("ignore")),
+    ],
+)
+def test_compile_rejects_literals_that_only_claim_to_be_accepted(keyword, value) -> None:
+    with pytest.raises(ValueError, match=keyword):
+        XPathSelector.compile("//item", **{keyword: value})
+
+
+def test_compile_stores_plain_in_set_literals_from_subclasses() -> None:
+    selector = XPathSelector.compile(
+        "//item",
+        cardinality=EqualityLiar("one"),
+        on_empty=EqualityLiar("skip"),
+    )
+    assert type(selector.cardinality) is str
+    assert selector.cardinality == "one"
+    assert type(selector.on_empty) is str
+    assert selector.on_empty == "skip"
 
 
 @pytest.mark.parametrize(

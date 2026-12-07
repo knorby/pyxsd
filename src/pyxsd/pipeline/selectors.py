@@ -49,10 +49,13 @@ def _checked_namespaces(namespaces: Mapping[str, str] | None) -> Mapping[str, st
 
 
 def _checked_choice(value: str, name: str, accepted: tuple[str, ...]) -> str:
-    if not isinstance(value, str) or value not in accepted:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    value = str.__str__(value)
+    if value not in accepted:
         choices = ", ".join(repr(choice) for choice in accepted)
         raise ValueError(f"{name} must be one of {choices}")
-    return str.__str__(value)
+    return value
 
 
 def _config_digest(
@@ -168,10 +171,10 @@ class XPathSelector:
     ) -> XPathSelector:
         """Parse and freeze one XPath 3.1 expression.
 
-        :raises TypeError: If the expression is not a string or the namespace
-            bindings are not non-empty strings.
-        :raises ValueError: If ``cardinality`` or ``on_empty`` is not an
-            accepted literal.
+        :raises TypeError: If the expression or a literal argument is not a
+            string, or the namespace bindings are not non-empty strings.
+        :raises ValueError: If ``cardinality`` or ``on_empty`` is a string
+            outside its accepted literal set.
         :raises SelectionError: If the engine rejects the expression, including
             an unbound namespace prefix (``reason="namespace"``).
         """
