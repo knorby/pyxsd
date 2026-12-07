@@ -6,6 +6,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 GUIDE = DOCS / "schemaless-data.md"
 
+TOML_WORKFLOWS = {
+    "XDM": ("XdmArray", "XdmAtomic", "to_xdm()"),
+    "XML mapping": ("XmlMapping.compact(", "to_xml("),
+    "deterministic TOML output": ("negative_zero = -0.0", "doc.to_toml()"),
+    "explicit JSON projection": ("config.to_json_document(", "encoded.to_data()"),
+    "projected JSON Schema": ("validated = from_data(", "json_schema="),
+}
+
 
 def _python_blocks(markdown: str) -> list[str]:
     """Return every fenced ``python`` block in document order."""
@@ -34,6 +42,7 @@ def test_native_toml_is_documented_with_explicit_json_projection():
 
 
 def test_capability_lists_include_native_toml():
+    guide = " ".join(GUIDE.read_text(encoding="utf-8").split())
     index = (DOCS / "index.md").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -42,21 +51,34 @@ def test_capability_lists_include_native_toml():
     assert "native JSON or TOML" in index
     assert "native TOML values" in readme
     assert "native JSON or TOML" in readme
+    assert "project TOML explicitly into JSON" in readme
     assert "Native TOML documents" in changelog
     assert "{doc}`schemaless-data`" in index
+    # Schema guidance is scoped to JSON documents, not implied for native TOML.
+    assert "JSON Schema/OpenAPI guidance evaluates a JSON document" in guide
+    assert "JSON Schema/OpenAPI guidance for JSON documents" in readme
+    assert "schema-guided XML mapping also takes a JSON document" in guide
 
 
 def test_documented_toml_examples_are_runnable():
     blocks = _python_blocks(GUIDE.read_text(encoding="utf-8"))
-    for token in ("from_toml(", "to_xdm()", "to_xml(", "json_schema="):
-        assert any(token in block for block in blocks), token
-    assert any("to_json_document(" in block and "TomlJsonProjection(" in block for block in blocks)
-    assert any("to_json_document(" in block and "json_schema=" in block for block in blocks)
+    toml_blocks = [block for block in blocks if "from_toml(" in block]
+    assert toml_blocks
+    for workflow, tokens in TOML_WORKFLOWS.items():
+        assert any(all(token in block for token in tokens) for block in toml_blocks), (
+            f"no TOML example demonstrates {workflow}"
+        )
 
     for index, source in enumerate(blocks):
-        if not any(
-            token in source for token in ("from_toml(", "to_xdm()", "to_xml(", "json_schema=")
-        ):
+        if "from_toml(" not in source:
             continue
         namespace: dict = {}
         exec(compile(source, f"schemaless-data.md[{index}]", "exec"), namespace)
+
+
+def test_toml_rejection_examples_fail_on_unexpected_success():
+    blocks = _python_blocks(GUIDE.read_text(encoding="utf-8"))
+    guided = next(block for block in blocks if "json-projection-required" in block)
+    projection = next(block for block in blocks if "toml-json-projection" in block)
+    assert "guided_failure is not None" in guided
+    assert "projection_failure is not None" in projection

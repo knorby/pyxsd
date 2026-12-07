@@ -2,7 +2,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Load XML without a grammar, keep native JSON or TOML values, type and profile any input, expose native XDM to XSLT 3.0, and project data into XML or JSON with explicit, JSON Schema, or OpenAPI mappings.
+   :description: Load XML without a grammar, keep native JSON or TOML values, type and profile any input, expose native XDM to XSLT 3.0, project JSON or TOML into XML explicitly, and project TOML into JSON with an explicit policy; JSON Schema/OpenAPI guidance evaluates a JSON document.
 ```
 
 `pyxsd.schemaless` is the schema-optional document family. "Schemaless" means
@@ -25,7 +25,9 @@ the JSON or TOML value. See {doc}`data-model` for the shared storage rules and
 
 The base installation includes schemaless XML, native JSON, native TOML, and
 explicit XML and JSON projection. JSON Schema and OpenAPI guidance are
-optional:
+optional and evaluate a JSON document; native TOML reaches schema evaluation
+only after its explicit JSON projection. A schema-guided XML mapping also
+takes a JSON document.
 
 ```bash
 pip install pyxsd                    # schemaless XML/JSON/TOML and explicit projection
@@ -498,10 +500,13 @@ from pyxsd.schemaless import TomlJsonProjection, XmlMapping, XmlMappingError, fr
 
 schema = {"type": "object", "properties": {"at": {"type": "string"}}}
 guided = XmlMapping.from_json_schema(schema, root_name="config")
+guided_failure = None
 try:
     from_toml("at = 1979-05-27T07:32:00Z").to_xml(guided)
 except XmlMappingError as error:
+    guided_failure = error
     assert error.report.issues[0].code == "json-projection-required"
+assert guided_failure is not None
 
 projected = from_toml("at = 1979-05-27T07:32:00Z").to_json_document(
     TomlJsonProjection(offset_datetimes="rfc3339")
@@ -533,11 +538,14 @@ The opt-ins are independent. Enabling one leaves the other kinds rejected.
 from pyxsd.schemaless import TomlJsonProjection, TomlProjectionError, from_toml
 
 config = from_toml("at = 1979-05-27T07:32:00Z\nratio = nan")
+projection_failure = None
 try:
     config.to_json_document()
 except TomlProjectionError as error:
+    projection_failure = error
     issue = error.report.issues[0]
     assert (issue.location.pointer, issue.code) == ("/at", "toml-json-projection")
+assert projection_failure is not None
 
 encoded = config.to_json_document(
     TomlJsonProjection(offset_datetimes="rfc3339", local_temporals="iso8601", non_finite="string")

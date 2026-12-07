@@ -121,9 +121,9 @@ makes validation errors fail the command; a bare run does not write XML.
   `pyxsd`, and `pyxsd-json` formats, and generate JSON Schema. `pyxsd-json`
   uses the schema for value types and tags ambiguous alternatives.
 - [Work without an XML schema](https://pyxsd.knorby.com/schemaless-data.html):
-  edit lexical XML trees, work with native JSON or TOML, and project native
-  data into XML or JSON using explicit mappings or JSON Schema/OpenAPI
-  guidance.
+  edit lexical XML trees, work with native JSON or TOML, project JSON or TOML
+  into XML with explicit mappings, project TOML explicitly into JSON, and use
+  JSON Schema/OpenAPI guidance for JSON documents.
 - [Write transforms](https://pyxsd.knorby.com/transforms/writing.html): apply
   Python functions or reusable transform classes to the bound tree.
 - [Process multiple documents](https://pyxsd.knorby.com/batch.html): reuse a
