@@ -14,21 +14,28 @@ cannot change authoritative storage through a read.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from pyxsd.locations import DataLocation
 from pyxsd.schemaless.data_pointers import pointer_syntax, resolve_pointer
+from pyxsd.schemaless.errors import ScalarTypeError
 from pyxsd.schemaless.toml_values import (
     NativeTomlValue,
     TomlLimits,
+    _decode_toml,
     _source_name,
     _TomlSource,
     copy_toml_data,
-    decode_toml,
     encode_toml,
 )
-from pyxsd.schemaless.toml_xdm import toml_to_xdm
-from pyxsd.schemaless.types import TypePolicy
-from pyxsd.xdm.values import XdmSequence
+from pyxsd.schemaless.toml_xdm import _fold_toml, _scalar_text, _TomlScalar, toml_to_xdm
+from pyxsd.schemaless.types import _PARSE_ERRORS, ScalarAdapter, TypePolicy, TypeRef
+from pyxsd.validation import ValidationReport
+from pyxsd.xdm.values import XdmAtomic, XdmSequence
+from pyxsd.xsd_data_types import qname_context
+
+if TYPE_CHECKING:
+    from pyxsd.schemaless.profile import DocumentProfile, ProfileLimits
 
 
 class _TomlPointerError(TypeError, ValueError):
@@ -104,10 +111,11 @@ class TomlDocument:
 
     @property
     def types(self) -> TypePolicy:
-        """The document's scalar policy.
+        """The document's current immutable scalar policy.
 
         The default is :meth:`~pyxsd.schemaless.types.TypePolicy.native`,
-        which keeps every native TOML kind.
+        which keeps every native TOML kind. :meth:`pin_type` replaces the
+        policy only in this document.
         """
         return self._types
 
@@ -120,9 +128,9 @@ class TomlDocument:
         a table or array is copied, so the caller cannot change authoritative
         storage through the read.
 
-        ``typed=True`` selects the typed view, which under the default
-        :meth:`native <pyxsd.schemaless.types.TypePolicy.native>` policy is
-        this same native copy.
+        With ``typed=True``, explicit pins take precedence over conservative
+        inference of string leaves. All other values keep their native kinds.
+        Table keys are never interpreted.
 
         A pointer failure is an instance of both ``TypeError`` and
         ``ValueError`` and carries its code as ``code``.
@@ -133,8 +141,18 @@ class TomlDocument:
             (``invalid-toml-pointer``) or addresses no present value
             (``unknown-toml-pointer``), such as a leading-zero or append
             index, an index past the end, or a step through a scalar.
+        :raises ScalarTypeError: A selected scalar rejects its pinned type.
+            The error names the exact failing pointer.
         """
         selected = self._select(pointer)
+        if typed and (self._types.pins or self._types.mode == "infer"):
+            return _fold_toml(
+                selected,
+                pointer,
+                scalar=self._typed_leaf,
+                table=lambda members: members,
+                array=lambda members: members,
+            )
         if isinstance(selected, (dict, list)):
             return _copy_member(selected)
         return selected
@@ -166,16 +184,120 @@ class TomlDocument:
         keys, never an XML document or node. TOML has no null, so no value is
         the empty sequence. A nested table becomes a map and an array becomes
         an :class:`~pyxsd.xdm.values.XdmArray` whose members keep their
-        nesting. A scalar becomes an atomic item of its exact TOML kind:
+        nesting. Pins take precedence over conservative inference of string
+        leaves. Any scalar without an adapter becomes an atomic item of its
+        exact TOML kind:
         ``xs:string``, ``xs:integer``, ``xs:double`` including ``NaN`` and the
         infinities, ``xs:boolean``, ``xs:dateTime``, ``xs:date``, or
         ``xs:time``.
 
-        A date-time carries an offset exactly when the native value does.
-        ``xs:dateTime`` admits offsets only within ±14:00, so a date-time
-        whose TOML offset lies beyond that is the same instant in UTC.
+        A native date-time carries an offset exactly when the stored value
+        does. ``xs:dateTime`` admits offsets only within ±14:00, so a
+        date-time whose TOML offset lies beyond that is the same instant in
+        UTC in XDM and the lexical input to scalar adapters.
+
+        :raises ScalarTypeError: A scalar rejects its pinned type. The error
+            names the exact failing pointer.
         """
-        return toml_to_xdm(self._value)
+        converter = (
+            self._convert_scalar if self._types.pins or self._types.mode == "infer" else None
+        )
+        return toml_to_xdm(self._value, converter)
+
+    def profile(self, limits: ProfileLimits | None = None) -> DocumentProfile:
+        """Return a bounded, immutable profile of the native table.
+
+        Each RFC 6901 address has a ``"value"`` row, and each array has an
+        additional ``"array-items"`` row for its members. Scalar candidates
+        and current interpretation are evidence, including at a failed pin.
+        The profile changes neither native values nor policy and has no
+        revision identifier or dirty state.
+        """
+        from pyxsd.schemaless.profile import _toml_profile
+
+        return _toml_profile(self, limits)
+
+    def test_type(self, pointer: str, type_ref: TypeRef) -> ValidationReport:
+        """Test whether the scalar at *pointer* accepts *type_ref*.
+
+        A malformed or absent pointer, a container, an unknown type, or a
+        scalar that rejects the type yields one error. Testing never changes
+        the document's policy.
+        """
+        report, _ = self._check_type(pointer, type_ref)
+        return report
+
+    def pin_type(self, pointer: str, type_ref: TypeRef) -> ValidationReport:
+        """Pin a type to the scalar at *pointer* without rewriting the value.
+
+        A malformed or absent pointer, a container, and an unknown type are
+        reported without installing a pin. A scalar that rejects a known
+        type is reported and keeps the pin: a later typed read or XDM
+        conversion raises :class:`ScalarTypeError` at that pointer.
+        """
+        report, adapter = self._check_type(pointer, type_ref)
+        if adapter is not None:
+            self._types = self._types.with_pin(pointer, adapter)
+        return report
+
+    def _check_type(
+        self, pointer: str, type_ref: TypeRef
+    ) -> tuple[ValidationReport, ScalarAdapter | None]:
+        report = ValidationReport(diagnostics_complete=True)
+        try:
+            value = self._select(pointer)
+        except _TomlPointerError as exc:
+            report.add_error(str(exc), code=exc.code)
+            return report, None
+        if isinstance(value, (dict, list)):
+            report.add_error(
+                f"the TOML pointer {pointer!r} addresses a container, not a scalar",
+                code="non-scalar-toml-value",
+                location=DataLocation(self.source, pointer),
+                location_precision="exact",
+            )
+            return report, None
+        try:
+            adapter = TypePolicy.resolve(type_ref)
+        except ValueError as exc:
+            report.add_error(str(exc), code="unknown-scalar-type")
+            return report, None
+        try:
+            self._adapt_scalar(pointer, value, adapter)
+        except ScalarTypeError as exc:
+            report.add_error(
+                str(exc),
+                code="scalar-type-invalid",
+                location=exc.location,
+                location_precision="exact",
+            )
+        return report, adapter
+
+    def _resolution_at(self, pointer: str, value: _TomlScalar) -> tuple[ScalarAdapter | None, str]:
+        """Resolve one scalar using explicit pins and shared string inference."""
+        return self._types._json_adapter_source(pointer, value)
+
+    def _adapt_scalar(self, pointer: str, value: _TomlScalar, adapter: ScalarAdapter) -> Any:
+        try:
+            # A TOML value has no in-scope namespace bindings.
+            with qname_context({}):
+                return adapter.parse(_scalar_text(value))
+        except _PARSE_ERRORS as exc:
+            raise ScalarTypeError(
+                f"the TOML value at pointer {pointer!r} is not valid for the selected "
+                f"scalar type: {exc}",
+                location=DataLocation(self.source, pointer),
+            ) from exc
+
+    def _typed_leaf(self, pointer: str, value: _TomlScalar) -> Any:
+        adapter, _ = self._resolution_at(pointer, value)
+        return value if adapter is None else self._adapt_scalar(pointer, value, adapter)
+
+    def _convert_scalar(self, pointer: str, value: _TomlScalar) -> XdmAtomic | None:
+        adapter, _ = self._resolution_at(pointer, value)
+        if adapter is None:
+            return None
+        return adapter.to_xdm(self._adapt_scalar(pointer, value, adapter))
 
     def _select(self, pointer: str) -> NativeTomlValue:
         """Return the stored value at *pointer*, as a TOML diagnostic on failure."""
@@ -183,23 +305,26 @@ class TomlDocument:
             selected: NativeTomlValue = resolve_pointer(self._value, pointer)
         except TypeError as exc:
             raise _TomlPointerError(
-                _toml_pointer_message(exc), code="invalid-toml-pointer"
+                _toml_pointer_message(exc, pointer), code="invalid-toml-pointer"
             ) from exc
         except ValueError as exc:
             reason = pointer_syntax(pointer)
             code = "invalid-toml-pointer" if reason else "unknown-toml-pointer"
-            raise _TomlPointerError(_toml_pointer_message(exc), code=code) from exc
+            raise _TomlPointerError(_toml_pointer_message(exc, pointer), code=code) from exc
         return selected
 
 
-def _toml_pointer_message(error: Exception) -> str:
+def _toml_pointer_message(error: Exception, pointer: str) -> str:
     """Re-word one shared pointer failure as a TOML diagnostic.
 
     The shared RFC 6901 mechanics keep their JSON wording so JSON diagnostics
     stay stable. A TOML document's public message names TOML instead, and the
     original text stays reachable as the exception's cause.
     """
-    return str(error).replace("JSON Pointer", "TOML pointer")
+    message = str(error)
+    if message.startswith(("the JSON Pointer ", "a JSON Pointer ")):
+        return message.replace("JSON Pointer", "TOML pointer", 1)
+    return f"the TOML pointer {pointer!r}: {message}"
 
 
 def _copy_member(value: dict[str, NativeTomlValue] | list[NativeTomlValue]) -> NativeTomlValue:
@@ -236,7 +361,8 @@ def from_toml(
         or is too deeply nested for the host parser.
     """
     source_name = _source_name(source)
-    return TomlDocument._from_owned(decode_toml(source, limits), source=source_name, types=types)
+    value = _decode_toml(source, limits, source_name)
+    return TomlDocument._from_owned(value, source=source_name, types=types)
 
 
 def from_toml_data(

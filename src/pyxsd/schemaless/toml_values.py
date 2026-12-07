@@ -116,8 +116,14 @@ def decode_toml(
     an over-long input: ``max_bytes + 1`` bytes, or for a text stream the
     characters that cannot overflow plus one more.
     """
+    return _decode_toml(source, limits, _source_name(source))
+
+
+def _decode_toml(
+    source: _TomlSource, limits: TomlLimits | None, source_name: str
+) -> dict[str, NativeTomlValue]:
+    """Decode using the source name already recorded by the caller."""
     budgets = limits or TomlLimits()
-    source_name = _source_name(source)
     text = _read_source(source, budgets, source_name)
     try:
         parsed = tomllib.loads(text)

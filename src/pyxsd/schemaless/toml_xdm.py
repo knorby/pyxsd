@@ -4,7 +4,7 @@ A TOML document is a root table, so conversion yields one
 :class:`~pyxsd.xdm.values.XdmMap` item with ``xs:string`` keys. A nested table
 becomes a map and an array becomes an :class:`~pyxsd.xdm.values.XdmArray`
 whose members are XDM sequences, so nesting is never flattened. TOML has no
-null: no value is ever the empty sequence.
+null: the native conversion always produces one item per value.
 
 Strings, integers, floats, and booleans become atomics of their exact TOML
 kind: ``xs:string``, ``xs:integer``, ``xs:double`` including ``NaN`` and the
@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterator
 from datetime import date, datetime, time, timedelta
-from typing import TypeAlias
+from typing import TypeAlias, TypeVar
 
 from pyxsd.schemaless.data_pointers import escape_pointer_segment
 from pyxsd.schemaless.errors import TomlParseError
@@ -37,8 +37,10 @@ _TomlScalar: TypeAlias = str | int | float | bool | datetime | date | time
 
 #: The internal scalar hook's result contract: an XDM value (or host value
 #: convertible by :func:`~pyxsd.xdm.values.as_xdm`), or ``None`` for the native
-#: atomic. The hook is not a public typing surface.
+#: atomic. The hook is not a public typing surface and may supply an empty
+#: sequence; that sequence does not represent a native TOML value.
 _ScalarConverter = Callable[[str, _TomlScalar], object]
+_T = TypeVar("_T")
 
 # The existing built-in scalar adapters own the temporal lexical forms.
 _DATE_TIME = TypePolicy.resolve("xs:dateTime")
@@ -61,9 +63,8 @@ def toml_to_xdm(value: NativeTomlValue, converter: _ScalarConverter | None = Non
     ``xs:string`` atomics in host iteration order; TOML tables have no semantic
     order. A nested table becomes a map and an array becomes an
     :class:`~pyxsd.xdm.values.XdmArray` whose members are XDM sequences, so
-    nesting is never flattened. Each scalar becomes one atomic item of its
-    exact TOML kind, and no member is ever the empty sequence because TOML has
-    no null.
+    nesting is never flattened. By default each scalar becomes one atomic
+    item of its exact TOML kind, without an empty sequence for null.
 
     A date-time is ``xs:dateTime`` and carries an offset exactly when the
     native value does. ``xs:dateTime`` admits offsets only within ±14:00, so a
@@ -71,8 +72,9 @@ def toml_to_xdm(value: NativeTomlValue, converter: _ScalarConverter | None = Non
 
     ``converter(pointer, value)`` is an internal scalar hook: it receives each
     scalar's RFC 6901 pointer and native value, and may return a replacement
-    XDM value, or a host value that :func:`~pyxsd.xdm.values.as_xdm` accepts,
-    or ``None`` to keep the native atomic. Table keys are never passed to it.
+    XDM value (including an empty sequence), a host value that
+    :func:`~pyxsd.xdm.values.as_xdm` accepts, or ``None`` to keep the native
+    atomic. Table keys are never passed to it.
 
     :raises TypeError: *value* is not a table, a table key is not a string, or
         a value is not a native TOML value.
@@ -80,95 +82,98 @@ def toml_to_xdm(value: NativeTomlValue, converter: _ScalarConverter | None = Non
     """
     if not isinstance(value, dict):
         raise TypeError(f"a TOML document must be a root table, not {type(value).__name__}")
-    # The identity of every container on the open path. A container that is
-    # its own ancestor would otherwise be walked forever.
-    active = {id(value)}
-    stack = [_Frame(value, "", None)]
-    while True:
-        frame = stack[-1]
-        child = next(frame.members, None)
-        if child is None:
-            stack.pop()
-            active.discard(frame.identity)
-            item = (
-                XdmMap(zip(frame.keys, frame.sequences, strict=True))
-                if frame.table
-                else XdmArray(frame.sequences)
-            )
-            if not stack:
-                return (item,)
-            stack[-1].attach(frame.key, (item,))
-            continue
-        pointer, key, member = child
-        if isinstance(member, (dict, list)):
-            if id(member) in active:
-                raise TomlParseError("the TOML value contains a cyclic container")
-            active.add(id(member))
-            stack.append(_Frame(member, pointer, key))
-        else:
-            frame.attach(key, _scalar_sequence(pointer, member, converter))
 
-
-def _scalar_sequence(
-    pointer: str, member: _TomlScalar, converter: _ScalarConverter | None
-) -> XdmSequence:
-    """Return a scalar's sequence: the hook's replacement, or its native atomic.
-
-    The native atomic is built first, so a value outside the model is rejected
-    before the hook runs.
-    """
-    native = _native_atomic(member)
-    if converter is None:
+    def scalar(pointer: str, member: _TomlScalar) -> XdmSequence:
+        # Reject values outside the native model before invoking the hook.
+        native = _native_atomic(member)
+        if converter is not None:
+            converted = converter(pointer, member)
+            if converted is not None:
+                return as_xdm(converted)
         return (native,)
-    converted = converter(pointer, member)
-    return (native,) if converted is None else as_xdm(converted)
+
+    return _fold_toml(
+        value,
+        "" if converter is not None else None,
+        scalar=scalar,
+        table=lambda members: (
+            XdmMap((XdmAtomic.string(key), member) for key, member in members.items()),
+        ),
+        array=lambda members: (XdmArray(members),),
+    )
 
 
-class _Frame:
-    """One open container: the members still to visit and the results so far."""
+def _fold_toml(
+    value: NativeTomlValue,
+    pointer: str | None,
+    *,
+    scalar: Callable[[str, _TomlScalar], _T],
+    table: Callable[[dict[str, _T]], _T],
+    array: Callable[[list[_T]], _T],
+) -> _T:
+    """Build a view bottom-up, keeping only pointer segments on the open path.
 
-    __slots__ = ("identity", "key", "keys", "members", "sequences", "table")
+    A ``None`` pointer skips tracking entirely for a native-only view.
+    """
+    stack: list[
+        tuple[Iterator[tuple[str | int, NativeTomlValue]], dict[str, _T] | list[_T], str | int, int]
+    ] = []
+    active: set[int] = set()
+    segments = None if pointer is None else [pointer]
+    key: str | int = ""  # The selected value has no parent in the view.
 
-    def __init__(
-        self,
-        container: dict[str, NativeTomlValue] | list[NativeTomlValue],
-        pointer: str,
-        key: str | None,
-    ) -> None:
-        """Open *container*, which sits at *pointer*.
+    def store(member: _T, at: str | int, target: dict[str, _T] | list[_T]) -> None:
+        if isinstance(target, dict):
+            target[str(at)] = member
+        else:
+            target.append(member)
 
-        *key* is its key in a parent table, or ``None`` when it is the root or
-        an array member.
-        """
-        self.identity = id(container)
-        self.key = key
-        self.table = isinstance(container, dict)
-        self.members = _members(container, pointer)
-        self.keys: list[XdmAtomic] = []
-        self.sequences: list[XdmSequence] = []
+    while True:
+        if isinstance(value, (dict, list)):
+            identity = id(value)
+            if identity in active:
+                raise TomlParseError("the TOML value contains a cyclic container")
+            active.add(identity)
+            target: dict[str, _T] | list[_T] = {} if isinstance(value, dict) else []
+            stack.append((_members(value), target, key, identity))
+        else:
+            member = scalar("" if segments is None else "/".join(segments), value)
+            if not stack:
+                return member
+            store(member, key, stack[-1][1])
+            if segments is not None:
+                segments.pop()
 
-    def attach(self, key: str | None, sequence: XdmSequence) -> None:
-        """Store one finished member below *key*, its table key or ``None``."""
-        self.sequences.append(sequence)
-        if key is not None:
-            self.keys.append(XdmAtomic.string(key))
+        while True:
+            children, target, parent_key, identity = stack[-1]
+            child = next(children, None)
+            if child is not None:
+                key, value = child
+                if segments is not None:
+                    segments.append(escape_pointer_segment(str(key)))
+                break
+
+            member = table(target) if isinstance(target, dict) else array(target)
+            stack.pop()
+            active.remove(identity)
+            if not stack:
+                return member
+            store(member, parent_key, stack[-1][1])
+            if segments is not None:
+                segments.pop()
 
 
 def _members(
-    container: dict[str, NativeTomlValue] | list[NativeTomlValue], pointer: str
-) -> Iterator[tuple[str, str | None, NativeTomlValue]]:
-    """Yield each member's RFC 6901 pointer, its table key, and its value.
-
-    The key is ``None`` for an array member.
-    """
+    container: dict[str, NativeTomlValue] | list[NativeTomlValue],
+) -> Iterator[tuple[str | int, NativeTomlValue]]:
+    """Yield each member with its table key or numeric array index."""
     if isinstance(container, dict):
         for key, child in container.items():
             if not isinstance(key, str):
                 raise TypeError(f"a TOML table key must be a string, not {type(key).__name__}")
-            yield f"{pointer}/{escape_pointer_segment(key)}", key, child
+            yield key, child
     else:
-        for index, child in enumerate(container):
-            yield f"{pointer}/{index}", None, child
+        yield from enumerate(container)
 
 
 def _native_atomic(value: _TomlScalar) -> XdmAtomic:

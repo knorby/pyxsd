@@ -2,6 +2,7 @@
 
 import io
 import math
+import sys
 import tomllib
 from collections import UserDict
 from datetime import UTC, date, datetime, time, timedelta, timezone
@@ -119,6 +120,26 @@ def test_a_stream_name_is_the_document_source():
     assert from_toml_data({"x": 1}).source == "<memory>"
 
 
+def test_document_and_parser_use_the_first_stream_name():
+    class RenamingStream(io.StringIO):
+        names_read = 0
+
+        @property
+        def name(self):
+            self.names_read += 1
+            return f"settings-{self.names_read}.toml"
+
+    valid = RenamingStream("x = 1")
+    assert from_toml(valid).source == "settings-1.toml"
+    assert valid.names_read == 1
+
+    malformed = RenamingStream("x = }")
+    with pytest.raises(TomlParseError, match=r"^settings-1\.toml:") as caught:
+        from_toml(malformed)
+    assert caught.value.source == "settings-1.toml"
+    assert malformed.names_read == 1
+
+
 def test_a_file_stream_keeps_its_path_in_the_document_and_its_errors(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text("x = }", encoding="utf-8")
@@ -228,7 +249,8 @@ def test_pointer_failures_carry_toml_diagnostic_codes(pointer, code, message):
         assert error.code == code
         # The shared RFC 6901 mechanics raise TypeError for a pointer that is
         # not a string and ValueError otherwise; both keep catching it.
-        assert isinstance(error, (TypeError, ValueError))
+        assert isinstance(error, TypeError)
+        assert isinstance(error, ValueError)
         # Public TOML text names TOML; the shared JSON wording stays the cause.
         assert "TOML pointer" in str(error)
         assert "JSON Pointer" not in str(error)
@@ -269,6 +291,31 @@ def test_unknown_pointer_wording_names_toml(pointer, message):
     assert str(error) == message
     assert error.code == "unknown-toml-pointer"
     assert str(error.__cause__).replace("JSON Pointer", "TOML pointer") == message
+
+
+def test_unknown_pointer_wording_keeps_json_pointer_as_a_literal_key():
+    doc = from_toml("a = 1")
+    with pytest.raises(_TomlPointerError) as caught:
+        doc.value_at("/JSON Pointer")
+    assert caught.value.code == "unknown-toml-pointer"
+    assert str(caught.value) == "the TOML pointer '/JSON Pointer' does not address a present member"
+    assert str(caught.value.__cause__) == (
+        "the JSON Pointer '/JSON Pointer' does not address a present member"
+    )
+
+
+def test_overlong_array_index_still_names_the_toml_pointer():
+    doc = from_toml("a = [1]")
+    pointer = "/a/" + "9" * 641
+    previous = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        with pytest.raises(ValueError) as caught:
+            doc.value_at(pointer)
+    finally:
+        sys.set_int_max_str_digits(previous)
+    assert caught.value.code == "unknown-toml-pointer"
+    assert str(caught.value).startswith(f"the TOML pointer {pointer!r}")
 
 
 def test_value_at_returns_independent_containers():

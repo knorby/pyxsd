@@ -8,7 +8,7 @@ from types import MappingProxyType
 import pytest
 
 from pyxsd import xsd_data_types as xsd
-from pyxsd.schemaless import TomlParseError, TypePolicy, from_toml, from_toml_data
+from pyxsd.schemaless import TomlParseError, TypePolicy, from_toml, from_toml_data, toml_xdm
 from pyxsd.schemaless.toml_xdm import _scalar_text, toml_to_xdm
 from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap
 from pyxsd.xdm.nodes import XdmNode
@@ -477,3 +477,22 @@ def test_deep_conversion_does_not_recurse():
         assert isinstance(item, XdmArray) and item.size == 1
         items = item.get(1)
     assert items == (XdmAtomic.integer(7),)
+
+
+def test_native_document_xdm_skips_pointer_work_even_for_deep_table_keys(monkeypatch):
+    key = "nested/key~" * 10
+    depth = 1_100
+    value = 7
+    for _ in range(depth):
+        value = {key: value}
+    doc = from_toml_data(value)
+
+    def unused_escape(segment):
+        pytest.fail(f"native XDM did not need to escape the pointer segment {segment!r}")
+
+    monkeypatch.setattr(toml_xdm, "escape_pointer_segment", unused_escape)
+    sequence = doc.to_xdm()
+    for _ in range(depth):
+        [table] = sequence
+        sequence = table.get(XdmAtomic.string(key))
+    assert sequence == (XdmAtomic.integer(7),)
