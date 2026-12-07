@@ -153,7 +153,22 @@ class _MisreportedByteArray(bytearray):
         return memoryview(b"redirected buffer")
 
 
-@pytest.mark.parametrize("as_buffer", [_MisreportedBytes, _MisreportedByteArray])
+class _BytesReportingByteArray(_MisreportedBytes):
+    @property
+    def __class__(self):
+        return bytearray
+
+
+class _ByteArrayReportingBytes(_MisreportedByteArray):
+    @property
+    def __class__(self):
+        return bytes
+
+
+@pytest.mark.parametrize(
+    "as_buffer",
+    [_MisreportedBytes, _MisreportedByteArray, _BytesReportingByteArray, _ByteArrayReportingBytes],
+)
 def test_buffer_subclass_snapshot_uses_the_backing_bytes(as_buffer):
     payload = b"<actual-data/>"
     resource = PipelineResource.from_bytes(
@@ -213,6 +228,13 @@ def test_origin_is_required_and_must_be_a_source_ref():
         PipelineResource.from_bytes("document.xml", b"x")
     with pytest.raises(TypeError, match="origin"):
         PipelineResource.from_bytes("document.xml", b"x", origin="memory")
+
+
+def test_origin_is_checked_before_snapshotting_a_released_view():
+    view = memoryview(b"<root/>")
+    view.release()
+    with pytest.raises(TypeError, match="origin"):
+        PipelineResource.from_bytes("document.xml", view, origin="memory")
 
 
 @pytest.mark.parametrize(("name", "value"), [("media_type", 7), ("format", "application/xml")])

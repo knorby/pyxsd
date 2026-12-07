@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from unicodedata import normalize
 
 from pyxsd.pipeline.errors import ResourceFormatError, ResourceLimitError, ResourceUriError
@@ -120,15 +120,8 @@ class PipelineResource:
         origin: SourceRef,
     ) -> None:
         key = _uri_key(uri)
-        # Use the built-in implementations so subclass hooks cannot change
-        # the snapshot or its length.
-        if isinstance(data, bytes):
-            content = bytes.__bytes__(data)
-        elif isinstance(data, bytearray):
-            content = bytes(bytearray.copy(data))
-        elif type(data) is memoryview:
-            content = data.tobytes()
-        else:
+        buffer_type = type(data)
+        if not issubclass(buffer_type, (bytes, bytearray, memoryview)):
             raise TypeError("data must be bytes, bytearray, or memoryview")
         if not isinstance(origin, SourceRef):
             raise TypeError("origin must be a SourceRef")
@@ -138,6 +131,14 @@ class PipelineResource:
             if not isinstance(media_type, str):
                 raise TypeError("media_type must be a string or None")
             media_type = media_type.strip().lower()
+        # Snapshot the backing bytes using the built-in buffer methods. The
+        # real type keeps subclass hooks out of both dispatch and conversion.
+        if issubclass(buffer_type, bytes):
+            content = bytes.__bytes__(cast(bytes, data))
+        elif issubclass(buffer_type, bytearray):
+            content = bytes(bytearray.copy(cast(bytearray, data)))
+        else:
+            content = cast(memoryview, data).tobytes()
         object.__setattr__(self, "uri", uri)
         object.__setattr__(self, "media_type", media_type)
         object.__setattr__(self, "format", format)
