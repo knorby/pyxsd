@@ -10,9 +10,11 @@ and TOML has no null.
 Parsing uses the standard library's ``tomllib`` and then walks the parsed
 table iteratively into owned storage, so the byte, depth, and value budgets
 are deterministic in document order and never depend on the interpreter's
-recursion limit. Host data goes through the same walk: it is copied into exact
-built-in containers and scalars, and anything outside the model is rejected
-rather than coerced.
+recursion limit. Host data goes through the same walk: containers are copied
+into exact built-in ones and only exact built-in scalars are stored, so no
+overridable method runs between validation and storage. Anything outside the
+model, including a subclass of a scalar kind, is rejected rather than
+converted.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from __future__ import annotations
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import IO, Any, NamedTuple, TypeAlias
 
 from pyxsd.schemaless.data_pointers import escape_pointer_segment
@@ -51,6 +53,7 @@ _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 _MINUTE = timedelta(minutes=1)
 _OFFSET_LIMIT = timedelta(hours=24)
+_SCALAR_TYPES = (str, bool, int, float, datetime, date, time)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,9 +94,10 @@ def decode_toml(
     named for a stream's ``name`` and keeps the parser error as its cause. An
     exceeded byte, depth, or value budget, or input too deeply nested for the
     host parser, raises :class:`~pyxsd.schemaless.errors.TomlLimitError`. With
-    ``max_bytes`` set, a stream is never asked for more than ``max_bytes + 1``
-    bytes, or the same number of characters for a text stream, so one unit
-    past the limit is all that is needed to detect an over-long input.
+    ``max_bytes`` set, in-memory input is rejected by its size before anything
+    is copied or encoded, and a stream is only ever asked for what can reveal
+    an over-long input: ``max_bytes + 1`` bytes, or for a text stream the
+    characters that cannot overflow plus one more.
     """
     budgets = limits or TomlLimits()
     source_name = _source_name(source)
@@ -120,20 +124,24 @@ def copy_toml_data(
     """Copy host data into a new native TOML root table under optional budgets.
 
     The root and every nested table must be a mapping with string keys, and
-    lists or tuples become lists. Scalars are strings, booleans, signed 64-bit
-    integers, floats, dates, naive times, and naive or offset datetimes whose
-    UTC offset is a whole number of minutes from -23:59 to +23:59. A datetime
-    keeps its own ``tzinfo`` and fold. Every container is copied and every
-    scalar is rebuilt as its exact built-in kind, so later changes to *value*
-    cannot affect the result and no host subclass survives the copy.
+    lists or tuples become lists. Scalars are exactly strings, booleans,
+    signed 64-bit integers, floats, dates, naive times, and naive or offset
+    datetimes whose UTC offset is a whole number of minutes from -23:59 to
+    +23:59; an instance of a subclass of one of these kinds is rejected rather
+    than converted, because a subclass can override the conversion that a
+    later check would never see. Every container is copied. An offset
+    datetime is stored with a fixed-offset :class:`datetime.timezone` holding
+    the offset that was validated, so a host zone that changes afterwards
+    cannot alter the copy, and its zone name is not kept.
 
     ``None``, ``Decimal``, bytes, sets, aware times, keys or strings holding
     surrogate code points, a container that is its own ancestor, and every
     other host object raise :class:`~pyxsd.schemaless.errors.TomlParseError`.
-    The message names the exact pointer of the offending value, or of the
-    table that holds an offending key, or of the repeated ancestor. A root
-    that is not a table is rejected the same way. Only ``max_depth`` and
-    ``max_values`` apply: host data has no input bytes for ``max_bytes``.
+    The message names the exact RFC 6901 pointer of the offending value, of
+    the table that holds an offending key, or of the repeated ancestor. A root
+    that is not a table is rejected the same way, at the empty pointer. Only
+    ``max_depth`` and ``max_values`` apply: host data has no input bytes for
+    ``max_bytes``.
 
     A shared container reachable by two separate paths is copied once per
     path. Only a container that is its own ancestor is a cycle.
@@ -159,12 +167,13 @@ def _parse_error(
 def _read_source(source: _TomlSource, limits: TomlLimits, source_name: str) -> str:
     """Materialize *source* as decoded text under the byte budget."""
     if isinstance(source, str):
-        _check_byte_budget(len(_utf8(source, source_name)), limits.max_bytes)
-        return source
+        return _checked_text(source, limits.max_bytes, source_name)
     if isinstance(source, (bytes, bytearray, memoryview)):
-        raw = bytes(source)
-        _check_byte_budget(len(raw), limits.max_bytes)
-        return _decode_utf8(raw, source_name)
+        # Ask the buffer itself how large it is, which no subclass can
+        # misreport, and do so before anything is copied.
+        with memoryview(source) as view:
+            _check_byte_budget(view.nbytes, limits.max_bytes)
+        return _decode_utf8(bytes(source), source_name)
     read = getattr(source, "read", None)
     if read is None or not callable(read):
         raise TypeError(
@@ -174,17 +183,55 @@ def _read_source(source: _TomlSource, limits: TomlLimits, source_name: str) -> s
     return _read_stream(read, limits.max_bytes, source_name)
 
 
+def _checked_text(text: str, max_bytes: int | None, source_name: str) -> str:
+    """Validate in-memory text and charge its UTF-8 length to the byte budget.
+
+    A character weighs at least one byte, so text with more characters than
+    the budget is rejected before anything is encoded. Otherwise the exact
+    built-in text is taken first, so no subclass method runs afterwards. ASCII
+    text is then settled by its length alone; only other text is encoded,
+    which both rejects surrogate code points and gives the exact weight. That
+    encoding is bounded by the budget, since the text already fit it by
+    character count.
+    """
+    _check_byte_budget(str.__len__(text), max_bytes)
+    if type(text) is not str:
+        text = str.__str__(text)
+    if text.isascii():
+        return text
+    _check_byte_budget(len(_utf8(text, source_name)), max_bytes)
+    return text
+
+
+def _request_size(cap: int | None, total: int, text_mode: bool | None) -> int:
+    """Return how much to ask a stream for next under an optional byte cap.
+
+    ``total`` never reaches ``cap``, because the budget check raises as soon
+    as it does.
+    """
+    if cap is None:
+        return _STREAM_CHUNK
+    remaining = cap - total
+    if text_mode is False:
+        return min(_STREAM_CHUNK, remaining)
+    # Text, or a stream that has not shown which kind it is. One character
+    # can weigh four bytes, so ask for what cannot overflow plus the single
+    # character that may.
+    return min(_STREAM_CHUNK, (remaining - 1) // 4 + 1)
+
+
 def _read_stream(read: Any, max_bytes: int | None, source_name: str) -> str:
-    """Read a stream once, requesting at most ``max_bytes + 1`` units."""
+    """Read a stream once without asking for more than can reveal an overflow."""
     cap: int | None = None if max_bytes is None else max_bytes + 1
     text_parts: list[str] = []
     byte_parts = bytearray()
     text_mode: bool | None = None
     total = 0
     while True:
-        # The budget check below raises as soon as ``total`` reaches ``cap``.
-        chunk = read(_STREAM_CHUNK if cap is None else min(_STREAM_CHUNK, cap - total))
+        chunk = read(_request_size(cap, total, text_mode))
         if isinstance(chunk, str):
+            # Keep only the exact built-in text; no subclass method runs below.
+            chunk = str.__str__(chunk)
             if chunk == "":
                 break
             if text_mode is False:
@@ -196,14 +243,15 @@ def _read_stream(read: Any, max_bytes: int | None, source_name: str) -> str:
             _check_byte_budget(total, max_bytes)
             text_parts.append(chunk)
         elif isinstance(chunk, (bytes, bytearray, memoryview)):
-            if len(chunk) == 0:
+            # The exact bytes decide both end of input and the charge.
+            data = bytes(chunk)
+            if not data:
                 break
             if text_mode is True:
                 raise _parse_error(
                     source_name, "the TOML source stream mixes text and bytes chunks"
                 )
             text_mode = False
-            data = bytes(chunk)
             total += len(data)
             _check_byte_budget(total, max_bytes)
             byte_parts.extend(data)
@@ -264,7 +312,8 @@ class _TableOwner:
         if not isinstance(value, Mapping):
             raise _parse_error(
                 self._source,
-                f"a TOML document must be a table (mapping), not {type(value).__name__}",
+                f"a TOML document must be a table (mapping), not {type(value).__name__}, "
+                "at pointer ''",
             )
         root: dict[str, NativeTomlValue] = {}
         # The root table is the first value, at depth one.
@@ -306,12 +355,22 @@ class _TableOwner:
             if not table:
                 yield f"{pointer}/{key}", key, child
                 continue
-            if not isinstance(key, str):
-                raise _parse_error(
-                    self._source, f"a TOML key must be a string, not {type(key).__name__}"
-                )
+            if type(key) is not str:
+                raise _parse_error(self._source, self._bad_key(key, pointer))
             self._check_utf8(key, f"a TOML key of the table at pointer {pointer!r}")
             yield pointer + "/" + escape_pointer_segment(key), key, child
+
+    def _bad_key(self, key: Any, pointer: str) -> str:
+        """Say why a table key cannot be stored, naming the table's pointer."""
+        if isinstance(key, str):
+            return (
+                f"a TOML key must be an exact str, not a {type(key).__name__} subclass, "
+                f"in the table at pointer {pointer!r}"
+            )
+        return (
+            f"a TOML key must be a string, not {type(key).__name__}, "
+            f"in the table at pointer {pointer!r}"
+        )
 
     def _accept(self, depth: int, pointer: str) -> None:
         """Charge one value at *depth* against the value and depth budgets."""
@@ -326,67 +385,83 @@ class _TableOwner:
             )
 
     def _value(self, value: Any, pointer: str) -> NativeTomlValue:
-        """Return the owned copy of one already-counted value."""
-        if isinstance(value, str):
+        """Return the owned copy of one already-counted value.
+
+        Dispatch is on the exact type, so the value that is checked is the
+        value that is stored. A conversion such as ``int(value)`` would let a
+        subclass override return something the checks never saw.
+        """
+        kind = type(value)
+        if kind is str:
             self._check_utf8(value, f"the TOML string at pointer {pointer!r}")
-            return str(value)
-        if isinstance(value, bool):
             return value
-        if isinstance(value, int):
+        if kind is bool:
+            return value
+        if kind is int:
             if not _INT64_MIN <= value <= _INT64_MAX:
                 raise _parse_error(
                     self._source,
                     f"the TOML integer at pointer {pointer!r} is outside the signed 64-bit range",
                 )
-            return int(value)
-        if isinstance(value, float):
-            return float(value)
-        if isinstance(value, datetime):
+            return value
+        if kind is float:
+            return value
+        if kind is datetime:
             return self._datetime(value, pointer)
-        if isinstance(value, date):
-            return date(value.year, value.month, value.day)
-        if isinstance(value, time):
+        if kind is date:
+            return value
+        if kind is time:
             if value.tzinfo is not None:
                 raise _parse_error(
                     self._source,
                     f"the TOML time at pointer {pointer!r} has a UTC offset; "
                     "TOML has no offset time",
                 )
-            return time(value.hour, value.minute, value.second, value.microsecond, fold=value.fold)
+            return value
+        if isinstance(value, _SCALAR_TYPES):
+            raise _parse_error(
+                self._source,
+                f"unsupported native TOML value at pointer {pointer!r}: {kind.__name__} "
+                "is a subclass of a native TOML scalar; pass an exact built-in value",
+            )
         if isinstance(value, Mapping):
             return {}
         if isinstance(value, (list, tuple)):
             return []
         raise _parse_error(
             self._source,
-            f"unsupported native TOML value at pointer {pointer!r}: {type(value).__name__}",
+            f"unsupported native TOML value at pointer {pointer!r}: {kind.__name__}",
         )
 
     def _datetime(self, value: datetime, pointer: str) -> datetime:
-        """Return an owned datetime whose offset TOML can express."""
+        """Return an owned datetime that carries a fixed snapshot of its offset.
+
+        The host zone is not kept: it stays mutable and could later report a
+        different offset, or one TOML cannot express. Only the offset that was
+        validated is stored.
+        """
         tz = value.tzinfo
-        if tz is not None:
-            # Ask the zone directly: datetime.utcoffset() raises instead of
-            # returning an offset of 24 hours or more.
-            offset = tz.utcoffset(value)
-            if not isinstance(offset, timedelta):
-                raise _parse_error(
-                    self._source,
-                    f"the TOML date-time at pointer {pointer!r} is aware "
-                    "but has no numeric UTC offset",
-                )
-            if offset % _MINUTE:
-                raise _parse_error(
-                    self._source,
-                    f"the TOML date-time at pointer {pointer!r} has "
-                    f"a sub-minute UTC offset {offset}",
-                )
-            if offset >= _OFFSET_LIMIT or offset <= -_OFFSET_LIMIT:
-                raise _parse_error(
-                    self._source,
-                    f"the TOML date-time at pointer {pointer!r} has a UTC offset {offset} "
-                    "beyond the TOML range of -23:59 to +23:59",
-                )
+        if tz is None:
+            return value
+        # Ask the zone directly: datetime.utcoffset() raises instead of
+        # returning an offset of 24 hours or more.
+        offset = tz.utcoffset(value)
+        if not isinstance(offset, timedelta):
+            raise _parse_error(
+                self._source,
+                f"the TOML date-time at pointer {pointer!r} is aware but has no numeric UTC offset",
+            )
+        if offset % _MINUTE:
+            raise _parse_error(
+                self._source,
+                f"the TOML date-time at pointer {pointer!r} has a sub-minute UTC offset {offset}",
+            )
+        if offset >= _OFFSET_LIMIT or offset <= -_OFFSET_LIMIT:
+            raise _parse_error(
+                self._source,
+                f"the TOML date-time at pointer {pointer!r} has a UTC offset {offset} "
+                "beyond the TOML range of -23:59 to +23:59",
+            )
         return datetime(
             value.year,
             value.month,
@@ -395,8 +470,7 @@ class _TableOwner:
             value.minute,
             value.second,
             value.microsecond,
-            tz,
-            fold=value.fold,
+            timezone(offset),
         )
 
     def _check_utf8(self, text: str, what: str) -> None:

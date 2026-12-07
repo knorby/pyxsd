@@ -3,6 +3,7 @@
 import io
 import math
 import tomllib
+import tracemalloc
 from collections import UserDict
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
@@ -27,8 +28,10 @@ from pyxsd.schemaless.toml_values import copy_toml_data, decode_toml
 class _Chunks:
     """A bytes stream yielding fixed chunks and recording requested sizes.
 
-    The stream ends with one empty chunk. Reading again after it fails the
-    test instead of letting a broken reader spin forever.
+    Like a real stream it never returns more than it was asked for: a chunk
+    longer than the request is handed over piecemeal, and a shorter one is
+    returned as is. The stream ends with one empty chunk. Reading again after
+    it fails the test instead of letting a broken reader spin forever.
     """
 
     def __init__(self, chunks, name=None):
@@ -38,13 +41,17 @@ class _Chunks:
 
     @property
     def remaining(self):
-        """Data chunks not yet consumed, not counting the end-of-input chunk."""
+        """Data chunks not yet fully consumed, not counting the end-of-input."""
         return max(len(self._chunks) - 1, 0)
 
     def read(self, size=-1):
         assert self._chunks, "read past the end of the stream"
         self.sizes.append(size)
-        return self._chunks.pop(0)
+        first = self._chunks[0]
+        if not isinstance(first, bytes) or size < 0 or len(first) <= size:
+            return self._chunks.pop(0)
+        self._chunks[0] = first[size:]
+        return first[:size]
 
 
 class _TextChunks:
@@ -52,14 +59,31 @@ class _TextChunks:
 
     def __init__(self, chunks):
         self._chunks = [*chunks, ""]
+        self.sizes = []
 
     def read(self, size=-1):
         assert self._chunks, "read past the end of the stream"
-        return self._chunks.pop(0)
+        self.sizes.append(size)
+        first = self._chunks[0]
+        if first == "" or size < 0 or len(first) <= size:
+            return self._chunks.pop(0)
+        self._chunks[0] = first[size:]
+        return first[:size]
 
 
 class _Unreadable:
     read = 1
+
+
+class _WholeChunks:
+    """A text stream that returns each chunk whole, whatever the request."""
+
+    def __init__(self, chunks):
+        self._chunks = [*chunks, ""]
+
+    def read(self, size=-1):
+        assert self._chunks, "read past the end of the stream"
+        return self._chunks.pop(0)
 
 
 class _BytesIO(io.BytesIO):
@@ -91,13 +115,17 @@ class _TextIO(io.StringIO):
 
 
 class _Offset(tzinfo):
-    """A zone with a fixed offset, including offsets ``timezone`` refuses."""
+    """A zone with a fixed offset, including offsets ``timezone`` refuses.
+
+    ``offset`` is writable, so a test can change what the zone reports after a
+    value that uses it has been copied.
+    """
 
     def __init__(self, offset):
-        self._offset = offset
+        self.offset = offset
 
     def utcoffset(self, dt):
-        return self._offset
+        return self.offset
 
 
 class _AmbiguousZone(tzinfo):
@@ -131,8 +159,87 @@ class _Clock(time):
     pass
 
 
+class _ExpandingInt(int):
+    """An int subclass whose conversion would report an out-of-range integer."""
+
+    def __int__(self):
+        return 2**63
+
+
+class _SmugglingText(str):
+    """A str subclass whose conversion would produce a surrogate code point."""
+
+    def __str__(self):
+        return "\ud800"
+
+
+class _LyingText(str):
+    """A text source that misreports its length and claims to be pure ASCII."""
+
+    def __len__(self):
+        return 1
+
+    def isascii(self):
+        return True
+
+    def encode(self, encoding="utf-8", errors="strict"):
+        return b""
+
+
+class _TouchyText(str):
+    """A text source whose overridable methods must never be consulted."""
+
+    def __len__(self):
+        raise AssertionError("the subclass __len__ ran")
+
+    def isascii(self):
+        raise AssertionError("the subclass isascii ran")
+
+    def encode(self, encoding="utf-8", errors="strict"):
+        raise AssertionError("the subclass encode ran")
+
+
+class _LyingBytes(bytes):
+    """A bytes subclass that misreports its length as ``reported``."""
+
+    reported = 1
+
+    def __len__(self):
+        return self.reported
+
+
+class _EmptyLookingBytes(_LyingBytes):
+    """A bytes subclass that claims to be empty."""
+
+    reported = 0
+
+
+_BUDGET = 8
+_TRIVIAL_ALLOCATION = 64 * 1024
+
+
 def _single_bytes(raw):
     return _Chunks(raw[index : index + 1] for index in range(len(raw)))
+
+
+def _peak_bytes_rejecting(source, max_bytes=_BUDGET):
+    """Decode an over-budget *source* under tracemalloc.
+
+    Returns the peak number of bytes the call allocated, so a test can show
+    that an over-budget input is rejected without first copying or encoding
+    it. Tracing that was already running is left running.
+    """
+    limits = TomlLimits(max_bytes=max_bytes)
+    tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        with pytest.raises(TomlLimitError, match=f"max_bytes={max_bytes}"):
+            decode_toml(source, limits=limits)
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        if not tracing:
+            tracemalloc.stop()
 
 
 # --- Public surface -----------------------------------------------------------
@@ -303,26 +410,37 @@ def test_host_data_is_copied_to_exact_builtin_containers_in_key_order():
     assert type(copied["z"]["a"][0]) is dict
 
 
-def test_host_scalars_are_owned_as_exact_native_kinds():
-    copied = copy_toml_data(
-        {
-            "text": _Text("x"),
-            "kind": _Kind.FIRST,
-            "real": _Real(1.5),
-            "stamp": _Stamp(1979, 5, 27, 7, 32),
-            "day": _Day(1979, 5, 27),
-            "clock": _Clock(7, 32, 0, 250000),
-        }
-    )
-    assert [type(value) for value in copied.values()] == [str, int, float, datetime, date, time]
-    assert copied == {
-        "text": "x",
-        "kind": 1,
-        "real": 1.5,
-        "stamp": datetime(1979, 5, 27, 7, 32),
-        "day": date(1979, 5, 27),
-        "clock": time(7, 32, 0, 250000),
-    }
+_SCALAR_SUBCLASSES = [
+    _Text("x"),
+    _Kind.FIRST,
+    _Real(1.5),
+    _Stamp(1979, 5, 27, 7, 32),
+    _Day(1979, 5, 27),
+    _Clock(7, 32),
+    _ExpandingInt(1),
+    _SmugglingText("x"),
+]
+
+
+@pytest.mark.parametrize("value", _SCALAR_SUBCLASSES, ids=lambda value: type(value).__name__)
+def test_scalar_subclasses_are_rejected_rather_than_converted(value):
+    with pytest.raises(TomlParseError, match="subclass of a native TOML scalar") as caught:
+        copy_toml_data({"a": {"b": [value]}})
+    message = str(caught.value)
+    assert "pointer '/a/b/0'" in message
+    assert type(value).__name__ in message
+
+
+def test_hostile_scalar_subclasses_cannot_store_an_unvalidated_value():
+    # The range check must not be bypassed by a conversion that runs later.
+    with pytest.raises(TomlParseError):
+        copy_toml_data({"x": _ExpandingInt(1)})
+    with pytest.raises(TomlParseError):
+        copy_toml_data({"x": _ExpandingInt(2**63 - 1)})
+    # The UTF-8 check must not be bypassed by a conversion that runs later.
+    with pytest.raises(TomlParseError):
+        copy_toml_data({"x": _SmugglingText("x")})
+    assert copy_toml_data({"ok": [1, 2**63 - 1, "x"]}) == {"ok": [1, 2**63 - 1, "x"]}
 
 
 def test_bool_stays_a_bool_and_a_datetime_keeps_its_time():
@@ -383,6 +501,36 @@ def test_host_temporal_values_keep_their_offset_and_the_local_forms_stay_local()
     assert copied["edge"].utcoffset() == -timedelta(hours=23, minutes=59)
     assert copied["local"].tzinfo is None
     assert copied["clock"].tzinfo is None
+    for name in ("utc", "zone", "edge"):
+        assert type(copied[name].tzinfo) is timezone
+    assert copied["utc"].tzinfo == UTC
+
+
+def test_a_copied_offset_is_a_snapshot_the_host_zone_cannot_change():
+    expected = timedelta(hours=5, minutes=30)
+    zone = _Offset(expected)
+    copied = copy_toml_data({"at": datetime(1979, 5, 27, 7, 32, tzinfo=zone)})
+    stored = copied["at"]
+    assert stored == datetime(1979, 5, 27, 7, 32, tzinfo=timezone(expected))
+    assert type(stored.tzinfo) is timezone
+    assert stored.tzinfo is not zone
+    # A different offset, one TOML cannot express, and no offset at all.
+    for later in (timedelta(hours=9), expected + timedelta(seconds=15), None):
+        zone.offset = later
+        assert stored.utcoffset() == expected
+        assert stored.tzinfo.utcoffset(None) == expected
+
+
+def test_a_decoded_offset_is_a_fixed_offset_zone():
+    for text, expected in (
+        ("at = 1979-05-27T07:32:00Z", UTC),
+        ("at = 1979-05-27T07:32:00.5+05:30", timezone(timedelta(hours=5, minutes=30))),
+        ("at = 1979-05-27T07:32:00-23:59", timezone(-timedelta(hours=23, minutes=59))),
+    ):
+        stored = decode_toml(text)["at"]
+        assert type(stored.tzinfo) is timezone
+        assert stored.tzinfo == expected
+    assert decode_toml("at = 1979-05-27T07:32:00")["at"].tzinfo is None
 
 
 def test_host_offset_keeps_the_fold_choice_of_an_ambiguous_local_time():
@@ -448,24 +596,37 @@ def test_unsupported_host_values_are_rejected_at_their_pointer(value):
 def test_the_root_must_be_a_table(value):
     with pytest.raises(TomlParseError, match="must be a table") as caught:
         copy_toml_data(value)
-    assert type(value).__name__ in str(caught.value)
+    message = str(caught.value)
+    assert type(value).__name__ in message
+    assert "at pointer ''" in message
 
 
 @pytest.mark.parametrize(
-    ("value", "type_name"),
+    ("value", "type_name", "table"),
     [
-        ({1: "x"}, "int"),
-        ({True: "x"}, "bool"),
-        ({None: "x"}, "NoneType"),
-        ({(1, 2): "x"}, "tuple"),
-        ({"a": {2: "x"}}, "int"),
-        ({"a": [{3: "x"}]}, "int"),
+        ({1: "x"}, "int", "''"),
+        ({True: "x"}, "bool", "''"),
+        ({None: "x"}, "NoneType", "''"),
+        ({(1, 2): "x"}, "tuple", "''"),
+        ({"a": {2: "x"}}, "int", "'/a'"),
+        ({"a": [{3: "x"}]}, "int", "'/a/0'"),
+        ({"a/b": {"~": {4: "x"}}}, "int", "'/a~1b/~0'"),
     ],
 )
-def test_non_string_keys_are_rejected_with_their_type(value, type_name):
+def test_non_string_keys_are_rejected_with_their_type_and_table(value, type_name, table):
     with pytest.raises(TomlParseError, match="key must be a string") as caught:
         copy_toml_data(value)
-    assert type_name in str(caught.value)
+    message = str(caught.value)
+    assert type_name in message
+    assert f"in the table at pointer {table}" in message
+
+
+def test_a_string_subclass_key_is_rejected_with_its_table_pointer():
+    with pytest.raises(
+        TomlParseError, match="must be an exact str, not a _Text subclass"
+    ) as caught:
+        copy_toml_data({"a": [{"b": 1, _Text("c"): 2}]})
+    assert "in the table at pointer '/a/0'" in str(caught.value)
 
 
 def test_surrogate_strings_and_keys_are_rejected_and_non_ascii_text_is_kept():
@@ -851,14 +1012,16 @@ def test_byte_budget_never_reads_more_than_one_byte_past_the_limit():
     stream = _single_bytes(raw)
     with pytest.raises(TomlLimitError, match="max_bytes=4"):
         decode_toml(stream, limits=TomlLimits(max_bytes=4))
-    assert stream.sizes == [5, 4, 3, 2, 1]
+    # The first request is text-safe because the stream's kind is unknown;
+    # afterwards a byte stream is asked for exactly what remains.
+    assert stream.sizes == [2, 4, 3, 2, 1]
     assert stream.remaining == len(raw) - 5
 
 
 def test_a_stream_exactly_at_the_limit_is_probed_once_for_end_of_input():
     stream = _Chunks([b"a = 1"])
     assert decode_toml(stream, limits=TomlLimits(max_bytes=5)) == {"a": 1}
-    assert stream.sizes == [6, 1]
+    assert stream.sizes == [2, 4, 1]
 
 
 def test_unlimited_streams_are_read_in_equal_chunks():
@@ -866,3 +1029,77 @@ def test_unlimited_streams_are_read_in_equal_chunks():
     assert decode_toml(stream) == {"a": 1}
     assert len(set(stream.sizes)) == 1 and stream.sizes[0] >= len(b"a = 1")
     assert decode_toml(_TextChunks(["a = ", "1"])) == {"a": 1}
+
+
+def test_text_over_the_byte_budget_is_rejected_before_it_is_encoded():
+    # A character is at least one byte, so the character count alone settles
+    # both of these without encoding megabytes first.
+    for text in ("a = 1 #" + "x" * (2 << 20), "\u00e9" * (2 << 20)):
+        assert _peak_bytes_rejecting(text) < _TRIVIAL_ALLOCATION
+
+
+def test_buffers_over_the_byte_budget_are_rejected_before_they_are_copied():
+    raw = bytes(2 << 20)
+    for source in (bytearray(raw), memoryview(raw)):
+        assert _peak_bytes_rejecting(source) < _TRIVIAL_ALLOCATION
+
+
+def test_the_byte_budget_decides_before_in_memory_text_is_validated():
+    over_budget = "\u00e9" * _BUDGET + "\ud800"
+    with pytest.raises(TomlLimitError, match=f"max_bytes={_BUDGET}"):
+        decode_toml(over_budget, limits=TomlLimits(max_bytes=_BUDGET))
+    with pytest.raises(TomlParseError, match="valid UTF-8"):
+        decode_toml(over_budget, limits=TomlLimits(max_bytes=4 * _BUDGET))
+
+
+def test_a_source_subclass_cannot_misreport_its_size():
+    for source in (_LyingText("x = 1" + " " * 32), _LyingBytes(b"x = 1" + b" " * 32)):
+        with pytest.raises(TomlLimitError, match=f"max_bytes={_BUDGET}"):
+            decode_toml(source, limits=TomlLimits(max_bytes=_BUDGET))
+        assert decode_toml(source) == {"x": 1}
+
+
+def test_no_method_of_a_text_source_subclass_is_consulted():
+    text = _TouchyText('s = "\u00e9"')
+    assert decode_toml(text, limits=TomlLimits(max_bytes=8)) == {"s": "\u00e9"}
+    assert decode_toml(text) == {"s": "\u00e9"}
+    with pytest.raises(TomlLimitError, match="max_bytes=7"):
+        decode_toml(text, limits=TomlLimits(max_bytes=7))
+    # A stream may hand out a subclass chunk; it is taken whole, never measured.
+    assert decode_toml(_WholeChunks(["s = ", _TouchyText('"caf\u00e9"')])) == {"s": "caf\u00e9"}
+
+
+def test_a_stream_chunk_subclass_cannot_fake_the_end_of_the_stream():
+    # A chunk claiming to be empty must not end the document early.
+    assert decode_toml(_Chunks([_EmptyLookingBytes(b"x = 1"), b"\ny = 2"])) == {"x": 1, "y": 2}
+
+
+def test_a_text_stream_exactly_at_the_limit_is_still_probed_for_one_more_character():
+    assert decode_toml(_TextIO("a = 1"), limits=TomlLimits(max_bytes=5)) == {"a": 1}
+    with pytest.raises(TomlLimitError, match="max_bytes=5"):
+        decode_toml(_TextIO("a = 1x"), limits=TomlLimits(max_bytes=5))
+
+
+def test_a_text_stream_is_consumed_only_up_to_the_character_that_overflows():
+    cases = (
+        ('s = "' + "\U0001f600" * 12, 10),
+        ("\U0001f600" * 12, 4),
+        ("\u00e9" * 12, 7),
+        ("a = 1" + "b" * 12, 9),
+    )
+    for text, cap in cases:
+        stream = _TextIO(text)
+        with pytest.raises(TomlLimitError, match=f"max_bytes={cap}"):
+            decode_toml(stream, limits=TomlLimits(max_bytes=cap))
+        consumed = text[: len(text) - len(stream.read())]
+        consumed_bytes = len(consumed.encode("utf-8"))
+        # At most one character past the budget: the one that proves overflow.
+        assert cap < consumed_bytes <= cap + 4
+        assert len(consumed[:-1].encode("utf-8")) <= cap
+
+
+def test_text_stream_requests_cannot_overflow_by_more_than_one_character():
+    stream = _TextChunks(["s = ", '"\U0001f600\U0001f600\U0001f600"'])
+    with pytest.raises(TomlLimitError, match="max_bytes=10"):
+        decode_toml(stream, limits=TomlLimits(max_bytes=10))
+    assert stream.sizes == [3, 2, 2, 1]
