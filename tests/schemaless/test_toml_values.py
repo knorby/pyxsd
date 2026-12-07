@@ -1197,13 +1197,10 @@ def test_allocation_ceiling_restores_tracing_that_was_already_running():
         tracemalloc.stop()
 
 
-def _binary_copy_peak():
-    # ``_read_source`` takes ``bytes(view)`` after the budget check: one exact,
-    # input-sized copy that makes ``__bytes__`` overrides irrelevant and keeps
-    # decoding off a mutable buffer. It is not a second document copy; the
-    # over-budget tests above show the rejected path never pays it.
-    raw = b"a = 1\n# " + b"x" * (256 * 1024)
-    source = bytearray(raw)
+def _binary_parse_peak(source):
+    # This is the aggregate parse peak for a mutable binary source. The exact
+    # built-in bytes copy is measured separately below, because the parser's
+    # own allocations are part of this figure.
     tracing = tracemalloc.is_tracing()
     if not tracing:
         tracemalloc.start()
@@ -1215,21 +1212,67 @@ def _binary_copy_peak():
     finally:
         if not tracing:
             tracemalloc.stop()
-    return peak, len(raw)
+    return peak, len(source)
 
 
-def test_an_in_budget_binary_source_pays_one_checked_copy():
-    peak, size = _binary_copy_peak()
+def test_a_mutable_binary_source_parse_peak_stays_within_input_scale():
+    raw = b"a = 1\n# " + b"x" * (256 * 1024)
+    peak, size = _binary_parse_peak(bytearray(raw))
     assert size < peak < 5 * size
 
 
-def test_the_binary_copy_measurement_works_under_existing_tracing():
+def test_mutable_binary_parse_peak_works_under_existing_tracing():
+    raw = b"a = 1\n# " + b"x" * (256 * 1024)
     tracemalloc.start()
     try:
-        peak, size = _binary_copy_peak()
+        peak, size = _binary_parse_peak(bytearray(raw))
     finally:
         tracemalloc.stop()
     assert size < peak < 5 * size
+
+
+def test_exact_bytes_source_pays_one_checked_copy_before_parsing(monkeypatch):
+    # A passing max_bytes accepts the exact built-in buffer. The capture hook
+    # stops before tomllib, so this peak covers source materialization only:
+    # the checked bytes(view) copy plus the decoded text. The aggregate parse
+    # peak is measured separately below.
+    raw = b"a = 1\n# " + b"x" * (256 * 1024)
+    limits = TomlLimits(max_bytes=len(raw))
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        read_baseline = tracemalloc.get_traced_memory()[0]
+        readings = []
+
+        def capture(text):
+            readings.append((len(text), tracemalloc.get_traced_memory()[1] - read_baseline))
+            return {"text_bytes": len(text)}
+
+        with monkeypatch.context() as patched:
+            patched.setattr(toml_values_module.tomllib, "loads", capture)
+            assert decode_toml(raw, limits=limits) == {"text_bytes": len(raw)}
+
+        text_bytes, materialized_peak = readings[0]
+        assert text_bytes == len(raw)
+        copy_cost = materialized_peak - text_bytes
+        assert len(raw) <= copy_cost < 2 * len(raw), (
+            len(raw),
+            read_baseline,
+            materialized_peak,
+            text_bytes,
+        )
+
+        tracemalloc.reset_peak()
+        parse_baseline = tracemalloc.get_traced_memory()[0]
+        assert decode_toml(raw, limits=limits) == {"a": 1}
+        parse_peak = tracemalloc.get_traced_memory()[1] - parse_baseline
+    finally:
+        tracemalloc.stop()
+    assert 2 * len(raw) <= parse_peak < 5 * len(raw), (
+        len(raw),
+        parse_baseline,
+        parse_peak,
+    )
 
 
 def test_the_byte_budget_decides_before_in_memory_text_is_validated():
