@@ -261,9 +261,10 @@ class SchematronValidator:
         object.__setattr__(self, "config_digest", digest)
 
     def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
-        """Run the native rules on the supplied document or element node."""
+        """Run the native rules and project locations only within the supplied tree."""
         from pyxsd.schematron.model import _node_issue_location
         from pyxsd.schematron.svrl import _issue_message
+        from pyxsd.xdm.nodes import XdmNode
 
         _check_call(input, context)
         tree = _input_tree(input, self.adapter_id)
@@ -272,13 +273,18 @@ class SchematronValidator:
         issues = []
         for outcome in report.outcomes:
             node = outcome.primary_subject
-            location = _node_issue_location(node)
-            node_id = str(node.node_id) if node.root is tree else None
+            if isinstance(node, XdmNode) and node.root is tree:
+                native_location = _node_issue_location(node)
+                location = ValidationLocation(
+                    str(node.node_id), native_location.path, native=native_location
+                )
+            else:
+                location = ValidationLocation()
             issues.append(
                 ValidationIssue(
                     "schematron-invalid",
                     _issue_message(outcome),
-                    location=ValidationLocation(node_id, location.path, native=location),
+                    location=location,
                     native=outcome,
                 )
             )

@@ -1,7 +1,7 @@
 import json
 import re
 import sys
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -32,6 +32,7 @@ from pyxsd.pipeline import (
 from pyxsd.relaxng import RelaxNGDocument
 from pyxsd.relaxng.schema import _parse_guard
 from pyxsd.resource_policy import ResourcePolicy
+from pyxsd.schematron import model as schematron_model
 from pyxsd.xdm import as_xdm
 from pyxsd.xdm import document as xdm_document
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
@@ -190,6 +191,79 @@ def test_schematron_successful_report_does_not_change_validity(source_document):
     assert issue.location.node_id == str(source_document.tree.node_id)
 
 
+def test_schematron_retains_a_finding_with_a_parentless_text_subject(source_document):
+    from pyxsd.schematron import SchematronSchema
+
+    schema = SchematronSchema.compile(
+        b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <let name="text" as="text()">A diagnostic subject</let>
+          <pattern>
+            <rule context="/"><assert test="false()" subject="$text">Finding</assert></rule>
+          </pattern>
+        </schema>"""
+    )
+
+    result = SchematronValidator(schema).validate(
+        AdapterInput(source_document), AdapterContext("rules")
+    )
+
+    assert result.validity is Validity.INVALID
+    [issue] = result.report
+    [native] = result.native_report.failed_assertions
+    assert issue.native is native
+    assert issue.message == "Finding"
+    assert issue.location == ValidationLocation()
+    assert native.primary_subject.kind is NodeKind.TEXT
+    assert native.primary_subject.parent is None
+    assert native.primary_subject.source_location() is None
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [NodeKind.COMMENT, NodeKind.PROCESSING_INSTRUCTION, NodeKind.ATTRIBUTE, NodeKind.ELEMENT, None],
+)
+def test_schematron_only_reconstructs_paths_for_in_tree_subjects(
+    schematron, invalid_document, monkeypatch, kind
+):
+    tree = invalid_document.tree
+    native_report = schematron.validate(tree)
+    native, _ = native_report.outcomes
+    in_tree = native.primary_subject
+    if kind is None:
+        subject = as_xdm(42)[0]
+    else:
+        subject = XdmNode(
+            kind,
+            document=tree,
+            node_id=in_tree.node_id,
+            source_name=tree.source_name,
+            source_index=tree.source_index,
+            name="detached",
+        )
+    foreign = replace(native, subjects=(subject,))
+    native_report = replace(native_report, outcomes=(native, foreign))
+    monkeypatch.setattr(type(schematron), "validate", lambda self, *args, **kwargs: native_report)
+    locate = schematron_model._node_issue_location
+
+    def locate_in_tree(node):
+        assert node is in_tree, "path reconstruction received a foreign subject"
+        return locate(node)
+
+    monkeypatch.setattr(schematron_model, "_node_issue_location", locate_in_tree)
+    result = SchematronValidator(schematron).validate(
+        AdapterInput(invalid_document), AdapterContext("rules")
+    )
+
+    assert result.validity is Validity.INVALID
+    assert result.native_report is native_report
+    local_issue, foreign_issue = result.report
+    assert local_issue.native is native
+    assert local_issue.location.node_id == str(in_tree.node_id)
+    assert local_issue.location.path == _SECOND_AMOUNT
+    assert foreign_issue.native is foreign
+    assert foreign_issue.location == ValidationLocation()
+
+
 @pytest.fixture
 def detached_document(source_document):
     origin = source_document.tree
@@ -280,9 +354,12 @@ def test_schematron_omits_source_node_id_for_a_subordinate_finding(tmp_path, sou
     assert other_tree.message == "subordinate"
     assert same_tree.location.node_id == str(tree.root_element.children[0].node_id)
     assert other_tree.native.primary_subject.node_id == int(same_tree.location.node_id)
-    assert other_tree.location.node_id is None
-    assert other_tree.location.path == (*_INVOICE, PathStep("amount", 1))
-    assert other_tree.location.native == other_tree.native.primary_subject.source_location()
+    assert other_tree.location == ValidationLocation()
+    assert other_tree.native is result.native_report.outcomes[1]
+    assert other_tree.native.primary_subject.source_location().path == (
+        *_INVOICE,
+        PathStep("amount", 1),
+    )
     assert other_tree.native.document_uri == subordinate.resolve().as_uri()
 
 
