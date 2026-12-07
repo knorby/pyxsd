@@ -76,10 +76,10 @@ class _Unreadable:
 
 
 class _WholeChunks:
-    """A text stream that returns each chunk whole, whatever the request."""
+    """A stream that returns each chunk whole, whatever the request."""
 
-    def __init__(self, chunks):
-        self._chunks = [*chunks, ""]
+    def __init__(self, chunks, end=""):
+        self._chunks = [*chunks, end]
 
     def read(self, size=-1):
         assert self._chunks, "read past the end of the stream"
@@ -212,6 +212,83 @@ class _EmptyLookingBytes(_LyingBytes):
     """A bytes subclass that claims to be empty."""
 
     reported = 0
+
+
+class _InflatingBytes(bytes):
+    """A binary source whose ``__bytes__`` returns content it does not hold."""
+
+    def __bytes__(self):
+        return b"evil = 1" + b"#" + b"y" * 125
+
+
+class _EmptyingBytes(bytes):
+    """A binary source whose ``__bytes__`` claims to be empty."""
+
+    def __bytes__(self):
+        return b""
+
+
+class _ShrinkingBytes(bytes):
+    """A binary source whose ``__bytes__`` reports far fewer bytes."""
+
+    def __bytes__(self):
+        return b"x = 1"
+
+
+class _HauntedBytes(bytes):
+    """An empty binary source whose ``__bytes__`` returns content."""
+
+    def __bytes__(self):
+        return b"\nz = 3"
+
+
+def _refuse(name):
+    """Return a method that fails the test if a timedelta override runs."""
+
+    def method(self, *args):
+        raise AssertionError(f"the timedelta subclass {name} ran")
+
+    return method
+
+
+class _LyingDelta(timedelta):
+    """A timedelta subclass whose overrides make every offset check pass."""
+
+    def __mod__(self, other):
+        return timedelta(0)
+
+    def __ge__(self, other):
+        return False
+
+    def __le__(self, other):
+        return False
+
+    def __eq__(self, other):
+        return True
+
+    def __hash__(self):
+        return 0
+
+
+class _TouchyDelta(timedelta):
+    """A timedelta subclass whose overrides must never be consulted."""
+
+    __add__ = _refuse("__add__")
+    __radd__ = _refuse("__radd__")
+    __pos__ = _refuse("__pos__")
+    __mod__ = _refuse("__mod__")
+    __rmod__ = _refuse("__rmod__")
+    __ge__ = _refuse("__ge__")
+    __gt__ = _refuse("__gt__")
+    __le__ = _refuse("__le__")
+    __lt__ = _refuse("__lt__")
+    __abs__ = _refuse("__abs__")
+    total_seconds = _refuse("total_seconds")
+
+
+def _delta_of(kind, offset):
+    """Return *offset* as an instance of the timedelta subclass *kind*."""
+    return kind(days=offset.days, seconds=offset.seconds, microseconds=offset.microseconds)
 
 
 _BUDGET = 8
@@ -513,6 +590,7 @@ def test_a_copied_offset_is_a_snapshot_the_host_zone_cannot_change():
     stored = copied["at"]
     assert stored == datetime(1979, 5, 27, 7, 32, tzinfo=timezone(expected))
     assert type(stored.tzinfo) is timezone
+    assert type(stored.tzinfo.utcoffset(None)) is timedelta
     assert stored.tzinfo is not zone
     # A different offset, one TOML cannot express, and no offset at all.
     for later in (timedelta(hours=9), expected + timedelta(seconds=15), None):
@@ -529,8 +607,49 @@ def test_a_decoded_offset_is_a_fixed_offset_zone():
     ):
         stored = decode_toml(text)["at"]
         assert type(stored.tzinfo) is timezone
+        assert type(stored.tzinfo.utcoffset(None)) is timedelta
         assert stored.tzinfo == expected
     assert decode_toml("at = 1979-05-27T07:32:00")["at"].tzinfo is None
+
+
+_UNREPRESENTABLE_OFFSETS = [
+    (timedelta(seconds=15), "sub-minute UTC offset"),
+    (-timedelta(microseconds=1), "sub-minute UTC offset"),
+    (timedelta(hours=5, minutes=30, seconds=15), "sub-minute UTC offset"),
+    (timedelta(hours=24), "beyond the TOML range"),
+    (-timedelta(hours=24), "beyond the TOML range"),
+]
+
+
+@pytest.mark.parametrize("kind", [_LyingDelta, _TouchyDelta], ids=lambda k: k.__name__)
+@pytest.mark.parametrize(("offset", "reason"), _UNREPRESENTABLE_OFFSETS)
+def test_a_timedelta_subclass_cannot_bypass_the_offset_checks(kind, offset, reason):
+    value = datetime(1979, 5, 27, 7, 32, tzinfo=_Offset(_delta_of(kind, offset)))
+    with pytest.raises(TomlParseError, match=reason) as caught:
+        copy_toml_data({"at": value})
+    assert "pointer '/at'" in str(caught.value)
+
+
+def test_a_lying_timedelta_subclass_really_does_defeat_the_plain_checks():
+    # The premise of the test above: on its own, such an offset passes.
+    for offset, _ in _UNREPRESENTABLE_OFFSETS:
+        host = _delta_of(_LyingDelta, offset)
+        assert host % timedelta(minutes=1) == timedelta(0)
+        assert not host >= timedelta(hours=24) and not host <= -timedelta(hours=24)
+
+
+def test_a_valid_offset_from_a_timedelta_subclass_is_stored_as_an_exact_timedelta():
+    expected = timedelta(hours=5, minutes=30)
+    for kind in (_LyingDelta, _TouchyDelta):
+        host = _delta_of(kind, expected)
+        value = datetime(1979, 5, 27, 7, 32, tzinfo=_Offset(host))
+        stored = copy_toml_data({"at": value})["at"]
+        assert type(stored.tzinfo) is timezone
+        # An exact built-in offset, not the host's object with its own state.
+        assert type(stored.tzinfo.utcoffset(None)) is timedelta
+        assert stored.tzinfo.utcoffset(None) is not host
+        assert stored.utcoffset() == expected
+        assert stored == datetime(1979, 5, 27, 7, 32, tzinfo=timezone(expected))
 
 
 def test_host_offset_keeps_the_fold_choice_of_an_ambiguous_local_time():
@@ -1072,6 +1191,43 @@ def test_no_method_of_a_text_source_subclass_is_consulted():
 def test_a_stream_chunk_subclass_cannot_fake_the_end_of_the_stream():
     # A chunk claiming to be empty must not end the document early.
     assert decode_toml(_Chunks([_EmptyLookingBytes(b"x = 1"), b"\ny = 2"])) == {"x": 1, "y": 2}
+
+
+def test_a_binary_source_is_decoded_from_its_checked_buffer():
+    # Five bytes are checked; ``__bytes__`` would hand over 134 other bytes.
+    source = _InflatingBytes(b"a = 1")
+    assert (memoryview(source).nbytes, len(bytes(source))) == (5, 134)
+    assert decode_toml(source, limits=TomlLimits(max_bytes=_BUDGET)) == {"a": 1}
+    assert decode_toml(source) == {"a": 1}
+
+
+def test_a_binary_source_is_capped_by_its_buffer_size():
+    source = _ShrinkingBytes(b"x = 1" + b" " * 15)
+    assert (memoryview(source).nbytes, len(bytes(source))) == (20, 5)
+    with pytest.raises(TomlLimitError, match=f"max_bytes={_BUDGET}"):
+        decode_toml(source, limits=TomlLimits(max_bytes=_BUDGET))
+    assert decode_toml(source, limits=TomlLimits(max_bytes=20)) == {"x": 1}
+
+
+def test_a_binary_stream_chunk_is_read_from_its_buffer():
+    inflated = _WholeChunks([_InflatingBytes(b"a = 1")], end=b"")
+    assert decode_toml(inflated, limits=TomlLimits(max_bytes=_BUDGET)) == {"a": 1}
+    # An empty-backed chunk must not contribute content either.
+    haunted = _WholeChunks([b"x = 1", _HauntedBytes(b"")], end=b"")
+    assert decode_toml(haunted) == {"x": 1}
+
+
+def test_a_binary_stream_chunk_cannot_signal_a_false_end_of_input():
+    stream = _WholeChunks([_EmptyingBytes(b"x = 1"), b"\ny = 2"], end=b"")
+    assert decode_toml(stream) == {"x": 1, "y": 2}
+    # A genuinely empty chunk still ends the stream.
+    assert decode_toml(_WholeChunks([b"x = 1", b""], end=b"")) == {"x": 1}
+
+
+def test_a_binary_stream_chunk_is_charged_for_its_buffer_size():
+    stream = _WholeChunks([_ShrinkingBytes(b"x = 1" + b" " * 15)], end=b"")
+    with pytest.raises(TomlLimitError, match=f"max_bytes={_BUDGET}"):
+        decode_toml(stream, limits=TomlLimits(max_bytes=_BUDGET))
 
 
 def test_a_text_stream_exactly_at_the_limit_is_still_probed_for_one_more_character():

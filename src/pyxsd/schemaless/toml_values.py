@@ -169,11 +169,12 @@ def _read_source(source: _TomlSource, limits: TomlLimits, source_name: str) -> s
     if isinstance(source, str):
         return _checked_text(source, limits.max_bytes, source_name)
     if isinstance(source, (bytes, bytearray, memoryview)):
-        # Ask the buffer itself how large it is, which no subclass can
-        # misreport, and do so before anything is copied.
+        # The size and the content come from one view of the buffer, so a
+        # subclass cannot report a small size and then supply other bytes
+        # through ``__bytes__``.
         with memoryview(source) as view:
             _check_byte_budget(view.nbytes, limits.max_bytes)
-        return _decode_utf8(bytes(source), source_name)
+            return _decode_utf8(bytes(view), source_name)
     read = getattr(source, "read", None)
     if read is None or not callable(read):
         raise TypeError(
@@ -243,8 +244,10 @@ def _read_stream(read: Any, max_bytes: int | None, source_name: str) -> str:
             _check_byte_budget(total, max_bytes)
             text_parts.append(chunk)
         elif isinstance(chunk, (bytes, bytearray, memoryview)):
-            # The exact bytes decide both end of input and the charge.
-            data = bytes(chunk)
+            # The chunk's own buffer decides the content, the charge, and
+            # whether this is the end of the input.
+            with memoryview(chunk) as view:
+                data = bytes(view)
             if not data:
                 break
             if text_mode is True:
@@ -438,7 +441,7 @@ class _TableOwner:
 
         The host zone is not kept: it stays mutable and could later report a
         different offset, or one TOML cannot express. Only the offset that was
-        validated is stored.
+        validated is stored, as an exact built-in :class:`datetime.timedelta`.
         """
         tz = value.tzinfo
         if tz is None:
@@ -451,6 +454,12 @@ class _TableOwner:
                 self._source,
                 f"the TOML date-time at pointer {pointer!r} is aware but has no numeric UTC offset",
             )
+        # Keep only the exact built-in offset. A timedelta subclass can
+        # override the remainder and the comparisons the checks below rely
+        # on, and would otherwise stay reachable from the stored zone. The
+        # base method is called directly: ``offset + timedelta(0)`` would run
+        # a subclass's own ``__add__`` or ``__radd__`` first.
+        offset = timedelta.__add__(offset, timedelta(0))
         if offset % _MINUTE:
             raise _parse_error(
                 self._source,
