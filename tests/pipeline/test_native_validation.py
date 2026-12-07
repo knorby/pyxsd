@@ -264,6 +264,71 @@ def test_schematron_only_reconstructs_paths_for_in_tree_subjects(
     assert foreign_issue.location == ValidationLocation()
 
 
+def test_schematron_projects_a_finding_on_the_supplied_attached_element(document_from_xml):
+    from pyxsd.schematron import SchematronSchema
+
+    source = document_from_xml(b"<envelope><invoice><amount>0</amount></invoice></envelope>")
+    invoice = source.tree.root_element.children[0]
+    amount = invoice.children[0]
+    document = source.replace_xdm((invoice,), action_id="select")
+    schema = SchematronSchema.compile(
+        b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <pattern>
+            <rule context="invoice">
+              <assert test="false()">Invoice finding</assert>
+              <assert test="false()" subject="amount">Amount finding</assert>
+            </rule>
+          </pattern>
+        </schema>"""
+    )
+
+    result = SchematronValidator(schema).validate(AdapterInput(document), AdapterContext("rules"))
+
+    assert result.validity is Validity.INVALID
+    invoice_path = (PathStep("envelope", 1), *_INVOICE)
+    expected = ((invoice, invoice_path), (amount, (*invoice_path, PathStep("amount", 1))))
+    for issue, native, (subject, path) in zip(
+        result.report, result.native_report.failed_assertions, expected, strict=True
+    ):
+        assert issue.native is native
+        assert native.primary_subject is subject
+        assert issue.location.node_id == str(subject.node_id)
+        assert issue.location.path is not None
+        assert issue.location.path == path == native.primary_subject.source_location().path
+        assert issue.location.native == native.primary_subject.source_location()
+
+
+def test_schematron_does_not_locate_a_subject_above_the_supplied_element(
+    source_document, monkeypatch
+):
+    from pyxsd.schematron import SchematronSchema
+
+    invoice = source_document.tree.root_element
+    document = source_document.replace_xdm((invoice.children[0],), action_id="select")
+    schema = SchematronSchema.compile(
+        b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <pattern>
+            <rule context="amount">
+              <assert test="false()" subject="..">Finding on the enclosing invoice</assert>
+            </rule>
+          </pattern>
+        </schema>"""
+    )
+
+    def unexpected_location(node):
+        pytest.fail("location reconstruction received a subject outside the supplied element")
+
+    monkeypatch.setattr(schematron_model, "_node_issue_location", unexpected_location)
+    result = SchematronValidator(schema).validate(AdapterInput(document), AdapterContext("rules"))
+
+    assert result.validity is Validity.INVALID
+    [issue] = result.report
+    [native] = result.native_report.failed_assertions
+    assert issue.native is native
+    assert native.primary_subject is invoice
+    assert issue.location == ValidationLocation()
+
+
 @pytest.fixture
 def detached_document(source_document):
     origin = source_document.tree
@@ -306,6 +371,7 @@ def test_schematron_can_project_a_diagnostic_on_an_element_rooted_tree(
     issue, text_issue = result.report
     path = (PathStep("amount", 1),)
     assert issue.message == "Positive amount required"
+    assert issue.native.primary_subject is detached_document.tree
     assert issue.location.node_id == "1"
     assert issue.location.path == path
     assert text_issue.message == "Text finding"

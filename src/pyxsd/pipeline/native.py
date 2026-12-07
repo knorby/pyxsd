@@ -64,6 +64,15 @@ def _input_tree(input: AdapterInput, adapter_id: str) -> XdmNode:
     return tree
 
 
+def _is_in_tree(node: XdmNode, tree: XdmNode) -> bool:
+    current: XdmNode | None = node
+    while current is not None:
+        if current is tree:
+            return True
+        current = current.parent
+    return False
+
+
 def _convert_tree(input: AdapterInput, schema: _GrammarSchema, adapter_id: str) -> Element:
     from pyxsd.xdm.document import element_from_xdm
     from pyxsd.xdm.nodes import NodeKind, XdmDocument
@@ -273,7 +282,7 @@ class SchematronValidator:
         issues = []
         for outcome in report.outcomes:
             node = outcome.primary_subject
-            if isinstance(node, XdmNode) and node.root is tree:
+            if isinstance(node, XdmNode) and _is_in_tree(node, tree):
                 native_location = _node_issue_location(node)
                 location = ValidationLocation(
                     str(node.node_id), native_location.path, native=native_location
