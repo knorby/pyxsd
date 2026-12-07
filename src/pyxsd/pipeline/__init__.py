@@ -25,12 +25,14 @@ __all__ = [
     "ResourceUriError",
     "SectionProvenance",
     "SelectNode",
+    "SelectionError",
     "SinkNode",
     "SourceRef",
     "TransformNode",
     "ValidateNode",
     "ValidatedXdmView",
     "Validity",
+    "XPathSelector",
 ]
 
 if TYPE_CHECKING:
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
         ResourceFormatError,
         ResourceLimitError,
         ResourceUriError,
+        SelectionError,
     )
     from pyxsd.pipeline.plans import (
         BindNode,
@@ -61,6 +64,7 @@ if TYPE_CHECKING:
         ValidateNode,
     )
     from pyxsd.pipeline.resources import PipelineResource, ResourceBag, ResourceBagLimits
+    from pyxsd.pipeline.selectors import XPathSelector
     from pyxsd.pipeline.values import (
         DocumentProvenance,
         FormatRef,
@@ -84,6 +88,7 @@ def __getattr__(name: str) -> Any:
         "ResourceFormatError",
         "ResourceLimitError",
         "ResourceUriError",
+        "SelectionError",
     ):
         from pyxsd.pipeline import errors
 
@@ -109,4 +114,8 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import plans
 
         return getattr(plans, name)
+    if name == "XPathSelector":
+        from pyxsd.pipeline import selectors
+
+        return selectors.XPathSelector
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

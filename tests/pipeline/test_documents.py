@@ -403,14 +403,15 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 resources = {"PipelineResource", "ResourceBag", "ResourceBagLimits"}
                 errors = {
                     "PlanDefinitionError", "ResourceUriError", "ResourceLimitError",
-                    "ResourceFormatError",
+                    "ResourceFormatError", "SelectionError",
                 }
                 plans = {
                     "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
                     "GroupNode", "ImportNode", "PlanBuilder", "ProcessingPlan",
                     "SelectNode", "SinkNode", "TransformNode", "ValidateNode",
                 }
-                exports = values | documents | resources | errors | plans
+                selectors = {"XPathSelector"}
+                exports = values | documents | resources | errors | plans | selectors
                 assert set(pipeline.__all__) == exports
                 assert len(pipeline.__all__) == len(exports)
                 for name in values:
@@ -438,6 +439,9 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert "pyxsd.pipeline.plans" not in sys.modules
                 for name in plans:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.plans"
+                assert "pyxsd.pipeline.selectors" not in sys.modules
+                for name in selectors:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.selectors"
                 """
             ),
         ],
