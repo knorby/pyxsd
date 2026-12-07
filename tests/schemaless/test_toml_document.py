@@ -27,6 +27,8 @@ from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap
 from pyxsd.xdm.nodes import XdmNode
 
 _PLUS = timezone(timedelta(hours=5, minutes=30))
+_WIDE = timezone(timedelta(hours=23, minutes=59))
+XSD_NS = "http://www.w3.org/2001/XMLSchema"
 
 
 def _same_toml(left, right):
@@ -227,7 +229,46 @@ def test_pointer_failures_carry_toml_diagnostic_codes(pointer, code, message):
         # The shared RFC 6901 mechanics raise TypeError for a pointer that is
         # not a string and ValueError otherwise; both keep catching it.
         assert isinstance(error, (TypeError, ValueError))
-        assert str(error) == str(error.__cause__)
+        # Public TOML text names TOML; the shared JSON wording stays the cause.
+        assert "TOML pointer" in str(error)
+        assert "JSON Pointer" not in str(error)
+        assert "JSON Pointer" in str(error.__cause__)
+
+
+@pytest.mark.parametrize(
+    ("pointer", "message"),
+    [
+        (7, "a TOML pointer must be a string"),
+        ("missing", "the TOML pointer 'missing' must be empty or start with '/'"),
+        ("/a~2", "the TOML pointer '/a~2' contains an invalid escape"),
+        ("/a~/b", "the TOML pointer '/a~/b' contains an invalid escape"),
+    ],
+)
+def test_invalid_pointer_wording_names_toml(pointer, message):
+    doc = from_toml("a = 1\n")
+    with pytest.raises(_TomlPointerError) as caught:
+        doc.value_at(pointer)
+    error = caught.value
+    assert str(error) == message
+    assert error.code == "invalid-toml-pointer"
+    assert str(error.__cause__).replace("JSON Pointer", "TOML pointer") == message
+
+
+@pytest.mark.parametrize(
+    ("pointer", "message"),
+    [
+        ("/missing", "the TOML pointer '/missing' does not address a present member"),
+        ("/a/x", "the TOML pointer '/a/x' traverses a scalar value"),
+    ],
+)
+def test_unknown_pointer_wording_names_toml(pointer, message):
+    doc = from_toml("a = 1\n")
+    with pytest.raises(_TomlPointerError) as caught:
+        doc.value_at(pointer)
+    error = caught.value
+    assert str(error) == message
+    assert error.code == "unknown-toml-pointer"
+    assert str(error.__cause__).replace("JSON Pointer", "TOML pointer") == message
 
 
 def test_value_at_returns_independent_containers():
@@ -358,6 +399,27 @@ def test_to_toml_is_deterministic_and_round_trips_semantically():
     assert _same_toml(again.to_data(), table)
     assert again.to_toml() == text
     assert _same_toml(tomllib.loads(text), table)
+
+
+def test_a_wide_offset_keeps_native_and_toml_values_and_normalizes_only_xdm():
+    doc = from_toml("at = 1979-05-27T07:32:00+23:59\n")
+    value = datetime(1979, 5, 27, 7, 32, tzinfo=_WIDE)
+    offset = timedelta(hours=23, minutes=59)
+
+    # Native storage and the writer keep the original offset.
+    data = doc.to_data()
+    assert data["at"] == value
+    assert data["at"].utcoffset() == offset
+    assert doc.value_at("/at") == value
+    assert doc.value_at("/at").utcoffset() == offset
+    assert doc.to_toml() == "at = 1979-05-27T07:32:00+23:59\n"
+
+    # The XDM view is the same instant, normalized because XSD stops at ±14:00.
+    [item] = doc.to_xdm()[0].get(XdmAtomic.string("at"))
+    assert item.type_name == f"{{{XSD_NS}}}dateTime"
+    assert str(item.value) == "1979-05-26T07:33:00Z"
+    assert item.value.to_datetime() == value
+    assert item.value.to_datetime().utcoffset() == timedelta(0)
 
 
 def test_an_empty_root_table_is_a_full_document():

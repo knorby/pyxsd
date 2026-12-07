@@ -37,8 +37,8 @@ class _TomlPointerError(TypeError, ValueError):
     ``code`` is the TOML diagnostic code: ``invalid-toml-pointer`` for a pointer
     that is not a string or is not RFC 6901 syntax, and ``unknown-toml-pointer``
     for one that addresses no present table member or array member, including a
-    non-canonical or out-of-range index and a step through a scalar. The
-    message is the shared pointer mechanics' own.
+    non-canonical or out-of-range index and a step through a scalar. The message
+    names TOML; the shared pointer mechanics' own text stays on the cause.
 
     The class derives from both ``TypeError`` and ``ValueError`` because those
     mechanics raise ``TypeError`` for a pointer that is not a string and
@@ -182,12 +182,24 @@ class TomlDocument:
         try:
             selected: NativeTomlValue = resolve_pointer(self._value, pointer)
         except TypeError as exc:
-            raise _TomlPointerError(str(exc), code="invalid-toml-pointer") from exc
+            raise _TomlPointerError(
+                _toml_pointer_message(exc), code="invalid-toml-pointer"
+            ) from exc
         except ValueError as exc:
             reason = pointer_syntax(pointer)
             code = "invalid-toml-pointer" if reason else "unknown-toml-pointer"
-            raise _TomlPointerError(str(exc), code=code) from exc
+            raise _TomlPointerError(_toml_pointer_message(exc), code=code) from exc
         return selected
+
+
+def _toml_pointer_message(error: Exception) -> str:
+    """Re-word one shared pointer failure as a TOML diagnostic.
+
+    The shared RFC 6901 mechanics keep their JSON wording so JSON diagnostics
+    stay stable. A TOML document's public message names TOML instead, and the
+    original text stays reachable as the exception's cause.
+    """
+    return str(error).replace("JSON Pointer", "TOML pointer")
 
 
 def _copy_member(value: dict[str, NativeTomlValue] | list[NativeTomlValue]) -> NativeTomlValue:
