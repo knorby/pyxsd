@@ -1,7 +1,10 @@
+import hashlib
+import json
 import os
 import subprocess
 import sys
 from dataclasses import FrozenInstanceError
+from enum import Enum
 from textwrap import dedent
 
 import pytest
@@ -33,6 +36,126 @@ class ConfiguredAdapter(Adapter):
     def __init__(self, adapter_id, config_digest):
         super().__init__(adapter_id)
         self.config_digest = config_digest
+
+
+# A str mixin keeps Enum's display spelling, unlike StrEnum.
+Name = Enum(
+    "Name",
+    {
+        "INPUT": "input",
+        "CHECK": "check",
+        "RENDER": "render",
+        "AUTHORED": "authored",
+        "SINK": "sink",
+        "DESTINATION": "destination",
+        "GROUP": "group",
+        "FALLBACK": "fallback",
+        "CODE": "code",
+        "CAPABILITY": "capability",
+        "MISSING": "missing",
+        "AUTO": "auto",
+    },
+    type=str,
+)
+
+
+@pytest.mark.parametrize("explicit_action", [False, True])
+def test_string_enum_builder_names_preserve_gate_ids_and_identity(explicit_action):
+    adapter = Adapter()
+
+    def build(name):
+        return (
+            PlanBuilder()
+            .gate(name("authored"), action=name("check"), transform=name("render"))
+            .transform(
+                name("render"),
+                source=name("input"),
+                using=adapter,
+                require_valid=name("check") if explicit_action else True,
+            )
+            .validate(name("check"), source=name("input"), using=adapter)
+            .sink(
+                name("sink"), source=name("render"), using=adapter, destination=name("destination")
+            )
+            .build(name("sink"))
+        )
+
+    plan = build(Name)
+    assert plan.nodes["render"].gates == ("render.gate.check", "authored")
+    assert plan.nodes["render.gate.check"].action == "check"
+    assert plan.nodes["sink"].destination == "destination"
+    assert type(plan.nodes["sink"].destination) is str
+    assert type(plan.nodes["authored"].action) is str
+    assert type(plan.terminal) is str
+    assert all(type(key) is str and type(node.id) is str for key, node in plan.nodes.items())
+    assert plan.identity == build(str).identity
+
+
+def test_direct_plan_normalizes_string_enum_keys_and_node_names():
+    adapter = Adapter()
+    node = ValidateNode(Name.CHECK, Name.INPUT, adapter)
+    plan = ProcessingPlan({Name.CHECK: node}, Name.CHECK)
+
+    assert plan.nodes["check"] is node
+    assert all(type(name) is str for name in (node.id, node.source, plan.terminal, *plan.nodes))
+    assert plan.identity == ProcessingPlan({"check": node}, "check").identity
+
+
+def test_node_name_sequences_store_plain_strings():
+    transform = TransformNode(Name.RENDER, Name.INPUT, Adapter(), (Name.AUTHORED,))
+    group = GroupNode(Name.GROUP, GroupMode.ALL, [Name.CHECK])
+    fallback = CapabilityFallbackNode(Name.FALLBACK, [Name.GROUP], [Name.CODE], [Name.CAPABILITY])
+    assert (transform.gates, group.children, fallback.alternatives) == (
+        ("authored",),
+        ("check",),
+        ("group",),
+    )
+    assert (fallback.codes, fallback.capabilities) == (("code",), ("capability",))
+    assert all(
+        type(name) is str
+        for name in (
+            *transform.gates,
+            *group.children,
+            *fallback.alternatives,
+            *fallback.codes,
+            *fallback.capabilities,
+        )
+    )
+
+
+def test_string_enum_names_are_reported_by_value():
+    def error(name):
+        builder = PlanBuilder().validate(name("check"), source=name("missing"), using=Adapter())
+        with pytest.raises(PlanDefinitionError) as exc:
+            builder.build(name("check"))
+        return str(exc.value)
+
+    assert error(Name) == error(str) == "'check': source references unknown node 'missing'"
+    with pytest.raises(PlanDefinitionError, match=r"'render': require_valid must be"):
+        PlanBuilder().transform(
+            Name.RENDER, using=Adapter(), source=Name.INPUT, require_valid=Name.AUTO
+        )
+
+
+def test_component_identity_uses_underlying_string_values():
+    class DisplayName(str):
+        def __str__(self):
+            return f"<{str.__str__(self)}>"
+
+        def __bool__(self):
+            return False
+
+    def build(name):
+        selector = ConfiguredAdapter(name("selector"), name("selector configuration"))
+        adapter = ConfiguredAdapter(name("adapter"), name("adapter configuration"))
+        return (
+            PlanBuilder()
+            .select("pick", source="input", selector=selector)
+            .validate("check", source="pick", using=adapter)
+            .build("check")
+        )
+
+    assert build(DisplayName).identity == build(str).identity
 
 
 def test_builder_freezes_node_table_and_resolves_auto_gate():
@@ -252,10 +375,12 @@ def test_plan_rejects_external_reference_into_first_valid_group():
         .validate("a", using=adapter, source="input")
         .validate("b", using=adapter, source="input")
         .first_valid("choice", children=["a", "b"])
-        .bind("leak", using=adapter, source="b")
+        .validate("leak", using=adapter, source="b")
+        .transform("render", using=adapter, source="input", require_valid="leak")
+        .gate("choice-gate", action="choice", transform="render")
     )
     with pytest.raises(PlanDefinitionError, match=r"leak.*b.*outside its group.*choice"):
-        builder.build("leak")
+        builder.build("render")
 
 
 def test_fallback_owns_each_alternative():
@@ -757,11 +882,39 @@ def test_identity_ignores_order_of_gates_codes_and_capabilities():
     assert first.identity == second.identity
 
 
-def test_identity_includes_terminal():
-    adapter = Adapter()
-    builder = PlanBuilder().validate("a", source="input", using=adapter)
-    first = builder.build("a")
-    second = builder.bind("bind", source="a", using=adapter).build("bind")
-    assert first.terminal == "a"
-    assert second.terminal == "bind"
-    assert first.identity != second.identity
+def test_identity_distinguishes_astral_ids_from_surrogate_pairs():
+    def identity(node_id):
+        return (
+            PlanBuilder().validate(node_id, source="input", using=Adapter()).build(node_id).identity
+        )
+
+    assert identity("\U0001f600") != identity("\ud83d\ude00")
+
+
+def test_identity_includes_terminal_in_documented_canonical_payload():
+    plan = (
+        PlanBuilder()
+        .validate("z", source="input", using=ConfiguredAdapter("configured", "\U0001f600"))
+        .validate("a", source="input", using=Adapter("basic"))
+        .first_valid("result", children=["z", "a"])
+        .build("result")
+    )
+    without_terminal = {
+        "nodes": [
+            {"kind": "validate", "id": "a", "source": "input", "adapter": ["basic", None]},
+            {"kind": "group", "id": "result", "mode": "first_valid", "children": ["z", "a"]},
+            {
+                "kind": "validate",
+                "id": "z",
+                "source": "input",
+                "adapter": ["configured", "\U0001f600"],
+            },
+        ],
+    }
+
+    def digest(payload):
+        text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+    assert plan.identity == digest({**without_terminal, "terminal": "result"})
+    assert plan.identity != digest(without_terminal)

@@ -33,9 +33,20 @@ _INPUT = "input"
 _MISSING = object()
 
 
-def _check_name(value: object, field: str) -> None:
-    if not isinstance(value, str) or not value:
-        raise TypeError(f"{field} must be a non-empty string")
+def _name(value: object, field: str, error: type[Exception] = TypeError) -> str:
+    if isinstance(value, str):
+        # Read the base string rather than a subclass's display spelling.
+        name = str.__str__(value)
+        if name:
+            return name
+    raise error(f"{field} must be a non-empty string")
+
+
+def _node_id(value: str) -> str:
+    node_id = _name(value, "id")
+    if node_id == _INPUT:
+        raise PlanDefinitionError("'input' is reserved for the original document")
+    return node_id
 
 
 def _copy_names(
@@ -43,9 +54,7 @@ def _copy_names(
 ) -> tuple[str, ...]:
     if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
         raise TypeError(f"{node_id!r}: {field} must be a sequence of non-empty strings")
-    names = tuple(values)
-    for name in names:
-        _check_name(name, f"{node_id!r}: {field} entry")
+    names = tuple(_name(name, f"{node_id!r}: {field} entry") for name in values)
     if not allow_empty and not names:
         raise PlanDefinitionError(f"{node_id!r}: {field} cannot be empty")
     return names
@@ -65,9 +74,7 @@ class _Node:
     kind: ClassVar[str]
 
     def __post_init__(self) -> None:
-        _check_name(self.id, "id")
-        if self.id == _INPUT:
-            raise PlanDefinitionError("'input' is reserved for the original document")
+        object.__setattr__(self, "id", _node_id(self.id))
 
 
 def _upstream(source: str) -> tuple[str, ...]:
@@ -80,7 +87,7 @@ class _SourceNode(_Node):
 
     def __post_init__(self) -> None:
         _Node.__post_init__(self)
-        _check_name(self.source, f"{self.id!r}: source")
+        object.__setattr__(self, "source", _name(self.source, f"{self.id!r}: source"))
 
     @property
     def dependencies(self) -> tuple[str, ...]:
@@ -150,7 +157,7 @@ class GateNode(_Node):
 
     def __post_init__(self) -> None:
         _Node.__post_init__(self)
-        _check_name(self.action, f"{self.id!r}: action")
+        object.__setattr__(self, "action", _name(self.action, f"{self.id!r}: action"))
 
     @property
     def dependencies(self) -> tuple[str, ...]:
@@ -158,7 +165,7 @@ class GateNode(_Node):
         return _upstream(self.action)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class GroupNode(_Node):
     """Combine validity from an ordered, non-empty sequence of owned children."""
 
@@ -166,11 +173,13 @@ class GroupNode(_Node):
     children: tuple[str, ...]
     kind: ClassVar[str] = "group"
 
-    def __post_init__(self) -> None:
-        _Node.__post_init__(self)
-        if not isinstance(self.mode, GroupMode):
-            raise TypeError(f"{self.id!r}: mode must be a GroupMode")
-        object.__setattr__(self, "children", _copy_names(self.id, "children", self.children))
+    def __init__(self, id: str, mode: GroupMode, children: Sequence[str]) -> None:
+        node_id = _node_id(id)
+        if not isinstance(mode, GroupMode):
+            raise TypeError(f"{node_id!r}: mode must be a GroupMode")
+        object.__setattr__(self, "id", node_id)
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "children", _copy_names(node_id, "children", children))
 
     @property
     def dependencies(self) -> tuple[str, ...]:
@@ -178,7 +187,7 @@ class GroupNode(_Node):
         return self.children
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class CapabilityFallbackNode(_Node):
     """Try ordered alternatives for the declared error codes and capabilities."""
 
@@ -187,10 +196,21 @@ class CapabilityFallbackNode(_Node):
     capabilities: tuple[str, ...]
     kind: ClassVar[str] = "capability_fallback"
 
-    def __post_init__(self) -> None:
-        _Node.__post_init__(self)
-        for name in ("alternatives", "codes", "capabilities"):
-            object.__setattr__(self, name, _copy_names(self.id, name, getattr(self, name)))
+    def __init__(
+        self,
+        id: str,
+        alternatives: Sequence[str],
+        codes: Sequence[str],
+        capabilities: Sequence[str],
+    ) -> None:
+        node_id = _node_id(id)
+        object.__setattr__(self, "id", node_id)
+        for name, values in (
+            ("alternatives", alternatives),
+            ("codes", codes),
+            ("capabilities", capabilities),
+        ):
+            object.__setattr__(self, name, _copy_names(node_id, name, values))
 
     @property
     def dependencies(self) -> tuple[str, ...]:
@@ -207,8 +227,11 @@ class SinkNode(_AdapterNode):
 
     def __post_init__(self) -> None:
         _SourceNode.__post_init__(self)
-        if not isinstance(self.destination, str) or not self.destination:
-            raise PlanDefinitionError(f"{self.id!r}: destination must be a non-empty string")
+        object.__setattr__(
+            self,
+            "destination",
+            _name(self.destination, f"{self.id!r}: destination", PlanDefinitionError),
+        )
 
 
 PlanNode: TypeAlias = (
@@ -237,25 +260,26 @@ _PORTS: dict[type[_Node], dict[str, tuple[type, ...]]] = {
 }
 
 
-def _check_node_table(nodes: Mapping[str, PlanNode]) -> None:
+def _normalize_node_table(nodes: Mapping[str, PlanNode]) -> dict[str, PlanNode]:
     seen: set[str] = set()
-    for key, node in nodes.items():
+    entries = []
+    for raw_key, node in nodes.items():
+        key = _name(raw_key, "node table key")
         if type(node) not in _PORTS:
             raise TypeError(f"{key!r}: expected a processing plan node")
         if node.id in seen:
             raise PlanDefinitionError(f"{node.id!r}: duplicate node ID")
         seen.add(node.id)
-    for key, node in nodes.items():
-        _check_name(key, "node table key")
+        entries.append((key, node))
+    for key, node in entries:
         if key != node.id:
             raise PlanDefinitionError(f"node table key {key!r} does not match node ID {node.id!r}")
+    return dict(entries)
 
 
 def _check_ports(
     nodes: Mapping[str, PlanNode], terminal: str, gate_targets: Mapping[str, str]
 ) -> None:
-    if not isinstance(terminal, str):
-        raise TypeError("terminal must be a string")
     if terminal not in nodes:
         raise PlanDefinitionError(f"terminal {terminal!r}: unknown node ID")
 
@@ -336,17 +360,24 @@ def _check_cycles_and_reachability(nodes: Mapping[str, PlanNode], terminal: str)
 
 
 def _component_identity(node: PlanNode, component: object) -> tuple[str, str | None]:
-    adapter_id = getattr(component, "adapter_id", None)
-    if not isinstance(adapter_id, str) or not adapter_id:
-        raise PlanDefinitionError(f"{node.id!r}: adapter_id must be a non-empty string")
+    adapter_id = _name(
+        getattr(component, "adapter_id", None), f"{node.id!r}: adapter_id", PlanDefinitionError
+    )
     config_digest = getattr(component, "config_digest", _MISSING)
     if config_digest is _MISSING:
         return adapter_id, None
     if not isinstance(config_digest, str):
         raise PlanDefinitionError(f"{node.id!r}: config_digest must be a string when present")
-    return adapter_id, config_digest
+    return adapter_id, str.__str__(config_digest)
 
 
+# The digest payload is a JSON object with "nodes" and "terminal". Nodes are
+# sorted by ID. Each record contains its kind and dataclass fields, with an
+# adapter or selector represented by [adapter_id, config_digest] (null for an
+# absent digest). Sort object keys, codes, capabilities and gates; preserve
+# child and alternative order. Use compact, non-ASCII-escaping JSON encoded
+# as UTF-8 with surrogatepass, so astral code points and surrogate spellings
+# remain distinct in the bytes fed to SHA-256.
 def _plan_identity(nodes: Mapping[str, PlanNode], terminal: str) -> str:
     records = []
     for _, node in sorted(nodes.items()):
@@ -361,9 +392,12 @@ def _plan_identity(nodes: Mapping[str, PlanNode], terminal: str) -> str:
             record[name] = value
         records.append(record)
     payload = json.dumps(
-        {"nodes": records, "terminal": terminal}, sort_keys=True, separators=(",", ":")
+        {"nodes": records, "terminal": terminal},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
     )
-    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+    return hashlib.sha256(payload.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -382,7 +416,7 @@ class ProcessingPlan:
     identity: str = field(init=False)
 
     def __init__(self, nodes: Mapping[str, PlanNode], terminal: str) -> None:
-        self._freeze(dict(nodes), terminal, {})
+        self._freeze(_normalize_node_table(nodes), terminal, {})
 
     @classmethod
     def _with_authored_gates(
@@ -395,7 +429,9 @@ class ProcessingPlan:
     def _freeze(
         self, nodes: dict[str, PlanNode], terminal: str, gate_targets: Mapping[str, str]
     ) -> None:
-        _check_node_table(nodes)
+        if not isinstance(terminal, str):
+            raise TypeError("terminal must be a string")
+        terminal = str.__str__(terminal)
         _check_ports(nodes, terminal, gate_targets)
         for gate, target in gate_targets.items():
             transform = cast(TransformNode, nodes[target])
@@ -489,36 +525,38 @@ class PlanBuilder:
         validation or group. Derived gates precede any explicitly authored
         gates, which are preserved in declaration order.
         """
-        if require_valid is None or (isinstance(require_valid, str) and require_valid == "auto"):
-            raise PlanDefinitionError(f"{id!r}: require_valid must be True, False, or a node ID")
+        node = TransformNode(id, source, using)
         if isinstance(require_valid, str):
-            _check_name(require_valid, f"{id!r}: require_valid")
-        elif not isinstance(require_valid, bool):
-            raise TypeError(f"{id!r}: require_valid must be a bool or str")
-        self._add(TransformNode(id, source, using))
-        self._require_valid[id] = require_valid
+            require_valid = _name(require_valid, f"{node.id!r}: require_valid")
+        elif not isinstance(require_valid, bool) and require_valid is not None:
+            raise TypeError(f"{node.id!r}: require_valid must be a bool or str")
+        if require_valid is None or require_valid == "auto":
+            raise PlanDefinitionError(
+                f"{node.id!r}: require_valid must be True, False, or a node ID"
+            )
+        self._add(node)
+        self._require_valid[node.id] = require_valid
         return self
 
     def gate(self, id: str, *, action: str, transform: str) -> PlanBuilder:
         """Append an explicit validation gate to a transform."""
-        _check_name(transform, f"{id!r}: transform")
-        self._add(GateNode(id, action))
-        self._gate_targets[id] = transform
+        node = GateNode(id, action)
+        target = _name(transform, f"{node.id!r}: transform")
+        self._add(node)
+        self._gate_targets[node.id] = target
         return self
 
     def all(self, id: str, *, children: Sequence[str]) -> PlanBuilder:
         """Group validations or groups, requiring all children to be valid."""
-        return self._add(GroupNode(id, GroupMode.ALL, _copy_names(id, "children", children)))
+        return self._add(GroupNode(id, GroupMode.ALL, children))
 
     def any(self, id: str, *, children: Sequence[str]) -> PlanBuilder:
         """Group validations or groups, requiring any child to be valid."""
-        return self._add(GroupNode(id, GroupMode.ANY, _copy_names(id, "children", children)))
+        return self._add(GroupNode(id, GroupMode.ANY, children))
 
     def first_valid(self, id: str, *, children: Sequence[str]) -> PlanBuilder:
         """Group validations or groups in the order to try them."""
-        return self._add(
-            GroupNode(id, GroupMode.FIRST_VALID, _copy_names(id, "children", children))
-        )
+        return self._add(GroupNode(id, GroupMode.FIRST_VALID, children))
 
     def capability_fallback(
         self,
@@ -529,14 +567,7 @@ class PlanBuilder:
         capabilities: Sequence[str],
     ) -> PlanBuilder:
         """Try alternatives in order for the declared codes and capabilities."""
-        return self._add(
-            CapabilityFallbackNode(
-                id,
-                _copy_names(id, "alternatives", alternatives),
-                _copy_names(id, "codes", codes),
-                _copy_names(id, "capabilities", capabilities),
-            )
-        )
+        return self._add(CapabilityFallbackNode(id, alternatives, codes, capabilities))
 
     def sink(self, id: str, *, source: str, using: object, destination: str) -> PlanBuilder:
         """Deliver the source to the caller's destination key with the given adapter."""
