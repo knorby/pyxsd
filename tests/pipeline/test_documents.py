@@ -1,0 +1,299 @@
+"""Contracts for snapshots, validated views, occurrences, and pipeline imports."""
+
+import subprocess
+import sys
+from dataclasses import FrozenInstanceError, dataclass
+from textwrap import dedent
+
+import pytest
+
+from pyxsd.locations import PathStep
+from pyxsd.pipeline import (
+    DocumentProvenance,
+    FormatRef,
+    Occurrence,
+    OccurrenceSet,
+    PipelineDocument,
+    SectionProvenance,
+    SourceRef,
+    ValidatedXdmView,
+)
+from pyxsd.xdm import XdmArray, as_xdm
+
+
+def test_transform_provenance_preserves_original_source(xml_document):
+    source = DocumentProvenance(SourceRef("invoice.xml", sha256="a" * 64))
+    resources = object()
+    original = PipelineDocument(
+        (xml_document,), FormatRef("application/xml"), provenance=source, resources=resources
+    )
+    root = xml_document.root_element
+    assert root is not None
+    annotation = root.annotations
+    changed = original.replace_xdm((xml_document.root_element,), action_id="select")
+    assert original.xdm == (xml_document,)
+    assert changed.xdm == (xml_document.root_element,)
+    assert changed.tree is root
+    assert root.annotations is annotation
+    assert changed.provenance.parents == (source,)
+    assert changed.provenance.action_id == "select"
+    assert changed.provenance.source is original.provenance.source
+    assert changed.resources is original.resources is resources
+    assert changed.format is original.format
+    assert original.provenance is source
+    assert source.parents == ()
+    assert source.action_id is None
+    assert changed is not original
+
+
+def test_replace_xdm_can_change_format(xml_document, memory_provenance):
+    original = PipelineDocument(
+        (xml_document,), FormatRef("application/xml"), provenance=memory_provenance()
+    )
+    format = FormatRef("application/json")
+    replacement = as_xdm({"value": 1})
+    changed = original.replace_xdm(replacement, action_id="map", format=format)
+
+    assert original.format.media_type == "application/xml"
+    assert changed.format is format
+    assert changed.xdm[0] is replacement[0]
+    assert changed.resources is original.resources is None
+
+
+@pytest.mark.parametrize(("action_id", "error"), [("", ValueError), (None, TypeError)])
+def test_replace_xdm_requires_nonempty_string_action_id(memory_provenance, action_id, error):
+    original = PipelineDocument((), FormatRef("application/xml"), provenance=memory_provenance())
+    with pytest.raises(error, match="action_id"):
+        original.replace_xdm((), action_id=action_id)
+
+
+def test_tree_rejects_non_tree_and_multi_item_values(memory_provenance):
+    document = PipelineDocument((), FormatRef("application/json"), provenance=memory_provenance())
+    with pytest.raises(TypeError, match="exactly one XDM document or node"):
+        _ = document.tree
+
+
+@pytest.mark.parametrize(
+    "xdm",
+    [as_xdm({}), (XdmArray(()),), as_xdm(1), as_xdm([1, 2])],
+    ids=["map", "array", "atomic", "multi-item"],
+)
+def test_tree_rejects_incompatible_nonempty_sequences(memory_provenance, xdm):
+    document = PipelineDocument(xdm, FormatRef("application/json"), provenance=memory_provenance())
+    with pytest.raises(TypeError, match=r"^exactly one XDM document or node$"):
+        _ = document.tree
+
+
+def test_document_copies_sequence_but_preserves_document_and_node_identity(
+    xml_document, memory_provenance
+):
+    nodes = [xml_document]
+    source = memory_provenance()
+    format = FormatRef("application/xml")
+    snapshot = PipelineDocument(nodes, format, provenance=source)
+    nodes.append(xml_document.root_element)
+
+    assert snapshot.xdm == (xml_document,)
+    assert snapshot.tree is xml_document
+    assert PipelineDocument(iter(nodes[1:]), format, provenance=source).tree is nodes[1]
+    with pytest.raises(TypeError, match=r"^exactly one XDM document or node$"):
+        _ = PipelineDocument(nodes, format, provenance=source).tree
+    assert not hasattr(snapshot, "__dict__")
+    with pytest.raises(FrozenInstanceError):
+        snapshot.format = FormatRef("application/json")
+
+
+@pytest.mark.parametrize("bad_item", [{}, [], "", 7, object()])
+def test_document_rejects_unconverted_members_eagerly(xml_document, memory_provenance, bad_item):
+    with pytest.raises(TypeError, match="position 1"):
+        PipelineDocument(
+            iter((xml_document, bad_item)),
+            FormatRef("application/xml"),
+            provenance=memory_provenance(),
+        )
+
+
+def test_document_rejects_noniterable_xdm_input(memory_provenance):
+    with pytest.raises(TypeError, match="position 0"):
+        PipelineDocument(42, FormatRef("application/xml"), provenance=memory_provenance())
+
+
+def test_validated_view_is_a_separate_snapshot(xml_document, memory_provenance):
+    source = memory_provenance()
+    snapshot = PipelineDocument((xml_document,), FormatRef("application/xml"), provenance=source)
+    root = xml_document.root_element
+    assert root is not None
+    section = SectionProvenance("items", "validate", source, root.node_id)
+    sections = [section]
+    pool = object()
+    view = ValidatedXdmView("validate", root, source, pool, sections)
+    sections.clear()
+
+    assert view.action_id == "validate"
+    assert view.xdm is root
+    assert view.source is snapshot.provenance is source
+    assert view.schema_pool is pool
+    assert view.sections == (section,)
+    assert snapshot.tree is xml_document
+    assert not hasattr(view, "__dict__")
+    with pytest.raises(FrozenInstanceError):
+        view.xdm = xml_document
+
+    document_view = ValidatedXdmView("validate", xml_document, source)
+    assert document_view.xdm is xml_document
+    assert document_view.schema_pool is None
+    assert document_view.sections == ()
+
+
+def test_validated_view_rejects_xdm_sequences_and_non_node_items(xml_document, memory_provenance):
+    for xdm in ((xml_document,), (), as_xdm(1)[0]):
+        with pytest.raises(TypeError, match="exactly one XDM document or node"):
+            ValidatedXdmView("validate", xdm, memory_provenance())
+
+
+def test_validated_view_rejects_non_section_members(xml_document, memory_provenance):
+    with pytest.raises(TypeError, match="sections"):
+        ValidatedXdmView("validate", xml_document, memory_provenance(), sections=["items"])
+
+
+def test_occurrence_retains_exact_selection_and_copies_its_path(xml_document, memory_provenance):
+    source = memory_provenance()
+    root = xml_document.root_element
+    assert root is not None
+    second = root.children[1]
+    path = [PathStep("root", 1), PathStep("item", 2)]
+    occurrence = Occurrence(second, "select", source, 0, second.node_id, path)
+    path.clear()
+
+    assert occurrence.item is second
+    assert occurrence.origin is source
+    assert occurrence.action_id == "select"
+    assert occurrence.ordinal == 0
+    assert occurrence.node_id == second.node_id
+    assert occurrence.path == (PathStep("root", 1), PathStep("item", 2))
+    assert not hasattr(occurrence, "__dict__")
+    with pytest.raises(FrozenInstanceError):
+        occurrence.ordinal = 1
+
+
+def test_occurrence_supports_a_frozen_slotted_subclass(memory_provenance):
+    @dataclass(frozen=True, slots=True)
+    class NamedOccurrence(Occurrence):
+        name: str
+
+    (atomic,) = as_xdm("value")
+    occurrence = NamedOccurrence(atomic, "select", memory_provenance(), 0, None, None, "label")
+    assert occurrence.item is atomic
+    assert occurrence.node_id is None
+    assert occurrence.path is None
+    assert occurrence.name == "label"
+    assert not hasattr(occurrence, "__dict__")
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("item", "text", TypeError),
+        ("action_id", None, TypeError),
+        ("origin", SourceRef("memory"), TypeError),
+        ("ordinal", "0", TypeError),
+        ("ordinal", True, TypeError),
+        ("ordinal", -1, ValueError),
+        ("node_id", "1", TypeError),
+        ("node_id", True, TypeError),
+        ("path", "/root/item[1]", TypeError),
+        ("path", "", TypeError),
+        ("path", 7, TypeError),
+        ("path", (PathStep("root", 1), "item"), TypeError),
+    ],
+)
+def test_occurrence_rejects_invalid_fields(xml_document, memory_provenance, field, value, error):
+    fields = {
+        "item": xml_document,
+        "action_id": "select",
+        "origin": memory_provenance(),
+        "ordinal": 0,
+        "node_id": xml_document.node_id,
+        "path": None,
+    }
+    with pytest.raises(error, match=field):
+        Occurrence(**(fields | {field: value}))
+
+
+def test_occurrence_rejects_a_node_id_for_an_atomic_item(memory_provenance):
+    with pytest.raises(TypeError, match="node_id"):
+        Occurrence(as_xdm(42)[0], "select", memory_provenance(), 0, 1, None)
+
+
+def test_occurrence_set_is_an_immutable_ordered_sequence(memory_provenance):
+    source = memory_provenance()
+    first = Occurrence(as_xdm("first")[0], "select", source, 0, None, None)
+    second = Occurrence(as_xdm("second")[0], "select", source, 1, None, None)
+    members = [first, second]
+    selected = OccurrenceSet(members)
+    members.clear()
+
+    assert selected
+    assert len(selected) == 2
+    assert selected[0] is first
+    assert selected[-1] is second
+    assert selected[1:] == (second,)
+    assert tuple(selected) == (first, second)
+    assert selected == OccurrenceSet(iter((first, second)))
+    assert selected != OccurrenceSet((first,))
+    assert not OccurrenceSet(())
+    assert not hasattr(selected, "__dict__")
+    with pytest.raises(TypeError):
+        selected[0] = second
+    with pytest.raises(IndexError):
+        _ = selected[2]
+
+
+def test_occurrence_set_rejects_wrong_types_and_ordinals(memory_provenance):
+    source = memory_provenance()
+    (item,) = as_xdm("value")
+    first = Occurrence(item, "select", source, 0, None, None)
+    with pytest.raises(TypeError, match="position 1"):
+        OccurrenceSet((first, item))
+    with pytest.raises(ValueError, match="ordinal"):
+        OccurrenceSet((first, first))
+
+
+def test_pipeline_import_only_loads_the_package_until_access():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent(
+                """
+                import sys
+                import pyxsd
+
+                baseline = set(sys.modules)
+                import pyxsd.pipeline as pipeline
+
+                assert set(sys.modules) - baseline == {"pyxsd.pipeline"}
+                values = {"FormatRef", "SourceRef", "DocumentProvenance", "SectionProvenance",
+                          "Validity"}
+                documents = {"PipelineDocument", "ValidatedXdmView", "Occurrence", "OccurrenceSet"}
+                assert set(pipeline.__all__) == values | documents
+                assert len(pipeline.__all__) == len(values | documents)
+                for name in values:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.values"
+                assert "pyxsd.pipeline.documents" not in sys.modules
+                for name in documents:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.documents"
+                """
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_pipeline_unknown_attribute_raises_attribute_error():
+    import pyxsd.pipeline
+
+    with pytest.raises(AttributeError, match="missing"):
+        _ = pyxsd.pipeline.missing

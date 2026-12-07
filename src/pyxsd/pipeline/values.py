@@ -1,0 +1,172 @@
+"""Format and provenance values shared by pipeline actions."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum, auto
+from types import MappingProxyType
+
+__all__ = ["DocumentProvenance", "FormatRef", "SectionProvenance", "SourceRef", "Validity"]
+
+_EMPTY_DETAILS: Mapping[str, str] = MappingProxyType({})
+
+
+def _nonempty_string(value: str, field_name: str) -> None:
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string")
+    if not value:
+        raise ValueError(f"{field_name} must not be empty")
+
+
+def _require_integer(value: int, field_name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be an integer")
+
+
+@dataclass(frozen=True, slots=True)
+class FormatRef:
+    """The runtime format of a pipeline document.
+
+    The media type is required, stripped, and lowercased. Optional format
+    qualifiers preserve their spelling. Non-string text raises :exc:`TypeError`;
+    blank text raises :exc:`ValueError`.
+    """
+
+    media_type: str
+    profile: str | None = None
+    version: str | None = None
+    packaging: str | None = "single"
+    catalog_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.media_type, str):
+            raise TypeError("media_type must be a string")
+        media_type = self.media_type.strip().lower()
+        if not media_type:
+            raise ValueError("media_type must not be blank")
+        object.__setattr__(self, "media_type", media_type)
+
+        for name in ("profile", "version", "packaging", "catalog_id"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise TypeError(f"{name} must be a string or None")
+            if not value.strip():
+                raise ValueError(f"{name} must not be blank")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRef:
+    """The identity, optional base URI, and optional digest of a source.
+
+    A non-string source ID raises :exc:`TypeError`. An empty source ID or a
+    digest other than ``None`` or 64 lowercase hexadecimal digits raises
+    :exc:`ValueError`.
+    """
+
+    source_id: str
+    base_uri: str | None = None
+    sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        _nonempty_string(self.source_id, "source_id")
+        if self.sha256 is not None and (
+            not isinstance(self.sha256, str) or re.fullmatch(r"[0-9a-f]{64}", self.sha256) is None
+        ):
+            raise ValueError("sha256 must contain exactly 64 lowercase hexadecimal digits")
+
+
+def _check_ancestry(parents: tuple[DocumentProvenance, ...]) -> None:
+    # An active ancestor signals a cycle; a completed one can be shared.
+    active: set[int] = set()
+    complete: set[int] = set()
+    stack = [(parent, False) for parent in parents]
+    while stack:
+        parent, leaving = stack.pop()
+        identity = id(parent)
+        if leaving:
+            active.remove(identity)
+            complete.add(identity)
+            continue
+        if identity in complete:
+            continue
+        if identity in active:
+            raise ValueError("provenance parents contain a cycle")
+        if not isinstance(parent, DocumentProvenance):
+            raise TypeError("parents must contain DocumentProvenance values")
+        active.add(identity)
+        stack.append((parent, True))
+        stack.extend((ancestor, False) for ancestor in parent.parents)
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentProvenance:
+    """Record the source and ordered direct parents of a document snapshot.
+
+    Details are copied into a read-only mapping of strings to strings and
+    participate in equality. Invalid parents or details raise :exc:`TypeError`.
+    Cycles anywhere in the ancestry raise :exc:`ValueError`.
+    """
+
+    source: SourceRef
+    parents: tuple[DocumentProvenance, ...] = ()
+    action_id: str | None = None
+    details: Mapping[str, str] = field(default_factory=lambda: _EMPTY_DETAILS)
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        parents = tuple(self.parents)
+        _check_ancestry(parents)
+        object.__setattr__(self, "parents", parents)
+
+        details = self.details
+        if details is not _EMPTY_DETAILS:
+            if not isinstance(details, Mapping):
+                raise TypeError("details must be a mapping of strings to strings")
+            copied = dict(details)
+            for key, value in copied.items():
+                if not isinstance(key, str) or not isinstance(value, str):
+                    raise TypeError("details must be a mapping of strings to strings")
+            details = MappingProxyType(copied)
+            object.__setattr__(self, "details", details)
+
+        # Parents are already hashed, so a deep history does not recurse.
+        object.__setattr__(
+            self, "_hash", hash((self.source, parents, self.action_id, frozenset(details.items())))
+        )
+
+    def __hash__(self) -> int:
+        return self._hash
+
+
+@dataclass(frozen=True, slots=True)
+class SectionProvenance:
+    """Map a candidate node to the source node IDs for one section and action.
+
+    Source node IDs are kept in their supplied order. Node IDs that are not
+    integers, including booleans, raise :exc:`TypeError`.
+    """
+
+    section_id: str
+    action_id: str
+    source: DocumentProvenance
+    candidate_node_id: int
+    source_node_ids: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_integer(self.candidate_node_id, "candidate_node_id")
+        source_node_ids = tuple(self.source_node_ids)
+        for node_id in source_node_ids:
+            _require_integer(node_id, "source_node_ids")
+        object.__setattr__(self, "source_node_ids", source_node_ids)
+
+
+class Validity(StrEnum):
+    """The result of validation, including when validation was not evaluated."""
+
+    VALID = auto()
+    INVALID = auto()
+    NOT_EVALUATED = auto()
