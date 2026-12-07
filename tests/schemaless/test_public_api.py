@@ -53,6 +53,7 @@ INTERNAL_NAMES = frozenset(
         "decode_json",
         "decode_toml",
         "encode_json",
+        "encode_toml",
         "escape_pointer_segment",
         "json_to_xdm",
         "resolve_pointer",

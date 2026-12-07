@@ -19,10 +19,13 @@ converted.
 
 from __future__ import annotations
 
+import math
+import re
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from typing import IO, Any, NamedTuple, TypeAlias
 
 from pyxsd.schemaless.data_pointers import escape_pointer_segment
@@ -54,6 +57,20 @@ _INT64_MAX = 2**63 - 1
 _MINUTE = timedelta(minutes=1)
 _OFFSET_LIMIT = timedelta(hours=24)
 _SCALAR_TYPES = (str, bool, int, float, datetime, date, time)
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_BASIC_ESCAPES = str.maketrans(
+    {code: f"\\u{code:04X}" for code in (*range(32), 127)}
+    | {
+        ord("\b"): r"\b",
+        ord("\t"): r"\t",
+        ord("\n"): r"\n",
+        ord("\f"): r"\f",
+        ord("\r"): r"\r",
+        ord('"'): r"\"",
+        ord("\\"): r"\\",
+    }
+)
+_EmitToken: TypeAlias = str | tuple[NativeTomlValue]
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +164,117 @@ def copy_toml_data(
     path. Only a container that is its own ancestor is a cycle.
     """
     return _TableOwner(limits or TomlLimits(), _MEMORY).table(value)
+
+
+def encode_toml(value: Mapping[str, NativeTomlValue]) -> str:
+    """Emit deterministic TOML 1.0 for a native root table.
+
+    Tables are sorted by Unicode code point and nested tables and arrays are
+    written inline. A nonempty document ends with one newline. Values are
+    checked and copied first as in :func:`copy_toml_data`; data outside the
+    native model raises :class:`~pyxsd.schemaless.errors.TomlParseError`.
+    """
+    table = copy_toml_data(value)
+    if not table:
+        return ""
+
+    parts: list[str] = []
+    # Keep one iterator per open container so emission, like ownership,
+    # does not depend on the interpreter's recursion limit.
+    stack = [_assignment_tokens(table, "\n")]
+    while stack:
+        token = next(stack[-1], None)
+        if token is None:
+            stack.pop()
+        elif isinstance(token, str):
+            parts.append(token)
+        else:
+            (child,) = token
+            if isinstance(child, dict):
+                stack.append(_inline_table_tokens(child))
+            elif isinstance(child, list):
+                stack.append(_array_tokens(child))
+            else:
+                parts.append(_encode_scalar(child))
+    parts.append("\n")
+    return "".join(parts)
+
+
+def _assignment_tokens(table: dict[str, NativeTomlValue], separator: str) -> Iterator[_EmitToken]:
+    prefix = ""
+    for key in sorted(table):
+        yield f"{prefix}{_encode_key(key)} = "
+        yield (table[key],)
+        prefix = separator
+
+
+def _inline_table_tokens(table: dict[str, NativeTomlValue]) -> Iterator[_EmitToken]:
+    yield "{"
+    yield from _assignment_tokens(table, ", ")
+    yield "}"
+
+
+def _array_tokens(array: list[NativeTomlValue]) -> Iterator[_EmitToken]:
+    yield "["
+    separator = ""
+    for child in array:
+        yield separator
+        yield (child,)
+        separator = ", "
+    yield "]"
+
+
+def _encode_key(key: str) -> str:
+    return key if _BARE_KEY.fullmatch(key) else _encode_string(key)
+
+
+def _encode_string(value: str) -> str:
+    return '"' + value.translate(_BASIC_ESCAPES) + '"'
+
+
+def _encode_scalar(value: str | bool | int | float | datetime | date | time) -> str:
+    if isinstance(value, str):
+        return _encode_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return _encode_float(value)
+    return _encode_temporal(value)
+
+
+def _encode_temporal(value: date | datetime | time) -> str:
+    text = value.isoformat()
+    if text.endswith("+00:00"):
+        return text[:-6] + "Z"
+    return text
+
+
+def _encode_float(value: float) -> str:
+    if math.isnan(value):
+        return "nan"
+    if math.isinf(value):
+        return "-inf" if value < 0 else "inf"
+    if value == 0.0:
+        return str(value)  # Both zero spellings retain float identity and sign.
+
+    # Python supplies the shortest round-trip significand. TOML also allows a
+    # whole-number significand with an exponent (123e18 rather than 1.23e20).
+    sign, digits, exponent = Decimal(str(value)).as_tuple()
+    all_digits = "".join(map(str, digits))
+    coefficient = all_digits.rstrip("0")
+    scale = int(exponent) + len(all_digits) - len(coefficient)
+    point = len(coefficient) + scale
+    if point <= 0:
+        fixed = "0." + "0" * -point + coefficient
+    elif scale >= 0:
+        fixed = coefficient + "0" * scale + ".0"
+    else:
+        fixed = coefficient[:point] + "." + coefficient[point:]
+    exponential = f"{coefficient}e{scale}"
+    prefix = "-" if sign else ""
+    return prefix + min(fixed, exponential, key=len)
 
 
 def _source_name(source: object) -> str:
