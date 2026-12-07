@@ -273,6 +273,19 @@ def test_direct_plan_rejects_duplicate_node_ids_before_mismatched_keys():
         ProcessingPlan({"alias": node, "same": node}, "missing")
 
 
+@pytest.mark.parametrize("invalid_key", ["", 42])
+def test_direct_plan_rejects_duplicate_node_ids_before_invalid_keys(invalid_key):
+    node = ValidateNode("a", "input", Adapter())
+    other = ValidateNode(Name.CHECK, Name.INPUT, Adapter())
+    plain = ValidateNode("check", "input", Adapter())
+
+    with pytest.raises(PlanDefinitionError, match=r"^'a': duplicate node ID$"):
+        ProcessingPlan({invalid_key: node, "a": node}, "a")
+    for value, terminal in ((other, Name.CHECK), (plain, "check")):
+        with pytest.raises(PlanDefinitionError, match=r"^'check': duplicate node ID$"):
+            ProcessingPlan({invalid_key: value, terminal: value}, terminal)
+
+
 def test_direct_plan_rejects_key_that_does_not_match_node_id():
     node = ValidateNode("actual", "input", Adapter())
     with pytest.raises(PlanDefinitionError, match=r"alias.*actual"):
@@ -562,6 +575,47 @@ def test_require_valid_rejects_wrong_type():
 def test_require_valid_names_must_be_nonempty():
     with pytest.raises(TypeError, match="require_valid"):
         PlanBuilder().transform("render", using=Adapter(), source="input", require_valid="")
+
+
+@pytest.mark.parametrize(
+    ("policy", "error"),
+    [
+        (None, PlanDefinitionError),
+        (Name.AUTO, PlanDefinitionError),
+        ("", TypeError),
+        (1, TypeError),
+    ],
+)
+def test_builder_transform_checks_policy_before_source(policy, error):
+    with pytest.raises(error, match=r"^'render': require_valid"):
+        PlanBuilder().transform(Name.RENDER, source=None, using=Adapter(), require_valid=policy)
+
+
+@pytest.mark.parametrize(("node_id", "label"), [(Name.INPUT, "'input'"), (42, "42")])
+def test_builder_gate_checks_transform_target_before_id_and_action(node_id, label):
+    with pytest.raises(TypeError, match=rf"^{label}: transform"):
+        PlanBuilder().gate(node_id, action=None, transform="")
+
+
+@pytest.mark.parametrize("method", ["all", "any", "first_valid"])
+def test_builder_group_checks_children_before_reserved_id(method):
+    with pytest.raises(PlanDefinitionError, match=r"^'input': children cannot be empty$"):
+        getattr(PlanBuilder(), method)(Name.INPUT, children=[])
+
+
+@pytest.mark.parametrize("field", ["alternatives", "codes", "capabilities"])
+def test_builder_fallback_checks_sequences_before_reserved_id(field):
+    fields = {"alternatives": ["check"], "codes": ["code"], "capabilities": ["capability"]}
+    fields[field] = []
+    with pytest.raises(PlanDefinitionError, match=rf"^'input': {field} cannot be empty$"):
+        PlanBuilder().capability_fallback(Name.INPUT, **fields)
+
+
+def test_direct_group_and_fallback_still_check_id_before_sequences():
+    with pytest.raises(PlanDefinitionError, match=r"'input' is reserved"):
+        GroupNode(Name.INPUT, GroupMode.ALL, [])
+    with pytest.raises(PlanDefinitionError, match=r"'input' is reserved"):
+        CapabilityFallbackNode(Name.INPUT, [], [], [])
 
 
 def test_auto_gate_uses_all_ungrouped_matches_in_sorted_order():

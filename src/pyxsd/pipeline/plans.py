@@ -36,10 +36,15 @@ _MISSING = object()
 def _name(value: object, field: str, error: type[Exception] = TypeError) -> str:
     if isinstance(value, str):
         # Read the base string rather than a subclass's display spelling.
-        name = str.__str__(value)
+        name = value if type(value) is str else str.__str__(value)
         if name:
             return name
     raise error(f"{field} must be a non-empty string")
+
+
+def _name_label(value: object) -> str:
+    """Format an ID for diagnostics without validating it."""
+    return repr(str.__str__(value) if isinstance(value, str) else value)
 
 
 def _node_id(value: str) -> str:
@@ -52,11 +57,12 @@ def _node_id(value: str) -> str:
 def _copy_names(
     node_id: str, field: str, values: Sequence[str], *, allow_empty: bool = False
 ) -> tuple[str, ...]:
+    label = f"{_name_label(node_id)}: {field}"
     if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
-        raise TypeError(f"{node_id!r}: {field} must be a sequence of non-empty strings")
-    names = tuple(_name(name, f"{node_id!r}: {field} entry") for name in values)
+        raise TypeError(f"{label} must be a sequence of non-empty strings")
+    names = tuple(_name(name, f"{label} entry") for name in values)
     if not allow_empty and not names:
-        raise PlanDefinitionError(f"{node_id!r}: {field} cannot be empty")
+        raise PlanDefinitionError(f"{label} cannot be empty")
     return names
 
 
@@ -263,18 +269,21 @@ _PORTS: dict[type[_Node], dict[str, tuple[type, ...]]] = {
 def _normalize_node_table(nodes: Mapping[str, PlanNode]) -> dict[str, PlanNode]:
     seen: set[str] = set()
     entries = []
+    # Check duplicate node IDs before validating or normalizing mapping keys.
     for raw_key, node in nodes.items():
-        key = _name(raw_key, "node table key")
         if type(node) not in _PORTS:
-            raise TypeError(f"{key!r}: expected a processing plan node")
+            raise TypeError(f"{_name_label(raw_key)}: expected a processing plan node")
         if node.id in seen:
             raise PlanDefinitionError(f"{node.id!r}: duplicate node ID")
         seen.add(node.id)
-        entries.append((key, node))
-    for key, node in entries:
+        entries.append((raw_key, node))
+    normalized = {}
+    for raw_key, node in entries:
+        key = _name(raw_key, "node table key")
         if key != node.id:
             raise PlanDefinitionError(f"node table key {key!r} does not match node ID {node.id!r}")
-    return dict(entries)
+        normalized[key] = node
+    return normalized
 
 
 def _check_ports(
@@ -525,38 +534,41 @@ class PlanBuilder:
         validation or group. Derived gates precede any explicitly authored
         gates, which are preserved in declaration order.
         """
-        node = TransformNode(id, source, using)
         if isinstance(require_valid, str):
-            require_valid = _name(require_valid, f"{node.id!r}: require_valid")
+            require_valid = _name(require_valid, f"{_name_label(id)}: require_valid")
         elif not isinstance(require_valid, bool) and require_valid is not None:
-            raise TypeError(f"{node.id!r}: require_valid must be a bool or str")
+            raise TypeError(f"{_name_label(id)}: require_valid must be a bool or str")
         if require_valid is None or require_valid == "auto":
             raise PlanDefinitionError(
-                f"{node.id!r}: require_valid must be True, False, or a node ID"
+                f"{_name_label(id)}: require_valid must be True, False, or a node ID"
             )
+        node = TransformNode(id, source, using)
         self._add(node)
         self._require_valid[node.id] = require_valid
         return self
 
     def gate(self, id: str, *, action: str, transform: str) -> PlanBuilder:
         """Append an explicit validation gate to a transform."""
+        target = _name(transform, f"{_name_label(id)}: transform")
         node = GateNode(id, action)
-        target = _name(transform, f"{node.id!r}: transform")
         self._add(node)
         self._gate_targets[node.id] = target
         return self
 
     def all(self, id: str, *, children: Sequence[str]) -> PlanBuilder:
         """Group validations or groups, requiring all children to be valid."""
-        return self._add(GroupNode(id, GroupMode.ALL, children))
+        # Builder methods check sequences first; direct constructors check IDs first.
+        return self._add(GroupNode(id, GroupMode.ALL, _copy_names(id, "children", children)))
 
     def any(self, id: str, *, children: Sequence[str]) -> PlanBuilder:
         """Group validations or groups, requiring any child to be valid."""
-        return self._add(GroupNode(id, GroupMode.ANY, children))
+        return self._add(GroupNode(id, GroupMode.ANY, _copy_names(id, "children", children)))
 
     def first_valid(self, id: str, *, children: Sequence[str]) -> PlanBuilder:
         """Group validations or groups in the order to try them."""
-        return self._add(GroupNode(id, GroupMode.FIRST_VALID, children))
+        return self._add(
+            GroupNode(id, GroupMode.FIRST_VALID, _copy_names(id, "children", children))
+        )
 
     def capability_fallback(
         self,
@@ -567,7 +579,14 @@ class PlanBuilder:
         capabilities: Sequence[str],
     ) -> PlanBuilder:
         """Try alternatives in order for the declared codes and capabilities."""
-        return self._add(CapabilityFallbackNode(id, alternatives, codes, capabilities))
+        return self._add(
+            CapabilityFallbackNode(
+                id,
+                _copy_names(id, "alternatives", alternatives),
+                _copy_names(id, "codes", codes),
+                _copy_names(id, "capabilities", capabilities),
+            )
+        )
 
     def sink(self, id: str, *, source: str, using: object, destination: str) -> PlanBuilder:
         """Deliver the source to the caller's destination key with the given adapter."""
