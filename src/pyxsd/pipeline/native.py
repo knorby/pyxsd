@@ -1,10 +1,13 @@
-"""Native XML validation and binding over existing XDM snapshots."""
+"""Native validation, binding, and import over existing XDM snapshots."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+import sys
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from pyxsd.exceptions import ValidationError
@@ -12,21 +15,27 @@ from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
     BindingView,
+    ImportedOccurrence,
+    ImportOutcome,
     ValidationIssue,
     ValidationLocation,
     ValidationOutcome,
     ValidationReport,
 )
-from pyxsd.pipeline.errors import AdapterExecutionError
-from pyxsd.pipeline.values import Validity
+from pyxsd.pipeline.documents import Occurrence, PipelineDocument
+from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, Remediation
+from pyxsd.pipeline.values import DocumentProvenance, FormatRef, Validity
 
 if TYPE_CHECKING:
     from xml.etree.ElementTree import Element
 
+    from referencing import Registry
+
     from pyxsd.document import Document
-    from pyxsd.locations import PathStep
+    from pyxsd.locations import DataLocation, PathStep
     from pyxsd.relaxng import RelaxNGSchema
     from pyxsd.schema import Schema
+    from pyxsd.schemaless import JsonLimits, TypePolicy
     from pyxsd.schematron import SchematronSchema
     from pyxsd.validation import ValidationIssue as NativeIssue
     from pyxsd.xdm.nodes import XdmDocument, XdmNode
@@ -34,6 +43,8 @@ if TYPE_CHECKING:
     _GrammarSchema = Schema | RelaxNGSchema
 
 __all__ = [
+    "JsonSchemaValidator",
+    "JsonTextImporter",
     "RelaxNgBinding",
     "RelaxNgValidator",
     "SchematronValidator",
@@ -373,3 +384,296 @@ class RelaxNgBinding:
         from pyxsd.relaxng import RelaxNGSchema
 
         return _bind_view(input, context, RelaxNGSchema, self.adapter_id)
+
+
+_JsonSchema = bool | Mapping[str, object] | str
+_JsonValue = (
+    bool | int | float | Decimal | str | list["_JsonValue"] | dict[str, "_JsonValue"] | None
+)
+_JSON_FORMAT = FormatRef("application/json")
+_JSON_SCHEMA_EXTRA = "JSON Schema guidance requires the pyxsd[jsonschema] extra"
+
+
+def _check_loaded_option(value: object, name: str, module_name: str, type_name: str) -> None:
+    if value is not None:
+        # An instance requires its defining module to be loaded already. Checking
+        # that module keeps adapter construction from importing an engine.
+        module = sys.modules.get(module_name)
+        if module is None or type(value) is not getattr(module, type_name):
+            raise TypeError(f"{name} must be a {type_name} or None")
+
+
+def _json_configuration(value: _JsonValue) -> str:
+    """Serialize canonical JSON with sorted keys and exact numeric values."""
+    if isinstance(value, dict):
+        members = (f"{json.dumps(key)}:{_json_configuration(value[key])}" for key in sorted(value))
+        return "{" + ",".join(members) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_json_configuration(member) for member in value) + "]"
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        number = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
+        if not number.is_finite():
+            raise TypeError("schema must contain only finite JSON numbers")
+        sign, digits, exponent = number.as_tuple()
+        coefficient = "".join(map(str, digits))
+        significant = coefficient.rstrip("0")
+        if not significant:
+            return "0"
+        power = cast(int, exponent) + len(coefficient) - len(significant)
+        return f"{'-' * sign}{significant}e{power}"
+    return json.dumps(value)
+
+
+def _json_config_digest(value: _JsonValue) -> str:
+    return hashlib.sha256(_json_configuration(value).encode("ascii")).hexdigest()
+
+
+def _canonical_type_policy(types: TypePolicy) -> tuple[TypePolicy, dict[str, _JsonValue]]:
+    # The engine has no public reverse lookup for its built-in scalar adapters.
+    from pyxsd.schemaless.types import _BUILTINS
+
+    built_in_names = {id(adapter): name for name, adapter in _BUILTINS.items()}
+    pins = {}
+    names: dict[str, _JsonValue] = {}
+    for pointer, pin in types.pins.items():
+        pointer = str.__str__(pointer)
+        try:
+            adapter = types.resolve(pin)
+            names[pointer] = built_in_names[id(adapter)]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TypeError(
+                f"custom scalar pin {pointer!r} cannot contribute to a deterministic "
+                "configuration digest"
+            ) from exc
+        pins[pointer] = adapter
+    mode = str.__str__(types.mode)
+    return type(types)(types.mode, pins), {"mode": mode, "pins": names}
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class JsonTextImporter:
+    """Parse a selected XDM atomic value or text node as native JSON.
+
+    The result keeps the parsed :class:`~pyxsd.schemaless.JsonDocument` and its
+    XDM conversion, with provenance that points back to the selected document.
+    Explicit scalar pins must name built-in types so the configuration has a
+    deterministic digest. Unsupported options or custom scalar pins raise
+    :exc:`TypeError`.
+    """
+
+    _limits: JsonLimits | None
+    _types: TypePolicy | None
+    config_digest: str | None
+    adapter_id: ClassVar[str] = "pyxsd.json-text"
+
+    def __init__(
+        self, *, limits: JsonLimits | None = None, types: TypePolicy | None = None
+    ) -> None:
+        _check_loaded_option(limits, "limits", "pyxsd.schemaless", "JsonLimits")
+        _check_loaded_option(types, "types", "pyxsd.schemaless", "TypePolicy")
+        policy_config = None
+        if types is not None:
+            types, policy_config = _canonical_type_policy(types)
+        digest = None
+        if limits is not None or types is not None:
+            digest = _json_config_digest(
+                {"limits": None if limits is None else asdict(limits), "types": policy_config}
+            )
+        object.__setattr__(self, "_limits", limits)
+        object.__setattr__(self, "_types", types)
+        object.__setattr__(self, "config_digest", digest)
+
+    def import_occurrence(self, occurrence: Occurrence, context: AdapterContext) -> ImportOutcome:
+        """Import one selection, keeping the engine's native document unchanged.
+
+        :raises TypeError: If the arguments do not have their exact declared types.
+        :raises AdapterExecutionError: If the item is neither atomic nor a text node.
+        :raises ~pyxsd.schemaless.JsonParseError: If the text is not strict JSON.
+        """
+        if type(occurrence) is not Occurrence:
+            raise TypeError("occurrence must be an Occurrence")
+        if type(context) is not AdapterContext:
+            raise TypeError("context must be an AdapterContext")
+
+        from pyxsd.schemaless import from_json
+        from pyxsd.xdm import XdmAtomic
+        from pyxsd.xdm.nodes import NodeKind, XdmNode
+
+        item = occurrence.item
+        if not isinstance(item, XdmAtomic) and not (
+            isinstance(item, XdmNode) and item.kind is NodeKind.TEXT
+        ):
+            kind = (
+                item.kind.value
+                if isinstance(item, XdmNode)
+                else type(item).__name__.removeprefix("Xdm").lower()
+            )
+            raise AdapterExecutionError(
+                f"action {context.action_id!r} requires an atomic value or text node; got {kind}",
+                adapter_id=self.adapter_id,
+                reason="shape",
+            )
+        native = from_json(item.string_value, limits=self._limits, types=self._types)
+        provenance = DocumentProvenance(
+            occurrence.origin.source, (occurrence.origin,), action_id=context.action_id
+        )
+        document = PipelineDocument(native.to_xdm(), _JSON_FORMAT, provenance=provenance)
+        return ImportOutcome(document, native=native)
+
+
+def _snapshot_schema(value: object) -> _JsonValue:
+    """Copy the schema for later evaluation, preserving object member order."""
+    if isinstance(value, Mapping):
+        members = {}
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise TypeError("schema object keys must be strings")
+            members[str.__str__(key)] = _snapshot_schema(child)
+        return members
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_schema(child) for child in value]
+    if isinstance(value, str):
+        return str.__str__(value)
+    if value is None or isinstance(value, (bool, int, float, Decimal)):
+        return value
+    raise TypeError("schema must contain only JSON values")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class JsonSchemaValidator:
+    """Validate imported JSON against a Draft 2020-12 JSON Schema.
+
+    The schema may be a boolean, mapping, or strict JSON text. The constructor
+    checks argument types and takes a configuration snapshot; schema evaluation
+    waits until :meth:`validate`. External references require a supplied local
+    registry or an authorizing resource policy.
+    """
+
+    _schema: _JsonSchema
+    _base_uri: str | None
+    _reference_registry: Registry[Any] | None
+    _format_assertion: bool
+    _format_typing: bool
+    config_digest: str
+    adapter_id: ClassVar[str] = "pyxsd.json-schema"
+
+    def __init__(
+        self,
+        schema: _JsonSchema,
+        *,
+        base_uri: str | None = None,
+        reference_registry: Registry[Any] | None = None,
+        format_assertion: bool = False,
+        format_typing: bool = False,
+    ) -> None:
+        if not isinstance(schema, (bool, Mapping, str)):
+            raise TypeError("schema must be a boolean, mapping, or JSON text")
+        if base_uri is not None:
+            if not isinstance(base_uri, str):
+                raise TypeError("base_uri must be a string or None")
+            base_uri = str.__str__(base_uri)
+        _check_loaded_option(reference_registry, "reference_registry", "referencing", "Registry")
+        if type(format_assertion) is not bool:
+            raise TypeError("format_assertion must be a bool")
+        if type(format_typing) is not bool:
+            raise TypeError("format_typing must be a bool")
+        registry_keys: list[_JsonValue] = []
+        if reference_registry is not None:
+            registry_keys.extend(sorted(reference_registry))
+        try:
+            snapshot = _snapshot_schema(schema)
+            digest = _json_config_digest(
+                {
+                    "schema": snapshot,
+                    "base_uri": base_uri,
+                    "reference_registry": registry_keys,
+                    "format_assertion": format_assertion,
+                    "format_typing": format_typing,
+                }
+            )
+        except RecursionError as exc:
+            raise TypeError(
+                "schema must be finite JSON data within the host recursion limit"
+            ) from exc
+        object.__setattr__(self, "_schema", snapshot)
+        object.__setattr__(self, "_base_uri", base_uri)
+        object.__setattr__(self, "_reference_registry", reference_registry)
+        object.__setattr__(self, "_format_assertion", format_assertion)
+        object.__setattr__(self, "_format_typing", format_typing)
+        object.__setattr__(self, "config_digest", digest)
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        """Assess the native JSON and report pointers alongside the XML location.
+
+        Instance errors produce an invalid outcome. An invalid schema or a
+        policy denial raises the engine's exception.
+
+        :raises AdapterExecutionError: If the input does not carry an imported
+            JSON occurrence with its document.
+        :raises CapabilityUnavailable: If the optional JSON Schema extra is missing.
+        """
+        _check_call(input, context)
+
+        from pyxsd.resource_policy import ResourcePolicyError
+        from pyxsd.schemaless import JsonDocument, JsonSchemaError, from_data
+
+        occurrence = input.occurrence
+        if (
+            type(occurrence) is not ImportedOccurrence
+            or input.document is not occurrence.document
+            or not isinstance(occurrence.native, JsonDocument)
+        ):
+            raise AdapterExecutionError(
+                f"action {context.action_id!r} requires the document and an ImportedOccurrence "
+                "carrying native JSON",
+                adapter_id=self.adapter_id,
+                reason="shape",
+            )
+        try:
+            validated = from_data(
+                occurrence.native.to_data(),
+                json_schema=self._schema,
+                base_uri=self._base_uri,
+                reference_registry=self._reference_registry,
+                resource_policy=context.resource_policy,
+                format_assertion=self._format_assertion,
+                format_typing=self._format_typing,
+            )
+        except JsonSchemaError as error:
+            cause = error.__cause__
+            if isinstance(cause, ResourcePolicyError):
+                raise cause from cause.__cause__
+            message = str(error)
+            if isinstance(cause, ImportError) and message == _JSON_SCHEMA_EXTRA:
+                capabilities = ("json-schema",)
+                raise CapabilityUnavailable(
+                    "json-schema-extra",
+                    message,
+                    capabilities=capabilities,
+                    adapter_id=self.adapter_id,
+                    remediation=Remediation(
+                        message, adapter_id=self.adapter_id, capabilities=capabilities
+                    ),
+                ) from error
+            raise
+        node_id = None if occurrence.node_id is None else str(occurrence.node_id)
+        return ValidationOutcome(
+            _validity(validated.is_valid),
+            ValidationReport(
+                ValidationIssue(
+                    "json-schema-invalid",
+                    issue.message,
+                    location=ValidationLocation(
+                        node_id,
+                        occurrence.path,
+                        cast("DataLocation", issue.location).pointer,
+                        native=issue,
+                    ),
+                    native=issue,
+                )
+                for issue in validated.report.errors
+            ),
+            native_report=validated.report,
+            native_document=validated,
+            occurrence=occurrence,
+        )

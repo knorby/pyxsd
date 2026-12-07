@@ -404,6 +404,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 errors = {
                     "PlanDefinitionError", "ResourceUriError", "ResourceLimitError",
                     "ResourceFormatError", "SelectionError", "AdapterExecutionError",
+                    "CapabilityUnavailable", "Remediation",
                 }
                 plans = {
                     "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
@@ -414,11 +415,11 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 adapters = {
                     "AdapterContext", "AdapterInput", "ValidationLocation", "ValidationIssue",
                     "ValidationReport", "ValidationOutcome", "BindingView", "ValidatorAdapter",
-                    "BindingAdapter",
+                    "BindingAdapter", "ImportAdapter", "ImportedOccurrence", "ImportOutcome",
                 }
                 native = {
                     "XsdValidator", "RelaxNgValidator", "SchematronValidator",
-                    "XsdBinding", "RelaxNgBinding",
+                    "XsdBinding", "RelaxNgBinding", "JsonSchemaValidator", "JsonTextImporter",
                 }
                 exports = values | documents | resources | errors | plans | selectors | adapters | native
                 assert set(pipeline.__all__) == exports
@@ -446,12 +447,13 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert {
                     name for name in set(sys.modules) - before_adapters
                     if name.startswith("pyxsd.")
-                } <= {"pyxsd.pipeline.adapters", "pyxsd.pipeline.native", "pyxsd.pipeline.errors",
-                      "pyxsd.exceptions"}
+                } == {"pyxsd.pipeline.adapters", "pyxsd.pipeline.native", "pyxsd.pipeline.errors",
+                      "pyxsd.pipeline.documents", "pyxsd.exceptions", "pyxsd.locations"}
 
-                assert "pyxsd.pipeline.documents" not in sys.modules
                 for name in documents:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.documents"
+                import pyxsd.xdm
+
                 assert "pyxsd.pipeline.resources" not in sys.modules
                 before_documents = set(sys.modules)
                 format = pipeline.FormatRef("text/xml")
@@ -463,9 +465,28 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert {
                     name for name in set(sys.modules) - before_documents
                     if name.startswith("pyxsd.")
-                } == {"pyxsd.pipeline.resources"}
+                } == {"pyxsd.pipeline.resources", "pyxsd.source_spans", "pyxsd.xdm.nodes"}
                 for name in errors:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.errors"
+
+                assert "pyxsd.schemaless" not in sys.modules
+                occurrence = pipeline.Occurrence(
+                    pyxsd.xdm.XdmAtomic.string("{}"), "select", source, 0, None, None
+                )
+                context = pipeline.AdapterContext("import-json")
+                outcome = pipeline.JsonTextImporter().import_occurrence(occurrence, context)
+                assert "pyxsd.schemaless" in sys.modules
+                assert "pyxsd.schemaless.json_schema" not in sys.modules
+                imported = pipeline.ImportedOccurrence.from_occurrence(
+                    occurrence, outcome.document, action_id=context.action_id, native=outcome.native
+                )
+                result = pipeline.JsonSchemaValidator(True).validate(
+                    pipeline.AdapterInput(imported.document, occurrence=imported),
+                    pipeline.AdapterContext("validate-json"),
+                )
+                assert "pyxsd.schemaless.json_schema" in sys.modules
+                assert result.validity is pipeline.Validity.VALID
+
                 for name in resources:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.resources"
                 assert "pyxsd.pipeline.plans" not in sys.modules
@@ -474,6 +495,65 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert "pyxsd.pipeline.selectors" not in sys.modules
                 for name in selectors:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.selectors"
+                """
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "extra"),
+    [
+        ("ImportAdapter", ()),
+        ("ImportedOccurrence", ()),
+        ("ImportOutcome", ()),
+        (
+            "JsonTextImporter",
+            ("pyxsd.exceptions", "pyxsd.pipeline.errors", "pyxsd.pipeline.native"),
+        ),
+        (
+            "JsonSchemaValidator",
+            ("pyxsd.exceptions", "pyxsd.pipeline.errors", "pyxsd.pipeline.native"),
+        ),
+    ],
+)
+def test_json_adapter_exports_and_constructors_do_not_load_engines(name, extra):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent(
+                f"""
+                import sys
+                import pyxsd.pipeline as pipeline
+
+                baseline = set(sys.modules)
+                getattr(pipeline, {name!r})
+                assert {{m for m in set(sys.modules) - baseline if m.startswith("pyxsd.")}} == {{
+                    "pyxsd.locations", "pyxsd.pipeline.adapters",
+                    "pyxsd.pipeline.documents", "pyxsd.pipeline.values",
+                    *{extra!r},
+                }}
+
+                importer = pipeline.JsonTextImporter
+                validator = pipeline.JsonSchemaValidator
+                before_construction = set(sys.modules)
+                importer()
+                validator(True)
+                try:
+                    importer(limits=1)
+                except TypeError as error:
+                    assert str(error) == "limits must be a JsonLimits or None"
+                else:
+                    raise AssertionError("an integer is not a JsonLimits")
+                assert {{m for m in set(sys.modules) - before_construction if m.startswith("pyxsd.")}} == set()
+                assert "pyxsd.schemaless" not in sys.modules
+                assert "pyxsd.resource_policy" not in sys.modules
+                assert "pyxsd.json_schema" not in sys.modules
+                assert "jsonschema" not in sys.modules
                 """
             ),
         ],

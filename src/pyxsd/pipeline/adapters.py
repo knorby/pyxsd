@@ -8,10 +8,10 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from pyxsd.pipeline.documents import Occurrence, PathStep, PipelineDocument, ValidatedXdmView
 from pyxsd.pipeline.values import DocumentProvenance, Validity, _nonempty_string
 
 if TYPE_CHECKING:
-    from pyxsd.pipeline.documents import Occurrence, PathStep, PipelineDocument, ValidatedXdmView
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = [
@@ -19,6 +19,9 @@ __all__ = [
     "AdapterInput",
     "BindingAdapter",
     "BindingView",
+    "ImportAdapter",
+    "ImportOutcome",
+    "ImportedOccurrence",
     "ValidationIssue",
     "ValidationLocation",
     "ValidationOutcome",
@@ -85,28 +88,87 @@ class AdapterContext:
         return MappingProxyType(dict(self._budgets))
 
 
-def _check_occurrence(occurrence: Occurrence | None) -> None:
-    if occurrence is not None:
-        from pyxsd.pipeline.documents import Occurrence
+@dataclass(frozen=True, slots=True)
+class ImportOutcome:
+    """An imported document and its optional native value, retained by identity.
 
+    :raises TypeError: If ``document`` is not an exact :class:`PipelineDocument`.
+    """
+
+    document: PipelineDocument
+    native: object | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if type(self.document) is not PipelineDocument:
+            raise TypeError("document must be a PipelineDocument")
+
+
+@dataclass(frozen=True, slots=True)
+class ImportedOccurrence(Occurrence):
+    """Source selection evidence paired with its imported document and native value.
+
+    The inherited fields describe the source selection, apart from ``action_id``,
+    which names the import. A non-exact :class:`PipelineDocument` raises
+    :exc:`TypeError`.
+    """
+
+    document: PipelineDocument
+    native: object | None
+
+    def __post_init__(self) -> None:
+        Occurrence.__post_init__(self)
+        if type(self.document) is not PipelineDocument:
+            raise TypeError("document must be a PipelineDocument")
+
+    @classmethod
+    def from_occurrence(
+        cls,
+        occurrence: Occurrence,
+        document: PipelineDocument,
+        *,
+        action_id: str,
+        native: object | None = None,
+    ) -> ImportedOccurrence:
+        """Keep the selection's identity and location while naming the import action.
+
+        :raises TypeError: If ``occurrence`` is not an exact :class:`Occurrence`
+            or ``action_id`` is not a non-empty string.
+        """
         if type(occurrence) is not Occurrence:
-            raise TypeError("occurrence must be an Occurrence or None")
+            raise TypeError("occurrence must be an Occurrence")
+        try:
+            action_id = _nonempty_string(action_id, "action_id")
+        except ValueError as exc:
+            raise TypeError(str(exc)) from exc
+        return cls(
+            occurrence.item,
+            action_id,
+            occurrence.origin,
+            occurrence.ordinal,
+            occurrence.node_id,
+            occurrence.path,
+            document,
+            native,
+        )
+
+
+def _check_occurrence(occurrence: Occurrence | None) -> None:
+    if occurrence is not None and type(occurrence) not in (Occurrence, ImportedOccurrence):
+        raise TypeError("occurrence must be an Occurrence, ImportedOccurrence, or None")
 
 
 def _check_view(view: ValidatedXdmView | None, name: str) -> None:
-    if view is not None:
-        from pyxsd.pipeline.documents import ValidatedXdmView
-
-        if type(view) is not ValidatedXdmView:
-            raise TypeError(f"{name} must be a ValidatedXdmView or None")
+    if view is not None and type(view) is not ValidatedXdmView:
+        raise TypeError(f"{name} must be a ValidatedXdmView or None")
 
 
 @dataclass(frozen=True, slots=True)
 class AdapterInput:
     """An input snapshot with optional selection and prior validation evidence.
 
-    Whole-document calls omit ``occurrence``. The document, occurrence, and
-    view are retained by identity; subclasses and other types raise
+    Whole-document calls omit ``occurrence``. A selection may be an exact
+    :class:`Occurrence` or :class:`ImportedOccurrence`. The document,
+    occurrence, and view are retained by identity; unsupported types raise
     :exc:`TypeError`.
     """
 
@@ -115,8 +177,6 @@ class AdapterInput:
     view: ValidatedXdmView | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
-        from pyxsd.pipeline.documents import PipelineDocument
-
         if type(self.document) is not PipelineDocument:
             raise TypeError("document must be a PipelineDocument")
         _check_occurrence(self.occurrence)
@@ -143,8 +203,6 @@ class ValidationLocation:
         if self.node_id is not None:
             object.__setattr__(self, "node_id", _nonempty_string(self.node_id, "node_id"))
         if self.path is not None:
-            from pyxsd.pipeline.documents import PathStep
-
             if not isinstance(self.path, tuple):
                 raise TypeError("path must be a tuple of PathStep values or None")
             path = tuple(self.path)
@@ -219,8 +277,9 @@ class ValidationOutcome:
     """The result of an executed validation, retaining native objects as supplied.
 
     ``validity`` must be :attr:`Validity.VALID` or :attr:`Validity.INVALID`.
-    ``report`` and any ``validated_view`` and ``occurrence`` must have their
-    exact declared types. Invalid types raise :exc:`TypeError`;
+    ``report`` and any ``validated_view`` must have their exact declared
+    types. An occurrence may be an exact :class:`Occurrence` or
+    :class:`ImportedOccurrence`. Invalid types raise :exc:`TypeError`;
     :attr:`Validity.NOT_EVALUATED` raises :exc:`ValueError`.
     """
 
@@ -263,6 +322,25 @@ class BindingView:
             self, "source_action", _nonempty_string(self.source_action, "source_action")
         )
         _check_view(self.validated_view, "validated_view")
+
+
+@runtime_checkable
+class ImportAdapter(Protocol):
+    """Structural interface for importing one selected XDM occurrence.
+
+    The adapter ID names the component kind; the optional digest identifies
+    its canonical configuration. Both are stable across calls.
+    """
+
+    @property
+    def adapter_id(self) -> str: ...
+
+    @property
+    def config_digest(self) -> str | None: ...
+
+    def import_occurrence(self, occurrence: Occurrence, context: AdapterContext) -> ImportOutcome:
+        """Import the occurrence or raise on operational failure."""
+        ...
 
 
 @runtime_checkable

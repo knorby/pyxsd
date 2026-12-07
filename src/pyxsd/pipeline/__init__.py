@@ -10,12 +10,18 @@ __all__ = [
     "BindingAdapter",
     "BindingView",
     "CapabilityFallbackNode",
+    "CapabilityUnavailable",
     "DocumentProvenance",
     "FormatRef",
     "GateNode",
     "GroupMode",
     "GroupNode",
+    "ImportAdapter",
     "ImportNode",
+    "ImportOutcome",
+    "ImportedOccurrence",
+    "JsonSchemaValidator",
+    "JsonTextImporter",
     "Occurrence",
     "OccurrenceSet",
     "PipelineDocument",
@@ -25,6 +31,7 @@ __all__ = [
     "ProcessingPlan",
     "RelaxNgBinding",
     "RelaxNgValidator",
+    "Remediation",
     "ResourceBag",
     "ResourceBagLimits",
     "ResourceFormatError",
@@ -56,6 +63,9 @@ if TYPE_CHECKING:
         AdapterInput,
         BindingAdapter,
         BindingView,
+        ImportAdapter,
+        ImportedOccurrence,
+        ImportOutcome,
         ValidationIssue,
         ValidationLocation,
         ValidationOutcome,
@@ -70,13 +80,17 @@ if TYPE_CHECKING:
     )
     from pyxsd.pipeline.errors import (
         AdapterExecutionError,
+        CapabilityUnavailable,
         PlanDefinitionError,
+        Remediation,
         ResourceFormatError,
         ResourceLimitError,
         ResourceUriError,
         SelectionError,
     )
     from pyxsd.pipeline.native import (
+        JsonSchemaValidator,
+        JsonTextImporter,
         RelaxNgBinding,
         RelaxNgValidator,
         SchematronValidator,
@@ -119,7 +133,9 @@ def __getattr__(name: str) -> Any:
         return getattr(documents, name)
     if name in (
         "AdapterExecutionError",
+        "CapabilityUnavailable",
         "PlanDefinitionError",
+        "Remediation",
         "ResourceFormatError",
         "ResourceLimitError",
         "ResourceUriError",
@@ -133,6 +149,9 @@ def __getattr__(name: str) -> Any:
         "AdapterInput",
         "BindingAdapter",
         "BindingView",
+        "ImportAdapter",
+        "ImportOutcome",
+        "ImportedOccurrence",
         "ValidationIssue",
         "ValidationLocation",
         "ValidationOutcome",
@@ -143,6 +162,8 @@ def __getattr__(name: str) -> Any:
 
         return getattr(adapters, name)
     if name in (
+        "JsonSchemaValidator",
+        "JsonTextImporter",
         "RelaxNgBinding",
         "RelaxNgValidator",
         "SchematronValidator",

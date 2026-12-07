@@ -11,7 +11,7 @@ import pytest
 from pyxsd.xdm.nodes import XdmDocument
 
 if TYPE_CHECKING:
-    from pyxsd.pipeline import DocumentProvenance, PipelineDocument
+    from pyxsd.pipeline import DocumentProvenance, Occurrence, PipelineDocument
     from pyxsd.relaxng import RelaxNGSchema
     from pyxsd.schema import Schema
     from pyxsd.schematron import SchematronSchema
@@ -54,6 +54,28 @@ def source_document(document_from_xml) -> PipelineDocument:
 @pytest.fixture
 def invalid_document(document_from_xml) -> PipelineDocument:
     return document_from_xml(b'<invoice version="1"><amount>2</amount><amount>0</amount></invoice>')
+
+
+@pytest.fixture
+def json_payloads(document_from_xml) -> PipelineDocument:
+    return document_from_xml(
+        b'<root><payload> {"items": [{"n": 3}], "nested": {"a/b~c": 7}} </payload>'
+        b'<payload>{"version": 2}</payload><broken>{"version": }</broken></root>'
+    )
+
+
+@pytest.fixture
+def valid_occurrence(json_payloads) -> Occurrence:
+    from pyxsd.pipeline import XPathSelector
+
+    return XPathSelector("/root/payload[1]/text()").evaluate(json_payloads, action_id="select")[0]
+
+
+@pytest.fixture
+def invalid_json_occurrence(json_payloads) -> Occurrence:
+    from pyxsd.pipeline import XPathSelector
+
+    return XPathSelector("/root/broken/text()").evaluate(json_payloads, action_id="select")[0]
 
 
 @pytest.fixture

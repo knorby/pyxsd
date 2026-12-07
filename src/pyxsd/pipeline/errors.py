@@ -1,15 +1,111 @@
 """Exceptions raised when defining or executing a processing plan."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
 from pyxsd.exceptions import PyXSDError
 
 __all__ = [
     "AdapterExecutionError",
+    "CapabilityUnavailable",
     "PlanDefinitionError",
+    "Remediation",
     "ResourceFormatError",
     "ResourceLimitError",
     "ResourceUriError",
     "SelectionError",
 ]
+
+
+def _required_text(value: str, name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a non-empty string")
+    text = str.__str__(value)
+    if not text:
+        raise TypeError(f"{name} must be a non-empty string")
+    return text
+
+
+def _optional_text(value: str | None, name: str) -> str | None:
+    return None if value is None else _required_text(value, name)
+
+
+def _text_tuple(values: Iterable[str], name: str) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)):
+        raise TypeError(f"{name} must be an iterable of non-empty strings")
+    try:
+        entries = tuple(values)
+    except TypeError as exc:
+        raise TypeError(f"{name} must be an iterable of non-empty strings") from exc
+    return tuple(_required_text(entry, name) for entry in entries)
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class Remediation:
+    """Display information for resolving a missing capability.
+
+    The optional adapter ID identifies the provider. Capabilities, configuration
+    keys, documentation links, and alternative IDs are copied into tuples.
+    Empty or non-string entries and invalid field types raise :exc:`TypeError`.
+    A remediation cannot install or configure anything.
+    """
+
+    summary: str
+    adapter_id: str | None
+    capabilities: tuple[str, ...]
+    configuration_keys: tuple[str, ...]
+    documentation_links: tuple[str, ...]
+    alternatives: tuple[str, ...]
+
+    def __init__(
+        self,
+        summary: str,
+        *,
+        adapter_id: str | None = None,
+        capabilities: Iterable[str] = (),
+        configuration_keys: Iterable[str] = (),
+        documentation_links: Iterable[str] = (),
+        alternatives: Iterable[str] = (),
+    ) -> None:
+        object.__setattr__(self, "summary", _required_text(summary, "summary"))
+        object.__setattr__(self, "adapter_id", _optional_text(adapter_id, "adapter_id"))
+        object.__setattr__(self, "capabilities", _text_tuple(capabilities, "capabilities"))
+        object.__setattr__(
+            self, "configuration_keys", _text_tuple(configuration_keys, "configuration_keys")
+        )
+        object.__setattr__(
+            self, "documentation_links", _text_tuple(documentation_links, "documentation_links")
+        )
+        object.__setattr__(self, "alternatives", _text_tuple(alternatives, "alternatives"))
+
+
+class CapabilityUnavailable(PyXSDError):
+    """An action could not run because a declared capability was unavailable.
+
+    ``codes`` contains the single stable ``code``. The summary, when given,
+    is the exception message; otherwise the code is the message. A malformed
+    field or non-exact :class:`Remediation` raises :exc:`TypeError`.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        summary: str | None = None,
+        *,
+        capabilities: Iterable[str] = (),
+        adapter_id: str | None = None,
+        remediation: Remediation | None = None,
+    ) -> None:
+        self.code = _required_text(code, "code")
+        self.codes = (self.code,)
+        self.capabilities = _text_tuple(capabilities, "capabilities")
+        self.adapter_id = _optional_text(adapter_id, "adapter_id")
+        if remediation is not None and type(remediation) is not Remediation:
+            raise TypeError("remediation must be a Remediation or None")
+        self.remediation = remediation
+        super().__init__(_optional_text(summary, "summary") or self.code)
 
 
 class AdapterExecutionError(PyXSDError):
