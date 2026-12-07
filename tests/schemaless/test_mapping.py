@@ -348,12 +348,27 @@ def test_invalid_root_and_rule_names_raise_mapping_errors():
 
 @pytest.mark.parametrize("pointer", ["a", "/a~2", "/a~"])
 def test_invalid_rule_pointers_are_rejected_at_construction(pointer):
+    from pyxsd.schemaless.data_pointers import pointer_syntax
+
     with pytest.raises(XmlMappingError) as caught:
         XmlMapping("root", rules={pointer: MappingRule()})
 
     issue = caught.value.report.issues[0]
     assert issue.code == "invalid-json-pointer"
     assert issue.details["json_pointer"] == pointer
+    assert issue.message == f"invalid JSON Pointer {pointer!r}: {pointer_syntax(pointer)}"
+
+
+def test_mapping_rule_pointer_syntax_uses_the_shared_checker(monkeypatch):
+    import pyxsd.schemaless.mapping as mapping_module
+
+    monkeypatch.setattr(mapping_module, "pointer_syntax", lambda pointer: "shared reason")
+    with pytest.raises(XmlMappingError) as caught:
+        XmlMapping("root", rules={"anything": MappingRule()})
+
+    issue = caught.value.report.issues[0]
+    assert issue.code == "invalid-json-pointer"
+    assert issue.message == "invalid JSON Pointer 'anything': shared reason"
 
 
 def test_mapping_argument_types_and_defaults_are_explicit():

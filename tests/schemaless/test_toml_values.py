@@ -5,6 +5,7 @@ import math
 import tomllib
 import tracemalloc
 from collections import UserDict
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import IntEnum
@@ -133,6 +134,16 @@ class _AmbiguousZone(tzinfo):
 
     def utcoffset(self, dt):
         return timedelta(hours=1) if dt is not None and dt.fold else timedelta(hours=2)
+
+
+class _RaisingZone(tzinfo):
+    """A host zone whose offset lookup fails the way a broken zone can."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def utcoffset(self, dt):
+        raise self.error
 
 
 class _Kind(IntEnum):
@@ -662,6 +673,26 @@ def test_host_offset_keeps_the_fold_choice_of_an_ambiguous_local_time():
     copied = copy_toml_data({"early": early, "late": late})
     assert copied["early"].utcoffset() == timedelta(hours=2)
     assert copied["late"].utcoffset() == timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("bad zone"), OverflowError("offset overflow"), TypeError("not numeric")],
+    ids=lambda error: type(error).__name__,
+)
+def test_a_host_offset_failure_becomes_a_toml_parse_error_at_the_exact_pointer(error):
+    value = datetime(1979, 5, 27, 7, 32, tzinfo=_RaisingZone(error))
+    with pytest.raises(TomlParseError, match="UTC offset could not be determined") as caught:
+        copy_toml_data({"rows": [value]})
+    assert "pointer '/rows/0'" in str(caught.value)
+    assert caught.value.__cause__ is error
+
+
+def test_a_host_offset_failure_does_not_swallow_unrelated_exceptions():
+    error = RuntimeError("broken zone")
+    value = datetime(1979, 5, 27, 7, 32, tzinfo=_RaisingZone(error))
+    with pytest.raises(RuntimeError, match="broken zone"):
+        copy_toml_data({"at": value})
 
 
 def test_aware_times_are_rejected_at_their_pointer():
@@ -1197,21 +1228,28 @@ def test_allocation_ceiling_restores_tracing_that_was_already_running():
         tracemalloc.stop()
 
 
-def _binary_parse_peak(source):
-    # This is the aggregate parse peak for a mutable binary source. The exact
-    # built-in bytes copy is measured separately below, because the parser's
-    # own allocations are part of this figure.
+@contextmanager
+def _preserving_tracing():
+    """Trace the block and leave ambient tracing exactly as it was found."""
     tracing = tracemalloc.is_tracing()
     if not tracing:
         tracemalloc.start()
     try:
+        yield
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+
+def _binary_parse_peak(source):
+    # This is the aggregate parse peak for a mutable binary source. The exact
+    # built-in bytes copy is measured separately below, because the parser's
+    # own allocations are part of this figure.
+    with _preserving_tracing():
         tracemalloc.reset_peak()
         baseline = tracemalloc.get_traced_memory()[0]
         assert decode_toml(source) == {"a": 1}
         peak = tracemalloc.get_traced_memory()[1] - baseline
-    finally:
-        if not tracing:
-            tracemalloc.stop()
     return peak, len(source)
 
 
@@ -1223,56 +1261,81 @@ def test_a_mutable_binary_source_parse_peak_stays_within_input_scale():
 
 def test_mutable_binary_parse_peak_works_under_existing_tracing():
     raw = b"a = 1\n# " + b"x" * (256 * 1024)
-    tracemalloc.start()
-    try:
+    with _preserving_tracing():
         peak, size = _binary_parse_peak(bytearray(raw))
-    finally:
-        tracemalloc.stop()
+        assert tracemalloc.is_tracing()
     assert size < peak < 5 * size
 
 
-def test_exact_bytes_source_pays_one_checked_copy_before_parsing(monkeypatch):
+def test_preserving_tracing_context_starts_and_stops_only_its_own_tracer(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tracemalloc, "is_tracing", lambda: False)
+    monkeypatch.setattr(tracemalloc, "start", lambda: calls.append("start"))
+    monkeypatch.setattr(tracemalloc, "stop", lambda: calls.append("stop"))
+    with _preserving_tracing():
+        assert calls == ["start"]
+    assert calls == ["start", "stop"]
+
+    calls.clear()
+    monkeypatch.setattr(tracemalloc, "is_tracing", lambda: True)
+    with _preserving_tracing():
+        assert calls == []
+    assert calls == []
+
+
+def _assert_exact_bytes_copy(monkeypatch):
     # A passing max_bytes accepts the exact built-in buffer. The capture hook
     # stops before tomllib, so this peak covers source materialization only:
     # the checked bytes(view) copy plus the decoded text. The aggregate parse
-    # peak is measured separately below.
+    # peak is measured separately below. The caller owns tracing.
     raw = b"a = 1\n# " + b"x" * (256 * 1024)
     limits = TomlLimits(max_bytes=len(raw))
-    tracemalloc.start()
-    try:
-        tracemalloc.reset_peak()
-        read_baseline = tracemalloc.get_traced_memory()[0]
-        readings = []
+    tracemalloc.reset_peak()
+    read_baseline = tracemalloc.get_traced_memory()[0]
+    readings = []
 
-        def capture(text):
-            readings.append((len(text), tracemalloc.get_traced_memory()[1] - read_baseline))
-            return {"text_bytes": len(text)}
+    def capture(text):
+        readings.append((len(text), tracemalloc.get_traced_memory()[1] - read_baseline))
+        return {"text_bytes": len(text)}
 
-        with monkeypatch.context() as patched:
-            patched.setattr(toml_values_module.tomllib, "loads", capture)
-            assert decode_toml(raw, limits=limits) == {"text_bytes": len(raw)}
+    with monkeypatch.context() as patched:
+        patched.setattr(toml_values_module.tomllib, "loads", capture)
+        assert decode_toml(raw, limits=limits) == {"text_bytes": len(raw)}
 
-        text_bytes, materialized_peak = readings[0]
-        assert text_bytes == len(raw)
-        copy_cost = materialized_peak - text_bytes
-        assert len(raw) <= copy_cost < 2 * len(raw), (
-            len(raw),
-            read_baseline,
-            materialized_peak,
-            text_bytes,
-        )
+    text_bytes, materialized_peak = readings[0]
+    assert text_bytes == len(raw)
+    copy_cost = materialized_peak - text_bytes
+    assert len(raw) <= copy_cost < 2 * len(raw), (
+        len(raw),
+        read_baseline,
+        materialized_peak,
+        text_bytes,
+    )
 
-        tracemalloc.reset_peak()
-        parse_baseline = tracemalloc.get_traced_memory()[0]
-        assert decode_toml(raw, limits=limits) == {"a": 1}
-        parse_peak = tracemalloc.get_traced_memory()[1] - parse_baseline
-    finally:
-        tracemalloc.stop()
+    tracemalloc.reset_peak()
+    parse_baseline = tracemalloc.get_traced_memory()[0]
+    assert decode_toml(raw, limits=limits) == {"a": 1}
+    parse_peak = tracemalloc.get_traced_memory()[1] - parse_baseline
     assert 2 * len(raw) <= parse_peak < 5 * len(raw), (
         len(raw),
         parse_baseline,
         parse_peak,
     )
+
+
+def test_exact_bytes_source_pays_one_checked_copy_before_parsing(monkeypatch):
+    with _preserving_tracing():
+        _assert_exact_bytes_copy(monkeypatch)
+
+
+def test_exact_bytes_copy_measurement_leaves_ambient_tracing_running(monkeypatch):
+    with _preserving_tracing():
+        held = bytearray(1024)
+        assert tracemalloc.get_object_traceback(held) is not None
+        _assert_exact_bytes_copy(monkeypatch)
+        assert tracemalloc.is_tracing()
+        # A stop/start cycle would discard the object's trace history.
+        assert tracemalloc.get_object_traceback(held) is not None
 
 
 def test_the_byte_budget_decides_before_in_memory_text_is_validated():

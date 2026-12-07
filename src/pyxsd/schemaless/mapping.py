@@ -24,7 +24,6 @@ the derived document's report.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from decimal import Decimal
@@ -35,6 +34,7 @@ from xml.parsers import expat
 
 from pyxsd.locations import DataLocation
 from pyxsd.namespaces import XML_NS, XSI_NS, NamespaceContext, clark, namespace_of
+from pyxsd.schemaless.data_pointers import pointer_syntax
 from pyxsd.schemaless.document import SchemalessDocument
 from pyxsd.schemaless.errors import ScalarTypeError, XmlMappingError
 from pyxsd.schemaless.format_types import schema_format_adapter
@@ -60,7 +60,6 @@ if TYPE_CHECKING:
 
 _XSI_NIL = f"{{{XSI_NS}}}nil"
 _XMLNS_NS = "http://www.w3.org/2000/xmlns/"
-_POINTER_BAD_ESCAPE = re.compile(r"~(?:[^01]|$)")
 _Scalar = bool | int | float | Decimal | str
 #: One scalar of either native data model: a JSON scalar, or a TOML scalar
 #: including its temporal kinds.
@@ -193,7 +192,10 @@ class XmlMapping:
         for pointer, rule in (rules or {}).items():
             if not isinstance(pointer, str):
                 raise TypeError("mapping rule pointers must be strings")
-            problem = _pointer_problem(pointer)
+            # The reason strings keep their established JSON wording even when
+            # the same mapping projects native TOML, so existing diagnostics
+            # and their consumers stay unchanged.
+            problem = pointer_syntax(pointer)
             if problem:
                 _fail(
                     "invalid-json-pointer",
@@ -357,15 +359,6 @@ class XmlMapping:
         return self._derived(
             pointer, schema, document, explicit, item_name, wrapper_item_name, source, xml_path
         )
-
-
-def _pointer_problem(pointer: str) -> str:
-    """Return why *pointer* is not RFC 6901 syntax, or the empty string."""
-    if pointer and not pointer.startswith("/"):
-        return "must be empty or start with '/'"
-    if any(_POINTER_BAD_ESCAPE.search(raw) for raw in pointer.split("/")[1:]):
-        return "contains an invalid escape"
-    return ""
 
 
 def _split_name(name: str) -> tuple[str, str]:

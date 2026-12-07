@@ -139,6 +139,21 @@ def test_guidance_and_projection_machinery_stays_private():
     assert not any(name.startswith("_") for name in s.__all__)
 
 
+def test_internal_toml_emitter_is_named_only_in_its_module_surface():
+    import pyxsd.schemaless as s
+    from pyxsd.schemaless import toml_values
+
+    assert set(toml_values.__all__) == {
+        "NativeTomlValue",
+        "TomlLimits",
+        "copy_toml_data",
+        "decode_toml",
+        "encode_toml",
+    }
+    assert "encode_toml" not in s.__all__
+    assert not hasattr(s, "encode_toml")
+
+
 def test_cold_import_in_a_fresh_interpreter():
     result = subprocess.run(
         [sys.executable, "-c", COLD_IMPORT_SCRIPT],

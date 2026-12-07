@@ -112,10 +112,13 @@ def decode_toml(
     named for a stream's ``name`` and keeps the parser error as its cause. An
     exceeded byte, depth, or value budget, or input too deeply nested for the
     host parser, raises :class:`~pyxsd.schemaless.errors.TomlLimitError`. With
-    ``max_bytes`` set, in-memory input is rejected by its size before anything
-    is copied or encoded, and a stream is only ever asked for what can reveal
-    an over-long input: ``max_bytes + 1`` bytes, or for a text stream the
-    characters that cannot overflow plus one more.
+    ``max_bytes`` set, an in-memory binary buffer is measured before it is
+    copied, and in-memory text is first checked by its character count, so text
+    with more characters than the budget is rejected before encoding; any
+    remaining non-ASCII text is then encoded to confirm its exact UTF-8 weight
+    within a four-times-the-budget bound. A stream is only ever asked for what
+    can reveal an over-long input: ``max_bytes + 1`` bytes, or for a text
+    stream the characters that cannot overflow plus one more.
     """
     return _decode_toml(source, limits, _source_name(source))
 
@@ -360,8 +363,8 @@ def _checked_text(text: str, max_bytes: int | None, source_name: str) -> str:
     built-in text is taken first, so no subclass method runs afterwards. ASCII
     text is then settled by its length alone; only other text is encoded,
     which both rejects surrogate code points and gives the exact weight. That
-    encoding is bounded by the budget, since the text already fit it by
-    character count.
+    encoding is bounded by four times the budget, because no character weighs
+    more than four UTF-8 bytes and the text already fit by character count.
     """
     _check_byte_budget(str.__len__(text), max_bytes)
     if type(text) is not str:
@@ -616,7 +619,14 @@ class _TableOwner:
             return value
         # Ask the zone directly: datetime.utcoffset() raises instead of
         # returning an offset of 24 hours or more.
-        offset = tz.utcoffset(value)
+        try:
+            offset = tz.utcoffset(value)
+        except (ValueError, OverflowError, TypeError) as exc:
+            raise _parse_error(
+                self._source,
+                f"the TOML date-time at pointer {pointer!r} is aware but its UTC offset "
+                f"could not be determined: {exc}",
+            ) from exc
         if not isinstance(offset, timedelta):
             raise _parse_error(
                 self._source,
@@ -660,4 +670,10 @@ class _TableOwner:
             raise _parse_error(self._source, f"{what} is not valid UTF-8: {exc}") from exc
 
 
-__all__ = ["NativeTomlValue", "TomlLimits", "copy_toml_data", "decode_toml"]
+__all__ = [
+    "NativeTomlValue",
+    "TomlLimits",
+    "copy_toml_data",
+    "decode_toml",
+    "encode_toml",
+]
