@@ -18,11 +18,11 @@ import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import IO, Any, TypeAlias
+from typing import IO, Any, TypeAlias, cast
 
 # ``_pointer_token`` stays importable here for the OpenAPI ancestor-name helper.
 from pyxsd.schemaless.data_pointers import _pointer_token as _pointer_token
-from pyxsd.schemaless.data_pointers import resolve_pointer
+from pyxsd.schemaless.data_pointers import resolve_pointer as _resolve_pointer
 from pyxsd.schemaless.errors import JsonLimitError, JsonParseError
 from pyxsd.xsd_data_types import _integer_from_digits, integer_to_decimal
 
@@ -458,6 +458,18 @@ def _container_tokens(
     if value and unit is not None:
         yield "\n" + unit * level
     yield closing
+
+
+def resolve_pointer(value: NativeJsonValue, pointer: str) -> NativeJsonValue:
+    """Resolve an RFC 6901 JSON Pointer against native *value*.
+
+    The empty pointer names the root. ``~1`` and ``~0`` are the only escapes,
+    array indices are canonical zero-based decimals without leading zeros, and
+    ``-`` is not a readable index. Returns the stored value (containers are not
+    copied), or raises ``ValueError`` for an absent or ambiguous address and
+    ``TypeError`` for a non-string pointer.
+    """
+    return cast(NativeJsonValue, _resolve_pointer(value, pointer))
 
 
 __all__ = [
