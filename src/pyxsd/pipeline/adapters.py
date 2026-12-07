@@ -1,0 +1,303 @@
+"""Immutable input, diagnostic, and result values for pipeline adapters."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from pyxsd.pipeline.values import DocumentProvenance, Validity, _nonempty_string
+
+if TYPE_CHECKING:
+    from pyxsd.pipeline.documents import Occurrence, PathStep, PipelineDocument, ValidatedXdmView
+    from pyxsd.resource_policy import ResourcePolicy
+
+__all__ = [
+    "AdapterContext",
+    "AdapterInput",
+    "BindingAdapter",
+    "BindingView",
+    "ValidationIssue",
+    "ValidationLocation",
+    "ValidationOutcome",
+    "ValidationReport",
+    "ValidatorAdapter",
+]
+
+_EMPTY_BUDGETS: tuple[()] = ()
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class AdapterContext:
+    """Run context for one action.
+
+    ``provenance`` identifies the document that started the run. A resource
+    policy must expose callable ``read`` and ``parse`` methods; construction
+    keeps the policy by identity without invoking it. Budget names must be
+    non-empty strings; limits must be non-negative integers (excluding
+    booleans and integer subclasses). The budget mapping is copied in name
+    order. Invalid types raise :exc:`TypeError`; empty names and negative
+    limits raise :exc:`ValueError`.
+    """
+
+    action_id: str
+    # A structurally valid resource policy need not be hashable.
+    resource_policy: ResourcePolicy | None = field(hash=False)
+    _budgets: tuple[tuple[str, int], ...]
+    provenance: DocumentProvenance | None
+
+    def __init__(
+        self,
+        action_id: str,
+        *,
+        resource_policy: ResourcePolicy | None = None,
+        budgets: Mapping[str, int] | tuple[()] = (),
+        provenance: DocumentProvenance | None = None,
+    ) -> None:
+        action_id = _nonempty_string(action_id, "action_id")
+        if resource_policy is not None:
+            for member in ("read", "parse"):
+                if not callable(getattr(resource_policy, member, None)):
+                    raise TypeError(f"resource_policy must expose a callable {member} method")
+        limits: dict[str, int] = {}
+        if budgets is not _EMPTY_BUDGETS:
+            if not isinstance(budgets, Mapping):
+                raise TypeError("budgets must be a mapping of names to limits")
+            for name, limit in budgets.items():
+                name = _nonempty_string(name, "budget name")
+                if type(limit) is not int:
+                    raise TypeError(f"budget {name!r} must be an integer")
+                if limit < 0:
+                    raise ValueError(f"budget {name!r} must be non-negative")
+                limits[name] = limit
+        if provenance is not None and type(provenance) is not DocumentProvenance:
+            raise TypeError("provenance must be a DocumentProvenance or None")
+        object.__setattr__(self, "action_id", action_id)
+        object.__setattr__(self, "resource_policy", resource_policy)
+        object.__setattr__(self, "_budgets", tuple(sorted(limits.items())))
+        object.__setattr__(self, "provenance", provenance)
+
+    @property
+    def budgets(self) -> Mapping[str, int]:
+        """A read-only mapping of budget limits in ascending name order."""
+        return MappingProxyType(dict(self._budgets))
+
+
+def _check_occurrence(occurrence: Occurrence | None) -> None:
+    if occurrence is not None:
+        from pyxsd.pipeline.documents import Occurrence
+
+        if type(occurrence) is not Occurrence:
+            raise TypeError("occurrence must be an Occurrence or None")
+
+
+def _check_view(view: ValidatedXdmView | None, name: str) -> None:
+    if view is not None:
+        from pyxsd.pipeline.documents import ValidatedXdmView
+
+        if type(view) is not ValidatedXdmView:
+            raise TypeError(f"{name} must be a ValidatedXdmView or None")
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterInput:
+    """An input snapshot with optional selection and prior validation evidence.
+
+    Whole-document calls omit ``occurrence``. The document, occurrence, and
+    view are retained by identity; subclasses and other types raise
+    :exc:`TypeError`.
+    """
+
+    document: PipelineDocument
+    occurrence: Occurrence | None = field(default=None, kw_only=True)
+    view: ValidatedXdmView | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        from pyxsd.pipeline.documents import PipelineDocument
+
+        if type(self.document) is not PipelineDocument:
+            raise TypeError("document must be a PipelineDocument")
+        _check_occurrence(self.occurrence)
+        _check_view(self.view, "view")
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationLocation:
+    """The known parts of a diagnostic address.
+
+    ``node_id`` identifies a node in the reported tree. ``path`` is a tuple of
+    structured XML steps; ``pointer`` is a JSON Pointer (the empty string
+    identifies the JSON root). ``native`` retains the original address when
+    available. An invalid field type raises :exc:`TypeError`; an empty node
+    ID or malformed pointer raises :exc:`ValueError`.
+    """
+
+    node_id: str | None = None
+    path: tuple[PathStep, ...] | None = None
+    pointer: str | None = None
+    native: object | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.node_id is not None:
+            object.__setattr__(self, "node_id", _nonempty_string(self.node_id, "node_id"))
+        if self.path is not None:
+            from pyxsd.pipeline.documents import PathStep
+
+            if not isinstance(self.path, tuple):
+                raise TypeError("path must be a tuple of PathStep values or None")
+            path = tuple(self.path)
+            for step in path:
+                if not isinstance(step, PathStep):
+                    raise TypeError("path must contain PathStep values")
+            object.__setattr__(self, "path", path)
+        if self.pointer is not None:
+            if not isinstance(self.pointer, str):
+                raise TypeError("pointer must be a string or None")
+            pointer = str.__str__(self.pointer)
+            if re.fullmatch(r"(?:/(?:[^~]|~[01])*)?", pointer) is None:
+                raise ValueError("pointer must be a JSON Pointer")
+            object.__setattr__(self, "pointer", pointer)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationIssue:
+    """One common diagnostic alongside its optional native evidence.
+
+    ``code`` is non-empty; ``location`` must be an exact
+    :class:`ValidationLocation`, even when no address is known.
+    """
+
+    code: str
+    message: str
+    location: ValidationLocation = field(kw_only=True)
+    native: object | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "code", _nonempty_string(self.code, "code"))
+        if not isinstance(self.message, str):
+            raise TypeError("message must be a string")
+        object.__setattr__(self, "message", str.__str__(self.message))
+        if type(self.location) is not ValidationLocation:
+            raise TypeError("location must be a ValidationLocation")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ValidationReport:
+    """The projected diagnostics in native report order.
+
+    The issues are copied into an immutable tuple. A member other than an
+    exact :class:`ValidationIssue` raises :exc:`TypeError`.
+    """
+
+    issues: tuple[ValidationIssue, ...]
+
+    def __init__(self, issues: Iterable[ValidationIssue] = ()) -> None:
+        collected = tuple(issues)
+        for issue in collected:
+            if type(issue) is not ValidationIssue:
+                raise TypeError("issues must contain ValidationIssue values")
+        object.__setattr__(self, "issues", collected)
+
+    def __len__(self) -> int:
+        return len(self.issues)
+
+    def __iter__(self) -> Iterator[ValidationIssue]:
+        return iter(self.issues)
+
+
+def _check_validity(validity: Validity) -> None:
+    if type(validity) is not Validity:
+        raise TypeError("validity must be a Validity")
+    if validity is Validity.NOT_EVALUATED:
+        raise ValueError("validity must be VALID or INVALID")
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationOutcome:
+    """The result of an executed validation, retaining native objects as supplied.
+
+    ``validity`` must be :attr:`Validity.VALID` or :attr:`Validity.INVALID`.
+    ``report`` and any ``validated_view`` and ``occurrence`` must have their
+    exact declared types. Invalid types raise :exc:`TypeError`;
+    :attr:`Validity.NOT_EVALUATED` raises :exc:`ValueError`.
+    """
+
+    validity: Validity
+    report: ValidationReport
+    native_report: object | None = field(default=None, kw_only=True)
+    native_document: object | None = field(default=None, kw_only=True)
+    validated_view: ValidatedXdmView | None = field(default=None, kw_only=True)
+    binding: object | None = field(default=None, kw_only=True)
+    occurrence: Occurrence | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        _check_validity(self.validity)
+        if type(self.report) is not ValidationReport:
+            raise TypeError("report must be a ValidationReport")
+        _check_view(self.validated_view, "validated_view")
+        _check_occurrence(self.occurrence)
+
+
+@dataclass(frozen=True, slots=True)
+class BindingView:
+    """A named binding and the validation action from which it was produced.
+
+    The binding value is retained untouched, including for an invalid result.
+    Names must be non-empty; the optional validated view must have the exact
+    declared type. Invalid field types raise :exc:`TypeError`; an empty name
+    or :attr:`Validity.NOT_EVALUATED` raises :exc:`ValueError`.
+    """
+
+    name: str
+    value: object
+    validity: Validity
+    source_action: str
+    validated_view: ValidatedXdmView | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", _nonempty_string(self.name, "name"))
+        _check_validity(self.validity)
+        object.__setattr__(
+            self, "source_action", _nonempty_string(self.source_action, "source_action")
+        )
+        _check_view(self.validated_view, "validated_view")
+
+
+@runtime_checkable
+class ValidatorAdapter(Protocol):
+    """Structural interface for validating an input snapshot or occurrence.
+
+    The adapter ID names the component kind; the optional digest identifies
+    its canonical configuration. Both are stable across calls.
+    """
+
+    @property
+    def adapter_id(self) -> str: ...
+
+    @property
+    def config_digest(self) -> str | None: ...
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        """Return validity evidence for this action, or raise on operational failure."""
+        ...
+
+
+@runtime_checkable
+class BindingAdapter(Protocol):
+    """Structural interface for exposing a native binding as a named view.
+
+    The adapter ID names the component kind; the optional digest identifies
+    its canonical configuration. Both are stable across calls.
+    """
+
+    @property
+    def adapter_id(self) -> str: ...
+
+    @property
+    def config_digest(self) -> str | None: ...
+
+    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+        """Return the named native value, or raise on operational failure."""
+        ...

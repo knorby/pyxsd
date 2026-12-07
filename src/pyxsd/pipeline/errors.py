@@ -1,14 +1,37 @@
-"""Exceptions raised when defining plans or handling pipeline resources."""
+"""Exceptions raised when defining or executing a processing plan."""
 
 from pyxsd.exceptions import PyXSDError
 
 __all__ = [
+    "AdapterExecutionError",
     "PlanDefinitionError",
     "ResourceFormatError",
     "ResourceLimitError",
     "ResourceUriError",
     "SelectionError",
 ]
+
+
+class AdapterExecutionError(PyXSDError):
+    """An adapter could not assess validity or produce a binding.
+
+    ``adapter_id`` identifies the adapter kind. ``reason`` is ``"shape"`` for
+    an incompatible XDM input, ``"conversion"`` for a failed conversion, or
+    ``"view"`` for an incompatible prior validation view. Other reasons raise
+    :exc:`ValueError`. A native failure is retained as ``__cause__`` when
+    available.
+    """
+
+    def __init__(self, message: str, *, adapter_id: str, reason: str) -> None:
+        from pyxsd.pipeline.values import _nonempty_string
+
+        adapter_id = _nonempty_string(adapter_id, "adapter_id")
+        checked_reason = str.__str__(reason) if isinstance(reason, str) else None
+        if checked_reason not in ("shape", "conversion", "view"):
+            raise ValueError("reason must be 'shape', 'conversion', or 'view'")
+        super().__init__(message)
+        self.adapter_id = adapter_id
+        self.reason = checked_reason
 
 
 class PlanDefinitionError(PyXSDError):

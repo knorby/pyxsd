@@ -30,7 +30,6 @@ __all__ = [
 ]
 
 _INPUT = "input"
-_MISSING = object()
 
 
 def _name(value: object, field: str, error: type[Exception] = TypeError) -> str:
@@ -421,8 +420,8 @@ def _component_identity(node: PlanNode, component: object) -> tuple[str, str | N
     adapter_id = _name(
         getattr(component, "adapter_id", None), f"{node.id!r}: adapter_id", PlanDefinitionError
     )
-    config_digest = getattr(component, "config_digest", _MISSING)
-    if config_digest is _MISSING:
+    config_digest = getattr(component, "config_digest", None)
+    if config_digest is None:
         return adapter_id, None
     if not isinstance(config_digest, str):
         raise PlanDefinitionError(f"{node.id!r}: config_digest must be a string when present")
@@ -432,7 +431,7 @@ def _component_identity(node: PlanNode, component: object) -> tuple[str, str | N
 # The digest payload is a JSON object with "nodes" and "terminal". Nodes are
 # sorted by ID. Each record contains its kind and dataclass fields, with an
 # adapter or selector represented by [adapter_id, config_digest] (null for an
-# absent digest). Sort object keys, codes, capabilities, and transform inputs;
+# unconfigured component). Sort object keys, codes, capabilities, and transform inputs;
 # preserve child and alternative order. Use compact, non-ASCII-escaping JSON encoded
 # as UTF-8 with surrogatepass, so astral code points and surrogate spellings
 # remain distinct in the bytes fed to SHA-256.

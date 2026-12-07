@@ -403,7 +403,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 resources = {"PipelineResource", "ResourceBag", "ResourceBagLimits"}
                 errors = {
                     "PlanDefinitionError", "ResourceUriError", "ResourceLimitError",
-                    "ResourceFormatError", "SelectionError",
+                    "ResourceFormatError", "SelectionError", "AdapterExecutionError",
                 }
                 plans = {
                     "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
@@ -411,15 +411,47 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     "SelectNode", "SinkNode", "TransformNode", "ValidateNode",
                 }
                 selectors = {"XPathSelector"}
-                exports = values | documents | resources | errors | plans | selectors
+                adapters = {
+                    "AdapterContext", "AdapterInput", "ValidationLocation", "ValidationIssue",
+                    "ValidationReport", "ValidationOutcome", "BindingView", "ValidatorAdapter",
+                    "BindingAdapter",
+                }
+                native = {
+                    "XsdValidator", "RelaxNgValidator", "SchematronValidator",
+                    "XsdBinding", "RelaxNgBinding",
+                }
+                exports = values | documents | resources | errors | plans | selectors | adapters | native
                 assert set(pipeline.__all__) == exports
                 assert len(pipeline.__all__) == len(exports)
                 for name in values:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.values"
+
+                assert "pyxsd.pipeline.errors" not in sys.modules
+                before_adapters = set(sys.modules)
+                import pyxsd.pipeline.adapters
+
+                for name in adapters:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.adapters"
+                for name in native:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.native"
+                assert pipeline.AdapterExecutionError.__module__ == "pyxsd.pipeline.errors"
+
+                class Policy:
+                    def read(self): raise AssertionError("read called")
+                    def parse(self): raise AssertionError("parse called")
+
+                pipeline.AdapterContext("validate", resource_policy=Policy())
+                pipeline.XsdBinding()
+                pipeline.RelaxNgBinding()
+                assert {
+                    name for name in set(sys.modules) - before_adapters
+                    if name.startswith("pyxsd.")
+                } <= {"pyxsd.pipeline.adapters", "pyxsd.pipeline.native", "pyxsd.pipeline.errors",
+                      "pyxsd.exceptions"}
+
                 assert "pyxsd.pipeline.documents" not in sys.modules
                 for name in documents:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.documents"
-                assert "pyxsd.pipeline.errors" not in sys.modules
                 assert "pyxsd.pipeline.resources" not in sys.modules
                 before_documents = set(sys.modules)
                 format = pipeline.FormatRef("text/xml")
@@ -431,7 +463,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert {
                     name for name in set(sys.modules) - before_documents
                     if name.startswith("pyxsd.")
-                } == {"pyxsd.pipeline.errors", "pyxsd.pipeline.resources"}
+                } == {"pyxsd.pipeline.resources"}
                 for name in errors:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.errors"
                 for name in resources:

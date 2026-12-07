@@ -3,7 +3,12 @@
 from typing import TYPE_CHECKING, Any
 
 __all__ = [
+    "AdapterContext",
+    "AdapterExecutionError",
+    "AdapterInput",
     "BindNode",
+    "BindingAdapter",
+    "BindingView",
     "CapabilityFallbackNode",
     "DocumentProvenance",
     "FormatRef",
@@ -18,11 +23,14 @@ __all__ = [
     "PlanBuilder",
     "PlanDefinitionError",
     "ProcessingPlan",
+    "RelaxNgBinding",
+    "RelaxNgValidator",
     "ResourceBag",
     "ResourceBagLimits",
     "ResourceFormatError",
     "ResourceLimitError",
     "ResourceUriError",
+    "SchematronValidator",
     "SectionProvenance",
     "SelectNode",
     "SelectionError",
@@ -31,11 +39,29 @@ __all__ = [
     "TransformNode",
     "ValidateNode",
     "ValidatedXdmView",
+    "ValidationIssue",
+    "ValidationLocation",
+    "ValidationOutcome",
+    "ValidationReport",
+    "ValidatorAdapter",
     "Validity",
     "XPathSelector",
+    "XsdBinding",
+    "XsdValidator",
 ]
 
 if TYPE_CHECKING:
+    from pyxsd.pipeline.adapters import (
+        AdapterContext,
+        AdapterInput,
+        BindingAdapter,
+        BindingView,
+        ValidationIssue,
+        ValidationLocation,
+        ValidationOutcome,
+        ValidationReport,
+        ValidatorAdapter,
+    )
     from pyxsd.pipeline.documents import (
         Occurrence,
         OccurrenceSet,
@@ -43,11 +69,19 @@ if TYPE_CHECKING:
         ValidatedXdmView,
     )
     from pyxsd.pipeline.errors import (
+        AdapterExecutionError,
         PlanDefinitionError,
         ResourceFormatError,
         ResourceLimitError,
         ResourceUriError,
         SelectionError,
+    )
+    from pyxsd.pipeline.native import (
+        RelaxNgBinding,
+        RelaxNgValidator,
+        SchematronValidator,
+        XsdBinding,
+        XsdValidator,
     )
     from pyxsd.pipeline.plans import (
         BindNode,
@@ -84,6 +118,7 @@ def __getattr__(name: str) -> Any:
 
         return getattr(documents, name)
     if name in (
+        "AdapterExecutionError",
         "PlanDefinitionError",
         "ResourceFormatError",
         "ResourceLimitError",
@@ -93,6 +128,30 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import errors
 
         return getattr(errors, name)
+    if name in (
+        "AdapterContext",
+        "AdapterInput",
+        "BindingAdapter",
+        "BindingView",
+        "ValidationIssue",
+        "ValidationLocation",
+        "ValidationOutcome",
+        "ValidationReport",
+        "ValidatorAdapter",
+    ):
+        from pyxsd.pipeline import adapters
+
+        return getattr(adapters, name)
+    if name in (
+        "RelaxNgBinding",
+        "RelaxNgValidator",
+        "SchematronValidator",
+        "XsdBinding",
+        "XsdValidator",
+    ):
+        from pyxsd.pipeline import native
+
+        return getattr(native, name)
     if name in ("PipelineResource", "ResourceBag", "ResourceBagLimits"):
         from pyxsd.pipeline import resources
 

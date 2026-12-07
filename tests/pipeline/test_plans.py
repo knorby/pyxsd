@@ -1032,11 +1032,38 @@ def test_adapter_id_is_required_and_must_be_a_nonempty_string(adapter):
         PlanBuilder().validate("check", source="input", using=adapter).build("check")
 
 
-@pytest.mark.parametrize("digest", [None, 42])
+@pytest.mark.parametrize("digest", [42, b"digest"])
 def test_present_config_digest_must_be_a_string(digest):
     selector = ConfiguredAdapter("xpath", digest)
     with pytest.raises(PlanDefinitionError, match=r"pick.*config_digest"):
         ProcessingPlan({"pick": SelectNode("pick", "input", selector)}, "pick")
+
+
+def test_validate_plan_identity_treats_explicit_none_as_an_absent_digest():
+    def build(adapter):
+        return PlanBuilder().validate("check", source="input", using=adapter).build("check")
+
+    assert build(ConfiguredAdapter("test", None)).identity == build(Adapter()).identity
+
+
+def test_select_plan_identity_treats_explicit_none_as_an_absent_digest():
+    def build(selector):
+        return ProcessingPlan({"pick": SelectNode("pick", "input", selector)}, "pick")
+
+    assert build(ConfiguredAdapter("xpath", None)).identity == build(Adapter("xpath")).identity
+
+
+def test_plan_identity_uses_the_underlying_text_of_a_digest_subclass():
+    class Digest(str):
+        def __str__(self):
+            return "different"
+
+    def build(digest):
+        selector = ConfiguredAdapter("xpath", digest)
+        return ProcessingPlan({"pick": SelectNode("pick", "input", selector)}, "pick")
+
+    assert build(Digest("digest")).identity == build("digest").identity
+    assert build(Digest("digest")).identity != build("different").identity
 
 
 def test_direct_plan_snapshots_mapping_and_computes_identity_once():

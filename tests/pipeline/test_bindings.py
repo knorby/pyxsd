@@ -1,0 +1,225 @@
+import pytest
+
+from pyxsd.exceptions import ValidationError
+from pyxsd.pipeline import (
+    AdapterContext,
+    AdapterExecutionError,
+    AdapterInput,
+    BindingAdapter,
+    BindingView,
+    RelaxNgBinding,
+    RelaxNgValidator,
+    ValidatedXdmView,
+    Validity,
+    XsdBinding,
+    XsdValidator,
+)
+from pyxsd.relaxng.schema import _parse_guard
+from pyxsd.validation import ValidationReport
+from pyxsd.xdm import as_xdm
+
+_BINDERS = [
+    (XsdBinding, XsdValidator, "xsd", "pyxsd.xsd-binding"),
+    (RelaxNgBinding, RelaxNgValidator, "relaxng", "pyxsd.relaxng-binding"),
+]
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+def test_binding_returns_the_engine_generated_root(
+    request, binder_type, validator_type, schema_name, adapter_id, source_document, monkeypatch
+):
+    schema = request.getfixturevalue(schema_name)
+    validator_input = AdapterInput(source_document)
+    outcome = validator_type(schema).validate(validator_input, AdapterContext("validate"))
+    view = outcome.validated_view
+    bind_native = type(schema)._bind_result_tree
+    calls = []
+
+    def inspect_binding(self, element, *, capture):
+        assert self is schema
+        native = bind_native(self, element, capture=capture)
+        calls.append((native, capture))
+        return native
+
+    monkeypatch.setattr(type(schema), "_bind_result_tree", inspect_binding)
+    binding = binder_type().bind(AdapterInput(source_document, view=view), AdapterContext("bind"))
+
+    [(native_document, capture)] = calls
+    assert capture is False
+    assert binding.value is native_document.root
+    assert type(binding.value) is type(outcome.binding)
+    assert binding.value is not outcome.binding
+    assert binding.validity is Validity.VALID
+    assert binding.name == "bind"
+    assert binding.source_action == "validate"
+    assert binding.validated_view is view
+    if schema_name == "xsd":
+        assert binding.value.amount == [2]
+    else:
+        assert binding.value.amount[0].typed_value == 2
+
+
+def test_invalid_xsd_binding_keeps_inspectable_partial_typed_root(xsd, invalid_document):
+    validator_input = AdapterInput(invalid_document)
+    view = XsdValidator(xsd).validate(validator_input, AdapterContext("validate")).validated_view
+    binding = XsdBinding().bind(AdapterInput(invalid_document, view=view), AdapterContext("bind"))
+    assert binding.validity is Validity.INVALID
+    assert binding.source_action == "validate"
+    assert binding.validated_view is view
+    assert binding.value.amount == [2]
+
+
+def test_invalid_relaxng_binding_keeps_inspectable_raw_root(relaxng, invalid_document):
+    validator_input = AdapterInput(invalid_document)
+    view = (
+        RelaxNgValidator(relaxng)
+        .validate(validator_input, AdapterContext("validate"))
+        .validated_view
+    )
+    binding = RelaxNgBinding().bind(
+        AdapterInput(invalid_document, view=view), AdapterContext("bind")
+    )
+    assert binding.validity is Validity.INVALID
+    assert binding.source_action == "validate"
+    assert binding.validated_view is view
+    assert [child.text_value() for child in binding.value.children] == ["2", "0"]
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+def test_binder_requires_a_validated_view_from_the_matching_engine(
+    request, binder_type, validator_type, schema_name, adapter_id, source_document
+):
+    other_schema = request.getfixturevalue("relaxng" if schema_name == "xsd" else "xsd")
+    for view in (
+        None,
+        ValidatedXdmView(
+            "validate", source_document.tree, source_document.provenance, schema_pool=other_schema
+        ),
+    ):
+        with pytest.raises(AdapterExecutionError) as caught:
+            binder_type().bind(AdapterInput(source_document, view=view), AdapterContext("bind"))
+        assert caught.value.reason == "view"
+        assert caught.value.adapter_id == adapter_id
+        assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+def test_binder_checks_the_shape_of_the_input_document(
+    request, binder_type, validator_type, schema_name, adapter_id, source_document
+):
+    schema = request.getfixturevalue(schema_name)
+    view = ValidatedXdmView(
+        "validate", source_document.tree, source_document.provenance, schema_pool=schema
+    )
+    wrong_shape = source_document.replace_xdm(as_xdm(1), action_id="wrong-shape")
+    with pytest.raises(AdapterExecutionError) as caught:
+        binder_type().bind(AdapterInput(wrong_shape, view=view), AdapterContext("bind"))
+    assert caught.value.reason == "shape"
+    assert caught.value.adapter_id == adapter_id
+    assert isinstance(caught.value.__cause__, TypeError)
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+def test_binder_wraps_native_rejection_when_no_partial_binding_is_supported(
+    request, binder_type, validator_type, schema_name, adapter_id, invalid_document, monkeypatch
+):
+    schema = request.getfixturevalue(schema_name)
+    outcome = validator_type(schema).validate(
+        AdapterInput(invalid_document), AdapterContext("validate")
+    )
+    cause = ValidationError("no partial binding", ValidationReport())
+
+    def reject_binding(self, element, *, capture):
+        assert capture is False
+        raise cause
+
+    monkeypatch.setattr(type(schema), "_bind_result_tree", reject_binding)
+    with pytest.raises(AdapterExecutionError) as caught:
+        binder_type().bind(
+            AdapterInput(invalid_document, view=outcome.validated_view), AdapterContext("bind")
+        )
+    assert caught.value.reason == "conversion"
+    assert caught.value.adapter_id == adapter_id
+    assert caught.value.__cause__ is cause
+    assert outcome.validity is Validity.INVALID
+
+
+def test_relaxng_binder_does_not_hide_the_parse_guard(relaxng, source_document):
+    view = (
+        RelaxNgValidator(relaxng)
+        .validate(AdapterInput(source_document), AdapterContext("validate"))
+        .validated_view
+    )
+    guard = _parse_guard(relaxng)
+    assert guard.acquire(blocking=False)
+    try:
+        with pytest.raises(RuntimeError, match="concurrently or reentrantly"):
+            RelaxNgBinding().bind(AdapterInput(source_document, view=view), AdapterContext("bind"))
+    finally:
+        guard.release()
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+def test_binder_requires_exact_call_values(
+    source_document, binder_type, validator_type, schema_name, adapter_id
+):
+    class DerivedInput(AdapterInput):
+        pass
+
+    class DerivedContext(AdapterContext):
+        pass
+
+    with pytest.raises(TypeError, match="input"):
+        binder_type().bind(DerivedInput(source_document), None)
+    with pytest.raises(TypeError, match="context"):
+        binder_type().bind(AdapterInput(source_document), DerivedContext("bind"))
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+def test_binder_identity_and_protocol(binder_type, validator_type, schema_name, adapter_id):
+    binder = binder_type()
+    assert isinstance(binder, BindingAdapter)
+    assert binder.adapter_id == adapter_id
+    assert type(binder.adapter_id) is str
+    assert binder.config_digest is None
+    assert not isinstance(object(), BindingAdapter)
+
+
+def test_binding_view_retains_its_value_and_plain_names():
+    class Spelling(str):
+        def __str__(self):
+            return "display spelling"
+
+    value = []
+    view = BindingView(Spelling("bind"), value, Validity.VALID, Spelling("validate"))
+    assert view.value is value
+    assert type(view.name) is str
+    assert view.name == "bind"
+    assert type(view.source_action) is str
+    assert view.source_action == "validate"
+    assert view.validated_view is None
+
+
+@pytest.mark.parametrize(
+    ("name", "validity", "source_action", "error", "match"),
+    [
+        (4, "valid", None, TypeError, "name"),
+        ("", "valid", None, ValueError, "name"),
+        ("bind", "valid", None, TypeError, "validity"),
+        ("bind", Validity.NOT_EVALUATED, None, ValueError, "validity"),
+        ("bind", Validity.VALID, 4, TypeError, "source_action"),
+        ("bind", Validity.VALID, "", ValueError, "source_action"),
+    ],
+)
+def test_binding_view_rejects_invalid_fields(name, validity, source_action, error, match):
+    with pytest.raises(error, match=match):
+        BindingView(name, object(), validity, source_action)
+
+
+def test_binding_view_requires_an_exact_validated_view(source_document):
+    class DerivedView(ValidatedXdmView):
+        pass
+
+    view = DerivedView("validate", source_document.tree, source_document.provenance)
+    with pytest.raises(TypeError, match="validated_view"):
+        BindingView("bind", object(), Validity.VALID, "validate", validated_view=view)
