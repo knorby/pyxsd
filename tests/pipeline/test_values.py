@@ -107,10 +107,10 @@ def test_provenance_rejects_a_cycle_in_its_ancestors(memory_provenance):
         DocumentProvenance(ancestor.source, (parent,))
 
 
-def _deep_history(root):
+def _deep_history(root: DocumentProvenance) -> DocumentProvenance:
     history = root
     for _ in range(3000):
-        history = DocumentProvenance(root.source, (history,), "transform")
+        history = type(root)(root.source, (history,), "transform")
     return history
 
 
@@ -175,27 +175,79 @@ def test_provenance_equality_includes_ordered_parents_and_action_id():
     assert original == DocumentProvenance(source, (before, after))
 
 
-def test_provenance_respects_parent_subclass_equality():
-    @dataclass(frozen=True, slots=True)
-    class TaggedProvenance(DocumentProvenance):
-        tag: str = ""
+@dataclass(frozen=True, slots=True)
+class TaggedProvenance(DocumentProvenance):
+    tag: int = 0
 
-        def __hash__(self) -> int:
-            return hash((DocumentProvenance.__hash__(self), self.tag))
+    def __hash__(self) -> int:
+        return self.tag
 
-    class InheritedProvenance(DocumentProvenance):
-        __slots__ = ()
 
+@pytest.fixture(scope="module")
+def deep_tagged_histories():
     source = SourceRef("memory")
-    first = DocumentProvenance(source, (TaggedProvenance(source, tag="original"),))
-    equal = DocumentProvenance(source, (TaggedProvenance(source, tag="original"),))
-    changed = DocumentProvenance(source, (TaggedProvenance(source, tag="changed"),))
-    base = DocumentProvenance(source, (DocumentProvenance(source),))
-    inherited = DocumentProvenance(source, (InheritedProvenance(source),))
+    return _deep_history(TaggedProvenance(source)), _deep_history(TaggedProvenance(source))
 
-    assert {first: "value"}[equal] == "value"
-    assert first != changed
-    assert base != inherited
+
+def test_provenance_compares_deep_tagged_histories(deep_tagged_histories):
+    original, equal = deep_tagged_histories
+    assert original is not equal
+    assert DocumentProvenance.__eq__(original, equal) is True
+
+
+def test_provenance_looks_up_deep_tagged_history_keys(deep_tagged_histories):
+    original, equal = deep_tagged_histories
+    first_key = DocumentProvenance(original.source, (original,))
+    equal_key = DocumentProvenance(equal.source, (equal,))
+    assert {first_key: "latest"}[equal_key] == "latest"
+
+
+def test_provenance_requires_the_same_class():
+    source = SourceRef("memory")
+    base = DocumentProvenance(source)
+    tagged = TaggedProvenance(source)
+    assert base != tagged
+    assert tagged != base
+    assert DocumentProvenance(source, (base,)) != DocumentProvenance(source, (tagged,))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"source": SourceRef("different")},
+        {"action_id": "different"},
+        {"details": {"revision": "2"}},
+        {"parents": (DocumentProvenance(SourceRef("memory")),)},
+    ],
+    ids=["source", "action_id", "details", "parent_count"],
+)
+def test_provenance_compares_base_fields_of_subclass_parents(changes):
+    source = SourceRef("memory")
+    original = TaggedProvenance(source)
+    changed = TaggedProvenance(**({"source": source} | changes))
+    assert DocumentProvenance(source, (original,)) != DocumentProvenance(source, (changed,))
+
+
+def test_provenance_equality_ignores_subclass_fields():
+    source = SourceRef("memory")
+    first = TaggedProvenance(source, tag=1)
+    second = TaggedProvenance(source, tag=2)
+    assert first != second
+    assert DocumentProvenance.__eq__(first, second) is True
+    assert DocumentProvenance(source, (first,)) == DocumentProvenance(source, (second,))
+
+
+def test_provenance_hash_ignores_parent_subclass_hash_overrides():
+    source = SourceRef("memory")
+    first = TaggedProvenance(source, tag=1)
+    second = TaggedProvenance(source, tag=2)
+    assert hash(first) != hash(second)
+    assert DocumentProvenance.__hash__(first) == DocumentProvenance.__hash__(second)
+
+    first_key = DocumentProvenance(source, (first,))
+    equal_key = DocumentProvenance(source, (second,))
+    assert hash(first_key) == hash(equal_key)
+    assert {first_key: "value"}[equal_key] == "value"
 
 
 def test_section_provenance_records_element_node_ids(xml_document, memory_provenance):

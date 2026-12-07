@@ -110,6 +110,11 @@ class DocumentProvenance:
     participate in equality. Invalid parents or details raise :exc:`TypeError`.
     Cycles anywhere in the ancestry raise :exc:`ValueError`. The representation
     omits parents, so its size does not grow with the history.
+
+    This class compares histories without recursion, requiring matching classes
+    and equal base fields at each position. Its equality and hashing ignore
+    extra subclass fields throughout the history. A subclass that overrides
+    either method defines the behavior of its own method.
     """
 
     source: SourceRef
@@ -134,9 +139,12 @@ class DocumentProvenance:
             details = MappingProxyType(copied)
             object.__setattr__(self, "details", details)
 
-        # Parents are already hashed, so a deep history does not recurse.
+        # Use the parents' base caches regardless of their subclass methods.
+        parent_hashes = tuple(DocumentProvenance.__hash__(parent) for parent in parents)
         object.__setattr__(
-            self, "_hash", hash((self.source, parents, self.action_id, frozenset(details.items())))
+            self,
+            "_hash",
+            hash((self.source, parent_hashes, self.action_id, frozenset(details.items()))),
         )
 
     def __eq__(self, other: object) -> bool:
@@ -152,14 +160,6 @@ class DocumentProvenance:
                 continue
             visited.add(pair)
 
-            # A parent's subclass may define equality over additional fields.
-            if left is not self and (
-                type(left).__eq__ is not DocumentProvenance.__eq__
-                or type(right).__eq__ is not DocumentProvenance.__eq__
-            ):
-                if left == right:
-                    continue
-                return False
             if (
                 type(left) is not type(right)
                 or left.source != right.source
