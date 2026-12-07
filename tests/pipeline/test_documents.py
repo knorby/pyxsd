@@ -296,13 +296,22 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 values = {"FormatRef", "SourceRef", "DocumentProvenance", "SectionProvenance",
                           "Validity"}
                 documents = {"PipelineDocument", "ValidatedXdmView", "Occurrence", "OccurrenceSet"}
-                assert set(pipeline.__all__) == values | documents
-                assert len(pipeline.__all__) == len(values | documents)
+                resources = {"PipelineResource", "ResourceBag", "ResourceBagLimits"}
+                errors = {"ResourceUriError", "ResourceLimitError", "ResourceFormatError"}
+                exports = values | documents | resources | errors
+                assert set(pipeline.__all__) == exports
+                assert len(pipeline.__all__) == len(exports)
                 for name in values:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.values"
                 assert "pyxsd.pipeline.documents" not in sys.modules
                 for name in documents:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.documents"
+                assert "pyxsd.pipeline.errors" not in sys.modules
+                for name in errors:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.errors"
+                assert "pyxsd.pipeline.resources" not in sys.modules
+                for name in resources:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.resources"
                 """
             ),
         ],

@@ -19,7 +19,7 @@ from pyxsd.xdm.nodes import XdmDocument, XdmNode
 
 if TYPE_CHECKING:
     # The resource bag is introduced separately from the document values.
-    from pyxsd.pipeline.resources import ResourceBag  # type: ignore[import-not-found]
+    from pyxsd.pipeline.resources import ResourceBag
 
 __all__ = ["Occurrence", "OccurrenceSet", "PipelineDocument", "ValidatedXdmView"]
 

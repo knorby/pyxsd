@@ -8,6 +8,12 @@ __all__ = [
     "Occurrence",
     "OccurrenceSet",
     "PipelineDocument",
+    "PipelineResource",
+    "ResourceBag",
+    "ResourceBagLimits",
+    "ResourceFormatError",
+    "ResourceLimitError",
+    "ResourceUriError",
     "SectionProvenance",
     "SourceRef",
     "ValidatedXdmView",
@@ -21,6 +27,8 @@ if TYPE_CHECKING:
         PipelineDocument,
         ValidatedXdmView,
     )
+    from pyxsd.pipeline.errors import ResourceFormatError, ResourceLimitError, ResourceUriError
+    from pyxsd.pipeline.resources import PipelineResource, ResourceBag, ResourceBagLimits
     from pyxsd.pipeline.values import (
         DocumentProvenance,
         FormatRef,
@@ -39,4 +47,12 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import documents
 
         return getattr(documents, name)
+    if name in ("ResourceFormatError", "ResourceLimitError", "ResourceUriError"):
+        from pyxsd.pipeline import errors
+
+        return getattr(errors, name)
+    if name in ("PipelineResource", "ResourceBag", "ResourceBagLimits"):
+        from pyxsd.pipeline import resources
+
+        return getattr(resources, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
