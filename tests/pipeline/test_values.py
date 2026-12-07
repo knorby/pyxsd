@@ -1,6 +1,6 @@
 """Contracts for the pipeline's format and provenance values."""
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, dataclass
 
 import pytest
 
@@ -107,17 +107,95 @@ def test_provenance_rejects_a_cycle_in_its_ancestors(memory_provenance):
         DocumentProvenance(ancestor.source, (parent,))
 
 
-def test_provenance_accepts_and_hashes_deep_ancestry(memory_provenance):
-    root = memory_provenance()
-    parent = root
+def _deep_history(root):
+    history = root
     for _ in range(3000):
-        parent = DocumentProvenance(root.source, (parent,), "transform")
+        history = DocumentProvenance(root.source, (history,), "transform")
+    return history
 
-    assert parent.source is root.source
-    assert {parent: "latest"}[parent] == "latest"
-    for _ in range(3000):
-        (parent,) = parent.parents
-    assert parent is root
+
+def test_provenance_compares_deep_independent_histories(memory_provenance):
+    original = _deep_history(memory_provenance())
+    equal = _deep_history(memory_provenance())
+    assert original is not equal
+    assert original == equal
+    assert original != _deep_history(DocumentProvenance(SourceRef("memory"), action_id="start"))
+
+
+def test_provenance_looks_up_deep_independent_history_keys(memory_provenance):
+    original = _deep_history(memory_provenance())
+    equal = _deep_history(memory_provenance())
+    assert original is not equal
+    assert {original: "latest"}[equal] == "latest"
+
+
+def test_provenance_repr_omits_deep_parent_history():
+    root = DocumentProvenance(SourceRef("invoice.xml"), action_id="first-action")
+    history = _deep_history(root)
+    text = repr(history)
+    assert text.startswith("DocumentProvenance(")
+    assert "invoice.xml" in text
+    assert "transform" in text
+    assert "first-action" not in text
+
+
+def test_provenance_compares_shared_ancestry_without_repeating_pairs():
+    depth = 12
+    comparisons = 0
+
+    class CountingSource(SourceRef):
+        __slots__ = ()
+        __hash__ = SourceRef.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            assert comparisons <= depth + 1
+            return super().__eq__(other)
+
+    left = DocumentProvenance(CountingSource("source"))
+    right = DocumentProvenance(CountingSource("source"))
+    for _ in range(depth):
+        left = DocumentProvenance(left.source, (left, left))
+        right = DocumentProvenance(right.source, (right, right))
+
+    assert left == right
+
+
+def test_provenance_equality_includes_ordered_parents_and_action_id():
+    source = SourceRef("memory")
+    before = DocumentProvenance(source, action_id="before")
+    after = DocumentProvenance(source, action_id="after")
+    original = DocumentProvenance(source, (before, after))
+
+    assert original != DocumentProvenance(source, (after, before))
+    assert original != DocumentProvenance(source, (before,))
+    assert original != DocumentProvenance(SourceRef("different"), (before, after))
+    assert original != source
+    assert original == DocumentProvenance(source, (before, after))
+
+
+def test_provenance_respects_parent_subclass_equality():
+    @dataclass(frozen=True, slots=True)
+    class TaggedProvenance(DocumentProvenance):
+        tag: str = ""
+
+        def __hash__(self) -> int:
+            return hash((DocumentProvenance.__hash__(self), self.tag))
+
+    class InheritedProvenance(DocumentProvenance):
+        __slots__ = ()
+
+    source = SourceRef("memory")
+    first = DocumentProvenance(source, (TaggedProvenance(source, tag="original"),))
+    equal = DocumentProvenance(source, (TaggedProvenance(source, tag="original"),))
+    changed = DocumentProvenance(source, (TaggedProvenance(source, tag="changed"),))
+    base = DocumentProvenance(source, (DocumentProvenance(source),))
+    inherited = DocumentProvenance(source, (InheritedProvenance(source),))
+
+    assert {first: "value"}[equal] == "value"
+    assert first != changed
+    assert base != inherited
 
 
 def test_section_provenance_records_element_node_ids(xml_document, memory_provenance):

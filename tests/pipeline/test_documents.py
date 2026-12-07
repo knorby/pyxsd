@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from collections import UserDict
 from dataclasses import FrozenInstanceError, dataclass
 from textwrap import dedent
 
@@ -96,6 +97,7 @@ def test_document_copies_sequence_but_preserves_document_and_node_identity(
     assert snapshot.xdm == (xml_document,)
     assert snapshot.tree is xml_document
     assert PipelineDocument(iter(nodes[1:]), format, provenance=source).tree is nodes[1]
+    assert PipelineDocument(iter(()), format, provenance=source).xdm == ()
     with pytest.raises(TypeError, match=r"^exactly one XDM document or node$"):
         _ = PipelineDocument(nodes, format, provenance=source).tree
     assert not hasattr(snapshot, "__dict__")
@@ -116,6 +118,24 @@ def test_document_rejects_unconverted_members_eagerly(xml_document, memory_prove
 def test_document_rejects_noniterable_xdm_input(memory_provenance):
     with pytest.raises(TypeError, match="position 0"):
         PipelineDocument(42, FormatRef("application/xml"), provenance=memory_provenance())
+
+
+@pytest.mark.parametrize(
+    "xdm",
+    [
+        {},
+        UserDict({as_xdm("key")[0]: ()}),
+        "",
+        "text",
+        b"",
+        b"text",
+        bytearray(),
+        bytearray(b"text"),
+    ],
+)
+def test_document_rejects_raw_mappings_and_strings_at_boundary(memory_provenance, xdm):
+    with pytest.raises(TypeError, match=r"xdm .*sequence or iterator.*position 0"):
+        PipelineDocument(xdm, FormatRef("application/xml"), provenance=memory_provenance())
 
 
 def test_validated_view_is_a_separate_snapshot(xml_document, memory_provenance):

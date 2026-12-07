@@ -108,11 +108,12 @@ class DocumentProvenance:
 
     Details are copied into a read-only mapping of strings to strings and
     participate in equality. Invalid parents or details raise :exc:`TypeError`.
-    Cycles anywhere in the ancestry raise :exc:`ValueError`.
+    Cycles anywhere in the ancestry raise :exc:`ValueError`. The representation
+    omits parents, so its size does not grow with the history.
     """
 
     source: SourceRef
-    parents: tuple[DocumentProvenance, ...] = ()
+    parents: tuple[DocumentProvenance, ...] = field(default=(), repr=False)
     action_id: str | None = None
     details: Mapping[str, str] = field(default_factory=lambda: _EMPTY_DETAILS)
     _hash: int = field(init=False, repr=False, compare=False)
@@ -137,6 +138,38 @@ class DocumentProvenance:
         object.__setattr__(
             self, "_hash", hash((self.source, parents, self.action_id, frozenset(details.items())))
         )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, DocumentProvenance):
+            return NotImplemented
+
+        pending = [(self, other)]
+        visited: set[tuple[int, int]] = set()
+        while pending:
+            left, right = pending.pop()
+            pair = (id(left), id(right))
+            if left is right or pair in visited:
+                continue
+            visited.add(pair)
+
+            # A parent's subclass may define equality over additional fields.
+            if left is not self and (
+                type(left).__eq__ is not DocumentProvenance.__eq__
+                or type(right).__eq__ is not DocumentProvenance.__eq__
+            ):
+                if left == right:
+                    continue
+                return False
+            if (
+                type(left) is not type(right)
+                or left.source != right.source
+                or left.action_id != right.action_id
+                or left.details != right.details
+                or len(left.parents) != len(right.parents)
+            ):
+                return False
+            pending.extend(zip(left.parents, right.parents, strict=True))
+        return True
 
     def __hash__(self) -> int:
         return self._hash

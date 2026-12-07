@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, overload
 
@@ -31,9 +31,10 @@ class PipelineDocument:
     """An immutable snapshot of an XDM sequence, format, and provenance.
 
     The sequence is copied into a tuple. The XDM items and any resources are
-    retained by identity. Non-iterable input or a sequence member that is not
-    an :class:`XdmItem` raises :exc:`TypeError`. Convert native values with
-    :func:`pyxsd.xdm.as_xdm` before constructing a snapshot.
+    retained by identity. Native mappings, text and byte strings, non-iterable
+    input, and sequence members that are not :class:`XdmItem` instances raise
+    :exc:`TypeError`. Convert native values with :func:`pyxsd.xdm.as_xdm` before
+    constructing a snapshot.
     """
 
     _xdm: XdmSequence
@@ -49,6 +50,11 @@ class PipelineDocument:
         provenance: DocumentProvenance,
         resources: ResourceBag | None = None,
     ) -> None:
+        if isinstance(xdm, (str, bytes, bytearray, Mapping)):
+            raise TypeError(
+                f"xdm must be an XDM item sequence or iterator; "
+                f"cannot read position 0 from {type(xdm).__name__}"
+            )
         try:
             items = tuple(xdm)
         except TypeError as exc:
