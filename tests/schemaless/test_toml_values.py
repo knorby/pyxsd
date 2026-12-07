@@ -500,6 +500,9 @@ def test_scalar_subclasses_are_rejected_rather_than_converted(value):
 
 
 def test_hostile_scalar_subclasses_cannot_store_an_unvalidated_value():
+    # The premise: each override would change the value a later conversion saw.
+    assert int(_ExpandingInt(1)) == 2**63
+    assert str(_SmugglingText("x")) == "\ud800"
     # The range check must not be bypassed by a conversion that runs later.
     with pytest.raises(TomlParseError):
         copy_toml_data({"x": _ExpandingInt(1)})
@@ -623,10 +626,19 @@ def test_a_timedelta_subclass_cannot_bypass_the_offset_checks(kind, offset, reas
 
 def test_a_lying_timedelta_subclass_really_does_defeat_the_plain_checks():
     # The premise of the test above: on its own, such an offset passes.
+    lying = _LyingDelta(0)
+    assert lying == timedelta(days=1)
+    assert hash(lying) == 0
     for offset, _ in _UNREPRESENTABLE_OFFSETS:
         host = _delta_of(_LyingDelta, offset)
         assert host % timedelta(minutes=1) == timedelta(0)
         assert not host >= timedelta(hours=24) and not host <= -timedelta(hours=24)
+
+
+def test_timedelta_guard_sentinels_fail_if_consulted():
+    # Every refusing override delegates to the same helper; prove it refuses.
+    with pytest.raises(AssertionError, match="__add__"):
+        _TouchyDelta.__add__(_TouchyDelta(), timedelta(0))
 
 
 def test_a_valid_offset_from_a_timedelta_subclass_is_stored_as_an_exact_timedelta():
@@ -1154,7 +1166,7 @@ def test_buffers_over_the_byte_budget_are_rejected_before_they_are_copied():
         assert _peak_bytes_rejecting(source) < _TRIVIAL_ALLOCATION
 
 
-def test_allocation_ceiling_excludes_tracing_that_was_already_running():
+def _assert_allocation_ceiling_with_a_baseline():
     # A traced allocation held across the measurement is baseline, not cost.
     # Before the baseline was subtracted, this 256 KiB object alone exceeded
     # the ceiling even though the rejected input is never copied.
@@ -1172,7 +1184,20 @@ def test_allocation_ceiling_excludes_tracing_that_was_already_running():
             tracemalloc.start()
 
 
-def test_an_in_budget_binary_source_pays_one_checked_copy():
+def test_allocation_ceiling_excludes_tracing_that_was_already_running():
+    _assert_allocation_ceiling_with_a_baseline()
+
+
+def test_allocation_ceiling_restores_tracing_that_was_already_running():
+    tracemalloc.start()
+    try:
+        _assert_allocation_ceiling_with_a_baseline()
+        assert tracemalloc.is_tracing()
+    finally:
+        tracemalloc.stop()
+
+
+def _binary_copy_peak():
     # ``_read_source`` takes ``bytes(view)`` after the budget check: one exact,
     # input-sized copy that makes ``__bytes__`` overrides irrelevant and keeps
     # decoding off a mutable buffer. It is not a second document copy; the
@@ -1190,7 +1215,21 @@ def test_an_in_budget_binary_source_pays_one_checked_copy():
     finally:
         if not tracing:
             tracemalloc.stop()
-    assert len(raw) < peak < 5 * len(raw)
+    return peak, len(raw)
+
+
+def test_an_in_budget_binary_source_pays_one_checked_copy():
+    peak, size = _binary_copy_peak()
+    assert size < peak < 5 * size
+
+
+def test_the_binary_copy_measurement_works_under_existing_tracing():
+    tracemalloc.start()
+    try:
+        peak, size = _binary_copy_peak()
+    finally:
+        tracemalloc.stop()
+    assert size < peak < 5 * size
 
 
 def test_the_byte_budget_decides_before_in_memory_text_is_validated():
@@ -1202,6 +1241,8 @@ def test_the_byte_budget_decides_before_in_memory_text_is_validated():
 
 
 def test_a_source_subclass_cannot_misreport_its_size():
+    lying = _LyingText("x")
+    assert (len(lying), lying.isascii(), lying.encode()) == (1, True, b"")
     for source in (_LyingText("x = 1" + " " * 32), _LyingBytes(b"x = 1" + b" " * 32)):
         with pytest.raises(TomlLimitError, match=f"max_bytes={_BUDGET}"):
             decode_toml(source, limits=TomlLimits(max_bytes=_BUDGET))
@@ -1209,6 +1250,10 @@ def test_a_source_subclass_cannot_misreport_its_size():
 
 
 def test_no_method_of_a_text_source_subclass_is_consulted():
+    sentinel = _TouchyText("x")
+    for probe in (lambda: len(sentinel), sentinel.isascii, sentinel.encode):
+        with pytest.raises(AssertionError):
+            probe()
     text = _TouchyText('s = "\u00e9"')
     assert decode_toml(text, limits=TomlLimits(max_bytes=8)) == {"s": "\u00e9"}
     assert decode_toml(text) == {"s": "\u00e9"}
@@ -1240,6 +1285,7 @@ def test_a_binary_source_is_capped_by_its_buffer_size():
 
 
 def test_a_binary_stream_chunk_is_read_from_its_buffer():
+    assert bytes(_HauntedBytes(b"")) == b"\nz = 3"
     inflated = _WholeChunks([_InflatingBytes(b"a = 1")], end=b"")
     assert decode_toml(inflated, limits=TomlLimits(max_bytes=_BUDGET)) == {"a": 1}
     # An empty-backed chunk must not contribute content either.
@@ -1248,6 +1294,7 @@ def test_a_binary_stream_chunk_is_read_from_its_buffer():
 
 
 def test_a_binary_stream_chunk_cannot_signal_a_false_end_of_input():
+    assert bytes(_EmptyingBytes(b"x = 1")) == b""
     stream = _WholeChunks([_EmptyingBytes(b"x = 1"), b"\ny = 2"], end=b"")
     assert decode_toml(stream) == {"x": 1, "y": 2}
     # A genuinely empty chunk still ends the stream.

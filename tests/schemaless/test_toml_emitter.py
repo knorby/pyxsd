@@ -174,12 +174,6 @@ class _Offset(tzinfo):
         assert dt is not None and dt.fold == self.fold
         return self.offset
 
-    def dst(self, dt: datetime | None) -> None:
-        return None
-
-    def tzname(self, dt: datetime | None) -> str:
-        return "host zone"
-
 
 def test_host_containers_and_offset_are_normalized_before_emission():
     offset = _Offset(timedelta(hours=5, minutes=45), fold=1)
@@ -205,6 +199,15 @@ class _HostKey(str):
 
 class _HostInt(IntEnum):
     MEMBER = 1
+
+
+def test_repr_sentinels_fail_if_emission_asks_for_them():
+    # The rejection tests below prove the emitter never asks; this proves the
+    # sentinels would still fail the test loudly if that changed.
+    with pytest.raises(pytest.fail.Exception, match="unsupported object's repr"):
+        repr(_HostObject())
+    with pytest.raises(pytest.fail.Exception, match="host key's repr"):
+        repr(_HostKey("bad"))
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import math
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from types import MappingProxyType
+from unittest.mock import Mock
 
 import pytest
 
@@ -319,15 +320,11 @@ def test_converter_may_supply_an_empty_sequence_or_a_host_value():
 
 
 def test_values_outside_the_model_are_rejected_before_the_converter():
-    calls = []
-
-    def converter(pointer, value):
-        calls.append(pointer)
-        return XdmAtomic.integer(0)
+    converter = Mock(return_value=XdmAtomic.integer(0))
 
     with pytest.raises(TypeError, match="not a native TOML scalar"):
         toml_to_xdm({"a": Decimal("1.5")}, converter)
-    assert calls == []
+    converter.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -487,11 +484,10 @@ def test_native_document_xdm_skips_pointer_work_even_for_deep_table_keys(monkeyp
         value = {key: value}
     doc = from_toml_data(value)
 
-    def unused_escape(segment):
-        pytest.fail(f"native XDM did not need to escape the pointer segment {segment!r}")
-
+    unused_escape = Mock(side_effect=AssertionError("native XDM escaped a pointer segment"))
     monkeypatch.setattr(toml_xdm, "escape_pointer_segment", unused_escape)
     sequence = doc.to_xdm()
+    unused_escape.assert_not_called()
     for _ in range(depth):
         [table] = sequence
         sequence = table.get(XdmAtomic.string(key))
