@@ -1,3 +1,5 @@
+from io import BytesIO
+
 import pytest
 
 from pyxsd.exceptions import ValidationError
@@ -14,9 +16,11 @@ from pyxsd.pipeline import (
     XsdBinding,
     XsdValidator,
 )
-from pyxsd.relaxng.schema import _parse_guard
+from pyxsd.relaxng.schema import RelaxNGSchema, _parse_guard
+from pyxsd.schema import Schema
 from pyxsd.validation import ValidationReport
 from pyxsd.xdm import as_xdm
+from pyxsd.xdm import document as xdm_document
 
 _BINDERS = [
     (XsdBinding, XsdValidator, "xsd", "pyxsd.xsd-binding"),
@@ -142,6 +146,67 @@ def test_binder_wraps_native_rejection_when_no_partial_binding_is_supported(
     assert caught.value.adapter_id == adapter_id
     assert caught.value.__cause__ is cause
     assert outcome.validity is Validity.INVALID
+
+
+@pytest.mark.parametrize(
+    ("binder_type", "schema_type", "grammar", "code"),
+    [
+        pytest.param(
+            XsdBinding,
+            Schema,
+            b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="invoice" type="xs:string"/>
+              <xs:element name="invoice" type="xs:string"/>
+            </xs:schema>""",
+            "declaration-duplicate",
+            id="xsd",
+        ),
+        pytest.param(
+            RelaxNgBinding,
+            RelaxNGSchema,
+            b"""<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+              <start><ref name="missing"/></start>
+            </grammar>""",
+            "relaxng-undefined-reference",
+            id="relaxng",
+        ),
+    ],
+)
+def test_binder_propagates_real_invalid_schema_before_conversion(
+    binder_type, schema_type, grammar, code, source_document, monkeypatch
+):
+    schema = schema_type.compile(BytesIO(grammar))
+    view = ValidatedXdmView(
+        "validate", source_document.tree, source_document.provenance, schema_pool=schema
+    )
+    require_valid = schema_type.require_valid
+    native_errors = []
+
+    def record_native_failure(self):
+        try:
+            require_valid(self)
+        except ValidationError as error:
+            native_errors.append(error)
+            raise
+
+    convert = xdm_document.element_from_xdm
+    conversions = []
+
+    def record_conversion(node, namespace_context):
+        conversions.append(node)
+        return convert(node, namespace_context)
+
+    monkeypatch.setattr(schema_type, "require_valid", record_native_failure)
+    monkeypatch.setattr(xdm_document, "element_from_xdm", record_conversion)
+    with pytest.raises(ValidationError, match="the schema is not valid") as caught:
+        binder_type().bind(AdapterInput(source_document, view=view), AdapterContext("bind"))
+
+    [native_error] = native_errors
+    assert caught.value is native_error
+    assert caught.value.__cause__ is None
+    assert caught.value.report is schema.report
+    assert [issue.code for issue in caught.value.report] == [code]
+    assert conversions == []
 
 
 def test_relaxng_binder_does_not_hide_the_parse_guard(relaxng, source_document):

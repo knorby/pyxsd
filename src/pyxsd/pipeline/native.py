@@ -66,10 +66,19 @@ def _input_tree(input: AdapterInput, adapter_id: str) -> XdmNode:
 
 def _convert_tree(input: AdapterInput, schema: _GrammarSchema, adapter_id: str) -> Element:
     from pyxsd.xdm.document import element_from_xdm
-    from pyxsd.xdm.nodes import XdmDocument
+    from pyxsd.xdm.nodes import NodeKind, XdmDocument
 
     tree = _input_tree(input, adapter_id)
-    root = tree.root_element if isinstance(tree, XdmDocument) else tree
+    root = tree
+    if isinstance(tree, XdmDocument):
+        elements = tuple(child for child in tree.children if child.kind is NodeKind.ELEMENT)
+        if len(elements) != 1:
+            raise AdapterExecutionError(
+                f"input requires exactly one element child; found {len(elements)}",
+                adapter_id=adapter_id,
+                reason="shape",
+            )
+        (root,) = elements
     try:
         return element_from_xdm(root, schema.namespace_context)
     except Exception as exc:
@@ -255,7 +264,6 @@ class SchematronValidator:
         """Run the native rules on the supplied document or element node."""
         from pyxsd.schematron.model import _node_issue_location
         from pyxsd.schematron.svrl import _issue_message
-        from pyxsd.xdm.nodes import XdmDocument
 
         _check_call(input, context)
         tree = _input_tree(input, self.adapter_id)
@@ -264,18 +272,13 @@ class SchematronValidator:
         issues = []
         for outcome in report.outcomes:
             node = outcome.primary_subject
-            # Native path reconstruction requires a document-rooted tree.
-            location = (
-                _node_issue_location(node)
-                if isinstance(node.root, XdmDocument)
-                else node.source_location()
-            )
-            path = None if location is None else location.path
+            location = _node_issue_location(node)
+            node_id = str(node.node_id) if node.root is tree else None
             issues.append(
                 ValidationIssue(
                     "schematron-invalid",
                     _issue_message(outcome),
-                    location=ValidationLocation(str(node.node_id), path, native=location),
+                    location=ValidationLocation(node_id, location.path, native=location),
                     native=outcome,
                 )
             )
@@ -302,6 +305,7 @@ def _bind_view(
             reason="view",
         )
     schema = view.schema_pool
+    schema.require_valid()
     element = _convert_tree(input, schema, adapter_id)
     try:
         document = schema._bind_result_tree(element, capture=False)

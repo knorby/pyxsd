@@ -2,6 +2,7 @@ import json
 import re
 import sys
 from dataclasses import FrozenInstanceError
+from xml.etree import ElementTree as ET
 
 import pytest
 
@@ -34,6 +35,7 @@ from pyxsd.resource_policy import ResourcePolicy
 from pyxsd.xdm import as_xdm
 from pyxsd.xdm import document as xdm_document
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xslt.runtime.builder import ResultBuilder, _NodeFactory
 
 _VALIDATORS = [
     (XsdValidator, "xsd", "pyxsd.xsd", "xsd-invalid"),
@@ -188,7 +190,8 @@ def test_schematron_successful_report_does_not_change_validity(source_document):
     assert issue.location.node_id == str(source_document.tree.node_id)
 
 
-def test_schematron_can_project_a_diagnostic_on_an_element_rooted_tree(schematron, source_document):
+@pytest.fixture
+def detached_document(source_document):
     origin = source_document.tree
     carrier = XdmDocument(
         source_name=origin.source_name,
@@ -216,18 +219,71 @@ def test_schematron_can_project_a_diagnostic_on_an_element_rooted_tree(schematro
         value="detached",
     )
     node._append_child(text)
-    document = source_document.replace_xdm((node,), action_id="detached")
+    return source_document.replace_xdm((node,), action_id="detached")
 
+
+def test_schematron_can_project_a_diagnostic_on_an_element_rooted_tree(
+    schematron, detached_document
+):
     result = SchematronValidator(schematron).validate(
-        AdapterInput(document), AdapterContext("rules")
+        AdapterInput(detached_document), AdapterContext("rules")
     )
     assert result.validity is Validity.INVALID
     issue, text_issue = result.report
+    path = (PathStep("amount", 1),)
     assert issue.message == "Positive amount required"
     assert issue.location.node_id == "1"
     assert issue.location.path == path
     assert text_issue.message == "Text finding"
-    assert text_issue.location == ValidationLocation(node_id="2")
+    assert text_issue.location.node_id == "2"
+    assert text_issue.location.path == (*path, PathStep("#text", 1))
+
+
+@pytest.mark.parametrize("serialization", ["svrl", "json"])
+def test_schematron_serializes_findings_on_an_element_rooted_tree(
+    schematron, detached_document, serialization
+):
+    result = SchematronValidator(schematron).validate(
+        AdapterInput(detached_document), AdapterContext("rules")
+    )
+    expected = ["/amount[1]", "/amount[1]/text()[1]"]
+    if serialization == "svrl":
+        svrl = ET.fromstring(result.native_report.to_svrl())
+        assert [node.attrib["location"] for node in svrl.findall(".//{*}failed-assert")] == expected
+    else:
+        payload = json.loads(result.native_report.to_json())
+        assert payload["document"]["path"] == "/amount[1]"
+        assert [outcome["subjects"][0]["path"] for outcome in payload["outcomes"]] == expected
+
+
+def test_schematron_omits_source_node_id_for_a_subordinate_finding(tmp_path, source_document):
+    from pyxsd.schematron import SchematronSchema
+
+    primary = tmp_path / "primary.xml"
+    subordinate = tmp_path / "subordinate.xml"
+    primary.write_text("<invoice><amount>primary</amount></invoice>", encoding="utf-8")
+    subordinate.write_text("<invoice><amount>subordinate</amount></invoice>", encoding="utf-8")
+    tree = XdmDocument.parse(primary)
+    document = source_document.replace_xdm((tree,), action_id="load")
+    schema = SchematronSchema.compile(
+        b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <pattern documents="'subordinate.xml'">
+            <rule context="amount"><assert test="false()"><value-of select="."/></assert></rule>
+          </pattern>
+        </schema>"""
+    )
+
+    result = SchematronValidator(schema).validate(AdapterInput(document), AdapterContext("rules"))
+
+    same_tree, other_tree = result.report
+    assert same_tree.message == "primary"
+    assert other_tree.message == "subordinate"
+    assert same_tree.location.node_id == str(tree.root_element.children[0].node_id)
+    assert other_tree.native.primary_subject.node_id == int(same_tree.location.node_id)
+    assert other_tree.location.node_id is None
+    assert other_tree.location.path == (*_INVOICE, PathStep("amount", 1))
+    assert other_tree.location.native == other_tree.native.primary_subject.source_location()
+    assert other_tree.native.document_uri == subordinate.resolve().as_uri()
 
 
 @pytest.mark.parametrize(("adapter_type", "schema_name", "adapter_id", "code"), _VALIDATORS)
@@ -298,6 +354,30 @@ def test_wrong_xdm_shape_is_an_operational_failure(
     assert caught.value.reason == "shape"
     assert caught.value.adapter_id == adapter_id
     assert isinstance(caught.value.__cause__, TypeError)
+
+
+@pytest.mark.parametrize(("adapter_type", "schema_name"), _GRAMMARS)
+@pytest.mark.parametrize("element_count", [0, 2])
+def test_grammar_validator_rejects_constructed_document_with_wrong_element_count(
+    request, adapter_type, schema_name, element_count, source_document
+):
+    builder = ResultBuilder(_NodeFactory())
+    if element_count == 2:
+        builder.element("invoice", attributes=(("version", "1"),))
+        builder.element("amount")
+        builder.text("2")
+        builder.end_element()
+        builder.end_element()
+        builder.element("extra")
+        builder.end_element()
+    tree = builder.to_tree()
+    document = source_document.replace_xdm((tree,), action_id="construct")
+    adapter = adapter_type(request.getfixturevalue(schema_name))
+
+    with pytest.raises(AdapterExecutionError, match=rf"\b{element_count}\b") as caught:
+        adapter.validate(AdapterInput(document), AdapterContext("validate"))
+    assert caught.value.reason == "shape"
+    assert caught.value.adapter_id == adapter.adapter_id
 
 
 @pytest.mark.parametrize(("adapter_type", "schema_name"), _GRAMMARS)
