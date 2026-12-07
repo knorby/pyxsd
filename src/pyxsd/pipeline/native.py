@@ -6,27 +6,18 @@ import hashlib
 import json
 import sys
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+# Resolve public annotations through the lazy package, without loading XDM here.
+import pyxsd.pipeline as _pipeline
 from pyxsd.exceptions import ValidationError
-from pyxsd.pipeline.adapters import (
-    AdapterContext,
-    AdapterInput,
-    BindingView,
-    ImportedOccurrence,
-    ImportOutcome,
-    ValidationIssue,
-    ValidationLocation,
-    ValidationOutcome,
-    ValidationReport,
-)
-from pyxsd.pipeline.documents import Occurrence, PipelineDocument
 from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, Remediation
 from pyxsd.pipeline.values import DocumentProvenance, FormatRef, Validity
 
 if TYPE_CHECKING:
+    from typing import Literal
     from xml.etree.ElementTree import Element
 
     from referencing import Registry
@@ -56,14 +47,16 @@ _OptionScalar = bool | int | float | str | None
 _Option = _OptionScalar | tuple[_OptionScalar, ...]
 
 
-def _check_call(input: AdapterInput, context: AdapterContext) -> None:
+def _check_call(input: _pipeline.AdapterInput, context: _pipeline.AdapterContext) -> None:
+    from pyxsd.pipeline.adapters import AdapterContext, AdapterInput
+
     if type(input) is not AdapterInput:
         raise TypeError("input must be an AdapterInput")
     if type(context) is not AdapterContext:
         raise TypeError("context must be an AdapterContext")
 
 
-def _input_tree(input: AdapterInput, adapter_id: str) -> XdmNode:
+def _input_tree(input: _pipeline.AdapterInput, adapter_id: str) -> XdmNode:
     from pyxsd.xdm.nodes import NodeKind, XdmDocument
 
     try:
@@ -84,7 +77,9 @@ def _is_in_tree(node: XdmNode, tree: XdmNode) -> bool:
     return False
 
 
-def _convert_tree(input: AdapterInput, schema: _GrammarSchema, adapter_id: str) -> Element:
+def _convert_tree(
+    input: _pipeline.AdapterInput, schema: _GrammarSchema, adapter_id: str
+) -> Element:
     from pyxsd.xdm.document import element_from_xdm
     from pyxsd.xdm.nodes import NodeKind, XdmDocument
 
@@ -113,7 +108,9 @@ def _validity(valid: bool) -> Validity:
 
 def _grammar_issue(
     issue: NativeIssue, nodes: dict[tuple[PathStep, ...], XdmNode], code: str
-) -> ValidationIssue:
+) -> _pipeline.ValidationIssue:
+    from pyxsd.pipeline.adapters import ValidationIssue, ValidationLocation
+
     location = issue.location
     if location is None:
         projected = ValidationLocation()
@@ -128,7 +125,9 @@ def _grammar_issue(
     return ValidationIssue(code, issue.message, location=projected, native=issue)
 
 
-def _grammar_report(document: Document, xdm: XdmDocument, code: str) -> ValidationReport:
+def _grammar_report(document: Document, xdm: XdmDocument, code: str) -> _pipeline.ValidationReport:
+    from pyxsd.pipeline.adapters import ValidationReport
+
     issues = tuple(document.report)
     if not issues:
         return ValidationReport()
@@ -141,8 +140,13 @@ def _grammar_report(document: Document, xdm: XdmDocument, code: str) -> Validati
 
 
 def _validate_grammar(
-    input: AdapterInput, context: AdapterContext, schema: _GrammarSchema, adapter_id: str, code: str
-) -> ValidationOutcome:
+    input: _pipeline.AdapterInput,
+    context: _pipeline.AdapterContext,
+    schema: _GrammarSchema,
+    adapter_id: str,
+    code: str,
+) -> _pipeline.ValidationOutcome:
+    from pyxsd.pipeline.adapters import ValidationOutcome
     from pyxsd.pipeline.documents import ValidatedXdmView
 
     _check_call(input, context)
@@ -185,7 +189,9 @@ class XsdValidator:
         if not isinstance(self.schema, Schema):
             raise TypeError("schema must be a compiled Schema")
 
-    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+    def validate(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.ValidationOutcome:
         """Return the native assessment or raise a shape or conversion error.
 
         Native schema operation exceptions propagate unchanged.
@@ -213,7 +219,9 @@ class RelaxNgValidator:
         if not isinstance(self.schema, RelaxNGSchema):
             raise TypeError("schema must be a compiled RelaxNGSchema")
 
-    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+    def validate(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.ValidationOutcome:
         """Return the native assessment or raise a shape or conversion error.
 
         Native schema operation exceptions, including the parse guard, propagate
@@ -280,8 +288,16 @@ class SchematronValidator:
         object.__setattr__(self, "_options", pairs)
         object.__setattr__(self, "config_digest", digest)
 
-    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+    def validate(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.ValidationOutcome:
         """Run the native rules and project locations only within the supplied tree."""
+        from pyxsd.pipeline.adapters import (
+            ValidationIssue,
+            ValidationLocation,
+            ValidationOutcome,
+            ValidationReport,
+        )
         from pyxsd.schematron.model import _node_issue_location
         from pyxsd.schematron.svrl import _issue_message
         from pyxsd.xdm.nodes import XdmNode
@@ -317,11 +333,13 @@ class SchematronValidator:
 
 
 def _bind_view(
-    input: AdapterInput,
-    context: AdapterContext,
+    input: _pipeline.AdapterInput,
+    context: _pipeline.AdapterContext,
     schema_type: type[_GrammarSchema],
     adapter_id: str,
-) -> BindingView:
+) -> _pipeline.BindingView:
+    from pyxsd.pipeline.adapters import BindingView
+
     _check_call(input, context)
     view = input.view
     if view is None or not isinstance(view.schema_pool, schema_type):
@@ -355,7 +373,9 @@ class XsdBinding:
     adapter_id: ClassVar[str] = "pyxsd.xsd-binding"
     config_digest: ClassVar[None] = None
 
-    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+    def bind(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.BindingView:
         """Bind the source tree with the prior view's schema, without XDM capture.
 
         A partial root that the engine returns remains inspectable on an
@@ -374,7 +394,9 @@ class RelaxNgBinding:
     adapter_id: ClassVar[str] = "pyxsd.relaxng-binding"
     config_digest: ClassVar[None] = None
 
-    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+    def bind(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.BindingView:
         """Bind the source tree with the prior view's schema, without XDM capture.
 
         A partial root that the engine returns remains inspectable on an
@@ -434,20 +456,31 @@ def _canonical_type_policy(types: TypePolicy) -> tuple[TypePolicy, dict[str, _Js
 
     built_in_names = {id(adapter): name for name, adapter in _BUILTINS.items()}
     pins = {}
-    names: dict[str, _JsonValue] = {}
     for pointer, pin in types.pins.items():
         pointer = str.__str__(pointer)
         try:
-            adapter = types.resolve(pin)
-            names[pointer] = built_in_names[id(adapter)]
+            adapter = types.resolve(str.__str__(pin)) if isinstance(pin, str) else pin
+            pins[pointer] = _BUILTINS[built_in_names[id(adapter)]]
         except (KeyError, TypeError, ValueError) as exc:
             raise TypeError(
                 f"custom scalar pin {pointer!r} cannot contribute to a deterministic "
                 "configuration digest"
             ) from exc
-        pins[pointer] = adapter
-    mode = str.__str__(types.mode)
-    return type(types)(types.mode, pins), {"mode": mode, "pins": names}
+    mode = cast("Literal['lexical', 'native', 'infer']", str.__str__(types.mode))
+    policy = type(types)(mode, pins)
+    names: dict[str, _JsonValue] = {
+        pointer: built_in_names[id(adapter)] for pointer, adapter in policy.pins.items()
+    }
+    return policy, {"mode": policy.mode, "pins": names}
+
+
+def _canonical_limits(limits: JsonLimits) -> JsonLimits:
+    """Rebuild limits from exact integers so the executed object is the hashed one."""
+    values = {}
+    for option in fields(limits):
+        value = getattr(limits, option.name)
+        values[option.name] = None if value is None else int.__int__(value)
+    return type(limits)(**values)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -471,6 +504,8 @@ class JsonTextImporter:
     ) -> None:
         _check_loaded_option(limits, "limits", "pyxsd.schemaless", "JsonLimits")
         _check_loaded_option(types, "types", "pyxsd.schemaless", "TypePolicy")
+        if limits is not None:
+            limits = _canonical_limits(limits)
         policy_config = None
         if types is not None:
             types, policy_config = _canonical_type_policy(types)
@@ -483,13 +518,18 @@ class JsonTextImporter:
         object.__setattr__(self, "_types", types)
         object.__setattr__(self, "config_digest", digest)
 
-    def import_occurrence(self, occurrence: Occurrence, context: AdapterContext) -> ImportOutcome:
+    def import_occurrence(
+        self, occurrence: _pipeline.Occurrence, context: _pipeline.AdapterContext
+    ) -> _pipeline.ImportOutcome:
         """Import one selection, keeping the engine's native document unchanged.
 
         :raises TypeError: If the arguments do not have their exact declared types.
         :raises AdapterExecutionError: If the item is neither atomic nor a text node.
         :raises ~pyxsd.schemaless.JsonParseError: If the text is not strict JSON.
         """
+        from pyxsd.pipeline.adapters import AdapterContext, ImportOutcome
+        from pyxsd.pipeline.documents import Occurrence, PipelineDocument
+
         if type(occurrence) is not Occurrence:
             raise TypeError("occurrence must be an Occurrence")
         if type(context) is not AdapterContext:
@@ -602,7 +642,9 @@ class JsonSchemaValidator:
         object.__setattr__(self, "_format_typing", format_typing)
         object.__setattr__(self, "config_digest", digest)
 
-    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+    def validate(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.ValidationOutcome:
         """Assess the native JSON and report pointers alongside the XML location.
 
         Instance errors produce an invalid outcome. An invalid schema or a
@@ -612,6 +654,14 @@ class JsonSchemaValidator:
             JSON occurrence with its document.
         :raises CapabilityUnavailable: If the optional JSON Schema extra is missing.
         """
+        from pyxsd.pipeline.adapters import (
+            ImportedOccurrence,
+            ValidationIssue,
+            ValidationLocation,
+            ValidationOutcome,
+            ValidationReport,
+        )
+
         _check_call(input, context)
 
         from pyxsd.resource_policy import ResourcePolicyError

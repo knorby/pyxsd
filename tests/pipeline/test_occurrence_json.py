@@ -382,6 +382,55 @@ class _Text(str):
         return "override must not be used"
 
 
+class _MisleadingText(str):
+    def __eq__(self, other):
+        return other == "native"
+
+    def __hash__(self):
+        return hash("native")
+
+
+class _NameImpostor:
+    def __eq__(self, other):
+        return other == "integer"
+
+    def __hash__(self):
+        return hash("integer")
+
+
+class _ByteLimit(int):
+    def __lt__(self, other):
+        return False
+
+
+def test_importer_executes_the_plain_inference_mode_it_hashes(valid_occurrence):
+    source = replace(valid_occurrence, item=XdmAtomic.string('"42"'), node_id=None)
+    plain = JsonTextImporter(types=schemaless.TypePolicy.infer())
+    disguised = JsonTextImporter(types=schemaless.TypePolicy(_MisleadingText("infer")))
+    assert disguised.config_digest == plain.config_digest
+    actual = _import(source, disguised).document.xdm
+    assert actual == _import(source, plain).document.xdm
+    assert actual[0].value == 42
+
+
+def test_importer_resolves_pins_by_plain_name(valid_occurrence):
+    source = replace(valid_occurrence, item=XdmAtomic.string('"42"'), node_id=None)
+    plain = JsonTextImporter(types=schemaless.TypePolicy.native().with_pin("", "integer"))
+    disguised = JsonTextImporter(
+        types=schemaless.TypePolicy("native", {"": _MisleadingText("integer")})
+    )
+    assert disguised.config_digest == plain.config_digest
+    assert _import(source, disguised).document.xdm[0].value == 42
+
+
+def test_importer_executes_the_plain_limits_it_hashes(valid_occurrence):
+    plain = JsonTextImporter(limits=schemaless.JsonLimits(max_bytes=1))
+    disguised = JsonTextImporter(limits=schemaless.JsonLimits(max_bytes=_ByteLimit(1)))
+    assert disguised.config_digest == plain.config_digest
+    with pytest.raises(schemaless.JsonLimitError):
+        _import(valid_occurrence, disguised)
+
+
 class _Occurrence(Occurrence):
     pass
 
@@ -587,7 +636,10 @@ def test_importer_digest_covers_limits_mode_pin_keys_and_builtin_names():
     assert JsonTextImporter(limits=limits).config_digest != digest
 
 
-@pytest.mark.parametrize("pin", [schemaless.ScalarAdapter(int, str), "unknown-scalar-type", None])
+@pytest.mark.parametrize(
+    "pin",
+    [schemaless.ScalarAdapter(int, str), "unknown-scalar-type", None, _NameImpostor()],
+)
 def test_importer_rejects_nonbuiltin_pins_by_key(pin):
     types = schemaless.TypePolicy("native", {"/custom": pin})
     with pytest.raises(TypeError, match=r"custom scalar pin.*'/custom'.*deterministic"):

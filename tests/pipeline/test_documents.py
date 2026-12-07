@@ -5,22 +5,69 @@ import sys
 from collections import UserDict
 from dataclasses import FrozenInstanceError, dataclass
 from textwrap import dedent
+from typing import get_type_hints
 
 import pytest
 
 from pyxsd.locations import PathStep
 from pyxsd.pipeline import (
+    AdapterContext,
+    AdapterInput,
     DocumentProvenance,
     FormatRef,
+    ImportedOccurrence,
+    ImportOutcome,
     Occurrence,
     OccurrenceSet,
     PipelineDocument,
     ResourceBag,
+    SchematronValidator,
     SectionProvenance,
     SourceRef,
     ValidatedXdmView,
+    ValidationOutcome,
 )
-from pyxsd.xdm import XdmArray, as_xdm
+from pyxsd.xdm import XdmArray, XdmItem, XdmSequence, as_xdm
+from pyxsd.xdm.nodes import XdmDocument, XdmNode
+
+_ERROR_MODULES = {"pyxsd.exceptions", "pyxsd.pipeline.errors"}
+_NATIVE_MODULES = _ERROR_MODULES | {"pyxsd.pipeline.native", "pyxsd.pipeline.values"}
+_ADAPTER_MODULES = {
+    "pyxsd._diagnostic_encoding",
+    "pyxsd.dtd_declarations",
+    "pyxsd.exceptions",
+    "pyxsd.locations",
+    "pyxsd.namespaces",
+    "pyxsd.pipeline.adapters",
+    "pyxsd.pipeline.documents",
+    "pyxsd.pipeline.values",
+    "pyxsd.resource_policy",
+    "pyxsd.source_spans",
+    "pyxsd.validation",
+    "pyxsd.xdm",
+    "pyxsd.xdm.nodes",
+    "pyxsd.xdm.values",
+    "pyxsd.xml_policy",
+    "pyxsd.xsd_data_types",
+}
+
+
+def test_public_xdm_type_hints_resolve_to_runtime_classes():
+    assert get_type_hints(Occurrence)["item"] is XdmItem
+    assert get_type_hints(ValidatedXdmView)["xdm"] == XdmDocument | XdmNode
+    assert get_type_hints(PipelineDocument.tree.fget)["return"] == XdmDocument | XdmNode
+    assert get_type_hints(PipelineDocument.xdm.fget)["return"] == XdmSequence
+    assert get_type_hints(ImportedOccurrence)["item"] is XdmItem
+    assert get_type_hints(ImportedOccurrence)["document"] is PipelineDocument
+    assert get_type_hints(ImportOutcome)["document"] is PipelineDocument
+
+
+def test_existing_native_adapter_method_hints_stay_resolvable():
+    assert get_type_hints(SchematronValidator.validate) == {
+        "input": AdapterInput,
+        "context": AdapterContext,
+        "return": ValidationOutcome,
+    }
 
 
 def test_transform_provenance_preserves_original_source(xml_document):
@@ -384,7 +431,7 @@ def test_occurrence_set_rejects_wrong_types_and_ordinals(memory_provenance):
 
 
 def test_pipeline_import_only_loads_the_package_until_access():
-    subprocess.run(
+    completed = subprocess.run(
         [
             sys.executable,
             "-c",
@@ -447,12 +494,10 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert {
                     name for name in set(sys.modules) - before_adapters
                     if name.startswith("pyxsd.")
-                } == {"pyxsd.pipeline.adapters", "pyxsd.pipeline.native", "pyxsd.pipeline.errors",
-                      "pyxsd.pipeline.documents", "pyxsd.exceptions", "pyxsd.locations"}
+                } == set(sys.argv[1:])
 
                 for name in documents:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.documents"
-                import pyxsd.xdm
 
                 assert "pyxsd.pipeline.resources" not in sys.modules
                 before_documents = set(sys.modules)
@@ -465,7 +510,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert {
                     name for name in set(sys.modules) - before_documents
                     if name.startswith("pyxsd.")
-                } == {"pyxsd.pipeline.resources", "pyxsd.source_spans", "pyxsd.xdm.nodes"}
+                } == {"pyxsd.pipeline.resources"}
                 for name in errors:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.errors"
 
@@ -497,6 +542,45 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.selectors"
                 """
             ),
+            *sorted((_ADAPTER_MODULES | _NATIVE_MODULES) - {"pyxsd.pipeline.values"}),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("ImportAdapter", _ADAPTER_MODULES),
+        ("ImportedOccurrence", _ADAPTER_MODULES),
+        ("ImportOutcome", _ADAPTER_MODULES),
+        ("JsonTextImporter", _NATIVE_MODULES),
+        ("JsonSchemaValidator", _NATIVE_MODULES),
+        ("CapabilityUnavailable", _ERROR_MODULES),
+        ("Remediation", _ERROR_MODULES),
+    ],
+)
+def test_json_exports_load_exact_module_sets(name, expected):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent(
+                """
+                import sys
+                import pyxsd.pipeline as pipeline
+
+                name, *expected = sys.argv[1:]
+                baseline = set(sys.modules)
+                getattr(pipeline, name)
+                actual = {m for m in set(sys.modules) - baseline if m.startswith("pyxsd.")}
+                assert actual == set(expected), (name, sorted(actual), expected)
+                """
+            ),
+            name,
+            *sorted(expected),
         ],
         check=True,
         capture_output=True,
@@ -504,39 +588,15 @@ def test_pipeline_import_only_loads_the_package_until_access():
     )
 
 
-@pytest.mark.parametrize(
-    ("name", "extra"),
-    [
-        ("ImportAdapter", ()),
-        ("ImportedOccurrence", ()),
-        ("ImportOutcome", ()),
-        (
-            "JsonTextImporter",
-            ("pyxsd.exceptions", "pyxsd.pipeline.errors", "pyxsd.pipeline.native"),
-        ),
-        (
-            "JsonSchemaValidator",
-            ("pyxsd.exceptions", "pyxsd.pipeline.errors", "pyxsd.pipeline.native"),
-        ),
-    ],
-)
-def test_json_adapter_exports_and_constructors_do_not_load_engines(name, extra):
+def test_json_adapter_constructors_do_not_load_engines():
     subprocess.run(
         [
             sys.executable,
             "-c",
             dedent(
-                f"""
+                """
                 import sys
                 import pyxsd.pipeline as pipeline
-
-                baseline = set(sys.modules)
-                getattr(pipeline, {name!r})
-                assert {{m for m in set(sys.modules) - baseline if m.startswith("pyxsd.")}} == {{
-                    "pyxsd.locations", "pyxsd.pipeline.adapters",
-                    "pyxsd.pipeline.documents", "pyxsd.pipeline.values",
-                    *{extra!r},
-                }}
 
                 importer = pipeline.JsonTextImporter
                 validator = pipeline.JsonSchemaValidator
@@ -549,7 +609,7 @@ def test_json_adapter_exports_and_constructors_do_not_load_engines(name, extra):
                     assert str(error) == "limits must be a JsonLimits or None"
                 else:
                     raise AssertionError("an integer is not a JsonLimits")
-                assert {{m for m in set(sys.modules) - before_construction if m.startswith("pyxsd.")}} == set()
+                assert {m for m in set(sys.modules) - before_construction if m.startswith("pyxsd.")} == set()
                 assert "pyxsd.schemaless" not in sys.modules
                 assert "pyxsd.resource_policy" not in sys.modules
                 assert "pyxsd.json_schema" not in sys.modules

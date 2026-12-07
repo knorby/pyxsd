@@ -14,12 +14,12 @@ from pyxsd.pipeline.values import (
     _nonempty_string,
     _require_integer,
 )
+from pyxsd.xdm import XdmItem, XdmSequence
+from pyxsd.xdm.nodes import XdmDocument, XdmNode
 
 if TYPE_CHECKING:
     # The resource bag is introduced separately from the document values.
     from pyxsd.pipeline.resources import ResourceBag
-    from pyxsd.xdm import XdmItem, XdmSequence
-    from pyxsd.xdm.nodes import XdmDocument, XdmNode
 
 __all__ = ["Occurrence", "OccurrenceSet", "PipelineDocument", "ValidatedXdmView"]
 
@@ -51,8 +51,6 @@ class PipelineDocument:
         provenance: DocumentProvenance,
         resources: ResourceBag | None = None,
     ) -> None:
-        from pyxsd.xdm import XdmItem
-
         if isinstance(xdm, (str, bytes, bytearray, Mapping)):
             raise TypeError(
                 f"xdm must be an XDM item sequence or iterator; "
@@ -90,8 +88,6 @@ class PipelineDocument:
 
         :raises TypeError: If the sequence does not contain exactly one node.
         """
-        from pyxsd.xdm.nodes import XdmNode
-
         if len(self._xdm) != 1 or not isinstance(self._xdm[0], XdmNode):
             raise TypeError(_TREE_REQUIRED)
         return self._xdm[0]
@@ -135,8 +131,6 @@ class ValidatedXdmView:
     sections: tuple[SectionProvenance, ...] = ()
 
     def __post_init__(self) -> None:
-        from pyxsd.xdm.nodes import XdmNode
-
         if not isinstance(self.xdm, XdmNode):
             raise TypeError(_TREE_REQUIRED)
         sections = tuple(self.sections)
@@ -168,10 +162,6 @@ class Occurrence:
     path: tuple[PathStep, ...] | None
 
     def __post_init__(self) -> None:
-        # Defining a derived occurrence does not require loading the XDM engine.
-        from pyxsd.xdm import XdmItem
-        from pyxsd.xdm.nodes import XdmNode
-
         if not isinstance(self.item, XdmItem):
             raise TypeError("item must be an XDM item")
         if not isinstance(self.action_id, str):
