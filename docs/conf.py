@@ -169,6 +169,50 @@ def is_generated_api(docname):
     return docname.startswith("autoapi/")
 
 
+PIPELINE_ANNOTATION_NAMES = {
+    "_XsdSchema": "pyxsd.schema.Schema",
+    "_RelaxNgSchema": "pyxsd.relaxng.RelaxNGSchema",
+    "_SchematronSchema": "pyxsd.schematron.SchematronSchema",
+    "_OptionalJsonLimits": "pyxsd.schemaless.JsonLimits | None",
+    "_OptionalTypePolicy": "pyxsd.schemaless.TypePolicy | None",
+    "_OptionalResourceBag": "pyxsd.pipeline.resources.ResourceBag | None",
+}
+
+
+def replace_pipeline_annotations(app, docname, source):
+    """Render internal annotation aliases as their public engine types."""
+    if not docname.startswith("autoapi/pyxsd/pipeline/"):
+        return
+    for private, public in PIPELINE_ANNOTATION_NAMES.items():
+        source[0] = source[0].replace(private, public)
+    for recorded_annotations in app.env.autoapi_annotations.values():
+        for parameter, annotation in recorded_annotations.items():
+            for private, public in PIPELINE_ANNOTATION_NAMES.items():
+                annotation = annotation.replace(private, public)
+            recorded_annotations[parameter] = annotation
+
+
+def replace_autodoc_annotations(app, what, name, obj, options, lines):
+    """Replace deferred aliases in autodoc's recorded parameter annotations."""
+    if not name.startswith("pyxsd.pipeline"):
+        return
+    recorded = app.env.current_document.autodoc_annotations
+    for recorded_annotations in recorded.values():
+        for parameter, annotation in recorded_annotations.items():
+            for private, public in PIPELINE_ANNOTATION_NAMES.items():
+                annotation = annotation.replace(private, public)
+            recorded_annotations[parameter] = annotation
+
+
+def preferred_diagnostic_family(modname, name):
+    """Return the family whose short diagnostic reference is preferred."""
+    if name not in {"ValidationIssue", "ValidationReport"}:
+        return None
+    if modname == "pyxsd.pipeline" or (modname or "").startswith("pyxsd.pipeline."):
+        return "pyxsd.pipeline.adapters"
+    return "pyxsd.validation"
+
+
 class ReferencePythonDomain(PythonDomain):
     """Keep both pages' anchors, but prefer hand-authored cross-reference targets."""
 
@@ -176,10 +220,7 @@ class ReferencePythonDomain(PythonDomain):
         matches = super().find_obj(env, modname, classname, name, type, searchmode)
         # The two diagnostic families share short names. Preserve qualified
         # targets and prefer the caller's family for ambiguous short ones.
-        if len(matches) > 1 and name in {"ValidationIssue", "ValidationReport"}:
-            module = "pyxsd.validation"
-            if modname == "pyxsd.pipeline" or (modname or "").startswith("pyxsd.pipeline."):
-                module = "pyxsd.pipeline.adapters"
+        if len(matches) > 1 and (module := preferred_diagnostic_family(modname, name)):
             preferred = [match for match in matches if match[0] == f"{module}.{name}"]
             if preferred:
                 return preferred
@@ -295,6 +336,8 @@ def setup(app):
             app.connect("doctree-read", reference_viewcode, priority=listener.priority)
             break
     app.connect("autoapi-skip-member", skip_api_member)
+    app.connect("autodoc-process-docstring", replace_autodoc_annotations)
+    app.connect("source-read", replace_pipeline_annotations)
     app.connect("source-read", isolate_api_annotations, priority=600)
     app.connect("missing-reference", resolve_generated_type)
     app._static_import_filter = StaticImportFilter()

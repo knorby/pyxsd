@@ -36,7 +36,7 @@ def run_pipeline_guide(tmp_path, monkeypatch):
         for name in names:
             working_dir = tmp_path / f"guide-{name}"
             working_dir.mkdir()
-            namespace = {"outdir": working_dir / "out"}
+            namespace = {}
             with monkeypatch.context() as work:
                 work.chdir(working_dir)
                 exec(compile(dict(blocks)[name], str(guide), "exec"), namespace)

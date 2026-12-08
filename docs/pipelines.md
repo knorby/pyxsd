@@ -18,8 +18,6 @@ destination you choose.
 
 Two plans with the same structure, adapter kinds, and configuration digests
 have the same {py:attr}`~pyxsd.pipeline.ProcessingPlan.identity`.
-Runs stay sequential: a plan makes no network request of its own and writes
-only through its sinks.
 
 ## Check an invoice and write an approval
 
@@ -31,93 +29,62 @@ Run the block with the `jsonschema` extra installed.
 from io import BytesIO
 from pathlib import Path
 
+import pyxsd.pipeline as pl
 from pyxsd import Schema
-from pyxsd.pipeline import (
-    CallableTransform,
-    DocumentProvenance,
-    FileDestination,
-    FormatRef,
-    JsonSchemaValidator,
-    JsonTextImporter,
-    Pipeline,
-    PipelineDocument,
-    PlanBuilder,
-    RelaxNgValidator,
-    SchematronValidator,
-    SourceRef,
-    Validity,
-    XPathSelector,
-    XmlFileSink,
-    XsdBinding,
-    XsdValidator,
-)
 from pyxsd.relaxng import RelaxNGSchema
 from pyxsd.schematron import SchematronSchema
 from pyxsd.xdm.nodes import XdmDocument
 
-xsd = Schema.compile(
-    BytesIO(b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-  <xs:element name="invoice"><xs:complexType><xs:sequence>
-    <xs:element name="payload" type="xs:string" maxOccurs="unbounded"/>
-  </xs:sequence><xs:attribute name="version" type="xs:integer" use="required"/>
-  </xs:complexType></xs:element></xs:schema>""")
-)
-rng = RelaxNGSchema.compile(
-    BytesIO(b"""<element name="invoice"
-  xmlns="http://relaxng.org/ns/structure/1.0"
-  datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
-  <attribute name="version"><data type="integer"/></attribute>
-  <oneOrMore><element name="payload"><text/></element></oneOrMore></element>""")
-)
-rules = SchematronSchema.compile(b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron">
-  <pattern><rule context="invoice"><assert test="@version > 0">Use a positive version.</assert>
-  </rule></pattern></schema>""")
+XSD = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="invoice"><xs:complexType><xs:sequence><xs:element name="payload" type="xs:string" maxOccurs="unbounded"/></xs:sequence><xs:attribute name="version" type="xs:integer" use="required"/></xs:complexType></xs:element></xs:schema>'
+RNG = b'<element xmlns="http://relaxng.org/ns/structure/1.0" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes" name="invoice"><attribute name="version"><data type="integer"/></attribute><oneOrMore><element name="payload"><text/></element></oneOrMore></element>'
+RULES = b'<schema xmlns="http://purl.oclc.org/dsdl/schematron"><pattern><rule context="invoice"><assert test="@version > 0">Positive version.</assert></rule></pattern></schema>'
+xsd = Schema.compile(BytesIO(XSD))
+rng = RelaxNGSchema.compile(BytesIO(RNG))
+rules = SchematronSchema.compile(RULES)
 payload_schema = {"properties": {"quantity": {"type": "integer"}}, "required": ["quantity"]}
-invoice = b'<invoice version="1"><payload>{"quantity": 2}</payload></invoice>'
-document = PipelineDocument(
-    (XdmDocument.parse(invoice),),
-    FormatRef("application/xml"),
-    provenance=DocumentProvenance(SourceRef("invoice.xml")),
+document = pl.PipelineDocument(
+    (XdmDocument.parse(b'<invoice version="1"><payload>{"quantity": 2}</payload></invoice>'),),
+    pl.FormatRef("application/xml"),
+    provenance=pl.DocumentProvenance(pl.SourceRef("invoice.xml")),
 )
 source_xdm = document.xdm
 
 
 def approve(step):
-    version = int(step.bindings["invoice-binding"].value.version)
+    parent, version = step.document.provenance, step.bindings["invoice-binding"].value.version
     tree = XdmDocument.parse(f'<approved version="{version}"/>'.encode("utf-8"))
-    parent = step.document.provenance
-    return PipelineDocument(
+    return pl.PipelineDocument(
         (tree,),
         step.document.format,
-        provenance=DocumentProvenance(
-            source=parent.source,
-            parents=(parent,),
-            action_id="render",
+        provenance=pl.DocumentProvenance(
+            source=parent.source, parents=(parent,), action_id="render"
         ),
     )
 
 
 plan = (
-    PlanBuilder()
-    .validate("xsd", using=XsdValidator(xsd), source="input")
-    .validate("rng", using=RelaxNgValidator(rng), source="input")
-    .validate("rules", using=SchematronValidator(rules), source="input")
-    .bind("invoice-binding", using=XsdBinding(), source="xsd")
-    .select("payload", source="input", selector=XPathSelector.compile("//payload/text()"))
-    .import_occurrences("payload-json", source="payload", using=JsonTextImporter())
-    .validate("payload-schema", using=JsonSchemaValidator(payload_schema), source="payload-json")
+    pl.PlanBuilder()
+    .validate("xsd", using=pl.XsdValidator(xsd), source="input")
+    .validate("rng", using=pl.RelaxNgValidator(rng), source="input")
+    .validate("rules", using=pl.SchematronValidator(rules), source="input")
+    .bind("invoice-binding", using=pl.XsdBinding(), source="xsd")
+    .select("payload", source="input", selector=pl.XPathSelector.compile("//payload/text()"))
+    .import_occurrences("payload-json", source="payload", using=pl.JsonTextImporter())
+    .validate("payload-schema", using=pl.JsonSchemaValidator(payload_schema), source="payload-json")
     .transform(
-        "render", using=CallableTransform(approve), source="input", bindings=["invoice-binding"]
+        "render", using=pl.CallableTransform(approve), source="input", bindings=["invoice-binding"]
     )
     .gate("payload-ok", action="payload-schema", transform="render")
-    .sink("xml-out", source="render", using=XmlFileSink(), destination="rendered.xml")
+    .sink("xml-out", source="render", using=pl.XmlFileSink(), destination="rendered.xml")
     .build("xml-out")
 )
-outdir = globals().get("outdir", Path("out"))
+outdir = Path("out")
 outdir.mkdir(exist_ok=True)
 output = outdir / "invoice.xml"
-result = Pipeline().run(plan, document, destinations={"rendered.xml": FileDestination(output)})
-assert document.xdm is source_xdm and result.validity is Validity.VALID
+result = pl.Pipeline().run(
+    plan, document, destinations={"rendered.xml": pl.FileDestination(output)}
+)
+assert document.xdm is source_xdm and result.validity is pl.Validity.VALID
 assert result.outputs["xml-out"].receipt.path == str(output)
 assert output.read_bytes() == b'<?xml version="1.0" encoding="UTF-8"?><approved version="1"/>'
 ```

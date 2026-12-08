@@ -13,8 +13,9 @@ XPath queries, preview schema-aware XSLT, run trusted Python transforms,
 convert document data, compare schemas, export records, and read retained
 outputs.
 
-MCP does not expose coordinated processing plans; use the
-{doc}`pyxsd.pipeline Python API <pipelines>` to run them.
+MCP does not expose coordinated processing plans; its transform previews use
+the legacy step model. Use the {doc}`pyxsd.pipeline Python API <pipelines>` to
+run coordinated plans.
 
 The server is **stdio-only** and runs beside the MCP client. The trusted-local
 execution backend is disabled by default; XSLT previews run in a clean worker

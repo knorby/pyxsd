@@ -342,13 +342,13 @@ def test_only_explicit_sinks_write_and_destination_keys_are_preflighted(
     run_pipeline_guide, tmp_path, monkeypatch, xsd, source_document
 ):
     example = run_pipeline_guide("pipeline")["pipeline"]
-    output_dir = example["outdir"]
+    output_dir = tmp_path / "guide-pipeline" / "out"
     (output,) = output_dir.iterdir()
     assert output.name == "invoice.xml"
     assert output.read_bytes() == EXPECTED_XML
     assert list(output_dir.parent.iterdir()) == [output_dir]
     artifact = example["result"].outputs["xml-out"]
-    assert artifact.receipt.path == str(output)
+    assert artifact.receipt.path == str(Path("out") / "invoice.xml")
 
     workspace = tmp_path / "preflight"
     workspace.mkdir()
