@@ -49,6 +49,29 @@ def _check_kind(kind: object) -> None:
         _invalid_type(kind, "kind", "a CatalogKind")
 
 
+def _check_relative(relative: object) -> None:
+    if type(relative) is not bool:
+        raise TypeError("relative must be a bool")
+
+
+def _check_identity_types(
+    namespace: object, kind: object, name: object, revision: object = ""
+) -> None:
+    """Check every argument's kind before any token grammar runs.
+
+    A value no TOML document can hold raises :exc:`TypeError`, whatever else
+    is wrong; a TOML-representable value of the wrong type raises
+    :exc:`CatalogIdentityError` naming the part.
+    """
+    if not isinstance(namespace, str):
+        _invalid_type(namespace, "namespace", "a string", CatalogIdentityError)
+    _check_kind(kind)
+    if not isinstance(name, str):
+        _invalid_type(name, "name", "a string", CatalogIdentityError)
+    if not isinstance(revision, str):
+        _invalid_type(revision, "revision", "a string", CatalogIdentityError)
+
+
 def _parse_text(value: str) -> str:
     if not isinstance(value, str):
         raise TypeError("value must be a string")
@@ -92,8 +115,8 @@ class CatalogId:
     revision: str
 
     def __post_init__(self) -> None:
+        _check_identity_types(self.namespace, self.kind, self.name, self.revision)
         object.__setattr__(self, "namespace", _token(self.namespace, "namespace"))
-        _check_kind(self.kind)
         object.__setattr__(self, "name", _token(self.name, "name"))
         object.__setattr__(self, "revision", _token(self.revision, "revision"))
 
@@ -119,44 +142,54 @@ class CatalogId:
 class CatalogRef:
     """A canonical or relative catalog reference, possibly unversioned.
 
-    String form preserves whether the parsed reference was relative. An
-    unversioned reference is an alias; this value never resolves it to a
-    latest revision.
+    String form preserves whether the reference is relative: a relative
+    reference prints ``<kind>/<name>[@<revision>]`` and an absolute reference
+    prints the ``catalog:<namespace>/`` spelling, with or without a revision.
+    An unversioned reference is an alias; this value never resolves it to a
+    latest revision. ``relative`` is a validated keyword-only field, so a copy
+    made with :func:`dataclasses.replace` keeps the reference's relativity.
     """
 
     namespace: str
     kind: CatalogKind
     name: str
     revision: str | None
-    _relative: bool = field(default=False, init=False, repr=False, compare=False)
+    relative: bool = field(default=False, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        _check_identity_types(
+            self.namespace, self.kind, self.name, "" if self.revision is None else self.revision
+        )
+        _check_relative(self.relative)
         object.__setattr__(self, "namespace", _token(self.namespace, "namespace"))
-        _check_kind(self.kind)
         object.__setattr__(self, "name", _token(self.name, "name"))
         if self.revision is not None:
             object.__setattr__(self, "revision", _token(self.revision, "revision"))
 
     @classmethod
     def parse(cls, value: str, default_namespace: str | None = None) -> Self:
-        """Parse a canonical reference or a reference relative to a namespace.
+        """Parse an absolute or relative catalog reference.
 
-        Relative references require a valid ``default_namespace`` and may
-        omit the revision. Malformed text raises :exc:`CatalogIdentityError`;
-        a non-string ``value`` raises :exc:`TypeError`.
+        The absolute forms ``catalog:<namespace>/<kind>/<name>`` and
+        ``catalog:<namespace>/<kind>/<name>@<revision>`` need no
+        ``default_namespace``. The relative forms ``<kind>/<name>`` and
+        ``<kind>/<name>@<revision>`` require a valid ``default_namespace``.
+        Malformed text raises :exc:`CatalogIdentityError` with the part name
+        and a zero-based character position that counts the text as given; a
+        non-string ``value`` raises :exc:`TypeError`.
         """
         text = _parse_text(value)
         if text.startswith(_PREFIX):
-            identity = CatalogId.parse(text)
-            return cls(identity.namespace, identity.kind, identity.name, identity.revision)
+            namespace, tail, offset = _read_namespace(text)
+            kind, name, at, revision_text, position = _read_name(tail, offset)
+            revision = _token(revision_text, "revision", position) if at else None
+            return cls(namespace, kind, name, revision)
         if default_namespace is None:
             raise CatalogIdentityError("relative reference requires a default_namespace")
         namespace = _token(default_namespace, "default_namespace")
         kind, name, at, revision_text, position = _read_name(text, 0)
         revision = _token(revision_text, "revision", position) if at else None
-        ref = cls(namespace, kind, name, revision)
-        object.__setattr__(ref, "_relative", True)
-        return ref
+        return cls(namespace, kind, name, revision, relative=True)
 
     def to_id(self) -> CatalogId:
         """Return the canonical ID or raise :exc:`CatalogIdentityError` without a revision."""
@@ -166,9 +199,8 @@ class CatalogRef:
 
     def __str__(self) -> str:
         spelling = f"{self.kind.value}/{self.name}"
-        if self.revision is None:
-            return spelling
-        spelling = f"{spelling}@{self.revision}"
-        if self._relative:
+        if self.revision is not None:
+            spelling = f"{spelling}@{self.revision}"
+        if self.relative:
             return spelling
         return f"{_PREFIX}{self.namespace}/{spelling}"

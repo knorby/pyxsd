@@ -64,13 +64,44 @@ _LANGUAGES = ("xsd", "rng", "rnc", "schematron", "nvdl", "json-schema")
 _REPRESENTATIONS = ("xdm-document", "xdm-map", "xdm-sequence", "resource-package", "binary")
 _MALFORMED_URL = re.compile(r"[#\\\x00-\x20\x7f-\U0010ffff]|%(?![A-Fa-f0-9]{2})")
 _HTTPS_AUTHORITY = re.compile(
-    r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?|\[(?P<ipv6>[A-Fa-f0-9:.]+)\])(?::[0-9]+)?"
+    r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?|\[(?P<ipv6>[A-Fa-f0-9:.]+)\])"
+    r"(?::(?P<port>[0-9]+))?"
 )
 _NATIVE_SCALAR_TYPES = (str, int, float, bool, date, time)
 _IDENTITY_FIELDS = ("namespace", "name", "revision")
 _OPTIONAL_TEXT = (str, type(None))
 _REF_TYPES = (CatalogRef, str)
 _Path: TypeAlias = tuple[str | int, ...]
+
+
+class _ReferenceField(NamedTuple):
+    """One typed record reference: its constructor field and target kind."""
+
+    name: str
+    kind: CatalogKind
+    array: bool = False
+
+
+# The one table behind both the record constructors' kind checks and the
+# catalog's target walk. Field order is the validation order.
+_REFERENCE_FIELDS: Mapping[CatalogKind, tuple[_ReferenceField, ...]] = {
+    CatalogKind.SCHEMA: (
+        _ReferenceField("resource", CatalogKind.RESOURCE),
+        _ReferenceField("suggested_for", CatalogKind.FORMAT, array=True),
+    ),
+    CatalogKind.FORMAT: (
+        _ReferenceField("importer", CatalogKind.TRANSFORM),
+        _ReferenceField("exporter", CatalogKind.TRANSFORM),
+        _ReferenceField("suggested_schemas", CatalogKind.SCHEMA, array=True),
+        _ReferenceField("resource_bag", CatalogKind.RESOURCE, array=True),
+    ),
+    CatalogKind.PROFILE: (_ReferenceField("source_format", CatalogKind.FORMAT),),
+    CatalogKind.TRANSFORM: (
+        _ReferenceField("input", CatalogKind.FORMAT),
+        _ReferenceField("output", CatalogKind.FORMAT),
+        _ReferenceField("provider", CatalogKind.PROVIDER),
+    ),
+}
 
 
 @contextmanager
@@ -367,6 +398,12 @@ def validate_archive_entry(value: str) -> str:
     return name
 
 
+def _valid_port(text: str) -> bool:
+    """Check a decimal port lexically, without an integer-digit limit."""
+    digits = text.lstrip("0")
+    return len(digits) <= 5 and int(digits or "0") <= 65535
+
+
 def _resource_url(value: str) -> str:
     url = str.__str__(value)
     message = "url must be a valid absolute HTTPS URL with a host and no userinfo or fragment"
@@ -374,11 +411,13 @@ def _resource_url(value: str) -> str:
         raise CatalogDefinitionError(message, path=("url",))
     try:
         parts = urlsplit(url)
-        _ = parts.port
     except ValueError as exc:
         raise CatalogDefinitionError(message, path=("url",)) from exc
     authority = _HTTPS_AUTHORITY.fullmatch(parts.netloc)
     if parts.scheme.lower() != "https" or authority is None:
+        raise CatalogDefinitionError(message, path=("url",))
+    port = authority["port"]
+    if port is not None and not _valid_port(port):
         raise CatalogDefinitionError(message, path=("url",))
     ipv6 = authority["ipv6"]
     if ipv6 is not None:
@@ -419,6 +458,20 @@ def _refs(
     value: Sequence[_RefInput], namespace: str, kind: CatalogKind, label: str
 ) -> tuple[CatalogRef, ...]:
     return tuple(_ref(ref, namespace, kind, label, index) for index, ref in enumerate(value))
+
+
+def _normalize_references(record: _Record) -> None:
+    """Check and normalize the record's typed references from the shared table."""
+    for reference_field in _REFERENCE_FIELDS.get(record._catalog_kind, ()):
+        value = getattr(record, reference_field.name)
+        label = reference_field.name
+        if reference_field.array:
+            normalized: object = _refs(value, record.namespace, reference_field.kind, label)
+        elif value is None:
+            continue
+        else:
+            normalized = _ref(value, record.namespace, reference_field.kind, label)
+        object.__setattr__(record, label, normalized)
 
 
 @dataclass(frozen=True, slots=True)
@@ -667,8 +720,9 @@ class SchemaRecord(_Record):
     ``json-schema``. Reference values take a :class:`CatalogRef` or a string
     parsed relative to this namespace; ``resource`` refers to a resource and
     ``suggested_for`` to formats. Lists are accepted for nonblank namespaces
-    and suggested formats. Settings and extension tables accept native data,
-    including dictionaries and lists, and are copied and frozen.
+    and suggested formats. ``engine_settings`` is a mapping whose values may
+    be native arrays or tables; ``extension_data`` maps extension namespaces
+    to native tables. Both are copied and frozen.
 
     :raises CatalogIdentityError: An identity part is not a valid token.
     :raises CatalogDefinitionError: A native value violates a schema rule.
@@ -715,16 +769,9 @@ class SchemaRecord(_Record):
                 f"language must be one of {', '.join(_LANGUAGES)}", path=("language",)
             )
         object.__setattr__(self, "language", language)
-        object.__setattr__(
-            self, "resource", _ref(self.resource, self.namespace, CatalogKind.RESOURCE, "resource")
-        )
+        _normalize_references(self)
         object.__setattr__(self, "namespaces", _text_array(self.namespaces, "namespaces"))
         object.__setattr__(self, "engine_settings", _native_table(self.engine_settings))
-        object.__setattr__(
-            self,
-            "suggested_for",
-            _refs(self.suggested_for, self.namespace, CatalogKind.FORMAT, "suggested_for"),
-        )
 
 
 def _extension(value: str, index: int) -> str:
@@ -743,6 +790,18 @@ def _package_member(value: str, index: int) -> str:
         raise CatalogDefinitionError(
             f"package_members: {exc}", path=("package_members", index)
         ) from exc
+
+
+def _package_members(values: Sequence[str]) -> tuple[str, ...]:
+    members = tuple(_package_member(value, index) for index, value in enumerate(values))
+    seen: set[str] = set()
+    for index, member in enumerate(members):
+        if member in seen:
+            raise CatalogDefinitionError(
+                f"duplicate package_members entry {member!r}", path=("package_members", index)
+            )
+        seen.add(member)
+    return members
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -838,26 +897,9 @@ class FormatRecord(_Record):
         object.__setattr__(
             self,
             "package_members",
-            tuple(
-                _package_member(value, index) for index, value in enumerate(self.package_members)
-            ),
+            _package_members(self.package_members),
         )
-        for label in ("importer", "exporter"):
-            value = getattr(self, label)
-            if value is not None:
-                object.__setattr__(
-                    self, label, _ref(value, self.namespace, CatalogKind.TRANSFORM, label)
-                )
-        object.__setattr__(
-            self,
-            "suggested_schemas",
-            _refs(self.suggested_schemas, self.namespace, CatalogKind.SCHEMA, "suggested_schemas"),
-        )
-        object.__setattr__(
-            self,
-            "resource_bag",
-            _refs(self.resource_bag, self.namespace, CatalogKind.RESOURCE, "resource_bag"),
-        )
+        _normalize_references(self)
 
 
 _ACTION_FIELDS = {
@@ -980,9 +1022,9 @@ class ProfileRecord(_Record):
     The source format takes a :class:`CatalogRef` or a string parsed relative
     to this namespace. Actions accept an ordered list of :class:`ActionSpec`
     objects, possibly empty, with IDs unique throughout the tree. Bindings
-    and outputs accept lists of nonblank strings. Metadata accepts a dictionary
-    of native scalars, and extension tables accept nested dictionaries and
-    lists of native data. All containers are copied and frozen.
+    and outputs accept lists of nonblank strings. ``metadata`` is a mapping of
+    native scalars, and ``extension_data`` maps extension namespaces to native
+    tables. All containers are copied and frozen.
 
     :raises CatalogIdentityError: An identity part is not a valid token.
     :raises CatalogDefinitionError: A native value violates a profile rule.
@@ -1023,11 +1065,7 @@ class ProfileRecord(_Record):
             metadata=_SCALAR_TABLE,
         )
         _Record.__post_init__(self)
-        object.__setattr__(
-            self,
-            "source_format",
-            _ref(self.source_format, self.namespace, CatalogKind.FORMAT, "source_format"),
-        )
+        _normalize_references(self)
         actions = tuple(self.actions)
         object.__setattr__(self, "actions", actions)
         object.__setattr__(self, "bindings", _text_array(self.bindings, "bindings"))
@@ -1115,15 +1153,7 @@ class TransformRecord(_Record):
             settings=_NATIVE_TABLE,
         )
         _Record.__post_init__(self)
-        object.__setattr__(
-            self, "input", _ref(self.input, self.namespace, CatalogKind.FORMAT, "input")
-        )
-        object.__setattr__(
-            self, "output", _ref(self.output, self.namespace, CatalogKind.FORMAT, "output")
-        )
-        object.__setattr__(
-            self, "provider", _ref(self.provider, self.namespace, CatalogKind.PROVIDER, "provider")
-        )
+        _normalize_references(self)
         object.__setattr__(
             self, "capability", _nonblank_text(self.capability, "capability", ("capability",))
         )
@@ -1198,9 +1228,9 @@ class ProviderRecord(_Record):
     of nonblank strings: ``python`` requires ``distribution``, ``executable``
     requires ``name``, and ``version`` requires ``incompatible_with``.
     Optional :class:`Remediation` is display data with a nonblank summary.
-    Settings and extension tables accept dictionaries and lists of native
-    values; all containers are copied and frozen. No requirement installs
-    anything.
+    ``settings`` is a mapping whose values may be native arrays or tables, and
+    ``extension_data`` maps extension namespaces to native tables; all
+    containers are copied and frozen. No requirement installs anything.
 
     :raises CatalogIdentityError: An identity part is not a valid token.
     :raises CatalogDefinitionError: A native value violates a provider rule.

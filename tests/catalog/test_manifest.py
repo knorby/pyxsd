@@ -6,6 +6,7 @@ import tracemalloc
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType
 
@@ -19,12 +20,14 @@ from pyxsd.catalog import (
     FormatRecord,
     Manifest,
     ManifestReader,
+    PackageLocator,
     ProfileRecord,
     ProviderRecord,
     ResourceRecord,
     SchemaRecord,
     TransformRecord,
 )
+from pyxsd.catalog.manifest import _read_manifest_stream
 from pyxsd.pipeline.errors import Remediation
 from pyxsd.schemaless.errors import TomlLimitError, TomlParseError
 from pyxsd.schemaless.toml_values import TomlLimits
@@ -342,6 +345,7 @@ def test_unknown_root_key_lists_every_accepted_key():
     ("key", "value"),
     [
         ("catalog:demo/schema/example@1", '"schema/example@1"'),
+        ("catalog:demo/schema/example", '"schema/example@1"'),
         ("schema/example@1", '"schema/example@1"'),
         ("unknown/example", '"schema/example@1"'),
         ("schema/a~b", '"schema/example@1"'),
@@ -691,17 +695,84 @@ def test_oversized_mutable_buffers_fail_before_snapshot(buffer, limits):
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "pointer"),
+    ("kwargs", "path"),
     [
-        ({"source_id": " "}, "/source_id"),
-        ({"source_id": SOURCE_ID, "base_directory": ""}, "/base_directory"),
+        ({"source_id": " "}, ("source_id",)),
+        ({"source_id": SOURCE_ID, "base_directory": ""}, ("base_directory",)),
+        (
+            {"source_id": SOURCE_ID, "base_directory": ".", "package": PackageLocator("demo_pkg")},
+            (),
+        ),
     ],
 )
-def test_invalid_provenance_preserves_constructor_rules(kwargs, pointer):
+def test_invalid_provenance_keeps_its_path_and_has_no_manifest_pointer(kwargs, path):
     with pytest.raises(CatalogDefinitionError) as caught:
         ManifestReader.read(ENVELOPE.encode(), **kwargs)
-    assert caught.value.pointer == pointer
-    assert str(caught.value) == str(caught.value.__cause__)
+    assert caught.value.pointer is None
+    assert caught.value.path == path
+    assert caught.value.__cause__ is None
+
+
+def test_reader_rejects_a_limits_value_before_reading_its_fields():
+    with pytest.raises(TypeError, match="limits"):
+        ManifestReader.read(ENVELOPE.encode(), source_id=SOURCE_ID, limits=object())
+    with pytest.raises(TypeError, match="limits"):
+        _read_manifest_stream(lambda: BytesIO(ENVELOPE.encode()), source_id=SOURCE_ID, limits="x")
+
+
+class CountingStream(BytesIO):
+    """A binary stream that records how much was read and honors short reads."""
+
+    def __init__(self, data, chunk=None):
+        super().__init__(data)
+        self.total = 0
+        self.chunk = chunk
+
+    def read(self, size=-1):
+        if self.chunk is not None:
+            size = self.chunk if size < 0 else min(size, self.chunk)
+        data = super().read(size)
+        self.total += len(data)
+        return data
+
+
+def test_stream_reader_hashes_exactly_the_accepted_bytes_and_closes():
+    payload = (ENVELOPE + '[resources.a]\nrevision = "1"\npath = "a"\n' + RESOURCE).encode()
+    stream = CountingStream(payload, chunk=5)
+    manifest = _read_manifest_stream(lambda: stream, source_id=SOURCE_ID)
+    assert manifest.provenance.sha256 == sha256(payload).hexdigest()
+    assert stream.total == len(payload)
+    assert stream.closed
+
+
+def test_stream_reader_reads_no_more_than_one_byte_over_the_caller_budget():
+    payload = b"#" * 33
+    stream = CountingStream(payload, chunk=7)
+    with pytest.raises(TomlLimitError) as stream_error:
+        _read_manifest_stream(lambda: stream, source_id=SOURCE_ID, limits=TomlLimits(max_bytes=32))
+    with pytest.raises(TomlLimitError) as bytes_error:
+        ManifestReader.read(payload, source_id=SOURCE_ID, limits=TomlLimits(max_bytes=32))
+    assert str(stream_error.value) == str(bytes_error.value)
+    assert stream.total == 33
+    assert stream.closed
+
+
+def test_stream_reader_default_budget_matches_the_bytes_path():
+    payload = b"#" + b"x" * 4_194_304
+    stream = CountingStream(payload)
+    with pytest.raises(TomlLimitError) as stream_error:
+        _read_manifest_stream(lambda: stream, source_id=SOURCE_ID)
+    with pytest.raises(TomlLimitError) as bytes_error:
+        ManifestReader.read(payload, source_id=SOURCE_ID)
+    assert str(stream_error.value) == str(bytes_error.value)
+    assert stream.total == 4_194_305
+
+
+def test_stream_reader_accepts_an_empty_stream():
+    stream = CountingStream(b"")
+    with pytest.raises(CatalogDefinitionError, match="catalog_version"):
+        _read_manifest_stream(lambda: stream, source_id=SOURCE_ID)
+    assert stream.closed
 
 
 def test_non_native_provenance_type_error_is_not_wrapped():

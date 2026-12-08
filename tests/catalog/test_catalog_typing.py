@@ -11,14 +11,16 @@ from collections.abc import Mapping
 from typing import assert_type
 
 from pyxsd.catalog import (
-    ActionSpec, CatalogRef, FormatRecord, ProfileRecord, ProviderRecord,
-    ResourceRecord, SchemaRecord, TransformRecord,
+    ActionSpec, ActionValue, CatalogRef, FileCatalogSource, FormatRecord, NativeScalar,
+    NativeValue, ProfileRecord, ProviderRecord, ResourceRecord, SchemaRecord, TransformRecord,
 )
-from pyxsd.catalog.records import ActionValue, NativeScalar, NativeValue
 
 resource = ResourceRecord("demo", "file", "1", path="file.xml", sha256="a" * 64,
                           media_type="text/xml", extension_data={"demo": {"items": [1]}})
 assert_type(resource.extension_data, Mapping[str, Mapping[str, NativeValue]])
+source = FileCatalogSource("catalogs", overrides=["catalog:demo/schema/root@1"])
+assert_type(source.path, str)
+assert_type(source.overrides, tuple[str, ...])
 schema = SchemaRecord("demo", "schema", "1", language="xsd", resource="resource/file@1",
                       engine_settings={"items": [{"depth": [1]}]}, namespaces=UserList(["urn:x"]),
                       suggested_for=["format/doc"])

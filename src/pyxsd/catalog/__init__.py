@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 __all__ = [
     "ActionSpec",
+    "ActionValue",
     "Catalog",
     "CatalogCompatibilityError",
     "CatalogConflict",
@@ -24,6 +25,9 @@ __all__ = [
     "ManifestOffer",
     "ManifestProvenance",
     "ManifestReader",
+    "ManifestStream",
+    "NativeScalar",
+    "NativeValue",
     "PackageCatalogSource",
     "PackageLocator",
     "ProfileRecord",
@@ -57,9 +61,12 @@ if TYPE_CHECKING:
     from pyxsd.catalog.manifest import Manifest, ManifestReader
     from pyxsd.catalog.records import (
         ActionSpec,
+        ActionValue,
         CatalogRecord,
         FormatRecord,
         ManifestProvenance,
+        NativeScalar,
+        NativeValue,
         PackageLocator,
         ProfileRecord,
         ProviderRecord,
@@ -74,6 +81,7 @@ if TYPE_CHECKING:
         CatalogSource,
         FileCatalogSource,
         ManifestOffer,
+        ManifestStream,
         PackageCatalogSource,
     )
 
@@ -105,9 +113,12 @@ def __getattr__(name: str) -> Any:
         return getattr(errors, name)
     if name in (
         "ActionSpec",
+        "ActionValue",
         "CatalogRecord",
         "FormatRecord",
         "ManifestProvenance",
+        "NativeScalar",
+        "NativeValue",
         "PackageLocator",
         "ProfileRecord",
         "ProviderRecord",
@@ -131,6 +142,7 @@ def __getattr__(name: str) -> Any:
         "CatalogSource",
         "FileCatalogSource",
         "ManifestOffer",
+        "ManifestStream",
         "PackageCatalogSource",
     ):
         from pyxsd.catalog import sources

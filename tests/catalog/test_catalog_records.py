@@ -352,6 +352,16 @@ def test_resource_validates_bracketed_host_without_urlsplit_validation(
             replace(baselines["resource"], url=url)
 
 
+def test_resource_checks_a_port_lexically_without_an_integer_digit_limit(baselines):
+    zeros = "0" * 5_000
+    accepted = f"https://example.invalid:{zeros}65535/"
+    assert replace(baselines["resource"], url=accepted).url == accepted
+    with pytest.raises(CatalogDefinitionError, match=r"\burl\b"):
+        replace(baselines["resource"], url=f"https://example.invalid:{zeros}65536/")
+    with pytest.raises(CatalogDefinitionError, match=r"\burl\b"):
+        replace(baselines["resource"], url=f"https://example.invalid:{zeros}700000/")
+
+
 def test_schema_normalizes_reference_values_and_sequences(baselines):
     record = baselines["schema"]
     assert record.namespaces == ("urn:doc",)
@@ -395,6 +405,18 @@ def test_format_resource_bag_defaults_to_empty_and_preserves_input_order():
         CatalogRef.parse("catalog:shared/resource/logo@1"),
         CatalogRef.parse("resource/a-first", default_namespace=record.namespace),
     )
+
+
+def test_format_rejects_a_repeated_package_member_at_construction():
+    with pytest.raises(CatalogDefinitionError) as caught:
+        FormatRecord(
+            *IDENTITY,
+            representation="resource-package",
+            package_members=["payload/doc.xml", "other.xml", "payload/doc.xml"],
+        )
+    assert caught.value.path == ("package_members", 2)
+    assert "payload/doc.xml" in caught.value.message and "duplicate" in caught.value.message
+    assert caught.value.pointer is None
 
 
 def test_profile_freezes_actions_and_allows_empty_profile(baselines):

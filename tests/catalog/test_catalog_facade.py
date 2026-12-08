@@ -26,9 +26,12 @@ EXPORTS = {
     manifest: ("Manifest", "ManifestReader"),
     records: (
         "ActionSpec",
+        "ActionValue",
         "CatalogRecord",
         "FormatRecord",
         "ManifestProvenance",
+        "NativeScalar",
+        "NativeValue",
         "PackageLocator",
         "ProfileRecord",
         "ProviderRecord",
@@ -43,6 +46,7 @@ EXPORTS = {
         "CatalogSource",
         "FileCatalogSource",
         "ManifestOffer",
+        "ManifestStream",
         "PackageCatalogSource",
     ),
 }

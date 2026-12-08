@@ -2,9 +2,11 @@
 
 import importlib.metadata
 import importlib.resources
+import io
 import sys
 import types
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
 
@@ -17,11 +19,14 @@ from pyxsd.catalog.sources import (
     EntryPointSourceLoader,
     FileCatalogSource,
     ManifestOffer,
+    ManifestStream,
     PackageCatalogSource,
 )
 
 ENVELOPE = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "r1"\n'
 RESOURCE_ID = "catalog:demo/resource/base@1"
+_DEFAULT_DATA = ENVELOPE.encode("utf-8")
+_DEFAULT_PACKAGE = PackageLocator("demo_pkg")
 
 
 def write_manifest(path, body=ENVELOPE):
@@ -29,8 +34,13 @@ def write_manifest(path, body=ENVELOPE):
     return path
 
 
+def stream_data(offer):
+    with offer.opener() as stream:
+        return stream.read()
+
+
 class FakeTraversable:
-    """A resource tree that exposes no filesystem path."""
+    """A resource tree that exposes no filesystem path and no eager bytes."""
 
     def __init__(self, name, data=None, children=()):
         self.name = name
@@ -49,8 +59,9 @@ class FakeTraversable:
     def is_file(self):
         return self._data is not None
 
-    def read_bytes(self):
-        return self._data
+    def open(self, mode="r"):
+        assert mode == "rb"
+        return io.BytesIO(self._data)
 
 
 class FakeDistribution:
@@ -114,22 +125,75 @@ def test_manifest_offer_validates_its_identity_types():
         ManifestOffer(b"data", "a.toml", package="demo")
 
 
+def test_manifest_stream_carries_an_opener_and_the_same_identity():
+    stream = ManifestStream(
+        lambda: io.BytesIO(b"data"),
+        "installed:demo-dist:official:a.toml",
+        package=PackageLocator("demo_pkg"),
+        distribution="demo-dist",
+        distribution_version="1.0",
+        entry_point="official",
+        manifest_path="a.toml",
+    )
+    with stream.opener() as opened:
+        assert opened.read() == b"data"
+    assert stream.source_id == "installed:demo-dist:official:a.toml"
+    assert stream.base_directory is None
+    assert stream.package == PackageLocator("demo_pkg")
+    assert (stream.distribution, stream.distribution_version) == ("demo-dist", "1.0")
+    assert (stream.entry_point, stream.manifest_path) == ("official", "a.toml")
+    with pytest.raises(FrozenInstanceError):
+        stream.source_id = "other"
+
+
+def test_manifest_stream_requires_a_callable_opener():
+    with pytest.raises(TypeError, match="opener"):
+        ManifestStream(io.BytesIO(b"data"), "a.toml")
+
+
+def test_manifest_stream_shares_the_offer_field_rules():
+    with pytest.raises(CatalogDefinitionError, match="nonblank") as caught:
+        ManifestStream(lambda: io.BytesIO(b""), " ")
+    assert caught.value.path == ("source_id",)
+    with pytest.raises(TypeError, match="source_id"):
+        ManifestStream(lambda: io.BytesIO(b""), 1)
+    with pytest.raises(TypeError, match="base_directory"):
+        ManifestStream(lambda: io.BytesIO(b""), "a.toml", base_directory=1)
+    with pytest.raises(TypeError, match="package"):
+        ManifestStream(lambda: io.BytesIO(b""), "a.toml", package="demo")
+
+
 # -- file sources ------------------------------------------------------------
 
 
-def test_file_source_reads_exactly_one_file(tmp_path):
+def test_file_source_offers_a_bounded_stream_for_one_file(tmp_path):
     path = write_manifest(tmp_path / "catalog.toml")
     source = FileCatalogSource(path)
     offers = list(source.manifests())
     assert len(offers) == 1
     offer = offers[0]
-    assert offer.data == path.read_bytes()
+    assert isinstance(offer, ManifestStream)
+    assert stream_data(offer) == path.read_bytes()
     assert offer.source_id == str(path)
     assert offer.base_directory == str(path.parent)
     assert offer.package is None
     assert source.overrides == ()
     assert source.path == str(path)
     assert isinstance(source, CatalogSource)
+
+
+def test_file_source_never_reads_a_file_eagerly(tmp_path, monkeypatch):
+    path = write_manifest(tmp_path / "catalog.toml")
+    content = path.read_bytes()
+    source = FileCatalogSource(tmp_path)
+
+    def read_bytes(self):
+        raise AssertionError("FileCatalogSource read a whole file eagerly")
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    offers = list(source.manifests())
+    assert len(offers) == 1
+    assert stream_data(offers[0]) == content
 
 
 def test_file_source_directory_is_sorted_and_immediate_only(tmp_path):
@@ -153,6 +217,22 @@ def test_file_source_directory_is_sorted_and_immediate_only(tmp_path):
         str(directory / "b.toml"),
     ]
     assert [offer.base_directory for offer in offers] == [str(directory)] * 2
+
+
+def test_file_source_offers_a_symlink_to_a_toml_file_and_skips_a_dangling_one(tmp_path):
+    directory = tmp_path / "manifests"
+    directory.mkdir()
+    target = write_manifest(tmp_path / "real.toml")
+    link = directory / "linked.toml"
+    dangling = directory / "dangling.toml"
+    try:
+        link.symlink_to(target)
+        dangling.symlink_to(tmp_path / "missing.toml")
+    except (OSError, NotImplementedError):
+        pytest.skip("the platform cannot create symbolic links")
+    offers = list(FileCatalogSource(directory).manifests())
+    assert [offer.source_id for offer in offers] == [str(link)]
+    assert stream_data(offers[0]) == target.read_bytes()
 
 
 def test_file_source_does_not_scan_the_working_directory(tmp_path, monkeypatch):
@@ -260,6 +340,64 @@ def install_tree(monkeypatch, tree):
     return anchors
 
 
+def install_trees(monkeypatch, trees):
+    anchors = []
+
+    def files(anchor):
+        anchors.append(anchor)
+        return trees[anchor]
+
+    monkeypatch.setattr(importlib.resources, "files", files)
+    return anchors
+
+
+def single_resource_tree(name, data):
+    return FakeTraversable(name, children=[FakeTraversable("core.toml", data)])
+
+
+class StreamSource:
+    """A custom catalog source whose offers are manifest streams."""
+
+    def __init__(
+        self,
+        data=_DEFAULT_DATA,
+        *,
+        overrides=(),
+        package=_DEFAULT_PACKAGE,
+        manifest_path="core.toml",
+        base_directory=None,
+        offer_type=ManifestStream,
+    ):
+        self._data = data
+        self._overrides = tuple(overrides)
+        self._package = package
+        self._manifest_path = manifest_path
+        self._base_directory = base_directory
+        self._offer_type = offer_type
+
+    @property
+    def overrides(self):
+        return self._overrides
+
+    def manifests(self):
+        if self._offer_type is ManifestOffer:
+            yield ManifestOffer(
+                self._data,
+                "custom:core.toml",
+                base_directory=self._base_directory,
+                package=self._package,
+                manifest_path=self._manifest_path,
+            )
+            return
+        yield ManifestStream(
+            lambda: io.BytesIO(self._data),
+            "custom:core.toml",
+            base_directory=self._base_directory,
+            package=self._package,
+            manifest_path=self._manifest_path,
+        )
+
+
 def test_package_source_reads_sorted_immediate_resources(monkeypatch):
     data = (ENVELOPE + "resources = {}\n").encode("utf-8")
     tree = resource_tree(data)
@@ -274,7 +412,7 @@ def test_package_source_reads_sorted_immediate_resources(monkeypatch):
     ]
     assert [offer.manifest_path for offer in offers] == ["a.toml", "b.toml"]
     assert [offer.package for offer in offers] == [PackageLocator("demo_pkg")] * 2
-    assert [offer.data for offer in offers] == [data] * 2
+    assert [stream_data(offer) for offer in offers] == [data] * 2
     assert source.package == PackageLocator("demo_pkg")
     assert source.overrides == ()
 
@@ -313,10 +451,10 @@ def test_file_and_package_sources_share_the_manifest_digest(tmp_path, monkeypatc
     (offer,) = list(FileCatalogSource(path).manifests())
     package_offer = next(iter(PackageCatalogSource("demo_pkg").manifests()))
     file_manifest = ManifestReader.read(
-        offer.data, source_id=offer.source_id, base_directory=offer.base_directory
+        stream_data(offer), source_id=offer.source_id, base_directory=offer.base_directory
     )
     package_manifest = ManifestReader.read(
-        package_offer.data,
+        stream_data(package_offer),
         source_id=package_offer.source_id,
         package=package_offer.package,
         manifest_path=package_offer.manifest_path,
@@ -407,53 +545,164 @@ def test_loader_reads_a_module_entry_point(monkeypatch):
     )
 
 
-def test_loader_accepts_a_factory_returning_one_source(tmp_path):
-    path = write_manifest(tmp_path / "core.toml")
-    module = module_with("fake_catalog_factory", make=lambda: FileCatalogSource(path))
+def test_loader_stamps_installed_identity_onto_a_factory_source(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    install_tree(monkeypatch, resource_tree(data))
+    module = module_with("fake_catalog_factory", make=lambda: PackageCatalogSource("demo_pkg"))
     sys.modules[module.__name__] = module
     try:
         loader = EntryPointSourceLoader(
             lambda: [entry_point("official", "fake_catalog_factory:make")]
         )
-        assert loader.sources() == (FileCatalogSource(path),)
+        (source,) = loader.sources()
+        offers = list(source.manifests())
     finally:
         del sys.modules[module.__name__]
+    assert [offer.source_id for offer in offers] == [
+        "installed:demo-dist:official:a.toml",
+        "installed:demo-dist:official:b.toml",
+    ]
+    assert [offer.manifest_path for offer in offers] == ["a.toml", "b.toml"]
+    assert [offer.package for offer in offers] == [PackageLocator("demo_pkg")] * 2
+    assert [offer.distribution for offer in offers] == ["demo-dist"] * 2
+    assert [offer.distribution_version for offer in offers] == ["1.0"] * 2
+    assert [offer.entry_point for offer in offers] == ["official"] * 2
+    assert [offer.base_directory for offer in offers] == [None, None]
 
 
-def test_loader_accepts_a_factory_returning_several_sources(tmp_path):
-    first = FileCatalogSource(tmp_path / "a.toml")
-    second = FileCatalogSource(tmp_path / "b.toml")
-    module = module_with("fake_catalog_batch", make=lambda: [first, second])
+def test_loader_stamps_every_source_of_a_multi_source_factory(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    install_trees(
+        monkeypatch,
+        {
+            "first_pkg": single_resource_tree("first_pkg", data),
+            "second_pkg": single_resource_tree("second_pkg", data),
+        },
+    )
+    module = module_with(
+        "fake_catalog_batch",
+        make=lambda: [PackageCatalogSource("first_pkg"), PackageCatalogSource("second_pkg")],
+    )
     sys.modules[module.__name__] = module
     try:
         loader = EntryPointSourceLoader(
             lambda: [entry_point("official", "fake_catalog_batch:make")]
         )
-        assert loader.sources() == (first, second)
+        first, second = loader.sources()
+        first_offers = list(first.manifests())
+        second_offers = list(second.manifests())
     finally:
         del sys.modules[module.__name__]
+    assert [offer.source_id for offer in first_offers] == ["installed:demo-dist:official:core.toml"]
+    assert [offer.source_id for offer in second_offers] == [
+        "installed:demo-dist:official:core.toml"
+    ]
+    assert [stream_data(offer) for offer in first_offers] == [data]
+    assert [stream_data(offer) for offer in second_offers] == [data]
 
 
-def test_loader_sorts_for_diagnostics(tmp_path):
-    paths = {name: FileCatalogSource(tmp_path / name) for name in ("alpha-a", "alpha-z", "beta-a")}
+def test_loader_clears_a_factory_offer_base_directory(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    module = module_with(
+        "fake_catalog_custom", make=lambda: StreamSource(data, base_directory="/host")
+    )
+    sys.modules[module.__name__] = module
+    try:
+        loader = EntryPointSourceLoader(
+            lambda: [entry_point("official", "fake_catalog_custom:make")]
+        )
+        (source,) = loader.sources()
+        (offer,) = list(source.manifests())
+    finally:
+        del sys.modules[module.__name__]
+    assert offer.base_directory is None
+    assert offer.source_id == "installed:demo-dist:official:core.toml"
+    assert offer.package == PackageLocator("demo_pkg")
+
+
+def test_loader_rejects_a_factory_returning_a_file_source(tmp_path):
+    path = write_manifest(tmp_path / "core.toml")
+    module = module_with("fake_catalog_file_factory", make=lambda: FileCatalogSource(path))
+    sys.modules[module.__name__] = module
+    try:
+        loader = EntryPointSourceLoader(
+            lambda: [entry_point("official", "fake_catalog_file_factory:make")]
+        )
+        (source,) = loader.sources()
+        with pytest.raises(CatalogDefinitionError) as caught:
+            list(source.manifests())
+    finally:
+        del sys.modules[module.__name__]
+    message = str(caught.value)
+    assert "official" in message and "demo-dist" in message
+    assert "FileCatalogSource" in message and "ManifestStream" in message
+    assert "package anchor and a package-relative manifest_path" in message
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "offer_type"),
+    [
+        ({"package": None}, ManifestStream),
+        ({"manifest_path": None}, ManifestStream),
+        ({"package": None}, ManifestOffer),
+        ({"manifest_path": None}, ManifestOffer),
+    ],
+)
+def test_loader_rejects_an_offer_without_a_normative_identity(kwargs, offer_type):
+    module = module_with(
+        "fake_catalog_unanchored",
+        make=lambda: StreamSource(offer_type=offer_type, **kwargs),
+    )
+    sys.modules[module.__name__] = module
+    try:
+        loader = EntryPointSourceLoader(
+            lambda: [entry_point("official", "fake_catalog_unanchored:make")]
+        )
+        (source,) = loader.sources()
+        with pytest.raises(CatalogDefinitionError) as caught:
+            list(source.manifests())
+    finally:
+        del sys.modules[module.__name__]
+    message = str(caught.value)
+    assert "official" in message and "demo-dist" in message
+    assert "StreamSource" in message and offer_type.__name__ in message
+    assert "package anchor and a package-relative manifest_path" in message
+
+
+def test_loader_sorts_for_diagnostics(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    install_trees(
+        monkeypatch,
+        {
+            "alpha_pkg": single_resource_tree("alpha_pkg", data),
+            "beta_pkg": single_resource_tree("beta_pkg", data),
+            "gamma_pkg": single_resource_tree("gamma_pkg", data),
+        },
+    )
     module = module_with(
         "fake_catalog_sorted",
-        alpha_a=lambda: paths["alpha-a"],
-        alpha_z=lambda: paths["alpha-z"],
-        beta_a=lambda: paths["beta-a"],
+        alpha_a=lambda: PackageCatalogSource("alpha_pkg"),
+        beta_a=lambda: PackageCatalogSource("beta_pkg"),
+        gamma_a=lambda: PackageCatalogSource("gamma_pkg"),
     )
     sys.modules[module.__name__] = module
     try:
         loader = EntryPointSourceLoader(
             lambda: [
                 entry_point("a", "fake_catalog_sorted:beta_a", dist=("beta", "1")),
-                entry_point("z", "fake_catalog_sorted:alpha_z", dist=("alpha", "1")),
+                entry_point("z", "fake_catalog_sorted:gamma_a", dist=("gamma", "1")),
                 entry_point("a", "fake_catalog_sorted:alpha_a", dist=("alpha", "1")),
             ]
         )
-        assert loader.sources() == (paths["alpha-a"], paths["alpha-z"], paths["beta-a"])
+        sources = loader.sources()
+        identities = [next(iter(source.manifests())).source_id for source in sources]
     finally:
         del sys.modules[module.__name__]
+    assert identities == [
+        "installed:alpha:a:core.toml",
+        "installed:beta:a:core.toml",
+        "installed:gamma:z:core.toml",
+    ]
 
 
 def test_loader_rejects_another_group_without_loading_it():

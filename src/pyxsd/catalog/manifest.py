@@ -7,9 +7,8 @@ from contextlib import contextmanager
 from dataclasses import MISSING, Field, dataclass, fields
 from hashlib import sha256
 from io import BytesIO
-from operator import attrgetter
 from types import MappingProxyType
-from typing import TypeAlias
+from typing import BinaryIO, NamedTuple, TypeAlias
 
 from pyxsd.catalog.errors import (
     CatalogCompatibilityError,
@@ -151,55 +150,149 @@ class ManifestReader:
         :raises CatalogIdentityError: An identity token is invalid.
         :raises CatalogDefinitionError: An entry violates the manifest
             contract, or both ``base_directory`` and ``package`` are given.
-            ``pointer`` identifies its location.
+            ``pointer`` identifies a manifest-content error; an error raised
+            from a reader argument keeps its ``path`` and has ``pointer=None``.
         """
         if not isinstance(source, (bytes, bytearray, memoryview)):
             raise TypeError("manifest source must be bytes, bytearray, or memoryview")
-        overrides = limits or TomlLimits()
-        budgets = TomlLimits(
-            max_bytes=overrides.max_bytes or 4_194_304,
-            max_depth=overrides.max_depth or 64,
-            max_values=overrides.max_values or 100_000,
+        return _read_manifest_bytes(
+            source,
+            source_id=source_id,
+            base_directory=base_directory,
+            supported_extensions=supported_extensions,
+            budgets=_budgets(limits),
+            package=package,
+            distribution=distribution,
+            distribution_version=distribution_version,
+            entry_point=entry_point,
+            manifest_path=manifest_path,
         )
-        with memoryview(source) as view:
-            _check_byte_budget(view.nbytes, budgets.max_bytes)
-            snapshot = source if isinstance(source, bytes) else bytes(view)
-        with BytesIO(snapshot) as stream:
-            stream.name = source_id
-            root = from_toml(stream, limits=budgets).to_data()
-            digest = sha256(stream.getbuffer()).hexdigest()
 
-        version = _required(root, "catalog_version", "")
-        if type(version) is not int or version != 1:
-            raise CatalogCompatibilityError(
-                f"found catalog_version {version!r}; supported version is 1 at /catalog_version"
-            )
-        _reject_unknown(root, _ROOT_KEYS, "")
-        namespace_value = _required(root, "namespace", "")
-        revision_value = _required(root, "manifest_revision", "")
-        namespace = _identity_token(namespace_value, "namespace", "/namespace")
-        revision = _identity_token(revision_value, "manifest_revision", "/manifest_revision")
-        required_extensions = _required_extensions(
-            root.get("required_extensions", []), _supported_names(supported_extensions)
+
+class _Budgets(NamedTuple):
+    """The effective parse budgets, with every default already applied."""
+
+    max_bytes: int
+    max_depth: int
+    max_values: int
+
+
+def _budgets(limits: TomlLimits | None) -> _Budgets:
+    if limits is not None and not isinstance(limits, TomlLimits):
+        raise TypeError("limits must be a TomlLimits or None")
+    overrides = limits or TomlLimits()
+    return _Budgets(
+        overrides.max_bytes or 4_194_304,
+        overrides.max_depth or 64,
+        overrides.max_values or 100_000,
+    )
+
+
+def _read_manifest_bytes(
+    source: bytes | bytearray | memoryview,
+    *,
+    source_id: str,
+    base_directory: str | None = None,
+    supported_extensions: Collection[str] = (),
+    budgets: _Budgets,
+    package: PackageLocator | None = None,
+    distribution: str | None = None,
+    distribution_version: str | None = None,
+    entry_point: str | None = None,
+    manifest_path: str | None = None,
+) -> Manifest:
+    """Read one manifest snapshot after its byte budget has been applied."""
+    limits = TomlLimits(budgets.max_bytes, budgets.max_depth, budgets.max_values)
+    with memoryview(source) as view:
+        _check_byte_budget(view.nbytes, limits.max_bytes)
+        snapshot = source if isinstance(source, bytes) else bytes(view)
+    with BytesIO(snapshot) as stream:
+        stream.name = source_id
+        root = from_toml(stream, limits=limits).to_data()
+        digest = sha256(stream.getbuffer()).hexdigest()
+
+    version = _required(root, "catalog_version", "")
+    if type(version) is not int or version != 1:
+        raise CatalogCompatibilityError(
+            f"found catalog_version {version!r}; supported version is 1 at /catalog_version"
         )
-        extension_data = _extensions(root.get("extensions", {}))
-        aliases = _aliases(root.get("aliases", {}), namespace)
-        with _at(""):
-            provenance = ManifestProvenance(
-                source_id,
-                sha256=digest,
-                manifest_revision=revision,
-                base_directory=base_directory,
-                package=package,
-                distribution=distribution,
-                distribution_version=distribution_version,
-                entry_point=entry_point,
-                manifest_path=manifest_path,
-            )
-        records = _records(root, namespace, provenance, extension_data)
-        return _new_manifest(
-            namespace, revision, provenance, aliases, required_extensions, extension_data, records
-        )
+    _reject_unknown(root, _ROOT_KEYS, "")
+    namespace_value = _required(root, "namespace", "")
+    revision_value = _required(root, "manifest_revision", "")
+    namespace = _identity_token(namespace_value, "namespace", "/namespace")
+    revision = _identity_token(revision_value, "manifest_revision", "/manifest_revision")
+    required_extensions = _required_extensions(
+        root.get("required_extensions", []), _supported_names(supported_extensions)
+    )
+    extension_data = _extensions(root.get("extensions", {}))
+    aliases = _aliases(root.get("aliases", {}), namespace)
+    provenance = ManifestProvenance(
+        source_id,
+        sha256=digest,
+        manifest_revision=revision,
+        base_directory=base_directory,
+        package=package,
+        distribution=distribution,
+        distribution_version=distribution_version,
+        entry_point=entry_point,
+        manifest_path=manifest_path,
+    )
+    records = _records(root, namespace, provenance, extension_data)
+    return _new_manifest(
+        namespace, revision, provenance, aliases, required_extensions, extension_data, records
+    )
+
+
+def _read_manifest_stream(
+    opener: Callable[[], BinaryIO],
+    *,
+    source_id: str,
+    base_directory: str | None = None,
+    supported_extensions: Collection[str] = (),
+    limits: TomlLimits | None = None,
+    package: PackageLocator | None = None,
+    distribution: str | None = None,
+    distribution_version: str | None = None,
+    entry_point: str | None = None,
+    manifest_path: str | None = None,
+) -> Manifest:
+    """Read one manifest from a bounded binary stream.
+
+    ``opener`` is called once; the stream it returns is closed after at most
+    ``max_bytes + 1`` bytes have been read, so an oversized input fails with
+    the same :class:`~pyxsd.schemaless.errors.TomlLimitError` the bytes path
+    raises before the rest of the stream is acquired. The accepted bytes are
+    hashed exactly, as in :meth:`ManifestReader.read`.
+    """
+    budgets = _budgets(limits)
+    data = _bounded_bytes(opener, budgets.max_bytes)
+    return _read_manifest_bytes(
+        data,
+        source_id=source_id,
+        base_directory=base_directory,
+        supported_extensions=supported_extensions,
+        budgets=budgets,
+        package=package,
+        distribution=distribution,
+        distribution_version=distribution_version,
+        entry_point=entry_point,
+        manifest_path=manifest_path,
+    )
+
+
+def _bounded_bytes(opener: Callable[[], BinaryIO], max_bytes: int) -> bytes:
+    """Read a binary stream in full, stopping at the first byte over budget."""
+    parts: list[bytes] = []
+    total = 0
+    with opener() as stream:
+        while total <= max_bytes:
+            chunk = stream.read(max_bytes + 1 - total)
+            if not chunk:
+                break
+            parts.append(chunk)
+            total += len(chunk)
+    _check_byte_budget(total, max_bytes)
+    return b"".join(parts)
 
 
 def _pointer(parent: str, *parts: str | int) -> str:
@@ -304,8 +397,9 @@ def _aliases(value: NativeTomlValue, namespace: str) -> Mapping[str, CatalogRef]
             raise CatalogDefinitionError(
                 f"invalid alias {key!r}: {error}", pointer=pointer
             ) from error
-        # Canonical references already require a revision in CatalogRef.parse.
-        if alias.revision is not None:
+        # Alias keys are relative and unversioned; targets are versioned and
+        # share the declaring namespace's kind.
+        if alias.revision is not None or not alias.relative:
             raise CatalogDefinitionError(
                 "alias key must be a relative unversioned reference", pointer=pointer
             )
@@ -321,8 +415,8 @@ def _aliases(value: NativeTomlValue, namespace: str) -> Mapping[str, CatalogRef]
 def _record_fields(record_type: _RecordType) -> dict[str, Field[object]]:
     return {
         field.name: field
-        for field in filter(attrgetter("init"), fields(record_type))
-        if field.name not in _RECORD_CONTEXT
+        for field in fields(record_type)
+        if field.init and field.name not in _RECORD_CONTEXT
     }
 
 
@@ -354,15 +448,6 @@ def _records(
                         pointer=_pointer(pointer, "entry_point"),
                     )
                 entry_points[record.entry_point] = identity
-            if isinstance(record, FormatRecord):
-                seen = set()
-                for index, member in enumerate(record.package_members):
-                    if member in seen:
-                        raise CatalogDefinitionError(
-                            f"duplicate package_members entry {member!r}",
-                            pointer=_pointer(pointer, "package_members", index),
-                        )
-                    seen.add(member)
             records[identity] = record
     return MappingProxyType(records)
 

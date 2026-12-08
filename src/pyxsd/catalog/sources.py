@@ -7,11 +7,12 @@ import importlib.resources
 import os
 import posixpath
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from functools import partial
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from types import ModuleType
-from typing import NoReturn, Protocol, cast, runtime_checkable
+from typing import BinaryIO, NoReturn, Protocol, cast, runtime_checkable
 
 from pyxsd.catalog.errors import CatalogConflict, CatalogDefinitionError
 from pyxsd.catalog.ids import CatalogId
@@ -22,6 +23,7 @@ __all__ = [
     "EntryPointSourceLoader",
     "FileCatalogSource",
     "ManifestOffer",
+    "ManifestStream",
     "PackageCatalogSource",
 ]
 
@@ -36,16 +38,33 @@ _OPTIONAL_TEXT = (
 _OVERRIDE_BUFFERS = (str, bytes, bytearray)
 
 
+def _offer_fields(offer: ManifestOffer | ManifestStream) -> None:
+    """Validate the identity and location fields shared by both offer kinds."""
+    if not isinstance(offer.source_id, str):
+        raise TypeError("source_id must be a string")
+    object.__setattr__(
+        offer, "source_id", _nonblank_text(offer.source_id, "source_id", ("source_id",))
+    )
+    for label in _OPTIONAL_TEXT:
+        value = getattr(offer, label)
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"{label} must be a string or None")
+    if offer.package is not None and not isinstance(offer.package, PackageLocator):
+        raise TypeError("package must be a PackageLocator or None")
+
+
 @dataclass(frozen=True, slots=True)
 class ManifestOffer:
     """One manifest a source can supply: its exact bytes and recorded identity.
 
-    ``data`` is an exact :class:`bytes` snapshot, ``source_id`` is a nonblank
-    string, and the remaining fields carry the
+    ``data`` is an exact :class:`bytes` snapshot the source already holds,
+    ``source_id`` is a nonblank string, and the remaining fields carry the
     :class:`~pyxsd.catalog.records.ManifestProvenance` evidence the reader
     records. ``package`` locates package resources; ``base_directory`` locates
     local resources. Their mutual exclusion is checked by the provenance value
-    when the reader builds it.
+    when the reader builds it. A source that offers an eager snapshot acquires
+    those bytes outside :class:`~pyxsd.schemaless.toml_values.TomlLimits`; use
+    :class:`ManifestStream` to bound acquisition.
 
     :raises TypeError: A value has an unsupported Python type.
     :raises CatalogDefinitionError: ``source_id`` is blank.
@@ -64,17 +83,39 @@ class ManifestOffer:
     def __post_init__(self) -> None:
         if type(self.data) is not bytes:
             raise TypeError("data must be bytes")
-        if not isinstance(self.source_id, str):
-            raise TypeError("source_id must be a string")
-        object.__setattr__(
-            self, "source_id", _nonblank_text(self.source_id, "source_id", ("source_id",))
-        )
-        for label in _OPTIONAL_TEXT:
-            value = getattr(self, label)
-            if value is not None and not isinstance(value, str):
-                raise TypeError(f"{label} must be a string or None")
-        if self.package is not None and not isinstance(self.package, PackageLocator):
-            raise TypeError("package must be a PackageLocator or None")
+        _offer_fields(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestStream:
+    """One manifest a source can open as a bounded binary stream.
+
+    ``opener`` is a zero-argument callable returning a binary stream; the
+    catalog calls it once and closes the stream. ``source_id`` is a nonblank
+    string, and the remaining fields carry the same provenance evidence
+    :class:`ManifestOffer` accepts. Unlike an eager snapshot, the catalog reads
+    at most one byte past the effective ``TomlLimits.max_bytes``, so the
+    acquisition of an oversized manifest is bounded.
+
+    :raises TypeError: ``opener`` is not callable or a value has an unsupported
+        Python type.
+    :raises CatalogDefinitionError: ``source_id`` is blank.
+    """
+
+    opener: Callable[[], BinaryIO]
+    source_id: str
+    _: KW_ONLY
+    base_directory: str | None = None
+    package: PackageLocator | None = None
+    distribution: str | None = None
+    distribution_version: str | None = None
+    entry_point: str | None = None
+    manifest_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if not callable(self.opener):
+            raise TypeError("opener must be a zero-argument callable")
+        _offer_fields(self)
 
 
 @runtime_checkable
@@ -82,15 +123,19 @@ class CatalogSource(Protocol):
     """A provider of manifest offers with optional exact overrides.
 
     ``manifests()`` performs the source's I/O when called, reads each manifest
-    once, yields :class:`ManifestOffer` values, and never touches the network.
-    ``overrides`` holds canonical IDs this source may replace.
+    once, yields :class:`ManifestOffer` or :class:`ManifestStream` values, and
+    never touches the network. A :class:`ManifestOffer` is an exact byte
+    snapshot the source already holds, acquired outside
+    :class:`~pyxsd.schemaless.toml_values.TomlLimits`; a
+    :class:`ManifestStream` lets the catalog read at most one byte past the
+    byte budget. ``overrides`` holds canonical IDs this source may replace.
     """
 
     @property
     def overrides(self) -> tuple[str, ...]:
         """Return the canonical IDs this source declares as overrides."""
 
-    def manifests(self) -> Iterable[ManifestOffer]:
+    def manifests(self) -> Iterable[ManifestOffer | ManifestStream]:
         """Yield the manifests this source supplies, reading each one once."""
 
 
@@ -108,17 +153,20 @@ def _overrides(value: Iterable[str]) -> tuple[str, ...]:
     return tuple(overrides)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class FileCatalogSource:
     """A local file or a directory of immediate ``*.toml`` manifests.
 
     ``path`` is kept and reported as the given string, without expansion or
-    resolution. A regular file, including a symlink to one, yields one offer.
-    A directory yields its immediate regular ``*.toml`` children, sorted by
-    file name in codepoint order; subdirectories are never entered, a
-    directory named ``*.toml`` is skipped, and other files are ignored. No
-    other location is read. A blank path raises :exc:`CatalogDefinitionError`;
-    filesystem errors propagate unchanged.
+    resolution. A regular file, including a symlink to one, yields one
+    :class:`ManifestStream`. A directory yields its immediate regular
+    ``*.toml`` children, sorted by file name in codepoint order; subdirectories
+    are never entered, a directory named ``*.toml`` is skipped, and other
+    files are ignored. A dangling symlink is skipped. No other location is
+    read. Each stream opens the file in binary mode when the catalog reads it,
+    so :class:`~pyxsd.schemaless.toml_values.TomlLimits` bounds how much is
+    read. A blank path raises :exc:`CatalogDefinitionError`; filesystem errors
+    propagate unchanged.
 
     ``overrides`` is an iterable of canonical IDs, stored as a tuple in the
     given order. Text buffers and non-string members raise :exc:`TypeError`, a
@@ -126,30 +174,40 @@ class FileCatalogSource:
     :exc:`CatalogConflict`.
     """
 
-    path: str | os.PathLike[str]
-    overrides: tuple[str, ...] = ()
+    path: str
+    overrides: tuple[str, ...]
 
-    def __post_init__(self) -> None:
-        path = os.fspath(self.path) if isinstance(self.path, os.PathLike) else self.path
-        if not isinstance(path, str):
+    def __init__(self, path: str | os.PathLike[str], overrides: Iterable[str] = ()) -> None:
+        candidate = os.fspath(path) if isinstance(path, os.PathLike) else path
+        if not isinstance(candidate, str):
             raise TypeError("path must be a str or an os.PathLike returning str")
-        text = str.__str__(path)
+        text = str.__str__(candidate)
         if not text.strip():
             raise CatalogDefinitionError("path must be a nonblank filesystem path", path=("path",))
         object.__setattr__(self, "path", text)
-        object.__setattr__(self, "overrides", _overrides(self.overrides))
+        object.__setattr__(self, "overrides", _overrides(overrides))
 
-    def manifests(self) -> Iterator[ManifestOffer]:
-        """Yield the manifest offers this path supplies."""
-        path = Path(cast(str, self.path))
+    def manifests(self) -> Iterator[ManifestStream]:
+        """Yield the manifest streams this path supplies."""
+        path = Path(self.path)
         if path.is_file():
-            yield ManifestOffer(path.read_bytes(), str(path), base_directory=str(path.parent))
+            yield _file_stream(path)
             return
         for child in sorted(path.iterdir(), key=lambda item: item.name):
             if child.is_file() and child.name.endswith(".toml"):
-                yield ManifestOffer(
-                    child.read_bytes(), str(child), base_directory=str(child.parent)
-                )
+                yield _file_stream(child)
+
+
+def _file_stream(path: Path) -> ManifestStream:
+    return ManifestStream(partial(_open_path, path), str(path), base_directory=str(path.parent))
+
+
+def _open_path(path: Path) -> BinaryIO:
+    return path.open("rb")
+
+
+def _open_resource(resource: Traversable) -> BinaryIO:
+    return cast(BinaryIO, resource.open("rb"))
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -215,16 +273,16 @@ class PackageCatalogSource:
         """Return an empty tuple: a package source cannot override."""
         return ()
 
-    def manifests(self) -> Iterator[ManifestOffer]:
-        """Yield the manifest offers in this package directory."""
+    def manifests(self) -> Iterator[ManifestStream]:
+        """Yield the manifest streams in this package directory."""
         root = importlib.resources.files(self.package.anchor)
         if self.package.directory:
             root = root.joinpath(*self.package.directory.split("/"))
         for child in sorted(root.iterdir(), key=lambda item: item.name):
             if child.is_file() and child.name.endswith(".toml"):
                 manifest_path = posixpath.join(self.package.directory, child.name)
-                yield ManifestOffer(
-                    child.read_bytes(),
+                yield ManifestStream(
+                    partial(_open_resource, child),
                     self._source_id(manifest_path),
                     package=self.package,
                     distribution=self.distribution,
@@ -279,21 +337,68 @@ def _loaded_sources(
         )
     produced = loaded()
     if isinstance(produced, CatalogSource):
-        return (produced,)
-    try:
-        members = tuple(produced)
-    except TypeError:
-        _entry_point_error(
-            entry_point,
-            f"factory returned {type(produced).__name__}, "
-            "not a CatalogSource or an iterable of them",
-        )
-    for member in members:
-        if not isinstance(member, CatalogSource):
+        members = (produced,)
+    else:
+        try:
+            members = tuple(produced)
+        except TypeError:
             _entry_point_error(
-                entry_point, f"factory returned {type(member).__name__}, not a CatalogSource"
+                entry_point,
+                f"factory returned {type(produced).__name__}, "
+                "not a CatalogSource or an iterable of them",
             )
-    return members
+        for member in members:
+            if not isinstance(member, CatalogSource):
+                _entry_point_error(
+                    entry_point, f"factory returned {type(member).__name__}, not a CatalogSource"
+                )
+    return tuple(
+        _InstalledSource(member, distribution, version, entry_point.name) for member in members
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _InstalledSource:
+    """Stamp installed identity onto every offer a factory-produced source supplies.
+
+    An installed manifest's normative identity is its distribution name,
+    entry-point name, and package-relative manifest path. A factory therefore
+    has to return a package-backed source: an offer without a
+    :class:`PackageLocator` in ``package`` or without a ``manifest_path``
+    cannot carry that identity and is rejected when the catalog reads it.
+    """
+
+    source: CatalogSource
+    distribution: str
+    distribution_version: str
+    entry_point: str
+
+    @property
+    def overrides(self) -> tuple[str, ...]:
+        """Return the wrapped source's declared overrides unchanged."""
+        return self.source.overrides
+
+    def manifests(self) -> Iterator[ManifestOffer | ManifestStream]:
+        """Yield each wrapped offer stamped with the installed identity."""
+        for offer in self.source.manifests():
+            if offer.package is None or offer.manifest_path is None:
+                raise CatalogDefinitionError(
+                    f"entry point {self.entry_point!r} of distribution "
+                    f"{self.distribution!r} cannot record an installed identity for "
+                    f"{type(offer).__name__} from {type(self.source).__name__}: an installed "
+                    "manifest requires a package anchor and a package-relative manifest_path"
+                )
+            yield replace(
+                offer,
+                source_id=(
+                    f"installed:{self.distribution}:{self.entry_point}:{offer.manifest_path}"
+                ),
+                base_directory=None,
+                distribution=self.distribution,
+                distribution_version=self.distribution_version,
+                entry_point=self.entry_point,
+                manifest_path=offer.manifest_path,
+            )
 
 
 def _load_entry_point(

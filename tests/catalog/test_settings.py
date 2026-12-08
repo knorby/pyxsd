@@ -61,6 +61,22 @@ def test_invalid_alias_spellings_raise_definition_errors(aliases):
 
 
 @pytest.mark.parametrize(
+    ("aliases", "token"),
+    [
+        ({ALIAS: "catalog:x/schema/n@bad rev"}, "invalid revision at position 22: 'bad rev'"),
+        ({"catalog:x/schema/n@bad rev": TARGET}, "invalid revision at position 22: 'bad rev'"),
+    ],
+)
+def test_malformed_alias_spelling_reports_its_true_token_and_position(aliases, token):
+    with pytest.raises(CatalogDefinitionError, match=r"unversioned|versioned") as caught:
+        CatalogSettings(aliases=aliases)
+    assert token in str(caught.value)
+    assert "bad rev@0" not in str(caught.value)
+    assert caught.value.path == ("aliases", next(iter(aliases)))
+    assert caught.value.__cause__.path == ()
+
+
+@pytest.mark.parametrize(
     "aliases",
     [
         ["not", "a", "mapping"],

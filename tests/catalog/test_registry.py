@@ -1,9 +1,12 @@
 """Catalog indexes: explicit and installed sources, overrides, and aliases."""
 
 import importlib.metadata
+import io
 import sys
 from dataclasses import FrozenInstanceError
+from hashlib import sha256
 from itertools import permutations
+from pathlib import Path
 from types import MappingProxyType, ModuleType
 
 import pytest
@@ -20,16 +23,23 @@ from pyxsd.catalog import (
     CatalogSettings,
     FetchMode,
     FileCatalogSource,
+    ManifestOffer,
     ManifestReader,
+    ManifestStream,
+    PackageCatalogSource,
     PackageLocator,
 )
-from pyxsd.schemaless.errors import TomlLimitError
+from pyxsd.schemaless.errors import TomlLimitError, TomlParseError
 from pyxsd.schemaless.toml_values import TomlLimits
 
 ROOT = "catalog:demo/schema/root@1"
 OTHER = "catalog:demo/schema/other@1"
+RESOURCE = "catalog:demo/resource/base@1"
 ALIAS = "catalog:demo/schema/root"
 HEADER = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "r1"\n'
+DIGEST = "0" * 64
+_DEFAULT_DATA = HEADER.encode("utf-8")
+_DEFAULT_PACKAGE = PackageLocator("demo_pkg")
 
 
 def write(directory, name, body="", *, extra="", namespace="demo", revision="r1"):
@@ -41,9 +51,17 @@ def write(directory, name, body="", *, extra="", namespace="demo", revision="r1"
     return path
 
 
-def schema(name="root", revision="1", description=None):
+def resource(name="base", revision="1"):
+    return (
+        f'[resources.{name}]\nrevision = {revision!r}\npath = "{name}.xml"\n'
+        f'sha256 = "{DIGEST}"\nmedia_type = "text/plain"\n'
+    )
+
+
+def schema(name="root", revision="1", description=None, resource_ref="resource/base@1"):
     body = (
-        f'[schemas.{name}]\nrevision = {revision!r}\nlanguage = "xsd"\nresource = "resource/base"\n'
+        f'[schemas.{name}]\nrevision = {revision!r}\nlanguage = "xsd"\n'
+        f"resource = {resource_ref!r}\n"
     )
     if description is not None:
         body += f"description = {description!r}\n"
@@ -74,6 +92,86 @@ def factory_module(name, factory):
     return module
 
 
+def install_package(root, name, body):
+    package = root / name
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "core.toml").write_text(HEADER + body, encoding="utf-8")
+    return package
+
+
+class StreamSource:
+    """A custom catalog source whose offers are manifest streams."""
+
+    def __init__(
+        self,
+        data=_DEFAULT_DATA,
+        *,
+        overrides=(),
+        package=_DEFAULT_PACKAGE,
+        manifest_path="core.toml",
+    ):
+        self._data = data
+        self._overrides = tuple(overrides)
+        self._package = package
+        self._manifest_path = manifest_path
+
+    @property
+    def overrides(self):
+        return self._overrides
+
+    def manifests(self):
+        yield ManifestStream(
+            lambda: io.BytesIO(self._data),
+            "custom:core.toml",
+            package=self._package,
+            manifest_path=self._manifest_path,
+        )
+
+
+class CountingStream(io.BytesIO):
+    """A binary stream that records how much a caller read from it."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.total = 0
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        self.total += len(chunk)
+        return chunk
+
+
+class CountingSource:
+    """A source that offers one counted manifest stream."""
+
+    def __init__(self, data):
+        self._data = data
+        self.stream = None
+
+    @property
+    def overrides(self):
+        return ()
+
+    def manifests(self):
+        self.stream = CountingStream(self._data)
+        yield ManifestStream(lambda: self.stream, "counting:core.toml")
+
+
+class OfferSource:
+    """A custom source that offers an eager exact-byte snapshot."""
+
+    def __init__(self, data):
+        self._data = data
+
+    @property
+    def overrides(self):
+        return ()
+
+    def manifests(self):
+        yield ManifestOffer(self._data, "offered:core.toml")
+
+
 def test_empty_source_list_builds_an_empty_catalog():
     catalog = Catalog.load([])
     assert catalog.records == {}
@@ -86,10 +184,10 @@ def test_empty_source_list_builds_an_empty_catalog():
 
 
 def test_load_indexes_records_and_source_identities(tmp_path):
-    path = write(tmp_path, "core.toml", schema())
+    path = write(tmp_path, "core.toml", resource() + schema())
     catalog = Catalog.load([FileCatalogSource(path)])
     record = catalog.get(ROOT)
-    assert tuple(map(str, catalog.records)) == (ROOT,)
+    assert tuple(map(str, catalog.records)) == (RESOURCE, ROOT)
     assert catalog.records[CatalogId.parse(ROOT)] is record
     assert record.id == CatalogId.parse(ROOT)
     assert record.provenance.source_id == str(path)
@@ -102,8 +200,16 @@ def test_load_indexes_records_and_source_identities(tmp_path):
     assert not hasattr(catalog, "__dict__")
 
 
+def test_a_manifestless_source_is_absent_from_catalog_sources(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    catalog = Catalog.load([FileCatalogSource(empty)])
+    assert catalog.sources == ()
+    assert catalog.records == {}
+
+
 def test_catalog_records_and_settings_are_immutable(tmp_path):
-    path = write(tmp_path, "core.toml", schema())
+    path = write(tmp_path, "core.toml", resource() + schema())
     catalog = Catalog.load([FileCatalogSource(path)])
     with pytest.raises(FrozenInstanceError):
         catalog.settings = CatalogSettings()
@@ -129,7 +235,7 @@ def test_load_rejects_malformed_sources():
 
 
 def test_duplicate_definitions_require_a_named_override(tmp_path):
-    first = write(tmp_path, "first.toml", schema(description="first"))
+    first = write(tmp_path, "first.toml", resource() + schema(description="first"))
     second = write(tmp_path, "second.toml", schema(description="second"))
     with pytest.raises(CatalogConflict) as caught:
         Catalog.load([FileCatalogSource(first), FileCatalogSource(second)])
@@ -142,7 +248,7 @@ def test_duplicate_definitions_require_a_named_override(tmp_path):
 
 
 def test_duplicate_message_is_independent_of_source_order(tmp_path):
-    first = write(tmp_path, "first.toml", schema(description="first"))
+    first = write(tmp_path, "first.toml", resource() + schema(description="first"))
     second = write(tmp_path, "second.toml", schema(description="second"))
     messages = []
     for order in permutations((0, 1)):
@@ -155,7 +261,7 @@ def test_duplicate_message_is_independent_of_source_order(tmp_path):
 
 @pytest.mark.parametrize("order", list(permutations((0, 1))))
 def test_override_wins_under_every_source_order(tmp_path, order):
-    installed = write(tmp_path, "installed.toml", schema(description="installed"))
+    installed = write(tmp_path, "installed.toml", resource() + schema(description="installed"))
     local = write(tmp_path, "local.toml", schema(description="local"))
     sources = [
         FileCatalogSource(installed),
@@ -169,7 +275,7 @@ def test_override_wins_under_every_source_order(tmp_path, order):
 
 
 def test_two_sources_cannot_override_one_id(tmp_path):
-    first = write(tmp_path, "first.toml", schema(description="first"))
+    first = write(tmp_path, "first.toml", resource() + schema(description="first"))
     second = write(tmp_path, "second.toml", schema(description="second"))
     with pytest.raises(CatalogConflict) as caught:
         Catalog.load(
@@ -184,22 +290,21 @@ def test_two_sources_cannot_override_one_id(tmp_path):
         assert message.count(str(path)) == 1
 
 
-def test_an_installed_source_cannot_override(tmp_path):
-    path = write(tmp_path, "installed.toml", schema())
-    module = factory_module(
-        "fake_override_factory", lambda: FileCatalogSource(path, overrides=[ROOT])
-    )
+def test_an_installed_source_cannot_override():
+    data = (HEADER + resource() + schema()).encode("utf-8")
+    module = factory_module("fake_override_factory", lambda: StreamSource(data, overrides=[ROOT]))
     try:
         with pytest.raises(CatalogConflict) as caught:
             Catalog.discover(entry_points=lambda: [entry_point("fake_override_factory:make")])
     finally:
         del sys.modules[module.__name__]
     message = str(caught.value)
-    assert ROOT in message and str(path) in message and "installed" in message
+    assert ROOT in message and "installed" in message
+    assert "installed:demo-dist:official:core.toml" in message
 
 
 def test_an_override_must_define_its_id(tmp_path):
-    owner = write(tmp_path, "owner.toml", schema())
+    owner = write(tmp_path, "owner.toml", resource() + schema())
     declarer = write(tmp_path, "declarer.toml", schema(name="other"))
     with pytest.raises(CatalogConflict) as caught:
         Catalog.load(
@@ -213,7 +318,7 @@ def test_an_override_must_define_its_id(tmp_path):
 
 
 def test_an_override_without_a_competing_definition_still_stands(tmp_path):
-    path = write(tmp_path, "only.toml", schema())
+    path = write(tmp_path, "only.toml", resource() + schema())
     catalog = Catalog.load([FileCatalogSource(path, overrides=[ROOT])])
     assert catalog.overrides == {ROOT: str(path)}
     assert catalog.get(ROOT).provenance.source_id == str(path)
@@ -222,7 +327,7 @@ def test_an_override_without_a_competing_definition_still_stands(tmp_path):
 def test_an_override_must_be_unambiguous_within_its_source(tmp_path):
     directory = tmp_path / "both"
     directory.mkdir()
-    first = write(directory, "a.toml", schema(description="a"))
+    first = write(directory, "a.toml", resource() + schema(description="a"))
     second = write(directory, "b.toml", schema(description="b"))
     with pytest.raises(CatalogConflict) as caught:
         Catalog.load([FileCatalogSource(directory, overrides=[ROOT])])
@@ -240,11 +345,53 @@ def test_an_override_from_a_manifestless_source_names_the_source(tmp_path):
     assert ROOT in message and "FileCatalogSource" in message
 
 
+def test_two_installed_override_violations_are_aggregated_in_a_stable_order(tmp_path):
+    data = (HEADER + resource() + schema()).encode("utf-8")
+
+    def sources(distribution):
+        return StreamSource(data, overrides=[ROOT])
+
+    alpha = factory_module("fake_bad_alpha", lambda: sources("alpha"))
+    beta = factory_module("fake_bad_beta", lambda: sources("beta"))
+    points = [
+        entry_point("fake_bad_alpha:make", dist=("alpha", "1"), name="make"),
+        entry_point("fake_bad_beta:make", dist=("beta", "1"), name="make"),
+    ]
+    messages = []
+    try:
+        for order in permutations((0, 1)):
+            with pytest.raises(CatalogConflict) as caught:
+                Catalog.discover(
+                    entry_points=lambda order=order: [points[index] for index in order]
+                )
+            messages.append(str(caught.value))
+    finally:
+        del sys.modules[alpha.__name__]
+        del sys.modules[beta.__name__]
+    assert messages[0] == messages[1]
+    assert "installed:alpha:make:core.toml" in messages[0]
+    assert "installed:beta:make:core.toml" in messages[0]
+    assert messages[0].index("installed:alpha") < messages[0].index("installed:beta")
+
+
+def test_a_record_conflict_names_only_the_manifests_holding_the_record(tmp_path):
+    directory = tmp_path / "many"
+    directory.mkdir()
+    owner = write(directory, "a.toml", resource() + schema(description="a"))
+    unrelated = write(directory, "b.toml", schema(name="other"))
+    second = write(tmp_path, "second.toml", schema(description="second"))
+    with pytest.raises(CatalogConflict) as caught:
+        Catalog.load([FileCatalogSource(directory), FileCatalogSource(second)])
+    message = str(caught.value)
+    assert str(owner) in message and str(second) in message
+    assert str(unrelated) not in message
+
+
 # -- discovery ---------------------------------------------------------------
 
 
 def test_load_never_enumerates_entry_points(tmp_path, monkeypatch):
-    path = write(tmp_path, "core.toml", schema())
+    path = write(tmp_path, "core.toml", resource() + schema())
 
     def enumerator():
         raise AssertionError("Catalog.load enumerated entry points")
@@ -253,10 +400,13 @@ def test_load_never_enumerates_entry_points(tmp_path, monkeypatch):
     assert Catalog.load([FileCatalogSource(path)]).get(ROOT)
 
 
-def test_discover_reads_explicit_sources_then_installed_sources(tmp_path):
-    explicit = write(tmp_path, "explicit.toml", schema(name="explicit"))
-    installed = write(tmp_path, "installed.toml", schema(name="installed"))
-    module = factory_module("fake_discover_factory", lambda: FileCatalogSource(installed))
+def test_discover_reads_explicit_sources_then_installed_sources(tmp_path, monkeypatch):
+    explicit = write(tmp_path, "explicit.toml", resource() + schema(name="explicit"))
+    install_package(tmp_path, "fake_discover_package", schema(name="installed"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = factory_module(
+        "fake_discover_factory", lambda: PackageCatalogSource("fake_discover_package")
+    )
     try:
         catalog = Catalog.discover(
             [FileCatalogSource(explicit)],
@@ -264,16 +414,21 @@ def test_discover_reads_explicit_sources_then_installed_sources(tmp_path):
         )
     finally:
         del sys.modules[module.__name__]
-    assert catalog.sources == (str(explicit), str(installed))
+        sys.modules.pop("fake_discover_package", None)
+    assert catalog.sources == (
+        str(explicit),
+        "installed:demo-dist:official:core.toml",
+    )
     assert catalog.get("catalog:demo/schema/explicit@1")
     assert catalog.get("catalog:demo/schema/installed@1")
+    assert catalog.get(RESOURCE).provenance.source_id == str(explicit)
 
 
 def test_discover_reads_a_module_entry_point_as_installed_package(tmp_path, monkeypatch):
     package = tmp_path / "fake_catalog_resources"
     package.mkdir()
     (package / "__init__.py").write_text("", encoding="utf-8")
-    (package / "core.toml").write_text(HEADER + schema(), encoding="utf-8")
+    (package / "core.toml").write_text(HEADER + resource() + schema(), encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
         catalog = Catalog.discover(
@@ -289,8 +444,46 @@ def test_discover_reads_a_module_entry_point_as_installed_package(tmp_path, monk
     assert record.provenance.distribution_version == "3.0"
 
 
+def test_a_factory_discovered_package_keeps_its_identity_across_host_roots(tmp_path, monkeypatch):
+    body = resource() + schema()
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    first_root.mkdir()
+    second_root.mkdir()
+    install_package(first_root, "hosted_catalog", body)
+    install_package(second_root, "hosted_catalog", body)
+    modules = []
+    try:
+        catalogs = []
+        for root in (first_root, second_root):
+            monkeypatch.syspath_prepend(str(root))
+            module = factory_module(
+                "hosted_factory", lambda: PackageCatalogSource("hosted_catalog")
+            )
+            modules.append(module.__name__)
+            catalogs.append(
+                Catalog.discover(entry_points=lambda: [entry_point("hosted_factory:make")])
+            )
+            del sys.modules[module.__name__]
+            sys.modules.pop("hosted_catalog", None)
+    finally:
+        for name in modules:
+            sys.modules.pop(name, None)
+        sys.modules.pop("hosted_catalog", None)
+    provenance = [catalog.get(ROOT).provenance for catalog in catalogs]
+    assert provenance[0].source_id == provenance[1].source_id
+    assert provenance[0].source_id == "installed:demo-dist:official:core.toml"
+    for record in provenance:
+        assert (record.distribution, record.entry_point) == ("demo-dist", "official")
+        assert record.package == PackageLocator("hosted_catalog")
+        assert record.manifest_path == "core.toml"
+        assert record.base_directory is None
+        for value in (record.source_id, record.package.anchor):
+            assert str(tmp_path) not in value
+
+
 def test_discover_without_installed_never_enumerates(tmp_path, monkeypatch):
-    path = write(tmp_path, "core.toml", schema())
+    path = write(tmp_path, "core.toml", resource() + schema())
 
     def enumerator():
         raise AssertionError("discover(installed=False) enumerated entry points")
@@ -301,8 +494,11 @@ def test_discover_without_installed_never_enumerates(tmp_path, monkeypatch):
 
 
 def test_discover_default_uses_the_metadata_enumerator(tmp_path, monkeypatch):
-    path = write(tmp_path, "core.toml", schema())
-    module = factory_module("fake_default_factory", lambda: FileCatalogSource(path))
+    install_package(tmp_path, "fake_default_package", resource() + schema())
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = factory_module(
+        "fake_default_factory", lambda: PackageCatalogSource("fake_default_package")
+    )
     points = [entry_point("fake_default_factory:make")]
     calls = []
 
@@ -315,8 +511,29 @@ def test_discover_default_uses_the_metadata_enumerator(tmp_path, monkeypatch):
         catalog = Catalog.discover()
     finally:
         del sys.modules[module.__name__]
+        sys.modules.pop("fake_default_package", None)
     assert calls == [{"group": "pyxsd.catalog"}]
-    assert catalog.sources == (str(path),)
+    assert catalog.sources == ("installed:demo-dist:official:core.toml",)
+
+
+def test_explicit_manifest_errors_take_precedence_over_broken_entry_points(tmp_path):
+    malformed = tmp_path / "malformed.toml"
+    malformed.write_text("catalog_version = = 1\n", encoding="utf-8")
+    with pytest.raises(TomlParseError):
+        Catalog.discover(
+            [FileCatalogSource(malformed)],
+            entry_points=lambda: [entry_point("no_such_module_for_catalog")],
+        )
+
+
+def test_installed_arguments_are_validated_before_any_io(tmp_path):
+    missing = tmp_path / "missing.toml"
+    with pytest.raises(TypeError, match="installed"):
+        Catalog.discover([FileCatalogSource(missing)], installed=1)
+    with pytest.raises(TypeError, match="entry_points"):
+        Catalog.discover([FileCatalogSource(missing)], installed=False, entry_points=["no"])
+    with pytest.raises(TypeError, match="entry_points"):
+        Catalog.discover([FileCatalogSource(missing)], entry_points=["no"])
 
 
 # -- settings, extensions, and limits ----------------------------------------
@@ -334,7 +551,10 @@ def test_settings_extensions_and_limits_are_validated_before_reading(tmp_path):
 
 def test_supported_extensions_reach_the_manifest_reader(tmp_path):
     path = write(
-        tmp_path, "core.toml", schema(), extra='required_extensions = ["vendor.required"]\n'
+        tmp_path,
+        "core.toml",
+        resource() + schema(),
+        extra='required_extensions = ["vendor.required"]\n',
     )
     with pytest.raises(CatalogCompatibilityError, match=r"vendor\.required"):
         Catalog.load([FileCatalogSource(path)])
@@ -343,23 +563,344 @@ def test_supported_extensions_reach_the_manifest_reader(tmp_path):
 
 
 def test_limits_reach_the_manifest_reader(tmp_path):
-    path = write(tmp_path, "core.toml", schema())
+    path = write(tmp_path, "core.toml", resource() + schema())
     with pytest.raises(TomlLimitError):
         Catalog.load([FileCatalogSource(path)], limits=TomlLimits(max_bytes=8))
 
 
+def test_an_oversized_file_manifest_matches_the_bytes_message(tmp_path):
+    payload = b"#" * 65
+    path = tmp_path / "large.toml"
+    path.write_bytes(payload)
+    with pytest.raises(TomlLimitError) as loaded:
+        Catalog.load([FileCatalogSource(path)], limits=TomlLimits(max_bytes=64))
+    with pytest.raises(TomlLimitError) as direct:
+        ManifestReader.read(payload, source_id=str(path), limits=TomlLimits(max_bytes=64))
+    assert str(loaded.value) == str(direct.value)
+
+
+def test_an_oversized_package_manifest_matches_the_bytes_message(tmp_path, monkeypatch):
+    payload = b"#" * 65
+    package = tmp_path / "fake_large_catalog"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "core.toml").write_bytes(payload)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        with pytest.raises(TomlLimitError) as discovered:
+            Catalog.discover(
+                entry_points=lambda: [entry_point("fake_large_catalog")],
+                limits=TomlLimits(max_bytes=64),
+            )
+    finally:
+        sys.modules.pop("fake_large_catalog", None)
+    with pytest.raises(TomlLimitError) as direct:
+        ManifestReader.read(
+            payload,
+            source_id="installed:demo-dist:official:core.toml",
+            limits=TomlLimits(max_bytes=64),
+        )
+    assert str(discovered.value) == str(direct.value)
+
+
+def test_a_builtin_file_source_never_reads_a_whole_file_eagerly(tmp_path, monkeypatch):
+    path = write(tmp_path, "core.toml", resource() + schema())
+
+    def read_bytes(self):
+        raise AssertionError("Catalog.load read a manifest file eagerly")
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert Catalog.load([FileCatalogSource(path)]).get(ROOT)
+
+
+def test_catalog_load_reads_at_most_one_byte_past_the_limit():
+    payload = b"#" * 33
+    source = CountingSource(payload)
+    with pytest.raises(TomlLimitError):
+        Catalog.load([source], limits=TomlLimits(max_bytes=32))
+    assert source.stream.total == 33
+
+
+def test_catalog_load_reads_exactly_the_accepted_bytes():
+    payload = (HEADER + resource() + schema()).encode("utf-8")
+    source = CountingSource(payload)
+    catalog = Catalog.load([source])
+    assert catalog.get(ROOT)
+    assert source.stream.total == len(payload)
+
+
+def test_catalog_load_accepts_an_eager_byte_snapshot():
+    payload = (HEADER + resource() + schema()).encode("utf-8")
+    catalog = Catalog.load([OfferSource(payload)])
+    record = catalog.get(ROOT)
+    assert record.provenance.source_id == "offered:core.toml"
+    assert record.provenance.sha256 == sha256(payload).hexdigest()
+
+
 def test_explicit_settings_are_kept(tmp_path):
-    path = write(tmp_path, "core.toml", schema())
+    path = write(tmp_path, "core.toml", resource() + schema())
     settings = CatalogSettings(fetch_mode=FetchMode.ON_DEMAND)
     catalog = Catalog.load([FileCatalogSource(path)], settings=settings)
     assert catalog.settings is settings
+
+
+# -- record reference targets ------------------------------------------------
+
+
+def reference_manifest():
+    formats = "".join(
+        f'[formats.{name}]\nrevision = "1"\nrepresentation = "binary"\n'
+        for name in ("f_in", "f_out", "g_in", "g_out", "other")
+    )
+    return (
+        resource("main")
+        + resource("bag")
+        + schema(resource_ref="resource/main@1")
+        + 'suggested_for = ["format/doc@1"]\n'
+        + (
+            '[formats.doc]\nrevision = "1"\nrepresentation = "xdm-document"\n'
+            'importer = "transform/import@1"\nexporter = "transform/export@1"\n'
+            'suggested_schemas = ["schema/root@1"]\nresource_bag = ["resource/bag@1"]\n'
+        )
+        + formats
+        + ('[profiles.main]\nrevision = "1"\nsource_format = "format/other@1"\nactions = []\n')
+        + (
+            '[transforms.import]\nrevision = "1"\ninput = "format/f_in@1"\n'
+            'output = "format/f_out@1"\nprovider = "provider/renderer@1"\n'
+            'capability = "render"\n'
+        )
+        + (
+            '[transforms.export]\nrevision = "1"\ninput = "format/g_in@1"\n'
+            'output = "format/g_out@1"\nprovider = "provider/renderer@1"\n'
+            'capability = "render"\n'
+        )
+        + (
+            '[providers.renderer]\nrevision = "1"\nkind = "python"\n'
+            'distribution = "demo"\nentry_point = "demo:renderer"\n'
+            'capabilities = ["render"]\n'
+        )
+    )
+
+
+def test_every_typed_reference_field_resolves_in_a_complete_index(tmp_path):
+    path = write(tmp_path, "core.toml", reference_manifest())
+    catalog = Catalog.load([FileCatalogSource(path)])
+    for identity in (
+        "catalog:demo/resource/main@1",
+        "catalog:demo/resource/bag@1",
+        "catalog:demo/schema/root@1",
+        "catalog:demo/format/doc@1",
+        "catalog:demo/profile/main@1",
+        "catalog:demo/transform/import@1",
+        "catalog:demo/transform/export@1",
+        "catalog:demo/provider/renderer@1",
+    ):
+        assert catalog.get(identity)
+
+
+@pytest.mark.parametrize(
+    ("referrer", "field_name", "index", "written"),
+    [
+        (ROOT, "resource", None, "resource/main@1"),
+        (ROOT, "suggested_for", 0, "format/doc@1"),
+        ("catalog:demo/format/doc@1", "importer", None, "transform/import@1"),
+        ("catalog:demo/format/doc@1", "exporter", None, "transform/export@1"),
+        ("catalog:demo/format/doc@1", "suggested_schemas", 0, "schema/root@1"),
+        ("catalog:demo/format/doc@1", "resource_bag", 0, "resource/bag@1"),
+        ("catalog:demo/profile/main@1", "source_format", None, "format/other@1"),
+        ("catalog:demo/transform/import@1", "input", None, "format/f_in@1"),
+        ("catalog:demo/transform/import@1", "output", None, "format/f_out@1"),
+        ("catalog:demo/transform/import@1", "provider", None, "provider/renderer@1"),
+    ],
+)
+def test_each_typed_reference_field_names_a_selected_record(
+    tmp_path, referrer, field_name, index, written
+):
+    path = write(tmp_path, "core.toml", reference_manifest())
+    catalog = Catalog.load([FileCatalogSource(path)])
+    value = getattr(catalog.get(referrer), field_name)
+    reference = value if index is None else value[index]
+    assert str(reference.to_id()) == f"catalog:demo/{written}"
+
+
+@pytest.mark.parametrize(
+    ("written", "missing", "referrer", "label", "path"),
+    [
+        ("resource/main@1", "resource/missing@1", ROOT, "resource", ("resource",)),
+        (
+            "format/doc@1",
+            "format/missing@1",
+            ROOT,
+            "suggested_for[0]",
+            ("suggested_for", 0),
+        ),
+        (
+            "transform/import@1",
+            "transform/missing@1",
+            "catalog:demo/format/doc@1",
+            "importer",
+            ("importer",),
+        ),
+        (
+            "transform/export@1",
+            "transform/missing@1",
+            "catalog:demo/format/doc@1",
+            "exporter",
+            ("exporter",),
+        ),
+        (
+            "schema/root@1",
+            "schema/missing@1",
+            "catalog:demo/format/doc@1",
+            "suggested_schemas[0]",
+            ("suggested_schemas", 0),
+        ),
+        (
+            "resource/bag@1",
+            "resource/missing@1",
+            "catalog:demo/format/doc@1",
+            "resource_bag[0]",
+            ("resource_bag", 0),
+        ),
+        (
+            "format/other@1",
+            "format/missing@1",
+            "catalog:demo/profile/main@1",
+            "source_format",
+            ("source_format",),
+        ),
+        (
+            "format/f_in@1",
+            "format/missing@1",
+            "catalog:demo/transform/import@1",
+            "input",
+            ("input",),
+        ),
+        (
+            "format/f_out@1",
+            "format/missing@1",
+            "catalog:demo/transform/import@1",
+            "output",
+            ("output",),
+        ),
+        (
+            "provider/renderer@1",
+            "provider/missing@1",
+            "catalog:demo/transform/import@1",
+            "provider",
+            ("provider",),
+        ),
+    ],
+)
+def test_a_reference_naming_no_selected_record_fails_the_build(
+    tmp_path, written, missing, referrer, label, path
+):
+    body = reference_manifest().replace(written, missing, 1)
+    manifest = write(tmp_path, "core.toml", body)
+    with pytest.raises(CatalogDefinitionError) as caught:
+        Catalog.load([FileCatalogSource(manifest)])
+    error = caught.value
+    assert error.path == path
+    assert error.pointer is None
+    message = str(error)
+    assert referrer in message
+    assert str(manifest) in message
+    assert label in message
+    assert repr(missing) in message
+    assert f"catalog:demo/{missing}" in message
+
+
+def test_a_versioned_reference_cannot_resolve_through_an_alias(tmp_path):
+    body = aliased(
+        "resource/main",
+        "resource/other@1",
+        resource("other") + schema(resource_ref="resource/main@1"),
+    )
+    path = write(tmp_path, "core.toml", body)
+    with pytest.raises(CatalogDefinitionError) as caught:
+        Catalog.load([FileCatalogSource(path)])
+    assert caught.value.path == ("resource",)
+    assert "catalog:demo/resource/main@1" in str(caught.value)
+
+
+def test_an_unversioned_reference_resolves_through_a_manifest_alias(tmp_path):
+    path = write(
+        tmp_path,
+        "core.toml",
+        aliased("resource/main", "resource/main@1", resource("main"))
+        + schema(resource_ref="resource/main"),
+    )
+    catalog = Catalog.load([FileCatalogSource(path)])
+    record = catalog.get(ROOT)
+    assert record.resource == CatalogRef.parse("catalog:demo/resource/main")
+
+
+def test_an_unversioned_reference_with_no_alias_fails_the_build(tmp_path):
+    path = write(tmp_path, "core.toml", resource("main") + schema(resource_ref="resource/main"))
+    with pytest.raises(CatalogDefinitionError) as caught:
+        Catalog.load([FileCatalogSource(path)])
+    assert caught.value.path == ("resource",)
+    assert "catalog:demo/resource/main" in str(caught.value)
+
+
+def test_a_record_reference_through_a_configured_alias_stays_lazy(tmp_path):
+    path = write(tmp_path, "core.toml", schema(resource_ref="resource/main"))
+    settings = CatalogSettings(
+        aliases={"catalog:demo/resource/main": "catalog:demo/resource/missing@1"}
+    )
+    catalog = Catalog.load([FileCatalogSource(path)], settings=settings)
+    assert catalog.get(ROOT)
+    with pytest.raises(CatalogDefinitionError, match="catalog:demo/resource/missing@1"):
+        catalog.resolve("catalog:demo/resource/main")
+
+
+# -- lock evidence -----------------------------------------------------------
+
+
+def test_lock_evidence_retains_contributing_manifests_and_alias_declarers(tmp_path):
+    first = write(
+        tmp_path,
+        "first.toml",
+        aliased("schema/root", "schema/root@1", resource() + schema()),
+    )
+    second = write(tmp_path, "second.toml", aliased("schema/root", "catalog:demo/schema/root@1"))
+    absent = write(tmp_path, "absent.toml")
+    catalog = Catalog.load(
+        [FileCatalogSource(first), FileCatalogSource(second), FileCatalogSource(absent)]
+    )
+    evidence = catalog._lock_evidence
+    contributors = [provenance.source_id for provenance in evidence.manifests]
+    assert contributors == sorted((str(first), str(second)))
+    second_bytes = second.read_bytes()
+    second_provenance = next(
+        provenance for provenance in evidence.manifests if provenance.source_id == str(second)
+    )
+    assert second_provenance.sha256 == sha256(second_bytes).hexdigest()
+    assert second_provenance.manifest_revision == "r1"
+    assert [item.source_id for item in evidence.aliases[ALIAS]] == sorted((str(first), str(second)))
+    assert str(absent) not in contributors
+
+
+def test_a_configured_alias_leaves_no_manifest_declarers(tmp_path):
+    first = write(
+        tmp_path,
+        "first.toml",
+        aliased("schema/root", "schema/root@1", resource() + schema()),
+    )
+    settings = CatalogSettings(aliases={ALIAS: ROOT})
+    catalog = Catalog.load([FileCatalogSource(first)], settings=settings)
+    assert catalog.aliases == {ALIAS: ROOT}
+    assert ALIAS not in catalog._lock_evidence.aliases
+    assert [item.source_id for item in catalog._lock_evidence.manifests] == [str(first)]
 
 
 # -- aliases -----------------------------------------------------------------
 
 
 def test_manifest_alias_resolves_through_the_index(tmp_path):
-    path = write(tmp_path, "core.toml", aliased("schema/root", "schema/root@1", schema()))
+    path = write(
+        tmp_path, "core.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
     catalog = Catalog.load([FileCatalogSource(path)])
     assert catalog.aliases == {ALIAS: ROOT}
     assert catalog.configured_aliases == ()
@@ -369,13 +910,18 @@ def test_manifest_alias_resolves_through_the_index(tmp_path):
     assert catalog.resolve(CatalogId.parse(ROOT)) is record
     assert catalog.resolve(CatalogRef("demo", CatalogKind.SCHEMA, "root", "1")) is record
     assert catalog.resolve(CatalogRef("demo", CatalogKind.SCHEMA, "root", None)) is record
+    assert catalog.resolve("catalog:demo/schema/root") is record
 
 
 def test_get_refuses_unversioned_and_relative_references(tmp_path):
-    path = write(tmp_path, "core.toml", aliased("schema/root", "schema/root@1", schema()))
+    path = write(
+        tmp_path, "core.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
     catalog = Catalog.load([FileCatalogSource(path)])
     with pytest.raises(CatalogIdentityError, match="revision"):
         catalog.get(CatalogRef("demo", CatalogKind.SCHEMA, "root", None))
+    with pytest.raises(CatalogIdentityError, match="revision"):
+        catalog.get("catalog:demo/schema/root")
     with pytest.raises(CatalogIdentityError, match="catalog"):
         catalog.get("schema/root@1")
     with pytest.raises(CatalogIdentityError):
@@ -385,7 +931,9 @@ def test_get_refuses_unversioned_and_relative_references(tmp_path):
 
 
 def test_lookup_misses_and_types(tmp_path):
-    path = write(tmp_path, "core.toml", aliased("schema/root", "schema/root@1", schema()))
+    path = write(
+        tmp_path, "core.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
     catalog = Catalog.load([FileCatalogSource(path)])
     with pytest.raises(KeyError) as caught:
         catalog.get("catalog:demo/schema/missing@1")
@@ -399,7 +947,9 @@ def test_lookup_misses_and_types(tmp_path):
 
 
 def test_equal_alias_targets_merge_across_sources(tmp_path):
-    first = write(tmp_path, "first.toml", aliased("schema/root", "schema/root@1", schema()))
+    first = write(
+        tmp_path, "first.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
     second = write(tmp_path, "second.toml", aliased("schema/root", "catalog:demo/schema/root@1"))
     catalog = Catalog.load([FileCatalogSource(first), FileCatalogSource(second)])
     assert catalog.aliases == {ALIAS: ROOT}
@@ -407,7 +957,9 @@ def test_equal_alias_targets_merge_across_sources(tmp_path):
 
 
 def test_conflicting_alias_targets_fail_with_both_identities(tmp_path):
-    first = write(tmp_path, "first.toml", aliased("schema/root", "schema/root@1", schema()))
+    first = write(
+        tmp_path, "first.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
     second = write(
         tmp_path,
         "second.toml",
@@ -429,11 +981,22 @@ def test_alias_target_must_name_a_finished_record(tmp_path):
         Catalog.load([FileCatalogSource(path)])
     error = caught.value
     assert ALIAS in str(error) and ROOT in str(error) and str(path) in str(error)
-    assert error.pointer == "/aliases/catalog:demo~1schema~1root"
+    assert error.pointer == "/aliases/schema~1root"
+
+
+def test_a_dangling_alias_pointer_uses_its_relative_key_as_written(tmp_path):
+    first = write(tmp_path, "a-first.toml", aliased("schema/root", "schema/root@1"))
+    second = write(tmp_path, "z-second.toml", aliased("schema/root", "schema/root@1"))
+    with pytest.raises(CatalogDefinitionError) as caught:
+        Catalog.load([FileCatalogSource(second), FileCatalogSource(first)])
+    assert caught.value.pointer == "/aliases/schema~1root"
+    assert "catalog:demo/schema/root" in str(caught.value)
 
 
 def test_configured_alias_replaces_a_manifest_conflict(tmp_path):
-    first = write(tmp_path, "first.toml", aliased("schema/root", "schema/root@1", schema()))
+    first = write(
+        tmp_path, "first.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
     second = write(
         tmp_path,
         "second.toml",
@@ -447,7 +1010,9 @@ def test_configured_alias_replaces_a_manifest_conflict(tmp_path):
 
 
 def test_configured_alias_replaces_an_agreeing_manifest_alias(tmp_path):
-    first = write(tmp_path, "first.toml", aliased("schema/root", "schema/root@1", schema()))
+    first = write(
+        tmp_path, "first.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
     second = write(tmp_path, "second.toml", schema(revision="2"))
     settings = CatalogSettings(aliases={ALIAS: "catalog:demo/schema/root@2"})
     catalog = Catalog.load([FileCatalogSource(first), FileCatalogSource(second)], settings=settings)
@@ -457,7 +1022,7 @@ def test_configured_alias_replaces_an_agreeing_manifest_alias(tmp_path):
 
 
 def test_configured_alias_missing_target_fails_only_when_resolved(tmp_path):
-    path = write(tmp_path, "core.toml", schema())
+    path = write(tmp_path, "core.toml", resource() + schema())
     settings = CatalogSettings(aliases={ALIAS: "catalog:demo/schema/missing@1"})
     catalog = Catalog.load([FileCatalogSource(path)], settings=settings)
     assert catalog.get(ROOT)
@@ -470,11 +1035,40 @@ def test_configured_alias_missing_target_fails_only_when_resolved(tmp_path):
     assert "CatalogSettings.aliases" in message
 
 
+# -- overrides over installed sources ----------------------------------------
+
+
+def test_a_local_override_wins_over_an_installed_factory_record(tmp_path, monkeypatch):
+    install_package(tmp_path, "fake_override_package", resource() + schema(description="installed"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    local = write(tmp_path, "local.toml", schema(description="local"))
+    module = factory_module(
+        "fake_override_package_factory",
+        lambda: PackageCatalogSource("fake_override_package"),
+    )
+    try:
+        catalog = Catalog.discover(
+            [FileCatalogSource(local, overrides=[ROOT])],
+            entry_points=lambda: [entry_point("fake_override_package_factory:make")],
+        )
+    finally:
+        del sys.modules[module.__name__]
+        sys.modules.pop("fake_override_package", None)
+    assert catalog.overrides == {ROOT: str(local)}
+    record = catalog.get(ROOT)
+    assert record.description == "local"
+    assert catalog.sources == (
+        str(local),
+        "installed:demo-dist:official:core.toml",
+    )
+    assert catalog.get(RESOURCE).provenance.entry_point == "official"
+
+
 # -- reader provenance -------------------------------------------------------
 
 
 def test_manifest_reader_records_installed_provenance():
-    data = (HEADER + schema()).encode("utf-8")
+    data = (HEADER + resource() + schema()).encode("utf-8")
     manifest = ManifestReader.read(
         data,
         source_id="installed:demo-dist:official:manifests/core.toml",

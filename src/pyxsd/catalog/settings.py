@@ -8,7 +8,7 @@ from enum import Enum
 from types import MappingProxyType
 
 from pyxsd.catalog.errors import CatalogDefinitionError, CatalogIdentityError
-from pyxsd.catalog.ids import CatalogId, CatalogRef
+from pyxsd.catalog.ids import CatalogRef
 from pyxsd.catalog.records import _nonblank_text
 
 __all__ = ["CatalogSettings", "FetchMode"]
@@ -18,36 +18,28 @@ class FetchMode(Enum):
     """How a catalog may obtain a resource that is not held locally.
 
     ``OFFLINE`` serves only local files, package resources, and cached bytes.
-    ``ON_DEMAND`` allows an explicit fetch to consult its policy. Constructing
-    or resolving a catalog never enables a fetch by itself.
+    ``ON_DEMAND`` lets each policy-driven miss consult its policy, for example
+    when one reference or one fetch needs a resource absent from the local
+    set. Building or resolving a catalog never enables a fetch by itself.
     """
 
     OFFLINE = "offline"
     ON_DEMAND = "on_demand"
 
 
-def _unversioned_reference(text: str) -> CatalogRef:
-    """Parse an absolute unversioned reference with the identity grammar.
-
-    :raises CatalogIdentityError: The text is not an absolute reference
-        without a revision.
-    """
-    identity = CatalogId.parse(f"{text}@0")
-    return CatalogRef(identity.namespace, identity.kind, identity.name, None)
-
-
-def _absolute_name(ref: CatalogRef) -> str:
-    return f"catalog:{ref.namespace}/{ref.kind.value}/{ref.name}"
-
-
 def _alias_pair(key: str, target: str) -> tuple[str, str]:
     try:
-        alias = _unversioned_reference(key)
+        alias = CatalogRef.parse(key)
     except CatalogIdentityError as error:
         raise CatalogDefinitionError(
             f"alias key {key!r} must be an absolute unversioned reference: {error}",
             path=("aliases", key),
         ) from error
+    if alias.revision is not None:
+        raise CatalogDefinitionError(
+            f"alias key {key!r} must be an absolute unversioned reference",
+            path=("aliases", key),
+        )
     try:
         ref = CatalogRef.parse(target)
     except CatalogIdentityError as error:
@@ -55,12 +47,17 @@ def _alias_pair(key: str, target: str) -> tuple[str, str]:
             f"alias target {target!r} must be an absolute versioned reference: {error}",
             path=("aliases", key),
         ) from error
+    if ref.revision is None:
+        raise CatalogDefinitionError(
+            f"alias target {target!r} must be an absolute versioned reference",
+            path=("aliases", key),
+        )
     if ref.kind is not alias.kind or ref.namespace != alias.namespace:
         raise CatalogDefinitionError(
             f"alias target {target!r} must share the key's kind and namespace",
             path=("aliases", key),
         )
-    return _absolute_name(alias), str(ref.to_id())
+    return str(alias), str(ref.to_id())
 
 
 def _aliases(value: Mapping[str, str]) -> Mapping[str, str]:
@@ -113,11 +110,13 @@ class CatalogSettings:
     strings. ``cache_root`` is an optional nonblank path, and ``fetch_mode`` is
     an exact :class:`FetchMode`.
 
-    Every mapping is copied and frozen, and keys are stored sorted. A text
-    value that breaks a rule raises :exc:`CatalogDefinitionError` with the
-    offending ``path``; a value of an unsupported Python type raises
-    :exc:`TypeError`. This task defines the values only; layering belongs to a
-    later task.
+    Every mapping is copied and frozen, and keys are stored sorted. A setting
+    that holds structured values is a mapping whose values may be native
+    arrays or tables; the extension data a manifest carries is a mapping from
+    extension namespaces to tables. A text value that breaks a rule raises
+    :exc:`CatalogDefinitionError` with the offending ``path``; a value of an
+    unsupported Python type raises :exc:`TypeError`. This task defines the
+    values only; layering belongs to a later task.
     """
 
     aliases: Mapping[str, str] = field(default_factory=dict)
