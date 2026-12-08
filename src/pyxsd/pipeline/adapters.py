@@ -39,10 +39,14 @@ _EMPTY_BUDGETS: tuple[()] = ()
 class AdapterContext:
     """Run context for one action.
 
-    ``provenance`` identifies the action's document. ``destination_key`` is
-    the sink's caller-supplied key and is ``None`` outside sink steps. When
-    supplied it must be a non-empty plain :class:`str`. A resource
-    policy must expose callable ``read`` and ``parse`` methods; construction
+    ``provenance`` identifies the document the step works on: the input
+    document for validation, binding, or transformation; the occurrence's
+    origin for import; and the artifact's document for sinks, including
+    the document used to produce a binding artifact.
+    ``destination_key`` is the sink's caller-supplied key and is ``None``
+    outside sink steps. When supplied it must be a non-empty plain
+    :class:`str`. A resource policy must expose callable ``read`` and
+    ``parse`` methods; construction
     keeps the policy by identity without invoking it. Budget names must be
     non-empty strings; limits must be non-negative integers (excluding
     booleans and integer subclasses). The budget mapping is copied in name

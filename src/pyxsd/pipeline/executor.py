@@ -53,7 +53,7 @@ from pyxsd.pipeline.results import (
     RunProvenance,
 )
 from pyxsd.pipeline.sinks import Destination, SinkReceipt
-from pyxsd.pipeline.values import Validity, _nonempty_string
+from pyxsd.pipeline.values import DocumentProvenance, Validity, _nonempty_string
 
 __all__ = ["execute_plan"]
 
@@ -101,6 +101,23 @@ def _combine_any(validities: list[Validity]) -> Validity:
 def _failure_reason(cause: BaseException) -> str:
     message = _exception_text(cause)
     return f"{type(cause).__name__}: {message}" if message else type(cause).__name__
+
+
+def _class_name(value: object) -> str:
+    name = type(value).__name__
+    if not issubclass(type(name), str):
+        raise TypeError("received class __name__ must be a string")
+    return str.__str__(name)
+
+
+def _key_description(key: object) -> str:
+    try:
+        return str.__str__(repr(key))
+    except Exception:
+        try:
+            return f"<{_class_name(key)} key>"
+        except Exception:
+            return "<unrepresentable key>"
 
 
 def _failure_remediation(cause: BaseException) -> Remediation | None:
@@ -234,6 +251,7 @@ class _Run:
         self._validation_occurrences: dict[str, tuple[Occurrence | None, ...]] = {}
         self._native_reports: dict[str, tuple[object, ...]] = {}
         self._views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
+        self._binding_provenance: dict[str, DocumentProvenance] = {}
         self._receipts: dict[str, SinkReceipt] = {}
 
     def preflight(self, destinations: Mapping[str, Destination] | None) -> None:
@@ -248,8 +266,8 @@ class _Run:
         duplicates: set[str] = set()
         supplied: dict[str, Destination] = {}
         for raw_key, value in destinations.items():
-            if not isinstance(raw_key, str):
-                invalid_keys.add(repr(raw_key))
+            if not issubclass(type(raw_key), str):
+                invalid_keys.add(_key_description(raw_key))
                 continue
             key = str.__str__(raw_key)
             if key in supplied:
@@ -394,7 +412,7 @@ class _Run:
         expected_type: type,
         *args: object,
         use_context: bool = True,
-        source_document: PipelineDocument | None = None,
+        provenance: DocumentProvenance | None = None,
         destination_key: str | None = None,
         prepare: Callable[[str], tuple[object, ...]] | None = None,
         **kwargs: object,
@@ -402,12 +420,11 @@ class _Run:
         # Context construction, attribute lookup, and the adapter ID lookup
         # are non-invocation failures: FAILED and never fallback-eligible.
         try:
-            document = self.document if source_document is None else source_document
             context = (
                 AdapterContext(
                     node_id,
                     resource_policy=self.resource_policy,
-                    provenance=document.provenance,
+                    provenance=provenance,
                     destination_key=destination_key,
                 )
                 if use_context
@@ -434,10 +451,7 @@ class _Run:
             if type(result) is not expected_type:
                 inspection_error = None
                 try:
-                    class_name = type(result).__name__
-                    if not issubclass(type(class_name), str):
-                        raise TypeError("received class __name__ must be a string")
-                    description = f"returned {class_name}"
+                    description = f"returned {_class_name(result)}"
                 except Exception as exc:
                     inspection_error = exc
                     description = "returned a value whose class could not be described"
@@ -644,6 +658,7 @@ class _Run:
                     "import_occurrence",
                     ImportOutcome,
                     occurrence,
+                    provenance=occurrence.origin,
                 )
                 imported.append(
                     ImportedOccurrence.from_occurrence(
@@ -728,6 +743,7 @@ class _Run:
                     "validate",
                     ValidationOutcome,
                     input_,
+                    provenance=input_.document.provenance,
                 )
                 outcomes.append(outcome)
                 native_reports.append(outcome.native_report)
@@ -781,31 +797,30 @@ class _Run:
         documents = self._validation_documents[node.source]
         views = self._validation_views[node.source]
         bindings: list[BindingView] = []
+
+        def bind_document(document: PipelineDocument, view: ValidatedXdmView | None) -> None:
+            bindings.append(
+                self._adapter_step(
+                    node.id,
+                    node.adapter,
+                    "bind",
+                    BindingView,
+                    AdapterInput(document, view=view),
+                    provenance=document.provenance,
+                )
+            )
+            # A sink may only consume a singleton, so only the most recent
+            # binding's provenance is needed.
+            self._binding_provenance[node.id] = document.provenance
+
         try:
             if views:
                 if any(view is not None for view in views):
                     for document, view in zip(documents, views, strict=True):
-                        if view is None:
-                            continue
-                        bindings.append(
-                            self._adapter_step(
-                                node.id,
-                                node.adapter,
-                                "bind",
-                                BindingView,
-                                AdapterInput(document, view=view),
-                            )
-                        )
+                        if view is not None:
+                            bind_document(document, view)
                 else:
-                    bindings.append(
-                        self._adapter_step(
-                            node.id,
-                            node.adapter,
-                            "bind",
-                            BindingView,
-                            AdapterInput(documents[0], view=None),
-                        )
-                    )
+                    bind_document(documents[0], None)
         except (_AdapterFailure, _NodeFailure) as failure:
             self._record(node.id, _failed(node.id, failure.cause, bindings=bindings))
             raise
@@ -873,6 +888,16 @@ class _Run:
             action = yield dependency
             if action.status is ActionStatus.BLOCKED:
                 return _blocked(node.id, action.node_id)
+        if node.gates:
+            for port in sorted(node.bindings):
+                binding = self._actions[port].binding
+                if binding is not None and binding.validity is Validity.INVALID:
+                    return ActionResult(
+                        node.id,
+                        ActionStatus.BLOCKED,
+                        Validity.NOT_EVALUATED,
+                        reason=f"blocked by invalid binding {port!r}",
+                    )
         document = self._source_document(node.source)
 
         def prepare(adapter_id: str) -> tuple[TransformInput]:
@@ -885,7 +910,7 @@ class _Run:
             node.adapter,
             "transform",
             PipelineDocument,
-            source_document=document,
+            provenance=document.provenance,
             prepare=prepare,
         )
         self._documents[node.id] = self.final_document = derived
@@ -894,6 +919,9 @@ class _Run:
     def _sink_result(self, node: SinkNode) -> ActionResult:
         source = self.plan.nodes.get(node.source)
         document = None if isinstance(source, BindNode) else self._source_document(node.source)
+        provenance = (
+            self._binding_provenance.get(node.source) if document is None else document.provenance
+        )
 
         def prepare(adapter_id: str) -> tuple[PipelineDocument | BindingView, Destination]:
             artifact = self._binding_port(node.source, adapter_id) if document is None else document
@@ -904,7 +932,7 @@ class _Run:
             node.adapter,
             "write",
             SinkReceipt,
-            source_document=document,
+            provenance=provenance,
             destination_key=node.destination,
             prepare=prepare,
         )

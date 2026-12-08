@@ -119,10 +119,10 @@ def _write_bytes(
 class XmlFileSink:
     """Serialize a document or element to an explicit :class:`FileDestination`.
 
-    Parameters use plain strings for keys and plain strings, booleans, integers,
-    or ``None`` for values. Only the XML serialization method is accepted.
-    Serialization and encoding complete before the file opens. A file write
-    failure can leave a partial file.
+    Parameters use plain strings for keys and plain strings, booleans,
+    integers, floats, or ``None`` for values. Only the XML serialization
+    method is accepted. Serialization and encoding complete before the file
+    opens. A file write failure can leave a partial file.
     """
 
     adapter_id: ClassVar[str] = "pyxsd.xml-file-sink"
@@ -135,7 +135,10 @@ class XmlFileSink:
             if not isinstance(parameters, Mapping):
                 raise TypeError("parameters must be a mapping or None")
             for key, value in parameters.items():
-                if type(key) is not str or type(value) not in (str, bool, int, type(None)):
+                value_type = type(value)
+                if type(key) is not str or not any(
+                    value_type is base_type for base_type in (str, bool, int, float, type(None))
+                ):
                     raise TypeError("parameters must use plain string keys and scalar values")
                 copied[key] = value
         if copied.get("method", "xml") != "xml":
@@ -191,9 +194,9 @@ class XmlFileSink:
 class BinaryFileSink:
     """Write the bytes of one non-empty ``xs:base64Binary`` atomic value.
 
-    XML Schema whitespace is ignored. The remaining lexical form is decoded
-    strictly before the file opens. A file write failure can leave a partial
-    file.
+    XML Schema whitespace is ignored. The remaining lexical form must be
+    canonical base64 and is decoded before the file opens. A file write
+    failure can leave a partial file.
     """
 
     adapter_id: ClassVar[str] = "pyxsd.binary-file-sink"
@@ -227,6 +230,12 @@ class BinaryFileSink:
             raise _pipeline.AdapterExecutionError(
                 "invalid xs:base64Binary lexical value", adapter_id=self.adapter_id, reason="shape"
             ) from exc
+        if lexical != base64.b64encode(data).decode("ascii"):
+            raise _pipeline.AdapterExecutionError(
+                "non-canonical xs:base64Binary lexical value",
+                adapter_id=self.adapter_id,
+                reason="shape",
+            )
         if not data:
             raise _pipeline.AdapterExecutionError(
                 "binary output must not be empty", adapter_id=self.adapter_id, reason="shape"

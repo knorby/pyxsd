@@ -19,6 +19,7 @@ from pyxsd.pipeline import (
     DocumentProvenance,
     FallbackAttempt,
     FileDestination,
+    ImportOutcome,
     OutputArtifact,
     Pipeline,
     PipelineDocument,
@@ -79,8 +80,13 @@ class RecordingBinder:
     adapter_id = "test.bind"
     config_digest = None
 
+    def __init__(self, validity=Validity.VALID):
+        self.validity = validity
+        self.calls = []
+
     def bind(self, input, context):
-        return BindingView("native", input.document.tree, Validity.VALID, "check")
+        self.calls.append((input, context))
+        return BindingView("native", input.document.tree, self.validity, "check")
 
 
 class RecordingSink:
@@ -424,6 +430,7 @@ def test_transform_chain_passes_the_new_document_and_tracks_last_transform(
     assert transform.calls[1][0].document is first
     assert transform.calls[1][1].provenance is first.provenance
     assert validator.calls[0][0].document is second
+    assert validator.calls[0][1].provenance is second.provenance
     for name in ("one", "two"):
         action = result.actions[name]
         assert action.status is ActionStatus.EXECUTED
@@ -497,7 +504,9 @@ def test_named_port_requires_one_present_value(document_from_xml, count, port):
         destinations = {"out": Destination()}
     else:
         ports = {"bindings": ("bind",)} if port == "bindings" else {"views": ("check",)}
-        builder.transform("consumer", source="input", using=transform, **ports)
+        builder.transform(
+            "consumer", source="input", using=transform, require_valid="check", **ports
+        )
         destinations = None
     with pytest.raises(PipelineExecutionError) as caught:
         Pipeline().run(builder.build("consumer"), document, destinations=destinations)
@@ -560,11 +569,41 @@ def test_unexpected_destination_uses_first_sink_or_the_terminal(source_document)
     assert not (validator.calls or sink.calls)
 
 
-def test_non_string_destination_key_is_reported_before_execution(source_document):
+class UnprintableKey:
+    def __repr__(self):
+        raise RuntimeError("cannot be represented")
+
+
+class UnprintableType(type):
+    @property
+    def __name__(self):
+        raise RuntimeError("no type name")
+
+
+class UnprintableKeyWithoutTypeName(UnprintableKey, metaclass=UnprintableType):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("key", "label"),
+    [
+        (1, "1"),
+        (UnprintableKey(), "<UnprintableKey key>"),
+        (UnprintableKeyWithoutTypeName(), "<unrepresentable key>"),
+    ],
+    ids=["integer", "unprintable", "unprintable-type"],
+)
+def test_non_string_destination_key_is_reported_before_execution(source_document, key, label):
     validator = RecordingValidator()
     plan = PlanBuilder().validate("check", source="input", using=validator).build("check")
-    with pytest.raises(DestinationError, match=r"keys.*1"):
-        Pipeline().run(plan, source_document, destinations={1: Destination()})
+    with pytest.raises(DestinationError, match="non-string destination keys") as caught:
+        Pipeline().run(plan, source_document, destinations={key: Destination()})
+    assert label in str(caught.value.cause)
+    assert caught.value.remediation.configuration_keys == (f"destinations.{label}",)
+    partial = caught.value.partial_result
+    assert partial.original_document is partial.final_document is source_document
+    assert not partial.actions
+    assert not partial.execution_order
     assert not validator.calls
 
 
@@ -604,6 +643,91 @@ def test_custom_sink_receives_caller_destination_and_exact_binding(source_docume
     assert (context.action_id, context.destination_key) == ("save", "out")
     assert result.outputs["save"].receipt == SinkReceipt("save", "out")
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("binding_validity", [Validity.VALID, Validity.INVALID])
+@pytest.mark.parametrize("gated", [True, False])
+def test_gated_transform_blocks_only_invalid_bindings(source_document, binding_validity, gated):
+    transform, sink = RecordingTransform(), RecordingSink()
+    binder = RecordingBinder(binding_validity)
+    plan = (
+        PlanBuilder()
+        .validate("check", source="input", using=RecordingValidator())
+        .bind("z-bind", source="check", using=binder)
+        .bind("a-bind", source="check", using=binder)
+        .transform(
+            "derive",
+            source="input",
+            using=transform,
+            bindings=("z-bind", "a-bind"),
+            require_valid=gated,
+        )
+        .sink("save", source="derive", using=sink, destination="out")
+        .build("save" if gated else "derive")
+    )
+    result = Pipeline().run(plan, source_document, destinations={"out": Destination()})
+    assert result.actions["check"].validity is Validity.VALID
+    assert len(binder.calls) == 2
+    assert result.bindings["a-bind"].validity is binding_validity
+    if gated and binding_validity is Validity.INVALID:
+        assert result.actions["derive"].status is ActionStatus.BLOCKED
+        assert result.actions["derive"].reason == "blocked by invalid binding 'a-bind'"
+        assert result.outputs["save"].status is ActionStatus.BLOCKED
+        assert result.outputs["save"].reason == "blocked by upstream action 'derive'"
+        assert not (transform.calls or sink.calls)
+        assert result.execution_order == ("check", "a-bind", "z-bind")
+    else:
+        [(input_, _)] = transform.calls
+        assert input_.bindings["a-bind"] is result.bindings["a-bind"]
+        assert result.outputs["save"].status is ActionStatus.EXECUTED
+
+
+@pytest.mark.parametrize("view_ordinal", [None, 1])
+def test_import_validate_bind_and_binding_sink_use_their_input_provenance(
+    document_from_xml, view_ordinal
+):
+    class Importer:
+        adapter_id = "test.import"
+        config_digest = None
+
+        def __init__(self):
+            self.calls = []
+            self.documents = []
+
+        def import_occurrence(self, occurrence, context):
+            self.calls.append((occurrence, context))
+            document = document_from_xml(b"<imported/>")
+            self.documents.append(document)
+            return ImportOutcome(document)
+
+    class SelectiveValidator(RecordingValidator):
+        def validate(self, input, context):
+            self.with_view = input.occurrence.ordinal == view_ordinal
+            return super().validate(input, context)
+
+    source = document_from_xml(b"<root><item/><item/></root>")
+    importer, validator = Importer(), SelectiveValidator()
+    binder, sink = RecordingBinder(), RecordingSink()
+    plan = (
+        PlanBuilder()
+        .transform("derive", source="input", using=RecordingTransform())
+        .select("select", source="derive", selector=XPathSelector("/root/item"))
+        .import_occurrences("import", source="select", using=importer)
+        .validate("check", source="import", using=validator)
+        .bind("bind", source="check", using=binder)
+        .sink("save", source="bind", using=sink, destination="out")
+        .build("save")
+    )
+    result = Pipeline().run(plan, source, destinations={"out": Destination()})
+    assert len(importer.calls) == len(validator.calls) == 2
+    for occurrence, context in importer.calls:
+        assert context.provenance is occurrence.origin is result.final_document.provenance
+    for input_, context in validator.calls:
+        assert context.provenance is input_.document.provenance
+    [(bound_input, bind_context)] = binder.calls
+    [(_, _, sink_context)] = sink.calls
+    assert bound_input.document is importer.documents[view_ordinal or 0]
+    assert sink_context.provenance is bind_context.provenance is bound_input.document.provenance
 
 
 @pytest.mark.parametrize("failure", ["raise", "subclass", "sink_id", "destination_key"])
@@ -738,6 +862,28 @@ def test_xml_sink_rejects_non_plain_parameters(parameters):
         XmlFileSink(parameters)
 
 
+def test_xml_sink_rejects_int_subclass_with_a_metaclass_equal_to_int():
+    class LooksLikeInt(type):
+        def __eq__(self, other):
+            return other is int
+
+    class MisleadingInt(int, metaclass=LooksLikeInt):
+        def __str__(self):
+            return "2"
+
+    with pytest.raises(TypeError, match="parameters"):
+        XmlFileSink({"version": MisleadingInt(1)})
+
+
+def test_xml_sink_accepts_plain_float_parameters(source_document, tmp_path):
+    path = tmp_path / "float.xml"
+    sink = XmlFileSink({"version": 1.0})
+    assert type(sink.parameters["version"]) is float
+    assert sink.config_digest != XmlFileSink({"version": 1}).config_digest
+    sink.write(source_document, FileDestination(path), sink_context())
+    assert path.read_bytes().startswith(b'<?xml version="1.0"')
+
+
 def test_xml_sink_only_configures_xml_and_snapshots_parameters():
     with pytest.raises(ValueError, match="method"):
         XmlFileSink({"method": "html"})
@@ -820,6 +966,19 @@ def test_binary_sink_rejects_invalid_output_before_opening(source_document, tmp_
         BinaryFileSink().write(document, FileDestination(path), sink_context())
     assert caught.value.reason == "shape"
     assert not path.exists()
+
+
+@pytest.mark.parametrize("lexical", ["AB==", "AAB="])
+def test_binary_sink_rejects_noncanonical_padding_without_truncating(
+    source_document, tmp_path, lexical
+):
+    document = source_document.replace_xdm((binary(lexical),), action_id="prepare")
+    path = tmp_path / "out.bin"
+    path.write_bytes(b"preserve")
+    with pytest.raises(AdapterExecutionError) as caught:
+        BinaryFileSink().write(document, FileDestination(path), sink_context())
+    assert caught.value.reason == "shape"
+    assert path.read_bytes() == b"preserve"
 
 
 @pytest.mark.parametrize("sink_type", [XmlFileSink, BinaryFileSink])
