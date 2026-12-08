@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, overload
+from typing import TypeAlias, overload
 
+import pyxsd.pipeline as _pipeline
 from pyxsd.locations import PathStep
 from pyxsd.pipeline.values import (
     DocumentProvenance,
@@ -17,13 +18,11 @@ from pyxsd.pipeline.values import (
 from pyxsd.xdm import XdmItem, XdmSequence
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
 
-if TYPE_CHECKING:
-    # The resource bag is introduced separately from the document values.
-    from pyxsd.pipeline.resources import ResourceBag
-
 __all__ = ["Occurrence", "OccurrenceSet", "PipelineDocument", "ValidatedXdmView"]
 
 _TREE_REQUIRED = "exactly one XDM document or node"
+# Keep Python 3.15's dataclass inspection from triggering the lazy import.
+_OptionalResourceBag: TypeAlias = "_pipeline.ResourceBag | None"
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
@@ -41,7 +40,7 @@ class PipelineDocument:
     _xdm: XdmSequence
     format: FormatRef
     provenance: DocumentProvenance
-    resources: ResourceBag | None
+    resources: _OptionalResourceBag
 
     def __init__(
         self,
@@ -49,7 +48,7 @@ class PipelineDocument:
         format: FormatRef,
         *,
         provenance: DocumentProvenance,
-        resources: ResourceBag | None = None,
+        resources: _OptionalResourceBag = None,
     ) -> None:
         if isinstance(xdm, (str, bytes, bytearray, Mapping)):
             raise TypeError(

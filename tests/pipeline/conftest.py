@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -15,6 +17,33 @@ if TYPE_CHECKING:
     from pyxsd.relaxng import RelaxNGSchema
     from pyxsd.schema import Schema
     from pyxsd.schematron import SchematronSchema
+
+
+@pytest.fixture
+def run_pipeline_guide(tmp_path, monkeypatch):
+    """Run the requested marked blocks in separate working directories."""
+    guide = Path(__file__).resolve().parents[2] / "docs" / "pipelines.md"
+
+    def run(*names):
+        assert guide.is_file(), f"Missing pipeline guide: {guide}"
+        blocks = re.findall(
+            r"^```python\n# guide-example: ([\w-]+)\n(.*?)^```$",
+            guide.read_text(encoding="utf-8"),
+            re.MULTILINE | re.DOTALL,
+        )
+        assert [name for name, _ in blocks] == ["pipeline", "combinators"]
+        subjects = {}
+        for name in names:
+            working_dir = tmp_path / f"guide-{name}"
+            working_dir.mkdir()
+            namespace = {"outdir": working_dir / "out"}
+            with monkeypatch.context() as work:
+                work.chdir(working_dir)
+                exec(compile(dict(blocks)[name], str(guide), "exec"), namespace)
+            subjects[name] = namespace
+        return subjects
+
+    return run
 
 
 @pytest.fixture

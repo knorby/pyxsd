@@ -175,7 +175,7 @@ class XPathSelector:
             string, or the namespace bindings are not non-empty strings.
         :raises ValueError: If ``cardinality`` or ``on_empty`` is a string
             outside its accepted literal set.
-        :raises SelectionError: If the engine rejects the expression, including
+        :raises ~pyxsd.pipeline.errors.SelectionError: If the engine rejects the expression, including
             an unbound namespace prefix (``reason="namespace"``).
         """
         return cls(
@@ -201,7 +201,7 @@ class XPathSelector:
         :raises TypeError: If *document* is not an exact
             :class:`~pyxsd.pipeline.documents.PipelineDocument` or *action_id*
             is not a non-empty string.
-        :raises SelectionError: If no item was selected under
+        :raises ~pyxsd.pipeline.errors.SelectionError: If no item was selected under
             ``on_empty="error"`` or the cardinality rule was violated.
         """
         if type(document) is not PipelineDocument:

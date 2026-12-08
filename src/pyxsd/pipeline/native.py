@@ -9,7 +9,8 @@ import sys
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, cast
 
 # Resolve public annotations through the lazy package, without loading XDM here.
 import pyxsd.pipeline as _pipeline
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
     from pyxsd.document import Document
     from pyxsd.locations import DataLocation, PathStep
+    from pyxsd.pipeline import native as _engine_types
     from pyxsd.relaxng import RelaxNGSchema
     from pyxsd.schema import Schema
     from pyxsd.schemaless import JsonLimits, TypePolicy
@@ -33,6 +35,34 @@ if TYPE_CHECKING:
     from pyxsd.xdm.nodes import XdmDocument, XdmNode
 
     _GrammarSchema = Schema | RelaxNGSchema
+    _StoredRegistry: TypeAlias = Registry[Any] | None
+else:
+    # The optional registry is opaque at runtime; reflecting on the class
+    # must not require the JSON Schema extra.
+    _StoredRegistry: TypeAlias = object
+
+    class _EngineTypes:
+        """Resolve native annotation names only when evaluated."""
+
+        def __getattr__(self, name: str) -> object:
+            modules = {
+                "JsonLimits": "pyxsd.schemaless",
+                "RelaxNGSchema": "pyxsd.relaxng",
+                "Schema": "pyxsd.schema",
+                "SchematronSchema": "pyxsd.schematron",
+                "TypePolicy": "pyxsd.schemaless",
+            }
+            return getattr(import_module(modules[name]), name)
+
+    _engine_types = _EngineTypes()
+
+# Dataclasses on Python 3.15 probe leading qualified names for ClassVar and
+# InitVar. Keep those lookups deferred until annotation introspection.
+_XsdSchema: TypeAlias = "_engine_types.Schema"
+_RelaxNgSchema: TypeAlias = "_engine_types.RelaxNGSchema"
+_SchematronSchema: TypeAlias = "_engine_types.SchematronSchema"
+_OptionalJsonLimits: TypeAlias = "_engine_types.JsonLimits | None"
+_OptionalTypePolicy: TypeAlias = "_engine_types.TypePolicy | None"
 
 __all__ = [
     "JsonSchemaValidator",
@@ -187,7 +217,7 @@ class XsdValidator:
     is retained as evidence without narrowing validation.
     """
 
-    schema: Schema
+    schema: _XsdSchema
     adapter_id: ClassVar[str] = "pyxsd.xsd"
     config_digest: ClassVar[None] = None
 
@@ -221,7 +251,7 @@ class RelaxNgValidator:
     is retained as evidence without narrowing validation.
     """
 
-    schema: RelaxNGSchema
+    schema: _RelaxNgSchema
     adapter_id: ClassVar[str] = "pyxsd.relaxng"
     config_digest: ClassVar[None] = None
 
@@ -270,17 +300,18 @@ class SchematronValidator:
     """Validate the original XDM tree against compiled Schematron rules.
 
     Keyword options are forwarded to the engine's validation call. Their
-    values must be ``None``, booleans, numbers, strings, or tuples of those
-    scalars; ``resource_policy`` is not an option and is supplied by the call
-    context. The input must be a document with exactly one element child or a
-    single element node; another XDM shape raises
+    values must be ``None``, booleans, integers, floats, strings, or tuples of
+    those scalars. Mapping-valued options such as ``parameters`` are not
+    accepted. The call context supplies ``resource_policy``. The input must
+    be a document with exactly one element child or a single element node;
+    another XDM shape raises
     :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with
     ``reason="shape"`` before the engine runs. The outcome retains the native
     report with its SVRL and JSON methods. It has no separately annotated view
     or native binding.
     """
 
-    schema: SchematronSchema
+    schema: _SchematronSchema
     _options: tuple[tuple[str, _Option], ...] = field(repr=False)
     config_digest: str | None
     adapter_id: ClassVar[str] = "pyxsd.schematron"
@@ -423,7 +454,7 @@ class XsdBinding:
         The input must be a document with exactly one element child or a single
         element node, and the view must have been produced from that document.
         An incompatible view, a foreign view, or another XDM shape raises
-        :exc:`AdapterExecutionError` with ``reason="view"`` or
+        :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with ``reason="view"`` or
         ``reason="shape"``. A partial root that the engine returns remains
         inspectable on an invalid result.
         """
@@ -447,7 +478,7 @@ class RelaxNgBinding:
         The input must be a document with exactly one element child or a single
         element node, and the view must have been produced from that document.
         An incompatible view, a foreign view, or another XDM shape raises
-        :exc:`AdapterExecutionError` with ``reason="view"`` or
+        :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with ``reason="view"`` or
         ``reason="shape"``. A partial root that the engine returns remains
         inspectable on an invalid result. The native parse guard still applies.
         """
@@ -540,13 +571,13 @@ class JsonTextImporter:
     :exc:`TypeError`.
     """
 
-    _limits: JsonLimits | None
-    _types: TypePolicy | None
+    _limits: _OptionalJsonLimits
+    _types: _OptionalTypePolicy
     config_digest: str | None
     adapter_id: ClassVar[str] = "pyxsd.json-text"
 
     def __init__(
-        self, *, limits: JsonLimits | None = None, types: TypePolicy | None = None
+        self, *, limits: _OptionalJsonLimits = None, types: _OptionalTypePolicy = None
     ) -> None:
         _check_loaded_option(limits, "limits", "pyxsd.schemaless", "JsonLimits")
         _check_loaded_option(types, "types", "pyxsd.schemaless", "TypePolicy")
@@ -570,7 +601,7 @@ class JsonTextImporter:
         """Import one selection, keeping the engine's native document unchanged.
 
         :raises TypeError: If the arguments do not have their exact declared types.
-        :raises AdapterExecutionError: If the item is neither atomic nor a text node.
+        :raises ~pyxsd.pipeline.errors.AdapterExecutionError: If the item is neither atomic nor a text node.
         :raises ~pyxsd.schemaless.JsonParseError: If the text is not strict JSON.
         """
         from pyxsd.pipeline.adapters import AdapterContext, ImportOutcome
@@ -656,7 +687,7 @@ class JsonSchemaValidator:
 
     _schema: _JsonSchema
     _base_uri: str | None
-    _reference_registry: Registry[Any] | None
+    _reference_registry: _StoredRegistry
     _format_assertion: bool
     _format_typing: bool
     config_digest: str
@@ -715,9 +746,9 @@ class JsonSchemaValidator:
         Instance errors produce an invalid outcome. An invalid schema or a
         policy denial raises the engine's exception.
 
-        :raises AdapterExecutionError: If the input does not carry an imported
+        :raises ~pyxsd.pipeline.errors.AdapterExecutionError: If the input lacks an imported
             JSON occurrence with its document.
-        :raises CapabilityUnavailable: If the optional JSON Schema extra is missing.
+        :raises ~pyxsd.pipeline.errors.CapabilityUnavailable: If the JSON Schema extra is missing.
         """
         from pyxsd.pipeline.adapters import (
             ImportedOccurrence,

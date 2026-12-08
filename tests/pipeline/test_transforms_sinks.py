@@ -36,6 +36,7 @@ from pyxsd.pipeline import (
     Validity,
     XmlFileSink,
     XPathSelector,
+    XsdBinding,
     XsdValidator,
 )
 from pyxsd.xdm.values import XdmArray, XdmAtomic, XdmMap
@@ -141,6 +142,96 @@ def test_invalid_gate_skips_transform_and_preserves_invalid_result(tmp_path, inv
     assert result.final_document is invalid_document
     assert not transform.calls
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("document_fixture", "validity", "status"),
+    [
+        ("invalid_document", Validity.INVALID, ActionStatus.BLOCKED),
+        ("source_document", Validity.VALID, ActionStatus.EXECUTED),
+    ],
+)
+def test_gated_transform_prepares_named_bindings_and_views_before_gates(
+    request, document_fixture, validity, status, xsd
+):
+    transform = RecordingTransform()
+    plan = (
+        PlanBuilder()
+        .validate("check", using=XsdValidator(xsd), source="input")
+        .validate("view", using=RecordingValidator(with_view=True), source="input")
+        .validate("gate-check", using=RecordingValidator(), source="input")
+        .bind("bound", using=XsdBinding(), source="check")
+        .transform("render", source="input", using=transform, bindings=["bound"], views=["view"])
+        .build("render")
+    )
+    result = Pipeline().run(plan, request.getfixturevalue(document_fixture))
+    assert result.execution_order[:4] == ("check", "bound", "view", "gate-check")
+    assert result.actions["bound"].status is ActionStatus.EXECUTED
+    binding = result.bindings["bound"]
+    assert binding.validity is validity
+    assert binding.value is not None
+    assert result.native_reports["check"][0].has_errors is (validity is Validity.INVALID)
+    assert result.views["view"][0] is not None
+    assert result.actions["render"].status is status
+    if status is ActionStatus.BLOCKED:
+        assert result.actions["render"].reason == "blocked by gate 'render.gate.check' (invalid)"
+        assert not transform.calls
+    else:
+        [(input_, _)] = transform.calls
+        assert input_.bindings["bound"] is binding
+        assert input_.validated_views["view"] is result.views["view"][0]
+
+
+def test_invalid_document_binder_failure_is_operational_before_gate(invalid_document, xsd):
+    failure = ValueError("cannot bind this invalid document")
+
+    class ValidOnlyBinder(RecordingBinder):
+        def bind(self, input, context):
+            raise failure
+
+    transform = RecordingTransform()
+    plan = (
+        PlanBuilder()
+        .validate("check", using=XsdValidator(xsd), source="input")
+        .bind("bound", using=ValidOnlyBinder(), source="check")
+        .transform("render", source="input", using=transform, bindings=["bound"])
+        .build("render")
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        Pipeline().run(plan, invalid_document)
+    assert caught.value.action_id == "bound"
+    assert caught.value.cause is failure
+    partial = caught.value.partial_result
+    assert partial.actions["bound"].status is ActionStatus.FAILED
+    assert partial.actions["bound"].cause is failure
+    assert partial.actions["check"].validity is Validity.INVALID
+    assert partial.native_reports["check"][0].has_errors
+    assert partial.report == partial.actions["check"].report
+    assert not transform.calls
+
+
+def test_gated_transform_with_blocked_source_keeps_independent_binding(invalid_document, xsd):
+    transform = RecordingTransform()
+    plan = (
+        PlanBuilder()
+        .validate("check", using=XsdValidator(xsd), source="input")
+        .bind("prepared", using=XsdBinding(), source="check")
+        .transform("blocked", source="input", using=transform)
+        .transform(
+            "downstream",
+            source="blocked",
+            using=transform,
+            bindings=["prepared"],
+            require_valid="check",
+        )
+        .build("downstream")
+    )
+    result = Pipeline().run(plan, invalid_document)
+    assert result.actions["downstream"].status is ActionStatus.BLOCKED
+    assert result.actions["downstream"].reason == "blocked by upstream action 'blocked'"
+    assert result.actions["prepared"].status is ActionStatus.EXECUTED
+    assert result.bindings["prepared"].validity is Validity.INVALID
+    assert not transform.calls
 
 
 def test_missing_destination_fails_before_transform(source_document):

@@ -47,8 +47,10 @@ class AdapterContext:
     outside sink steps. When supplied it must be a non-empty plain
     :class:`str`. A resource policy must expose callable ``read`` and
     ``parse`` methods; construction
-    keeps the policy by identity without invoking it. Budget names must be
-    non-empty strings; limits must be non-negative integers (excluding
+    keeps the policy by identity without invoking it. On a policy refusal,
+    XSD, RELAX NG, and JSON Schema propagate the policy error, while
+    Schematron retains it as the cause of its evaluation error. Budget names
+    must be non-empty strings; limits must be non-negative integers (excluding
     booleans and integer subclasses). The budget mapping is copied in name
     order. Invalid types raise :exc:`TypeError`; empty names and negative
     limits raise :exc:`ValueError`.
@@ -123,9 +125,12 @@ class ImportOutcome:
 class ImportedOccurrence(Occurrence):
     """Source selection evidence paired with its imported document and native value.
 
-    The inherited fields describe the source selection, apart from ``action_id``,
-    which names the import. A non-exact :class:`PipelineDocument` raises
-    :exc:`TypeError`.
+    ``node_id``, ``path``, and ``ordinal`` locate the selection in the source
+    document, whose provenance is ``origin``, and ``action_id`` names the
+    import. The import node's ``source`` names the select action; that
+    action's result retains the original occurrences with their select ID.
+
+    A non-exact :class:`PipelineDocument` raises :exc:`TypeError`.
     """
 
     document: PipelineDocument
@@ -203,9 +208,12 @@ class AdapterInput:
 class ValidationLocation:
     """The known parts of a diagnostic address.
 
-    ``node_id`` identifies a node in the reported tree. ``path`` is a tuple of
-    structured XML steps; ``pointer`` is a JSON Pointer (the empty string
-    identifies the JSON root). ``native`` retains the original address when
+    ``node_id`` identifies a node in the captured validated view for XSD
+    and RELAX NG, or in the supplied tree for Schematron. For JSON Schema
+    it is the source occurrence's node ID as text. ``path`` is a tuple of
+    structured XML steps that can be compared across engines. ``pointer`` is
+    a JSON Pointer (the empty string identifies the JSON root).
+    ``native`` retains the original address when
     available. An invalid field type raises :exc:`TypeError`; an empty node
     ID or malformed pointer raises :exc:`ValueError`.
     """
@@ -239,6 +247,11 @@ class ValidationLocation:
 class ValidationIssue:
     """One common diagnostic alongside its optional native evidence.
 
+    Native adapters use ``xsd-invalid``, ``relaxng-invalid``,
+    ``schematron-invalid``, and ``json-schema-invalid`` to identify the
+    grammar. Native warnings and errors use the same code for a grammar;
+    consult the native report for phase and severity.
+
     ``code`` is non-empty; ``location`` must be an exact
     :class:`ValidationLocation`, even when no address is known.
     """
@@ -260,6 +273,9 @@ class ValidationIssue:
 @dataclass(frozen=True, slots=True, init=False)
 class ValidationReport:
     """The projected diagnostics in native report order.
+
+    Issue codes identify the grammar that produced them. The native report
+    keeps the phase and severity behind a projected warning or error.
 
     The issues are copied into an immutable tuple. A member other than an
     exact :class:`ValidationIssue` raises :exc:`TypeError`.
@@ -292,11 +308,12 @@ def _check_validity(validity: Validity) -> None:
 class ValidationOutcome:
     """The result of an executed validation, retaining native objects as supplied.
 
-    ``validity`` must be :attr:`Validity.VALID` or :attr:`Validity.INVALID`.
+    ``validity`` must be :attr:`~pyxsd.pipeline.values.Validity.VALID` or
+    :attr:`~pyxsd.pipeline.values.Validity.INVALID`.
     ``report`` and any ``validated_view`` must have their exact declared
     types. An occurrence may be an exact :class:`Occurrence` or
     :class:`ImportedOccurrence`. Invalid types raise :exc:`TypeError`;
-    :attr:`Validity.NOT_EVALUATED` raises :exc:`ValueError`.
+    :attr:`~pyxsd.pipeline.values.Validity.NOT_EVALUATED` raises :exc:`ValueError`.
     """
 
     validity: Validity
@@ -322,7 +339,7 @@ class BindingView:
     The binding value is retained untouched, including for an invalid result.
     Names must be non-empty; the optional validated view must have the exact
     declared type. Invalid field types raise :exc:`TypeError`; an empty name
-    or :attr:`Validity.NOT_EVALUATED` raises :exc:`ValueError`.
+    or :attr:`~pyxsd.pipeline.values.Validity.NOT_EVALUATED` raises :exc:`ValueError`.
     """
 
     name: str

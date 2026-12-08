@@ -135,9 +135,10 @@ class FallbackAttempt:
 class RunProvenance:
     """The structural facts observed while running one plan.
 
-    ``plan_identity`` is the plan's canonical SHA-256 identity. Resource
-    hashes are ``(uri, sha256)`` pairs in resource-bag order. ``adapter_ids``
-    lists each executed adapter once, in first-call order. ``diagnostics``
+    ``plan_identity`` is the plan's structural SHA-256 identity; it does not
+    identify compiled schemas. For this run, ``resource_hashes`` records
+    ``(uri, sha256)`` pairs in resource-bag order, and ``adapter_ids`` lists
+    each executed adapter once, in first-call order. ``diagnostics``
     is empty for D2 execution and is reserved for gate and sink reporting.
     """
 

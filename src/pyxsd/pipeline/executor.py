@@ -866,6 +866,14 @@ class _Run:
         return view
 
     def _transform_gen(self, node: TransformNode) -> Generator[str, Any, ActionResult]:
+        blocked_dependencies = []
+        for dependency in sorted(node.dependencies[len(node.gates) :]):
+            action = yield dependency
+            if action.status is ActionStatus.BLOCKED:
+                blocked_dependencies.append(action.node_id)
+        if blocked_dependencies:
+            return _blocked(node.id, blocked_dependencies[0])
+
         blocking_gate = None
         blocked_upstream = None
         for gate_id in sorted(node.gates):
@@ -884,10 +892,6 @@ class _Run:
                 reason=f"blocked by gate {blocking_gate!r} ({Validity.INVALID})",
             )
 
-        for dependency in sorted(node.dependencies[len(node.gates) :]):
-            action = yield dependency
-            if action.status is ActionStatus.BLOCKED:
-                return _blocked(node.id, action.node_id)
         if node.gates:
             for port in sorted(node.bindings):
                 binding = self._actions[port].binding
@@ -968,8 +972,8 @@ def execute_plan(
 
     :raises TypeError: If the plan, document, or resource policy has the wrong
         shape, or if ``destinations`` is neither a mapping nor ``None``.
-    :raises DestinationError: If supplied destinations do not match the sinks.
-    :raises PipelineExecutionError: If an adapter raises, including a policy
+    :raises ~pyxsd.pipeline.errors.DestinationError: If destinations do not match the sinks.
+    :raises ~pyxsd.pipeline.errors.PipelineExecutionError: If an adapter raises, including a policy
         refusal, a parse failure, or an exhausted capability fallback.
     """
     if type(plan) is not ProcessingPlan:

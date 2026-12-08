@@ -1,4 +1,4 @@
-"""Typed plans, XDM snapshots, and provenance for document processing."""
+"""Coordinate document validation, binding, transformation, and explicit output."""
 
 from typing import TYPE_CHECKING, Any
 

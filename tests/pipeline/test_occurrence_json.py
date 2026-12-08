@@ -856,3 +856,23 @@ def test_validator_rejects_a_document_from_a_different_import(valid_occurrence):
             AdapterInput(one.document, occurrence=two), AdapterContext("validate-json")
         )
     assert error.value.reason == "shape"
+
+
+def test_schema_tuple_and_list_sequences_have_one_identity_and_validate_identically(
+    valid_occurrence,
+):
+    def schema(items):
+        return {"properties": {"items": {"type": "array", "prefixItems": items}}}
+
+    prefix = {"properties": {"n": {"type": "string"}}}
+    tuple_validator = JsonSchemaValidator(schema((prefix,)))
+    list_validator = JsonSchemaValidator(schema([prefix]))
+    assert tuple_validator.config_digest == list_validator.config_digest
+
+    imported = _import(valid_occurrence)
+    for validator in (tuple_validator, list_validator):
+        result = _validate(validator, imported)
+        assert result.validity is Validity.INVALID
+        (issue,) = result.report.issues
+        assert issue.location.pointer == "/items/0/n"
+        assert issue.code == "json-schema-invalid"

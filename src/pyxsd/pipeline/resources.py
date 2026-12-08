@@ -10,20 +10,19 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import TypeAlias, cast
 from unicodedata import normalize
 
+import pyxsd as _pyxsd
 from pyxsd.pipeline.errors import ResourceFormatError, ResourceLimitError, ResourceUriError
 from pyxsd.pipeline.values import FormatRef, SourceRef
 from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm.nodes import XdmDocument
 
-if TYPE_CHECKING:
-    from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
-
 __all__ = ["PipelineResource", "ResourceBag", "ResourceBagLimits"]
 
 _URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_XmlCacheKey: TypeAlias = "tuple[_pyxsd.XmlParserPolicy | None, _pyxsd.XmlLimits | None]"
 
 
 def _validate_uri(uri: str) -> None:
@@ -109,9 +108,7 @@ class PipelineResource:
     origin: SourceRef
     _key: str = field(repr=False)
     _data: bytes = field(repr=False)
-    _xdm_cache: dict[tuple[XmlParserPolicy | None, XmlLimits | None], XdmDocument] = field(
-        repr=False
-    )
+    _xdm_cache: dict[_XmlCacheKey, XdmDocument] = field(repr=False)
 
     def __init__(
         self,
@@ -166,7 +163,7 @@ class PipelineResource:
         The URI retains its accepted spelling. A supplied media type is
         stripped and lowercased.
 
-        :raises ResourceUriError: If the URI or its NFKC form is unsafe.
+        :raises ~pyxsd.pipeline.errors.ResourceUriError: If the URI or its NFKC form is unsafe.
         :raises TypeError: If the URI, buffer, or metadata has the wrong type.
         """
         return cls(uri, data, media_type=media_type, format=format, origin=origin)
@@ -176,7 +173,10 @@ class PipelineResource:
         return self._data
 
     def to_xdm(
-        self, *, xml_policy: XmlParserPolicy | None = None, xml_limits: XmlLimits | None = None
+        self,
+        *,
+        xml_policy: _pyxsd.XmlParserPolicy | None = None,
+        xml_limits: _pyxsd.XmlLimits | None = None,
     ) -> XdmDocument:
         """Parse as XML and reuse the document for equal parser arguments.
 
@@ -184,7 +184,7 @@ class PipelineResource:
         type. With neither declaration, an ``.xml`` suffix (ignoring case)
         admits XML. XML syntax and parser policy or limit errors propagate.
 
-        :raises ResourceFormatError: If the resource is not declared as XML
+        :raises ~pyxsd.pipeline.errors.ResourceFormatError: If the resource is not declared as XML
             and the URI does not qualify by extension.
         """
         media_type = self.format.media_type if self.format is not None else self.media_type
@@ -221,8 +221,8 @@ class ResourceBag:
     Admission stores the counted bytes of the base payload, so only exact
     :class:`PipelineResource` values are admitted.
 
-    :raises ResourceUriError: If two entries have the same URI key.
-    :raises ResourceLimitError: If admission would exceed any supplied limit.
+    :raises ~pyxsd.pipeline.errors.ResourceUriError: If two entries have the same URI key.
+    :raises ~pyxsd.pipeline.errors.ResourceLimitError: If admission would exceed a supplied limit.
     :raises TypeError: If a member is not a resource or the limits have the wrong type.
     """
 
@@ -274,7 +274,7 @@ class ResourceBag:
         """Look up a resource by its validated, normalized URI.
 
         :raises TypeError: If the URI is not a string.
-        :raises ResourceUriError: If the URI or its NFKC form is unsafe.
+        :raises ~pyxsd.pipeline.errors.ResourceUriError: If the URI or its NFKC form is unsafe.
         :raises KeyError: If the URI key is not in the bag.
         """
         _, key = _checked_uri(uri)
@@ -285,7 +285,7 @@ class ResourceBag:
 
         :raises TypeError: If the replacement is not a resource.
         :raises KeyError: If the replacement URI key is not in the bag.
-        :raises ResourceLimitError: If the new bag would exceed a limit.
+        :raises ~pyxsd.pipeline.errors.ResourceLimitError: If the new bag would exceed a limit.
         """
         if type(resource) is not PipelineResource:
             raise TypeError("resource must be a PipelineResource")

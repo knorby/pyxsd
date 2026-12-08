@@ -476,15 +476,15 @@ class ProcessingPlan:
 
     The node table is a read-only snapshot in ascending node-ID order. The
     terminal and all sinks are execution roots. The identity is a SHA-256
-    digest of the plan structure and the components' declared identities at
-    construction. Adapters and selectors themselves are retained by reference.
+    digest of the plan structure, adapter kinds, and configuration digests
+    at construction. It does not distinguish compiled schemas. Adapters and
+    selectors themselves are retained by reference.
 
     Execution follows the canonical structure: dependencies run first,
     independent nodes run in ascending node-ID order, and gates are evaluated
-    in ascending gate-ID order. Plans with equal identity produce equal
-    execution records.
+    in ascending gate-ID order.
 
-    :raises PlanDefinitionError: The graph or a component identity is invalid.
+    :raises ~pyxsd.pipeline.errors.PlanDefinitionError: The graph or a component identity is invalid.
     """
 
     nodes: Mapping[str, PlanNode]
@@ -608,7 +608,10 @@ class PlanBuilder:
         ``True`` derives gates from unowned validations and groups with the
         same source. ``False`` disables derived gates. A string names one
         validation or group. ``bindings`` names bind nodes; ``views`` names
-        ungrouped validation nodes.
+        ungrouped validation nodes. The executor evaluates these inputs
+        before deciding the gates, so bindings remain inspectable even if
+        a gate blocks the transform. An INVALID binding consumed by a
+        gated transform also blocks it.
         """
         if isinstance(require_valid, str):
             require_valid = _name(require_valid, f"{_name_label(id)}: require_valid")
@@ -677,7 +680,7 @@ class PlanBuilder:
     def build(self, terminal: str) -> ProcessingPlan:
         """Resolve gates and freeze a graph reachable from ``terminal`` and its sinks.
 
-        :raises PlanDefinitionError: A node reference, connection, or other
+        :raises ~pyxsd.pipeline.errors.PlanDefinitionError: A node reference, connection, or other
             plan definition is invalid.
         """
         nodes = dict(self._nodes)
