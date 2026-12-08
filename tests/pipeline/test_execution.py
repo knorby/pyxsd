@@ -338,16 +338,20 @@ def test_zero_occurrences_skip_import_validate_and_bind(document_from_xml):
     builder.select("s", source="input", selector=XPathSelector("/root/missing"))
     builder.import_occurrences("i", source="s", using=importer)
     builder.validate("v", source="i", using=validator)
-    builder.bind("b", source="v", using=binder)
+    builder.validate("chained", source="v", using=validator)
+    builder.bind("b", source="chained", using=binder)
     result = execute_plan(builder.build("b"), document)
 
     assert result.execution_order == ("s",)
-    for node_id in ("s", "i", "v", "b"):
+    for node_id in ("s", "i", "v", "chained", "b"):
         assert result.actions[node_id].status is ActionStatus.EXECUTED
     assert result.actions["i"].validity is Validity.NOT_EVALUATED
     assert len(result.actions["i"].occurrences) == 0
     assert result.actions["v"].validity is Validity.NOT_EVALUATED
+    assert type(result.actions["v"].occurrences) is OccurrenceSet
+    assert len(result.actions["v"].occurrences) == 0
     assert result.actions["v"].report.issues == ()
+    assert result.actions["chained"].occurrences is None
     assert result.actions["b"].validity is Validity.NOT_EVALUATED
     assert importer.calls == validator.calls == binder.calls == 0
     assert result.native_reports["v"] == ()
@@ -602,7 +606,11 @@ def test_fake_importer_policy_refusal_is_an_operational_failure(source_document)
     assert caught.value.__cause__ is denial
     assert caught.value.remediation is None
     assert caught.value.partial_result.actions["s"].status is ActionStatus.EXECUTED
-    assert caught.value.partial_result.actions["i"].status is ActionStatus.FAILED
+    failed = caught.value.partial_result.actions["i"]
+    assert failed.status is ActionStatus.FAILED
+    assert type(failed.occurrences) is OccurrenceSet
+    assert len(failed.occurrences) == 0
+    assert failed.views == failed.native_reports == ()
     assert caught.value.partial_result.execution_order == ("s", "i")
 
 
@@ -659,7 +667,10 @@ def test_programming_error_from_an_adapter_is_wrapped(source_document):
     assert caught.value.cause is failure
     assert caught.value.__cause__ is failure
     assert caught.value.remediation is None
-    assert caught.value.partial_result.actions["v"].status is ActionStatus.FAILED
+    failed = caught.value.partial_result.actions["v"]
+    assert failed.status is ActionStatus.FAILED
+    assert failed.occurrences is None
+    assert failed.views == failed.native_reports == ()
 
 
 def test_failure_reason_without_a_message_names_the_type(source_document):
@@ -1202,6 +1213,33 @@ def test_long_linear_validation_chain_executes_iteratively(source_document):
     assert all(result.actions[node_id].status is ActionStatus.EXECUTED for node_id in expected)
 
 
+@pytest.mark.parametrize("source", ["select", "import", "validation"])
+def test_first_fan_out_failure_keeps_empty_slots(json_payloads, source):
+    failure = TypeError("first call failed")
+    builder = PlanBuilder().select(
+        "select", source="input", selector=XPathSelector("/root/payload/text()")
+    )
+    if source == "import":
+        builder.import_occurrences("import", source="select", using=JsonTextImporter())
+    elif source == "validation":
+        builder.validate("validation", source="select", using=_ViewForEveryValidator())
+    builder.validate("v", source=source, using=_RaisingValidator(failure))
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("v"), json_payloads)
+
+    assert caught.value.action_id == "v"
+    assert caught.value.cause is failure
+    partial = caught.value.partial_result
+    assert len(partial.actions[source].occurrences) == 2
+    failed = partial.actions["v"]
+    assert failed.status is ActionStatus.FAILED
+    assert failed.cause is failure
+    assert type(failed.occurrences) is OccurrenceSet
+    assert len(failed.occurrences) == 0
+    assert failed.views == partial.views["v"] == ()
+    assert failed.native_reports == partial.native_reports["v"] == ()
+
+
 def test_fan_out_failure_keeps_completed_slots(document_from_xml):
     document = document_from_xml(b"<root><item>A</item><item>B</item><item>C</item></root>")
     view = ValidatedXdmView("v", document.tree, document.provenance)
@@ -1375,6 +1413,42 @@ def test_derived_validation_outcome_is_an_operational_failure(source_document):
         execute_plan(plan, source_document)
 
     _assert_outcome_type_error(caught, "v", "ValidationOutcome", "_DerivedValidationOutcome")
+
+
+@pytest.mark.parametrize(
+    "name_error",
+    [RuntimeError("class name unavailable"), None],
+    ids=["lookup-raises", "non-string-name"],
+)
+def test_undescribable_outcome_class_is_an_operational_failure(source_document, name_error):
+    class UndescribableName(type):
+        def __getattribute__(cls, name):
+            if name == "__name__":
+                if name_error is not None:
+                    raise name_error
+                return 42
+            return super().__getattribute__(name)
+
+    class Outcome(ValidationOutcome, metaclass=UndescribableName):
+        pass
+
+    class Validator(_DerivedValidationValidator):
+        def validate(self, input, context):
+            return Outcome(Validity.VALID, ValidationReport())
+
+    plan = PlanBuilder().validate("v", source="input", using=Validator()).build("v")
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(plan, source_document)
+
+    _assert_outcome_type_error(caught, "v", "ValidationOutcome", "class could not be described")
+    error = caught.value
+    assert error.__cause__ is error.cause
+    assert error.partial_result.actions["v"].cause is error.cause
+    assert error.partial_result.execution_order == ("v",)
+    if name_error is not None:
+        assert error.cause.__cause__ is name_error
+    else:
+        assert isinstance(error.cause.__cause__, TypeError)
 
 
 def test_derived_validation_outcome_is_not_fallback_matched(source_document):

@@ -346,14 +346,24 @@ class _Run:
             result = method(*args, context, **kwargs) if use_context else method(*args, **kwargs)
         except Exception as exc:
             raise self._adapter_failure(node_id, exc) from exc
-        if type(result) is not expected_type:
-            error = AdapterExecutionError(
-                f"{method_name} returned {type(result).__name__}; "
-                f"expected {expected_type.__name__}",
-                adapter_id=adapter_id,
-                reason="conversion",
-            )
-            raise self._node_failure(node_id, error) from error
+        try:
+            if type(result) is not expected_type:
+                inspection_error = None
+                try:
+                    class_name = type(result).__name__
+                    if not issubclass(type(class_name), str):
+                        raise TypeError("received class __name__ must be a string")
+                    description = f"returned {class_name}"
+                except Exception as exc:
+                    inspection_error = exc
+                    description = "returned a value whose class could not be described"
+                raise AdapterExecutionError(
+                    f"{method_name} {description}; expected {expected_type.__name__}",
+                    adapter_id=adapter_id,
+                    reason="conversion",
+                ) from inspection_error
+        except Exception as exc:
+            raise self._node_failure(node_id, exc) from exc
         return result
 
     def _skip(self, child_id: str, group: GroupNode) -> None:
@@ -559,6 +569,10 @@ class _Run:
         self, node: ValidateNode, dependency_result: ActionResult | None
     ) -> ActionResult:
         inputs = self._validation_inputs(node, dependency_result)
+        # Direct fan-out carries an occurrence set even when no slot completes.
+        has_occurrences = isinstance(
+            self.plan.nodes.get(node.source), (SelectNode, ImportNode)
+        ) or any(input_.occurrence is not None for input_ in inputs)
         outcomes: list[ValidationOutcome] = []
         native_reports: list[object] = []
         views: list[ValidatedXdmView | None] = []
@@ -578,7 +592,7 @@ class _Run:
                 occurrences.append(input_.occurrence)
         except (_AdapterFailure, _NodeFailure) as failure:
             forwarded = [occurrence for occurrence in occurrences if occurrence is not None]
-            partial_occurrences = OccurrenceSet(forwarded) if forwarded else None
+            partial_occurrences = OccurrenceSet(forwarded) if has_occurrences else None
             self._validation_views[node.id] = tuple(views)
             self._validation_occurrences[node.id] = tuple(occurrences)
             self._native_reports[node.id] = tuple(native_reports)
@@ -604,7 +618,7 @@ class _Run:
         report_slots: tuple[object, ...] = tuple(native_reports)
         view_slots: tuple[ValidatedXdmView | None, ...] = tuple(views)
         forwarded = [occurrence for occurrence in occurrences if occurrence is not None]
-        action_occurrences = OccurrenceSet(forwarded) if forwarded else None
+        action_occurrences = OccurrenceSet(forwarded) if has_occurrences else None
         self._validation_views[node.id] = view_slots
         self._validation_occurrences[node.id] = tuple(occurrences)
         self._native_reports[node.id] = report_slots

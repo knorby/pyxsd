@@ -160,7 +160,8 @@ class ActionResult:
     ``views`` keep one slot per fan-out outcome in order, with ``None`` for an
     outcome that produced no native report or view. ``binding`` is set only
     when exactly one binding was produced, while ``bindings`` keeps all of
-    them. ``occurrences`` carries a select or import occurrence set.
+    them. ``occurrences`` holds the set produced by a select or import action,
+    or the occurrences forwarded by a validation action.
     ``attempts`` records every invoked capability-fallback alternative,
     including the selected alternative with an empty ``codes`` tuple.
     ``reason`` explains a skipped, blocked, or failed action, and ``cause``
