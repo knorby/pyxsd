@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     ClassVar,
+    NamedTuple,
     Never,
     Protocol,
     TypeAlias,
@@ -120,6 +121,14 @@ _NATIVE_ARRAY = _ArrayOf(None)
 _SCALAR_TABLE = _TableOf(_NATIVE_SCALAR_TYPES)
 
 
+class _Argument(NamedTuple):
+    label: str
+    value: object
+    shape: _Shape
+    path: _Path
+    report_misplaced_actions: bool
+
+
 class _ArgumentTypes:
     """Collect the first type mismatch, with non-native values taking precedence."""
 
@@ -136,6 +145,18 @@ class _ArgumentTypes:
         *,
         report_misplaced_actions: bool = False,
     ) -> None:
+        # Keep the next member of each open container on the stack. The
+        # suspended iterators also retain the active cycle-detection path.
+        stack = [self._check(_Argument(label, value, shape, path, report_misplaced_actions))]
+        while stack:
+            child = next(stack[-1], None)
+            if child is None:
+                stack.pop()
+            else:
+                stack.append(self._check(child))
+
+    def _check(self, argument: _Argument) -> Iterator[_Argument]:
+        label, value, shape, path, report_misplaced_actions = argument
         if shape is None:
             if isinstance(value, Mapping):
                 shape = _NATIVE_TABLE
@@ -151,14 +172,14 @@ class _ArgumentTypes:
 
         if isinstance(shape, _TableOf):
             if isinstance(value, Mapping):
-                self._table(
+                yield from self._table(
                     label, value, shape, path, report_misplaced_actions=report_misplaced_actions
                 )
                 return
             expected = "a table"
         elif isinstance(shape, _ArrayOf):
             if _is_array(value) and isinstance(value, shape.container):
-                self._array(
+                yield from self._array(
                     label,
                     value,
                     shape.item,
@@ -175,7 +196,7 @@ class _ArgumentTypes:
             expected = " or ".join(names)
 
         # A wrong-shaped container may still contain a non-native value.
-        self.check(label, value, None, path, report_misplaced_actions=report_misplaced_actions)
+        yield _Argument(label, value, None, path, report_misplaced_actions)
         self._mismatch(label, expected, path)
 
     def _mismatch(self, label: str, expected: str, path: _Path) -> None:
@@ -196,23 +217,41 @@ class _ArgumentTypes:
         path: _Path,
         *,
         report_misplaced_actions: bool,
-    ) -> None:
+    ) -> Iterator[_Argument]:
         self._enter(label, value)
+        if shape is _REQUIREMENT_TABLE:
+            shape = self._requirement_shape(value, path)
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError(f"{label} keys must be strings")
             member = str.__str__(key)
             member_shape = shape.fields.get(member, shape.item)
             # Malformed group members must be TOML-representable in their entirety.
-            self.check(
+            yield _Argument(
                 f"{label}.{member}",
                 item,
                 member_shape,
                 (*path, member),
-                report_misplaced_actions=report_misplaced_actions
-                and member_shape is not _GROUP_ACTIONS,
+                report_misplaced_actions and member_shape is not _GROUP_ACTIONS,
             )
         self.ancestors.remove(id(value))
+
+    def _requirement_shape(self, value: Mapping[object, object], path: _Path) -> _TableOf:
+        kind = value.get("kind")
+        if not isinstance(kind, str):
+            return _REQUIREMENT_TABLE
+        kind = str.__str__(kind)
+        if kind not in _REQUIREMENT_TABLES:
+            return _REQUIREMENT_TABLE
+        expected = _REQUIREMENT_KEYS[kind]
+        if self.error is None:
+            for key in value:
+                if isinstance(key, str) and str.__str__(key) not in expected:
+                    self.error = _unknown_requirement(str.__str__(key), expected, path)
+                    break
+        # Unknown-key values still get checked for native representability;
+        # their types cannot replace the key diagnostic for native input.
+        return _REQUIREMENT_TABLES[kind]
 
     def _array(
         self,
@@ -222,16 +261,10 @@ class _ArgumentTypes:
         path: _Path,
         *,
         report_misplaced_actions: bool,
-    ) -> None:
+    ) -> Iterator[_Argument]:
         self._enter(label, value)
         for index, item in enumerate(value):
-            self.check(
-                label,
-                item,
-                shape,
-                (*path, index),
-                report_misplaced_actions=report_misplaced_actions,
-            )
+            yield _Argument(label, item, shape, (*path, index), report_misplaced_actions)
         self.ancestors.remove(id(value))
 
     def finish(self) -> None:
@@ -250,22 +283,48 @@ def _scalar(value: NativeScalar) -> NativeScalar:
     return str.__str__(value) if isinstance(value, str) else value
 
 
+@dataclass(frozen=True, slots=True)
+class _FreezeContainer:
+    keys: tuple[str, ...] | None
+    count: int
+
+
 def _freeze(value: NativeInput) -> NativeValue:
-    if isinstance(value, _NATIVE_SCALAR_TYPES):
-        return _scalar(value)
-    if isinstance(value, Mapping):
-        return _native_table(value)
-    return tuple(_freeze(item) for item in value)
+    """Own native data in postorder without using the Python call stack."""
+    pending: list[NativeInput | _FreezeContainer] = [value]
+    frozen: list[NativeValue] = []
+    while pending:
+        item = pending.pop()
+        if isinstance(item, _FreezeContainer):
+            start = len(frozen) - item.count
+            children = frozen[start:]
+            del frozen[start:]
+            if item.keys is None:
+                frozen.append(tuple(children))
+            else:
+                frozen.append(MappingProxyType(dict(zip(item.keys, children, strict=True))))
+        elif isinstance(item, _NATIVE_SCALAR_TYPES):
+            frozen.append(_scalar(item))
+        elif isinstance(item, Mapping):
+            members = tuple(item.items())
+            keys = tuple(str.__str__(key) for key, _ in members)
+            pending.append(_FreezeContainer(keys, len(members)))
+            pending.extend(child for _, child in reversed(members))
+        else:
+            array = tuple(item)
+            pending.append(_FreezeContainer(None, len(array)))
+            pending.extend(reversed(array))
+    return frozen[0]
 
 
 def _native_table(value: Mapping[str, NativeInput]) -> Mapping[str, NativeValue]:
-    return MappingProxyType({str.__str__(key): _freeze(item) for key, item in value.items()})
+    return cast(Mapping[str, NativeValue], _freeze(value))
 
 
 def _freeze_extensions(
     value: Mapping[str, Mapping[str, NativeInput]],
 ) -> Mapping[str, Mapping[str, NativeValue]]:
-    return MappingProxyType({str.__str__(key): _native_table(item) for key, item in value.items()})
+    return cast(Mapping[str, Mapping[str, NativeValue]], _freeze(value))
 
 
 def _scalar_table(value: Mapping[str, NativeScalar]) -> Mapping[str, NativeScalar]:
@@ -1085,11 +1144,17 @@ _REQUIREMENT_KEYS = {
     kind: ("kind", target, "version", "incompatible_with")
     for kind, target in _REQUIREMENT_TARGET.items()
 }
+_REQUIREMENT_TABLES = {
+    kind: _TableOf(fields=dict.fromkeys(keys, str)) for kind, keys in _REQUIREMENT_KEYS.items()
+}
 
 
-def _unknown_requirement(key: str, expected: tuple[str, ...]) -> CatalogDefinitionError:
+def _unknown_requirement(
+    key: str, expected: tuple[str, ...], path: _Path = ()
+) -> CatalogDefinitionError:
     return CatalogDefinitionError(
-        f"unknown requirements field {key!r}; expected keys: {', '.join(expected)}", path=(key,)
+        f"unknown requirements field {key!r}; expected keys: {', '.join(expected)}",
+        path=(*path, key),
     )
 
 
@@ -1098,10 +1163,7 @@ def _requirement(value: Mapping[str, NativeScalar]) -> Mapping[str, str]:
     for raw_key, item in value.items():
         key = str.__str__(raw_key)
         if key not in _REQUIREMENT_FIELDS:
-            kind = cast(str, value.get("kind", ""))
-            raise _unknown_requirement(
-                key, _REQUIREMENT_KEYS.get(str.__str__(kind), _REQUIREMENT_FIELDS)
-            )
+            raise _unknown_requirement(key, _REQUIREMENT_FIELDS)
         text = _nonblank_text(cast(str, item), f"requirements.{key}", (key,))
         if key == "kind" and text not in _REQUIREMENT_TARGET:
             raise CatalogDefinitionError(
@@ -1120,10 +1182,6 @@ def _check_requirement_combinations(table: Mapping[str, str]) -> None:
         raise CatalogDefinitionError(
             f"requirements for {kind} must specify {target}", path=(target,)
         )
-    fields = _REQUIREMENT_KEYS[kind]
-    for key in table:
-        if key not in fields:
-            raise _unknown_requirement(key, fields)
     if "version" in table and "incompatible_with" not in table:
         raise CatalogDefinitionError(
             "requirements.version requires incompatible_with", path=("incompatible_with",)

@@ -34,7 +34,7 @@ from pyxsd.catalog.records import (
 )
 from pyxsd.pipeline.errors import Remediation
 from pyxsd.schemaless.toml_document import from_toml
-from pyxsd.schemaless.toml_values import NativeTomlValue, TomlLimits
+from pyxsd.schemaless.toml_values import NativeTomlValue, TomlLimits, _check_byte_budget
 
 __all__ = ["Manifest", "ManifestReader"]
 
@@ -65,12 +65,14 @@ _REMEDIATION_ARRAYS = ("capabilities", "configuration_keys", "documentation_link
 _REMEDIATION_KEYS = ("summary", "adapter_id", *_REMEDIATION_ARRAYS)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class Manifest:
     """An immutable manifest snapshot returned by :meth:`ManifestReader.read`.
 
-    Records retain document order and share this snapshot's provenance and
-    extension mapping. Alias targets are parsed but have not been resolved.
+    Obtain a manifest through :meth:`ManifestReader.read`; direct construction
+    raises :exc:`TypeError`. Records retain document order and share this
+    snapshot's provenance and extension mapping. Alias targets are parsed
+    but have not been resolved.
     """
 
     namespace: str
@@ -80,6 +82,29 @@ class Manifest:
     required_extensions: tuple[str, ...]
     extension_data: Mapping[str, Mapping[str, NativeValue]]
     records: Mapping[CatalogId, CatalogRecord]
+
+    def __init__(self) -> None:
+        raise TypeError("obtain a Manifest through ManifestReader.read()")
+
+
+def _new_manifest(
+    namespace: str,
+    manifest_revision: str,
+    provenance: ManifestProvenance,
+    aliases: Mapping[str, CatalogRef],
+    required_extensions: tuple[str, ...],
+    extension_data: _Extensions,
+    records: Mapping[CatalogId, CatalogRecord],
+) -> Manifest:
+    manifest = object.__new__(Manifest)
+    object.__setattr__(manifest, "namespace", namespace)
+    object.__setattr__(manifest, "manifest_revision", manifest_revision)
+    object.__setattr__(manifest, "provenance", provenance)
+    object.__setattr__(manifest, "aliases", aliases)
+    object.__setattr__(manifest, "required_extensions", required_extensions)
+    object.__setattr__(manifest, "extension_data", extension_data)
+    object.__setattr__(manifest, "records", records)
+    return manifest
 
 
 class ManifestReader:
@@ -98,15 +123,17 @@ class ManifestReader:
 
         ``source_id`` names the input in TOML diagnostics. Records share the
         SHA-256 of the exact input bytes and the optional ``base_directory``.
-        Required extensions must occur in ``supported_extensions``; optional
-        extension data is preserved regardless of support.
+        Required extensions must occur as whole names in the collection
+        ``supported_extensions``; optional extension data is preserved
+        regardless of support.
 
         Default budgets are 4,194,304 source bytes, 64 levels and 100,000
         values. Non-``None`` fields in ``limits`` override those defaults
         individually.
 
-        :raises TypeError: The source is not a byte buffer or a provenance
-            argument has an unsupported Python type.
+        :raises TypeError: The source is not a byte buffer, a provenance
+            argument has an unsupported Python type, or supported extensions
+            are supplied as a string, a byte string, or contain non-strings.
         :raises TomlParseError: The source is not valid native TOML.
         :raises TomlLimitError: The source exceeds a TOML parsing budget.
         :raises CatalogCompatibilityError: The version or a required
@@ -123,7 +150,10 @@ class ManifestReader:
             max_depth=overrides.max_depth or 64,
             max_values=overrides.max_values or 100_000,
         )
-        with BytesIO(source if isinstance(source, bytes) else bytes(memoryview(source))) as stream:
+        with memoryview(source) as view:
+            _check_byte_budget(view.nbytes, budgets.max_bytes)
+            snapshot = source if isinstance(source, bytes) else bytes(view)
+        with BytesIO(snapshot) as stream:
             stream.name = source_id
             root = from_toml(stream, limits=budgets).to_data()
             digest = sha256(stream.getbuffer()).hexdigest()
@@ -148,7 +178,7 @@ class ManifestReader:
                 source_id, sha256=digest, manifest_revision=revision, base_directory=base_directory
             )
         records = _records(root, namespace, provenance, extension_data)
-        return Manifest(
+        return _new_manifest(
             namespace, revision, provenance, aliases, required_extensions, extension_data, records
         )
 
@@ -209,12 +239,19 @@ def _identity_token(value: NativeTomlValue, part: str, pointer: str) -> str:
 
 
 def _required_extensions(value: NativeTomlValue, supported: Collection[str]) -> tuple[str, ...]:
+    if isinstance(supported, (str, bytes, bytearray)):
+        raise TypeError("supported_extensions must be a collection of strings")
+    supported_names = set()
+    for name in supported:
+        if not isinstance(name, str):
+            raise TypeError("supported_extensions members must be strings")
+        supported_names.add(str.__str__(name))
     result = []
     for index, member in enumerate(_array(value, "/required_extensions")):
         pointer = _pointer("/required_extensions", index)
         with _at(pointer):
             namespace = _token(member, "required extension namespace", error=CatalogDefinitionError)
-        if namespace not in supported:
+        if namespace not in supported_names:
             raise CatalogCompatibilityError(
                 f"unsupported required extension {namespace!r} at {pointer}"
             )

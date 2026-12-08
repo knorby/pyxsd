@@ -1,3 +1,4 @@
+import sys
 from dataclasses import FrozenInstanceError, fields, replace
 from datetime import UTC, date, datetime, time
 from types import MappingProxyType
@@ -807,6 +808,12 @@ def test_requirement_checks_types_and_nonblank_text_before_combinations(
         replace(baselines["provider"], requirements=[requirement])
 
 
+def test_wrong_kind_requirement_key_still_checks_native_values(baselines):
+    requirement = {"kind": "python", "distribution": "demo", "name": {"value": b"not TOML"}}
+    with pytest.raises(TypeError, match=r"requirements\.name\.value.*native TOML"):
+        replace(baselines["provider"], requirements=[requirement])
+
+
 def test_description_still_preserves_blank_text(baselines):
     assert replace(baselines["provider"], description=" \t").description == " \t"
 
@@ -887,6 +894,24 @@ def test_shared_native_containers_are_copied_but_cycles_are_rejected(baselines):
     shared["self"] = [shared]
     with pytest.raises(TypeError, match=r"engine_settings.*cycle"):
         replace(schema, engine_settings={"shared": shared})
+
+
+def test_deep_native_record_table_is_validated_and_frozen_without_python_recursion(baselines):
+    levels = sys.getrecursionlimit() + 10
+    leaf = {"value": "before"}
+    table = leaf
+    for _ in range(levels):
+        table = {"node": [table]}
+    record = replace(baselines["schema"], engine_settings=table)
+    leaf["value"] = "after"
+    frozen = record.engine_settings
+    for _ in range(levels):
+        assert type(frozen) is MappingProxyType
+        array = frozen["node"]
+        assert type(array) is tuple
+        (frozen,) = array
+    assert type(frozen) is MappingProxyType
+    assert frozen["value"] == "before"
 
 
 def test_provenance_accepts_package_or_base_and_owns_information(baselines):

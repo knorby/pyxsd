@@ -1,6 +1,8 @@
 """Native TOML manifests, validation precedence, and exact catalog locations."""
 
+import sys
 import tomllib
+import tracemalloc
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -139,6 +141,23 @@ def test_empty_manifest_and_supported_input_buffers(buffer):
     assert manifest.required_extensions == ()
 
 
+def test_manifest_cannot_be_constructed_directly():
+    provenance = read(ENVELOPE).provenance
+    with pytest.raises(TypeError):
+        Manifest("demo", "r1", provenance, {}, (), {"vendor": {"values": [1]}}, {})
+    with pytest.raises(TypeError, match=r"ManifestReader\.read"):
+        Manifest()
+
+
+def test_noncontiguous_manifest_view_retains_logical_bytes():
+    source = ENVELOPE.encode("utf-8")
+    storage = bytearray(2 * len(source))
+    storage[::2] = source
+    manifest = ManifestReader.read(memoryview(storage)[::2], source_id=SOURCE_ID)
+    assert manifest.namespace == "demo"
+    assert manifest.provenance.sha256 == sha256(source).hexdigest()
+
+
 def test_text_is_not_a_manifest_source():
     with pytest.raises(TypeError, match="bytes"):
         ManifestReader.read(ENVELOPE, source_id=SOURCE_ID)
@@ -166,6 +185,50 @@ def test_unsupported_extension_has_precedence(later_error):
         )
     assert "vendor.bad" in str(caught.value)
     assert str(caught.value).endswith("at /required_extensions/1")
+
+
+@pytest.mark.parametrize(
+    "supported",
+    [
+        "vendor.required.extra",
+        b"vendor.required",
+        bytearray(b"vendor.required"),
+        ["vendor.required", 1],
+    ],
+)
+def test_supported_extensions_rejects_text_buffers_and_non_string_members(supported):
+    with pytest.raises(TypeError, match="supported_extensions"):
+        read(ENVELOPE + 'required_extensions = ["vendor.required"]', supported_extensions=supported)
+
+
+def test_supported_extensions_match_only_whole_names():
+    with pytest.raises(
+        CatalogCompatibilityError, match=r"vendor\.required.*at /required_extensions/0"
+    ):
+        read(
+            ENVELOPE + 'required_extensions = ["vendor.required"]',
+            supported_extensions=["vendor.required.extra"],
+        )
+
+
+def test_deep_dotted_extension_table_freezes_with_raised_depth_budget():
+    levels = sys.getrecursionlimit() + 10
+    # Split the path across a table header and a key: tomllib also limits the
+    # number of parts in any one dotted spelling on some Python patch releases.
+    header_levels = levels // 2
+    header = ".".join(["extensions", "vendor", *(["node"] * header_levels)])
+    key = ".".join([*(["node"] * (levels - header_levels)), "value"])
+    manifest = read(
+        ENVELOPE + f'[{header}]\n{key} = ["leaf"]', limits=TomlLimits(max_depth=levels + 5)
+    )
+    table = manifest.extension_data["vendor"]
+    for _ in range(levels):
+        assert type(table) is MappingProxyType
+        table = table["node"]
+    assert type(table) is MappingProxyType
+    assert table["value"] == ("leaf",)
+    with pytest.raises(TypeError):
+        table["value"] = ()
 
 
 @pytest.mark.parametrize(
@@ -535,6 +598,33 @@ def test_unknown_requirement_key_lists_expected_keys(kind, key, expected):
 
 
 @pytest.mark.parametrize(
+    ("requirement", "key", "expected"),
+    [
+        (
+            'kind = "python", distribution = "demo", name = false',
+            "name",
+            "kind, distribution, version, incompatible_with",
+        ),
+        (
+            'kind = "executable", name = "demo", distribution = false',
+            "distribution",
+            "kind, name, version, incompatible_with",
+        ),
+        (
+            'kind = "python", distribution = false, name = ["demo"]',
+            "name",
+            "kind, distribution, version, incompatible_with",
+        ),
+    ],
+)
+def test_requirements_check_kind_specific_keys_before_types(requirement, key, expected):
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(ENVELOPE + "[providers.p]\n" + PROVIDER + f"requirements = [{{{requirement}}}]")
+    assert caught.value.pointer == f"/providers/p/requirements/0/{key}"
+    assert str(caught.value) == f"unknown requirements field {key!r}; expected keys: {expected}"
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "broken = }",
@@ -571,6 +661,33 @@ def test_caller_limit_can_raise_a_default_budget():
     source = ENVELOPE + "#" + "x" * 4_194_304
     manifest = read(source, limits=TomlLimits(max_bytes=len(source)))
     assert manifest.provenance.sha256 == sha256(source.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize("buffer", [bytearray, memoryview], ids=["bytearray", "memoryview"])
+@pytest.mark.parametrize("limits", [None, TomlLimits(max_bytes=65_536)], ids=["default", "caller"])
+def test_oversized_mutable_buffers_fail_before_snapshot(buffer, limits):
+    payload = b"#" + b"x" * (2 * 4_194_304 - 1)
+    with pytest.raises(TomlLimitError) as baseline:
+        ManifestReader.read(payload, source_id=SOURCE_ID, limits=limits)
+    source = bytearray(payload)
+    if buffer is memoryview:
+        source = memoryview(source).cast("I")
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        current, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        with pytest.raises(TomlLimitError) as caught:
+            ManifestReader.read(source, source_id=SOURCE_ID, limits=limits)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert type(caught.value) is type(baseline.value)
+    assert str(caught.value) == str(baseline.value)
+    cap = limits.max_bytes if limits else 4_194_304
+    assert peak - current < cap + 256 * 1024
 
 
 @pytest.mark.parametrize(
