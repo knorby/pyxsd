@@ -1,9 +1,10 @@
-"""Catalog identities, immutable records, manifest reading, and errors."""
+"""Catalog identities, immutable records, sources, and resolution."""
 
 from typing import TYPE_CHECKING, Any
 
 __all__ = [
     "ActionSpec",
+    "Catalog",
     "CatalogCompatibilityError",
     "CatalogConflict",
     "CatalogDefinitionError",
@@ -14,10 +15,16 @@ __all__ = [
     "CatalogLockError",
     "CatalogRecord",
     "CatalogRef",
+    "CatalogSettings",
+    "CatalogSource",
+    "FetchMode",
+    "FileCatalogSource",
     "FormatRecord",
     "Manifest",
+    "ManifestOffer",
     "ManifestProvenance",
     "ManifestReader",
+    "PackageCatalogSource",
     "PackageLocator",
     "ProfileRecord",
     "ProviderProbeError",
@@ -60,6 +67,14 @@ if TYPE_CHECKING:
         SchemaRecord,
         TransformRecord,
         validate_archive_entry,
+    )
+    from pyxsd.catalog.registry import Catalog
+    from pyxsd.catalog.settings import CatalogSettings, FetchMode
+    from pyxsd.catalog.sources import (
+        CatalogSource,
+        FileCatalogSource,
+        ManifestOffer,
+        PackageCatalogSource,
     )
 
 
@@ -104,4 +119,21 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import records
 
         return getattr(records, name)
+    if name == "Catalog":
+        from pyxsd.catalog import registry
+
+        return registry.Catalog
+    if name in ("CatalogSettings", "FetchMode"):
+        from pyxsd.catalog import settings
+
+        return getattr(settings, name)
+    if name in (
+        "CatalogSource",
+        "FileCatalogSource",
+        "ManifestOffer",
+        "PackageCatalogSource",
+    ):
+        from pyxsd.catalog import sources
+
+        return getattr(sources, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -24,6 +24,7 @@ from pyxsd.catalog.records import (
     FormatRecord,
     ManifestProvenance,
     NativeValue,
+    PackageLocator,
     ProfileRecord,
     ProviderRecord,
     ResourceRecord,
@@ -118,11 +119,20 @@ class ManifestReader:
         base_directory: str | None = None,
         supported_extensions: Collection[str] = (),
         limits: TomlLimits | None = None,
+        package: PackageLocator | None = None,
+        distribution: str | None = None,
+        distribution_version: str | None = None,
+        entry_point: str | None = None,
+        manifest_path: str | None = None,
     ) -> Manifest:
         """Decode *source* and validate the version-1 catalog contract.
 
         ``source_id`` names the input in TOML diagnostics. Records share the
-        SHA-256 of the exact input bytes and the optional ``base_directory``.
+        SHA-256 of the exact input bytes and the optional location and
+        installation evidence: ``base_directory`` for a local file, or the
+        :class:`PackageLocator` ``package`` with its ``manifest_path``. At most
+        one of ``base_directory`` and ``package`` may be given. ``distribution``,
+        ``distribution_version``, and ``entry_point`` are informational.
         Required extensions must occur as whole names in the collection
         ``supported_extensions``; optional extension data is preserved
         regardless of support.
@@ -140,7 +150,8 @@ class ManifestReader:
             extension is unsupported. The message includes its pointer.
         :raises CatalogIdentityError: An identity token is invalid.
         :raises CatalogDefinitionError: An entry violates the manifest
-            contract. ``pointer`` identifies its location.
+            contract, or both ``base_directory`` and ``package`` are given.
+            ``pointer`` identifies its location.
         """
         if not isinstance(source, (bytes, bytearray, memoryview)):
             raise TypeError("manifest source must be bytes, bytearray, or memoryview")
@@ -169,13 +180,21 @@ class ManifestReader:
         namespace = _identity_token(namespace_value, "namespace", "/namespace")
         revision = _identity_token(revision_value, "manifest_revision", "/manifest_revision")
         required_extensions = _required_extensions(
-            root.get("required_extensions", []), supported_extensions
+            root.get("required_extensions", []), _supported_names(supported_extensions)
         )
         extension_data = _extensions(root.get("extensions", {}))
         aliases = _aliases(root.get("aliases", {}), namespace)
         with _at(""):
             provenance = ManifestProvenance(
-                source_id, sha256=digest, manifest_revision=revision, base_directory=base_directory
+                source_id,
+                sha256=digest,
+                manifest_revision=revision,
+                base_directory=base_directory,
+                package=package,
+                distribution=distribution,
+                distribution_version=distribution_version,
+                entry_point=entry_point,
+                manifest_path=manifest_path,
             )
         records = _records(root, namespace, provenance, extension_data)
         return _new_manifest(
@@ -238,7 +257,7 @@ def _identity_token(value: NativeTomlValue, part: str, pointer: str) -> str:
         return _token(value, part)
 
 
-def _required_extensions(value: NativeTomlValue, supported: Collection[str]) -> tuple[str, ...]:
+def _supported_names(supported: Collection[str]) -> set[str]:
     if isinstance(supported, (str, bytes, bytearray)):
         raise TypeError("supported_extensions must be a collection of strings")
     supported_names = set()
@@ -246,6 +265,10 @@ def _required_extensions(value: NativeTomlValue, supported: Collection[str]) -> 
         if not isinstance(name, str):
             raise TypeError("supported_extensions members must be strings")
         supported_names.add(str.__str__(name))
+    return supported_names
+
+
+def _required_extensions(value: NativeTomlValue, supported_names: set[str]) -> tuple[str, ...]:
     result = []
     for index, member in enumerate(_array(value, "/required_extensions")):
         pointer = _pointer("/required_extensions", index)

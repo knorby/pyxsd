@@ -4,7 +4,7 @@ import sys
 import pytest
 
 import pyxsd.catalog as catalog
-from pyxsd.catalog import errors, ids, manifest, records
+from pyxsd.catalog import errors, ids, manifest, records, registry, settings, sources
 from pyxsd.exceptions import PyXSDError
 from pyxsd.pipeline.errors import Remediation
 
@@ -36,6 +36,14 @@ EXPORTS = {
         "SchemaRecord",
         "TransformRecord",
         "validate_archive_entry",
+    ),
+    registry: ("Catalog",),
+    settings: ("CatalogSettings", "FetchMode"),
+    sources: (
+        "CatalogSource",
+        "FileCatalogSource",
+        "ManifestOffer",
+        "PackageCatalogSource",
     ),
 }
 
