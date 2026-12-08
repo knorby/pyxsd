@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from pyxsd.exceptions import PyXSDError
+
+if TYPE_CHECKING:
+    from pyxsd.pipeline.results import PipelineResult
 
 __all__ = [
     "AdapterExecutionError",
     "CapabilityUnavailable",
+    "PipelineExecutionError",
     "PlanDefinitionError",
     "Remediation",
     "ResourceFormatError",
@@ -128,6 +133,46 @@ class AdapterExecutionError(PyXSDError):
         super().__init__(message)
         self.adapter_id = adapter_id
         self.reason = checked_reason
+
+
+class PipelineExecutionError(PyXSDError):
+    """An action failed operationally after some actions completed.
+
+    ``action_id`` names the failing action. ``partial_result`` is the result
+    assembled from actions that completed or were recorded before the failure,
+    ``cause`` is the original adapter exception, and ``remediation`` is the
+    cause's remediation when the cause is a :class:`CapabilityUnavailable`
+    carrying one. The message names both the action and the cause. A malformed
+    field raises :exc:`TypeError`.
+    """
+
+    if TYPE_CHECKING:
+        action_id: str
+        partial_result: PipelineResult
+        cause: BaseException
+        remediation: Remediation | None
+
+    def __init__(
+        self,
+        action_id: str,
+        partial_result: PipelineResult,
+        cause: BaseException,
+        remediation: Remediation | None = None,
+    ) -> None:
+        from pyxsd.pipeline.results import PipelineResult
+
+        action_id = _required_text(action_id, "action_id")
+        if type(partial_result) is not PipelineResult:
+            raise TypeError("partial_result must be a PipelineResult")
+        if not isinstance(cause, BaseException):
+            raise TypeError("cause must be a BaseException")
+        if remediation is not None and type(remediation) is not Remediation:
+            raise TypeError("remediation must be a Remediation or None")
+        super().__init__(f"action {action_id!r} failed: {cause}")
+        self.action_id = action_id
+        self.partial_result = partial_result
+        self.cause = cause
+        self.remediation = remediation
 
 
 class PlanDefinitionError(PyXSDError):

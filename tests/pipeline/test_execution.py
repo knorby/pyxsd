@@ -1,0 +1,885 @@
+"""Deterministic plan execution, result values, and operational failures."""
+
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError
+from io import BytesIO
+from typing import get_type_hints
+
+import pytest
+
+from pyxsd.exceptions import PyXSDError
+from pyxsd.pipeline import (
+    ActionResult,
+    ActionStatus,
+    AdapterContext,
+    AdapterInput,
+    BindingView,
+    CapabilityUnavailable,
+    DocumentProvenance,
+    FallbackAttempt,
+    FormatRef,
+    ImportedOccurrence,
+    ImportOutcome,
+    JsonSchemaValidator,
+    JsonTextImporter,
+    Occurrence,
+    OccurrenceSet,
+    PipelineDocument,
+    PipelineExecutionError,
+    PipelineResource,
+    PipelineResult,
+    PlanBuilder,
+    ProcessingPlan,
+    Remediation,
+    ResourceBag,
+    RunProvenance,
+    SchematronValidator,
+    SourceRef,
+    ValidatedXdmView,
+    ValidationIssue,
+    ValidationLocation,
+    ValidationOutcome,
+    ValidationReport,
+    Validity,
+    XPathSelector,
+    XsdBinding,
+    XsdValidator,
+)
+from pyxsd.pipeline.executor import execute_plan
+from pyxsd.pipeline.plans import GateNode, SelectNode, SinkNode, TransformNode, ValidateNode
+from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.schema import Schema
+from pyxsd.schemaless import JsonDocument, JsonParseError
+from pyxsd.schematron import SchematronSchema
+from pyxsd.schematron.errors import SchematronEvaluationError
+from pyxsd.xdm.nodes import XdmDocument
+
+
+class _CountingValidator:
+    """Record calls and return a scripted validity."""
+
+    adapter_id = "test.counting"
+    config_digest = None
+
+    def __init__(
+        self,
+        validity: Validity = Validity.VALID,
+        *,
+        report: ValidationReport | None = None,
+        native_report: object | None = None,
+        view: ValidatedXdmView | None = None,
+    ) -> None:
+        self.validity = validity
+        self.report = ValidationReport() if report is None else report
+        self.native_report = native_report
+        self.view = view
+        self.calls = 0
+        self.inputs: list[tuple[AdapterInput, AdapterContext]] = []
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        self.calls += 1
+        self.inputs.append((input, context))
+        return ValidationOutcome(
+            self.validity,
+            self.report,
+            native_report=self.native_report,
+            validated_view=self.view,
+            occurrence=input.occurrence,
+        )
+
+
+class _CountingImporter:
+    adapter_id = "test.importer"
+    config_digest = None
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def import_occurrence(self, occurrence, context) -> ImportOutcome:
+        self.calls += 1
+        pytest.fail("zero occurrences must not reach the importer")
+
+
+class _CountingBinder:
+    adapter_id = "test.binder"
+    config_digest = None
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+        self.calls += 1
+        pytest.fail("zero validated views must not reach the binder")
+
+
+class _RaisingValidator:
+    adapter_id = "test.raising"
+    config_digest = None
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        raise self.error
+
+
+class _MalformedValidator:
+    adapter_id = "test.malformed"
+    config_digest = None
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> object:
+        return object()
+
+
+class _RefusingImporter:
+    adapter_id = "test.refusing"
+    config_digest = None
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def import_occurrence(self, occurrence, context) -> ImportOutcome:
+        raise self.error
+
+
+class _Policy:
+    def read(self, *args, **kwargs):
+        pytest.fail("the executor does not read resources")
+
+    def parse(self, *args, **kwargs):
+        pytest.fail("the executor does not parse resources")
+
+
+class _ReadOnlyPolicy:
+    def read(self, *args, **kwargs):
+        pytest.fail("the executor does not read resources")
+
+
+class _NeverTransform:
+    adapter_id = "test.transform"
+    config_digest = None
+
+    def transform(self, input, context):
+        pytest.fail("transforms execute in Task 8")
+
+
+class _NeverSink:
+    adapter_id = "test.sink"
+    config_digest = None
+
+    def write(self, *args, **kwargs):
+        pytest.fail("sinks execute in Task 8")
+
+
+def _issue(code: str, message: str) -> ValidationIssue:
+    return ValidationIssue(code, message, location=ValidationLocation())
+
+
+def _simple_plan(validator: _CountingValidator | None = None) -> ProcessingPlan:
+    return (
+        PlanBuilder()
+        .validate(
+            "v", source="input", using=_CountingValidator() if validator is None else validator
+        )
+        .build("v")
+    )
+
+
+def test_select_import_validate_chain_builds_imported_occurrences_and_json_pointers(json_payloads):
+    selector = XPathSelector("/root/payload/text()")
+    schema = {
+        "properties": {
+            "items": {"items": {"properties": {"n": {"type": "string"}}}},
+            "version": {"type": "string"},
+        }
+    }
+    builder = PlanBuilder()
+    builder.select("picked", source="input", selector=selector)
+    builder.import_occurrences("parse", source="picked", using=JsonTextImporter())
+    builder.validate("schema", source="parse", using=JsonSchemaValidator(schema))
+    result = execute_plan(builder.build("schema"), json_payloads)
+
+    source = selector.evaluate(json_payloads, action_id="picked")
+    imported = result.actions["parse"].occurrences
+    assert result.execution_order == ("picked", "parse", "schema")
+    assert result.provenance.adapter_ids == (
+        "pyxsd.xpath-selector",
+        "pyxsd.json-text",
+        "pyxsd.json-schema",
+    )
+    assert len(imported) == len(source) == 2
+    expected = [
+        {"items": [{"n": 3}], "nested": {"a/b~c": 7}},
+        {"version": 2},
+    ]
+    for position, occurrence in enumerate(imported):
+        assert type(occurrence) is ImportedOccurrence
+        assert isinstance(occurrence.native, JsonDocument)
+        assert occurrence.native.to_data() == expected[position]
+        assert occurrence.node_id == source[position].node_id
+        assert occurrence.path == source[position].path
+        assert occurrence.document.format == FormatRef("application/json")
+        assert occurrence.document.provenance.action_id == "parse"
+    assert result.actions["parse"].status is ActionStatus.EXECUTED
+    assert result.actions["parse"].validity is Validity.NOT_EVALUATED
+    assert result.actions["schema"].validity is Validity.INVALID
+    assert [issue.location.pointer for issue in result.report] == ["/items/0/n", "/version"]
+    assert len(result.native_reports["schema"]) == 2
+    assert result.views["schema"] == ()
+
+
+def test_zero_occurrences_skip_import_validate_and_bind(document_from_xml):
+    document = document_from_xml(b"<root/>")
+    validator = _CountingValidator()
+    importer = _CountingImporter()
+    binder = _CountingBinder()
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/root/missing"))
+    builder.import_occurrences("i", source="s", using=importer)
+    builder.validate("v", source="i", using=validator)
+    builder.bind("b", source="v", using=binder)
+    result = execute_plan(builder.build("b"), document)
+
+    assert result.execution_order == ("s",)
+    for node_id in ("s", "i", "v", "b"):
+        assert result.actions[node_id].status is ActionStatus.EXECUTED
+    assert result.actions["i"].validity is Validity.NOT_EVALUATED
+    assert len(result.actions["i"].occurrences) == 0
+    assert result.actions["v"].validity is Validity.NOT_EVALUATED
+    assert result.actions["v"].report.issues == ()
+    assert result.actions["b"].validity is Validity.NOT_EVALUATED
+    assert importer.calls == validator.calls == binder.calls == 0
+    assert result.native_reports["v"] == ()
+    assert result.views["v"] == ()
+    assert result.bindings == {}
+    assert result.report.issues == ()
+    assert result.validity is Validity.NOT_EVALUATED
+
+
+def test_bind_one_validated_view(xsd, source_document):
+    builder = PlanBuilder()
+    builder.validate("v", source="input", using=XsdValidator(xsd))
+    builder.bind("b", source="v", using=XsdBinding())
+    result = execute_plan(builder.build("b"), source_document)
+
+    binding = result.bindings["b"]
+    assert result.execution_order == ("v", "b")
+    assert type(binding) is BindingView
+    assert binding.name == "b"
+    assert binding.source_action == "v"
+    assert result.actions["b"].binding is binding
+    assert result.actions["b"].bindings == (binding,)
+    assert result.actions["b"].validity is Validity.NOT_EVALUATED
+    assert result.actions["v"].validity is Validity.VALID
+    assert len(result.views["v"]) == 1
+
+
+def test_bind_fans_out_over_every_validated_view(document_from_xml):
+    document = document_from_xml(
+        b"<root><invoice version='1'><amount>2</amount></invoice>"
+        b"<invoice version='1'><amount>3</amount></invoice></root>"
+    )
+    schema = Schema.compile(
+        BytesIO(
+            b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="root">
+                <xs:complexType>
+                  <xs:sequence>
+                    <xs:element name="invoice" maxOccurs="unbounded">
+                      <xs:complexType>
+                        <xs:sequence>
+                          <xs:element name="amount" type="xs:positiveInteger"/>
+                        </xs:sequence>
+                        <xs:attribute name="version" type="xs:integer" use="required"/>
+                      </xs:complexType>
+                    </xs:element>
+                  </xs:sequence>
+                </xs:complexType>
+              </xs:element>
+            </xs:schema>"""
+        )
+    )
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/root/invoice"))
+    builder.validate("v", source="s", using=XsdValidator(schema))
+    builder.bind("b", source="v", using=XsdBinding())
+    result = execute_plan(builder.build("b"), document)
+
+    assert result.execution_order == ("s", "v", "b")
+    assert len(result.actions["v"].views) == 2
+    assert [view.action_id for view in result.actions["v"].views] == ["v", "v"]
+    assert len(result.actions["b"].bindings) == 2
+    assert result.actions["b"].binding is None
+    assert result.bindings == {}
+
+
+def test_validate_consumes_a_prior_validated_view(xsd, source_document):
+    second = _CountingValidator()
+    builder = PlanBuilder()
+    builder.validate("encore", source="input", using=XsdValidator(xsd))
+    builder.validate("rules", source="encore", using=second)
+    result = execute_plan(builder.build("rules"), source_document)
+
+    assert result.execution_order == ("encore", "rules")
+    assert result.actions["encore"].validity is Validity.VALID
+    assert result.actions["rules"].validity is Validity.VALID
+    [(input, context)] = second.inputs
+    assert input.document is source_document
+    assert input.view is result.actions["encore"].views[0]
+    assert context.action_id == "rules"
+
+
+_BENIGN_SCHEMATRON = b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron"
+    queryBinding="xslt2">
+  <pattern><rule context="*"><assert test="true()"/></rule></pattern>
+</schema>"""
+
+
+def test_ungrouped_invalid_beats_valid(xsd, invalid_document):
+    builder = PlanBuilder()
+    builder.validate("first", source="input", using=XsdValidator(xsd))
+    builder.validate(
+        "second",
+        source="first",
+        using=SchematronValidator(SchematronSchema.compile(_BENIGN_SCHEMATRON)),
+    )
+    result = execute_plan(builder.build("second"), invalid_document)
+
+    assert result.actions["first"].validity is Validity.INVALID
+    assert result.actions["second"].validity is Validity.VALID
+    assert result.validity is Validity.INVALID
+
+
+def test_execution_is_deterministic(document_from_xml):
+    document = document_from_xml(b"<root><item>a</item><item>b</item></root>")
+
+    def build() -> ProcessingPlan:
+        builder = PlanBuilder()
+        builder.validate(
+            "a",
+            source="input",
+            using=_CountingValidator(Validity.VALID, report=ValidationReport([_issue("a", "a")])),
+        )
+        builder.validate(
+            "z",
+            source="input",
+            using=_CountingValidator(Validity.VALID, report=ValidationReport([_issue("z", "z")])),
+        )
+        builder.all("g", children=["z", "a"])
+        return builder.build("g")
+
+    first = execute_plan(build(), document)
+    second = execute_plan(build(), document)
+
+    assert first.execution_order == second.execution_order == ("z", "a")
+    assert list(first.actions) == list(second.actions) == ["z", "a", "g"]
+    assert first.report == second.report
+    assert [issue.message for issue in first.report] == ["z", "a"]
+    assert first.provenance == second.provenance
+
+
+def test_run_provenance_records_plan_resources_and_adapter_ids(xsd):
+    origin = SourceRef("memory")
+    zeta = PipelineResource.from_bytes("zeta.xml", b"<a/>", origin=origin)
+    alpha = PipelineResource.from_bytes("alpha.xml", b"<b/>", origin=origin)
+    document = PipelineDocument(
+        (XdmDocument.parse(BytesIO(b"<root/>")),),
+        FormatRef("text/xml"),
+        provenance=DocumentProvenance(origin),
+        resources=ResourceBag((zeta, alpha)),
+    )
+    builder = PlanBuilder()
+    builder.validate("v1", source="input", using=XsdValidator(xsd))
+    builder.validate("v2", source="v1", using=XsdValidator(xsd))
+    plan = builder.build("v2")
+    result = execute_plan(plan, document)
+
+    assert result.provenance.plan_identity == plan.identity
+    assert result.provenance.resource_hashes == (
+        ("zeta.xml", zeta.sha256),
+        ("alpha.xml", alpha.sha256),
+    )
+    assert result.provenance.adapter_ids == ("pyxsd.xsd",)
+    assert result.provenance.diagnostics == ()
+
+
+def test_run_provenance_hashes_are_empty_without_a_resource_bag(source_document):
+    result = execute_plan(_simple_plan(), source_document)
+
+    assert result.provenance.resource_hashes == ()
+    assert result.provenance.diagnostics == ()
+
+
+def test_plan_and_document_require_exact_types(source_document):
+    plan = _simple_plan()
+    with pytest.raises(TypeError, match="plan"):
+        execute_plan(object(), source_document)
+    with pytest.raises(TypeError, match="document"):
+        execute_plan(plan, object())
+
+
+def test_destinations_are_not_supported(source_document):
+    with pytest.raises(TypeError, match="destinations"):
+        execute_plan(_simple_plan(), source_document, destinations={})
+
+
+@pytest.mark.parametrize("policy", [object(), _ReadOnlyPolicy()], ids=["empty", "read-only"])
+def test_resource_policy_shape_is_checked_before_any_adapter(source_document, policy):
+    validator = _CountingValidator()
+    plan = _simple_plan(validator)
+
+    with pytest.raises(TypeError, match="resource_policy"):
+        execute_plan(plan, source_document, resource_policy=policy)
+    assert validator.calls == 0
+
+
+def test_each_action_receives_the_run_context(source_document):
+    policy = _Policy()
+    validator = _CountingValidator()
+    execute_plan(_simple_plan(validator), source_document, resource_policy=policy)
+
+    [(input, context)] = validator.inputs
+    assert input.document is source_document
+    assert context.action_id == "v"
+    assert context.resource_policy is policy
+    assert context.provenance is source_document.provenance
+    assert context.budgets == {}
+
+
+def test_transform_plans_raise_not_implemented_naming_the_kind(source_document):
+    builder = PlanBuilder()
+    builder.transform("t", using=_NeverTransform(), source="input", require_valid=False)
+    with pytest.raises(NotImplementedError, match="transform"):
+        execute_plan(builder.build("t"), source_document)
+
+
+def test_select_from_a_transform_raises_not_implemented_naming_the_kind(source_document):
+    plan = ProcessingPlan(
+        {
+            "s": SelectNode("s", "t", XPathSelector("/invoice")),
+            "t": TransformNode("t", "input", _NeverTransform()),
+        },
+        "s",
+    )
+    with pytest.raises(NotImplementedError, match="transform"):
+        execute_plan(plan, source_document)
+
+
+def test_gate_only_plans_raise_not_implemented_naming_the_kind(source_document):
+    plan = ProcessingPlan(
+        {"g": GateNode("g", "v"), "v": ValidateNode("v", "input", _CountingValidator())},
+        "g",
+    )
+    with pytest.raises(NotImplementedError, match="gate"):
+        execute_plan(plan, source_document)
+
+
+def test_sink_plans_raise_not_implemented_naming_the_kind(source_document):
+    plan = ProcessingPlan({"s": SinkNode("s", "input", _NeverSink(), "out")}, "s")
+    with pytest.raises(NotImplementedError, match="sink"):
+        execute_plan(plan, source_document)
+
+
+def test_sink_roots_are_reached_even_when_they_are_not_the_terminal(source_document):
+    builder = PlanBuilder()
+    builder.validate("v", source="input", using=_CountingValidator())
+    builder.sink("s", source="input", using=_NeverSink(), destination="out")
+    with pytest.raises(NotImplementedError, match="sink"):
+        execute_plan(builder.build("v"), source_document)
+
+
+def test_fake_importer_policy_refusal_is_an_operational_failure(source_document):
+    denial = ResourcePolicyError("denied")
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/invoice"))
+    builder.import_occurrences("i", source="s", using=_RefusingImporter(denial))
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("i"), source_document)
+
+    assert caught.value.action_id == "i"
+    assert caught.value.cause is denial
+    assert caught.value.__cause__ is denial
+    assert caught.value.remediation is None
+    assert caught.value.partial_result.actions["s"].status is ActionStatus.EXECUTED
+    assert caught.value.partial_result.actions["i"].status is ActionStatus.FAILED
+    assert caught.value.partial_result.execution_order == ("s", "i")
+
+
+def test_malformed_json_is_wrapped_with_the_parse_error(json_payloads):
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/root/broken/text()"))
+    builder.import_occurrences("i", source="s", using=JsonTextImporter())
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("i"), json_payloads)
+
+    assert caught.value.action_id == "i"
+    assert isinstance(caught.value.cause, JsonParseError)
+    assert caught.value.partial_result.actions["i"].status is ActionStatus.FAILED
+
+
+def test_schematron_policy_refusal_is_an_operational_failure(tmp_path, source_document):
+    primary = tmp_path / "primary.xml"
+    primary.write_text("<invoice><amount>primary</amount></invoice>", encoding="utf-8")
+    document = source_document.replace_xdm((XdmDocument.parse(primary),), action_id="load")
+    schema = SchematronSchema.compile(
+        b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <pattern documents="'subordinate.xml'">
+            <rule context="amount"><assert test="false()"/></rule>
+          </pattern>
+        </schema>"""
+    )
+    denial = ResourcePolicyError("rule-time read denied")
+
+    class DenyingPolicy:
+        def read(self, source, *, base, purpose):
+            raise denial
+
+        def parse(self, *args, **kwargs):
+            pytest.fail("Schematron supplies the XML parser")
+
+    builder = PlanBuilder()
+    builder.validate("rules", source="input", using=SchematronValidator(schema))
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("rules"), document, resource_policy=DenyingPolicy())
+
+    assert caught.value.action_id == "rules"
+    assert isinstance(caught.value.cause, SchematronEvaluationError)
+    assert caught.value.cause.__cause__ is denial
+    assert caught.value.partial_result.actions["rules"].status is ActionStatus.FAILED
+
+
+def test_programming_error_from_an_adapter_is_wrapped(source_document):
+    failure = TypeError("bug")
+    plan = PlanBuilder().validate("v", source="input", using=_RaisingValidator(failure)).build("v")
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(plan, source_document)
+
+    assert caught.value.action_id == "v"
+    assert caught.value.cause is failure
+    assert caught.value.__cause__ is failure
+    assert caught.value.remediation is None
+    assert caught.value.partial_result.actions["v"].status is ActionStatus.FAILED
+
+
+def test_failure_reason_without_a_message_names_the_type(source_document):
+    failure = TypeError()
+    plan = PlanBuilder().validate("v", source="input", using=_RaisingValidator(failure)).build("v")
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(plan, source_document)
+
+    assert caught.value.partial_result.actions["v"].reason == "TypeError"
+
+
+def test_executor_errors_outside_an_adapter_are_not_wrapped(source_document):
+    plan = PlanBuilder().validate("v", source="input", using=_MalformedValidator()).build("v")
+    with pytest.raises(AttributeError):
+        execute_plan(plan, source_document)
+
+
+def test_process_control_exceptions_are_not_caught(source_document):
+    failure = KeyboardInterrupt()
+    plan = PlanBuilder().validate("v", source="input", using=_RaisingValidator(failure)).build("v")
+    with pytest.raises(KeyboardInterrupt) as caught:
+        execute_plan(plan, source_document)
+    assert caught.value is failure
+
+
+@pytest.fixture
+def simple_result(source_document) -> PipelineResult:
+    return execute_plan(_simple_plan(), source_document)
+
+
+def test_execution_error_contract(simple_result):
+    remedy = Remediation("add an evaluator")
+    cause = CapabilityUnavailable("missing", "no evaluator", remediation=remedy)
+    error = PipelineExecutionError("v", simple_result, cause, remedy)
+
+    assert isinstance(error, PyXSDError)
+    assert error.action_id == "v"
+    assert error.partial_result is simple_result
+    assert error.cause is cause
+    assert error.remediation is remedy
+    assert "v" in str(error)
+    assert "no evaluator" in str(error)
+
+    plain = PipelineExecutionError("v", simple_result, TypeError("boom"))
+    assert plain.remediation is None
+
+
+def test_operational_failure_retains_the_causes_remediation(source_document):
+    remedy = Remediation("add an evaluator")
+    failure = CapabilityUnavailable("missing", "no evaluator", remediation=remedy)
+    plan = PlanBuilder().validate("v", source="input", using=_RaisingValidator(failure)).build("v")
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(plan, source_document)
+
+    assert caught.value.cause is failure
+    assert caught.value.remediation is remedy
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (("", None, TypeError("x")), "action_id"),
+        ((1, None, TypeError("x")), "action_id"),
+        (("v", object(), TypeError("x")), "partial_result"),
+        (("v", None, "boom"), "cause"),
+        (("v", None, TypeError("x"), object()), "remediation"),
+    ],
+)
+def test_execution_error_rejects_invalid_fields(simple_result, args, match):
+    action_id, partial_result, cause, *remediation = args
+    if partial_result is None:
+        partial_result = simple_result
+    with pytest.raises(TypeError, match=match):
+        PipelineExecutionError(action_id, partial_result, cause, *remediation)
+
+
+def test_result_values_are_frozen_and_mappings_are_read_only(simple_result):
+    with pytest.raises(FrozenInstanceError):
+        simple_result.validity = Validity.INVALID
+    for name in ("actions", "native_reports", "views", "bindings", "outputs"):
+        with pytest.raises(TypeError):
+            getattr(simple_result, name)["x"] = object()
+    assert not hasattr(simple_result, "__dict__")
+    assert not hasattr(simple_result.actions["v"], "__dict__")
+
+
+def test_new_public_values_resolve_type_hints():
+    for value in (ActionResult, FallbackAttempt, RunProvenance, PipelineResult):
+        assert get_type_hints(value)
+
+
+def _action_args(**overrides: object) -> dict[str, object]:
+    args: dict[str, object] = {
+        "node_id": "v",
+        "status": ActionStatus.EXECUTED,
+        "validity": Validity.VALID,
+    }
+    args.update(overrides)
+    return args
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("node_id", 4, TypeError),
+        ("node_id", "", ValueError),
+        ("status", "executed", TypeError),
+        ("validity", "valid", TypeError),
+        ("report", object(), TypeError),
+        ("native_reports", "text", TypeError),
+        ("native_reports", 5, TypeError),
+        ("views", [object()], TypeError),
+        ("views", "text", TypeError),
+        ("binding", object(), TypeError),
+        ("bindings", [object()], TypeError),
+        ("occurrences", object(), TypeError),
+        ("attempts", [object()], TypeError),
+        ("reason", 5, TypeError),
+        ("reason", "", ValueError),
+        ("cause", "boom", TypeError),
+    ],
+)
+def test_action_result_rejects_invalid_fields(field, value, error):
+    with pytest.raises(error, match=field):
+        ActionResult(**_action_args(**{field: value}))
+
+
+def test_action_result_stores_payloads_by_identity(memory_provenance, xml_document):
+    view = ValidatedXdmView("v", xml_document, memory_provenance())
+    binding = BindingView("b", object(), Validity.VALID, "v")
+    occurrence = Occurrence(xml_document, "s", memory_provenance(), 0, xml_document.node_id, None)
+    attempt = FallbackAttempt("a", ("code",))
+    report = ValidationReport([_issue("issue", "issue")])
+    native = object()
+    action = ActionResult(
+        "v",
+        ActionStatus.EXECUTED,
+        Validity.VALID,
+        report=report,
+        native_reports=[native],
+        views=[view],
+        binding=binding,
+        bindings=[binding],
+        occurrences=OccurrenceSet([occurrence]),
+        attempts=[attempt],
+        reason="why",
+        cause=ValueError("x"),
+    )
+
+    assert action.report is report
+    assert action.native_reports == (native,)
+    assert action.views == (view,)
+    assert action.binding is binding
+    assert action.bindings == (binding,)
+    assert action.occurrences == OccurrenceSet([occurrence])
+    assert action.attempts == (attempt,)
+    assert action.reason == "why"
+    assert isinstance(action.cause, ValueError)
+
+
+class _Text(str):
+    def __str__(self) -> str:
+        return "wrong"
+
+
+def test_result_values_store_plain_strings(memory_provenance, xml_document):
+    action = ActionResult(_Text("v"), ActionStatus.EXECUTED, Validity.VALID, reason=_Text("why"))
+    attempt = FallbackAttempt(_Text("a"), (_Text("code"),))
+    provenance = RunProvenance(_Text("hash"), [(_Text("uri"), _Text("digest"))], (), ())
+    document = PipelineDocument(
+        (xml_document,), FormatRef("text/xml"), provenance=memory_provenance()
+    )
+    result = PipelineResult(
+        Validity.VALID,
+        document,
+        document,
+        {_Text("v"): action},
+        (_Text("v"),),
+        ValidationReport(),
+        {},
+        {},
+        {},
+        {},
+        provenance,
+    )
+
+    assert type(action.node_id) is str and action.node_id == "v"
+    assert type(action.reason) is str and action.reason == "why"
+    assert type(attempt.alternative_id) is str and attempt.alternative_id == "a"
+    assert type(attempt.codes[0]) is str and attempt.codes == ("code",)
+    assert type(provenance.plan_identity) is str and provenance.plan_identity == "hash"
+    assert provenance.resource_hashes == (("uri", "digest"),)
+    assert [type(key) for key in result.actions] == [str]
+    assert result.execution_order == ("v",)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("alternative_id", 4, TypeError),
+        ("alternative_id", "", ValueError),
+        ("codes", "text", TypeError),
+        ("codes", [5], TypeError),
+    ],
+)
+def test_fallback_attempt_rejects_invalid_fields(field, value, error):
+    args: dict[str, object] = {"alternative_id": "a", "codes": ()}
+    args[field] = value
+    with pytest.raises(error, match=field):
+        FallbackAttempt(**args)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("plan_identity", 4, TypeError),
+        ("plan_identity", "", ValueError),
+        ("resource_hashes", "text", TypeError),
+        ("resource_hashes", 5, TypeError),
+        ("resource_hashes", [("uri",)], TypeError),
+        ("resource_hashes", [("uri", 5)], TypeError),
+        ("adapter_ids", "text", TypeError),
+        ("adapter_ids", [5], TypeError),
+        ("diagnostics", "text", TypeError),
+        ("diagnostics", [5], TypeError),
+    ],
+)
+def test_run_provenance_rejects_invalid_fields(field, value, error):
+    args: dict[str, object] = {
+        "plan_identity": "hash",
+        "resource_hashes": (),
+        "adapter_ids": (),
+        "diagnostics": (),
+    }
+    args[field] = value
+    with pytest.raises(error, match=field):
+        RunProvenance(**args)
+
+
+def _result_args(result: PipelineResult) -> dict[str, object]:
+    return {
+        "validity": result.validity,
+        "original_document": result.original_document,
+        "final_document": result.final_document,
+        "actions": result.actions,
+        "execution_order": result.execution_order,
+        "report": result.report,
+        "native_reports": result.native_reports,
+        "views": result.views,
+        "bindings": result.bindings,
+        "outputs": result.outputs,
+        "provenance": result.provenance,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error", "match"),
+    [
+        ("validity", "valid", TypeError, "validity"),
+        ("original_document", object(), TypeError, "original_document"),
+        ("final_document", object(), TypeError, "final_document"),
+        ("actions", object(), TypeError, "actions"),
+        ("actions", {"v": object()}, TypeError, "actions"),
+        (
+            "actions",
+            {5: ActionResult("v", ActionStatus.EXECUTED, Validity.VALID)},
+            TypeError,
+            "actions",
+        ),
+        ("execution_order", "text", TypeError, "execution_order"),
+        ("execution_order", [5], TypeError, "execution_order"),
+        ("report", object(), TypeError, "report"),
+        ("native_reports", object(), TypeError, "native_reports"),
+        ("native_reports", {"v": "text"}, TypeError, "native_reports"),
+        ("views", object(), TypeError, "views"),
+        ("views", {"v": [object()]}, TypeError, "views"),
+        ("bindings", object(), TypeError, "bindings"),
+        ("bindings", {"b": object()}, TypeError, "bindings"),
+        ("outputs", object(), TypeError, "outputs"),
+        ("outputs", {5: object()}, TypeError, "outputs"),
+        ("provenance", object(), TypeError, "provenance"),
+    ],
+)
+def test_pipeline_result_rejects_invalid_fields(simple_result, field, value, error, match):
+    args = _result_args(simple_result)
+    args[field] = value
+    with pytest.raises(error, match=match):
+        PipelineResult(**args)
+
+
+def test_pipeline_result_copies_and_freezes_mappings(simple_result):
+    action = simple_result.actions["v"]
+    actions = {"v": action}
+    native_reports = {"v": [object()]}
+    views: dict[str, list[object]] = {"v": []}
+    bindings: dict[str, object] = {}
+    outputs = {"out": object()}
+    result = PipelineResult(
+        simple_result.validity,
+        simple_result.original_document,
+        simple_result.final_document,
+        actions,
+        simple_result.execution_order,
+        simple_result.report,
+        native_reports,
+        views,
+        bindings,
+        outputs,
+        simple_result.provenance,
+    )
+
+    actions.clear()
+    native_reports["v"].append(object())
+    views["v"].append(object())
+    bindings["b"] = object()
+    outputs["other"] = object()
+
+    assert list(result.actions) == ["v"]
+    assert isinstance(result.native_reports["v"], tuple)
+    assert result.native_reports["v"] == (native_reports["v"][0],)
+    assert result.views["v"] == ()
+    assert result.bindings == {}
+    assert list(result.outputs) == ["out"]

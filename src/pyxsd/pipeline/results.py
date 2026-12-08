@@ -1,0 +1,304 @@
+"""Immutable result values returned by deterministic plan execution."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum, auto
+from types import MappingProxyType
+from typing import cast
+
+from pyxsd.pipeline.adapters import BindingView, ValidationReport
+from pyxsd.pipeline.documents import OccurrenceSet, PipelineDocument, ValidatedXdmView
+from pyxsd.pipeline.values import Validity, _nonempty_string
+
+__all__ = [
+    "ActionResult",
+    "ActionStatus",
+    "FallbackAttempt",
+    "PipelineResult",
+    "RunProvenance",
+]
+
+_EMPTY_REPORT = ValidationReport()
+
+
+class ActionStatus(StrEnum):
+    """How an action ended during one plan run.
+
+    ``EXECUTED`` actions ran their adapter, including an action with zero
+    occurrences. ``FAILED`` actions raised an operational failure. ``BLOCKED``
+    actions were prevented by a gate, and ``SKIPPED`` actions were short-
+    circuited by a ``first_valid`` group without ever running in this run.
+    """
+
+    EXECUTED = auto()
+    FAILED = auto()
+    BLOCKED = auto()
+    SKIPPED = auto()
+
+
+def _name(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{field} must be a non-empty string")
+    return _nonempty_string(value, field)
+
+
+def _items(value: object, field: str) -> tuple[object, ...]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
+        raise TypeError(f"{field} must be an iterable of values")
+    return tuple(value)
+
+
+def _strings(value: object, field: str) -> tuple[str, ...]:
+    return tuple(_name(entry, field) for entry in _items(value, field))
+
+
+def _validated_views(value: object, field: str) -> tuple[ValidatedXdmView, ...]:
+    entries = _items(value, field)
+    for entry in entries:
+        if type(entry) is not ValidatedXdmView:
+            raise TypeError(f"{field} must contain ValidatedXdmView values")
+    return cast(tuple[ValidatedXdmView, ...], entries)
+
+
+def _binding_views(value: object, field: str) -> tuple[BindingView, ...]:
+    entries = _items(value, field)
+    for entry in entries:
+        if type(entry) is not BindingView:
+            raise TypeError(f"{field} must contain BindingView values")
+    return cast(tuple[BindingView, ...], entries)
+
+
+def _attempts(value: object, field: str) -> tuple[FallbackAttempt, ...]:
+    entries = _items(value, field)
+    for entry in entries:
+        if type(entry) is not FallbackAttempt:
+            raise TypeError(f"{field} must contain FallbackAttempt values")
+    return cast(tuple[FallbackAttempt, ...], entries)
+
+
+def _mapping(value: object, field: str) -> Mapping[object, object]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{field} must be a mapping")
+    return value
+
+
+def _document(value: object, field: str) -> PipelineDocument:
+    if type(value) is not PipelineDocument:
+        raise TypeError(f"{field} must be a PipelineDocument")
+    return value
+
+
+def _resource_hashes(value: object) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for entry in _items(value, "resource_hashes"):
+        pair = _items(entry, "resource_hashes entry")
+        if len(pair) != 2:
+            raise TypeError("resource_hashes must contain (uri, sha256) pairs")
+        pairs.append(
+            (
+                _name(pair[0], "resource_hashes uri"),
+                _name(pair[1], "resource_hashes digest"),
+            )
+        )
+    return tuple(pairs)
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackAttempt:
+    """One capability fallback alternative that raised a matching error.
+
+    ``alternative_id`` names the tried alternative and ``codes`` is the
+    exception's stable code tuple, retained in the order it supplied.
+    """
+
+    alternative_id: str
+    codes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "alternative_id", _name(self.alternative_id, "alternative_id"))
+        object.__setattr__(self, "codes", _strings(self.codes, "codes"))
+
+
+@dataclass(frozen=True, slots=True)
+class RunProvenance:
+    """The structural facts observed while running one plan.
+
+    ``plan_identity`` is the plan's canonical SHA-256 identity. Resource
+    hashes are ``(uri, sha256)`` pairs in resource-bag order. ``adapter_ids``
+    lists each executed adapter once, in first-call order. ``diagnostics``
+    is empty for D2 execution and is reserved for gate and sink reporting.
+    """
+
+    plan_identity: str
+    resource_hashes: tuple[tuple[str, str], ...]
+    adapter_ids: tuple[str, ...]
+    diagnostics: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "plan_identity", _name(self.plan_identity, "plan_identity"))
+        object.__setattr__(self, "resource_hashes", _resource_hashes(self.resource_hashes))
+        object.__setattr__(self, "adapter_ids", _strings(self.adapter_ids, "adapter_ids"))
+        object.__setattr__(self, "diagnostics", _strings(self.diagnostics, "diagnostics"))
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ActionResult:
+    """One node's recorded outcome for one plan run.
+
+    ``report`` is the common projected report. ``native_reports`` and
+    ``views`` keep every fan-out outcome in order. ``binding`` is set only
+    when exactly one binding was produced, while ``bindings`` keeps all of
+    them. ``occurrences`` carries a select or import occurrence set.
+    ``attempts`` records capability-fallback alternatives that raised a
+    matching error. ``reason`` explains a skipped, blocked, or failed action,
+    and ``cause`` retains the exception of a failed action.
+    """
+
+    node_id: str
+    status: ActionStatus
+    validity: Validity
+    report: ValidationReport
+    native_reports: tuple[object, ...]
+    views: tuple[ValidatedXdmView, ...]
+    binding: BindingView | None
+    bindings: tuple[BindingView, ...]
+    occurrences: OccurrenceSet | None
+    attempts: tuple[FallbackAttempt, ...]
+    reason: str | None
+    cause: BaseException | None
+
+    def __init__(
+        self,
+        node_id: str,
+        status: ActionStatus,
+        validity: Validity,
+        *,
+        report: ValidationReport = _EMPTY_REPORT,
+        native_reports: Iterable[object] = (),
+        views: Iterable[ValidatedXdmView] = (),
+        binding: BindingView | None = None,
+        bindings: Iterable[BindingView] = (),
+        occurrences: OccurrenceSet | None = None,
+        attempts: Iterable[FallbackAttempt] = (),
+        reason: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        object.__setattr__(self, "node_id", _name(node_id, "node_id"))
+        if type(status) is not ActionStatus:
+            raise TypeError("status must be an ActionStatus")
+        if type(validity) is not Validity:
+            raise TypeError("validity must be a Validity")
+        if type(report) is not ValidationReport:
+            raise TypeError("report must be a ValidationReport")
+        if binding is not None and type(binding) is not BindingView:
+            raise TypeError("binding must be a BindingView or None")
+        if occurrences is not None and type(occurrences) is not OccurrenceSet:
+            raise TypeError("occurrences must be an OccurrenceSet or None")
+        if reason is not None:
+            reason = _name(reason, "reason")
+        if cause is not None and not isinstance(cause, BaseException):
+            raise TypeError("cause must be a BaseException or None")
+        object.__setattr__(self, "status", status)
+        object.__setattr__(self, "validity", validity)
+        object.__setattr__(self, "report", report)
+        object.__setattr__(self, "native_reports", _items(native_reports, "native_reports"))
+        object.__setattr__(self, "views", _validated_views(views, "views"))
+        object.__setattr__(self, "binding", binding)
+        object.__setattr__(self, "bindings", _binding_views(bindings, "bindings"))
+        object.__setattr__(self, "occurrences", occurrences)
+        object.__setattr__(self, "attempts", _attempts(attempts, "attempts"))
+        object.__setattr__(self, "reason", reason)
+        object.__setattr__(self, "cause", cause)
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class PipelineResult:
+    """The complete or partial outcome of running one processing plan.
+
+    ``original_document`` is the snapshot passed to the executor and
+    ``final_document`` is the document reaching its terminal. D2 execution
+    leaves both identical; transforms change the final document later.
+
+    Mappings are read-only snapshots. ``actions`` iterates in evaluation
+    order. ``native_reports`` and ``views`` are keyed by every executed
+    validation action. ``bindings`` holds one binding per bind action that
+    produced exactly one. ``outputs`` is keyed by sink node and is empty until
+    sinks execute; the entry type narrows when output artifacts are defined.
+    """
+
+    validity: Validity
+    original_document: PipelineDocument
+    final_document: PipelineDocument
+    actions: Mapping[str, ActionResult]
+    execution_order: tuple[str, ...]
+    report: ValidationReport
+    native_reports: Mapping[str, tuple[object, ...]]
+    views: Mapping[str, tuple[ValidatedXdmView, ...]]
+    bindings: Mapping[str, BindingView]
+    outputs: Mapping[str, object]
+    provenance: RunProvenance
+
+    def __init__(
+        self,
+        validity: Validity,
+        original_document: PipelineDocument,
+        final_document: PipelineDocument,
+        actions: Mapping[str, ActionResult],
+        execution_order: Iterable[str],
+        report: ValidationReport,
+        native_reports: Mapping[str, Iterable[object]],
+        views: Mapping[str, Iterable[ValidatedXdmView]],
+        bindings: Mapping[str, BindingView],
+        outputs: Mapping[str, object],
+        provenance: RunProvenance,
+    ) -> None:
+        if type(validity) is not Validity:
+            raise TypeError("validity must be a Validity")
+        if type(report) is not ValidationReport:
+            raise TypeError("report must be a ValidationReport")
+        if type(provenance) is not RunProvenance:
+            raise TypeError("provenance must be a RunProvenance")
+
+        copied_actions: dict[str, ActionResult] = {}
+        for key, action in _mapping(actions, "actions").items():
+            name = _name(key, "actions key")
+            if type(action) is not ActionResult:
+                raise TypeError("actions must contain ActionResult values")
+            copied_actions[name] = action
+
+        copied_reports: dict[str, tuple[object, ...]] = {}
+        for key, reports in _mapping(native_reports, "native_reports").items():
+            copied_reports[_name(key, "native_reports key")] = _items(
+                reports, "native_reports value"
+            )
+
+        copied_views: dict[str, tuple[ValidatedXdmView, ...]] = {}
+        for key, entries in _mapping(views, "views").items():
+            copied_views[_name(key, "views key")] = _validated_views(entries, "views value")
+
+        copied_bindings: dict[str, BindingView] = {}
+        for key, binding in _mapping(bindings, "bindings").items():
+            name = _name(key, "bindings key")
+            if type(binding) is not BindingView:
+                raise TypeError("bindings value must be a BindingView")
+            copied_bindings[name] = binding
+
+        copied_outputs: dict[str, object] = {}
+        for key, output in _mapping(outputs, "outputs").items():
+            copied_outputs[_name(key, "outputs key")] = output
+
+        object.__setattr__(self, "validity", validity)
+        object.__setattr__(
+            self, "original_document", _document(original_document, "original_document")
+        )
+        object.__setattr__(self, "final_document", _document(final_document, "final_document"))
+        object.__setattr__(self, "actions", MappingProxyType(copied_actions))
+        object.__setattr__(self, "execution_order", _strings(execution_order, "execution_order"))
+        object.__setattr__(self, "report", report)
+        object.__setattr__(self, "native_reports", MappingProxyType(copied_reports))
+        object.__setattr__(self, "views", MappingProxyType(copied_views))
+        object.__setattr__(self, "bindings", MappingProxyType(copied_bindings))
+        object.__setattr__(self, "outputs", MappingProxyType(copied_outputs))
+        object.__setattr__(self, "provenance", provenance)

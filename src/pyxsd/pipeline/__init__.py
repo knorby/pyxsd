@@ -3,6 +3,8 @@
 from typing import TYPE_CHECKING, Any
 
 __all__ = [
+    "ActionResult",
+    "ActionStatus",
     "AdapterContext",
     "AdapterExecutionError",
     "AdapterInput",
@@ -12,6 +14,7 @@ __all__ = [
     "CapabilityFallbackNode",
     "CapabilityUnavailable",
     "DocumentProvenance",
+    "FallbackAttempt",
     "FormatRef",
     "GateNode",
     "GroupMode",
@@ -25,7 +28,9 @@ __all__ = [
     "Occurrence",
     "OccurrenceSet",
     "PipelineDocument",
+    "PipelineExecutionError",
     "PipelineResource",
+    "PipelineResult",
     "PlanBuilder",
     "PlanDefinitionError",
     "ProcessingPlan",
@@ -37,6 +42,7 @@ __all__ = [
     "ResourceFormatError",
     "ResourceLimitError",
     "ResourceUriError",
+    "RunProvenance",
     "SchematronValidator",
     "SectionProvenance",
     "SelectNode",
@@ -81,6 +87,7 @@ if TYPE_CHECKING:
     from pyxsd.pipeline.errors import (
         AdapterExecutionError,
         CapabilityUnavailable,
+        PipelineExecutionError,
         PlanDefinitionError,
         Remediation,
         ResourceFormatError,
@@ -112,6 +119,13 @@ if TYPE_CHECKING:
         ValidateNode,
     )
     from pyxsd.pipeline.resources import PipelineResource, ResourceBag, ResourceBagLimits
+    from pyxsd.pipeline.results import (
+        ActionResult,
+        ActionStatus,
+        FallbackAttempt,
+        PipelineResult,
+        RunProvenance,
+    )
     from pyxsd.pipeline.selectors import XPathSelector
     from pyxsd.pipeline.values import (
         DocumentProvenance,
@@ -134,6 +148,7 @@ def __getattr__(name: str) -> Any:
     if name in (
         "AdapterExecutionError",
         "CapabilityUnavailable",
+        "PipelineExecutionError",
         "PlanDefinitionError",
         "Remediation",
         "ResourceFormatError",
@@ -177,6 +192,16 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import resources
 
         return getattr(resources, name)
+    if name in (
+        "ActionResult",
+        "ActionStatus",
+        "FallbackAttempt",
+        "PipelineResult",
+        "RunProvenance",
+    ):
+        from pyxsd.pipeline import results
+
+        return getattr(results, name)
     if name in (
         "BindNode",
         "CapabilityFallbackNode",

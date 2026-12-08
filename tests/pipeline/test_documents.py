@@ -471,7 +471,11 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 errors = {
                     "PlanDefinitionError", "ResourceUriError", "ResourceLimitError",
                     "ResourceFormatError", "SelectionError", "AdapterExecutionError",
-                    "CapabilityUnavailable", "Remediation",
+                    "CapabilityUnavailable", "Remediation", "PipelineExecutionError",
+                }
+                results = {
+                    "ActionResult", "ActionStatus", "FallbackAttempt", "PipelineResult",
+                    "RunProvenance",
                 }
                 plans = {
                     "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
@@ -488,7 +492,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     "XsdValidator", "RelaxNgValidator", "SchematronValidator",
                     "XsdBinding", "RelaxNgBinding", "JsonSchemaValidator", "JsonTextImporter",
                 }
-                exports = values | documents | resources | errors | plans | selectors | adapters | native
+                exports = values | documents | resources | errors | plans | selectors | adapters | native | results
                 assert set(pipeline.__all__) == exports
                 assert len(pipeline.__all__) == len(exports)
                 for name in values:
@@ -515,6 +519,10 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     name for name in set(sys.modules) - before_adapters
                     if name.startswith("pyxsd.")
                 } == set(sys.argv[1:])
+
+                assert "pyxsd.pipeline.results" not in sys.modules
+                for name in results:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.results"
 
                 for name in documents:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.documents"
@@ -580,9 +588,15 @@ def test_pipeline_import_only_loads_the_package_until_access():
         ("JsonSchemaValidator", _NATIVE_MODULES),
         ("CapabilityUnavailable", _ERROR_MODULES),
         ("Remediation", _ERROR_MODULES),
+        ("PipelineExecutionError", _ERROR_MODULES),
+        ("ActionResult", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
+        ("ActionStatus", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
+        ("FallbackAttempt", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
+        ("PipelineResult", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
+        ("RunProvenance", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
     ],
 )
-def test_json_exports_load_exact_module_sets(name, expected):
+def test_exports_load_exact_module_sets(name, expected):
     subprocess.run(
         [
             sys.executable,
