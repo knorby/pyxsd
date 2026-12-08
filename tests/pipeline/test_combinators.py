@@ -263,6 +263,7 @@ def test_fallback_allowed_codes_attempts_in_order_and_selects_a_valid_alternativ
     )
     assert result.actions["a"].status is ActionStatus.FAILED
     assert result.actions["a"].cause is failure
+    assert list(result.actions) == ["a", "b", "f"]
 
 
 def test_fallback_first_alternative_is_recorded_as_selected(source_document):
@@ -270,6 +271,7 @@ def test_fallback_first_alternative_is_recorded_as_selected(source_document):
 
     assert result.execution_order == ("a",)
     assert result.actions["f"].attempts == (FallbackAttempt("a", ()),)
+    assert list(result.actions) == ["a", "f"]
     assert "b" not in result.actions
 
 
@@ -403,6 +405,7 @@ def test_shared_failed_dependency_runs_once_and_feeds_both_attempts(source_docum
         FallbackAttempt("a", ("missing",)),
         FallbackAttempt("b", ("missing",)),
     )
+    assert list(partial.actions) == ["p", "f"]
 
 
 def test_fallback_abort_preserves_earlier_attempts_and_failed_leaves(source_document):
@@ -424,6 +427,7 @@ def test_fallback_abort_preserves_earlier_attempts_and_failed_leaves(source_docu
     assert partial.actions["b"].status is ActionStatus.FAILED
     assert partial.actions["f"].attempts == (FallbackAttempt("a", ("missing",)),)
     assert partial.execution_order == ("a", "b")
+    assert list(partial.actions) == ["a", "b", "f"]
 
 
 def test_fallback_abort_by_parse_error_keeps_attempts_and_stops(source_document):
@@ -454,6 +458,7 @@ def test_fallback_abort_by_parse_error_keeps_attempts_and_stops(source_document)
     assert partial.actions["i"].status is ActionStatus.FAILED
     assert partial.actions["f"].attempts == (FallbackAttempt("a", ("missing",)),)
     assert "c" not in partial.execution_order
+    assert list(partial.actions) == ["a", "s", "i", "f"]
 
 
 def test_fallback_abort_by_programming_error_keeps_attempts_and_stops(source_document):
@@ -480,3 +485,4 @@ def test_fallback_abort_by_programming_error_keeps_attempts_and_stops(source_doc
     assert partial.actions["b"].status is ActionStatus.FAILED
     assert partial.actions["f"].attempts == (FallbackAttempt("a", ("missing",)),)
     assert "c" not in partial.execution_order
+    assert list(partial.actions) == ["a", "b", "f"]

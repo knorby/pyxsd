@@ -231,6 +231,47 @@ class _UnprintableError(Exception):
         raise RuntimeError("no text")
 
 
+class _LookupFailingValidator:
+    adapter_id = "test.lookup-failing"
+    config_digest = None
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def __getattr__(self, name: str):
+        if name == "validate":
+            raise self.error
+        raise AttributeError(name)
+
+
+class _FailOnSecondValidator:
+    adapter_id = "test.fail-on-second"
+    config_digest = None
+
+    def __init__(
+        self,
+        error: BaseException,
+        view: ValidatedXdmView,
+        native_report: object,
+    ) -> None:
+        self.error = error
+        self.view = view
+        self.native_report = native_report
+        self.calls = 0
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        self.calls += 1
+        if self.calls == 2:
+            raise self.error
+        return ValidationOutcome(
+            Validity.VALID,
+            ValidationReport(),
+            native_report=self.native_report,
+            validated_view=self.view,
+            occurrence=input.occurrence,
+        )
+
+
 def _issue(code: str, message: str) -> ValidationIssue:
     return ValidationIssue(code, message, location=ValidationLocation())
 
@@ -630,10 +671,18 @@ def test_failure_reason_without_a_message_names_the_type(source_document):
     assert caught.value.partial_result.actions["v"].reason == "TypeError"
 
 
-def test_executor_errors_outside_an_adapter_are_not_wrapped(source_document):
+def test_wrong_typed_adapter_result_is_an_operational_failure(source_document):
     plan = PlanBuilder().validate("v", source="input", using=_MalformedValidator()).build("v")
-    with pytest.raises(AttributeError):
+    with pytest.raises(PipelineExecutionError) as caught:
         execute_plan(plan, source_document)
+
+    assert caught.value.action_id == "v"
+    assert isinstance(caught.value.cause, TypeError)
+    assert caught.value.__cause__ is caught.value.cause
+    failed = caught.value.partial_result.actions["v"]
+    assert failed.status is ActionStatus.FAILED
+    assert failed.cause is caught.value.cause
+    assert "v" in caught.value.partial_result.execution_order
 
 
 def test_process_control_exceptions_are_not_caught(source_document):
@@ -1019,6 +1068,7 @@ def test_group_report_follows_execution_order_for_sibling_dependencies(source_do
     assert result.execution_order == ("b", "a")
     assert result.actions["g"].report.issues == (issue_b, issue_a)
     assert result.report.issues == (issue_b, issue_a)
+    assert list(result.actions) == ["b", "a", "g"]
     assert second.inputs[0][0].view is view_b
 
 
@@ -1063,7 +1113,10 @@ def test_policy_accessor_capability_error_is_not_fallback_matched(source_documen
     assert first.calls == second.calls == 0
     partial = caught.value.partial_result
     assert partial.actions["a"].status is ActionStatus.FAILED
+    assert partial.actions["f"].status is ActionStatus.FAILED
+    assert partial.actions["f"].cause is failure
     assert partial.actions["f"].attempts == ()
+    assert list(partial.actions) == ["a", "f"]
 
 
 def test_unprintable_cause_keeps_identity_and_names_the_class(source_document):
@@ -1144,3 +1197,74 @@ def test_long_linear_validation_chain_executes_iteratively(source_document):
     assert result.execution_order == expected
     assert tuple(result.actions) == expected
     assert all(result.actions[node_id].status is ActionStatus.EXECUTED for node_id in expected)
+
+
+def test_fan_out_failure_keeps_completed_slots(document_from_xml):
+    document = document_from_xml(b"<root><item>A</item><item>B</item><item>C</item></root>")
+    view = ValidatedXdmView("v", document.tree, document.provenance)
+    native = object()
+    failure = TypeError("second call failed")
+    validator = _FailOnSecondValidator(failure, view, native)
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/root/item"))
+    builder.validate("v", source="s", using=validator)
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("v"), document)
+
+    assert caught.value.action_id == "v"
+    assert caught.value.cause is failure
+    assert validator.calls == 2
+    partial = caught.value.partial_result
+    record = partial.actions["v"]
+    assert record.status is ActionStatus.FAILED
+    assert record.cause is failure
+    assert record.views == (view,)
+    assert record.native_reports == (native,)
+    assert len(record.occurrences) == 1
+    assert record.occurrences[0].ordinal == 0
+    assert partial.views["v"] == (view,)
+    assert partial.native_reports["v"] == (native,)
+    assert partial.execution_order == ("s", "v")
+    assert list(partial.actions) == ["s", "v"]
+
+
+def test_adapter_attribute_lookup_failure_is_wrapped(source_document):
+    failure = AttributeError("no validate")
+    plan = (
+        PlanBuilder()
+        .validate("v", source="input", using=_LookupFailingValidator(failure))
+        .build("v")
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(plan, source_document)
+
+    assert caught.value.action_id == "v"
+    assert caught.value.cause is failure
+    assert caught.value.__cause__ is failure
+    failed = caught.value.partial_result.actions["v"]
+    assert failed.status is ActionStatus.FAILED
+    assert failed.cause is failure
+    assert "v" not in caught.value.partial_result.execution_order
+
+
+def test_fallback_lookup_capability_error_is_not_matched(source_document):
+    failure = CapabilityUnavailable("missing", "lookup exploded", capabilities=("pdf",))
+    second = _CountingValidator()
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=_LookupFailingValidator(failure))
+    builder.validate("b", source="input", using=second)
+    builder.capability_fallback(
+        "f", alternatives=["a", "b"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    assert caught.value.action_id == "a"
+    assert caught.value.cause is failure
+    assert second.calls == 0
+    partial = caught.value.partial_result
+    assert partial.actions["a"].status is ActionStatus.FAILED
+    assert partial.actions["f"].status is ActionStatus.FAILED
+    assert partial.actions["f"].cause is failure
+    assert partial.actions["f"].attempts == ()
+    assert list(partial.actions) == ["a", "f"]

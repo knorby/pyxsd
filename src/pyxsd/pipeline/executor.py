@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
+    BindingView,
     ImportedOccurrence,
+    ImportOutcome,
     ValidationIssue,
+    ValidationOutcome,
     ValidationReport,
 )
-from pyxsd.pipeline.documents import OccurrenceSet, PipelineDocument, ValidatedXdmView
+from pyxsd.pipeline.documents import (
+    Occurrence,
+    OccurrenceSet,
+    PipelineDocument,
+    ValidatedXdmView,
+)
 from pyxsd.pipeline.errors import (
     CapabilityUnavailable,
     PipelineExecutionError,
@@ -42,7 +50,6 @@ from pyxsd.pipeline.results import (
 from pyxsd.pipeline.values import Validity, _nonempty_string
 
 if TYPE_CHECKING:
-    from pyxsd.pipeline.adapters import BindingView
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = ["execute_plan"]
@@ -107,15 +114,30 @@ def _failed(
     node_id: str,
     cause: BaseException,
     attempts: Iterable[FallbackAttempt] = (),
+    *,
+    native_reports: Iterable[object] = (),
+    views: Iterable[ValidatedXdmView | None] = (),
+    occurrences: OccurrenceSet | None = None,
+    bindings: Iterable[BindingView] = (),
 ) -> ActionResult:
+    binding_list = tuple(bindings)
     return ActionResult(
         node_id,
         ActionStatus.FAILED,
         Validity.NOT_EVALUATED,
+        native_reports=native_reports,
+        views=views,
+        binding=binding_list[0] if len(binding_list) == 1 else None,
+        bindings=binding_list,
+        occurrences=occurrences,
         reason=_failure_reason(cause),
         cause=cause,
         attempts=attempts,
     )
+
+
+def _failure_cause(error: Exception) -> Exception:
+    return error.cause if isinstance(error, (_AdapterFailure, _NodeFailure)) else error
 
 
 def _leaf_dependency(node: _LeafNode) -> str | None:
@@ -287,47 +309,45 @@ class _Run:
         return failure
 
     def _context(self, node_id: str) -> AdapterContext:
-        try:
-            return AdapterContext(
-                node_id,
-                resource_policy=self.resource_policy,
-                provenance=self.document.provenance,
-            )
-        except Exception as exc:
-            # A policy accessor or another non-adapter seam failed. This is an
-            # operational failure of this node and must never be fallback-matched.
-            raise self._node_failure(node_id, exc) from exc
+        return AdapterContext(
+            node_id,
+            resource_policy=self.resource_policy,
+            provenance=self.document.provenance,
+        )
 
-    def _call(
+    def _adapter_step(
         self,
         node_id: str,
         adapter: Any,
-        method: Callable[..., Any],
+        method_name: str,
+        expected_type: type,
         *args: object,
+        use_context: bool = True,
         **kwargs: object,
     ) -> Any:
+        # Context construction, attribute lookup, and the adapter ID lookup
+        # are non-invocation failures: FAILED and never fallback-eligible.
+        try:
+            context = self._context(node_id) if use_context else None
+            method = getattr(adapter, method_name)
+            adapter_id = _nonempty_string(adapter.adapter_id, "adapter_id")
+        except Exception as exc:
+            raise self._node_failure(node_id, exc) from exc
         if node_id not in self._called:
             self._called.add(node_id)
             self._execution_order.append(node_id)
-        adapter_id = _nonempty_string(adapter.adapter_id, "adapter_id")
         if adapter_id not in self._adapter_id_set:
             self._adapter_id_set.add(adapter_id)
             self._adapter_ids.append(adapter_id)
+        # Only the invocation itself is fallback-eligible.
         try:
-            return method(*args, **kwargs)
+            result = method(*args, context, **kwargs) if use_context else method(*args, **kwargs)
         except Exception as exc:
             raise self._adapter_failure(node_id, exc) from exc
-
-    def _progress(self, node: CapabilityFallbackNode, attempts: list[FallbackAttempt]) -> None:
-        self._record(
-            node.id,
-            ActionResult(
-                node.id,
-                ActionStatus.EXECUTED,
-                Validity.NOT_EVALUATED,
-                attempts=attempts,
-            ),
-        )
+        if type(result) is not expected_type:
+            error = TypeError(f"{method_name} must return an {expected_type.__name__}")
+            raise self._node_failure(node_id, error) from error
+        return result
 
     def _skip(self, child_id: str, group: GroupNode) -> None:
         self._actions.setdefault(
@@ -371,16 +391,19 @@ class _Run:
             attempts: list[FallbackAttempt] = []
             last: CapabilityUnavailable | None = None
             for alternative in node.alternatives:
-                self._progress(node, attempts)
                 try:
                     alternative_result = yield alternative
                 except _AdapterFailure as adapter_failure:
                     cause = adapter_failure.cause
-                    if not isinstance(cause, CapabilityUnavailable) or not _matches(cause, node):
-                        raise
-                    attempts.append(FallbackAttempt(alternative, cause.codes))
-                    last = cause
-                    continue
+                    if isinstance(cause, CapabilityUnavailable) and _matches(cause, node):
+                        attempts.append(FallbackAttempt(alternative, cause.codes))
+                        last = cause
+                        continue
+                    self._record(node.id, _failed(node.id, cause, attempts))
+                    raise
+                except Exception as error:
+                    self._record(node.id, _failed(node.id, _failure_cause(error), attempts))
+                    raise
                 assert alternative_result is not None
                 attempts.append(FallbackAttempt(alternative, ()))
                 final = ActionResult(
@@ -423,11 +446,13 @@ class _Run:
 
     def _select_result(self, node: SelectNode) -> ActionResult:
         document = self.document
-        occurrences = self._call(
+        occurrences = self._adapter_step(
             node.id,
             node.selector,
-            cast(Any, node.selector).evaluate,
+            "evaluate",
+            OccurrenceSet,
             document,
+            use_context=False,
             action_id=node.id,
         )
         self._documents[node.id] = document
@@ -444,25 +469,30 @@ class _Run:
         assert dependency_result is not None
         occurrences = dependency_result.occurrences
         assert occurrences is not None
-        context = self._context(node.id)
-        adapter = cast(Any, node.adapter)
-        imported = []
-        for occurrence in occurrences:
-            outcome = self._call(
-                node.id,
-                adapter,
-                adapter.import_occurrence,
-                occurrence,
-                context,
-            )
-            imported.append(
-                ImportedOccurrence.from_occurrence(
+        imported: list[ImportedOccurrence] = []
+        try:
+            for occurrence in occurrences:
+                outcome = self._adapter_step(
+                    node.id,
+                    node.adapter,
+                    "import_occurrence",
+                    ImportOutcome,
                     occurrence,
-                    outcome.document,
-                    action_id=node.id,
-                    native=outcome.native,
                 )
+                imported.append(
+                    ImportedOccurrence.from_occurrence(
+                        occurrence,
+                        outcome.document,
+                        action_id=node.id,
+                        native=outcome.native,
+                    )
+                )
+        except (_AdapterFailure, _NodeFailure) as failure:
+            self._record(
+                node.id,
+                _failed(node.id, failure.cause, occurrences=OccurrenceSet(imported)),
             )
+            raise
         return ActionResult(
             node.id,
             ActionStatus.EXECUTED,
@@ -508,18 +538,41 @@ class _Run:
         self, node: ValidateNode, dependency_result: ActionResult | None
     ) -> ActionResult:
         inputs = self._validation_inputs(node, dependency_result)
-        context = self._context(node.id)
-        adapter = cast(Any, node.adapter)
-        outcomes = [
-            self._call(
+        has_occurrences = any(input_.occurrence is not None for input_ in inputs)
+        outcomes: list[ValidationOutcome] = []
+        native_reports: list[object] = []
+        views: list[ValidatedXdmView | None] = []
+        occurrences: list[Occurrence] = []
+        try:
+            for input_ in inputs:
+                outcome = self._adapter_step(
+                    node.id,
+                    node.adapter,
+                    "validate",
+                    ValidationOutcome,
+                    input_,
+                )
+                outcomes.append(outcome)
+                native_reports.append(outcome.native_report)
+                views.append(outcome.validated_view)
+                if input_.occurrence is not None:
+                    occurrences.append(input_.occurrence)
+        except (_AdapterFailure, _NodeFailure) as failure:
+            partial_occurrences = OccurrenceSet(occurrences) if has_occurrences else None
+            self._validation_views[node.id] = tuple(views)
+            self._native_reports[node.id] = tuple(native_reports)
+            self._views[node.id] = tuple(views)
+            self._record(
                 node.id,
-                adapter,
-                adapter.validate,
-                input_,
-                context,
+                _failed(
+                    node.id,
+                    failure.cause,
+                    native_reports=native_reports,
+                    views=views,
+                    occurrences=partial_occurrences,
+                ),
             )
-            for input_ in inputs
-        ]
+            raise
         if not outcomes:
             validity = Validity.NOT_EVALUATED
         elif any(outcome.validity is Validity.INVALID for outcome in outcomes):
@@ -527,53 +580,53 @@ class _Run:
         else:
             validity = Validity.VALID
         reports = _merge_reports(outcome.report for outcome in outcomes)
-        native_reports: tuple[object, ...] = tuple(outcome.native_report for outcome in outcomes)
-        views: tuple[ValidatedXdmView | None, ...] = tuple(
-            outcome.validated_view for outcome in outcomes
-        )
-        self._validation_views[node.id] = views
-        self._native_reports[node.id] = native_reports
-        self._views[node.id] = views
+        report_slots: tuple[object, ...] = tuple(native_reports)
+        view_slots: tuple[ValidatedXdmView | None, ...] = tuple(views)
+        self._validation_views[node.id] = view_slots
+        self._native_reports[node.id] = report_slots
+        self._views[node.id] = view_slots
         return ActionResult(
             node.id,
             ActionStatus.EXECUTED,
             validity,
             report=reports,
-            native_reports=native_reports,
-            views=views,
+            native_reports=report_slots,
+            views=view_slots,
         )
 
     def _bind_result(self, node: BindNode, dependency_result: ActionResult | None) -> ActionResult:
         assert dependency_result is not None
         documents = self._validation_documents[node.source]
         views = self._validation_views[node.source]
-        context = self._context(node.id)
-        adapter = cast(Any, node.adapter)
         bindings: list[BindingView] = []
-        if views:
-            if any(view is not None for view in views):
-                for document, view in zip(documents, views, strict=True):
-                    if view is None:
-                        continue
+        try:
+            if views:
+                if any(view is not None for view in views):
+                    for document, view in zip(documents, views, strict=True):
+                        if view is None:
+                            continue
+                        bindings.append(
+                            self._adapter_step(
+                                node.id,
+                                node.adapter,
+                                "bind",
+                                BindingView,
+                                AdapterInput(document, view=view),
+                            )
+                        )
+                else:
                     bindings.append(
-                        self._call(
+                        self._adapter_step(
                             node.id,
-                            adapter,
-                            adapter.bind,
-                            AdapterInput(document, view=view),
-                            context,
+                            node.adapter,
+                            "bind",
+                            BindingView,
+                            AdapterInput(documents[0], view=None),
                         )
                     )
-            else:
-                bindings.append(
-                    self._call(
-                        node.id,
-                        adapter,
-                        adapter.bind,
-                        AdapterInput(documents[0], view=None),
-                        context,
-                    )
-                )
+        except (_AdapterFailure, _NodeFailure) as failure:
+            self._record(node.id, _failed(node.id, failure.cause, bindings=bindings))
+            raise
         return ActionResult(
             node.id,
             ActionStatus.EXECUTED,
