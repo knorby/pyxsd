@@ -6,6 +6,7 @@ __all__ = [
     "ActionSpec",
     "ActionValue",
     "AddAction",
+    "ArchiveEntry",
     "Catalog",
     "CatalogCompatibilityError",
     "CatalogConflict",
@@ -40,7 +41,12 @@ __all__ = [
     "ProviderRegistryError",
     "RemoveAction",
     "ReplaceAction",
+    "ResolvedArchive",
     "ResolvedProfile",
+    "ResolvedResource",
+    "ResourceCache",
+    "ResourceLimits",
+    "ResourceOrigin",
     "ResourceRecord",
     "ResourceUnavailable",
     "ResourceVerificationError",
@@ -48,10 +54,12 @@ __all__ = [
     "SettingsOverride",
     "TransformRecord",
     "UnsupportedCatalogEntry",
+    "VerifiedResourceStore",
     "validate_archive_entry",
 ]
 
 if TYPE_CHECKING:
+    from pyxsd.catalog.cache import ResourceCache, ResourceLimits
     from pyxsd.catalog.errors import (
         CatalogCompatibilityError,
         CatalogConflict,
@@ -91,6 +99,13 @@ if TYPE_CHECKING:
         validate_archive_entry,
     )
     from pyxsd.catalog.registry import Catalog
+    from pyxsd.catalog.resources import (
+        ArchiveEntry,
+        ResolvedArchive,
+        ResolvedResource,
+        ResourceOrigin,
+        VerifiedResourceStore,
+    )
     from pyxsd.catalog.settings import (
         CatalogLayer,
         CatalogSettings,
@@ -108,6 +123,20 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> Any:
+    if name in ("ResourceCache", "ResourceLimits"):
+        from pyxsd.catalog import cache
+
+        return getattr(cache, name)
+    if name in (
+        "ArchiveEntry",
+        "ResolvedArchive",
+        "ResolvedResource",
+        "ResourceOrigin",
+        "VerifiedResourceStore",
+    ):
+        from pyxsd.catalog import resources
+
+        return getattr(resources, name)
     if name in ("Manifest", "ManifestReader"):
         from pyxsd.catalog import manifest
 

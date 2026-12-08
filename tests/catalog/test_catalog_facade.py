@@ -4,11 +4,23 @@ import sys
 import pytest
 
 import pyxsd.catalog as catalog
-from pyxsd.catalog import errors, ids, manifest, overlays, records, registry, settings, sources
+from pyxsd.catalog import (
+    cache,
+    errors,
+    ids,
+    manifest,
+    overlays,
+    records,
+    registry,
+    resources,
+    settings,
+    sources,
+)
 from pyxsd.exceptions import PyXSDError
 from pyxsd.pipeline.errors import Remediation
 
 EXPORTS = {
+    cache: ("ResourceCache", "ResourceLimits"),
     errors: (
         "CatalogCompatibilityError",
         "CatalogConflict",
@@ -42,6 +54,13 @@ EXPORTS = {
         "validate_archive_entry",
     ),
     registry: ("Catalog",),
+    resources: (
+        "ArchiveEntry",
+        "ResolvedArchive",
+        "ResolvedResource",
+        "ResourceOrigin",
+        "VerifiedResourceStore",
+    ),
     settings: (
         "CatalogLayer",
         "CatalogSettings",
