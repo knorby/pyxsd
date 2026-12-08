@@ -242,8 +242,19 @@ def test_fallback_allowed_codes_attempts_in_order_and_selects_a_valid_alternativ
     fallback = result.actions["f"]
     assert fallback.status is ActionStatus.EXECUTED
     assert fallback.validity is Validity.VALID
-    assert fallback.attempts == (FallbackAttempt("a", ("missing",)),)
+    assert fallback.attempts == (
+        FallbackAttempt("a", ("missing",)),
+        FallbackAttempt("b", ()),
+    )
     assert "a" not in result.actions
+
+
+def test_fallback_first_alternative_is_recorded_as_selected(source_document):
+    result = execute_plan(_fallback_plan([Validity.VALID, Validity.INVALID]), source_document)
+
+    assert result.execution_order == ("a",)
+    assert result.actions["f"].attempts == (FallbackAttempt("a", ()),)
+    assert "b" not in result.actions
 
 
 def test_fallback_selects_an_invalid_alternative_and_carries_its_evidence(source_document):
@@ -271,6 +282,10 @@ def test_fallback_selects_an_invalid_alternative_and_carries_its_evidence(source
     assert fallback.report == report
     assert fallback.native_reports == (native,)
     assert fallback.views == (view,)
+    assert fallback.attempts == (
+        FallbackAttempt("a", ("missing",)),
+        FallbackAttempt("b", ()),
+    )
     assert result.report.issues == (issue,)
 
 

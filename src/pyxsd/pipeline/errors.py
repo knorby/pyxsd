@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
+# Resolve public annotations through the lazy package, without loading another
+# pipeline submodule here.
+import pyxsd.pipeline as _pipeline
 from pyxsd.exceptions import PyXSDError
-
-if TYPE_CHECKING:
-    from pyxsd.pipeline.results import PipelineResult
 
 __all__ = [
     "AdapterExecutionError",
@@ -146,16 +145,10 @@ class PipelineExecutionError(PyXSDError):
     field raises :exc:`TypeError`.
     """
 
-    if TYPE_CHECKING:
-        action_id: str
-        partial_result: PipelineResult
-        cause: BaseException
-        remediation: Remediation | None
-
     def __init__(
         self,
         action_id: str,
-        partial_result: PipelineResult,
+        partial_result: _pipeline.PipelineResult,
         cause: BaseException,
         remediation: Remediation | None = None,
     ) -> None:

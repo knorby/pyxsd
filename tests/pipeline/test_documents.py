@@ -5,6 +5,7 @@ import sys
 from collections import UserDict
 from dataclasses import FrozenInstanceError, dataclass
 from textwrap import dedent
+from types import NoneType
 from typing import get_type_hints
 
 import pytest
@@ -23,8 +24,11 @@ from pyxsd.pipeline import (
     Occurrence,
     OccurrenceSet,
     PipelineDocument,
+    PipelineExecutionError,
+    PipelineResult,
     RelaxNgBinding,
     RelaxNgValidator,
+    Remediation,
     ResourceBag,
     SchematronValidator,
     SectionProvenance,
@@ -87,6 +91,13 @@ def test_existing_native_adapter_method_hints_stay_resolvable():
         "occurrence": Occurrence,
         "context": AdapterContext,
         "return": ImportOutcome,
+    }
+    assert get_type_hints(PipelineExecutionError.__init__) == {
+        "action_id": str,
+        "partial_result": PipelineResult,
+        "cause": BaseException,
+        "remediation": Remediation | None,
+        "return": NoneType,
     }
 
 

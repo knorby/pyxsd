@@ -452,6 +452,7 @@ class _Run:
                 attempts.append(FallbackAttempt(alternative, error.codes))
                 last = error
                 continue
+            attempts.append(FallbackAttempt(alternative, ()))
             return ActionResult(
                 node.id,
                 ActionStatus.EXECUTED,
@@ -481,9 +482,12 @@ def execute_plan(
 
     Nodes execute sequentially, dependencies first, with each successful node
     result computed once and reused. Groups evaluate their owned children in
-    authored order and combine validity by mode. Capability fallback catches
-    only a :class:`~pyxsd.pipeline.errors.CapabilityUnavailable` whose codes
-    and capabilities both intersect the node's declarations.
+    authored order and combine validity by mode. A child skipped by a
+    ``first_valid`` group is never executed later in the same run: plan
+    definition gives every group child one owner and forbids references into a
+    group from outside. Capability fallback catches only a
+    :class:`~pyxsd.pipeline.errors.CapabilityUnavailable` whose codes and
+    capabilities both intersect the node's declarations.
 
     An adapter exception is an operational failure: the raised
     :class:`~pyxsd.pipeline.errors.PipelineExecutionError` carries the action

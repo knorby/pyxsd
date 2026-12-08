@@ -107,10 +107,13 @@ def _resource_hashes(value: object) -> tuple[tuple[str, str], ...]:
 
 @dataclass(frozen=True, slots=True)
 class FallbackAttempt:
-    """One capability fallback alternative that raised a matching error.
+    """One capability fallback alternative invoked during a run.
 
     ``alternative_id`` names the tried alternative and ``codes`` is the
-    exception's stable code tuple, retained in the order it supplied.
+    stable code tuple of a matching capability exception. The selected
+    alternative, the first that returned a result, records an empty tuple so
+    the attempt sequence marks the alternative that produced the node's
+    result.
     """
 
     alternative_id: str
@@ -223,7 +226,8 @@ class PipelineResult:
 
     Mappings are read-only snapshots. ``actions`` iterates in evaluation
     order. ``native_reports`` and ``views`` are keyed by every executed
-    validation action. ``bindings`` holds one binding per bind action that
+    validation action; a validation executed with zero occurrences is keyed
+    with an empty tuple. ``bindings`` holds one binding per bind action that
     produced exactly one. ``outputs`` is keyed by sink node and is empty until
     sinks execute; the entry type narrows when output artifacts are defined.
     """
