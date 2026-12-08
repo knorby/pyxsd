@@ -983,6 +983,12 @@ class ProviderRecord(_Record):
     ``kind`` is the provider-kind token, such as ``python``; the catalog
     kind is :attr:`CatalogKind.PROVIDER` on the record ID. Requirements
     and remediation describe capabilities without installing anything.
+
+    ``settings`` defaults to an empty table. It accepts native TOML values
+    and owns a recursive copy with arrays stored as tuples and tables as
+    read-only mappings. A TOML value that is not a table raises
+    :exc:`CatalogDefinitionError`; non-native values raise :exc:`TypeError`.
+    Both errors identify ``settings``.
     """
 
     _catalog_kind: ClassVar[CatalogKind] = CatalogKind.PROVIDER
@@ -991,8 +997,8 @@ class ProviderRecord(_Record):
     entry_point: str
     capabilities: tuple[str, ...]
     requirements: tuple[Mapping[str, NativeScalar], ...] = ()
-    remediation: Remediation | None = None
     settings: Mapping[str, NativeValue] = field(default_factory=dict)
+    remediation: Remediation | None = None
 
     if TYPE_CHECKING:
 
@@ -1007,8 +1013,8 @@ class ProviderRecord(_Record):
             entry_point: str,
             capabilities: Sequence[str],
             requirements: Sequence[Mapping[str, NativeScalar]] = (),
-            remediation: Remediation | None = None,
             settings: Mapping[str, NativeInput] = _EMPTY_INPUT,
+            remediation: Remediation | None = None,
             description: str = "",
             provenance: ManifestProvenance | None = None,
             extension_data: Mapping[str, Mapping[str, NativeInput]] = _EMPTY_INPUT,

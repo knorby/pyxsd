@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, fields, replace
 from datetime import UTC, date, datetime, time
 from types import MappingProxyType
 from urllib.parse import SplitResult
@@ -291,6 +291,66 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
     assert record.requirements[1]["version"] == ">=2"
     with pytest.raises(TypeError, match="item assignment"):
         record.requirements[0]["kind"] = "executable"
+
+
+def test_provider_settings_field_order():
+    field_names = [item.name for item in fields(ProviderRecord)]
+    settings_index = field_names.index("settings")
+    assert field_names[settings_index - 1 : settings_index + 2] == [
+        "requirements",
+        "settings",
+        "remediation",
+    ]
+
+
+def test_provider_settings_default_is_an_owned_empty_mapping():
+    provider_args = {
+        "kind": "python",
+        "distribution": "example",
+        "entry_point": "example:provide",
+        "capabilities": ["render"],
+    }
+    first = ProviderRecord(*IDENTITY, **provider_args)
+    second = ProviderRecord(*IDENTITY, **provider_args)
+
+    assert isinstance(first.settings, MappingProxyType)
+    assert first.settings == second.settings == {}
+    assert first.settings is not second.settings
+    with pytest.raises(TypeError, match="item assignment"):
+        first.settings["engine"] = "example"
+
+
+def test_provider_settings_owns_and_freezes_nested_tables_and_arrays(baselines):
+    flags = ["one", "two"]
+    stage = {"flags": flags}
+    source = {"stages": [stage]}
+    record = replace(baselines["provider"], settings=source)
+
+    flags.append("three")
+    stage["enabled"] = False
+    source["stages"].clear()
+
+    assert isinstance(record.settings, MappingProxyType)
+    assert isinstance(record.settings["stages"][0], MappingProxyType)
+    assert record.settings == {"stages": ({"flags": ("one", "two")},)}
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        (["not a table"], CatalogDefinitionError),
+        ({"stages": [b"non-native"]}, TypeError),
+    ],
+)
+def test_provider_checks_settings_type_before_requirement_combinations(baselines, settings, error):
+    provider = baselines["provider"]
+    requirements = [{"kind": "python", "distribution": "example", "version": "<2"}]
+    with pytest.raises(CatalogDefinitionError, match=r"version.*incompatible_with"):
+        replace(provider, requirements=requirements)
+    with pytest.raises(error, match=r"\bsettings\b"):
+        replace(provider, settings=settings)
+    with pytest.raises(error, match=r"\bsettings\b"):
+        replace(provider, requirements=requirements, settings=settings)
 
 
 @pytest.mark.parametrize(
