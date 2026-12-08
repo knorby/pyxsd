@@ -534,3 +534,73 @@ def test_selector_configuration_reaches_plan_identity() -> None:
     assert plan.identity != other.identity
     rebuilt = PlanBuilder().select("s", source="input", selector=first).build("s")
     assert plan.identity == rebuilt.identity
+
+
+class _Spelling(str):
+    def __str__(self) -> str:
+        return "wrong"
+
+
+class _Count(int):
+    pass
+
+
+def test_selection_error_stores_plain_validated_fields() -> None:
+    error = SelectionError(
+        "selection failed",
+        reason=_Spelling("cardinality"),
+        expression=_Spelling("//item"),
+        action_id=_Spelling("pick"),
+        expected=_Spelling("one"),
+        actual=2,
+    )
+    assert type(error.reason) is str and error.reason == "cardinality"
+    assert type(error.expression) is str and error.expression == "//item"
+    assert type(error.action_id) is str and error.action_id == "pick"
+    assert type(error.expected) is str and error.expected == "one"
+    assert type(error.actual) is int and error.actual == 2
+    assert str(error) == "selection failed"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"reason": "unknown", "expression": "//item"}, ValueError),
+        ({"reason": None, "expression": "//item"}, ValueError),
+        ({"reason": "compile", "expression": None}, TypeError),
+        ({"reason": "compile", "expression": ""}, TypeError),
+        ({"reason": "compile", "expression": "//item", "action_id": 1}, TypeError),
+        ({"reason": "compile", "expression": "//item", "action_id": ""}, TypeError),
+        ({"reason": "compile", "expression": "//item", "expected": 1}, TypeError),
+        ({"reason": "compile", "expression": "//item", "expected": ""}, TypeError),
+        ({"reason": "cardinality", "expression": "//item", "actual": "2"}, TypeError),
+        ({"reason": "cardinality", "expression": "//item", "actual": True}, TypeError),
+        ({"reason": "cardinality", "expression": "//item", "actual": _Count(2)}, TypeError),
+        ({"reason": "cardinality", "expression": "//item", "actual": -1}, ValueError),
+    ],
+)
+def test_selection_error_rejects_invalid_fields(kwargs, error) -> None:
+    with pytest.raises(error):
+        SelectionError("selection failed", **kwargs)
+
+
+def test_selection_error_reports_reason_before_expression() -> None:
+    with pytest.raises(ValueError, match="reason"):
+        SelectionError("selection failed", reason="unknown", expression=None)
+    with pytest.raises(TypeError, match="expression"):
+        SelectionError("selection failed", reason="compile", expression="", action_id=1)
+
+
+class _LyingPipelineDocument(PipelineDocument):
+    @property
+    def xdm(self):
+        raise AssertionError("a derived snapshot was read")
+
+
+def test_evaluate_requires_an_exact_pipeline_document(xml_document, memory_provenance) -> None:
+    selector = XPathSelector.compile("//item", cardinality="one")
+    document = _LyingPipelineDocument(
+        (xml_document,), FormatRef("application/xml"), provenance=memory_provenance()
+    )
+    with pytest.raises(TypeError, match="document"):
+        selector.evaluate(document, action_id="pick")

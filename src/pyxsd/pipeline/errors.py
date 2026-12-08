@@ -146,15 +146,21 @@ class ResourceUriError(PyXSDError):
     """A logical resource URI is invalid, duplicated, or collides with another URI."""
 
 
+_SELECTION_REASONS = ("compile", "namespace", "empty", "cardinality")
+
+
 class SelectionError(PyXSDError):
     """An XPath selector failed to compile or violated a selection contract.
 
-    ``reason`` is one of ``"compile"``, ``"namespace"``, ``"empty"``, or
-    ``"cardinality"``. ``expression`` is the selector's source text.
-    ``action_id`` names the evaluation-time action (``None`` at compile time).
-    ``expected`` is the cardinality literal and ``actual`` the selected item
-    count when the cardinality rule failed. A compile-time failure keeps the
-    engine's exception as ``__cause__``.
+    ``reason`` must be one of ``"compile"``, ``"namespace"``, ``"empty"``, or
+    ``"cardinality"``; another value raises :exc:`ValueError`. ``expression``
+    is the selector's non-empty source text. ``action_id`` names the
+    evaluation-time action (``None`` at compile time). ``expected`` is the
+    cardinality literal and ``actual`` the selected item count when the
+    cardinality rule failed; both optional fields are ``None`` or a
+    non-empty string, and ``actual`` is ``None`` or an exact non-negative
+    integer. Stored strings are plain :class:`str` values. A compile-time
+    failure keeps the engine's exception as ``__cause__``.
     """
 
     def __init__(
@@ -168,8 +174,19 @@ class SelectionError(PyXSDError):
         actual: int | None = None,
     ) -> None:
         super().__init__(message)
-        self.reason = reason
-        self.expression = expression
-        self.action_id = action_id
-        self.expected = expected
-        self.actual = actual
+        checked_reason = str.__str__(reason) if isinstance(reason, str) else None
+        if checked_reason not in _SELECTION_REASONS:
+            choices = ", ".join(repr(choice) for choice in _SELECTION_REASONS)
+            raise ValueError(f"reason must be one of {choices}; got {reason!r}")
+        self.reason = checked_reason
+        self.expression = _required_text(expression, "expression")
+        self.action_id = _optional_text(action_id, "action_id")
+        self.expected = _optional_text(expected, "expected")
+        if actual is None:
+            self.actual = None
+        elif type(actual) is not int:
+            raise TypeError("actual must be a non-negative integer or None")
+        elif actual < 0:
+            raise ValueError("actual must be a non-negative integer or None")
+        else:
+            self.actual = int.__int__(actual)

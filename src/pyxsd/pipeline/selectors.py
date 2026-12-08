@@ -198,13 +198,13 @@ class XPathSelector:
         size. Results are concatenated in snapshot order and then checked
         against ``on_empty`` and ``cardinality``.
 
-        :raises TypeError: If *document* is not a
+        :raises TypeError: If *document* is not an exact
             :class:`~pyxsd.pipeline.documents.PipelineDocument` or *action_id*
             is not a non-empty string.
         :raises SelectionError: If no item was selected under
             ``on_empty="error"`` or the cardinality rule was violated.
         """
-        if not isinstance(document, PipelineDocument):
+        if type(document) is not PipelineDocument:
             raise TypeError("document must be a PipelineDocument")
         if not isinstance(action_id, str):
             raise TypeError("action_id must be a non-empty string")

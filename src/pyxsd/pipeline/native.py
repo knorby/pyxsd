@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
@@ -61,7 +62,15 @@ def _input_tree(input: _pipeline.AdapterInput, adapter_id: str) -> XdmNode:
 
     try:
         tree = input.document.tree
-        if not isinstance(tree, XdmDocument) and tree.kind is not NodeKind.ELEMENT:
+        if isinstance(tree, XdmDocument):
+            elements = tuple(child for child in tree.children if child.kind is NodeKind.ELEMENT)
+            if len(elements) != 1:
+                raise AdapterExecutionError(
+                    f"input requires exactly one element child; found {len(elements)}",
+                    adapter_id=adapter_id,
+                    reason="shape",
+                )
+        elif tree.kind is not NodeKind.ELEMENT:
             raise TypeError("input requires an XDM document or element node")
     except TypeError as exc:
         raise AdapterExecutionError(str(exc), adapter_id=adapter_id, reason="shape") from exc
@@ -86,14 +95,7 @@ def _convert_tree(
     tree = _input_tree(input, adapter_id)
     root = tree
     if isinstance(tree, XdmDocument):
-        elements = tuple(child for child in tree.children if child.kind is NodeKind.ELEMENT)
-        if len(elements) != 1:
-            raise AdapterExecutionError(
-                f"input requires exactly one element child; found {len(elements)}",
-                adapter_id=adapter_id,
-                reason="shape",
-            )
-        (root,) = elements
+        (root,) = tuple(child for child in tree.children if child.kind is NodeKind.ELEMENT)
     try:
         return element_from_xdm(root, schema.namespace_context)
     except Exception as exc:
@@ -150,6 +152,8 @@ def _validate_grammar(
     from pyxsd.pipeline.documents import ValidatedXdmView
 
     _check_call(input, context)
+    _input_tree(input, adapter_id)
+    schema.require_valid()
     element = _convert_tree(input, schema, adapter_id)
     document = schema._bind_result_tree(element, capture=True)
     xdm = document.to_xdm()
@@ -173,10 +177,14 @@ def _validate_grammar(
 class XsdValidator:
     """Validate a whole XDM tree using a compiled :class:`~pyxsd.schema.Schema`.
 
-    The schema is reused directly. The captured tree is independent of the
-    input and the outcome retains the native document, report, and root
-    binding. An input occurrence is retained as evidence without narrowing
-    validation.
+    The input must be a document with exactly one element child or a single
+    element node; another XDM shape raises
+    :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with ``reason="shape"``
+    before the engine runs. A schema that failed compilation raises its
+    :class:`~pyxsd.exceptions.ValidationError` unchanged. The schema is reused
+    directly. The captured tree is independent of the input and the outcome
+    retains the native document, report, and root binding. An input occurrence
+    is retained as evidence without narrowing validation.
     """
 
     schema: Schema
@@ -203,10 +211,14 @@ class XsdValidator:
 class RelaxNgValidator:
     """Validate a whole XDM tree using a compiled RELAX NG schema.
 
-    The schema is reused directly. The captured tree is independent of the
-    input and the outcome retains the native document, report, and root
-    binding. An input occurrence is retained as evidence without narrowing
-    validation.
+    The input must be a document with exactly one element child or a single
+    element node; another XDM shape raises
+    :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with ``reason="shape"``
+    before the engine runs. A schema that failed compilation raises its
+    :class:`~pyxsd.exceptions.ValidationError` unchanged. The schema is reused
+    directly. The captured tree is independent of the input and the outcome
+    retains the native document, report, and root binding. An input occurrence
+    is retained as evidence without narrowing validation.
     """
 
     schema: RelaxNGSchema
@@ -259,8 +271,13 @@ class SchematronValidator:
 
     Keyword options are forwarded to the engine's validation call. Their
     values must be ``None``, booleans, numbers, strings, or tuples of those
-    scalars. The outcome retains the native report with its SVRL and JSON
-    methods. It has no separately annotated view or native binding.
+    scalars; ``resource_policy`` is not an option and is supplied by the call
+    context. The input must be a document with exactly one element child or a
+    single element node; another XDM shape raises
+    :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with
+    ``reason="shape"`` before the engine runs. The outcome retains the native
+    report with its SVRL and JSON methods. It has no separately annotated view
+    or native binding.
     """
 
     schema: SchematronSchema
@@ -273,6 +290,11 @@ class SchematronValidator:
 
         if not isinstance(schema, SchematronSchema):
             raise TypeError("schema must be a compiled SchematronSchema")
+        if any(str.__str__(key) == "resource_policy" for key in options):
+            raise TypeError(
+                "Schematron option 'resource_policy' is not accepted; "
+                "supply a resource policy through AdapterContext"
+            )
         pairs = tuple(
             sorted((str.__str__(key), _option(key, value)) for key, value in options.items())
         )
@@ -305,7 +327,7 @@ class SchematronValidator:
         _check_call(input, context)
         tree = _input_tree(input, self.adapter_id)
         options: dict[str, Any] = dict(self._options)
-        report = self.schema.validate(tree, **options)
+        report = self.schema.validate(tree, resource_policy=context.resource_policy, **options)
         issues = []
         for outcome in report.outcomes:
             node = outcome.primary_subject
@@ -338,6 +360,19 @@ def _bind_view(
     schema_type: type[_GrammarSchema],
     adapter_id: str,
 ) -> _pipeline.BindingView:
+    """Bind the input tree through the schema retained by its validated view.
+
+    The view must have been produced from the input document itself: its
+    ``source`` must be ``input.document.provenance`` by identity. A missing,
+    mismatched, or foreign view raises
+    :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with ``reason="view"``.
+    The input shape is checked next, then ``schema.require_valid()`` runs
+    outside any wrapping ``try``. A :class:`~pyxsd.exceptions.ValidationError`
+    raised by the bind seam becomes ``AdapterExecutionError`` with
+    ``reason="conversion"`` chained from it; every other engine exception,
+    including the RELAX NG parse guard and the ``require_valid()`` failure,
+    propagates unchanged.
+    """
     from pyxsd.pipeline.adapters import BindingView
 
     _check_call(input, context)
@@ -348,6 +383,13 @@ def _bind_view(
             adapter_id=adapter_id,
             reason="view",
         )
+    if view.source is not input.document.provenance:
+        raise AdapterExecutionError(
+            "the validated view was produced from another document",
+            adapter_id=adapter_id,
+            reason="view",
+        )
+    _input_tree(input, adapter_id)
     schema = view.schema_pool
     schema.require_valid()
     element = _convert_tree(input, schema, adapter_id)
@@ -378,9 +420,12 @@ class XsdBinding:
     ) -> _pipeline.BindingView:
         """Bind the source tree with the prior view's schema, without XDM capture.
 
-        A partial root that the engine returns remains inspectable on an
-        invalid result. An incompatible view or source shape raises
-        :exc:`AdapterExecutionError`.
+        The input must be a document with exactly one element child or a single
+        element node, and the view must have been produced from that document.
+        An incompatible view, a foreign view, or another XDM shape raises
+        :exc:`AdapterExecutionError` with ``reason="view"`` or
+        ``reason="shape"``. A partial root that the engine returns remains
+        inspectable on an invalid result.
         """
         from pyxsd.schema import Schema
 
@@ -399,9 +444,12 @@ class RelaxNgBinding:
     ) -> _pipeline.BindingView:
         """Bind the source tree with the prior view's schema, without XDM capture.
 
-        A partial root that the engine returns remains inspectable on an
-        invalid result. An incompatible view or source shape raises
-        :exc:`AdapterExecutionError`. The native parse guard still applies.
+        The input must be a document with exactly one element child or a single
+        element node, and the view must have been produced from that document.
+        An incompatible view, a foreign view, or another XDM shape raises
+        :exc:`AdapterExecutionError` with ``reason="view"`` or
+        ``reason="shape"``. A partial root that the engine returns remains
+        inspectable on an invalid result. The native parse guard still applies.
         """
         from pyxsd.relaxng import RelaxNGSchema
 
@@ -434,8 +482,6 @@ def _json_configuration(value: _JsonValue) -> str:
         return "[" + ",".join(_json_configuration(member) for member in value) + "]"
     if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
         number = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
-        if not number.is_finite():
-            raise TypeError("schema must contain only finite JSON numbers")
         sign, digits, exponent = number.as_tuple()
         coefficient = "".join(map(str, digits))
         significant = coefficient.rstrip("0")
@@ -562,9 +608,16 @@ class JsonTextImporter:
 
 
 def _snapshot_schema(value: object) -> _JsonValue:
-    """Copy the schema for later evaluation, preserving object member order."""
+    """Copy the schema as exact JSON values for hashing and evaluation.
+
+    Mappings become dictionaries with plain string keys and sequences become
+    lists, preserving object member order. Booleans, integers, finite floats,
+    decimals, strings, and ``None`` are stored as their exact base types, so a
+    subclass cannot change either the configuration digest or the value the
+    engine executes.
+    """
     if isinstance(value, Mapping):
-        members = {}
+        members: dict[str, _JsonValue] = {}
         for key, child in value.items():
             if not isinstance(key, str):
                 raise TypeError("schema object keys must be strings")
@@ -574,8 +627,20 @@ def _snapshot_schema(value: object) -> _JsonValue:
         return [_snapshot_schema(child) for child in value]
     if isinstance(value, str):
         return str.__str__(value)
-    if value is None or isinstance(value, (bool, int, float, Decimal)):
+    if value is None or type(value) is bool:
         return value
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        number = float.__float__(value)
+        if not math.isfinite(number):
+            raise TypeError("schema must contain only finite JSON numbers")
+        return number
+    if isinstance(value, Decimal):
+        decimal_number = Decimal(value)
+        if not decimal_number.is_finite():
+            raise TypeError("schema must contain only finite JSON numbers")
+        return decimal_number
     raise TypeError("schema must contain only JSON values")
 
 

@@ -13,19 +13,26 @@ from pyxsd.locations import PathStep
 from pyxsd.pipeline import (
     AdapterContext,
     AdapterInput,
+    BindingView,
     DocumentProvenance,
     FormatRef,
     ImportedOccurrence,
     ImportOutcome,
+    JsonSchemaValidator,
+    JsonTextImporter,
     Occurrence,
     OccurrenceSet,
     PipelineDocument,
+    RelaxNgBinding,
+    RelaxNgValidator,
     ResourceBag,
     SchematronValidator,
     SectionProvenance,
     SourceRef,
     ValidatedXdmView,
     ValidationOutcome,
+    XsdBinding,
+    XsdValidator,
 )
 from pyxsd.xdm import XdmArray, XdmItem, XdmSequence, as_xdm
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
@@ -63,10 +70,23 @@ def test_public_xdm_type_hints_resolve_to_runtime_classes():
 
 
 def test_existing_native_adapter_method_hints_stay_resolvable():
-    assert get_type_hints(SchematronValidator.validate) == {
+    validate_hints = {
         "input": AdapterInput,
         "context": AdapterContext,
         "return": ValidationOutcome,
+    }
+    for adapter_type in (XsdValidator, RelaxNgValidator, SchematronValidator, JsonSchemaValidator):
+        assert get_type_hints(adapter_type.validate) == validate_hints
+    for binder_type in (XsdBinding, RelaxNgBinding):
+        assert get_type_hints(binder_type.bind) == {
+            "input": AdapterInput,
+            "context": AdapterContext,
+            "return": BindingView,
+        }
+    assert get_type_hints(JsonTextImporter.import_occurrence) == {
+        "occurrence": Occurrence,
+        "context": AdapterContext,
+        "return": ImportOutcome,
     }
 
 

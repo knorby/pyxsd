@@ -2,12 +2,13 @@ import json
 import re
 import sys
 from dataclasses import FrozenInstanceError, replace
+from io import BytesIO
 from xml.etree import ElementTree as ET
 
 import pytest
 
 from pyxsd.document import Document
-from pyxsd.exceptions import PyXSDError
+from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.pipeline import (
     AdapterContext,
@@ -29,10 +30,12 @@ from pyxsd.pipeline import (
     Validity,
     XsdValidator,
 )
-from pyxsd.relaxng import RelaxNGDocument
+from pyxsd.relaxng import RelaxNGDocument, RelaxNGSchema
 from pyxsd.relaxng.schema import _parse_guard
-from pyxsd.resource_policy import ResourcePolicy
+from pyxsd.resource_policy import ResourceData, ResourcePolicy, ResourcePolicyError
+from pyxsd.schema import Schema
 from pyxsd.schematron import model as schematron_model
+from pyxsd.schematron.errors import SchematronEvaluationError
 from pyxsd.xdm import as_xdm
 from pyxsd.xdm import document as xdm_document
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
@@ -44,6 +47,7 @@ _VALIDATORS = [
     (SchematronValidator, "schematron", "pyxsd.schematron", "schematron-invalid"),
 ]
 _GRAMMARS = [(XsdValidator, "xsd"), (RelaxNgValidator, "relaxng")]
+_TREE_ADAPTERS = [*_GRAMMARS, (SchematronValidator, "schematron")]
 _INVOICE = (PathStep("invoice", 1),)
 _SECOND_AMOUNT = (*_INVOICE, PathStep("amount", 2))
 
@@ -429,6 +433,80 @@ def test_schematron_omits_source_node_id_for_a_subordinate_finding(tmp_path, sou
     assert other_tree.native.document_uri == subordinate.resolve().as_uri()
 
 
+class _MemoryPolicy:
+    """Admit subordinate reads from memory, or deny every read."""
+
+    def __init__(self, content: bytes | None) -> None:
+        self.content = content
+        self.reads: list[tuple[str, str | None, str]] = []
+        self.parsed: list[ResourceData] = []
+        self.failure: ResourcePolicyError | None = None
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        self.reads.append((source, base, purpose))
+        if self.content is None:
+            self.failure = ResourcePolicyError(f"denied {source}")
+            raise self.failure
+        return ResourceData(source, self.content)
+
+    def parse(self, data: ResourceData, context: object) -> ET.Element:
+        self.parsed.append(data)
+        return ET.fromstring(data.content)
+
+
+def _subordinate_schema():
+    from pyxsd.schematron import SchematronSchema
+
+    return SchematronSchema.compile(
+        b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <pattern documents="'subordinate.xml'">
+            <rule context="amount"><assert test="false()"><value-of select="."/></assert></rule>
+          </pattern>
+        </schema>"""
+    )
+
+
+def _subordinate_input(tmp_path, source_document):
+    primary = tmp_path / "primary.xml"
+    subordinate = tmp_path / "subordinate.xml"
+    primary.write_text("<invoice><amount>primary</amount></invoice>", encoding="utf-8")
+    subordinate.write_text("<invoice><amount>from-disk</amount></invoice>", encoding="utf-8")
+    tree = XdmDocument.parse(primary)
+    return source_document.replace_xdm((tree,), action_id="load")
+
+
+def test_schematron_consults_the_context_policy_for_a_rule_time_read(tmp_path, source_document):
+    document = _subordinate_input(tmp_path, source_document)
+    policy = _MemoryPolicy(None)
+
+    with pytest.raises(SchematronEvaluationError, match="denied") as caught:
+        SchematronValidator(_subordinate_schema()).validate(
+            AdapterInput(document),
+            AdapterContext("rules", resource_policy=policy),
+        )
+
+    assert policy.reads
+    assert "subordinate.xml" in policy.reads[0][0]
+    assert policy.failure is not None
+    assert caught.value.__cause__ is policy.failure
+    assert not isinstance(caught.value, AdapterExecutionError)
+
+
+def test_schematron_uses_bytes_supplied_by_an_admitting_policy(tmp_path, source_document):
+    document = _subordinate_input(tmp_path, source_document)
+    content = b"<invoice><amount>from-memory</amount></invoice>"
+    policy = _MemoryPolicy(content)
+
+    result = SchematronValidator(_subordinate_schema()).validate(
+        AdapterInput(document),
+        AdapterContext("rules", resource_policy=policy),
+    )
+
+    assert policy.reads
+    assert [issue.message for issue in result.report] == ["primary", "from-memory"]
+    assert result.validity is Validity.INVALID
+
+
 @pytest.mark.parametrize(("adapter_type", "schema_name", "adapter_id", "code"), _VALIDATORS)
 def test_occurrence_is_retained_but_does_not_narrow_validation(
     request, adapter_type, schema_name, adapter_id, code, invalid_document
@@ -499,9 +577,9 @@ def test_wrong_xdm_shape_is_an_operational_failure(
     assert isinstance(caught.value.__cause__, TypeError)
 
 
-@pytest.mark.parametrize(("adapter_type", "schema_name"), _GRAMMARS)
+@pytest.mark.parametrize(("adapter_type", "schema_name"), _TREE_ADAPTERS)
 @pytest.mark.parametrize("element_count", [0, 2])
-def test_grammar_validator_rejects_constructed_document_with_wrong_element_count(
+def test_validator_rejects_constructed_document_with_wrong_element_count(
     request, adapter_type, schema_name, element_count, source_document
 ):
     builder = ResultBuilder(_NodeFactory())
@@ -556,6 +634,100 @@ def test_validator_propagates_a_schema_failure_unchanged(
     with pytest.raises(PyXSDError) as caught:
         adapter_type(schema).validate(AdapterInput(source_document), AdapterContext("validate"))
     assert caught.value is cause
+
+
+@pytest.mark.parametrize(
+    ("adapter_type", "schema_type", "grammar", "code"),
+    [
+        pytest.param(
+            XsdValidator,
+            Schema,
+            b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="invoice" type="xs:string"/>
+              <xs:element name="invoice" type="xs:string"/>
+            </xs:schema>""",
+            "declaration-duplicate",
+            id="xsd",
+        ),
+        pytest.param(
+            RelaxNgValidator,
+            RelaxNGSchema,
+            b"""<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+              <start><ref name="missing"/></start>
+            </grammar>""",
+            "relaxng-undefined-reference",
+            id="relaxng",
+        ),
+    ],
+)
+def test_validator_raises_an_invalid_schema_before_instance_work(
+    adapter_type, schema_type, grammar, code, source_document, monkeypatch
+):
+    schema = schema_type.compile(BytesIO(grammar))
+    require_valid = schema_type.require_valid
+    native_errors = []
+    conversions = []
+
+    def record_native_failure(self):
+        try:
+            require_valid(self)
+        except ValidationError as error:
+            native_errors.append(error)
+            raise
+
+    def record_conversion(*args, **kwargs):
+        conversions.append(args)
+        pytest.fail("converted an instance before checking schema validity")
+
+    monkeypatch.setattr(schema_type, "require_valid", record_native_failure)
+    monkeypatch.setattr(xdm_document, "element_from_xdm", record_conversion)
+    with pytest.raises(ValidationError, match="the schema is not valid") as caught:
+        adapter_type(schema).validate(AdapterInput(source_document), AdapterContext("validate"))
+
+    [native_error] = native_errors
+    assert caught.value is native_error
+    assert caught.value.report is schema.report
+    assert [issue.code for issue in caught.value.report] == [code]
+    assert conversions == []
+
+
+@pytest.mark.parametrize(
+    ("adapter_type", "schema_type", "grammar"),
+    [
+        pytest.param(
+            XsdValidator,
+            Schema,
+            b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="invoice" type="xs:string"/>
+              <xs:element name="invoice" type="xs:string"/>
+            </xs:schema>""",
+            id="xsd",
+        ),
+        pytest.param(
+            RelaxNgValidator,
+            RelaxNGSchema,
+            b"""<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+              <start><ref name="missing"/></start>
+            </grammar>""",
+            id="relaxng",
+        ),
+    ],
+)
+def test_shape_is_rejected_before_schema_validity(
+    adapter_type, schema_type, grammar, source_document, monkeypatch
+):
+    schema = schema_type.compile(BytesIO(grammar))
+
+    def unexpected(self):
+        pytest.fail("checked schema validity before the instance shape")
+
+    monkeypatch.setattr(schema_type, "require_valid", unexpected)
+    tree = ResultBuilder(_NodeFactory()).to_tree()
+    document = source_document.replace_xdm((tree,), action_id="construct")
+
+    with pytest.raises(AdapterExecutionError, match=r"\b0\b") as caught:
+        adapter_type(schema).validate(AdapterInput(document), AdapterContext("validate"))
+    assert caught.value.reason == "shape"
 
 
 def test_relaxng_validator_propagates_the_real_parse_guard(relaxng, source_document):
@@ -654,6 +826,12 @@ def test_schematron_option_identity_is_independent_of_the_integer_string_limit(s
 def test_schematron_rejects_unsupported_option_values(schematron, value):
     with pytest.raises(TypeError, match="unsupported"):
         SchematronValidator(schematron, unsupported=value)
+
+
+@pytest.mark.parametrize("value", [None, object()])
+def test_schematron_rejects_a_resource_policy_option(schematron, value):
+    with pytest.raises(TypeError, match="resource_policy"):
+        SchematronValidator(schematron, resource_policy=value)
 
 
 class _Text(str):

@@ -21,6 +21,7 @@ from pyxsd.schema import Schema
 from pyxsd.validation import ValidationReport
 from pyxsd.xdm import as_xdm
 from pyxsd.xdm import document as xdm_document
+from pyxsd.xslt.runtime.builder import ResultBuilder, _NodeFactory
 
 _BINDERS = [
     (XsdBinding, XsdValidator, "xsd", "pyxsd.xsd-binding"),
@@ -112,15 +113,101 @@ def test_binder_checks_the_shape_of_the_input_document(
     request, binder_type, validator_type, schema_name, adapter_id, source_document
 ):
     schema = request.getfixturevalue(schema_name)
-    view = ValidatedXdmView(
-        "validate", source_document.tree, source_document.provenance, schema_pool=schema
-    )
     wrong_shape = source_document.replace_xdm(as_xdm(1), action_id="wrong-shape")
+    view = ValidatedXdmView(
+        "validate", source_document.tree, wrong_shape.provenance, schema_pool=schema
+    )
     with pytest.raises(AdapterExecutionError) as caught:
         binder_type().bind(AdapterInput(wrong_shape, view=view), AdapterContext("bind"))
     assert caught.value.reason == "shape"
     assert caught.value.adapter_id == adapter_id
     assert isinstance(caught.value.__cause__, TypeError)
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+@pytest.mark.parametrize("element_count", [0, 2])
+def test_binder_rejects_constructed_document_with_wrong_element_count(
+    request, binder_type, validator_type, schema_name, adapter_id, element_count, source_document
+):
+    schema = request.getfixturevalue(schema_name)
+    builder = ResultBuilder(_NodeFactory())
+    if element_count:
+        builder.element("invoice", attributes=(("version", "1"),))
+        builder.element("amount")
+        builder.text("2")
+        builder.end_element()
+        builder.end_element()
+        builder.element("extra")
+        builder.end_element()
+    tree = builder.to_tree()
+    document = source_document.replace_xdm((tree,), action_id="construct")
+    view = ValidatedXdmView("validate", tree, document.provenance, schema_pool=schema)
+
+    with pytest.raises(AdapterExecutionError, match=rf"\b{element_count}\b") as caught:
+        binder_type().bind(AdapterInput(document, view=view), AdapterContext("bind"))
+    assert caught.value.reason == "shape"
+    assert caught.value.adapter_id == adapter_id
+
+
+@pytest.mark.parametrize(
+    ("binder_type", "schema_type", "grammar"),
+    [
+        pytest.param(
+            XsdBinding,
+            Schema,
+            b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="invoice" type="xs:string"/>
+              <xs:element name="invoice" type="xs:string"/>
+            </xs:schema>""",
+            id="xsd",
+        ),
+        pytest.param(
+            RelaxNgBinding,
+            RelaxNGSchema,
+            b"""<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+              <start><ref name="missing"/></start>
+            </grammar>""",
+            id="relaxng",
+        ),
+    ],
+)
+def test_binder_checks_shape_before_schema_validity(
+    binder_type, schema_type, grammar, source_document, monkeypatch
+):
+    schema = schema_type.compile(BytesIO(grammar))
+    tree = ResultBuilder(_NodeFactory()).to_tree()
+    document = source_document.replace_xdm((tree,), action_id="construct")
+    view = ValidatedXdmView("validate", tree, document.provenance, schema_pool=schema)
+
+    def unexpected(self):
+        pytest.fail("checked schema validity before the instance shape")
+
+    monkeypatch.setattr(schema_type, "require_valid", unexpected)
+
+    with pytest.raises(AdapterExecutionError, match=r"\b0\b") as caught:
+        binder_type().bind(AdapterInput(document, view=view), AdapterContext("bind"))
+    assert caught.value.reason == "shape"
+
+
+@pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)
+def test_binder_rejects_a_view_from_another_document(
+    request, binder_type, validator_type, schema_name, adapter_id, source_document, invalid_document
+):
+    schema = request.getfixturevalue(schema_name)
+    view = (
+        validator_type(schema)
+        .validate(AdapterInput(source_document), AdapterContext("validate"))
+        .validated_view
+    )
+
+    with pytest.raises(AdapterExecutionError) as caught:
+        binder_type().bind(AdapterInput(invalid_document, view=view), AdapterContext("bind"))
+    assert caught.value.reason == "view"
+    assert caught.value.adapter_id == adapter_id
+    assert caught.value.__cause__ is None
+
+    binding = binder_type().bind(AdapterInput(source_document, view=view), AdapterContext("bind"))
+    assert binding.validated_view is view
 
 
 @pytest.mark.parametrize(("binder_type", "validator_type", "schema_name", "adapter_id"), _BINDERS)

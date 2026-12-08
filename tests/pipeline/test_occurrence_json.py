@@ -686,6 +686,58 @@ def test_validator_digest_covers_canonical_schema_and_options():
     )
 
 
+class _LyingFloat(float):
+    def __str__(self):
+        return "0.5"
+
+
+class _LyingKeyword(str):
+    def __str__(self):
+        return "wrong"
+
+
+def test_validator_hashes_and_executes_the_plain_float_it_snapshots(valid_occurrence, monkeypatch):
+    plain = JsonSchemaValidator({"minimum": 1e9})
+    disguised = JsonSchemaValidator({"minimum": _LyingFloat(1e9)})
+    assert disguised.config_digest == plain.config_digest
+    assert disguised.config_digest != JsonSchemaValidator({"minimum": 0.5}).config_digest
+
+    from_data = schemaless.from_data
+    executed = []
+
+    def record(value, **options):
+        executed.append(options["json_schema"])
+        return from_data(value, **options)
+
+    monkeypatch.setattr(schemaless, "from_data", record)
+    _validate(disguised, _import(valid_occurrence))
+
+    [schema] = executed
+    assert type(schema["minimum"]) is float
+    assert schema["minimum"] == 1e9
+
+
+def test_validator_snapshots_plain_string_keys_and_values(valid_occurrence, monkeypatch):
+    plain = JsonSchemaValidator({"const": "value"})
+    disguised = JsonSchemaValidator({_LyingKeyword("const"): _LyingKeyword("value")})
+    assert disguised.config_digest == plain.config_digest
+
+    from_data = schemaless.from_data
+    executed = []
+
+    def record(value, **options):
+        executed.append(options["json_schema"])
+        return from_data(value, **options)
+
+    monkeypatch.setattr(schemaless, "from_data", record)
+    _validate(disguised, _import(valid_occurrence))
+
+    [schema] = executed
+    [(key, value)] = schema.items()
+    assert type(key) is str and key == "const"
+    assert type(value) is str and value == "value"
+
+
 def test_validator_snapshots_the_schema_and_retains_its_digest(valid_occurrence):
     schema = {"required": ["version"]}
     validator = JsonSchemaValidator(schema)
