@@ -666,6 +666,9 @@ local keyword subset. Schema mappings, boolean schemas, and strict JSON text
 are accepted. An invalid instance still supports native reads and native XDM;
 `require_valid()` raises `ValidationError`.
 
+Use {doc}`pipelines` to check JSON text selected from XML, pairing each JSON
+Pointer with the location of its source occurrence.
+
 Native TOML does not evaluate a schema itself. Project it with
 `to_json_document()` as described above, then validate the projected data with
 `from_data(..., json_schema=...)`. Schema-derived types and reports stay on

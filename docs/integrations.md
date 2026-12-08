@@ -24,6 +24,9 @@ the Python JSON Schema/OpenAPI workflows. Native schemaless XML, native JSON,
 and native TOML need none of these extras; {doc}`schemaless-data` describes that
 base path. The aggregate still does not enable trusted-local transform execution.
 
+The JSON Schema extra also supports checks on JSON text selected from XML in
+{doc}`pipelines`.
+
 These extras support Python 3.11–3.15. The minimum versions above target
 3.11–3.14; on 3.15 the first releases with wheels for the compiled parts are
 PyArrow 26 and Pydantic 2.14, which a resolver selects automatically. Neither

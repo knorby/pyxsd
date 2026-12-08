@@ -7,6 +7,9 @@ operates on those two artifacts.
 
 ## Pipeline
 
+For the Python plan API that coordinates multiple validators and transforms,
+see {doc}`pipelines`.
+
 1. **Schema compile.** `Schema.compile()` reads the schema (a file, path,
    or `ET.Element`), resolves `xs:include`/`xs:import`/`xs:redefine` by
    splicing the composed documents into the main tree *before* any class

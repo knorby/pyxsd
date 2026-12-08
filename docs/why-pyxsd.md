@@ -112,6 +112,9 @@ emission, while the optional local MCP server adds schema exploration,
 source-linked diagnostics, queries, and exports for agent clients. See
 {doc}`cli` and {doc}`mcp`.
 
+Use {doc}`pipelines` in Python to check one document against several schemas,
+keep the native evidence, and decide when a transform can run and write.
+
 For standalone ISO/IEC 19757-3:2025 Schematron, see {doc}`schematron`.
 Use `pyxsd.schematron`, the dedicated `pyxsd schematron` command, or the
 `pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents` tools.

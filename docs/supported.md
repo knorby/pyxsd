@@ -12,6 +12,9 @@ through `pyxsd.xslt`, including schema-aware XSLT 2.0 and 3.0 profiles;
 summarizes XSD coverage, the RELAX NG and Schematron profiles, and the XSLT
 evidence boundary.
 
+Python {doc}`processing pipelines <pipelines>` combine XSD, RELAX NG,
+Schematron, and JSON Schema checks with named bindings and gated transforms.
+
 The W3C XML Schema Test Suite (XSTS) measures agreement on catalogued schema
 and instance validity verdicts, not complete feature coverage or certification.
 

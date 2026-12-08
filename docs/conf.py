@@ -19,6 +19,7 @@ copyright = "2026, the pyxsd contributors"
 author = "the pyxsd contributors"
 
 import pyxsd  # noqa: E402
+from pyxsd import pipeline  # noqa: E402
 
 #: Full version (MAJOR.MINOR.MICRO) shown in the docs header and search.
 release = pyxsd.__version__
@@ -121,6 +122,19 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.integrations.projection",
         "pyxsd.integrations.pydantic",
         "pyxsd.introspection",
+        "pyxsd.pipeline",
+        "pyxsd.pipeline.adapters",
+        "pyxsd.pipeline.documents",
+        "pyxsd.pipeline.errors",
+        "pyxsd.pipeline.executor",
+        "pyxsd.pipeline.facade",
+        "pyxsd.pipeline.native",
+        "pyxsd.pipeline.plans",
+        "pyxsd.pipeline.resources",
+        "pyxsd.pipeline.results",
+        "pyxsd.pipeline.selectors",
+        "pyxsd.pipeline.sinks",
+        "pyxsd.pipeline.values",
         "pyxsd.relaxng",
         "pyxsd.relaxng.comparison",
         "pyxsd.relaxng.datatypes",
@@ -157,6 +171,19 @@ def is_generated_api(docname):
 
 class ReferencePythonDomain(PythonDomain):
     """Keep both pages' anchors, but prefer hand-authored cross-reference targets."""
+
+    def find_obj(self, env, modname, classname, name, type, searchmode=0):
+        matches = super().find_obj(env, modname, classname, name, type, searchmode)
+        # The two diagnostic families share short names. Preserve qualified
+        # targets and prefer the caller's family for ambiguous short ones.
+        if len(matches) > 1 and name in {"ValidationIssue", "ValidationReport"}:
+            module = "pyxsd.validation"
+            if modname == "pyxsd.pipeline" or (modname or "").startswith("pyxsd.pipeline."):
+                module = "pyxsd.pipeline.adapters"
+            preferred = [match for match in matches if match[0] == f"{module}.{name}"]
+            if preferred:
+                return preferred
+        return matches
 
     def note_object(self, name, objtype, node_id, aliased=False, location=None):
         generated = is_generated_api(self.env.current_document.docname)
@@ -205,11 +232,14 @@ class StaticImportFilter(logging.Filter):
 def prepare_api_templates(env):
     # AutoAPI cannot see imports guarded by TYPE_CHECKING. Autodoc can
     # resolve these exports directly through the package's lazy __getattr__.
-    env.globals["lazy_exports"] = [
-        (name, "class" if isinstance(getattr(pyxsd, name), type) else "function")
-        for name in pyxsd.__all__
-        if not name.startswith("_")
-    ]
+    env.globals["lazy_exports"] = {
+        package.__name__: [
+            (name, "class" if isinstance(getattr(package, name), type) else "function")
+            for name in package.__all__
+            if not name.startswith("_")
+        ]
+        for package in (pyxsd, pipeline)
+    }
 
 
 autoapi_prepare_jinja_env = prepare_api_templates

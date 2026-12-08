@@ -41,6 +41,9 @@ two scores on one validator benchmark.
 | Agent interface | CLI, Python API, and an optional documented local stdio MCP server | Official documentation presents a Python API and CLI |
 | Other integrations | Optional schema-derived Pydantic models and Arrow/Parquet projections | XML, JSON, and Python source serialization through documented handlers, writers, and converters |
 
+Python {doc}`processing pipelines <pipelines>` make those runtime bindings
+available by name to gated transforms and retain the validators' reports.
+
 For exact pyxsd coverage, see {doc}`supported`, {doc}`validation`, and
 {doc}`binding`. For xsdata's model-generation and binding options, use its
 [documentation](https://xsdata.readthedocs.io/).

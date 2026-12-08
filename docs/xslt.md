@@ -28,6 +28,9 @@ the usage sections identifies the selected catalog cases behind each profile;
 {doc}`supported` places those results beside the XSD, RELAX NG, and Schematron
 capability pages.
 
+To run a stylesheet through a callable as a gated plan step, see
+{doc}`pipelines`.
+
 ## Python: compile once, transform many
 
 `XsltProcessor` is immutable. `compile()` completes the stylesheet or package

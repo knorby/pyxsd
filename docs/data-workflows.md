@@ -13,6 +13,7 @@ limitations.
 | Validate Python input or read typed order snapshots | [Purchase-order models](https://github.com/knorby/pyxsd/tree/develop/examples/pydantic#readme) | Pydantic models, JSON Schema, explicit presence |
 | Load XML without a schema or keep native JSON or TOML | {doc}`schemaless-data` | Lexical XML tree, native XDM, explicit XML or JSON projection |
 | Apply approval rules after XML validation | [Order assessment](https://github.com/knorby/pyxsd/tree/develop/examples/pydantic) | Exact subtotals and reason codes |
+| Check one XML document and its embedded JSON, then gate output | {doc}`pipelines` | Native reports, named bindings, and an explicit XML output |
 | Extract nested XML records or scalar columns | [Arrow and Parquet](https://github.com/knorby/pyxsd/tree/develop/examples/arrow#readme) | Typed tables, record batches, Parquet |
 | Aggregate observations and join station metadata | [DuckDB and Polars](https://github.com/knorby/pyxsd/tree/develop/examples/analytics#readme) | Grouped totals, child expansion, Parquet readback |
 | Validate or export several XML files | {doc}`batch` | Per-file outcomes or a manifested dataset |
@@ -21,9 +22,10 @@ limitations.
 (install)=
 ## Prerequisites
 
-These examples require a repository checkout; a package installation alone does
-not supply the input files or scripts. Each family documents its optional extras
-and consumer dependencies. Install only what that workflow needs. With `uv sync`,
+The linked example families require a repository checkout; a package installation
+alone does not supply their input files or scripts. Each family documents its
+optional extras and consumer dependencies. Install only what that workflow
+needs. With `uv sync`,
 name all groups you intend to keep: synchronization removes groups omitted from
 the command.
 

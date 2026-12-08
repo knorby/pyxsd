@@ -2,7 +2,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Look up pyxsd XSD, RELAX NG, and Schematron schema APIs, document APIs, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
+   :description: Look up pyxsd XSD, RELAX NG, and Schematron schema APIs, document APIs, processing pipelines, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
 ```
 
 Use {doc}`quickstart` for a complete first example. This page documents public
@@ -140,6 +140,12 @@ See {doc}`schematron` for the executed 2025 support matrix, schema/library compo
 
 .. autofunction:: pyxsd.schematron.schematron_error_to_svrl
 ```
+
+## Coordinated processing pipelines
+
+{doc}`pyxsd.pipeline <autoapi/pyxsd/pipeline/index>` documents the plan builder,
+native adapters, result types, and explicit sinks. See {doc}`pipelines` for
+executable Python examples that combine validators and gate transforms.
 
 ## XSLT
 

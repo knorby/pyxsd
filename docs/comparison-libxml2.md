@@ -28,6 +28,9 @@ measurement of lxml, or a ranking of all releases.
 | Streaming | No lazy/streaming instance mode | `xmlSchemaValidateStream` and `xmlSchemaSAXPlug`, alongside `xmlSchemaValidateDoc` |
 | Resource model | Local-only default; trusted custom `ResourcePolicy` or opt-in HTTPS `RemoteResourcePolicy` | Parser options, resource loaders, and XML catalogs; available controls depend on release and integration |
 
+Python {doc}`processing pipelines <pipelines>` combine grammar and rule
+checks on one document and preserve each native report under a named action.
+
 libxml2's [schema API][schema-header] and [catalog documentation][catalog-api]
 describe its native interfaces. Those interfaces are not pyxsd's generated
 Python binding model. A Python wrapper can add its own APIs and loading

@@ -161,6 +161,9 @@ an authorization decision. If paths must be confined to a directory or a virtual
 workspace, supply a `ResourcePolicy` that enforces that boundary. Do not treat a
 local file path as trusted merely because it came from XML.
 
+Python {doc}`processing pipelines <pipelines>` accept a run resource policy
+and preserve policy refusals alongside the results of completed actions.
+
 ## Remote XSD loading
 
 `pyxsd.RemoteResourcePolicy` is the only built-in remote loader. Selecting it
