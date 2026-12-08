@@ -486,3 +486,68 @@ def test_fallback_abort_by_programming_error_keeps_attempts_and_stops(source_doc
     assert partial.actions["f"].attempts == (FallbackAttempt("a", ("missing",)),)
     assert "c" not in partial.execution_order
     assert list(partial.actions) == ["a", "b", "f"]
+
+
+def test_failed_group_is_recorded_between_leaf_and_aborting_fallback(source_document):
+    failure = ResourcePolicyError("denied")
+    second = _ScriptedValidator(Validity.VALID)
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=_ScriptedValidator(failure))
+    builder.all("g", children=["a"])
+    builder.validate("b", source="input", using=second)
+    builder.capability_fallback(
+        "f", alternatives=["g", "b"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    partial = caught.value.partial_result
+    assert list(partial.actions) == ["a", "g", "f"]
+    for node_id in ("a", "g", "f"):
+        assert partial.actions[node_id].status is ActionStatus.FAILED
+    assert partial.actions["a"].cause is failure
+    assert partial.actions["g"].cause is failure
+    assert partial.actions["f"].cause is failure
+    assert second.calls == 0
+
+
+def test_failed_group_survives_a_matching_fallback(source_document):
+    capability = CapabilityUnavailable("missing", "no evaluator", capabilities=("pdf",))
+    second = _ScriptedValidator(Validity.VALID)
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=_ScriptedValidator(capability))
+    builder.all("g", children=["a"])
+    builder.validate("b", source="input", using=second)
+    builder.capability_fallback(
+        "f", alternatives=["g", "b"], codes=["missing"], capabilities=["pdf"]
+    )
+    result = execute_plan(builder.build("f"), source_document)
+
+    assert list(result.actions) == ["a", "g", "b", "f"]
+    assert result.actions["a"].status is ActionStatus.FAILED
+    assert result.actions["g"].status is ActionStatus.FAILED
+    assert result.actions["g"].cause is capability
+    assert result.actions["f"].status is ActionStatus.EXECUTED
+    assert result.actions["f"].validity is Validity.VALID
+    assert result.actions["f"].attempts == (
+        FallbackAttempt("g", ("missing",)),
+        FallbackAttempt("b", ()),
+    )
+    assert second.calls == 1
+
+
+def test_enclosing_group_records_its_own_failure(source_document):
+    failure = ResourcePolicyError("denied")
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=_ScriptedValidator(failure))
+    builder.all("g", children=["a"])
+    builder.all("outer", children=["g"])
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("outer"), source_document)
+
+    partial = caught.value.partial_result
+    assert list(partial.actions) == ["a", "g", "outer"]
+    for node_id in ("a", "g", "outer"):
+        assert partial.actions[node_id].status is ActionStatus.FAILED
+    assert partial.actions["g"].cause is failure
+    assert partial.actions["outer"].cause is failure

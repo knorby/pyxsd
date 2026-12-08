@@ -329,7 +329,9 @@ class ImportAdapter(Protocol):
     """Structural interface for importing one selected XDM occurrence.
 
     The adapter ID names the component kind; the optional digest identifies
-    its canonical configuration. Both are stable across calls.
+    its canonical configuration. Both are stable across calls. The returned
+    value must be an exact :class:`ImportOutcome`; a subclass instance is an
+    operational failure of the import node.
     """
 
     @property
@@ -348,7 +350,9 @@ class ValidatorAdapter(Protocol):
     """Structural interface for validating an input snapshot or occurrence.
 
     The adapter ID names the component kind; the optional digest identifies
-    its canonical configuration. Both are stable across calls.
+    its canonical configuration. Both are stable across calls. The returned
+    value must be an exact :class:`ValidationOutcome`; a subclass instance is
+    an operational failure of the validation node.
     """
 
     @property
@@ -367,7 +371,9 @@ class BindingAdapter(Protocol):
     """Structural interface for exposing a native binding as a named view.
 
     The adapter ID names the component kind; the optional digest identifies
-    its canonical configuration. Both are stable across calls.
+    its canonical configuration. Both are stable across calls. The returned
+    value must be an exact :class:`BindingView`; a subclass instance is an
+    operational failure of the bind node.
     """
 
     @property

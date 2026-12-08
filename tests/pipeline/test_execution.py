@@ -677,7 +677,10 @@ def test_wrong_typed_adapter_result_is_an_operational_failure(source_document):
         execute_plan(plan, source_document)
 
     assert caught.value.action_id == "v"
-    assert isinstance(caught.value.cause, TypeError)
+    assert isinstance(caught.value.cause, AdapterExecutionError)
+    assert caught.value.cause.reason == "conversion"
+    assert "ValidationOutcome" in str(caught.value.cause)
+    assert "object" in str(caught.value.cause)
     assert caught.value.__cause__ is caught.value.cause
     failed = caught.value.partial_result.actions["v"]
     assert failed.status is ActionStatus.FAILED
@@ -1268,3 +1271,162 @@ def test_fallback_lookup_capability_error_is_not_matched(source_document):
     assert partial.actions["f"].cause is failure
     assert partial.actions["f"].attempts == ()
     assert list(partial.actions) == ["a", "f"]
+
+
+class _ViewForEveryValidator:
+    adapter_id = "test.view-every"
+    config_digest = None
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        return ValidationOutcome(
+            Validity.VALID,
+            ValidationReport(),
+            validated_view=ValidatedXdmView(
+                context.action_id, input.document.tree, input.document.provenance
+            ),
+            occurrence=input.occurrence,
+        )
+
+
+class _DerivedValidationOutcome(ValidationOutcome):
+    pass
+
+
+class _DerivedImportOutcome(ImportOutcome):
+    pass
+
+
+class _DerivedBindingView(BindingView):
+    pass
+
+
+class _DerivedOccurrenceSet(OccurrenceSet):
+    pass
+
+
+class _DerivedValidationValidator:
+    adapter_id = "test.derived-validation"
+    config_digest = None
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> object:
+        return _DerivedValidationOutcome(Validity.VALID, ValidationReport())
+
+
+class _DerivedImportImporter:
+    adapter_id = "test.derived-import"
+    config_digest = None
+
+    def __init__(self, document: PipelineDocument) -> None:
+        self.document = document
+
+    def import_occurrence(self, occurrence, context) -> object:
+        return _DerivedImportOutcome(self.document)
+
+
+class _DerivedBindingBinder:
+    adapter_id = "test.derived-bind"
+    config_digest = None
+
+    def bind(self, input: AdapterInput, context: AdapterContext) -> object:
+        return _DerivedBindingView(context.action_id, object(), Validity.VALID, "validate")
+
+
+class _DerivedSelector:
+    adapter_id = "test.derived-select"
+    config_digest = None
+
+    def evaluate(self, document, *, action_id) -> object:
+        return _DerivedOccurrenceSet(())
+
+
+def test_chained_validation_failure_keeps_the_forwarded_occurrence_slot(document_from_xml):
+    document = document_from_xml(b"<root><item>A</item><item>B</item><item>C</item></root>")
+    failure = TypeError("second chained call failed")
+    second_view = ValidatedXdmView("v2", document.tree, document.provenance)
+    native = object()
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/root/item"))
+    builder.validate("v1", source="s", using=_ViewForEveryValidator())
+    builder.validate("v2", source="v1", using=_FailOnSecondValidator(failure, second_view, native))
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("v2"), document)
+
+    assert caught.value.action_id == "v2"
+    assert caught.value.cause is failure
+    partial = caught.value.partial_result
+    record = partial.actions["v2"]
+    assert record.status is ActionStatus.FAILED
+    assert record.views == (second_view,)
+    assert record.native_reports == (native,)
+    assert len(record.occurrences) == 1
+    assert record.occurrences[0] is partial.actions["v1"].occurrences[0]
+    assert record.occurrences[0] is partial.actions["s"].occurrences[0]
+    assert partial.views["v2"] == (second_view,)
+    assert partial.native_reports["v2"] == (native,)
+    assert len(partial.actions["v1"].occurrences) == 3
+    assert list(partial.actions) == ["s", "v1", "v2"]
+
+
+def test_derived_validation_outcome_is_an_operational_failure(source_document):
+    plan = (
+        PlanBuilder().validate("v", source="input", using=_DerivedValidationValidator()).build("v")
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(plan, source_document)
+
+    _assert_outcome_type_error(caught, "v", "ValidationOutcome", "_DerivedValidationOutcome")
+
+
+def test_derived_validation_outcome_is_not_fallback_matched(source_document):
+    second = _CountingValidator()
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=_DerivedValidationValidator())
+    builder.validate("b", source="input", using=second)
+    builder.capability_fallback(
+        "f", alternatives=["a", "b"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    _assert_outcome_type_error(caught, "a", "ValidationOutcome", "_DerivedValidationOutcome")
+    assert second.calls == 0
+    assert caught.value.partial_result.actions["f"].status is ActionStatus.FAILED
+
+
+def test_derived_import_outcome_is_an_operational_failure(source_document):
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/invoice"))
+    builder.import_occurrences("i", source="s", using=_DerivedImportImporter(source_document))
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("i"), source_document)
+
+    _assert_outcome_type_error(caught, "i", "ImportOutcome", "_DerivedImportOutcome")
+
+
+def test_derived_binding_view_is_an_operational_failure(source_document):
+    builder = PlanBuilder()
+    builder.validate("v", source="input", using=_CountingValidator())
+    builder.bind("b", source="v", using=_DerivedBindingBinder())
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("b"), source_document)
+
+    _assert_outcome_type_error(caught, "b", "BindingView", "_DerivedBindingView")
+
+
+def test_derived_occurrence_set_is_an_operational_failure(source_document):
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=_DerivedSelector())
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("s"), source_document)
+
+    _assert_outcome_type_error(caught, "s", "OccurrenceSet", "_DerivedOccurrenceSet")
+
+
+def _assert_outcome_type_error(caught, action_id, expected, received):
+    assert caught.value.action_id == action_id
+    cause = caught.value.cause
+    assert isinstance(cause, AdapterExecutionError)
+    assert cause.reason == "conversion"
+    assert expected in str(cause)
+    assert received in str(cause)
+    assert caught.value.partial_result.actions[action_id].status is ActionStatus.FAILED

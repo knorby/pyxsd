@@ -22,6 +22,7 @@ from pyxsd.pipeline.documents import (
     ValidatedXdmView,
 )
 from pyxsd.pipeline.errors import (
+    AdapterExecutionError,
     CapabilityUnavailable,
     PipelineExecutionError,
     Remediation,
@@ -214,6 +215,7 @@ class _Run:
         self._documents: dict[str, PipelineDocument] = {}
         self._validation_documents: dict[str, tuple[PipelineDocument, ...]] = {}
         self._validation_views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
+        self._validation_occurrences: dict[str, tuple[Occurrence | None, ...]] = {}
         self._native_reports: dict[str, tuple[object, ...]] = {}
         self._views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
 
@@ -345,7 +347,12 @@ class _Run:
         except Exception as exc:
             raise self._adapter_failure(node_id, exc) from exc
         if type(result) is not expected_type:
-            error = TypeError(f"{method_name} must return an {expected_type.__name__}")
+            error = AdapterExecutionError(
+                f"{method_name} returned {type(result).__name__}; "
+                f"expected {expected_type.__name__}",
+                adapter_id=adapter_id,
+                reason="conversion",
+            )
             raise self._node_failure(node_id, error) from error
         return result
 
@@ -377,15 +384,22 @@ class _Run:
         if isinstance(node, GroupNode):
             results: list[ActionResult] = []
             stopped = False
-            for child in node.children:
-                if stopped:
-                    self._skip(child, node)
-                    continue
-                child_result = yield child
-                assert child_result is not None
-                results.append(child_result)
-                if node.mode is GroupMode.FIRST_VALID and child_result.validity is Validity.VALID:
-                    stopped = True
+            try:
+                for child in node.children:
+                    if stopped:
+                        self._skip(child, node)
+                        continue
+                    child_result = yield child
+                    assert child_result is not None
+                    results.append(child_result)
+                    if (
+                        node.mode is GroupMode.FIRST_VALID
+                        and child_result.validity is Validity.VALID
+                    ):
+                        stopped = True
+            except Exception as error:
+                self._record(node.id, _failed(node.id, _failure_cause(error)))
+                raise
             final = self._group_result(node, results)
         elif isinstance(node, CapabilityFallbackNode):
             attempts: list[FallbackAttempt] = []
@@ -505,6 +519,7 @@ class _Run:
     ) -> tuple[AdapterInput, ...]:
         if node.source == "input":
             self._validation_documents[node.id] = (self.document,)
+            self._validation_occurrences[node.id] = (None,)
             return (AdapterInput(self.document),)
         assert dependency_result is not None
         source_node = self.plan.nodes[node.source]
@@ -513,6 +528,7 @@ class _Run:
             assert occurrences is not None
             document = self._documents[node.source]
             self._validation_documents[node.id] = (document,) * len(occurrences)
+            self._validation_occurrences[node.id] = tuple(occurrences)
             return tuple(
                 AdapterInput(document, occurrence=occurrence) for occurrence in occurrences
             )
@@ -523,26 +539,30 @@ class _Run:
             self._validation_documents[node.id] = tuple(
                 occurrence.document for occurrence in imported
             )
+            self._validation_occurrences[node.id] = tuple(imported)
             return tuple(
                 AdapterInput(occurrence.document, occurrence=occurrence) for occurrence in imported
             )
         documents = self._validation_documents[node.source]
         views = self._validation_views[node.source]
+        forwarded_occurrences = self._validation_occurrences[node.source]
         self._validation_documents[node.id] = documents
+        self._validation_occurrences[node.id] = forwarded_occurrences
         return tuple(
-            AdapterInput(document, view=view)
-            for document, view in zip(documents, views, strict=True)
+            AdapterInput(document, occurrence=occurrence, view=view)
+            for document, occurrence, view in zip(
+                documents, forwarded_occurrences, views, strict=True
+            )
         )
 
     def _validate_result(
         self, node: ValidateNode, dependency_result: ActionResult | None
     ) -> ActionResult:
         inputs = self._validation_inputs(node, dependency_result)
-        has_occurrences = any(input_.occurrence is not None for input_ in inputs)
         outcomes: list[ValidationOutcome] = []
         native_reports: list[object] = []
         views: list[ValidatedXdmView | None] = []
-        occurrences: list[Occurrence] = []
+        occurrences: list[Occurrence | None] = []
         try:
             for input_ in inputs:
                 outcome = self._adapter_step(
@@ -555,11 +575,12 @@ class _Run:
                 outcomes.append(outcome)
                 native_reports.append(outcome.native_report)
                 views.append(outcome.validated_view)
-                if input_.occurrence is not None:
-                    occurrences.append(input_.occurrence)
+                occurrences.append(input_.occurrence)
         except (_AdapterFailure, _NodeFailure) as failure:
-            partial_occurrences = OccurrenceSet(occurrences) if has_occurrences else None
+            forwarded = [occurrence for occurrence in occurrences if occurrence is not None]
+            partial_occurrences = OccurrenceSet(forwarded) if forwarded else None
             self._validation_views[node.id] = tuple(views)
+            self._validation_occurrences[node.id] = tuple(occurrences)
             self._native_reports[node.id] = tuple(native_reports)
             self._views[node.id] = tuple(views)
             self._record(
@@ -582,7 +603,10 @@ class _Run:
         reports = _merge_reports(outcome.report for outcome in outcomes)
         report_slots: tuple[object, ...] = tuple(native_reports)
         view_slots: tuple[ValidatedXdmView | None, ...] = tuple(views)
+        forwarded = [occurrence for occurrence in occurrences if occurrence is not None]
+        action_occurrences = OccurrenceSet(forwarded) if forwarded else None
         self._validation_views[node.id] = view_slots
+        self._validation_occurrences[node.id] = tuple(occurrences)
         self._native_reports[node.id] = report_slots
         self._views[node.id] = view_slots
         return ActionResult(
@@ -592,6 +616,7 @@ class _Run:
             report=reports,
             native_reports=report_slots,
             views=view_slots,
+            occurrences=action_occurrences,
         )
 
     def _bind_result(self, node: BindNode, dependency_result: ActionResult | None) -> ActionResult:

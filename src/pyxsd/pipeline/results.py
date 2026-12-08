@@ -26,13 +26,12 @@ _EMPTY_REPORT = ValidationReport()
 class ActionStatus(StrEnum):
     """How an action ended during one plan run.
 
-    ``EXECUTED`` means the action completed. A leaf adapter action ran its
-    adapter and returned; a zero-occurrence validation, a bind with zero
-    outcomes, a group, and a fallback are ``EXECUTED`` without an adapter call
-    of their own. ``FAILED`` actions raised an operational failure.
-    ``BLOCKED`` actions were prevented by a gate, and ``SKIPPED`` actions were
-    short-circuited by a ``first_valid`` group without ever running in this
-    run.
+    ``EXECUTED`` means the action completed. A leaf action with at least one
+    input ran its adapter; a validation, import, or bind with zero occurrences,
+    a group, and a fallback complete without an adapter call of their own.
+    ``FAILED`` actions raised an operational failure. ``BLOCKED`` actions were
+    prevented by a gate, and ``SKIPPED`` actions were short-circuited by a
+    ``first_valid`` group without ever running in this run.
     """
 
     EXECUTED = auto()
@@ -153,9 +152,9 @@ class RunProvenance:
 class ActionResult:
     """One node's recorded outcome for one plan run.
 
-    An ``EXECUTED`` action completed; for a leaf that means its adapter ran
-    and returned, while zero-occurrence validations, zero-outcome binds,
-    groups, and fallbacks complete without an adapter call of their own.
+    An ``EXECUTED`` action completed. A leaf action with at least one input ran
+    its adapter; a validation, import, or bind with zero occurrences, a group,
+    and a fallback complete without an adapter call of their own.
 
     ``report`` is the common projected report. ``native_reports`` and
     ``views`` keep one slot per fan-out outcome in order, with ``None`` for an
