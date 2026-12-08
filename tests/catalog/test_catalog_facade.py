@@ -4,7 +4,7 @@ import sys
 import pytest
 
 import pyxsd.catalog as catalog
-from pyxsd.catalog import errors, ids, records
+from pyxsd.catalog import errors, ids, manifest, records
 from pyxsd.exceptions import PyXSDError
 from pyxsd.pipeline.errors import Remediation
 
@@ -23,6 +23,7 @@ EXPORTS = {
         "UnsupportedCatalogEntry",
     ),
     ids: ("CatalogId", "CatalogKind", "CatalogRef"),
+    manifest: ("Manifest", "ManifestReader"),
     records: (
         "ActionSpec",
         "CatalogRecord",

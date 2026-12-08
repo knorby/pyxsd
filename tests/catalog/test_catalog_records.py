@@ -31,6 +31,154 @@ KINDS = ("resource", "schema", "format", "profile", "transform", "provider")
 IDENTITY = ("example.local", "record", "1")
 
 
+@pytest.mark.parametrize(
+    ("record_type", "allowed"),
+    [
+        (
+            ResourceRecord,
+            [
+                "description",
+                "sha256",
+                "media_type",
+                "url",
+                "path",
+                "archive_entry",
+                "entry_sha256",
+                "license",
+                "role",
+                "byte_size",
+            ],
+        ),
+        (
+            SchemaRecord,
+            [
+                "description",
+                "language",
+                "resource",
+                "namespaces",
+                "engine_settings",
+                "suggested_for",
+            ],
+        ),
+        (
+            FormatRecord,
+            [
+                "description",
+                "representation",
+                "media_type",
+                "extensions",
+                "root_namespaces",
+                "root_local_names",
+                "package_members",
+                "importer",
+                "exporter",
+                "suggested_schemas",
+                "resource_bag",
+            ],
+        ),
+        (
+            ProfileRecord,
+            ["description", "source_format", "actions", "bindings", "outputs", "metadata"],
+        ),
+        (
+            TransformRecord,
+            [
+                "description",
+                "input",
+                "output",
+                "provider",
+                "capability",
+                "fidelity",
+                "loss",
+                "cost",
+                "required_bindings",
+                "settings",
+            ],
+        ),
+        (
+            ProviderRecord,
+            [
+                "description",
+                "kind",
+                "distribution",
+                "entry_point",
+                "capabilities",
+                "requirements",
+                "settings",
+                "remediation",
+            ],
+        ),
+    ],
+)
+def test_manifest_record_keys_include_only_record_constructor_fields(record_type, allowed):
+    from pyxsd.catalog.manifest import _record_fields
+
+    assert list(_record_fields(record_type)) == allowed
+
+
+@pytest.mark.parametrize(
+    ("kind", "changes", "error", "path"),
+    [
+        ("resource", {"namespace": "x/y"}, CatalogIdentityError, ("namespace",)),
+        ("resource", {"name": 1}, CatalogIdentityError, ("name",)),
+        ("resource", {"url": None}, CatalogDefinitionError, ()),
+        ("resource", {"sha256": "bad"}, CatalogDefinitionError, ("sha256",)),
+        ("schema", {"namespaces": ["urn:x", False]}, CatalogDefinitionError, ("namespaces", 1)),
+        ("schema", {"namespaces": ["urn:x", " "]}, CatalogDefinitionError, ("namespaces", 1)),
+        (
+            "schema",
+            {"suggested_for": ["format/x", "schema/y"]},
+            CatalogDefinitionError,
+            ("suggested_for", 1),
+        ),
+        (
+            "format",
+            {"package_members": ["a", "x//y"]},
+            CatalogDefinitionError,
+            ("package_members", 1),
+        ),
+        (
+            "provider",
+            {"requirements": [{"kind": "python", "distribution": 1}]},
+            CatalogDefinitionError,
+            ("requirements", 0, "distribution"),
+        ),
+        (
+            "provider",
+            {"requirements": [{"kind": "python"}]},
+            CatalogDefinitionError,
+            ("requirements", 0, "distribution"),
+        ),
+    ],
+)
+def test_constructor_errors_carry_relative_paths_and_no_manifest_pointer(
+    baselines, kind, changes, error, path
+):
+    with pytest.raises(error) as caught:
+        replace(baselines[kind], **changes)
+    assert caught.value.path == path
+    assert caught.value.pointer is None
+
+
+def test_identity_error_accepts_independent_path_and_pointer():
+    error = CatalogIdentityError(
+        "invalid revision", pointer="/schemas/x/revision", path=("revision",)
+    )
+    assert error.path == ("revision",)
+    assert error.pointer == "/schemas/x/revision"
+    assert error.message == str(error) == "invalid revision"
+
+
+def test_action_unknown_field_lists_expected_keys_and_has_operand_path():
+    with pytest.raises(CatalogDefinitionError) as caught:
+        ActionSpec("check", "validate", {"scheam": "schema/example"})
+    assert str(caught.value) == (
+        "unknown validate action field 'scheam'; expected keys: id, kind, schema, select, required, options"
+    )
+    assert caught.value.path == ("scheam",)
+    assert caught.value.pointer is None
+
+
 @pytest.fixture
 def baselines():
     return {

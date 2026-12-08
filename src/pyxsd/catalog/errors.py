@@ -33,19 +33,35 @@ class CatalogError(PyXSDError):
 
 
 class CatalogIdentityError(CatalogError):
-    """A catalog identity or reference does not follow the identity grammar."""
+    """A catalog identity or reference does not follow the identity grammar.
+
+    ``pointer`` locates the error in a manifest, if available. ``path`` holds
+    the keys and array indices relative to a constructor's input table.
+    """
+
+    def __init__(
+        self, message: str, *, pointer: str | None = None, path: tuple[str | int, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.pointer = pointer
+        self.path = path
 
 
 class CatalogDefinitionError(CatalogError):
     """A manifest or record violates the catalog contract.
 
     ``pointer`` is the RFC 6901 pointer into the manifest when available.
-    Records constructed in code have no manifest pointer.
+    Records constructed in code have no manifest pointer. ``path`` holds the
+    keys and array indices relative to a constructor's input table; it is
+    empty when no individual field can be identified.
     """
 
-    def __init__(self, message: str, *, pointer: str | None = None) -> None:
+    def __init__(
+        self, message: str, *, pointer: str | None = None, path: tuple[str | int, ...] = ()
+    ) -> None:
         super().__init__(message)
         self.pointer = pointer
+        self.path = path
 
 
 class CatalogConflict(CatalogError):

@@ -1,0 +1,593 @@
+"""Native TOML manifests, validation precedence, and exact catalog locations."""
+
+import tomllib
+from dataclasses import FrozenInstanceError
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from types import MappingProxyType
+
+import pytest
+
+from pyxsd.catalog import (
+    CatalogCompatibilityError,
+    CatalogDefinitionError,
+    CatalogId,
+    CatalogIdentityError,
+    FormatRecord,
+    Manifest,
+    ManifestReader,
+    ProfileRecord,
+    ProviderRecord,
+    ResourceRecord,
+    SchemaRecord,
+    TransformRecord,
+)
+from pyxsd.pipeline.errors import Remediation
+from pyxsd.schemaless.errors import TomlLimitError, TomlParseError
+from pyxsd.schemaless.toml_values import TomlLimits
+
+SOURCE_ID = "fixtures/catalog.toml"
+ENVELOPE = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "r1"\n'
+RESOURCE = f'sha256 = "{"0" * 64}"\nmedia_type = "text/xml"\n'
+PROVIDER = (
+    'revision = "1"\nkind = "python"\ndistribution = "demo"\n'
+    'entry_point = "demo:provider"\ncapabilities = ["convert"]\n'
+)
+
+
+def read(source, **kwargs):
+    return ManifestReader.read(source.encode("utf-8"), source_id=SOURCE_ID, **kwargs)
+
+
+def test_complete_manifest_retains_native_values_and_shared_evidence():
+    source = (Path(__file__).parent / "fixtures" / "complete.toml").read_bytes()
+    manifest = ManifestReader.read(
+        source,
+        source_id=SOURCE_ID,
+        base_directory="inputs",
+        supported_extensions=["vendor.required"],
+    )
+    assert isinstance(manifest, Manifest)
+    assert not hasattr(manifest, "__dict__")
+    assert (manifest.namespace, manifest.manifest_revision) == ("example.demo", "2026-12-06")
+    with pytest.raises(FrozenInstanceError):
+        manifest.namespace = "other"
+    assert tuple(map(str, manifest.records)) == (
+        "catalog:example.demo/schema/example@2",
+        "catalog:example.demo/resource/archive@1",
+        "catalog:example.demo/format/package@3",
+        "catalog:example.demo/profile/demo@4",
+        "catalog:example.demo/provider/example@6",
+        "catalog:example.demo/transform/convert@4",
+    )
+    schema, resource, format_, profile, provider, transform = manifest.records.values()
+    assert isinstance(schema, SchemaRecord)
+    assert schema.resource.to_id() == resource.id
+    assert schema.engine_settings == {
+        "active": True,
+        "passes": 2,
+        "cutoff": 0.75,
+        "stages": ("parse", {"strict": False}),
+    }
+    assert schema.engine_settings["active"] is True
+    assert type(schema.engine_settings["passes"]) is int
+    assert type(schema.engine_settings["cutoff"]) is float
+    assert isinstance(resource, ResourceRecord)
+    assert resource.archive_entry == "schemas/example.xsd"
+    assert resource.entry_sha256 == "b" * 64
+    assert isinstance(format_, FormatRecord)
+    assert format_.package_members == ("schemas/example.xsd", "content/data.xml")
+    assert format_.importer.to_id() == format_.exporter.to_id() == transform.id
+    assert format_.suggested_schemas[0].to_id() == schema.id
+    assert tuple(ref.name for ref in format_.resource_bag) == ("archive", "content")
+    assert isinstance(profile, ProfileRecord)
+    check, group = profile.actions[0].values["actions"]
+    assert (check.id, check.values["required"]) == ("check", True)
+    assert group.values["actions"][0].values["require"] == ("check",)
+    assert isinstance(provider, ProviderRecord)
+    assert provider.settings["enabled"] is True
+    assert provider.requirements[1]["incompatible_with"] == "convert before 2"
+    assert provider.remediation == Remediation(
+        "Provide the optional adapter",
+        adapter_id="example",
+        capabilities=["convert"],
+        configuration_keys=["engine"],
+        documentation_links=["https://example.invalid/help"],
+        alternatives=["other"],
+    )
+    assert isinstance(transform, TransformRecord)
+    assert transform.provider.to_id() == provider.id
+    assert list(manifest.aliases) == ["schema/example"]
+    assert str(manifest.aliases["schema/example"]) == "schema/example@2"
+    assert manifest.aliases["schema/example"].to_id() == schema.id
+    assert manifest.required_extensions == ("vendor.required",)
+    assert manifest.extension_data["vendor.optional"]["published"] == datetime(
+        2026, 12, 6, 12, 30, tzinfo=UTC
+    )
+    provenance = manifest.provenance
+    assert provenance.sha256 == sha256(source).hexdigest()
+    assert (provenance.source_id, provenance.base_directory) == (SOURCE_ID, "inputs")
+    assert provenance.manifest_revision == manifest.manifest_revision
+    assert provenance.distribution is provenance.distribution_version is None
+    for key, record in manifest.records.items():
+        assert key == record.id
+        assert record.provenance is provenance
+        assert record.extension_data is manifest.extension_data
+    extra = manifest.extension_data["vendor.optional"]["extra"]
+    assert isinstance(extra, tuple)
+    for mapping, key in (
+        (manifest.records, schema.id),
+        (manifest.aliases, "schema/example"),
+        (manifest.extension_data, "vendor.optional"),
+        (manifest.extension_data["vendor.optional"], "published"),
+        (extra[0], "count"),
+        (schema.engine_settings["stages"][1], "strict"),
+    ):
+        assert type(mapping) is MappingProxyType
+        with pytest.raises(TypeError):
+            mapping[key] = "replace"
+
+
+@pytest.mark.parametrize("buffer", [bytes, bytearray, memoryview])
+def test_empty_manifest_and_supported_input_buffers(buffer):
+    source = ENVELOPE.encode("utf-8")
+    manifest = ManifestReader.read(buffer(source), source_id=SOURCE_ID)
+    assert manifest.provenance.sha256 == sha256(source).hexdigest()
+    assert manifest.provenance.base_directory is None
+    assert manifest.aliases == manifest.extension_data == manifest.records == {}
+    assert manifest.required_extensions == ()
+
+
+def test_text_is_not_a_manifest_source():
+    with pytest.raises(TypeError, match="bytes"):
+        ManifestReader.read(ENVELOPE, source_id=SOURCE_ID)
+
+
+@pytest.mark.parametrize("version", ["2", "1.0", "true", '"2"'])
+@pytest.mark.parametrize("later_error", ["", "mystery = 1\n"])
+def test_unsupported_version_has_precedence(version, later_error):
+    with pytest.raises(CatalogCompatibilityError) as caught:
+        read(later_error + ENVELOPE.replace("= 1", f"= {version}", 1))
+    message = str(caught.value)
+    assert "supported" in message and "1" in message
+    assert ({"true": "True", '"2"': "2"}.get(version, version)) in message
+    assert message.endswith("at /catalog_version")
+    assert not hasattr(caught.value, "pointer")
+    assert not hasattr(caught.value, "path")
+
+
+@pytest.mark.parametrize("later_error", ["", "aliases = 1\n"])
+def test_unsupported_extension_has_precedence(later_error):
+    with pytest.raises(CatalogCompatibilityError) as caught:
+        read(
+            ENVELOPE + later_error + 'required_extensions = ["vendor.ok", "vendor.bad"]',
+            supported_extensions=("vendor.ok",),
+        )
+    assert "vendor.bad" in str(caught.value)
+    assert str(caught.value).endswith("at /required_extensions/1")
+
+
+@pytest.mark.parametrize(
+    ("source", "error", "pointer", "message"),
+    [
+        ('"a~/b" = 1', CatalogDefinitionError, "/catalog_version", "required"),
+        ('catalog_version = 1\n"a~/b" = 1', CatalogDefinitionError, "/a~0~1b", "a~/b"),
+        (
+            "catalog_version = 1\nmanifest_revision = false",
+            CatalogDefinitionError,
+            "/namespace",
+            "required",
+        ),
+        (
+            "catalog_version = 1\nnamespace = false",
+            CatalogDefinitionError,
+            "/manifest_revision",
+            "required",
+        ),
+        (
+            ENVELOPE.replace('"demo"', '["demo"]') + "required_extensions = 1",
+            CatalogIdentityError,
+            "/namespace",
+            "string",
+        ),
+        (ENVELOPE.replace('"demo"', '"a b"'), CatalogIdentityError, "/namespace", "namespace"),
+        (
+            ENVELOPE.replace('"r1"', "1") + "required_extensions = 1",
+            CatalogIdentityError,
+            "/manifest_revision",
+            "string",
+        ),
+        (ENVELOPE.replace('"r1"', '"a/b"'), CatalogIdentityError, "/manifest_revision", "revision"),
+        (
+            ENVELOPE + 'required_extensions = "vendor"\nextensions = 1',
+            CatalogDefinitionError,
+            "/required_extensions",
+            "array",
+        ),
+        (
+            ENVELOPE + "required_extensions = {}",
+            CatalogDefinitionError,
+            "/required_extensions",
+            "array",
+        ),
+        (
+            ENVELOPE + 'required_extensions = [""]',
+            CatalogDefinitionError,
+            "/required_extensions/0",
+            "extension",
+        ),
+        (
+            ENVELOPE + "required_extensions = [false]",
+            CatalogDefinitionError,
+            "/required_extensions/0",
+            "extension",
+        ),
+        (
+            ENVELOPE + 'required_extensions = ["vendor/x"]',
+            CatalogDefinitionError,
+            "/required_extensions/0",
+            "extension",
+        ),
+        (ENVELOPE + "aliases = 1\nextensions = 1", CatalogDefinitionError, "/extensions", "table"),
+        (
+            ENVELOPE + '[extensions."bad/~"]',
+            CatalogDefinitionError,
+            "/extensions/bad~1~0",
+            "namespace",
+        ),
+        (
+            ENVELOPE + 'extensions = {"vendor.example" = true}',
+            CatalogDefinitionError,
+            "/extensions/vendor.example",
+            "table",
+        ),
+        (ENVELOPE + "providers = 1\naliases = 1", CatalogDefinitionError, "/aliases", "table"),
+        (ENVELOPE + "providers = 1\nresources = 1", CatalogDefinitionError, "/providers", "table"),
+        (ENVELOPE + "schemas.z = 1\nschemas.a = 1", CatalogDefinitionError, "/schemas/z", "table"),
+    ],
+)
+def test_envelope_errors_follow_validation_order(source, error, pointer, message):
+    with pytest.raises(error, match=message) as caught:
+        read(source)
+    assert caught.value.pointer == pointer
+
+
+def test_unknown_root_key_lists_every_accepted_key():
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(ENVELOPE + 'unexpected = "value"')
+    assert caught.value.pointer == "/unexpected"
+    prefix, expected = str(caught.value).split("; expected keys: ")
+    assert "'unexpected'" in prefix
+    assert set(expected.split(", ")) == {
+        "catalog_version",
+        "namespace",
+        "manifest_revision",
+        "aliases",
+        "required_extensions",
+        "extensions",
+        "resources",
+        "schemas",
+        "formats",
+        "profiles",
+        "transforms",
+        "providers",
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("catalog:demo/schema/example@1", '"schema/example@1"'),
+        ("schema/example@1", '"schema/example@1"'),
+        ("unknown/example", '"schema/example@1"'),
+        ("schema/a~b", '"schema/example@1"'),
+        ("schema/example", "1"),
+        ("schema/example", '"schema/example"'),
+        ("schema/example", '"schema/"'),
+        ("schema/example", '"format/example@1"'),
+        ("schema/example", '"catalog:other/schema/example@1"'),
+    ],
+)
+def test_invalid_alias_points_to_its_escaped_key(key, value):
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(ENVELOPE + f'\n[aliases]\n"{key}" = {value}\n')
+    assert caught.value.pointer == "/aliases/" + key.replace("~", "~0").replace("/", "~1")
+    assert "alias" in str(caught.value)
+
+
+def test_alias_can_target_absent_record_by_canonical_spelling():
+    manifest = read(ENVELOPE + '[aliases]\n"schema/example" = "catalog:demo/schema/elsewhere@1"')
+    assert not manifest.records
+    assert manifest.aliases["schema/example"].to_id() == CatalogId.parse(
+        "catalog:demo/schema/elsewhere@1"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "error", "pointer", "message"),
+    [
+        ('[resources."a/~b"]\nrevision = "1"', CatalogIdentityError, "/resources/a~1~0b", "name"),
+        ("[schemas.x]", CatalogDefinitionError, "/schemas/x/revision", "required"),
+        ("[schemas.x]\nrevision = false", CatalogIdentityError, "/schemas/x/revision", "string"),
+        ('[schemas.x]\nrevision = "x/y"', CatalogIdentityError, "/schemas/x/revision", "revision"),
+        (
+            '[formats.x]\nrevision = "1"',
+            CatalogDefinitionError,
+            "/formats/x/representation",
+            "required",
+        ),
+        (
+            '[profiles.demo]\nrevision = "1"\nsource_format = "format/doc"',
+            CatalogDefinitionError,
+            "/profiles/demo/actions",
+            "required",
+        ),
+        (
+            "[providers.p]\n" + PROVIDER + 'remediation = ""',
+            CatalogDefinitionError,
+            "/providers/p/remediation",
+            "table",
+        ),
+        (
+            "[providers.p]\n" + PROVIDER + "remediation = {}",
+            CatalogDefinitionError,
+            "/providers/p/remediation",
+            "summary",
+        ),
+        (
+            "[providers.p]\n" + PROVIDER + 'remediation = { summary = " " }',
+            CatalogDefinitionError,
+            "/providers/p/remediation/summary",
+            "nonblank",
+        ),
+        (
+            "[providers.p]\n" + PROVIDER + "remediation = { summary = 1 }",
+            CatalogDefinitionError,
+            "/providers/p/remediation/summary",
+            "string",
+        ),
+        (
+            "[providers.p]\n" + PROVIDER + 'remediation = { summary = "fix", adapter_id = "" }',
+            CatalogDefinitionError,
+            "/providers/p/remediation/adapter_id",
+            "nonblank",
+        ),
+        (
+            "[providers.p]\n" + PROVIDER + 'remediation = { summary = "fix", alternatives = "x" }',
+            CatalogDefinitionError,
+            "/providers/p/remediation/alternatives",
+            "array",
+        ),
+        (
+            "[providers.p]\n"
+            + PROVIDER
+            + 'remediation = { summary = "fix", alternatives = ["x", " "] }',
+            CatalogDefinitionError,
+            "/providers/p/remediation/alternatives/1",
+            "nonblank",
+        ),
+        (
+            "[providers.p]\n" + PROVIDER + 'remediation = { summary = "fix", "x/~" = 0 }',
+            CatalogDefinitionError,
+            "/providers/p/remediation/x~1~0",
+            "expected keys",
+        ),
+        (
+            '[formats.x]\nrevision = "1"\nrepresentation = "resource-package"\npackage_members = ["same", "same"]',
+            CatalogDefinitionError,
+            "/formats/x/package_members/1",
+            "duplicate",
+        ),
+    ],
+)
+def test_record_header_and_special_field_errors(source, error, pointer, message):
+    with pytest.raises(error, match=message) as caught:
+        read(ENVELOPE + source)
+    assert caught.value.pointer == pointer
+
+
+@pytest.mark.parametrize("key", ["namespace", "provenance", "extension_data", "name", "a/b~"])
+def test_unknown_record_keys_report_the_allowed_fields(key):
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(ENVELOPE + f'[schemas.x]\nrevision = "1"\n"{key}" = 1')
+    assert caught.value.pointer == "/schemas/x/" + key.replace("~", "~0").replace("/", "~1")
+    prefix, expected = str(caught.value).split("; expected keys: ")
+    assert repr(key) in prefix
+    assert set(expected.split(", ")) == {
+        "revision",
+        "description",
+        "language",
+        "resource",
+        "namespaces",
+        "engine_settings",
+        "suggested_for",
+    }
+
+
+@pytest.mark.parametrize(
+    ("actions", "suffix", "message"),
+    [
+        ("false", "/actions", "array"),
+        ("[false]", "/actions/0", "table"),
+        ('[{ kind = "gate" }]', "/actions/0/id", "required"),
+        ('[{ id = "x" }]', "/actions/0/kind", "required"),
+        ('[{ id = 1, kind = "gate" }]', "/actions/0/id", "string"),
+        ('[{ id = "x", kind = 1 }]', "/actions/0/kind", "string"),
+        ('[{ id = "x", kind = "group", actions = 1 }]', "/actions/0/actions", "array"),
+        ('[{ id = "x", kind = "group" }]', "/actions/0/actions", "requires"),
+        (
+            '[{ id = "x", kind = "validate", scheam = "x" }]',
+            "/actions/0/scheam",
+            "expected keys: id, kind, schema, select, required, options",
+        ),
+        (
+            '[{ id = "x", kind = "validate", schema = "schema/x", importer = false }]',
+            "/actions/0/importer",
+            "expected keys: id, kind, schema, select, required, options",
+        ),
+        ('[{ id = "x", kind = "gate", require = ["x", false] }]', "/actions/0/require/1", "string"),
+        (
+            '[{ id = "x", kind = "gate", require = [] }, { id = "y", kind = "gate", require = [] }, { id = "z", kind = "gate", require = [] }, { id = "x", kind = "gate", require = [] }]',
+            "/actions/3",
+            "duplicate action ID",
+        ),
+        (
+            '[{ id = "g", kind = "group", actions = [{ id = "x", kind = "gate", require = [] }, { id = "x", kind = "gate", require = [] }] }]',
+            "/actions/0/actions/1",
+            "duplicate action ID",
+        ),
+        (
+            '[{ id = "x", kind = "gate", require = [] }, { id = "y", kind = "gate", require = [] }, { id = "z", kind = "gate", require = [] }, { id = "g", kind = "group", actions = [{ id = "a", kind = "gate", require = [] }, { id = "b", kind = "unknown" }] }]',
+            "/actions/3/actions/1/kind",
+            "unknown action kind",
+        ),
+    ],
+)
+def test_action_error_points_to_the_specific_action_or_operand(actions, suffix, message):
+    with pytest.raises(CatalogDefinitionError, match=message) as caught:
+        read(
+            ENVELOPE
+            + f'[profiles.demo]\nrevision = "1"\nsource_format = "format/x"\nactions = {actions}'
+        )
+    assert caught.value.pointer == "/profiles/demo" + suffix
+
+
+@pytest.mark.parametrize(
+    ("source", "record_pointer", "path"),
+    [
+        ('[resources.example]\nrevision = "1"\n' + RESOURCE, "/resources/example", ()),
+        (
+            '[resources.example]\nrevision = "1"\npath = "x"\nmedia_type = "text/xml"\nsha256 = "x"',
+            "/resources/example",
+            ("sha256",),
+        ),
+        (
+            '[schemas.x]\nrevision = "1"\nlanguage = "xsd"\nresource = "resource/x"\nnamespaces = ["urn:demo", ""]',
+            "/schemas/x",
+            ("namespaces", 1),
+        ),
+        (
+            "[providers.p]\n"
+            + PROVIDER
+            + 'requirements = [{kind = "python", distribution = "x"}, {kind = "executable", name = "tool", incompatible_with = false}]',
+            "/providers/p",
+            ("requirements", 1, "incompatible_with"),
+        ),
+        (
+            "[providers.p]\n"
+            + PROVIDER
+            + 'requirements = [{kind = "python", distribution = "x"}, {name = "tool"}]',
+            "/providers/p",
+            ("requirements", 1, "kind"),
+        ),
+        (
+            "[providers.p]\n"
+            + PROVIDER
+            + 'requirements = [{kind = "python", distribution = "x", "x/~" = "bad"}]',
+            "/providers/p",
+            ("requirements", 0, "x/~"),
+        ),
+        (
+            "[providers.p]\n"
+            + PROVIDER
+            + 'requirements = [{kind = "python", distribution = "x", version = "2"}]',
+            "/providers/p",
+            ("requirements", 0, "incompatible_with"),
+        ),
+    ],
+)
+def test_reader_preserves_constructor_error_and_appends_its_path(source, record_pointer, path):
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(ENVELOPE + source)
+    error = caught.value
+    assert error.pointer == record_pointer + "".join(
+        "/" + str(part).replace("~", "~0").replace("/", "~1") for part in path
+    )
+    assert error.path == path
+    assert type(error.__cause__) is CatalogDefinitionError
+    assert error.__cause__.path == path and error.__cause__.pointer is None
+    assert str(error.__cause__) == str(error)
+
+
+def test_duplicate_provider_entry_points_point_to_the_later_provider():
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(ENVELOPE + "[providers.z]\n" + PROVIDER + "[providers.a]\n" + PROVIDER)
+    assert caught.value.pointer == "/providers/a/entry_point"
+    assert "catalog:demo/provider/z@1" in str(caught.value)
+    assert "catalog:demo/provider/a@1" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("kind", "key", "expected"),
+    [
+        ('kind = "python", ', "unexpected", "kind, distribution, version, incompatible_with"),
+        ('kind = "python", ', "name", "kind, distribution, version, incompatible_with"),
+        ("", "unexpected", "kind, distribution, name, version, incompatible_with"),
+    ],
+)
+def test_unknown_requirement_key_lists_expected_keys(kind, key, expected):
+    requirement = f'requirements = [{{ {kind}distribution = "x", {key} = "y" }}]'
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(ENVELOPE + "[providers.p]\n" + PROVIDER + requirement)
+    assert caught.value.pointer == f"/providers/p/requirements/0/{key}"
+    assert str(caught.value).endswith(f"expected keys: {expected}")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "broken = }",
+        "[schemas.x]\n[schemas.x]",
+        '[aliases]\n"schema/x" = "schema/x@1"\n"schema/x" = "schema/x@2"',
+    ],
+)
+def test_native_parse_errors_keep_source_name_and_parser_cause(text):
+    with pytest.raises(TomlParseError) as caught:
+        read(ENVELOPE + text)
+    assert caught.value.source == SOURCE_ID
+    assert str(caught.value).startswith(f"{SOURCE_ID}:")
+    assert isinstance(caught.value.__cause__, tomllib.TOMLDecodeError)
+
+
+@pytest.mark.parametrize(
+    ("text", "limits", "budget"),
+    [
+        ("#" + "x" * 4_194_304, None, "max_bytes=4194304"),
+        ("extensions = { vendor = { v = " + "[" * 64 + "0" + "]" * 64 + "}}", None, "max_depth=64"),
+        ("extensions = { vendor = { v = [" + "0," * 100_000 + "]}}", None, "max_values=100000"),
+        ("", TomlLimits(max_bytes=8), "max_bytes=8"),
+        ("extensions = { vendor = {} }", TomlLimits(max_depth=2), "max_depth=2"),
+        ("", TomlLimits(max_values=3), "max_values=3"),
+        ("#" + "x" * 4_194_304, TomlLimits(max_depth=10), "max_bytes=4194304"),
+    ],
+)
+def test_native_limit_errors_enforce_defaults_and_caller_overrides(text, limits, budget):
+    with pytest.raises(TomlLimitError, match=budget):
+        read(ENVELOPE + text, limits=limits)
+
+
+def test_caller_limit_can_raise_a_default_budget():
+    source = ENVELOPE + "#" + "x" * 4_194_304
+    manifest = read(source, limits=TomlLimits(max_bytes=len(source)))
+    assert manifest.provenance.sha256 == sha256(source.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "pointer"),
+    [
+        ({"source_id": " "}, "/source_id"),
+        ({"source_id": SOURCE_ID, "base_directory": ""}, "/base_directory"),
+    ],
+)
+def test_invalid_provenance_preserves_constructor_rules(kwargs, pointer):
+    with pytest.raises(CatalogDefinitionError) as caught:
+        ManifestReader.read(ENVELOPE.encode(), **kwargs)
+    assert caught.value.pointer == pointer
+    assert str(caught.value) == str(caught.value.__cause__)
+
+
+def test_non_native_provenance_type_error_is_not_wrapped():
+    with pytest.raises(TypeError, match="base_directory") as caught:
+        read(ENVELOPE, base_directory=Path("inputs"))
+    assert caught.value.__cause__ is None

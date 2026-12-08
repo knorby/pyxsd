@@ -1,0 +1,66 @@
+catalog_version = 1
+namespace = "example.demo"
+manifest_revision = "2026-12-06"
+required_extensions = ["vendor.required"]
+
+[schemas.example]
+revision = "2"
+language = "xsd"
+resource = "resource/archive@1"
+namespaces = ["urn:example"]
+engine_settings = { active = true, passes = 2, cutoff = 0.75, stages = ["parse", { strict = false }] }
+suggested_for = ["format/package@3"]
+
+[resources.archive]
+revision = "1"
+path = "examples.zip"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+media_type = "application/zip"
+archive_entry = "schemas/example.xsd"
+entry_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[formats.package]
+revision = "3"
+representation = "resource-package"
+package_members = ["schemas/example.xsd", "content/data.xml"]
+importer = "transform/convert@4"
+exporter = "catalog:example.demo/transform/convert@4"
+suggested_schemas = ["schema/example@2"]
+resource_bag = ["resource/archive@1", "resource/content@7"]
+
+[aliases]
+"schema/example" = "schema/example@2"
+
+[profiles.demo]
+revision = "4"
+source_format = "format/package@3"
+actions = [
+  { id = "group", kind = "group", actions = [
+    { id = "check", kind = "validate", schema = "schema/example@2", required = true },
+    { id = "collect", kind = "group", actions = [{ id = "gate", kind = "gate", require = ["check"] }] },
+  ] },
+]
+
+[providers.example]
+revision = "6"
+kind = "python"
+distribution = "example"
+entry_point = "example:provide"
+capabilities = ["convert"]
+requirements = [
+  { kind = "python", distribution = "example" },
+  { kind = "executable", name = "example", version = ">=2", incompatible_with = "convert before 2" },
+]
+settings = { enabled = true }
+remediation = { summary = "Provide the optional adapter", adapter_id = "example", capabilities = ["convert"], configuration_keys = ["engine"], documentation_links = ["https://example.invalid/help"], alternatives = ["other"] }
+
+[transforms.convert]
+revision = "4"
+input = "format/package@3"
+output = "format/package@3"
+provider = "provider/example@6"
+capability = "convert"
+
+[extensions."vendor.optional"]
+published = 2026-12-06T12:30:00Z
+extra = [{ count = 5 }]

@@ -1,4 +1,4 @@
-"""Catalog identities, immutable records, and catalog errors."""
+"""Catalog identities, immutable records, manifest reading, and errors."""
 
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +15,9 @@ __all__ = [
     "CatalogRecord",
     "CatalogRef",
     "FormatRecord",
+    "Manifest",
     "ManifestProvenance",
+    "ManifestReader",
     "PackageLocator",
     "ProfileRecord",
     "ProviderProbeError",
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
         UnsupportedCatalogEntry,
     )
     from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
+    from pyxsd.catalog.manifest import Manifest, ManifestReader
     from pyxsd.catalog.records import (
         ActionSpec,
         CatalogRecord,
@@ -61,6 +64,10 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> Any:
+    if name in ("Manifest", "ManifestReader"):
+        from pyxsd.catalog import manifest
+
+        return getattr(manifest, name)
     if name in ("CatalogId", "CatalogKind", "CatalogRef"):
         from pyxsd.catalog import ids
 

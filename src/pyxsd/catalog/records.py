@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import date, datetime, time
 from ipaddress import AddressValueError, IPv6Address
@@ -23,7 +24,6 @@ from urllib.parse import urlsplit
 
 from pyxsd.catalog.errors import (
     CatalogDefinitionError,
-    CatalogError,
     CatalogIdentityError,
     Remediation,
 )
@@ -69,21 +69,30 @@ _NATIVE_SCALAR_TYPES = (str, int, float, bool, date, time)
 _IDENTITY_FIELDS = ("namespace", "name", "revision")
 _OPTIONAL_TEXT = (str, type(None))
 _REF_TYPES = (CatalogRef, str)
+_Path: TypeAlias = tuple[str | int, ...]
 
 
-def _nonblank_text(value: str, label: str) -> str:
+@contextmanager
+def _prefix_path(*prefix: str | int) -> Iterator[None]:
+    try:
+        yield
+    except (CatalogDefinitionError, CatalogIdentityError) as error:
+        raise type(error)(error.message, path=prefix + error.path) from error
+
+
+def _nonblank_text(value: str, label: str, path: _Path) -> str:
     text = str.__str__(value)
     if not text.strip():
-        raise CatalogDefinitionError(f"{label} must be a nonblank string")
+        raise CatalogDefinitionError(f"{label} must be a nonblank string", path=path)
     return text
 
 
 def _optional_text(value: str | None, label: str) -> str | None:
-    return None if value is None else _nonblank_text(value, label)
+    return None if value is None else _nonblank_text(value, label, (label,))
 
 
 def _text_array(value: Sequence[str], label: str) -> tuple[str, ...]:
-    return tuple(_nonblank_text(item, label) for item in value)
+    return tuple(_nonblank_text(item, label, (label, index)) for index, item in enumerate(value))
 
 
 def _is_array(value: object) -> TypeGuard[Sequence[object]]:
@@ -115,11 +124,17 @@ class _ArgumentTypes:
     """Collect the first type mismatch, with non-native values taking precedence."""
 
     def __init__(self) -> None:
-        self.error: CatalogError | None = None
+        self.error: CatalogDefinitionError | CatalogIdentityError | None = None
         self.ancestors: set[int] = set()
 
     def check(
-        self, label: str, value: object, shape: _Shape, *, report_misplaced_actions: bool = False
+        self,
+        label: str,
+        value: object,
+        shape: _Shape,
+        path: _Path,
+        *,
+        report_misplaced_actions: bool = False,
     ) -> None:
         if shape is None:
             if isinstance(value, Mapping):
@@ -129,20 +144,26 @@ class _ArgumentTypes:
             elif isinstance(value, _NATIVE_SCALAR_TYPES):
                 return
             elif report_misplaced_actions and isinstance(value, ActionSpec):
-                self._mismatch(label, "native TOML data outside group.actions")
+                self._mismatch(label, "native TOML data outside group.actions", path)
                 return
             else:
                 raise TypeError(f"{label} must contain native TOML values")
 
         if isinstance(shape, _TableOf):
             if isinstance(value, Mapping):
-                self._table(label, value, shape, report_misplaced_actions=report_misplaced_actions)
+                self._table(
+                    label, value, shape, path, report_misplaced_actions=report_misplaced_actions
+                )
                 return
             expected = "a table"
         elif isinstance(shape, _ArrayOf):
             if _is_array(value) and isinstance(value, shape.container):
                 self._array(
-                    label, value, shape.item, report_misplaced_actions=report_misplaced_actions
+                    label,
+                    value,
+                    shape.item,
+                    path,
+                    report_misplaced_actions=report_misplaced_actions,
                 )
                 return
             expected = "a tuple" if shape.container is tuple else "an array"
@@ -154,13 +175,13 @@ class _ArgumentTypes:
             expected = " or ".join(names)
 
         # A wrong-shaped container may still contain a non-native value.
-        self.check(label, value, None, report_misplaced_actions=report_misplaced_actions)
-        self._mismatch(label, expected)
+        self.check(label, value, None, path, report_misplaced_actions=report_misplaced_actions)
+        self._mismatch(label, expected, path)
 
-    def _mismatch(self, label: str, expected: str) -> None:
+    def _mismatch(self, label: str, expected: str, path: _Path) -> None:
         if self.error is None:
             error = CatalogIdentityError if label in _IDENTITY_FIELDS else CatalogDefinitionError
-            self.error = error(f"{label} must be {expected}")
+            self.error = error(f"{label} must be {expected}", path=path)
 
     def _enter(self, label: str, value: object) -> None:
         if id(value) in self.ancestors:
@@ -172,6 +193,7 @@ class _ArgumentTypes:
         label: str,
         value: Mapping[object, object],
         shape: _TableOf,
+        path: _Path,
         *,
         report_misplaced_actions: bool,
     ) -> None:
@@ -186,6 +208,7 @@ class _ArgumentTypes:
                 f"{label}.{member}",
                 item,
                 member_shape,
+                (*path, member),
                 report_misplaced_actions=report_misplaced_actions
                 and member_shape is not _GROUP_ACTIONS,
             )
@@ -196,12 +219,19 @@ class _ArgumentTypes:
         label: str,
         value: Sequence[object],
         shape: _Shape,
+        path: _Path,
         *,
         report_misplaced_actions: bool,
     ) -> None:
         self._enter(label, value)
-        for item in value:
-            self.check(label, item, shape, report_misplaced_actions=report_misplaced_actions)
+        for index, item in enumerate(value):
+            self.check(
+                label,
+                item,
+                shape,
+                (*path, index),
+                report_misplaced_actions=report_misplaced_actions,
+            )
         self.ancestors.remove(id(value))
 
     def finish(self) -> None:
@@ -212,7 +242,7 @@ class _ArgumentTypes:
 def _check_types(value: object, **fields: _Shape) -> None:
     check = _ArgumentTypes()
     for label, shape in fields.items():
-        check.check(label, getattr(value, label), shape)
+        check.check(label, getattr(value, label), shape, (label,))
     check.finish()
 
 
@@ -232,6 +262,12 @@ def _native_table(value: Mapping[str, NativeInput]) -> Mapping[str, NativeValue]
     return MappingProxyType({str.__str__(key): _freeze(item) for key, item in value.items()})
 
 
+def _freeze_extensions(
+    value: Mapping[str, Mapping[str, NativeInput]],
+) -> Mapping[str, Mapping[str, NativeValue]]:
+    return MappingProxyType({str.__str__(key): _native_table(item) for key, item in value.items()})
+
+
 def _scalar_table(value: Mapping[str, NativeScalar]) -> Mapping[str, NativeScalar]:
     return MappingProxyType({str.__str__(key): _scalar(item) for key, item in value.items()})
 
@@ -239,14 +275,18 @@ def _scalar_table(value: Mapping[str, NativeScalar]) -> Mapping[str, NativeScala
 def _sha256(value: str, label: str) -> str:
     digest = str.__str__(value)
     if _DIGEST.fullmatch(digest) is None:
-        raise CatalogDefinitionError(f"{label} must contain exactly 64 lowercase hex digits")
+        raise CatalogDefinitionError(
+            f"{label} must contain exactly 64 lowercase hex digits", path=(label,)
+        )
     return digest
 
 
 def _media_type(value: str) -> str:
     text = str.__str__(value).strip()
     if _MEDIA_TYPE.fullmatch(text) is None:
-        raise CatalogDefinitionError("media_type must be an ASCII type/subtype without parameters")
+        raise CatalogDefinitionError(
+            "media_type must be an ASCII type/subtype without parameters", path=("media_type",)
+        )
     return text.lower()
 
 
@@ -258,11 +298,13 @@ def validate_archive_entry(value: str) -> str:
     raise :exc:`TypeError`.
     """
     check = _ArgumentTypes()
-    check.check("archive_entry", value, str)
+    check.check("archive_entry", value, str, ("archive_entry",))
     check.finish()
     name = str.__str__(value)
     if "\\" in name or "\0" in name or any(part in ("", ".", "..") for part in name.split("/")):
-        raise CatalogDefinitionError("archive_entry must be a canonical relative POSIX name")
+        raise CatalogDefinitionError(
+            "archive_entry must be a canonical relative POSIX name", path=("archive_entry",)
+        )
     return name
 
 
@@ -270,48 +312,54 @@ def _resource_url(value: str) -> str:
     url = str.__str__(value)
     message = "url must be a valid absolute HTTPS URL with a host and no userinfo or fragment"
     if _MALFORMED_URL.search(url):
-        raise CatalogDefinitionError(message)
+        raise CatalogDefinitionError(message, path=("url",))
     try:
         parts = urlsplit(url)
         _ = parts.port
     except ValueError as exc:
-        raise CatalogDefinitionError(message) from exc
+        raise CatalogDefinitionError(message, path=("url",)) from exc
     authority = _HTTPS_AUTHORITY.fullmatch(parts.netloc)
     if parts.scheme.lower() != "https" or authority is None:
-        raise CatalogDefinitionError(message)
+        raise CatalogDefinitionError(message, path=("url",))
     ipv6 = authority["ipv6"]
     if ipv6 is not None:
         try:
             IPv6Address(ipv6)
         except AddressValueError as exc:
-            raise CatalogDefinitionError(message) from exc
+            raise CatalogDefinitionError(message, path=("url",)) from exc
     return url
 
 
 def _resource_path(value: str) -> str:
     path = str.__str__(value)
     if not path or "\0" in path or ".." in re.split(r"[/\\]", path):
-        raise CatalogDefinitionError("path must be non-empty and contain no NUL or parent segment")
+        raise CatalogDefinitionError(
+            "path must be non-empty and contain no NUL or parent segment", path=("path",)
+        )
     return path
 
 
-def _ref(value: _RefInput, namespace: str, kind: CatalogKind, label: str) -> CatalogRef:
+def _ref(
+    value: _RefInput, namespace: str, kind: CatalogKind, label: str, *indices: int
+) -> CatalogRef:
     if isinstance(value, str):
         try:
             ref = CatalogRef.parse(value, default_namespace=namespace)
         except CatalogIdentityError as exc:
-            raise CatalogDefinitionError(f"{label}: {exc}") from exc
+            raise CatalogDefinitionError(f"{label}: {exc}", path=(label, *indices)) from exc
     else:
         ref = value
     if ref.kind is not kind:
-        raise CatalogDefinitionError(f"{label} must refer to a {kind.value} record")
+        raise CatalogDefinitionError(
+            f"{label} must refer to a {kind.value} record", path=(label, *indices)
+        )
     return ref
 
 
 def _refs(
     value: Sequence[_RefInput], namespace: str, kind: CatalogKind, label: str
 ) -> tuple[CatalogRef, ...]:
-    return tuple(_ref(ref, namespace, kind, label) for ref in value)
+    return tuple(_ref(ref, namespace, kind, label, index) for index, ref in enumerate(value))
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,12 +378,16 @@ class PackageLocator:
         _check_types(self, anchor=str, directory=str)
         anchor = str.__str__(self.anchor)
         if not all(part.isidentifier() for part in anchor.split(".")):
-            raise CatalogDefinitionError("anchor must be a dotted module name")
+            raise CatalogDefinitionError("anchor must be a dotted module name", path=("anchor",))
         directory = str.__str__(self.directory)
         if directory.startswith("/") or "\\" in directory or "\0" in directory:
-            raise CatalogDefinitionError("directory must be a package-relative POSIX directory")
+            raise CatalogDefinitionError(
+                "directory must be a package-relative POSIX directory", path=("directory",)
+            )
         if ".." in directory.split("/"):
-            raise CatalogDefinitionError("directory must not contain a parent segment")
+            raise CatalogDefinitionError(
+                "directory must not contain a parent segment", path=("directory",)
+            )
         object.__setattr__(self, "anchor", anchor)
         object.__setattr__(self, "directory", directory)
 
@@ -344,10 +396,13 @@ class PackageLocator:
 class ManifestProvenance:
     """Evidence identifying the source and bytes of a manifest.
 
-    At most one of ``base_directory`` and ``package`` may be set.
-    ``distribution_version`` describes an installed distribution; it does
-    not control the catalog or manifest revision. Invalid manifest evidence
-    raises :exc:`CatalogDefinitionError`.
+    Text fields are nonblank strings. ``sha256`` is 64 lowercase hex digits
+    and ``manifest_revision`` is an identity token. At most one of the local
+    ``base_directory`` and the :class:`PackageLocator` ``package`` may be set.
+    ``distribution_version`` is informational.
+
+    :raises CatalogDefinitionError: A native value violates an evidence rule.
+    :raises TypeError: A value has an unsupported Python type.
     """
 
     source_id: str
@@ -374,9 +429,14 @@ class ManifestProvenance:
             entry_point=_OPTIONAL_TEXT,
             manifest_path=_OPTIONAL_TEXT,
         )
-        object.__setattr__(self, "source_id", _nonblank_text(self.source_id, "source_id"))
+        object.__setattr__(
+            self, "source_id", _nonblank_text(self.source_id, "source_id", ("source_id",))
+        )
         object.__setattr__(self, "sha256", _sha256(self.sha256, "sha256"))
-        revision = _token(self.manifest_revision, "manifest_revision", error=CatalogDefinitionError)
+        with _prefix_path("manifest_revision"):
+            revision = _token(
+                self.manifest_revision, "manifest_revision", error=CatalogDefinitionError
+            )
         object.__setattr__(self, "manifest_revision", revision)
         for label in (
             "base_directory",
@@ -439,20 +499,14 @@ class _Record:
         )
 
     def __post_init__(self) -> None:
-        identity = self.id
-        object.__setattr__(self, "namespace", identity.namespace)
-        object.__setattr__(self, "name", identity.name)
-        object.__setattr__(self, "revision", identity.revision)
+        for label in _IDENTITY_FIELDS:
+            with _prefix_path(label):
+                object.__setattr__(self, label, _token(getattr(self, label), label))
         object.__setattr__(self, "description", str.__str__(self.description))
         object.__setattr__(
             self,
             "extension_data",
-            MappingProxyType(
-                {
-                    str.__str__(key): _native_table(value)
-                    for key, value in self.extension_data.items()
-                }
-            ),
+            _freeze_extensions(self.extension_data),
         )
 
     @property
@@ -465,9 +519,17 @@ class _Record:
 class ResourceRecord(_Record):
     """A checksummed resource at exactly one HTTPS URL or local path.
 
-    ``sha256`` identifies the source bytes. ``entry_sha256`` is permitted
-    only when ``archive_entry`` selects a canonical POSIX member.
-    Construction validates metadata without opening the resource.
+    The absolute HTTPS URL must have a valid host and no userinfo or fragment;
+    a local path cannot contain NUL or parent segments. Digests are 64 lowercase
+    hex digits. ``entry_sha256`` requires a canonical POSIX ``archive_entry``.
+    ``media_type`` is a normalized ASCII type/subtype without parameters,
+    ``byte_size`` is a non-negative integer excluding booleans, and optional
+    license and role text must be nonblank. Extension tables accept native
+    data including dictionaries and lists; all containers are copied and frozen.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a resource rule.
+    :raises TypeError: A value has an unsupported Python type.
     """
 
     _catalog_kind: ClassVar[CatalogKind] = CatalogKind.RESOURCE
@@ -527,22 +589,31 @@ class ResourceRecord(_Record):
         if self.entry_sha256 is not None:
             object.__setattr__(self, "entry_sha256", _sha256(self.entry_sha256, "entry_sha256"))
         if self.byte_size is not None and self.byte_size < 0:
-            raise CatalogDefinitionError("byte_size must be non-negative")
+            raise CatalogDefinitionError("byte_size must be non-negative", path=("byte_size",))
         object.__setattr__(self, "license", _optional_text(self.license, "license"))
         object.__setattr__(self, "role", _optional_text(self.role, "role"))
         if (self.url is None) == (self.path is None):
-            raise CatalogDefinitionError("resource requires exactly one of url or path")
+            raise CatalogDefinitionError("resource requires exactly one of url or path", path=())
         if self.entry_sha256 is not None and self.archive_entry is None:
-            raise CatalogDefinitionError("entry_sha256 requires an archive_entry")
+            raise CatalogDefinitionError(
+                "entry_sha256 requires an archive_entry", path=("archive_entry",)
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SchemaRecord(_Record):
     """A schema language and resource, with optional native engine settings.
 
-    Reference strings are parsed relative to this record's namespace.
-    The resource must be a resource reference; ``suggested_for`` takes
-    format references. References are not looked up during construction.
+    ``language`` is ``xsd``, ``rng``, ``rnc``, ``schematron``, ``nvdl``, or
+    ``json-schema``. Reference values take a :class:`CatalogRef` or a string
+    parsed relative to this namespace; ``resource`` refers to a resource and
+    ``suggested_for`` to formats. Lists are accepted for nonblank namespaces
+    and suggested formats. Settings and extension tables accept native data,
+    including dictionaries and lists, and are copied and frozen.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a schema rule.
+    :raises TypeError: A value has an unsupported Python type.
     """
 
     _catalog_kind: ClassVar[CatalogKind] = CatalogKind.SCHEMA
@@ -581,7 +652,9 @@ class SchemaRecord(_Record):
         _Record.__post_init__(self)
         language = str.__str__(self.language)
         if language not in _LANGUAGES:
-            raise CatalogDefinitionError(f"language must be one of {', '.join(_LANGUAGES)}")
+            raise CatalogDefinitionError(
+                f"language must be one of {', '.join(_LANGUAGES)}", path=("language",)
+            )
         object.__setattr__(self, "language", language)
         object.__setattr__(
             self, "resource", _ref(self.resource, self.namespace, CatalogKind.RESOURCE, "resource")
@@ -595,27 +668,42 @@ class SchemaRecord(_Record):
         )
 
 
-def _extension(value: str) -> str:
+def _extension(value: str, index: int) -> str:
     extension = value.removeprefix(".").lower()
     if _LOWER_TOKEN.fullmatch(extension) is None:
-        raise CatalogDefinitionError("extensions must contain valid file suffixes")
+        raise CatalogDefinitionError(
+            "extensions must contain valid file suffixes", path=("extensions", index)
+        )
     return extension
 
 
-def _package_member(value: str) -> str:
+def _package_member(value: str, index: int) -> str:
     try:
         return validate_archive_entry(value)
     except CatalogDefinitionError as exc:
-        raise CatalogDefinitionError(f"package_members: {exc}") from exc
+        raise CatalogDefinitionError(
+            f"package_members: {exc}", path=("package_members", index)
+        ) from exc
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FormatRecord(_Record):
     """A format representation and optional media and document selectors.
 
-    File suffixes lose one leading dot and are lowercased. Package members
-    are canonical POSIX names. Importers and exporters refer to transforms;
-    suggested schemas and resource bag entries refer to their named kinds.
+    ``representation`` is ``xdm-document``, ``xdm-map``, ``xdm-sequence``,
+    ``resource-package``, or ``binary``. The optional media type is a
+    normalized ASCII type/subtype without parameters. Selectors accept lists
+    of nonblank strings. File suffixes lose one leading dot, are lowercased,
+    and must be ASCII tokens. Package members are canonical POSIX names.
+    Importers and exporters refer to
+    transforms; suggested schemas and resource bag entries accept lists of
+    references to their named kinds. Reference strings are parsed relative
+    to this namespace. Extension tables accept dictionaries and lists of
+    native data, copied into read-only containers.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a format rule.
+    :raises TypeError: A value has an unsupported Python type.
     """
 
     _catalog_kind: ClassVar[CatalogKind] = CatalogKind.FORMAT
@@ -670,13 +758,18 @@ class FormatRecord(_Record):
         representation = str.__str__(self.representation)
         if representation not in _REPRESENTATIONS:
             raise CatalogDefinitionError(
-                f"representation must be one of {', '.join(_REPRESENTATIONS)}"
+                f"representation must be one of {', '.join(_REPRESENTATIONS)}",
+                path=("representation",),
             )
         object.__setattr__(self, "representation", representation)
         if self.media_type is not None:
             object.__setattr__(self, "media_type", _media_type(self.media_type))
         extensions = _text_array(self.extensions, "extensions")
-        object.__setattr__(self, "extensions", tuple(_extension(value) for value in extensions))
+        object.__setattr__(
+            self,
+            "extensions",
+            tuple(_extension(value, index) for index, value in enumerate(extensions)),
+        )
         object.__setattr__(
             self, "root_namespaces", _text_array(self.root_namespaces, "root_namespaces")
         )
@@ -684,7 +777,11 @@ class FormatRecord(_Record):
             self, "root_local_names", _text_array(self.root_local_names, "root_local_names")
         )
         object.__setattr__(
-            self, "package_members", tuple(_package_member(value) for value in self.package_members)
+            self,
+            "package_members",
+            tuple(
+                _package_member(value, index) for index, value in enumerate(self.package_members)
+            ),
         )
         for label in ("importer", "exporter"):
             value = getattr(self, label)
@@ -741,7 +838,7 @@ def _action_value(key: str, value: ActionValue) -> ActionValue:
     if key == "require":
         return _text_array(cast(Sequence[str], value), key)
     if isinstance(value, str):
-        return _nonblank_text(value, key)
+        return _nonblank_text(value, key, (key,))
     return _freeze(cast(NativeInput, value))
 
 
@@ -765,22 +862,27 @@ class ActionSpec:
 
     def __post_init__(self) -> None:
         shape = (
-            _GROUP_VALUES
-            if isinstance(self.kind, str) and str.__str__(self.kind) == "group"
+            _ACTION_VALUE_SHAPES.get(str.__str__(self.kind), _ACTION_VALUES)
+            if isinstance(self.kind, str)
             else _ACTION_VALUES
         )
         check = _ArgumentTypes()
-        check.check("id", self.id, str)
-        check.check("kind", self.kind, str)
+        check.check("id", self.id, str, ("id",))
+        check.check("kind", self.kind, str, ("kind",))
+        has_table = isinstance(self.values, Mapping)
         check.check(
-            "values", self.values, shape, report_misplaced_actions=isinstance(self.values, Mapping)
+            "values",
+            self.values,
+            shape,
+            () if has_table else ("values",),
+            report_misplaced_actions=has_table,
         )
         check.finish()
 
-        action_id = _nonblank_text(self.id, "id")
+        action_id = _nonblank_text(self.id, "id", ("id",))
         kind = str.__str__(self.kind)
         if kind not in _ACTION_FIELDS:
-            raise CatalogDefinitionError(f"unknown action kind {kind!r}")
+            raise CatalogDefinitionError(f"unknown action kind {kind!r}", path=("kind",))
         required, optional = _ACTION_FIELDS[kind]
         values: dict[str, ActionValue] = {}
         for raw_key, value in self.values.items():
@@ -789,10 +891,13 @@ class ActionSpec:
                 values[key] = _action_value(key, value)
         for key in map(str.__str__, self.values):
             if key not in values:
-                raise CatalogDefinitionError(f"unknown {kind} action field {key!r}")
+                expected = ", ".join(("id", "kind", *required, *optional))
+                raise CatalogDefinitionError(
+                    f"unknown {kind} action field {key!r}; expected keys: {expected}", path=(key,)
+                )
         for key in required:
             if key not in values:
-                raise CatalogDefinitionError(f"{kind} action requires {key!r}")
+                raise CatalogDefinitionError(f"{kind} action requires {key!r}", path=(key,))
         object.__setattr__(self, "id", action_id)
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "values", MappingProxyType(values))
@@ -802,15 +907,27 @@ ActionValue: TypeAlias = NativeValue | tuple[ActionSpec, ...]
 ActionInput: TypeAlias = NativeInput | tuple[ActionSpec, ...]
 _ACTION_VALUES = _TableOf(fields=_ACTION_FIELD_TYPES)
 _GROUP_ACTIONS = _ArrayOf(ActionSpec, tuple)
-_GROUP_VALUES = _TableOf(fields={**_ACTION_FIELD_TYPES, "actions": _GROUP_ACTIONS})
+_KNOWN_ACTION_FIELD_TYPES = {**_ACTION_FIELD_TYPES, "actions": _GROUP_ACTIONS}
+_ACTION_VALUE_SHAPES = {
+    kind: _TableOf(fields={key: _KNOWN_ACTION_FIELD_TYPES[key] for key in (*required, *optional)})
+    for kind, (required, optional) in _ACTION_FIELDS.items()
+}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProfileRecord(_Record):
     """A profile for a source format and its ordered action tree.
 
-    Action IDs must be unique throughout the tree. The tree can be empty,
-    and metadata entries must be native TOML scalars.
+    The source format takes a :class:`CatalogRef` or a string parsed relative
+    to this namespace. Actions accept an ordered list of :class:`ActionSpec`
+    objects, possibly empty, with IDs unique throughout the tree. Bindings
+    and outputs accept lists of nonblank strings. Metadata accepts a dictionary
+    of native scalars, and extension tables accept nested dictionaries and
+    lists of native data. All containers are copied and frozen.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a profile rule.
+    :raises TypeError: A value has an unsupported Python type.
     """
 
     _catalog_kind: ClassVar[CatalogKind] = CatalogKind.PROFILE
@@ -858,23 +975,39 @@ class ProfileRecord(_Record):
         object.__setattr__(self, "outputs", _text_array(self.outputs, "outputs"))
         object.__setattr__(self, "metadata", _scalar_table(self.metadata))
         seen: set[str] = set()
-        pending = list(reversed(actions))
+        pending: list[tuple[ActionSpec, _Path]] = [
+            (action, ("actions", index)) for index, action in enumerate(actions)
+        ]
+        pending.reverse()
         while pending:
-            action = pending.pop()
+            action, path = pending.pop()
             if action.id in seen:
-                raise CatalogDefinitionError(f"actions contains duplicate action ID {action.id!r}")
+                raise CatalogDefinitionError(
+                    f"actions contains duplicate action ID {action.id!r}", path=path
+                )
             seen.add(action.id)
             if action.kind == "group":
                 children = cast(tuple[ActionSpec, ...], action.values["actions"])
-                pending.extend(reversed(children))
+                pending.extend(
+                    (children[index], (*path, "actions", index))
+                    for index in reversed(range(len(children)))
+                )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TransformRecord(_Record):
     """A capability that transforms one format into another.
 
-    The provider and format references need not exist at construction time.
-    ``cost``, when set, is a non-negative number; boolean values are invalid.
+    Input and output refer to formats, and ``provider`` refers to a provider;
+    each takes a :class:`CatalogRef` or a string parsed relative to this
+    namespace. ``cost`` is a non-negative number excluding booleans. The
+    capability and any supplied fidelity or loss text must be nonblank.
+    Bindings accept lists of nonblank strings; settings and extension tables
+    accept dictionaries and lists of native data, copied and frozen.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a transform rule.
+    :raises TypeError: A value has an unsupported Python type.
     """
 
     _catalog_kind: ClassVar[CatalogKind] = CatalogKind.TRANSFORM
@@ -932,11 +1065,13 @@ class TransformRecord(_Record):
         object.__setattr__(
             self, "provider", _ref(self.provider, self.namespace, CatalogKind.PROVIDER, "provider")
         )
-        object.__setattr__(self, "capability", _nonblank_text(self.capability, "capability"))
+        object.__setattr__(
+            self, "capability", _nonblank_text(self.capability, "capability", ("capability",))
+        )
         object.__setattr__(self, "fidelity", _optional_text(self.fidelity, "fidelity"))
         object.__setattr__(self, "loss", _optional_text(self.loss, "loss"))
         if self.cost is not None and not self.cost >= 0:
-            raise CatalogDefinitionError("cost must be non-negative")
+            raise CatalogDefinitionError("cost must be non-negative", path=("cost",))
         object.__setattr__(
             self, "required_bindings", _text_array(self.required_bindings, "required_bindings")
         )
@@ -946,6 +1081,16 @@ class TransformRecord(_Record):
 _REQUIREMENT_TARGET = {"python": "distribution", "executable": "name"}
 _REQUIREMENT_FIELDS = ("kind", "distribution", "name", "version", "incompatible_with")
 _REQUIREMENT_TABLE = _TableOf(fields=dict.fromkeys(_REQUIREMENT_FIELDS, str))
+_REQUIREMENT_KEYS = {
+    kind: ("kind", target, "version", "incompatible_with")
+    for kind, target in _REQUIREMENT_TARGET.items()
+}
+
+
+def _unknown_requirement(key: str, expected: tuple[str, ...]) -> CatalogDefinitionError:
+    return CatalogDefinitionError(
+        f"unknown requirements field {key!r}; expected keys: {', '.join(expected)}", path=(key,)
+    )
 
 
 def _requirement(value: Mapping[str, NativeScalar]) -> Mapping[str, str]:
@@ -953,42 +1098,55 @@ def _requirement(value: Mapping[str, NativeScalar]) -> Mapping[str, str]:
     for raw_key, item in value.items():
         key = str.__str__(raw_key)
         if key not in _REQUIREMENT_FIELDS:
-            raise CatalogDefinitionError(f"unknown requirements field {key!r}")
-        text = _nonblank_text(cast(str, item), f"requirements.{key}")
+            kind = cast(str, value.get("kind", ""))
+            raise _unknown_requirement(
+                key, _REQUIREMENT_KEYS.get(str.__str__(kind), _REQUIREMENT_FIELDS)
+            )
+        text = _nonblank_text(cast(str, item), f"requirements.{key}", (key,))
         if key == "kind" and text not in _REQUIREMENT_TARGET:
-            raise CatalogDefinitionError("requirements.kind must be python or executable")
+            raise CatalogDefinitionError(
+                "requirements.kind must be python or executable", path=("kind",)
+            )
         result[key] = text
     return MappingProxyType(result)
 
 
 def _check_requirement_combinations(table: Mapping[str, str]) -> None:
     if "kind" not in table:
-        raise CatalogDefinitionError("requirements must specify kind")
+        raise CatalogDefinitionError("requirements must specify kind", path=("kind",))
     kind = table["kind"]
     target = _REQUIREMENT_TARGET[kind]
     if target not in table:
-        raise CatalogDefinitionError(f"requirements for {kind} must specify {target}")
-    fields = ("kind", target, "version", "incompatible_with")
+        raise CatalogDefinitionError(
+            f"requirements for {kind} must specify {target}", path=(target,)
+        )
+    fields = _REQUIREMENT_KEYS[kind]
     for key in table:
         if key not in fields:
-            raise CatalogDefinitionError(f"unknown requirements field {key!r}")
+            raise _unknown_requirement(key, fields)
     if "version" in table and "incompatible_with" not in table:
-        raise CatalogDefinitionError("requirements.version requires incompatible_with")
+        raise CatalogDefinitionError(
+            "requirements.version requires incompatible_with", path=("incompatible_with",)
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProviderRecord(_Record):
     """Provider metadata for capability detection and reporting.
 
-    ``kind`` is the provider-kind token, such as ``python``; the catalog
-    kind is :attr:`CatalogKind.PROVIDER` on the record ID. Requirements
-    and remediation describe capabilities without installing anything.
+    ``kind`` is a lowercase provider token, such as ``python``. Distribution
+    and entry point names must be nonblank. Capabilities accept a nonempty
+    list of unique nonblank strings. Requirements accept a list of dictionaries
+    of nonblank strings: ``python`` requires ``distribution``, ``executable``
+    requires ``name``, and ``version`` requires ``incompatible_with``.
+    Optional :class:`Remediation` is display data with a nonblank summary.
+    Settings and extension tables accept dictionaries and lists of native
+    values; all containers are copied and frozen. No requirement installs
+    anything.
 
-    ``settings`` defaults to an empty table. It accepts native TOML values
-    and owns a recursive copy with arrays stored as tuples and tables as
-    read-only mappings. A TOML value that is not a table raises
-    :exc:`CatalogDefinitionError`; non-native values raise :exc:`TypeError`.
-    Both errors identify ``settings``.
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a provider rule.
+    :raises TypeError: A value has an unsupported Python type.
     """
 
     _catalog_kind: ClassVar[CatalogKind] = CatalogKind.PROVIDER
@@ -1033,18 +1191,34 @@ class ProviderRecord(_Record):
         _Record.__post_init__(self)
         kind = str.__str__(self.kind)
         if _LOWER_TOKEN.fullmatch(kind) is None:
-            raise CatalogDefinitionError("kind must be a lowercase provider-kind token")
+            raise CatalogDefinitionError(
+                "kind must be a lowercase provider-kind token", path=("kind",)
+            )
         object.__setattr__(self, "kind", kind)
-        object.__setattr__(self, "distribution", _nonblank_text(self.distribution, "distribution"))
-        object.__setattr__(self, "entry_point", _nonblank_text(self.entry_point, "entry_point"))
+        object.__setattr__(
+            self,
+            "distribution",
+            _nonblank_text(self.distribution, "distribution", ("distribution",)),
+        )
+        object.__setattr__(
+            self, "entry_point", _nonblank_text(self.entry_point, "entry_point", ("entry_point",))
+        )
         capabilities = _text_array(self.capabilities, "capabilities")
         if not capabilities or len(capabilities) != len(set(capabilities)):
-            raise CatalogDefinitionError("capabilities must be non-empty and have no duplicates")
+            raise CatalogDefinitionError(
+                "capabilities must be non-empty and have no duplicates", path=("capabilities",)
+            )
         object.__setattr__(self, "capabilities", capabilities)
-        requirements = tuple(_requirement(item) for item in self.requirements)
+        requirements: list[Mapping[str, str]] = []
+        for index, item in enumerate(self.requirements):
+            with _prefix_path("requirements", index):
+                requirements.append(_requirement(item))
         if self.remediation is not None:
-            _nonblank_text(self.remediation.summary, "remediation.summary")
-        for requirement in requirements:
-            _check_requirement_combinations(requirement)
-        object.__setattr__(self, "requirements", requirements)
+            _nonblank_text(
+                self.remediation.summary, "remediation.summary", ("remediation", "summary")
+            )
+        for index, requirement in enumerate(requirements):
+            with _prefix_path("requirements", index):
+                _check_requirement_combinations(requirement)
+        object.__setattr__(self, "requirements", tuple(requirements))
         object.__setattr__(self, "settings", _native_table(self.settings))
