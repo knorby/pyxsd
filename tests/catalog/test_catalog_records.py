@@ -157,7 +157,16 @@ def test_resource_accepts_local_paths(path):
     assert record.byte_size is None and record.role is None and record.license is None
 
 
-@pytest.mark.parametrize("url", ["https://example.invalid?q=x", "https://[::1]:443/file"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.invalid?q=x",
+        "https://[::1]:443/file",
+        "HTTPS://localhost:0/",
+        "https://foo_bar.example.:65535/%2f?q=%20",
+        "https://[::ffff:192.0.2.1]/",
+    ],
+)
 def test_resource_accepts_https_host_and_query(baselines, url):
     assert replace(baselines["resource"], url=url).url == url
 
@@ -263,6 +272,19 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
         ("resource", "url", "https://example.invalid/a#fragment", CatalogDefinitionError, "url"),
         ("resource", "url", "https://example.invalid/a#", CatalogDefinitionError, "url"),
         ("resource", "url", "https://example.invalid/a b", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://exa mple.invalid/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://%/file", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://example.invalid/%zz", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://example.invalid/?q=%2", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://ex..ample.invalid/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://example.invalid../", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://m\u00fcnchen.invalid/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://example.invalid:/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://example.invalid:65536/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://[::1%25en0]/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://[::1]suffix/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://[v1.future]/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://example.invalid/a\x1fb", CatalogDefinitionError, "url"),
         ("resource", "url", "https://example.invalid\\other/a", CatalogDefinitionError, "url"),
         ("resource", "url", "https://[::1/file", CatalogDefinitionError, "url"),
         ("resource", "url", "https://example.invalid:other/a", CatalogDefinitionError, "url"),
@@ -286,6 +308,8 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
         ("resource", "byte_size", True, CatalogDefinitionError, "byte_size"),
         ("resource", "byte_size", 1.0, CatalogDefinitionError, "byte_size"),
         ("resource", "license", 1, CatalogDefinitionError, "license"),
+        ("resource", "license", " \t", CatalogDefinitionError, "license"),
+        ("resource", "role", " \t", CatalogDefinitionError, "role"),
         ("resource", "role", b"fixture", TypeError, "role"),
         ("schema", "language", "xml", CatalogDefinitionError, "language"),
         ("schema", "language", ["xsd"], CatalogDefinitionError, "language"),
@@ -328,7 +352,10 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
         ("transform", "provider", "format/doc", CatalogDefinitionError, "provider"),
         ("transform", "capability", "", CatalogDefinitionError, "capability"),
         ("transform", "fidelity", False, CatalogDefinitionError, "fidelity"),
+        ("transform", "fidelity", " \t", CatalogDefinitionError, "fidelity"),
         ("transform", "loss", 0, CatalogDefinitionError, "loss"),
+        ("transform", "loss", " \t", CatalogDefinitionError, "loss"),
+        ("transform", "capability", " \t", CatalogDefinitionError, "capability"),
         ("transform", "cost", -0.5, CatalogDefinitionError, "cost"),
         ("transform", "cost", float("nan"), CatalogDefinitionError, "cost"),
         ("transform", "cost", True, CatalogDefinitionError, "cost"),
@@ -338,7 +365,9 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
         ("provider", "kind", "Python", CatalogDefinitionError, "kind"),
         ("provider", "kind", CatalogKind.PROVIDER, TypeError, "kind"),
         ("provider", "distribution", [], CatalogDefinitionError, "distribution"),
+        ("provider", "distribution", " \t", CatalogDefinitionError, "distribution"),
         ("provider", "entry_point", {}, CatalogDefinitionError, "entry_point"),
+        ("provider", "entry_point", " \t", CatalogDefinitionError, "entry_point"),
         ("provider", "capabilities", [], CatalogDefinitionError, "capabilities"),
         ("provider", "capabilities", [""], CatalogDefinitionError, "capabilities"),
         ("provider", "capabilities", ["render", "render"], CatalogDefinitionError, "capabilities"),
@@ -390,6 +419,13 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
         ),
         ("provider", "remediation", {"summary": "install"}, CatalogDefinitionError, "remediation"),
         ("provider", "remediation", object(), TypeError, "remediation"),
+        (
+            "provider",
+            "remediation",
+            Remediation(" \t"),
+            CatalogDefinitionError,
+            r"remediation\.summary",
+        ),
         ("provider", "settings", None, TypeError, "settings"),
         ("schema", "namespace", 42, CatalogIdentityError, "namespace"),
         ("schema", "name", ".", CatalogIdentityError, "name"),
@@ -408,6 +444,140 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
 def test_record_rejects_one_invalid_field(baselines, kind, field, value, error, message):
     with pytest.raises(error, match=message):
         replace(baselines[kind], **{field: value})
+
+
+@pytest.mark.parametrize(
+    ("kind", "changes", "error", "message"),
+    [
+        ("resource", {"archive_entry": None, "entry_sha256": b"x"}, TypeError, "entry_sha256"),
+        (
+            "resource",
+            {"archive_entry": None, "entry_sha256": 3},
+            CatalogDefinitionError,
+            r"entry_sha256.*string",
+        ),
+        ("resource", {"path": "file", "sha256": "bad"}, CatalogDefinitionError, "sha256"),
+        ("resource", {"path": "file", "url": object()}, TypeError, "url"),
+        ("resource", {"path": "file", "byte_size": True}, CatalogDefinitionError, "byte_size"),
+        ("schema", {"namespace": 3, "resource": b"x"}, TypeError, "resource"),
+        (
+            "schema",
+            {"language": "unsupported", "namespaces": [42]},
+            CatalogDefinitionError,
+            "namespaces",
+        ),
+        ("schema", {"namespace": "has space", "name": 3}, CatalogIdentityError, r"name.*string"),
+        ("schema", {"namespace": 3, "name": 4}, CatalogIdentityError, r"namespace.*string"),
+        (
+            "format",
+            {"representation": "unsupported", "resource_bag": ["resource/ok", b"x"]},
+            TypeError,
+            "resource_bag",
+        ),
+        (
+            "format",
+            {"representation": "unsupported", "media_type": 42},
+            CatalogDefinitionError,
+            "media_type",
+        ),
+        ("profile", {"source_format": "invalid", "actions": [{}, b"x"]}, TypeError, "actions"),
+        (
+            "profile",
+            {"source_format": "invalid", "metadata": {"bad": []}},
+            CatalogDefinitionError,
+            "metadata",
+        ),
+        ("transform", {"input": "invalid", "cost": True}, CatalogDefinitionError, "cost"),
+        (
+            "transform",
+            {"input": "invalid", "required_bindings": [object()]},
+            TypeError,
+            "required_bindings",
+        ),
+        (
+            "provider",
+            {"kind": "Invalid", "requirements": [{"kind": "python", "version": b"x"}]},
+            TypeError,
+            "version",
+        ),
+        ("provider", {"kind": "Invalid", "remediation": {}}, CatalogDefinitionError, "remediation"),
+    ],
+)
+def test_record_checks_all_types_before_value_and_dependency_rules(
+    baselines, kind, changes, error, message
+):
+    with pytest.raises(error, match=message):
+        replace(baselines[kind], **changes)
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [(b"x", TypeError, "base_directory"), (3, CatalogDefinitionError, r"base_directory.*string")],
+)
+def test_provenance_checks_base_type_before_exclusivity(value, error, message):
+    source = ManifestProvenance(
+        "reader", sha256=DIGEST, manifest_revision="1", package=PackageLocator("example")
+    )
+    with pytest.raises(error, match=message):
+        replace(source, base_directory=value)
+
+
+def test_package_locator_checks_types_before_values():
+    with pytest.raises(TypeError, match="directory"):
+        PackageLocator("not/module", directory=b"x")
+
+
+def test_action_checks_all_types_before_kind_or_required_fields():
+    with pytest.raises(TypeError, match="other"):
+        ActionSpec("step", "invalid", {"required": 3, "other": {"bad": None}})
+    with pytest.raises(CatalogDefinitionError, match="required"):
+        ActionSpec("step", "invalid", {"required": 3})
+
+
+@pytest.mark.parametrize(
+    ("requirement", "error", "message"),
+    [
+        ({"kind": "python", "version": 3}, CatalogDefinitionError, "version"),
+        ({"kind": "python", "version": b"x"}, TypeError, "version"),
+        (
+            {"kind": "python", "distribution": "x", "version": "<2", "incompatible_with": " \t"},
+            CatalogDefinitionError,
+            "incompatible_with",
+        ),
+        (
+            {
+                "kind": "executable",
+                "name": "x",
+                "version": " \t",
+                "incompatible_with": "capability",
+            },
+            CatalogDefinitionError,
+            "version",
+        ),
+        ({"kind": "executable", "name": " \t"}, CatalogDefinitionError, "name"),
+    ],
+)
+def test_requirement_checks_types_and_nonblank_text_before_combinations(
+    baselines, requirement, error, message
+):
+    with pytest.raises(error, match=message):
+        replace(baselines["provider"], requirements=[requirement])
+
+
+def test_description_still_preserves_blank_text(baselines):
+    assert replace(baselines["provider"], description=" \t").description == " \t"
+
+
+def test_action_requires_nonblank_text_fields():
+    with pytest.raises(CatalogDefinitionError, match="destination"):
+        ActionSpec("write", "sink", {"input": "source", "destination": " \t"})
+
+
+def test_tuple_fields_accept_other_sequences(baselines):
+    from collections import UserList
+
+    record = replace(baselines["format"], resource_bag=UserList(["resource/a@1", "resource/b"]))
+    assert tuple(str(ref) for ref in record.resource_bag) == ("resource/a@1", "resource/b")
 
 
 @pytest.mark.parametrize("path", ["", "../file", "some/../file", "some\\..\\file", "a\x00b", 2])
