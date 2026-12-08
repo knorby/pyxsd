@@ -16,9 +16,11 @@ from pyxsd.pipeline import (
     AdapterExecutionError,
     AdapterInput,
     BindingView,
+    CallableTransform,
     CapabilityUnavailable,
     DocumentProvenance,
     FallbackAttempt,
+    FileDestination,
     FormatRef,
     ImportedOccurrence,
     ImportOutcome,
@@ -26,6 +28,7 @@ from pyxsd.pipeline import (
     JsonTextImporter,
     Occurrence,
     OccurrenceSet,
+    OutputArtifact,
     PipelineDocument,
     PipelineExecutionError,
     PipelineResource,
@@ -36,6 +39,7 @@ from pyxsd.pipeline import (
     ResourceBag,
     RunProvenance,
     SchematronValidator,
+    SinkReceipt,
     SourceRef,
     ValidatedXdmView,
     ValidationIssue,
@@ -43,6 +47,7 @@ from pyxsd.pipeline import (
     ValidationOutcome,
     ValidationReport,
     Validity,
+    XmlFileSink,
     XPathSelector,
     XsdBinding,
     XsdValidator,
@@ -155,22 +160,6 @@ class _Policy:
 class _ReadOnlyPolicy:
     def read(self, *args, **kwargs):
         pytest.fail("the executor does not read resources")
-
-
-class _NeverTransform:
-    adapter_id = "test.transform"
-    config_digest = None
-
-    def transform(self, input, context):
-        pytest.fail("transforms execute in Task 8")
-
-
-class _NeverSink:
-    adapter_id = "test.sink"
-    config_digest = None
-
-    def write(self, *args, **kwargs):
-        pytest.fail("sinks execute in Task 8")
 
 
 class _TwoDocumentImporter:
@@ -523,9 +512,13 @@ def test_plan_and_document_require_exact_types(source_document):
         execute_plan(plan, object())
 
 
-def test_destinations_are_not_supported(source_document):
+def test_empty_destinations_are_accepted_without_sinks(source_document):
+    assert not execute_plan(_simple_plan(), source_document, destinations={}).outputs
+
+
+def test_destinations_must_be_a_mapping(source_document):
     with pytest.raises(TypeError, match="destinations"):
-        execute_plan(_simple_plan(), source_document, destinations={})
+        execute_plan(_simple_plan(), source_document, destinations=[])
 
 
 @pytest.mark.parametrize("policy", [object(), _ReadOnlyPolicy()], ids=["empty", "read-only"])
@@ -551,46 +544,60 @@ def test_each_action_receives_the_run_context(source_document):
     assert context.budgets == {}
 
 
-def test_transform_plans_raise_not_implemented_naming_the_kind(source_document):
-    builder = PlanBuilder()
-    builder.transform("t", using=_NeverTransform(), source="input", require_valid=False)
-    with pytest.raises(NotImplementedError, match="transform"):
-        execute_plan(builder.build("t"), source_document)
+def passthrough(input):
+    return input.document.replace_xdm(input.document.xdm, action_id="t")
 
 
-def test_select_from_a_transform_raises_not_implemented_naming_the_kind(source_document):
+def test_transform_only_plan_has_no_evaluated_validity(source_document):
+    builder = PlanBuilder().transform("t", using=CallableTransform(passthrough), source="input")
+    result = execute_plan(builder.build("t"), source_document)
+    assert result.validity is Validity.NOT_EVALUATED
+    assert result.final_document.provenance.parents[0] is source_document.provenance
+
+
+def test_select_reads_the_transformed_document(source_document, document_from_xml):
+    replacement = document_from_xml(b"<different/>")
+    transform = CallableTransform(
+        lambda input: input.document.replace_xdm(replacement.xdm, action_id="t")
+    )
     plan = ProcessingPlan(
         {
-            "s": SelectNode("s", "t", XPathSelector("/invoice")),
-            "t": TransformNode("t", "input", _NeverTransform()),
+            "s": SelectNode("s", "t", XPathSelector("/different")),
+            "t": TransformNode("t", "input", transform),
         },
         "s",
     )
-    with pytest.raises(NotImplementedError, match="transform"):
-        execute_plan(plan, source_document)
+    result = execute_plan(plan, source_document)
+    assert result.actions["s"].occurrences[0].item is replacement.tree.root_element
 
 
-def test_gate_only_plans_raise_not_implemented_naming_the_kind(source_document):
+def test_gate_terminal_evaluates_its_action_without_a_gate_record(source_document):
     plan = ProcessingPlan(
         {"g": GateNode("g", "v"), "v": ValidateNode("v", "input", _CountingValidator())},
         "g",
     )
-    with pytest.raises(NotImplementedError, match="gate"):
-        execute_plan(plan, source_document)
+    result = execute_plan(plan, source_document)
+    assert tuple(result.actions) == result.execution_order == ("v",)
+    assert result.validity is Validity.VALID
 
 
-def test_sink_plans_raise_not_implemented_naming_the_kind(source_document):
-    plan = ProcessingPlan({"s": SinkNode("s", "input", _NeverSink(), "out")}, "s")
-    with pytest.raises(NotImplementedError, match="sink"):
-        execute_plan(plan, source_document)
+def test_sink_terminal_writes_to_the_supplied_path(source_document, tmp_path):
+    plan = ProcessingPlan({"s": SinkNode("s", "input", XmlFileSink(), "out")}, "s")
+    path = tmp_path / "out.xml"
+    result = execute_plan(plan, source_document, destinations={"out": FileDestination(path)})
+    assert result.outputs["s"].receipt.bytes_written == path.stat().st_size
 
 
-def test_sink_roots_are_reached_even_when_they_are_not_the_terminal(source_document):
+def test_sink_roots_are_reached_even_when_they_are_not_the_terminal(source_document, tmp_path):
     builder = PlanBuilder()
     builder.validate("v", source="input", using=_CountingValidator())
-    builder.sink("s", source="input", using=_NeverSink(), destination="out")
-    with pytest.raises(NotImplementedError, match="sink"):
-        execute_plan(builder.build("v"), source_document)
+    builder.sink("s", source="input", using=XmlFileSink(), destination="out")
+    path = tmp_path / "out.xml"
+    result = execute_plan(
+        builder.build("v"), source_document, destinations={"out": FileDestination(path)}
+    )
+    assert result.execution_order == ("v", "s")
+    assert path.is_file()
 
 
 def test_fake_importer_policy_refusal_is_an_operational_failure(source_document):
@@ -967,7 +974,12 @@ def _result_args(result: PipelineResult) -> dict[str, object]:
         ("bindings", object(), TypeError, "bindings"),
         ("bindings", {"b": object()}, TypeError, "bindings"),
         ("outputs", object(), TypeError, "outputs"),
-        ("outputs", {5: object()}, TypeError, "outputs"),
+        (
+            "outputs",
+            {5: OutputArtifact("s", "out", ActionStatus.EXECUTED, SinkReceipt("s", "out"))},
+            TypeError,
+            "outputs key",
+        ),
         ("provenance", object(), TypeError, "provenance"),
     ],
 )
@@ -984,7 +996,8 @@ def test_pipeline_result_copies_and_freezes_mappings(simple_result):
     native_reports = {"v": [object()]}
     views: dict[str, list[object]] = {"v": []}
     bindings: dict[str, object] = {}
-    outputs = {"out": object()}
+    output = OutputArtifact("out", "file", ActionStatus.EXECUTED, SinkReceipt("out", "file"))
+    outputs = {"out": output}
     result = PipelineResult(
         simple_result.validity,
         simple_result.original_document,
@@ -1003,7 +1016,8 @@ def test_pipeline_result_copies_and_freezes_mappings(simple_result):
     native_reports["v"].append(object())
     views["v"].append(object())
     bindings["b"] = object()
-    outputs["other"] = object()
+    outputs.clear()
+    outputs["other"] = output
 
     assert list(result.actions) == ["v"]
     assert isinstance(result.native_reports["v"], tuple)
@@ -1011,6 +1025,7 @@ def test_pipeline_result_copies_and_freezes_mappings(simple_result):
     assert result.views["v"] == ()
     assert result.bindings == {}
     assert list(result.outputs) == ["out"]
+    assert result.outputs["out"] is output
 
 
 def test_fan_out_views_keep_occurrence_slots_and_bind_their_own_documents(document_from_xml):

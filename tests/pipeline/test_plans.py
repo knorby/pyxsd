@@ -38,6 +38,23 @@ class ConfiguredAdapter(Adapter):
         self.config_digest = config_digest
 
 
+@pytest.mark.parametrize("direct", [False, True])
+def test_duplicate_destination_keys_name_both_sinks(direct):
+    adapter = Adapter()
+    with pytest.raises(PlanDefinitionError, match=r"'a'.*'b'.*'shared'"):
+        if direct:
+            ProcessingPlan(
+                {
+                    "b": SinkNode("b", "input", adapter, "shared"),
+                    "a": SinkNode("a", "input", adapter, "shared"),
+                },
+                "b",
+            )
+        else:
+            builder = PlanBuilder().sink("b", source="input", using=adapter, destination="shared")
+            builder.sink("a", source="input", using=adapter, destination="shared").build("b")
+
+
 # A str mixin keeps Enum's display spelling, unlike StrEnum.
 Name = Enum(
     "Name",
@@ -1177,8 +1194,8 @@ def test_named_transform_inputs_use_plain_names_and_have_set_identity():
             "vb": ValidateNode("vb", "input", adapter),
             "ba": BindNode("ba", "va", adapter),
             "bb": BindNode("bb", "vb", adapter),
-            "sa": SinkNode("sa", "ba", adapter, "out"),
-            "sb": SinkNode("sb", "bb", adapter, "out"),
+            "sa": SinkNode("sa", "ba", adapter, "out-a"),
+            "sb": SinkNode("sb", "bb", adapter, "out-b"),
         }
         transform = replace(node, bindings=bindings, views=views)
         return ProcessingPlan(base | {"render": transform}, "render").identity

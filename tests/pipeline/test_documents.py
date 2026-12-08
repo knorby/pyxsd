@@ -483,10 +483,11 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     "PlanDefinitionError", "ResourceUriError", "ResourceLimitError",
                     "ResourceFormatError", "SelectionError", "AdapterExecutionError",
                     "CapabilityUnavailable", "Remediation", "PipelineExecutionError",
+                    "DestinationError",
                 }
                 results = {
                     "ActionResult", "ActionStatus", "FallbackAttempt", "PipelineResult",
-                    "RunProvenance",
+                    "RunProvenance", "OutputArtifact",
                 }
                 plans = {
                     "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
@@ -498,12 +499,14 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     "AdapterContext", "AdapterInput", "ValidationLocation", "ValidationIssue",
                     "ValidationReport", "ValidationOutcome", "BindingView", "ValidatorAdapter",
                     "BindingAdapter", "ImportAdapter", "ImportedOccurrence", "ImportOutcome",
+                    "TransformInput", "TransformAdapter", "CallableTransform", "SinkAdapter",
                 }
                 native = {
                     "XsdValidator", "RelaxNgValidator", "SchematronValidator",
                     "XsdBinding", "RelaxNgBinding", "JsonSchemaValidator", "JsonTextImporter",
                 }
-                exports = values | documents | resources | errors | plans | selectors | adapters | native | results
+                sinks = {"Destination", "FileDestination", "SinkReceipt", "XmlFileSink", "BinaryFileSink"}
+                exports = values | documents | resources | errors | plans | selectors | adapters | native | results | sinks | {"Pipeline"}
                 assert set(pipeline.__all__) == exports
                 assert len(pipeline.__all__) == len(exports)
                 for name in values:
@@ -579,6 +582,9 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 assert "pyxsd.pipeline.selectors" not in sys.modules
                 for name in selectors:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.selectors"
+                for name in sinks:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.sinks"
+                assert pipeline.Pipeline.__module__ == "pyxsd.pipeline.facade"
                 """
             ),
             *sorted((_ADAPTER_MODULES | _NATIVE_MODULES) - {"pyxsd.pipeline.values"}),
@@ -605,6 +611,18 @@ def test_pipeline_import_only_loads_the_package_until_access():
         ("FallbackAttempt", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
         ("PipelineResult", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
         ("RunProvenance", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
+        ("OutputArtifact", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
+        ("TransformInput", _ADAPTER_MODULES),
+        ("TransformAdapter", _ADAPTER_MODULES),
+        ("CallableTransform", _ADAPTER_MODULES),
+        ("SinkAdapter", _ADAPTER_MODULES),
+        ("DestinationError", _ERROR_MODULES),
+        ("Destination", {"pyxsd.pipeline.sinks"}),
+        ("FileDestination", {"pyxsd.pipeline.sinks"}),
+        ("SinkReceipt", {"pyxsd.pipeline.sinks"}),
+        ("XmlFileSink", {"pyxsd.pipeline.sinks"}),
+        ("BinaryFileSink", {"pyxsd.pipeline.sinks"}),
+        ("Pipeline", {"pyxsd.pipeline.facade"}),
     ],
 )
 def test_exports_load_exact_module_sets(name, expected):
@@ -659,6 +677,30 @@ def test_json_adapter_constructors_do_not_load_engines():
                 assert "pyxsd.resource_policy" not in sys.modules
                 assert "pyxsd.json_schema" not in sys.modules
                 assert "jsonschema" not in sys.modules
+                """
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_transform_sink_and_facade_construction_do_not_load_xslt():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent(
+                """
+                import sys
+                import pyxsd.pipeline as pipeline
+
+                pipeline.Pipeline()
+                pipeline.XmlFileSink()
+                pipeline.BinaryFileSink()
+                pipeline.CallableTransform(lambda input: input.document)
+                assert not any(m == "pyxsd.xslt" or m.startswith("pyxsd.xslt.") for m in sys.modules)
                 """
             ),
         ],

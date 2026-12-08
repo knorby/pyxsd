@@ -333,6 +333,17 @@ def _members_and_owners(nodes: Mapping[str, PlanNode]) -> Iterator[tuple[str, st
                 yield member, node.id
 
 
+def _check_destinations(nodes: Mapping[str, PlanNode]) -> None:
+    seen: dict[str, str] = {}
+    for node in nodes.values():
+        if isinstance(node, SinkNode):
+            previous = seen.setdefault(node.destination, node.id)
+            if previous != node.id:
+                raise PlanDefinitionError(
+                    f"sinks {previous!r} and {node.id!r} share destination key {node.destination!r}"
+                )
+
+
 def _is_inside(node_id: str, owner: str, owners: Mapping[str, str]) -> bool:
     visited: set[str] = set()
     while node_id != owner:
@@ -499,6 +510,7 @@ class ProcessingPlan:
         terminal = str.__str__(terminal)
         nodes = dict(sorted(nodes.items()))
         _check_ports(nodes, terminal, gate_targets)
+        _check_destinations(nodes)
         for gate, target in gate_targets.items():
             transform = cast(TransformNode, nodes[target])
             nodes[target] = replace(transform, gates=(*transform.gates, gate))

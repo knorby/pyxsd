@@ -8,13 +8,18 @@ __all__ = [
     "AdapterContext",
     "AdapterExecutionError",
     "AdapterInput",
+    "BinaryFileSink",
     "BindNode",
     "BindingAdapter",
     "BindingView",
+    "CallableTransform",
     "CapabilityFallbackNode",
     "CapabilityUnavailable",
+    "Destination",
+    "DestinationError",
     "DocumentProvenance",
     "FallbackAttempt",
+    "FileDestination",
     "FormatRef",
     "GateNode",
     "GroupMode",
@@ -27,6 +32,8 @@ __all__ = [
     "JsonTextImporter",
     "Occurrence",
     "OccurrenceSet",
+    "OutputArtifact",
+    "Pipeline",
     "PipelineDocument",
     "PipelineExecutionError",
     "PipelineResource",
@@ -47,8 +54,12 @@ __all__ = [
     "SectionProvenance",
     "SelectNode",
     "SelectionError",
+    "SinkAdapter",
     "SinkNode",
+    "SinkReceipt",
     "SourceRef",
+    "TransformAdapter",
+    "TransformInput",
     "TransformNode",
     "ValidateNode",
     "ValidatedXdmView",
@@ -59,6 +70,7 @@ __all__ = [
     "ValidatorAdapter",
     "Validity",
     "XPathSelector",
+    "XmlFileSink",
     "XsdBinding",
     "XsdValidator",
 ]
@@ -69,9 +81,13 @@ if TYPE_CHECKING:
         AdapterInput,
         BindingAdapter,
         BindingView,
+        CallableTransform,
         ImportAdapter,
         ImportedOccurrence,
         ImportOutcome,
+        SinkAdapter,
+        TransformAdapter,
+        TransformInput,
         ValidationIssue,
         ValidationLocation,
         ValidationOutcome,
@@ -87,6 +103,7 @@ if TYPE_CHECKING:
     from pyxsd.pipeline.errors import (
         AdapterExecutionError,
         CapabilityUnavailable,
+        DestinationError,
         PipelineExecutionError,
         PlanDefinitionError,
         Remediation,
@@ -95,6 +112,7 @@ if TYPE_CHECKING:
         ResourceUriError,
         SelectionError,
     )
+    from pyxsd.pipeline.facade import Pipeline
     from pyxsd.pipeline.native import (
         JsonSchemaValidator,
         JsonTextImporter,
@@ -123,10 +141,18 @@ if TYPE_CHECKING:
         ActionResult,
         ActionStatus,
         FallbackAttempt,
+        OutputArtifact,
         PipelineResult,
         RunProvenance,
     )
     from pyxsd.pipeline.selectors import XPathSelector
+    from pyxsd.pipeline.sinks import (
+        BinaryFileSink,
+        Destination,
+        FileDestination,
+        SinkReceipt,
+        XmlFileSink,
+    )
     from pyxsd.pipeline.values import (
         DocumentProvenance,
         FormatRef,
@@ -148,6 +174,7 @@ def __getattr__(name: str) -> Any:
     if name in (
         "AdapterExecutionError",
         "CapabilityUnavailable",
+        "DestinationError",
         "PipelineExecutionError",
         "PlanDefinitionError",
         "Remediation",
@@ -164,9 +191,13 @@ def __getattr__(name: str) -> Any:
         "AdapterInput",
         "BindingAdapter",
         "BindingView",
+        "CallableTransform",
         "ImportAdapter",
         "ImportOutcome",
         "ImportedOccurrence",
+        "SinkAdapter",
+        "TransformAdapter",
+        "TransformInput",
         "ValidationIssue",
         "ValidationLocation",
         "ValidationOutcome",
@@ -196,6 +227,7 @@ def __getattr__(name: str) -> Any:
         "ActionResult",
         "ActionStatus",
         "FallbackAttempt",
+        "OutputArtifact",
         "PipelineResult",
         "RunProvenance",
     ):
@@ -223,4 +255,12 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import selectors
 
         return selectors.XPathSelector
+    if name in ("BinaryFileSink", "Destination", "FileDestination", "SinkReceipt", "XmlFileSink"):
+        from pyxsd.pipeline import sinks
+
+        return getattr(sinks, name)
+    if name == "Pipeline":
+        from pyxsd.pipeline import facade
+
+        return facade.Pipeline
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Literal, cast
 
 # Resolve public annotations through the lazy package, without loading another
 # pipeline submodule here.
@@ -13,6 +14,7 @@ from pyxsd.exceptions import PyXSDError
 __all__ = [
     "AdapterExecutionError",
     "CapabilityUnavailable",
+    "DestinationError",
     "PipelineExecutionError",
     "PlanDefinitionError",
     "Remediation",
@@ -120,26 +122,31 @@ class CapabilityUnavailable(PyXSDError):
         super().__init__(_optional_text(summary, "summary") or self.code)
 
 
+_AdapterReason = Literal["shape", "conversion", "view", "provenance"]
+
+
 class AdapterExecutionError(PyXSDError):
-    """An adapter could not assess validity or produce a binding.
+    """An adapter could not process its input or produce the required result.
 
     ``adapter_id`` identifies the adapter kind. ``reason`` is ``"shape"`` for
-    an incompatible XDM input, ``"conversion"`` for a failed conversion, or
-    ``"view"`` for an incompatible prior validation view. Other reasons raise
-    :exc:`ValueError`. A native failure is retained as ``__cause__`` when
-    available.
+    an incompatible shape, ``"conversion"`` for a failed conversion,
+    ``"view"`` for a missing or incompatible view, or ``"provenance"`` for
+    an incorrectly derived document. Other reasons raise :exc:`ValueError`.
+    A native failure is retained as ``__cause__`` when available.
     """
 
-    def __init__(self, message: str, *, adapter_id: str, reason: str) -> None:
+    reason: _AdapterReason
+
+    def __init__(self, message: str, *, adapter_id: str, reason: _AdapterReason) -> None:
         from pyxsd.pipeline.values import _nonempty_string
 
         adapter_id = _nonempty_string(adapter_id, "adapter_id")
         checked_reason = str.__str__(reason) if isinstance(reason, str) else None
-        if checked_reason not in ("shape", "conversion", "view"):
-            raise ValueError("reason must be 'shape', 'conversion', or 'view'")
+        if checked_reason not in ("shape", "conversion", "view", "provenance"):
+            raise ValueError("reason must be 'shape', 'conversion', 'view', or 'provenance'")
         super().__init__(message)
         self.adapter_id = adapter_id
-        self.reason = checked_reason
+        self.reason = cast(_AdapterReason, checked_reason)
 
 
 class PipelineExecutionError(PyXSDError):
@@ -174,6 +181,14 @@ class PipelineExecutionError(PyXSDError):
         self.partial_result = partial_result
         self.cause = cause
         self.remediation = remediation
+
+
+class DestinationError(PipelineExecutionError):
+    """Caller destinations do not match the plan's sink keys.
+
+    Raised during preflight, before any action has run. The partial result
+    contains the original document and no action records.
+    """
 
 
 class PlanDefinitionError(PyXSDError):

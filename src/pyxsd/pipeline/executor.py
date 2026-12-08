@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Generator, Iterable, Mapping
+from typing import Any, cast
 
+import pyxsd as _pyxsd
 from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
     BindingView,
     ImportedOccurrence,
     ImportOutcome,
+    TransformInput,
     ValidationIssue,
     ValidationOutcome,
     ValidationReport,
@@ -24,6 +26,7 @@ from pyxsd.pipeline.documents import (
 from pyxsd.pipeline.errors import (
     AdapterExecutionError,
     CapabilityUnavailable,
+    DestinationError,
     PipelineExecutionError,
     Remediation,
     _exception_text,
@@ -45,17 +48,16 @@ from pyxsd.pipeline.results import (
     ActionResult,
     ActionStatus,
     FallbackAttempt,
+    OutputArtifact,
     PipelineResult,
     RunProvenance,
 )
+from pyxsd.pipeline.sinks import Destination, SinkReceipt
 from pyxsd.pipeline.values import Validity, _nonempty_string
-
-if TYPE_CHECKING:
-    from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = ["execute_plan"]
 
-_LeafNode = SelectNode | ImportNode | ValidateNode | BindNode
+_LeafNode = SelectNode | ImportNode | ValidateNode | BindNode | SinkNode
 
 
 class _AdapterFailure(Exception):
@@ -141,8 +143,20 @@ def _failure_cause(error: Exception) -> Exception:
     return error.cause if isinstance(error, (_AdapterFailure, _NodeFailure)) else error
 
 
+def _blocked(
+    node_id: str, upstream_id: str, *, attempts: Iterable[FallbackAttempt] = ()
+) -> ActionResult:
+    return ActionResult(
+        node_id,
+        ActionStatus.BLOCKED,
+        Validity.NOT_EVALUATED,
+        reason=f"blocked by upstream action {upstream_id!r}",
+        attempts=attempts,
+    )
+
+
 def _leaf_dependency(node: _LeafNode) -> str | None:
-    if isinstance(node, (SelectNode, ValidateNode)):
+    if isinstance(node, (SelectNode, ValidateNode, SinkNode)):
         return None if node.source == "input" else node.source
     return node.source
 
@@ -198,11 +212,13 @@ class _Run:
         self,
         plan: ProcessingPlan,
         document: PipelineDocument,
-        resource_policy: ResourcePolicy | None,
+        resource_policy: _pyxsd.ResourcePolicy | None,
     ) -> None:
         self.plan = plan
         self.document = document
+        self.final_document = document
         self.resource_policy = resource_policy
+        self.destinations: dict[str, Destination] = {}
         self._actions: dict[str, ActionResult] = {}
         self._record_order: dict[str, int] = {}
         self._sequence = 0
@@ -218,6 +234,52 @@ class _Run:
         self._validation_occurrences: dict[str, tuple[Occurrence | None, ...]] = {}
         self._native_reports: dict[str, tuple[object, ...]] = {}
         self._views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
+        self._receipts: dict[str, SinkReceipt] = {}
+
+    def preflight(self, destinations: Mapping[str, Destination] | None) -> None:
+        if destinations is None:
+            destinations = {}
+        if not isinstance(destinations, Mapping):
+            raise TypeError("destinations must be a mapping or None")
+
+        sinks = [node for node in self.plan.nodes.values() if isinstance(node, SinkNode)]
+        required = {sink.destination for sink in sinks}
+        invalid_keys: set[str] = set()
+        duplicates: set[str] = set()
+        supplied: dict[str, Destination] = {}
+        for raw_key, value in destinations.items():
+            if not isinstance(raw_key, str):
+                invalid_keys.add(repr(raw_key))
+                continue
+            key = str.__str__(raw_key)
+            if key in supplied:
+                duplicates.add(key)
+            supplied[key] = value
+        missing = required - supplied.keys()
+        unexpected = supplied.keys() - required
+        wrong_type = {key for key, value in supplied.items() if not isinstance(value, Destination)}
+        affected = missing | duplicates | wrong_type
+        offending = affected | unexpected | invalid_keys
+        if offending:
+            details = []
+            for label, keys in (
+                ("missing destination keys", missing),
+                ("unexpected destination keys", unexpected),
+                ("duplicate destination keys", duplicates),
+                ("destination keys requiring Destination values", wrong_type),
+                ("non-string destination keys", invalid_keys),
+            ):
+                if keys:
+                    details.append(f"{label}: {', '.join(map(repr, sorted(keys)))}")
+            cause = ValueError("; ".join(details))
+            default = sinks[0].id if sinks else self.plan.terminal
+            node_id = next((sink.id for sink in sinks if sink.destination in affected), default)
+            remediation = Remediation(
+                "Supply one Destination for each sink key.",
+                configuration_keys=(f"destinations.{key}" for key in sorted(offending)),
+            )
+            raise DestinationError(node_id, self.result(), cause, remediation) from cause
+        self.destinations = supplied
 
     def run(self) -> None:
         roots = [self.plan.terminal]
@@ -260,17 +322,28 @@ class _Run:
             for node_id, action in self._actions.items()
             if action.binding is not None
         }
+        outputs = {}
+        for node_id, action in self._actions.items():
+            node = self.plan.nodes[node_id]
+            if isinstance(node, SinkNode):
+                outputs[node_id] = OutputArtifact(
+                    node_id,
+                    node.destination,
+                    action.status,
+                    self._receipts.get(node_id),
+                    action.reason,
+                )
         return PipelineResult(
             _overall_validity(self.plan, self._actions),
             self.document,
-            self.document,
+            self.final_document,
             self._actions,
             self._execution_order,
             _aggregate_report(self.plan, self._execution_order, self._actions),
             self._native_reports,
             self._views,
             cast("Mapping[str, BindingView]", bindings),
-            {},
+            outputs,
             self._provenance(),
         )
 
@@ -310,12 +383,8 @@ class _Run:
         self._failures[node_id] = failure
         return failure
 
-    def _context(self, node_id: str) -> AdapterContext:
-        return AdapterContext(
-            node_id,
-            resource_policy=self.resource_policy,
-            provenance=self.document.provenance,
-        )
+    def _source_document(self, source: str) -> PipelineDocument:
+        return self.document if source == "input" else self._documents[source]
 
     def _adapter_step(
         self,
@@ -325,14 +394,29 @@ class _Run:
         expected_type: type,
         *args: object,
         use_context: bool = True,
+        source_document: PipelineDocument | None = None,
+        destination_key: str | None = None,
+        prepare: Callable[[str], tuple[object, ...]] | None = None,
         **kwargs: object,
     ) -> Any:
         # Context construction, attribute lookup, and the adapter ID lookup
         # are non-invocation failures: FAILED and never fallback-eligible.
         try:
-            context = self._context(node_id) if use_context else None
+            document = self.document if source_document is None else source_document
+            context = (
+                AdapterContext(
+                    node_id,
+                    resource_policy=self.resource_policy,
+                    provenance=document.provenance,
+                    destination_key=destination_key,
+                )
+                if use_context
+                else None
+            )
             method = getattr(adapter, method_name)
             adapter_id = _nonempty_string(adapter.adapter_id, "adapter_id")
+            if prepare is not None:
+                args = prepare(adapter_id)
         except Exception as exc:
             raise self._node_failure(node_id, exc) from exc
         if node_id not in self._called:
@@ -360,11 +444,54 @@ class _Run:
                 raise AdapterExecutionError(
                     f"{method_name} {description}; expected {expected_type.__name__}",
                     adapter_id=adapter_id,
-                    reason="conversion",
+                    reason="shape" if expected_type is PipelineDocument else "conversion",
                 ) from inspection_error
+            if expected_type is PipelineDocument:
+                self._check_transform_document(
+                    cast(PipelineDocument, result),
+                    cast(TransformInput, args[0]),
+                    node_id,
+                    adapter_id,
+                )
+            elif expected_type is SinkReceipt:
+                self._check_sink_receipt(
+                    cast(SinkReceipt, result), node_id, destination_key, adapter_id
+                )
         except Exception as exc:
             raise self._node_failure(node_id, exc) from exc
         return result
+
+    @staticmethod
+    def _check_transform_document(
+        returned: PipelineDocument, input: TransformInput, node_id: str, adapter_id: str
+    ) -> None:
+        document = input.document
+        provenance = returned.provenance
+        if (
+            returned is document
+            or provenance.action_id != node_id
+            or not any(parent is document.provenance for parent in provenance.parents)
+        ):
+            raise AdapterExecutionError(
+                "transform must return a fresh document derived from its input with this action ID",
+                adapter_id=adapter_id,
+                reason="provenance",
+            )
+
+    @staticmethod
+    def _check_sink_receipt(
+        receipt: SinkReceipt, node_id: str, destination_key: str | None, adapter_id: str
+    ) -> None:
+        for field, actual, expected in (
+            ("sink_id", receipt.sink_id, node_id),
+            ("destination_key", receipt.destination_key, destination_key),
+        ):
+            if actual != expected:
+                raise AdapterExecutionError(
+                    f"SinkReceipt.{field} must match the sink context",
+                    adapter_id=adapter_id,
+                    reason="conversion",
+                )
 
     def _skip(self, child_id: str, group: GroupNode) -> None:
         self._actions.setdefault(
@@ -386,10 +513,8 @@ class _Run:
         if failure is not None:
             raise failure
         node = self.plan.nodes[node_id]
-        if isinstance(node, (TransformNode, GateNode, SinkNode)):
-            raise NotImplementedError(
-                f"{node.kind} node {node_id!r} execution arrives with transforms and sinks"
-            )
+        if isinstance(node, GateNode):
+            return (yield node.action)
 
         if isinstance(node, GroupNode):
             results: list[ActionResult] = []
@@ -410,7 +535,14 @@ class _Run:
             except Exception as error:
                 self._record(node.id, _failed(node.id, _failure_cause(error)))
                 raise
-            final = self._group_result(node, results)
+            blocked = next(
+                (result for result in results if result.status is ActionStatus.BLOCKED), None
+            )
+            final = (
+                self._group_result(node, results)
+                if blocked is None
+                else _blocked(node.id, blocked.node_id)
+            )
         elif isinstance(node, CapabilityFallbackNode):
             attempts: list[FallbackAttempt] = []
             last: CapabilityUnavailable | None = None
@@ -429,16 +561,19 @@ class _Run:
                     self._record(node.id, _failed(node.id, _failure_cause(error), attempts))
                     raise
                 assert alternative_result is not None
-                attempts.append(FallbackAttempt(alternative, ()))
-                final = ActionResult(
-                    node.id,
-                    ActionStatus.EXECUTED,
-                    alternative_result.validity,
-                    report=alternative_result.report,
-                    native_reports=alternative_result.native_reports,
-                    views=alternative_result.views,
-                    attempts=attempts,
-                )
+                if alternative_result.status is ActionStatus.BLOCKED:
+                    final = _blocked(node.id, alternative, attempts=attempts)
+                else:
+                    attempts.append(FallbackAttempt(alternative, ()))
+                    final = ActionResult(
+                        node.id,
+                        ActionStatus.EXECUTED,
+                        alternative_result.validity,
+                        report=alternative_result.report,
+                        native_reports=alternative_result.native_reports,
+                        views=alternative_result.views,
+                        attempts=attempts,
+                    )
                 self._memo[node.id] = final
                 self._record(node.id, final)
                 return final
@@ -450,10 +585,15 @@ class _Run:
                 last,
                 last.remediation,
             ) from last
+        elif isinstance(node, TransformNode):
+            final = yield from self._transform_gen(node)
         else:
             dependency = _leaf_dependency(node)
             dependency_result = (yield dependency) if dependency is not None else None
-            final = self._leaf_result(node, dependency_result)
+            if dependency_result is not None and dependency_result.status is ActionStatus.BLOCKED:
+                final = _blocked(node.id, dependency_result.node_id)
+            else:
+                final = self._leaf_result(node, dependency_result)
 
         self._memo[node_id] = final
         self._record(node_id, final)
@@ -466,10 +606,12 @@ class _Run:
             return self._import_result(node, dependency_result)
         if isinstance(node, ValidateNode):
             return self._validate_result(node, dependency_result)
+        if isinstance(node, SinkNode):
+            return self._sink_result(node)
         return self._bind_result(node, dependency_result)
 
     def _select_result(self, node: SelectNode) -> ActionResult:
-        document = self.document
+        document = self._source_document(node.source)
         occurrences = self._adapter_step(
             node.id,
             node.selector,
@@ -527,10 +669,11 @@ class _Run:
     def _validation_inputs(
         self, node: ValidateNode, dependency_result: ActionResult | None
     ) -> tuple[AdapterInput, ...]:
-        if node.source == "input":
-            self._validation_documents[node.id] = (self.document,)
+        if node.source == "input" or isinstance(self.plan.nodes.get(node.source), TransformNode):
+            document = self._source_document(node.source)
+            self._validation_documents[node.id] = (document,)
             self._validation_occurrences[node.id] = (None,)
-            return (AdapterInput(self.document),)
+            return (AdapterInput(document),)
         assert dependency_result is not None
         source_node = self.plan.nodes[node.source]
         if isinstance(source_node, SelectNode):
@@ -687,13 +830,93 @@ class _Run:
             report=_merge_reports(result.report for result in ordered),
         )
 
+    def _binding_port(self, port: str, adapter_id: str) -> BindingView:
+        bindings = self._actions[port].bindings
+        if len(bindings) != 1:
+            raise AdapterExecutionError(
+                f"binding port {port!r} requires exactly one BindingView",
+                adapter_id=adapter_id,
+                reason="view",
+            )
+        return bindings[0]
+
+    def _view_port(self, port: str, adapter_id: str) -> ValidatedXdmView:
+        views = self._actions[port].views
+        if len(views) != 1 or (view := views[0]) is None:
+            raise AdapterExecutionError(
+                f"view port {port!r} requires exactly one ValidatedXdmView",
+                adapter_id=adapter_id,
+                reason="view",
+            )
+        return view
+
+    def _transform_gen(self, node: TransformNode) -> Generator[str, Any, ActionResult]:
+        blocking_gate = None
+        blocked_upstream = None
+        for gate_id in sorted(node.gates):
+            action = yield gate_id
+            if action.status is ActionStatus.BLOCKED and blocked_upstream is None:
+                blocked_upstream = action.node_id
+            if action.validity is Validity.INVALID and blocking_gate is None:
+                blocking_gate = gate_id
+        if blocked_upstream is not None:
+            return _blocked(node.id, blocked_upstream)
+        if blocking_gate is not None:
+            return ActionResult(
+                node.id,
+                ActionStatus.BLOCKED,
+                Validity.NOT_EVALUATED,
+                reason=f"blocked by gate {blocking_gate!r} ({Validity.INVALID})",
+            )
+
+        for dependency in sorted(node.dependencies[len(node.gates) :]):
+            action = yield dependency
+            if action.status is ActionStatus.BLOCKED:
+                return _blocked(node.id, action.node_id)
+        document = self._source_document(node.source)
+
+        def prepare(adapter_id: str) -> tuple[TransformInput]:
+            bindings = {port: self._binding_port(port, adapter_id) for port in node.bindings}
+            views = {port: self._view_port(port, adapter_id) for port in node.views}
+            return (TransformInput(document, bindings, views),)
+
+        derived = self._adapter_step(
+            node.id,
+            node.adapter,
+            "transform",
+            PipelineDocument,
+            source_document=document,
+            prepare=prepare,
+        )
+        self._documents[node.id] = self.final_document = derived
+        return ActionResult(node.id, ActionStatus.EXECUTED, Validity.NOT_EVALUATED)
+
+    def _sink_result(self, node: SinkNode) -> ActionResult:
+        source = self.plan.nodes.get(node.source)
+        document = None if isinstance(source, BindNode) else self._source_document(node.source)
+
+        def prepare(adapter_id: str) -> tuple[PipelineDocument | BindingView, Destination]:
+            artifact = self._binding_port(node.source, adapter_id) if document is None else document
+            return artifact, self.destinations[node.destination]
+
+        self._receipts[node.id] = self._adapter_step(
+            node.id,
+            node.adapter,
+            "write",
+            SinkReceipt,
+            source_document=document,
+            destination_key=node.destination,
+            prepare=prepare,
+        )
+        return ActionResult(node.id, ActionStatus.EXECUTED, Validity.NOT_EVALUATED)
+
 
 def execute_plan(
     plan: ProcessingPlan,
     document: PipelineDocument,
     *,
-    resource_policy: ResourcePolicy | None = None,
-    destinations: Mapping[str, object] | None = None,
+    resource_policy: _pyxsd.ResourcePolicy | None = None,
+    destinations: Mapping[str, Destination] | None = None,
 ) -> PipelineResult:
     """Run a checked plan once over an immutable pipeline document.
 
@@ -715,13 +938,9 @@ def execute_plan(
     :class:`~pyxsd.pipeline.results.PipelineResult`. Invalidity is a result,
     never an exception. Process-control exceptions propagate unchanged.
 
-    D2 execution supports select, import, validate, bind, group, and capability
-    fallback nodes. Transform, gate, and sink nodes raise
-    :exc:`NotImplementedError`; destination preflight belongs to the sink task.
-
     :raises TypeError: If the plan, document, or resource policy has the wrong
-        shape, or if ``destinations`` is not ``None``.
-    :raises NotImplementedError: If a transform, gate, or sink node is reached.
+        shape, or if ``destinations`` is neither a mapping nor ``None``.
+    :raises DestinationError: If supplied destinations do not match the sinks.
     :raises PipelineExecutionError: If an adapter raises, including a policy
         refusal, a parse failure, or an exhausted capability fallback.
     """
@@ -729,12 +948,11 @@ def execute_plan(
         raise TypeError("plan must be a ProcessingPlan")
     if type(document) is not PipelineDocument:
         raise TypeError("document must be a PipelineDocument")
-    if destinations is not None:
-        raise TypeError("destinations are not supported until transforms and sinks execute")
     if resource_policy is not None:
         # Reuse the context's structural policy check before any adapter runs.
         AdapterContext(plan.terminal, resource_policy=resource_policy)
     run = _Run(plan, document, resource_policy)
+    run.preflight(destinations)
     try:
         run.run()
     except _AdapterFailure as failure:

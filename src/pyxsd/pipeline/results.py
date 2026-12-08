@@ -6,8 +6,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum, auto
 from types import MappingProxyType
-from typing import cast
+from typing import TypeAlias, cast
 
+import pyxsd.pipeline as _pipeline
 from pyxsd.pipeline.adapters import BindingView, ValidationReport
 from pyxsd.pipeline.documents import OccurrenceSet, PipelineDocument, ValidatedXdmView
 from pyxsd.pipeline.values import Validity, _nonempty_string
@@ -16,11 +17,15 @@ __all__ = [
     "ActionResult",
     "ActionStatus",
     "FallbackAttempt",
+    "OutputArtifact",
     "PipelineResult",
     "RunProvenance",
 ]
 
 _EMPTY_REPORT = ValidationReport()
+# Python 3.15 dataclasses inspect leading qualified names for ClassVar and
+# InitVar. Keep the receipt reference lazy during that inspection.
+_OptionalReceipt: TypeAlias = "_pipeline.SinkReceipt | None"
 
 
 class ActionStatus(StrEnum):
@@ -30,7 +35,7 @@ class ActionStatus(StrEnum):
     input ran its adapter; a validation, import, or bind with zero occurrences,
     a group, and a fallback complete without an adapter call of their own.
     ``FAILED`` actions raised an operational failure. ``BLOCKED`` actions were
-    prevented by a gate, and ``SKIPPED`` actions were short-circuited by a
+    prevented by a gate or a blocked upstream action. ``SKIPPED`` actions were short-circuited by a
     ``first_valid`` group without ever running in this run.
     """
 
@@ -238,19 +243,67 @@ class ActionResult:
 
 
 @dataclass(frozen=True, slots=True, init=False)
+class OutputArtifact:
+    """A decided sink's status and optional receipt.
+
+    Only an executed sink may carry a receipt. Other statuses require a
+    reason and cannot carry a receipt. Invalid types raise :exc:`TypeError`;
+    an inconsistent status, reason, or receipt raises :exc:`ValueError`.
+    """
+
+    sink_id: str
+    destination_key: str
+    status: ActionStatus
+    receipt: _OptionalReceipt
+    reason: str | None = None
+
+    def __init__(
+        self,
+        sink_id: str,
+        destination_key: str,
+        status: ActionStatus,
+        receipt: _OptionalReceipt,
+        reason: str | None = None,
+    ) -> None:
+        sink_id = _name(sink_id, "sink_id")
+        destination_key = _name(destination_key, "destination_key")
+        if type(status) is not ActionStatus:
+            raise TypeError("status must be an ActionStatus")
+        if receipt is not None and type(receipt) is not _pipeline.SinkReceipt:
+            raise TypeError("receipt must be a SinkReceipt or None")
+        if reason is not None:
+            reason = _name(reason, "reason")
+        if status is ActionStatus.EXECUTED:
+            if reason is not None:
+                raise ValueError("executed output cannot have a reason")
+        else:
+            if reason is None:
+                raise ValueError("non-executed output requires a reason")
+            if receipt is not None:
+                raise ValueError("non-executed output cannot have a receipt")
+        object.__setattr__(self, "sink_id", sink_id)
+        object.__setattr__(self, "destination_key", destination_key)
+        object.__setattr__(self, "status", status)
+        object.__setattr__(self, "receipt", receipt)
+        object.__setattr__(self, "reason", reason)
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class PipelineResult:
     """The complete or partial outcome of running one processing plan.
 
     ``original_document`` is the snapshot passed to the executor and
-    ``final_document`` is the document reaching its terminal. D2 execution
-    leaves both identical; transforms change the final document later.
+    ``final_document`` is the last successfully executed transform's
+    document, or the original snapshot if no transform produced a document.
 
     Mappings are read-only snapshots. ``actions`` iterates in evaluation
-    order. ``native_reports`` and ``views`` are keyed by every executed
+    completion order, including blocked and skipped actions. Gate nodes
+    have no record; they are evaluated at the transform and named in its
+    reason if they block it. ``native_reports`` and ``views`` are keyed by every executed
     validation action; a validation executed with zero occurrences is keyed
     with an empty tuple. ``bindings`` holds one binding per bind action that
-    produced exactly one. ``outputs`` is keyed by sink node and is empty until
-    sinks execute; the entry type narrows when output artifacts are defined.
+    produced exactly one. ``outputs`` maps each decided sink's node ID to
+    its :class:`OutputArtifact`, in ascending ID order.
     """
 
     validity: Validity
@@ -262,7 +315,7 @@ class PipelineResult:
     native_reports: Mapping[str, tuple[object, ...]]
     views: Mapping[str, tuple[ValidatedXdmView | None, ...]]
     bindings: Mapping[str, BindingView]
-    outputs: Mapping[str, object]
+    outputs: Mapping[str, OutputArtifact]
     provenance: RunProvenance
 
     def __init__(
@@ -276,7 +329,7 @@ class PipelineResult:
         native_reports: Mapping[str, Iterable[object]],
         views: Mapping[str, Iterable[ValidatedXdmView | None]],
         bindings: Mapping[str, BindingView],
-        outputs: Mapping[str, object],
+        outputs: Mapping[str, OutputArtifact],
         provenance: RunProvenance,
     ) -> None:
         if type(validity) is not Validity:
@@ -310,8 +363,10 @@ class PipelineResult:
                 raise TypeError("bindings value must be a BindingView")
             copied_bindings[name] = binding
 
-        copied_outputs: dict[str, object] = {}
+        copied_outputs: dict[str, OutputArtifact] = {}
         for key, output in _mapping(outputs, "outputs").items():
+            if type(output) is not OutputArtifact:
+                raise TypeError("outputs value must be an OutputArtifact")
             copied_outputs[_name(key, "outputs key")] = output
 
         object.__setattr__(self, "validity", validity)
@@ -325,5 +380,5 @@ class PipelineResult:
         object.__setattr__(self, "native_reports", MappingProxyType(copied_reports))
         object.__setattr__(self, "views", MappingProxyType(copied_views))
         object.__setattr__(self, "bindings", MappingProxyType(copied_bindings))
-        object.__setattr__(self, "outputs", MappingProxyType(copied_outputs))
+        object.__setattr__(self, "outputs", MappingProxyType(dict(sorted(copied_outputs.items()))))
         object.__setattr__(self, "provenance", provenance)

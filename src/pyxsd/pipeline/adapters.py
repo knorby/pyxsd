@@ -3,25 +3,28 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import ClassVar, Protocol, TypeVar, runtime_checkable
 
+import pyxsd as _pyxsd
+import pyxsd.pipeline as _pipeline
 from pyxsd.pipeline.documents import Occurrence, PathStep, PipelineDocument, ValidatedXdmView
 from pyxsd.pipeline.values import DocumentProvenance, Validity, _nonempty_string
-
-if TYPE_CHECKING:
-    from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = [
     "AdapterContext",
     "AdapterInput",
     "BindingAdapter",
     "BindingView",
+    "CallableTransform",
     "ImportAdapter",
     "ImportOutcome",
     "ImportedOccurrence",
+    "SinkAdapter",
+    "TransformAdapter",
+    "TransformInput",
     "ValidationIssue",
     "ValidationLocation",
     "ValidationOutcome",
@@ -36,7 +39,9 @@ _EMPTY_BUDGETS: tuple[()] = ()
 class AdapterContext:
     """Run context for one action.
 
-    ``provenance`` identifies the document that started the run. A resource
+    ``provenance`` identifies the action's document. ``destination_key`` is
+    the sink's caller-supplied key and is ``None`` outside sink steps. When
+    supplied it must be a non-empty plain :class:`str`. A resource
     policy must expose callable ``read`` and ``parse`` methods; construction
     keeps the policy by identity without invoking it. Budget names must be
     non-empty strings; limits must be non-negative integers (excluding
@@ -47,17 +52,19 @@ class AdapterContext:
 
     action_id: str
     # A structurally valid resource policy need not be hashable.
-    resource_policy: ResourcePolicy | None = field(hash=False)
+    resource_policy: _pyxsd.ResourcePolicy | None = field(hash=False)
     _budgets: tuple[tuple[str, int], ...]
     provenance: DocumentProvenance | None
+    destination_key: str | None
 
     def __init__(
         self,
         action_id: str,
         *,
-        resource_policy: ResourcePolicy | None = None,
+        resource_policy: _pyxsd.ResourcePolicy | None = None,
         budgets: Mapping[str, int] | tuple[()] = (),
         provenance: DocumentProvenance | None = None,
+        destination_key: str | None = None,
     ) -> None:
         action_id = _nonempty_string(action_id, "action_id")
         if resource_policy is not None:
@@ -77,10 +84,15 @@ class AdapterContext:
                 limits[name] = limit
         if provenance is not None and type(provenance) is not DocumentProvenance:
             raise TypeError("provenance must be a DocumentProvenance or None")
+        if destination_key is not None:
+            if type(destination_key) is not str:
+                raise TypeError("destination_key must be a string")
+            destination_key = _nonempty_string(destination_key, "destination_key")
         object.__setattr__(self, "action_id", action_id)
         object.__setattr__(self, "resource_policy", resource_policy)
         object.__setattr__(self, "_budgets", tuple(sorted(limits.items())))
         object.__setattr__(self, "provenance", provenance)
+        object.__setattr__(self, "destination_key", destination_key)
 
     @property
     def budgets(self) -> Mapping[str, int]:
@@ -385,3 +397,138 @@ class BindingAdapter(Protocol):
     def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
         """Return the named native value, or raise on operational failure."""
         ...
+
+
+_PortValue = TypeVar("_PortValue", BindingView, ValidatedXdmView)
+
+
+def _port_snapshot(
+    values: Mapping[str, _PortValue], field_name: str, expected: type[_PortValue]
+) -> Mapping[str, _PortValue]:
+    if not isinstance(values, Mapping):
+        raise TypeError(f"{field_name} must be a mapping")
+    copied = {}
+    for key, value in values.items():
+        if not isinstance(key, str) or type(value) is not expected:
+            raise TypeError(
+                f"{field_name} requires string keys and exact {expected.__name__} values"
+            )
+        copied[str.__str__(key)] = value
+    return MappingProxyType(dict(sorted(copied.items())))
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class TransformInput:
+    """A document snapshot and its named binding and validated XDM views.
+
+    Both mappings are read-only copies in ascending key order. Views and
+    occurrences are retained by identity. A document, view, or occurrence
+    of a non-exact type, or an invalid mapping, raises :exc:`TypeError`.
+    """
+
+    document: PipelineDocument
+    bindings: Mapping[str, BindingView]
+    validated_views: Mapping[str, ValidatedXdmView]
+    occurrences: tuple[Occurrence, ...]
+
+    def __init__(
+        self,
+        document: PipelineDocument,
+        bindings: Mapping[str, BindingView],
+        validated_views: Mapping[str, ValidatedXdmView],
+        occurrences: Iterable[Occurrence] = (),
+    ) -> None:
+        if type(document) is not PipelineDocument:
+            raise TypeError("document must be a PipelineDocument")
+        if not isinstance(occurrences, Iterable):
+            raise TypeError("occurrences must be an iterable of Occurrence values")
+        entries = tuple(occurrences)
+        for occurrence in entries:
+            if type(occurrence) is not Occurrence:
+                raise TypeError("occurrences must contain exact Occurrence values")
+        object.__setattr__(self, "document", document)
+        object.__setattr__(self, "bindings", _port_snapshot(bindings, "bindings", BindingView))
+        object.__setattr__(
+            self,
+            "validated_views",
+            _port_snapshot(validated_views, "validated_views", ValidatedXdmView),
+        )
+        object.__setattr__(self, "occurrences", entries)
+
+
+@runtime_checkable
+class TransformAdapter(Protocol):
+    """Structural interface for deriving a new document snapshot.
+
+    The adapter must return an exact :class:`PipelineDocument` with the
+    transform's action ID and the input's provenance as a direct parent.
+    Use ``input.document.replace_xdm(xdm, action_id=context.action_id)``.
+    """
+
+    @property
+    def adapter_id(self) -> str: ...
+
+    @property
+    def config_digest(self) -> str | None: ...
+
+    def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
+        """Return a fresh document or raise on operational failure."""
+        ...
+
+
+@runtime_checkable
+class SinkAdapter(Protocol):
+    """Structural interface for delivering an artifact to a caller's destination.
+
+    Return an exact :class:`~pyxsd.pipeline.sinks.SinkReceipt` whose sink ID
+    and destination key match the action context.
+    """
+
+    @property
+    def adapter_id(self) -> str: ...
+
+    @property
+    def config_digest(self) -> str | None: ...
+
+    def write(
+        self,
+        artifact: PipelineDocument | BindingView,
+        destination: _pipeline.Destination,
+        context: AdapterContext,
+    ) -> _pipeline.SinkReceipt:
+        """Deliver the artifact and return its receipt, or raise on failure."""
+        ...
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class CallableTransform:
+    """Adapt a trusted callable accepting one :class:`TransformInput`.
+
+    The callable is identified by its adapter ID alone; ``config_digest`` is
+    ``None`` because a configuration digest cannot describe the code. The
+    executor checks the callable's result against the transform contract.
+
+    :raises TypeError: If the function is not callable or the adapter ID is
+        not a non-empty plain string.
+    """
+
+    function: Callable[[TransformInput], PipelineDocument]
+    adapter_id: str
+    config_digest: ClassVar[None] = None
+
+    def __init__(
+        self,
+        function: Callable[[TransformInput], PipelineDocument],
+        *,
+        adapter_id: str = "pyxsd.callable",
+    ) -> None:
+        if not callable(function):
+            raise TypeError("function must be callable")
+        if type(adapter_id) is not str or not adapter_id:
+            raise TypeError("adapter_id must be a non-empty plain string")
+        object.__setattr__(self, "function", function)
+        object.__setattr__(self, "adapter_id", adapter_id)
+
+    def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
+        """Call the function with the input and return its result unchanged."""
+        return self.function(input)
