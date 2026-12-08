@@ -4,7 +4,7 @@ import sys
 import pytest
 
 import pyxsd.catalog as catalog
-from pyxsd.catalog import errors, ids, manifest, records, registry, settings, sources
+from pyxsd.catalog import errors, ids, manifest, overlays, records, registry, settings, sources
 from pyxsd.exceptions import PyXSDError
 from pyxsd.pipeline.errors import Remediation
 
@@ -24,6 +24,7 @@ EXPORTS = {
     ),
     ids: ("CatalogId", "CatalogKind", "CatalogRef"),
     manifest: ("Manifest", "ManifestReader"),
+    overlays: ("AddAction", "ProfileOverlay", "RemoveAction", "ReplaceAction", "ResolvedProfile"),
     records: (
         "ActionSpec",
         "ActionValue",
@@ -41,7 +42,13 @@ EXPORTS = {
         "validate_archive_entry",
     ),
     registry: ("Catalog",),
-    settings: ("CatalogSettings", "FetchMode"),
+    settings: (
+        "CatalogLayer",
+        "CatalogSettings",
+        "FetchMode",
+        "LayeredSettings",
+        "SettingsOverride",
+    ),
     sources: (
         "CatalogSource",
         "FileCatalogSource",

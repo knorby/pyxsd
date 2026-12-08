@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -11,7 +13,7 @@ from pyxsd.catalog.errors import CatalogDefinitionError, CatalogIdentityError
 from pyxsd.catalog.ids import CatalogRef
 from pyxsd.catalog.records import _nonblank_text
 
-__all__ = ["CatalogSettings", "FetchMode"]
+__all__ = ["CatalogLayer", "CatalogSettings", "FetchMode", "LayeredSettings", "SettingsOverride"]
 
 
 class FetchMode(Enum):
@@ -100,6 +102,110 @@ def _paths(value: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(paths)
 
 
+def _cache_root(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("cache_root must be a string or None")
+    return _nonblank_text(value, "cache_root", ("cache_root",))
+
+
+def _check_fetch_mode(value: FetchMode) -> None:
+    if not isinstance(value, FetchMode):
+        raise TypeError("fetch_mode must be a FetchMode")
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogLayer:
+    """Optional values supplied by one catalog settings layer.
+
+    Non-``None`` values use the same validation and immutable storage as
+    :class:`CatalogSettings`. ``None`` means a value was not supplied, so a
+    layer cannot unset ``cache_root``.
+
+    :raises CatalogDefinitionError: A supplied value violates a settings rule.
+    :raises TypeError: A supplied value has an unsupported Python type.
+    """
+
+    aliases: Mapping[str, str] | None = None
+    mirrors: Mapping[str, str] | None = None
+    provider_paths: tuple[str, ...] | None = None
+    cache_root: str | None = None
+    fetch_mode: FetchMode | None = None
+
+    def __post_init__(self) -> None:
+        if self.aliases is not None:
+            object.__setattr__(self, "aliases", _aliases(self.aliases))
+        if self.mirrors is not None:
+            object.__setattr__(self, "mirrors", _text_table(self.mirrors, "mirrors"))
+        if self.provider_paths is not None:
+            object.__setattr__(self, "provider_paths", _paths(self.provider_paths))
+        if self.cache_root is not None:
+            object.__setattr__(self, "cache_root", _cache_root(self.cache_root))
+        if self.fetch_mode is not None:
+            _check_fetch_mode(self.fetch_mode)
+
+
+@dataclass(frozen=True, slots=True)
+class SettingsOverride:
+    """A different value supplied by a later settings layer.
+
+    ``key`` identifies one entry in ``aliases`` or ``mirrors``. It is ``None``
+    for a whole-field replacement, whose values are the complete settings
+    values from the earlier and later layers.
+    """
+
+    field: str
+    key: str | None
+    earlier_layer: str
+    earlier_value: object
+    later_layer: str
+    later_value: object
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class LayeredSettings:
+    """Effective settings with per-value provenance and ordered changes.
+
+    Obtain a result through :meth:`CatalogSettings.layer`; direct construction
+    raises :exc:`TypeError`. Changes are ordered by layer, then by field
+    (``aliases``, ``mirrors``, ``provider_paths``, ``cache_root``, ``fetch_mode``),
+    then by key within a map.
+    """
+
+    settings: CatalogSettings
+    overrides: tuple[SettingsOverride, ...]
+    _origins: Mapping[tuple[str, str | None], str] = field(repr=False)
+
+    def __init__(self) -> None:
+        raise TypeError("obtain LayeredSettings through CatalogSettings.layer()")
+
+    def origin(self, field: str, key: str | None = None) -> str:
+        """Return the last layer to supply the requested value.
+
+        For ``aliases`` and ``mirrors``, pass the stored key, using its
+        canonical absolute spelling for an alias. For other settings, pass
+        the field name alone. Repeating an equal value still sets its origin.
+
+        :raises KeyError: The field is unknown or the map key is absent.
+        """
+        by_key = field in ("aliases", "mirrors")
+        try:
+            return self._origins[field, key if by_key else None]
+        except KeyError:
+            raise KeyError(key if by_key else field) from None
+
+
+def _new_layered_settings(
+    settings: CatalogSettings,
+    overrides: list[SettingsOverride],
+    origins: dict[tuple[str, str | None], str],
+) -> LayeredSettings:
+    result = object.__new__(LayeredSettings)
+    object.__setattr__(result, "settings", settings)
+    object.__setattr__(result, "overrides", tuple(overrides))
+    object.__setattr__(result, "_origins", MappingProxyType(origins))
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogSettings:
     """D3-owned configuration for catalog resolution and resource access.
@@ -127,12 +233,84 @@ class CatalogSettings:
         object.__setattr__(self, "mirrors", _text_table(self.mirrors, "mirrors"))
         object.__setattr__(self, "provider_paths", _paths(self.provider_paths))
         if self.cache_root is not None:
-            if not isinstance(self.cache_root, str):
-                raise TypeError("cache_root must be a string or None")
-            object.__setattr__(
-                self,
-                "cache_root",
-                _nonblank_text(self.cache_root, "cache_root", ("cache_root",)),
-            )
-        if not isinstance(self.fetch_mode, FetchMode):
-            raise TypeError("fetch_mode must be a FetchMode")
+            object.__setattr__(self, "cache_root", _cache_root(self.cache_root))
+        _check_fetch_mode(self.fetch_mode)
+
+    @property
+    def provider_cache_token(self) -> str:
+        """Return the lowercase SHA-256 of the ordered provider paths.
+
+        The paths are encoded as a compact ASCII JSON array. Other settings
+        do not affect the cache namespace.
+        """
+        encoded = json.dumps(list(self.provider_paths), ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+    @staticmethod
+    def layer(
+        core: CatalogLayer | None = None,
+        catalog: CatalogLayer | None = None,
+        user: CatalogLayer | None = None,
+        project: CatalogLayer | None = None,
+        explicit: CatalogLayer | None = None,
+    ) -> LayeredSettings:
+        """Apply layers from ``core`` through ``explicit`` in the given order.
+
+        Unspecified fields fall back to the built-in core defaults. Later
+        non-``None`` scalar and path values replace earlier ones; ``aliases``
+        and ``mirrors`` merge per key. The result includes the origin of each
+        effective value and one override entry per change by a later layer.
+
+        :raises TypeError: An argument is neither a :class:`CatalogLayer`
+            nor ``None``.
+        """
+        aliases: dict[str, str] = {}
+        mirrors: dict[str, str] = {}
+        defaults = CatalogSettings()
+        provider_paths = defaults.provider_paths
+        cache_root = defaults.cache_root
+        fetch_mode = defaults.fetch_mode
+        origins: dict[tuple[str, str | None], str] = {
+            ("provider_paths", None): "core",
+            ("cache_root", None): "core",
+            ("fetch_mode", None): "core",
+        }
+        overrides: list[SettingsOverride] = []
+
+        def supply(field: str, key: str | None, previous: object, value: object) -> None:
+            earlier_layer = origins.get((field, key))
+            if earlier_layer is not None and earlier_layer != name and previous != value:
+                overrides.append(SettingsOverride(field, key, earlier_layer, previous, name, value))
+            origins[field, key] = name
+
+        for name, layer in (
+            ("core", core),
+            ("catalog", catalog),
+            ("user", user),
+            ("project", project),
+            ("explicit", explicit),
+        ):
+            if layer is None:
+                continue
+            if not isinstance(layer, CatalogLayer):
+                raise TypeError(f"{name} layer must be a CatalogLayer or None")
+            for field_name, table, updates in (
+                ("aliases", aliases, layer.aliases),
+                ("mirrors", mirrors, layer.mirrors),
+            ):
+                if updates is not None:
+                    for key, value in updates.items():
+                        supply(field_name, key, table.get(key), value)
+                        table[key] = value
+            if layer.provider_paths is not None:
+                supply("provider_paths", None, provider_paths, layer.provider_paths)
+                provider_paths = layer.provider_paths
+            if layer.cache_root is not None:
+                supply("cache_root", None, cache_root, layer.cache_root)
+                cache_root = layer.cache_root
+            if layer.fetch_mode is not None:
+                supply("fetch_mode", None, fetch_mode, layer.fetch_mode)
+                fetch_mode = layer.fetch_mode
+
+        settings = CatalogSettings(aliases, mirrors, provider_paths, cache_root, fetch_mode)
+        return _new_layered_settings(settings, overrides, origins)

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 __all__ = [
     "ActionSpec",
     "ActionValue",
+    "AddAction",
     "Catalog",
     "CatalogCompatibilityError",
     "CatalogConflict",
@@ -13,6 +14,7 @@ __all__ = [
     "CatalogId",
     "CatalogIdentityError",
     "CatalogKind",
+    "CatalogLayer",
     "CatalogLockError",
     "CatalogRecord",
     "CatalogRef",
@@ -21,6 +23,7 @@ __all__ = [
     "FetchMode",
     "FileCatalogSource",
     "FormatRecord",
+    "LayeredSettings",
     "Manifest",
     "ManifestOffer",
     "ManifestProvenance",
@@ -30,14 +33,19 @@ __all__ = [
     "NativeValue",
     "PackageCatalogSource",
     "PackageLocator",
+    "ProfileOverlay",
     "ProfileRecord",
     "ProviderProbeError",
     "ProviderRecord",
     "ProviderRegistryError",
+    "RemoveAction",
+    "ReplaceAction",
+    "ResolvedProfile",
     "ResourceRecord",
     "ResourceUnavailable",
     "ResourceVerificationError",
     "SchemaRecord",
+    "SettingsOverride",
     "TransformRecord",
     "UnsupportedCatalogEntry",
     "validate_archive_entry",
@@ -59,6 +67,13 @@ if TYPE_CHECKING:
     )
     from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
     from pyxsd.catalog.manifest import Manifest, ManifestReader
+    from pyxsd.catalog.overlays import (
+        AddAction,
+        ProfileOverlay,
+        RemoveAction,
+        ReplaceAction,
+        ResolvedProfile,
+    )
     from pyxsd.catalog.records import (
         ActionSpec,
         ActionValue,
@@ -76,7 +91,13 @@ if TYPE_CHECKING:
         validate_archive_entry,
     )
     from pyxsd.catalog.registry import Catalog
-    from pyxsd.catalog.settings import CatalogSettings, FetchMode
+    from pyxsd.catalog.settings import (
+        CatalogLayer,
+        CatalogSettings,
+        FetchMode,
+        LayeredSettings,
+        SettingsOverride,
+    )
     from pyxsd.catalog.sources import (
         CatalogSource,
         FileCatalogSource,
@@ -91,6 +112,10 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import manifest
 
         return getattr(manifest, name)
+    if name in ("AddAction", "ProfileOverlay", "RemoveAction", "ReplaceAction", "ResolvedProfile"):
+        from pyxsd.catalog import overlays
+
+        return getattr(overlays, name)
     if name in ("CatalogId", "CatalogKind", "CatalogRef"):
         from pyxsd.catalog import ids
 
@@ -134,7 +159,13 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import registry
 
         return registry.Catalog
-    if name in ("CatalogSettings", "FetchMode"):
+    if name in (
+        "CatalogLayer",
+        "CatalogSettings",
+        "FetchMode",
+        "LayeredSettings",
+        "SettingsOverride",
+    ):
         from pyxsd.catalog import settings
 
         return getattr(settings, name)
