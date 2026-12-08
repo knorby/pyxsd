@@ -321,16 +321,14 @@ def _entry_point_error(entry_point: importlib.metadata.EntryPoint, problem: str)
 
 def _loaded_sources(
     entry_point: importlib.metadata.EntryPoint, distribution: str, version: str
-) -> tuple[_InstalledSource, ...]:
+) -> _InstalledSource:
     loaded = entry_point.load()
     if isinstance(loaded, ModuleType):
-        return (
-            _InstalledSource(
-                PackageCatalogSource(loaded.__name__),
-                distribution,
-                version,
-                entry_point.name,
-            ),
+        return _InstalledSource(
+            (PackageCatalogSource(loaded.__name__),),
+            distribution,
+            version,
+            entry_point.name,
         )
     if not callable(loaded):
         _entry_point_error(
@@ -353,23 +351,23 @@ def _loaded_sources(
                 _entry_point_error(
                     entry_point, f"factory returned {type(member).__name__}, not a CatalogSource"
                 )
-    return tuple(
-        _InstalledSource(member, distribution, version, entry_point.name) for member in members
-    )
+    return _InstalledSource(tuple(members), distribution, version, entry_point.name)
 
 
 @dataclass(frozen=True, slots=True)
 class _InstalledSource:
-    """Stamp installed identity onto every offer an entry point supplies.
+    """Wrap one entry point as one source with installed identities.
 
     An installed manifest's normative identity is its distribution name,
     entry-point name, and package-relative manifest path. A factory therefore
-    has to return a package-backed source: an offer without a
+    has to return package-backed sources: an offer without a
     :class:`PackageLocator` in ``package`` or a package-relative
-    ``manifest_path`` is rejected when the catalog reads it.
+    ``manifest_path`` is rejected when the catalog reads it. Every offer the
+    entry point's sources supply is stamped with the installed identity, and
+    one manifest path may appear only once across the entry point.
     """
 
-    source: CatalogSource
+    sources: tuple[CatalogSource, ...]
     distribution: str
     distribution_version: str
     entry_point: str
@@ -380,53 +378,52 @@ class _InstalledSource:
 
     @property
     def overrides(self) -> tuple[str, ...]:
-        """Return the wrapped source's declared overrides unchanged."""
-        return self.source.overrides
+        """Return the concatenated overrides of the wrapped sources in order."""
+        return tuple(identity for source in self.sources for identity in source.overrides)
 
     def manifests(self) -> Iterator[ManifestOffer | ManifestStream]:
-        """Yield each wrapped offer stamped with the installed identity."""
-        return self._manifests({})
-
-    def _manifests(self, anchors: dict[str, str]) -> Iterator[ManifestOffer | ManifestStream]:
-        for offer in self.source.manifests():
-            package = offer.package
-            path = "" if offer.manifest_path is None else str.__str__(offer.manifest_path)
-            if (
-                package is None
-                or not path.strip()
-                or path.startswith("/")
-                or "\\" in path
-                or "\0" in path
-                or ".." in path.split("/")
-            ):
-                raise CatalogDefinitionError(
-                    f"entry point {self.entry_point!r} of distribution "
-                    f"{self.distribution!r} cannot record an installed identity for "
-                    f"{type(offer).__name__} from {type(self.source).__name__}: an installed "
-                    "manifest requires a package anchor and a package-relative manifest_path"
+        """Yield every wrapped offer stamped with the installed identity."""
+        anchors: dict[str, str] = {}
+        for source in self.sources:
+            for offer in source.manifests():
+                package = offer.package
+                path = "" if offer.manifest_path is None else str.__str__(offer.manifest_path)
+                if (
+                    package is None
+                    or not path.strip()
+                    or path.startswith("/")
+                    or "\\" in path
+                    or "\0" in path
+                    or ".." in path.split("/")
+                ):
+                    raise CatalogDefinitionError(
+                        f"entry point {self.entry_point!r} of distribution "
+                        f"{self.distribution!r} cannot record an installed identity for "
+                        f"{type(offer).__name__} from {type(source).__name__}: an installed "
+                        "manifest requires a package anchor and a package-relative manifest_path"
+                    )
+                previous = anchors.get(path)
+                if previous is not None:
+                    raise CatalogConflict(
+                        f"entry point {self.entry_point!r} of distribution "
+                        f"{self.distribution!r} offers manifest path {path!r} more than once "
+                        f"from package anchors {previous!r} and {package.anchor!r}"
+                    )
+                anchors[path] = package.anchor
+                yield replace(
+                    offer,
+                    source_id=f"{self._installed_id}:{path}",
+                    base_directory=None,
+                    distribution=self.distribution,
+                    distribution_version=self.distribution_version,
+                    entry_point=self.entry_point,
+                    manifest_path=path,
                 )
-            previous = anchors.get(path)
-            if previous is not None:
-                raise CatalogConflict(
-                    f"entry point {self.entry_point!r} of distribution {self.distribution!r} "
-                    f"offers manifest path {path!r} more than once "
-                    f"from package anchors {previous!r} and {package.anchor!r}"
-                )
-            anchors[path] = package.anchor
-            yield replace(
-                offer,
-                source_id=f"{self._installed_id}:{path}",
-                base_directory=None,
-                distribution=self.distribution,
-                distribution_version=self.distribution_version,
-                entry_point=self.entry_point,
-                manifest_path=path,
-            )
 
 
 def _load_entry_point(
     entry_point: importlib.metadata.EntryPoint,
-) -> tuple[_InstalledSource, ...]:
+) -> _InstalledSource:
     if entry_point.group != GROUP:
         _entry_point_error(
             entry_point,
@@ -453,11 +450,16 @@ class EntryPointSourceLoader:
 
     An entry point may load a module, whose package resources become a
     :class:`PackageCatalogSource`, or a zero-argument factory returning one
-    package-backed :class:`CatalogSource` or an iterable of them. A wrong
-    group, missing distribution metadata, result of another shape, or offer
-    without a package anchor and relative manifest path raises
-    :exc:`CatalogDefinitionError`. Exceptions raised while loading or by a
-    factory propagate unchanged. This loader is not part of the public facade.
+    package-backed :class:`CatalogSource` or an iterable of them. Each entry
+    point is wrapped as one source in the returned tuple, whatever number of
+    sources it produced; that source's :meth:`CatalogSource.manifests`
+    enumerates all of them in order with one manifest-path map per call, so a
+    repeated installed identity raises :exc:`CatalogConflict` when the source
+    is read, and reading it again starts a fresh map. A wrong group, missing
+    distribution metadata, result of another shape, or offer without a package
+    anchor and relative manifest path raises :exc:`CatalogDefinitionError`.
+    Exceptions raised while loading or by a factory propagate unchanged. This
+    loader is not part of the public facade.
     """
 
     _entry_points: Callable[[], Iterable[importlib.metadata.EntryPoint]]
@@ -477,12 +479,8 @@ class EntryPointSourceLoader:
             enumerator = entry_points
         object.__setattr__(self, "_entry_points", enumerator)
 
-    def sources(self) -> tuple[CatalogSource, ...]:
-        """Return the discovered sources in sorted diagnostic order."""
-        return tuple(source for group in self._source_groups() for source in group)
-
-    def _source_groups(self) -> tuple[tuple[_InstalledSource, ...], ...]:
-        """Keep each entry point's sources together for manifest identity checks."""
+    def sources(self) -> tuple[_InstalledSource, ...]:
+        """Return one wrapped source per entry point in sorted diagnostic order."""
         return tuple(
             _load_entry_point(entry_point)
             for entry_point in sorted(self._entry_points(), key=_entry_point_key)

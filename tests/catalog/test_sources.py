@@ -588,17 +588,102 @@ def test_loader_stamps_every_source_of_a_multi_source_factory(monkeypatch):
         loader = EntryPointSourceLoader(
             lambda: [entry_point("official", "fake_catalog_batch:make")]
         )
-        first, second = loader.sources()
-        first_offers = list(first.manifests())
-        second_offers = list(second.manifests())
+        (source,) = loader.sources()
+        offers = list(source.manifests())
     finally:
         del sys.modules[module.__name__]
-    assert [offer.source_id for offer in first_offers] == ["installed:demo-dist:official:core.toml"]
-    assert [offer.source_id for offer in second_offers] == [
-        "installed:demo-dist:official:second.toml"
+    assert [offer.source_id for offer in offers] == [
+        "installed:demo-dist:official:core.toml",
+        "installed:demo-dist:official:second.toml",
     ]
-    assert [stream_data(offer) for offer in first_offers] == [data]
-    assert [stream_data(offer) for offer in second_offers] == [data]
+    assert [stream_data(offer) for offer in offers] == [data, data]
+
+
+def test_loader_rejects_duplicate_manifest_paths_in_one_entry_point(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    install_trees(
+        monkeypatch,
+        {
+            "collision_first": single_resource_tree("collision_first", data),
+            "collision_second": single_resource_tree("collision_second", data),
+        },
+    )
+    module = module_with(
+        "fake_catalog_loader_collision",
+        make=lambda: [
+            PackageCatalogSource("collision_first"),
+            PackageCatalogSource("collision_second"),
+        ],
+    )
+    sys.modules[module.__name__] = module
+    try:
+        loader = EntryPointSourceLoader(
+            lambda: [entry_point("official", "fake_catalog_loader_collision:make")]
+        )
+        (source,) = loader.sources()
+        with pytest.raises(CatalogConflict) as caught:
+            list(source.manifests())
+    finally:
+        del sys.modules[module.__name__]
+    message = caught.value.message
+    for detail in ("official", "demo-dist", "core.toml", "collision_first", "collision_second"):
+        assert detail in message
+
+
+def test_loader_starts_a_fresh_anchor_map_per_enumeration(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    install_trees(
+        monkeypatch,
+        {
+            "repeat_first": single_resource_tree("repeat_first", data, "first.toml"),
+            "repeat_second": single_resource_tree("repeat_second", data, "second.toml"),
+        },
+    )
+    module = module_with(
+        "fake_catalog_repeatable",
+        make=lambda: [
+            PackageCatalogSource("repeat_first"),
+            PackageCatalogSource("repeat_second"),
+        ],
+    )
+    sys.modules[module.__name__] = module
+    try:
+        loader = EntryPointSourceLoader(
+            lambda: [entry_point("official", "fake_catalog_repeatable:make")]
+        )
+        (source,) = loader.sources()
+        first = list(source.manifests())
+        second = list(source.manifests())
+    finally:
+        del sys.modules[module.__name__]
+    expected = [
+        "installed:demo-dist:official:first.toml",
+        "installed:demo-dist:official:second.toml",
+    ]
+    assert [offer.source_id for offer in first] == expected
+    assert [offer.source_id for offer in second] == expected
+    assert [stream_data(offer) for offer in second] == [data, data]
+
+
+def test_loader_concatenates_overrides_in_source_order(monkeypatch):
+    first_override = "catalog:demo/schema/first@1"
+    second_override = "catalog:demo/schema/second@1"
+    module = module_with(
+        "fake_catalog_overrides",
+        make=lambda: [
+            StreamSource(overrides=[first_override]),
+            StreamSource(overrides=[second_override]),
+        ],
+    )
+    sys.modules[module.__name__] = module
+    try:
+        loader = EntryPointSourceLoader(
+            lambda: [entry_point("official", "fake_catalog_overrides:make")]
+        )
+        (source,) = loader.sources()
+    finally:
+        del sys.modules[module.__name__]
+    assert source.overrides == (first_override, second_override)
 
 
 def test_loader_clears_a_factory_offer_base_directory(monkeypatch):

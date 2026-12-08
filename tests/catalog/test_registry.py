@@ -1049,6 +1049,21 @@ def test_get_refuses_unversioned_and_relative_references(tmp_path):
         catalog.resolve(CatalogRef.parse("schema/root", default_namespace="demo"))
 
 
+def test_get_looks_up_a_relative_versioned_reference_by_identity(tmp_path):
+    path = write(
+        tmp_path, "core.toml", aliased("schema/root", "schema/root@1", resource() + schema())
+    )
+    catalog = Catalog.load([FileCatalogSource(path)])
+    relative = CatalogRef.parse("schema/root@1", default_namespace="demo")
+    assert relative.relative and relative.revision == "1"
+    assert catalog.get(relative) is catalog.get(ROOT)
+    missing = CatalogRef.parse("schema/missing@1", default_namespace="demo")
+    assert missing.relative
+    with pytest.raises(KeyError) as caught:
+        catalog.get(missing)
+    assert caught.value.args == ("catalog:demo/schema/missing@1",)
+
+
 def test_lookup_misses_and_types(tmp_path):
     path = write(
         tmp_path, "core.toml", aliased("schema/root", "schema/root@1", resource() + schema())

@@ -185,18 +185,16 @@ class Catalog:
         members = _source_tuple(sources)
         loaded = [_read(member, member.manifests(), supported, limits) for member in members]
         if installed:
-            for group in EntryPointSourceLoader(entry_points)._source_groups():
-                anchors: dict[str, str] = {}
-                for member in group:
-                    loaded.append(
-                        _read(
-                            member,
-                            member._manifests(anchors),
-                            supported,
-                            limits,
-                            installed_id=member._installed_id,
-                        )
+            for member in EntryPointSourceLoader(entry_points).sources():
+                loaded.append(
+                    _read(
+                        member,
+                        member.manifests(),
+                        supported,
+                        limits,
+                        installed_id=member._installed_id,
                     )
+                )
         return _build(loaded, settings)
 
     def get(self, ref: str | CatalogRef | CatalogId) -> CatalogRecord:
