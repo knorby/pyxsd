@@ -162,4 +162,5 @@ domain-specific conformance.
 - {doc}`schema-resolution`: resolve includes, imports, and instance hints.
 - {doc}`demo`: run a custom transform from a repository checkout.
 - {doc}`batch`: parse multiple files sequentially with one compiled schema.
+- {doc}`pipelines`: combine several validators and gate a transform.
 - {doc}`integrations`: generate Pydantic snapshots or Arrow/Parquet exports.

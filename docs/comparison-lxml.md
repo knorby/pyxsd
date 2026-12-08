@@ -37,6 +37,9 @@ measurements. The separate {doc}`comparison-libxml2` probe concerns one
 native validator build, not current lxml releases.
 See lxml's [standards overview][standards] for its supported XML languages.
 
+Python {doc}`processing pipelines <pipelines>` combine pyxsd's validators
+on one source snapshot and gate a transform on their results.
+
 ## Where pyxsd helps
 
 ### From a schema to application data

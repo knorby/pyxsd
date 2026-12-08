@@ -374,3 +374,13 @@ def test_real_site_llms_files_and_links(docs_build):
 def test_channel_configuration_is_explicit():
     conf = runpy.run_path(str(ROOT / "docs/conf.py"))
     assert conf.get("html_context", {}).get("docs_channel") == "develop"
+
+
+def test_diagnostic_reference_prefers_the_using_family():
+    conf = runpy.run_path(str(ROOT / "docs/conf.py"))
+    prefer = conf["preferred_diagnostic_family"]
+    assert prefer("pyxsd.pipeline.native", "ValidationReport") == "pyxsd.pipeline.adapters"
+    assert prefer("pyxsd.pipeline", "ValidationIssue") == "pyxsd.pipeline.adapters"
+    assert prefer("pyxsd.batch", "ValidationIssue") == "pyxsd.validation"
+    assert prefer(None, "ValidationReport") == "pyxsd.validation"
+    assert prefer("pyxsd.pipeline.native", "Pipeline") is None

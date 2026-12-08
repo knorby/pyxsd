@@ -105,6 +105,9 @@ data-conversion
 
 ## XPath projection
 
+{doc}`Processing pipelines <pipelines>` use XPath 3.1 on XDM snapshots and
+carry selected node identities and structured paths into later checks.
+
 `Document.xpath()`, `find()`, and `findall()` evaluate over a projection
 of the bound model: an element's `text` mirrors its `_value_` and a
 child's `tail` mirrors its `_tail_`, so mixed character data is queryable

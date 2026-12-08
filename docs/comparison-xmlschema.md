@@ -41,6 +41,9 @@ case, read {doc}`why-pyxsd`.
 | Remote schema download | opt-in `RemoteResourcePolicy`: HTTPS only, explicit origin/hint rules, finite per-compilation budgets, no persistent cache; local-only default | yes, with an offline cache |
 | WSDL | no | yes (WSDL 1.1) |
 
+Python {doc}`processing pipelines <pipelines>` keep independent schema views
+and pass named bindings to transforms gated by validation.
+
 (where-pyxsd-is-a-good-fit)=
 
 ## Where pyxsd helps

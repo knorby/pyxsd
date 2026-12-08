@@ -5,6 +5,9 @@ which schema and language version? XML parsing, DTD validation, XSD assessment,
 and Python object binding answer different questions. This guide explains those
 distinctions and what a test-suite validity result tells you.
 
+Use {doc}`pipelines` to apply XSD with other schema languages to the same
+document and keep each validator's verdict.
+
 ## Well-formed XML is the starting point
 
 An XML parser checks the document's syntax: legal characters, properly nested

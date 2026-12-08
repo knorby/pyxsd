@@ -18,6 +18,9 @@ schema-phase issues followed by instance-phase issues — at
 `Document.report`. A run can produce a bound object tree and multiple
 validation findings at the same time.
 
+Use {doc}`pipelines` to collect native reports from several validators in
+one run and use their verdicts to gate a transform.
+
 Reporting is non-fatal only when parsing can proceed. An unreadable or
 malformed input, or a document whose root is not `xs:schema`, raises
 {class}`~pyxsd.exceptions.PyXSDError` instead of returning a partial report.

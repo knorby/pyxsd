@@ -13,6 +13,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Added
 
+- [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
+  run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
+  Keep native reports and named bindings, gate transforms on validity, and
+  deliver results to caller-chosen destinations.
 - [Native TOML documents](https://pyxsd.knorby.com/schemaless-data.html):
   parse TOML with `tomllib`, retain native scalar kinds, address values with
   RFC 6901 pointers, inspect XDM and profiles, emit deterministic semantic

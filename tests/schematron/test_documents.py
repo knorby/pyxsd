@@ -24,6 +24,7 @@ from pyxsd.schematron.model import node_location_path
 from pyxsd.schematron.resources import load_schema_source
 from pyxsd.schematron.runtime import validate_xdm
 from pyxsd.xdm.nodes import XdmDocument
+from pyxsd.xslt.runtime.builder import _NodeFactory
 
 NS = SCHEMATRON_NS
 
@@ -40,6 +41,17 @@ def _compile(body: str, *, attrs: str = "") -> CompiledSchema:
 def _write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def test_node_location_path_for_detached_element_and_its_child():
+    factory = _NodeFactory()
+    root = factory.element("root")
+    child = factory.element("child")
+    factory._append(root, child)
+    factory.finalize_root(root)
+
+    assert node_location_path(root) == "/root[1]"
+    assert node_location_path(child) == "/root[1]/child[1]"
 
 
 _PATTERN = """

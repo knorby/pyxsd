@@ -961,6 +961,10 @@ XSD.
 | Schema comparison | RELAX NG structural differences and same- or cross-language corpus impact | Cross-language structural comparison is not comparable |
 | MCP and CLI | Every schema-neutral operation and capability reporting | XSD schema-aware typing is inapplicable; the core RELAX NG profile is explicit |
 
+Python {doc}`processing pipelines <pipelines>` keep the RELAX NG report and
+view alongside results from other validators and can gate downstream steps
+on the combined verdict.
+
 ## Deliberate exclusions
 
 - **DTD Compatibility and direct DTD coverage.** RELAX NG DTD Compatibility is

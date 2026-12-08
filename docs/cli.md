@@ -9,6 +9,9 @@ pyxsd [options]
 `pyxsd` is the console script installed by the package (equivalent to
 `python -m pyxsd`).
 
+The command does not run coordinated processing plans; use the
+{doc}`pyxsd.pipeline Python API <pipelines>` for that workflow.
+
 ## Flags
 
 | Flag | Long form(s) | Meaning |

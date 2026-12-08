@@ -13,6 +13,9 @@ properties, and document provenance. The same report serializes to 2025 SVRL,
 deterministic JSON, or the shared {class}`~pyxsd.validation.ValidationReport`
 used by the XSD and RELAX NG processors.
 
+In Python, {doc}`pipelines` can run Schematron rules beside grammar checks on
+the same source tree and retain the native Schematron report.
+
 The [2025 support matrix](#2025-support-matrix) records implemented constructs
 and query-binding boundaries; the limitations section explains the evidence
 and certification boundary.

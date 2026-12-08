@@ -133,6 +133,8 @@ def _element_steps(element: XdmNode) -> tuple[PathStep, ...]:
 
 def _sibling_index(node: XdmNode) -> int:
     """Return the one-based position among same-kind, same-name siblings."""
+    if node.parent is None and node.kind is NodeKind.ELEMENT:
+        return 1
     parent = cast(XdmNode, node.parent)
     matching = [sibling for sibling in parent.children if _same_location_sibling(sibling, node)]
     return matching.index(node) + 1

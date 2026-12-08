@@ -350,13 +350,13 @@ def _part_node_payload(node: XdmNode, documents: frozenset[XdmDocument]) -> dict
 def _require_subject_node(node: XdmNode, documents: frozenset[XdmDocument]) -> None:
     """Reject a subject with no real instance-document location.
 
-    A parentless node cannot be addressed by :func:`node_location_path`; a
-    constructed temporary tree and an unowned document-without-URI have no
-    instance location either.  A foreign ``doc()`` node is real and keeps its
-    own URI.  The serializer raises a typed error instead of leaking an
-    ``AttributeError`` or fabricating a location.
+    An owned element can be its tree's root. Other parentless subjects, and
+    nodes from unowned trees without a document URI, have no instance
+    location. A foreign ``doc()`` node is real and keeps its own URI.
     """
     if node.kind is not NodeKind.DOCUMENT and node.parent is None:
+        if node.kind is NodeKind.ELEMENT and node.document in documents:
+            return
         raise SchematronSerializationError(
             "a subject node has no parent and cannot have an instance location"
         )

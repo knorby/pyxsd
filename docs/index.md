@@ -39,6 +39,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   {doc}`relax-ng`.
 - Validate standalone ISO Schematron schemas and inspect native outcomes:
   {doc}`schematron`.
+- Validate one document with several schema languages and choose what to write:
+  {doc}`pipelines`.
 - Run XSLT stylesheets with XSD types and source/target validation: {doc}`xslt`.
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.
@@ -78,6 +80,7 @@ validation
 schemaless-data
 relax-ng
 schematron
+pipelines
 xslt
 transforms/index
 batch
