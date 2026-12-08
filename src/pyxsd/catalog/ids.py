@@ -7,7 +7,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Self
 
-from pyxsd.catalog.errors import CatalogError, CatalogIdentityError, _invalid_type
+from pyxsd.catalog.errors import (
+    CatalogDefinitionError,
+    CatalogError,
+    CatalogIdentityError,
+    _invalid_type,
+    _is_native,
+)
 
 __all__ = ["CatalogId", "CatalogKind", "CatalogRef"]
 
@@ -44,32 +50,30 @@ def _token(
     return text
 
 
-def _check_kind(kind: object) -> None:
-    if not isinstance(kind, CatalogKind):
-        _invalid_type(kind, "kind", "a CatalogKind")
+def _check_identity_types(
+    namespace: object, kind: object, name: object, revision: object, *, relative: object = False
+) -> None:
+    """Check argument types before applying any token grammar."""
+    mismatch: tuple[str, str] | None = None
+    for part, value, expected, label in (
+        ("namespace", namespace, str, "a string"),
+        ("kind", kind, CatalogKind, "a CatalogKind"),
+        ("name", name, str, "a string"),
+        ("revision", revision, str, "a string"),
+    ):
+        if isinstance(value, expected):
+            continue
+        if not _is_native(value):
+            raise TypeError(f"{part} must be {label}")
+        if mismatch is None:
+            mismatch = (part, label)
 
-
-def _check_relative(relative: object) -> None:
     if type(relative) is not bool:
         raise TypeError("relative must be a bool")
-
-
-def _check_identity_types(
-    namespace: object, kind: object, name: object, revision: object = ""
-) -> None:
-    """Check every argument's kind before any token grammar runs.
-
-    A value no TOML document can hold raises :exc:`TypeError`, whatever else
-    is wrong; a TOML-representable value of the wrong type raises
-    :exc:`CatalogIdentityError` naming the part.
-    """
-    if not isinstance(namespace, str):
-        _invalid_type(namespace, "namespace", "a string", CatalogIdentityError)
-    _check_kind(kind)
-    if not isinstance(name, str):
-        _invalid_type(name, "name", "a string", CatalogIdentityError)
-    if not isinstance(revision, str):
-        _invalid_type(revision, "revision", "a string", CatalogIdentityError)
+    if mismatch is not None:
+        part, label = mismatch
+        error = CatalogDefinitionError if part == "kind" else CatalogIdentityError
+        raise error(f"{part} must be {label}")
 
 
 def _parse_text(value: str) -> str:
@@ -158,9 +162,12 @@ class CatalogRef:
 
     def __post_init__(self) -> None:
         _check_identity_types(
-            self.namespace, self.kind, self.name, "" if self.revision is None else self.revision
+            self.namespace,
+            self.kind,
+            self.name,
+            "" if self.revision is None else self.revision,
+            relative=self.relative,
         )
-        _check_relative(self.relative)
         object.__setattr__(self, "namespace", _token(self.namespace, "namespace"))
         object.__setattr__(self, "name", _token(self.name, "name"))
         if self.revision is not None:

@@ -727,8 +727,10 @@ class CountingStream(BytesIO):
         super().__init__(data)
         self.total = 0
         self.chunk = chunk
+        self.requests = []
 
     def read(self, size=-1):
+        self.requests.append(size)
         if self.chunk is not None:
             size = self.chunk if size < 0 else min(size, self.chunk)
         data = super().read(size)
@@ -746,7 +748,7 @@ def test_stream_reader_hashes_exactly_the_accepted_bytes_and_closes():
 
 
 def test_stream_reader_reads_no_more_than_one_byte_over_the_caller_budget():
-    payload = b"#" * 33
+    payload = b"#" * 200
     stream = CountingStream(payload, chunk=7)
     with pytest.raises(TomlLimitError) as stream_error:
         _read_manifest_stream(lambda: stream, source_id=SOURCE_ID, limits=TomlLimits(max_bytes=32))
@@ -754,6 +756,7 @@ def test_stream_reader_reads_no_more_than_one_byte_over_the_caller_budget():
         ManifestReader.read(payload, source_id=SOURCE_ID, limits=TomlLimits(max_bytes=32))
     assert str(stream_error.value) == str(bytes_error.value)
     assert stream.total == 33
+    assert stream.requests == [33, 26, 19, 12, 5]
     assert stream.closed
 
 

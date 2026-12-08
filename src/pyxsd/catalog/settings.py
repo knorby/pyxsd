@@ -110,13 +110,10 @@ class CatalogSettings:
     strings. ``cache_root`` is an optional nonblank path, and ``fetch_mode`` is
     an exact :class:`FetchMode`.
 
-    Every mapping is copied and frozen, and keys are stored sorted. A setting
-    that holds structured values is a mapping whose values may be native
-    arrays or tables; the extension data a manifest carries is a mapping from
-    extension namespaces to tables. A text value that breaks a rule raises
-    :exc:`CatalogDefinitionError` with the offending ``path``; a value of an
-    unsupported Python type raises :exc:`TypeError`. This task defines the
-    values only; layering belongs to a later task.
+    Every mapping is copied and frozen, with keys stored in sorted order.
+    A text value that breaks a rule raises :exc:`CatalogDefinitionError` with
+    the offending ``path``; a value of an unsupported Python type raises
+    :exc:`TypeError`.
     """
 
     aliases: Mapping[str, str] = field(default_factory=dict)

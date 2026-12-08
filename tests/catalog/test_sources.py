@@ -351,8 +351,8 @@ def install_trees(monkeypatch, trees):
     return anchors
 
 
-def single_resource_tree(name, data):
-    return FakeTraversable(name, children=[FakeTraversable("core.toml", data)])
+def single_resource_tree(name, data, filename="core.toml"):
+    return FakeTraversable(name, children=[FakeTraversable(filename, data)])
 
 
 class StreamSource:
@@ -532,17 +532,17 @@ def test_loader_rejects_a_non_callable_enumerator():
 def test_loader_reads_a_module_entry_point(monkeypatch):
     module = module_with("fake_catalog_module")
     monkeypatch.setitem(sys.modules, module.__name__, module)
+    data = ENVELOPE.encode("utf-8")
+    install_tree(monkeypatch, single_resource_tree(module.__name__, data))
     loader = EntryPointSourceLoader(
         lambda: [entry_point("official", "fake_catalog_module", dist=("demo-dist", "2.0"))]
     )
-    assert loader.sources() == (
-        PackageCatalogSource(
-            "fake_catalog_module",
-            distribution="demo-dist",
-            distribution_version="2.0",
-            entry_point="official",
-        ),
-    )
+    (source,) = loader.sources()
+    (offer,) = source.manifests()
+    assert offer.source_id == "installed:demo-dist:official:core.toml"
+    assert offer.package == PackageLocator(module.__name__)
+    assert offer.distribution_version == "2.0"
+    assert stream_data(offer) == data
 
 
 def test_loader_stamps_installed_identity_onto_a_factory_source(monkeypatch):
@@ -576,7 +576,7 @@ def test_loader_stamps_every_source_of_a_multi_source_factory(monkeypatch):
         monkeypatch,
         {
             "first_pkg": single_resource_tree("first_pkg", data),
-            "second_pkg": single_resource_tree("second_pkg", data),
+            "second_pkg": single_resource_tree("second_pkg", data, "second.toml"),
         },
     )
     module = module_with(
@@ -595,7 +595,7 @@ def test_loader_stamps_every_source_of_a_multi_source_factory(monkeypatch):
         del sys.modules[module.__name__]
     assert [offer.source_id for offer in first_offers] == ["installed:demo-dist:official:core.toml"]
     assert [offer.source_id for offer in second_offers] == [
-        "installed:demo-dist:official:core.toml"
+        "installed:demo-dist:official:second.toml"
     ]
     assert [stream_data(offer) for offer in first_offers] == [data]
     assert [stream_data(offer) for offer in second_offers] == [data]
@@ -646,6 +646,13 @@ def test_loader_rejects_a_factory_returning_a_file_source(tmp_path):
         ({"manifest_path": None}, ManifestStream),
         ({"package": None}, ManifestOffer),
         ({"manifest_path": None}, ManifestOffer),
+        ({"manifest_path": ""}, ManifestStream),
+        ({"manifest_path": " \t "}, ManifestOffer),
+        ({"manifest_path": "/abs.toml"}, ManifestStream),
+        ({"manifest_path": "../x.toml"}, ManifestOffer),
+        ({"manifest_path": "catalog/../x.toml"}, ManifestStream),
+        ({"manifest_path": "catalog\\x.toml"}, ManifestOffer),
+        ({"manifest_path": "catalog/\0x.toml"}, ManifestStream),
     ],
 )
 def test_loader_rejects_an_offer_without_a_normative_identity(kwargs, offer_type):

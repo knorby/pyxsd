@@ -169,6 +169,8 @@ def test_replace_keeps_a_parsed_relative_reference_relative(value, default_names
         )
     absolute = replace(ref, relative=False)
     assert absolute.relative is False
+    assert absolute == ref
+    assert hash(absolute) == hash(ref)
     assert str(absolute) == f"catalog:demo/schema/{absolute.name}" + (
         "" if revision is None else f"@{revision}"
     )
@@ -234,6 +236,28 @@ def test_direct_construction_checks_every_type_before_token_grammar(identity_typ
         identity_type(".", CatalogKind.SCHEMA, "n", b"1")
     with pytest.raises(CatalogDefinitionError, match="kind"):
         identity_type(".", "schema", "n", "1")
+
+
+@pytest.mark.parametrize("identity_type", [CatalogId, CatalogRef])
+@pytest.mark.parametrize("revision", [b"1", bytearray(b"1"), {"1"}, str, object()])
+def test_non_native_revision_takes_precedence_over_native_type_errors(identity_type, revision):
+    with pytest.raises(TypeError, match="revision"):
+        identity_type(1, "schema", "n", revision)
+
+
+@pytest.mark.parametrize("identity_type", [CatalogId, CatalogRef])
+def test_first_non_native_identity_argument_wins(identity_type):
+    with pytest.raises(TypeError, match="kind"):
+        identity_type(1, object(), "n", b"1")
+    with pytest.raises(CatalogIdentityError, match="namespace"):
+        identity_type(1, "schema", "n", "1")
+
+
+def test_non_native_name_takes_precedence_over_invalid_relativity():
+    with pytest.raises(TypeError, match="name"):
+        CatalogRef(1, CatalogKind.SCHEMA, b"n", "1", relative=None)
+    with pytest.raises(TypeError, match="relative"):
+        CatalogRef(1, CatalogKind.SCHEMA, "n", "1", relative=None)
 
 
 def test_reference_type_check_covers_an_unversioned_non_native_name():

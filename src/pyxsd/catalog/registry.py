@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import importlib.metadata
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from operator import attrgetter
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -35,7 +36,7 @@ __all__ = ["Catalog"]
 
 
 class _Loaded(NamedTuple):
-    installed: bool
+    installed_id: str | None
     source: CatalogSource
     manifests: tuple[Manifest, ...]
 
@@ -98,7 +99,7 @@ class Catalog:
     sources: tuple[str, ...]
     configured_aliases: tuple[str, ...]
     settings: CatalogSettings
-    _lock_evidence: _LockEvidence
+    _lock_evidence: _LockEvidence = field(repr=False, compare=False)
 
     def __init__(self) -> None:
         raise TypeError("obtain a Catalog through Catalog.load() or Catalog.discover()")
@@ -142,7 +143,7 @@ class Catalog:
         supported = _supported_names(supported_extensions)
         limits = _checked_limits(limits)
         members = _source_tuple(sources)
-        loaded = [_read(member, False, supported, limits) for member in members]
+        loaded = [_read(member, member.manifests(), supported, limits) for member in members]
         return _build(loaded, settings)
 
     @classmethod
@@ -171,7 +172,8 @@ class Catalog:
             ``entry_points`` is not callable.
         :raises CatalogDefinitionError: An entry-point contract is violated,
             or a manifest violates the contract.
-        :raises CatalogConflict: Records, overrides, or aliases conflict.
+        :raises CatalogConflict: Records, overrides, or aliases conflict, or
+            an installed entry point supplies the same manifest path twice.
         """
         settings = _checked_settings(settings)
         supported = _supported_names(supported_extensions)
@@ -181,10 +183,20 @@ class Catalog:
         if entry_points is not None and not callable(entry_points):
             raise TypeError("entry_points must be a zero-argument callable")
         members = _source_tuple(sources)
-        loaded = [_read(member, False, supported, limits) for member in members]
+        loaded = [_read(member, member.manifests(), supported, limits) for member in members]
         if installed:
-            discovered = EntryPointSourceLoader(entry_points).sources()
-            loaded.extend(_read(member, True, supported, limits) for member in discovered)
+            for group in EntryPointSourceLoader(entry_points)._source_groups():
+                anchors: dict[str, str] = {}
+                for member in group:
+                    loaded.append(
+                        _read(
+                            member,
+                            member._manifests(anchors),
+                            supported,
+                            limits,
+                            installed_id=member._installed_id,
+                        )
+                    )
         return _build(loaded, settings)
 
     def get(self, ref: str | CatalogRef | CatalogId) -> CatalogRecord:
@@ -241,9 +253,9 @@ def _new_catalog(
     result: _IndexResult, configured: tuple[str, ...], settings: CatalogSettings
 ) -> Catalog:
     catalog = object.__new__(Catalog)
-    object.__setattr__(catalog, "records", MappingProxyType(dict(result.records)))
-    object.__setattr__(catalog, "aliases", MappingProxyType(dict(result.aliases)))
-    object.__setattr__(catalog, "overrides", MappingProxyType(dict(result.overrides)))
+    object.__setattr__(catalog, "records", result.records)
+    object.__setattr__(catalog, "aliases", result.aliases)
+    object.__setattr__(catalog, "overrides", result.overrides)
     object.__setattr__(catalog, "sources", result.sources)
     object.__setattr__(catalog, "configured_aliases", configured)
     object.__setattr__(catalog, "settings", settings)
@@ -280,12 +292,14 @@ def _source_tuple(sources: Iterable[CatalogSource]) -> tuple[CatalogSource, ...]
 
 def _read(
     source: CatalogSource,
-    installed: bool,
+    offers: Iterable[ManifestOffer | ManifestStream],
     supported: set[str],
     limits: TomlLimits | None,
+    *,
+    installed_id: str | None = None,
 ) -> _Loaded:
-    manifests = tuple(_manifest(offer, supported, limits) for offer in source.manifests())
-    return _Loaded(installed, source, manifests)
+    manifests = tuple(_manifest(offer, supported, limits) for offer in offers)
+    return _Loaded(installed_id, source, manifests)
 
 
 def _manifest(
@@ -331,13 +345,15 @@ def _source_label(entry: _Loaded, position: int) -> str:
     identities = _identity_list(manifest.provenance.source_id for manifest in entry.manifests)
     if identities:
         return identities
+    if entry.installed_id is not None:
+        return entry.installed_id
     return f"{type(entry.source).__qualname__} at position {position}"
 
 
 def _reject_installed_overrides(loaded: tuple[_Loaded, ...]) -> None:
     violations: list[tuple[str, str]] = []
     for position, entry in enumerate(loaded):
-        if not entry.installed:
+        if entry.installed_id is None:
             continue
         label = _source_label(entry, position)
         violations.extend((label, identity) for identity in entry.source.overrides)
@@ -416,7 +432,9 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
     for key in sorted(declarations):
         if key in settings.aliases:
             continue
-        declared = declarations[key]
+        declared = sorted(
+            declarations[key], key=lambda declaration: _evidence_key(declaration.provenance)
+        )
         targets = {declaration.target for declaration in declared}
         if len(targets) > 1:
             raise CatalogConflict(
@@ -426,29 +444,18 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
             )
         target = next(iter(targets))
         aliases[key] = target
-        alias_declarers[key] = tuple(
-            declaration.provenance
-            for declaration in sorted(
-                (item for item in declared if item.target == target),
-                key=lambda item: item.provenance.source_id,
-            )
-        )
+        declarations[key] = declared
+        alias_declarers[key] = tuple(declaration.provenance for declaration in declared)
     aliases.update(settings.aliases)
 
-    for key in sorted(aliases):
-        if key in settings.aliases:
-            continue
+    for key, declarer_evidence in alias_declarers.items():
         target = aliases[key]
         if target in selected:
             continue
-        contributors = sorted(
-            (item for item in declarations[key] if item.target == target),
-            key=lambda item: item.provenance.source_id,
-        )
         raise CatalogDefinitionError(
             f"alias {key} target {target} is not defined by "
-            f"{_identity_list(item.provenance.source_id for item in contributors)}",
-            pointer=_pointer("/aliases", contributors[0].key),
+            f"{_identity_list(item.source_id for item in declarer_evidence)}",
+            pointer=_pointer("/aliases", declarations[key][0].key),
         )
 
     _check_references(selected, selected_provenance, aliases)
@@ -457,17 +464,20 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
     for declarers_for_alias in alias_declarers.values():
         contributing.update(declarers_for_alias)
     evidence = _LockEvidence(
-        manifests=tuple(sorted(contributing, key=lambda item: item.source_id)),
-        aliases=MappingProxyType(dict(sorted(alias_declarers.items()))),
+        manifests=tuple(sorted(contributing, key=_evidence_key)),
+        aliases=MappingProxyType(alias_declarers),
     )
     records = {CatalogId.parse(identity): selected[identity] for identity in sorted(selected)}
     return _IndexResult(
-        records=records,
-        aliases=aliases,
-        overrides=overrides,
+        records=MappingProxyType(records),
+        aliases=MappingProxyType(aliases),
+        overrides=MappingProxyType(overrides),
         sources=tuple(dict.fromkeys(source_ids)),
         evidence=evidence,
     )
+
+
+_evidence_key = attrgetter("source_id", "sha256")
 
 
 def _check_references(
@@ -479,15 +489,14 @@ def _check_references(
     for identity in sorted(selected):
         record = selected[identity]
         source_id = provenance[identity].source_id
-        for field in _REFERENCE_FIELDS.get(record.id.kind, ()):
-            value = getattr(record, field.name)
-            if field.array:
+        for reference_field in _REFERENCE_FIELDS.get(record.id.kind, ()):
+            name = reference_field.name
+            value = getattr(record, name)
+            if reference_field.array:
                 for index, reference in enumerate(value):
-                    _check_reference(
-                        record, source_id, field.name, index, reference, selected, aliases
-                    )
+                    _check_reference(record, source_id, name, index, reference, selected, aliases)
             elif value is not None:
-                _check_reference(record, source_id, field.name, None, value, selected, aliases)
+                _check_reference(record, source_id, name, None, value, selected, aliases)
 
 
 def _check_reference(
