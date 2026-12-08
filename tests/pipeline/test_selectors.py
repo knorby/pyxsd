@@ -313,6 +313,7 @@ def test_namespaces_are_copied_and_each_evaluation_uses_its_snapshot(
     [
         ("//item[", "compile"),
         (" ", "compile"),
+        ("", "compile"),
         ("//missing:item", "namespace"),
     ],
 )
@@ -545,6 +546,12 @@ class _Count(int):
     pass
 
 
+def test_selection_error_accepts_an_empty_expression_as_plain_text() -> None:
+    error = SelectionError("selection failed", reason="compile", expression="")
+    assert error.expression == ""
+    assert type(error.expression) is str
+
+
 def test_selection_error_stores_plain_validated_fields() -> None:
     error = SelectionError(
         "selection failed",
@@ -568,7 +575,6 @@ def test_selection_error_stores_plain_validated_fields() -> None:
         ({"reason": "unknown", "expression": "//item"}, ValueError),
         ({"reason": None, "expression": "//item"}, ValueError),
         ({"reason": "compile", "expression": None}, TypeError),
-        ({"reason": "compile", "expression": ""}, TypeError),
         ({"reason": "compile", "expression": "//item", "action_id": 1}, TypeError),
         ({"reason": "compile", "expression": "//item", "action_id": ""}, TypeError),
         ({"reason": "compile", "expression": "//item", "expected": 1}, TypeError),
@@ -588,7 +594,7 @@ def test_selection_error_reports_reason_before_expression() -> None:
     with pytest.raises(ValueError, match="reason"):
         SelectionError("selection failed", reason="unknown", expression=None)
     with pytest.raises(TypeError, match="expression"):
-        SelectionError("selection failed", reason="compile", expression="", action_id=1)
+        SelectionError("selection failed", reason="compile", expression=None, action_id=1)
 
 
 class _LyingPipelineDocument(PipelineDocument):

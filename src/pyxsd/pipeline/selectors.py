@@ -175,8 +175,9 @@ class XPathSelector:
             string, or the namespace bindings are not non-empty strings.
         :raises ValueError: If ``cardinality`` or ``on_empty`` is a string
             outside its accepted literal set.
-        :raises ~pyxsd.pipeline.errors.SelectionError: If the engine rejects the expression, including
-            an unbound namespace prefix (``reason="namespace"``).
+        :raises ~pyxsd.pipeline.errors.SelectionError: If the engine rejects the expression, including an
+            empty source (``reason="compile"``) or an unbound namespace prefix
+            (``reason="namespace"``).
         """
         return cls(
             expression,

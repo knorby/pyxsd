@@ -360,6 +360,36 @@ def test_fallback_exhaustion_raises_with_the_last_cause_and_remediation(source_d
     assert caught.value.partial_result.execution_order == ("a", "b")
 
 
+def test_fallback_exhaustion_keeps_nested_alternative_records(source_document):
+    first = CapabilityUnavailable("missing", "first", capabilities=("pdf",))
+    second = CapabilityUnavailable("missing", "second", capabilities=("pdf",))
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=_ScriptedValidator(first))
+    builder.all("g1", children=["a"])
+    builder.validate("b", source="input", using=_ScriptedValidator(second))
+    builder.all("g2", children=["b"])
+    builder.capability_fallback(
+        "f", alternatives=["g1", "g2"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    assert caught.value.action_id == "f"
+    assert caught.value.cause is second
+    assert caught.value.__cause__ is second
+    partial = caught.value.partial_result
+    assert list(partial.actions) == ["a", "g1", "b", "g2", "f"]
+    for node_id in ("a", "g1", "b", "g2", "f"):
+        assert partial.actions[node_id].status is ActionStatus.FAILED
+    assert partial.actions["a"].cause is first
+    assert partial.actions["g1"].cause is first
+    assert partial.actions["f"].attempts == (
+        FallbackAttempt("g1", ("missing",)),
+        FallbackAttempt("g2", ("missing",)),
+    )
+    assert partial.execution_order == ("a", "b")
+
+
 def test_fallback_validity_counts_in_overall_validity(source_document):
     failure = CapabilityUnavailable("missing", "no evaluator", capabilities=("pdf",))
     result = execute_plan(_fallback_plan([failure, Validity.INVALID]), source_document)

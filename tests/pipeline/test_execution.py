@@ -261,6 +261,33 @@ class _FailOnSecondValidator:
         )
 
 
+class _IssueThenFailValidator:
+    adapter_id = "test.issue-then-fail"
+    config_digest = None
+
+    def __init__(
+        self,
+        report: ValidationReport,
+        native_report: object,
+        error: BaseException,
+    ) -> None:
+        self.report = report
+        self.native_report = native_report
+        self.error = error
+        self.calls = 0
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        self.calls += 1
+        if self.calls == 2:
+            raise self.error
+        return ValidationOutcome(
+            Validity.INVALID,
+            self.report,
+            native_report=self.native_report,
+            occurrence=input.occurrence,
+        )
+
+
 def _issue(code: str, message: str) -> ValidationIssue:
     return ValidationIssue(code, message, location=ValidationLocation())
 
@@ -1279,6 +1306,37 @@ def test_fan_out_failure_keeps_completed_slots(document_from_xml):
     assert len(record.occurrences) == 1
     assert record.occurrences[0].ordinal == 0
     assert partial.views["v"] == (view,)
+    assert partial.native_reports["v"] == (native,)
+    assert partial.execution_order == ("s", "v")
+    assert list(partial.actions) == ["s", "v"]
+
+
+def test_fan_out_failure_keeps_completed_common_reports(document_from_xml):
+    document = document_from_xml(b"<root><item>A</item><item>B</item><item>C</item></root>")
+    issue = _issue("bad", "first occurrence is invalid")
+    report = ValidationReport([issue])
+    native = object()
+    failure = TypeError("second call failed")
+    validator = _IssueThenFailValidator(report, native, failure)
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/root/item"))
+    builder.validate("v", source="s", using=validator)
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("v"), document)
+
+    assert caught.value.action_id == "v"
+    assert caught.value.cause is failure
+    assert validator.calls == 2
+    partial = caught.value.partial_result
+    record = partial.actions["v"]
+    assert record.status is ActionStatus.FAILED
+    assert record.report.issues == (issue,)
+    assert record.views == (None,)
+    assert record.native_reports == (native,)
+    assert len(record.occurrences) == 1
+    assert record.occurrences[0].ordinal == 0
+    assert partial.report.issues == (issue,)
+    assert partial.views["v"] == (None,)
     assert partial.native_reports["v"] == (native,)
     assert partial.execution_order == ("s", "v")
     assert list(partial.actions) == ["s", "v"]

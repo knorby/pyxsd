@@ -38,6 +38,13 @@ def _optional_text(value: str | None, name: str) -> str | None:
     return None if value is None else _required_text(value, name)
 
 
+def _plain_text(value: str, name: str) -> str:
+    """Store an exact :class:`str` value, which may be empty."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    return str.__str__(value)
+
+
 def _exception_text(exc: BaseException) -> str:
     """Format an exception without letting a failing ``__str__`` escape."""
     try:
@@ -215,7 +222,9 @@ class SelectionError(PyXSDError):
 
     ``reason`` must be one of ``"compile"``, ``"namespace"``, ``"empty"``, or
     ``"cardinality"``; another value raises :exc:`ValueError`. ``expression``
-    is the selector's non-empty source text. ``action_id`` names the
+    is the selector's source text as a plain :class:`str`; the empty string is
+    accepted as the faithful record of a source that failed to compile, and a
+    non-string value raises :exc:`TypeError`. ``action_id`` names the
     evaluation-time action (``None`` at compile time). ``expected`` is the
     cardinality literal and ``actual`` the selected item count when the
     cardinality rule failed; both optional fields are ``None`` or a
@@ -240,7 +249,7 @@ class SelectionError(PyXSDError):
             choices = ", ".join(repr(choice) for choice in _SELECTION_REASONS)
             raise ValueError(f"reason must be one of {choices}; got {reason!r}")
         self.reason = checked_reason
-        self.expression = _required_text(expression, "expression")
+        self.expression = _plain_text(expression, "expression")
         self.action_id = _optional_text(action_id, "action_id")
         self.expected = _optional_text(expected, "expected")
         if actual is None:

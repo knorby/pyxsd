@@ -135,6 +135,7 @@ def _failed(
     cause: BaseException,
     attempts: Iterable[FallbackAttempt] = (),
     *,
+    report: ValidationReport | None = None,
     native_reports: Iterable[object] = (),
     views: Iterable[ValidatedXdmView | None] = (),
     occurrences: OccurrenceSet | None = None,
@@ -145,6 +146,7 @@ def _failed(
         node_id,
         ActionStatus.FAILED,
         Validity.NOT_EVALUATED,
+        report=ValidationReport() if report is None else report,
         native_reports=native_reports,
         views=views,
         binding=binding_list[0] if len(binding_list) == 1 else None,
@@ -395,8 +397,13 @@ class _Run:
         self._failures[node_id] = failure
         return failure
 
-    def _node_failure(self, node_id: str, cause: Exception) -> _NodeFailure:
-        self._record(node_id, _failed(node_id, cause))
+    def _node_failure(
+        self,
+        node_id: str,
+        cause: Exception,
+        attempts: Iterable[FallbackAttempt] = (),
+    ) -> _NodeFailure:
+        self._record(node_id, _failed(node_id, cause, attempts))
         failure = _NodeFailure(node_id, cause)
         self._failures[node_id] = failure
         return failure
@@ -592,13 +599,7 @@ class _Run:
                 self._record(node.id, final)
                 return final
             assert last is not None
-            self._record(node.id, _failed(node.id, last, attempts))
-            raise PipelineExecutionError(
-                node.id,
-                self.result(),
-                last,
-                last.remediation,
-            ) from last
+            raise self._node_failure(node.id, last, attempts) from last
         elif isinstance(node, TransformNode):
             final = yield from self._transform_gen(node)
         else:
@@ -761,6 +762,7 @@ class _Run:
                 _failed(
                     node.id,
                     failure.cause,
+                    report=_merge_reports(outcome.report for outcome in outcomes),
                     native_reports=native_reports,
                     views=views,
                     occurrences=partial_occurrences,
