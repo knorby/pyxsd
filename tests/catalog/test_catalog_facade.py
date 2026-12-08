@@ -1,0 +1,107 @@
+import subprocess
+import sys
+
+import pytest
+
+import pyxsd.catalog as catalog
+from pyxsd.catalog import errors, ids, records
+from pyxsd.exceptions import PyXSDError
+from pyxsd.pipeline.errors import Remediation
+
+EXPORTS = {
+    errors: (
+        "CatalogCompatibilityError",
+        "CatalogConflict",
+        "CatalogDefinitionError",
+        "CatalogError",
+        "CatalogIdentityError",
+        "CatalogLockError",
+        "ProviderProbeError",
+        "ProviderRegistryError",
+        "ResourceUnavailable",
+        "ResourceVerificationError",
+        "UnsupportedCatalogEntry",
+    ),
+    ids: ("CatalogId", "CatalogKind", "CatalogRef"),
+    records: (
+        "ActionSpec",
+        "CatalogRecord",
+        "FormatRecord",
+        "ManifestProvenance",
+        "PackageLocator",
+        "ProfileRecord",
+        "ProviderRecord",
+        "ResourceRecord",
+        "SchemaRecord",
+        "TransformRecord",
+        "validate_archive_entry",
+    ),
+}
+
+
+def test_import_only_loads_catalog_facade():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import pyxsd
+before = set(sys.modules)
+import pyxsd.catalog
+added = set(sys.modules) - before
+assert added == {"pyxsd.catalog"}, added
+""",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_facade_exports_and_unknown_attribute():
+    assert sorted(catalog.__all__) == sorted(name for names in EXPORTS.values() for name in names)
+    for module, names in EXPORTS.items():
+        for name in names:
+            assert getattr(catalog, name) is getattr(module, name)
+    with pytest.raises(AttributeError, match=r"pyxsd\.catalog.*unknown_export"):
+        _ = catalog.unknown_export
+
+
+@pytest.mark.parametrize("name", EXPORTS[errors])
+def test_catalog_error_hierarchy_and_messages(name):
+    error_type = getattr(catalog, name)
+    error = error_type("invalid catalog data")
+    assert isinstance(error, PyXSDError)
+    expected_base = PyXSDError if name == "CatalogError" else catalog.CatalogError
+    assert error_type.__bases__ == (expected_base,)
+    assert error.message == str(error) == "invalid catalog data"
+
+
+def test_definition_error_pointer():
+    assert catalog.CatalogDefinitionError("invalid").pointer is None
+    error = catalog.CatalogDefinitionError("invalid", pointer="/resources/a~1b/sha256")
+    assert str(error) == "invalid"
+    assert error.pointer == "/resources/a~1b/sha256"
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        catalog.ResourceVerificationError,
+        catalog.ResourceUnavailable,
+        catalog.ProviderRegistryError,
+        catalog.ProviderProbeError,
+    ],
+)
+def test_resource_and_provider_error_remediation(error_type):
+    class DerivedRemediation(Remediation):
+        pass
+
+    remediation = Remediation("Install the optional adapter")
+    assert error_type("invalid").remediation is None
+    assert error_type("invalid", remediation=remediation).remediation is remediation
+    for value in ("install", DerivedRemediation("install")):
+        with pytest.raises(TypeError, match=r"remediation.*Remediation"):
+            error_type("invalid", remediation=value)

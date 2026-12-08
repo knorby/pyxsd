@@ -1,0 +1,174 @@
+"""Canonical catalog IDs and references with optional revisions."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Self
+
+from pyxsd.catalog.errors import CatalogError, CatalogIdentityError, _invalid_type
+
+__all__ = ["CatalogId", "CatalogKind", "CatalogRef"]
+
+_PREFIX = "catalog:"
+_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+class CatalogKind(Enum):
+    """Record kinds and their singular identity spellings."""
+
+    RESOURCE = "resource"
+    SCHEMA = "schema"
+    FORMAT = "format"
+    PROFILE = "profile"
+    TRANSFORM = "transform"
+    PROVIDER = "provider"
+
+    @property
+    def plural(self) -> str:
+        """Return the corresponding manifest table name."""
+        return f"{self.value}s"
+
+
+def _token(
+    value: object, part: str, position: int = 0, *, error: type[CatalogError] = CatalogIdentityError
+) -> str:
+    if not isinstance(value, str):
+        _invalid_type(value, f"{part} at position {position}", "a string", error)
+    text = str.__str__(value)
+    match = _TOKEN.match(text)
+    end = match.end() if match else 0
+    if end == 0 or end != len(text):
+        raise error(f"invalid {part} at position {position + end}: {text!r}")
+    return text
+
+
+def _check_kind(kind: object) -> None:
+    if not isinstance(kind, CatalogKind):
+        _invalid_type(kind, "kind", "a CatalogKind")
+
+
+def _parse_text(value: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError("value must be a string")
+    return str.__str__(value)
+
+
+def _read_name(value: str, offset: int) -> tuple[CatalogKind, str, str, str, int]:
+    kind_text, slash, tail = value.partition("/")
+    try:
+        kind = CatalogKind(kind_text)
+    except ValueError:
+        raise CatalogIdentityError(f"invalid kind at position {offset}: {kind_text!r}") from None
+    offset += len(kind_text) + len(slash)
+    name_text, at, revision_text = tail.partition("@")
+    name = _token(name_text, "name", offset)
+    return kind, name, at, revision_text, offset + len(name) + len(at)
+
+
+def _read_namespace(value: str) -> tuple[str, str, int]:
+    prefix_end = len(_PREFIX)
+    namespace, slash, tail = value[prefix_end:].partition("/")
+    return (
+        _token(namespace, "namespace", prefix_end),
+        tail,
+        prefix_end + len(namespace) + len(slash),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogId:
+    """A canonical, explicitly versioned catalog identity.
+
+    String form is ``catalog:<namespace>/<kind>/<name>@<revision>``.
+    Namespace, name, and revision start with an ASCII letter or digit and may
+    then include ASCII letters, digits, dots, underscores, and hyphens.
+    """
+
+    namespace: str
+    kind: CatalogKind
+    name: str
+    revision: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "namespace", _token(self.namespace, "namespace"))
+        _check_kind(self.kind)
+        object.__setattr__(self, "name", _token(self.name, "name"))
+        object.__setattr__(self, "revision", _token(self.revision, "revision"))
+
+    @classmethod
+    def parse(cls, value: str) -> Self:
+        """Parse a canonical identity, requiring the prefix and revision.
+
+        Malformed text raises :exc:`CatalogIdentityError` with the part name
+        and a zero-based character position. Non-text raises :exc:`TypeError`.
+        """
+        text = _parse_text(value)
+        if not text.startswith(_PREFIX):
+            raise CatalogIdentityError("expected 'catalog:' prefix at position 0")
+        namespace, tail, offset = _read_namespace(text)
+        kind, name, _, revision_text, position = _read_name(tail, offset)
+        return cls(namespace, kind, name, _token(revision_text, "revision", position))
+
+    def __str__(self) -> str:
+        return f"{_PREFIX}{self.namespace}/{self.kind.value}/{self.name}@{self.revision}"
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogRef:
+    """A canonical or relative catalog reference, possibly unversioned.
+
+    String form preserves whether the parsed reference was relative. An
+    unversioned reference is an alias; this value never resolves it to a
+    latest revision.
+    """
+
+    namespace: str
+    kind: CatalogKind
+    name: str
+    revision: str | None
+    _relative: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "namespace", _token(self.namespace, "namespace"))
+        _check_kind(self.kind)
+        object.__setattr__(self, "name", _token(self.name, "name"))
+        if self.revision is not None:
+            object.__setattr__(self, "revision", _token(self.revision, "revision"))
+
+    @classmethod
+    def parse(cls, value: str, default_namespace: str | None = None) -> Self:
+        """Parse a canonical reference or a reference relative to a namespace.
+
+        Relative references require a valid ``default_namespace`` and may
+        omit the revision. Malformed text raises :exc:`CatalogIdentityError`;
+        a non-string ``value`` raises :exc:`TypeError`.
+        """
+        text = _parse_text(value)
+        if text.startswith(_PREFIX):
+            identity = CatalogId.parse(text)
+            return cls(identity.namespace, identity.kind, identity.name, identity.revision)
+        if default_namespace is None:
+            raise CatalogIdentityError("relative reference requires a default_namespace")
+        namespace = _token(default_namespace, "default_namespace")
+        kind, name, at, revision_text, position = _read_name(text, 0)
+        revision = _token(revision_text, "revision", position) if at else None
+        ref = cls(namespace, kind, name, revision)
+        object.__setattr__(ref, "_relative", True)
+        return ref
+
+    def to_id(self) -> CatalogId:
+        """Return the canonical ID or raise :exc:`CatalogIdentityError` without a revision."""
+        if self.revision is None:
+            raise CatalogIdentityError("an unversioned catalog reference has no revision")
+        return CatalogId(self.namespace, self.kind, self.name, self.revision)
+
+    def __str__(self) -> str:
+        spelling = f"{self.kind.value}/{self.name}"
+        if self.revision is None:
+            return spelling
+        spelling = f"{spelling}@{self.revision}"
+        if self._relative:
+            return spelling
+        return f"{_PREFIX}{self.namespace}/{spelling}"
