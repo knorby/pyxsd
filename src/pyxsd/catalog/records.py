@@ -7,6 +7,7 @@ from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import date, datetime, time
+from ipaddress import AddressValueError, IPv6Address
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -62,7 +63,7 @@ _LANGUAGES = ("xsd", "rng", "rnc", "schematron", "nvdl", "json-schema")
 _REPRESENTATIONS = ("xdm-document", "xdm-map", "xdm-sequence", "resource-package", "binary")
 _MALFORMED_URL = re.compile(r"[#\\\x00-\x20\x7f-\U0010ffff]|%(?![A-Fa-f0-9]{2})")
 _HTTPS_AUTHORITY = re.compile(
-    r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?|\[[A-Fa-f0-9:.]+\])(?::[0-9]+)?"
+    r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?|\[(?P<ipv6>[A-Fa-f0-9:.]+)\])(?::[0-9]+)?"
 )
 _NATIVE_SCALAR_TYPES = (str, int, float, bool, date, time)
 _IDENTITY_FIELDS = ("namespace", "name", "revision")
@@ -114,11 +115,12 @@ class _ArgumentTypes:
     """Collect the first type mismatch, with non-native values taking precedence."""
 
     def __init__(self) -> None:
-        self.action_fields = False
         self.error: CatalogError | None = None
         self.ancestors: set[int] = set()
 
-    def check(self, label: str, value: object, shape: _Shape) -> None:
+    def check(
+        self, label: str, value: object, shape: _Shape, *, report_misplaced_actions: bool = False
+    ) -> None:
         if shape is None:
             if isinstance(value, Mapping):
                 shape = _NATIVE_TABLE
@@ -126,7 +128,7 @@ class _ArgumentTypes:
                 shape = _NATIVE_ARRAY
             elif isinstance(value, _NATIVE_SCALAR_TYPES):
                 return
-            elif self.action_fields and isinstance(value, ActionSpec):
+            elif report_misplaced_actions and isinstance(value, ActionSpec):
                 self._mismatch(label, "native TOML data outside group.actions")
                 return
             else:
@@ -134,12 +136,14 @@ class _ArgumentTypes:
 
         if isinstance(shape, _TableOf):
             if isinstance(value, Mapping):
-                self._table(label, value, shape)
+                self._table(label, value, shape, report_misplaced_actions=report_misplaced_actions)
                 return
             expected = "a table"
         elif isinstance(shape, _ArrayOf):
             if _is_array(value) and isinstance(value, shape.container):
-                self._array(label, value, shape.item)
+                self._array(
+                    label, value, shape.item, report_misplaced_actions=report_misplaced_actions
+                )
                 return
             expected = "a tuple" if shape.container is tuple else "an array"
         else:
@@ -150,7 +154,7 @@ class _ArgumentTypes:
             expected = " or ".join(names)
 
         # A wrong-shaped container may still contain a non-native value.
-        self.check(label, value, None)
+        self.check(label, value, None, report_misplaced_actions=report_misplaced_actions)
         self._mismatch(label, expected)
 
     def _mismatch(self, label: str, expected: str) -> None:
@@ -163,19 +167,41 @@ class _ArgumentTypes:
             raise TypeError(f"{label} contains a cycle")
         self.ancestors.add(id(value))
 
-    def _table(self, label: str, value: Mapping[object, object], shape: _TableOf) -> None:
+    def _table(
+        self,
+        label: str,
+        value: Mapping[object, object],
+        shape: _TableOf,
+        *,
+        report_misplaced_actions: bool,
+    ) -> None:
         self._enter(label, value)
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError(f"{label} keys must be strings")
             member = str.__str__(key)
-            self.check(f"{label}.{member}", item, shape.fields.get(member, shape.item))
+            member_shape = shape.fields.get(member, shape.item)
+            # Malformed group members must be TOML-representable in their entirety.
+            self.check(
+                f"{label}.{member}",
+                item,
+                member_shape,
+                report_misplaced_actions=report_misplaced_actions
+                and member_shape is not _GROUP_ACTIONS,
+            )
         self.ancestors.remove(id(value))
 
-    def _array(self, label: str, value: Sequence[object], shape: _Shape) -> None:
+    def _array(
+        self,
+        label: str,
+        value: Sequence[object],
+        shape: _Shape,
+        *,
+        report_misplaced_actions: bool,
+    ) -> None:
         self._enter(label, value)
         for item in value:
-            self.check(label, item, shape)
+            self.check(label, item, shape, report_misplaced_actions=report_misplaced_actions)
         self.ancestors.remove(id(value))
 
     def finish(self) -> None:
@@ -250,8 +276,15 @@ def _resource_url(value: str) -> str:
         _ = parts.port
     except ValueError as exc:
         raise CatalogDefinitionError(message) from exc
-    if parts.scheme.lower() != "https" or _HTTPS_AUTHORITY.fullmatch(parts.netloc) is None:
+    authority = _HTTPS_AUTHORITY.fullmatch(parts.netloc)
+    if parts.scheme.lower() != "https" or authority is None:
         raise CatalogDefinitionError(message)
+    ipv6 = authority["ipv6"]
+    if ipv6 is not None:
+        try:
+            IPv6Address(ipv6)
+        except AddressValueError as exc:
+            raise CatalogDefinitionError(message) from exc
     return url
 
 
@@ -739,8 +772,9 @@ class ActionSpec:
         check = _ArgumentTypes()
         check.check("id", self.id, str)
         check.check("kind", self.kind, str)
-        check.action_fields = isinstance(self.values, Mapping)
-        check.check("values", self.values, shape)
+        check.check(
+            "values", self.values, shape, report_misplaced_actions=isinstance(self.values, Mapping)
+        )
         check.finish()
 
         action_id = _nonblank_text(self.id, "id")
@@ -767,7 +801,8 @@ class ActionSpec:
 ActionValue: TypeAlias = NativeValue | tuple[ActionSpec, ...]
 ActionInput: TypeAlias = NativeInput | tuple[ActionSpec, ...]
 _ACTION_VALUES = _TableOf(fields=_ACTION_FIELD_TYPES)
-_GROUP_VALUES = _TableOf(fields={**_ACTION_FIELD_TYPES, "actions": _ArrayOf(ActionSpec, tuple)})
+_GROUP_ACTIONS = _ArrayOf(ActionSpec, tuple)
+_GROUP_VALUES = _TableOf(fields={**_ACTION_FIELD_TYPES, "actions": _GROUP_ACTIONS})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

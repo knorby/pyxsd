@@ -1,9 +1,11 @@
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, date, datetime, time
 from types import MappingProxyType
+from urllib.parse import SplitResult
 
 import pytest
 
+import pyxsd.catalog.records as catalog_records
 from pyxsd.catalog import (
     ActionSpec,
     CatalogDefinitionError,
@@ -162,6 +164,8 @@ def test_resource_accepts_local_paths(path):
     [
         "https://example.invalid?q=x",
         "https://[::1]:443/file",
+        "https://[::1]/",
+        "https://[2001:db8::1]:8443/x",
         "HTTPS://localhost:0/",
         "https://foo_bar.example.:65535/%2f?q=%20",
         "https://[::ffff:192.0.2.1]/",
@@ -169,6 +173,34 @@ def test_resource_accepts_local_paths(path):
 )
 def test_resource_accepts_https_host_and_query(baselines, url):
     assert replace(baselines["resource"], url=url).url == url
+
+
+@pytest.mark.parametrize(
+    ("host", "valid"),
+    [
+        ("[abc]", False),
+        ("[1:2:3]", False),
+        ("[]", False),
+        ("[::1%25en0]", False),
+        ("[::1]", True),
+        ("example.invalid", True),
+    ],
+)
+def test_resource_validates_bracketed_host_without_urlsplit_validation(
+    baselines, monkeypatch, host, valid
+):
+    url = f"https://{host}/"
+
+    def split_without_validation(value):
+        assert value == url
+        return SplitResult("https", host, "/", "", "")
+
+    monkeypatch.setattr(catalog_records, "urlsplit", split_without_validation)
+    if valid:
+        assert replace(baselines["resource"], url=url).url == url
+    else:
+        with pytest.raises(CatalogDefinitionError, match=r"\burl\b"):
+            replace(baselines["resource"], url=url)
 
 
 def test_schema_normalizes_reference_values_and_sequences(baselines):
@@ -282,6 +314,9 @@ def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(bas
         ("resource", "url", "https://example.invalid:/", CatalogDefinitionError, "url"),
         ("resource", "url", "https://example.invalid:65536/", CatalogDefinitionError, "url"),
         ("resource", "url", "https://[::1%25en0]/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://[abc]/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://[1:2:3]/", CatalogDefinitionError, "url"),
+        ("resource", "url", "https://[]/", CatalogDefinitionError, "url"),
         ("resource", "url", "https://[::1]suffix/", CatalogDefinitionError, "url"),
         ("resource", "url", "https://[v1.future]/", CatalogDefinitionError, "url"),
         ("resource", "url", "https://example.invalid/a\x1fb", CatalogDefinitionError, "url"),
@@ -808,6 +843,35 @@ def test_action_rejects_one_invalid_value(kind, key, value, error):
     values = {**dict(ACTION_VALUES)[kind], key: value}
     with pytest.raises(error, match=key):
         ActionSpec("step", kind, values)
+
+
+@pytest.mark.parametrize("nested_group", [False, True], ids=["group", "nested-group"])
+@pytest.mark.parametrize(
+    ("use_action", "error"),
+    [
+        pytest.param(True, TypeError, id="non-native"),
+        pytest.param(False, CatalogDefinitionError, id="native"),
+    ],
+)
+def test_group_classifies_malformed_child_tables(use_action, error, nested_group):
+    step = ActionSpec("step", "gate", {"require": []})
+    values = {"actions": ({"nested": step if use_action else "text"},)}
+    with pytest.raises(error, match=r"values\.actions"):
+        if nested_group:
+            # Nested actions are constructed before the outer group receives them.
+            ActionSpec("outer", "group", {"actions": (ActionSpec("inner", "group", values),)})
+        else:
+            ActionSpec("g", "group", values)
+
+
+def test_group_prioritizes_non_native_actions_over_other_field_errors():
+    step = ActionSpec("step", "gate", {"require": []})
+    with pytest.raises(TypeError, match=r"values\.actions\.nested"):
+        ActionSpec(
+            "g",
+            "group",
+            {"mode": False, "actions": ({"nested": {"deeper": [step]}},)},
+        )
 
 
 @pytest.mark.parametrize(
