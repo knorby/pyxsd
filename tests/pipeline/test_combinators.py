@@ -24,6 +24,7 @@ from pyxsd.pipeline import (
 )
 from pyxsd.pipeline.executor import execute_plan
 from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.schemaless import JsonParseError
 
 
 class _ScriptedValidator:
@@ -62,6 +63,19 @@ class _NeverCalledValidator:
 
     def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
         pytest.fail("zero occurrences must not reach the adapter")
+
+
+class _FailingImporter:
+    adapter_id = "test.failing-importer"
+    config_digest = None
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.calls = 0
+
+    def import_occurrence(self, occurrence, context) -> object:
+        self.calls += 1
+        raise self.error
 
 
 def _issue(code: str, message: str) -> ValidationIssue:
@@ -132,6 +146,7 @@ def test_invalid_combinator_matrix(mode, outcomes, expected, executed, source_do
     [
         ("all", Validity.VALID, Validity.NOT_EVALUATED),
         ("all", Validity.INVALID, Validity.INVALID),
+        ("all", None, Validity.NOT_EVALUATED),
         ("any", Validity.INVALID, Validity.INVALID),
         ("any", Validity.VALID, Validity.VALID),
         ("any", None, Validity.NOT_EVALUATED),
@@ -246,7 +261,8 @@ def test_fallback_allowed_codes_attempts_in_order_and_selects_a_valid_alternativ
         FallbackAttempt("a", ("missing",)),
         FallbackAttempt("b", ()),
     )
-    assert "a" not in result.actions
+    assert result.actions["a"].status is ActionStatus.FAILED
+    assert result.actions["a"].cause is failure
 
 
 def test_fallback_first_alternative_is_recorded_as_selected(source_document):
@@ -357,3 +373,110 @@ def test_group_children_count_only_through_their_group(source_document):
     assert result.actions["b"].validity is Validity.VALID
     assert result.actions["g"].validity is Validity.VALID
     assert result.validity is Validity.VALID
+
+
+def test_shared_failed_dependency_runs_once_and_feeds_both_attempts(source_document):
+    failure = CapabilityUnavailable("missing", "no evaluator", capabilities=("pdf",))
+    shared = _ScriptedValidator(failure)
+    first = _ScriptedValidator(Validity.VALID)
+    second = _ScriptedValidator(Validity.VALID)
+    builder = PlanBuilder()
+    builder.validate("p", source="input", using=shared)
+    builder.validate("a", source="p", using=first)
+    builder.validate("b", source="p", using=second)
+    builder.capability_fallback(
+        "f", alternatives=["a", "b"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    assert shared.calls == 1
+    assert first.calls == 0
+    assert second.calls == 0
+    assert caught.value.action_id == "f"
+    assert caught.value.cause is failure
+    partial = caught.value.partial_result
+    assert partial.actions["p"].status is ActionStatus.FAILED
+    assert partial.actions["p"].cause is failure
+    assert partial.execution_order == ("p",)
+    assert partial.actions["f"].attempts == (
+        FallbackAttempt("a", ("missing",)),
+        FallbackAttempt("b", ("missing",)),
+    )
+
+
+def test_fallback_abort_preserves_earlier_attempts_and_failed_leaves(source_document):
+    capability = CapabilityUnavailable("missing", "no evaluator", capabilities=("pdf",))
+    denial = ResourcePolicyError("denied")
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=_ScriptedValidator(capability))
+    builder.validate("b", source="input", using=_ScriptedValidator(denial))
+    builder.capability_fallback(
+        "f", alternatives=["a", "b"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    assert caught.value.action_id == "b"
+    assert caught.value.cause is denial
+    partial = caught.value.partial_result
+    assert partial.actions["a"].status is ActionStatus.FAILED
+    assert partial.actions["b"].status is ActionStatus.FAILED
+    assert partial.actions["f"].attempts == (FallbackAttempt("a", ("missing",)),)
+    assert partial.execution_order == ("a", "b")
+
+
+def test_fallback_abort_by_parse_error_keeps_attempts_and_stops(source_document):
+    capability = CapabilityUnavailable("missing", "no evaluator", capabilities=("pdf",))
+    parse_error = JsonParseError("bad json")
+    first = _ScriptedValidator(capability)
+    second = _ScriptedValidator(Validity.VALID)
+    third = _ScriptedValidator(Validity.VALID)
+    importer = _FailingImporter(parse_error)
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/invoice"))
+    builder.import_occurrences("i", source="s", using=importer)
+    builder.validate("a", source="input", using=first)
+    builder.validate("b", source="i", using=second)
+    builder.validate("c", source="input", using=third)
+    builder.capability_fallback(
+        "f", alternatives=["a", "b", "c"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    assert caught.value.action_id == "i"
+    assert caught.value.cause is parse_error
+    assert importer.calls == 1
+    assert second.calls == third.calls == 0
+    partial = caught.value.partial_result
+    assert partial.actions["a"].status is ActionStatus.FAILED
+    assert partial.actions["i"].status is ActionStatus.FAILED
+    assert partial.actions["f"].attempts == (FallbackAttempt("a", ("missing",)),)
+    assert "c" not in partial.execution_order
+
+
+def test_fallback_abort_by_programming_error_keeps_attempts_and_stops(source_document):
+    capability = CapabilityUnavailable("missing", "no evaluator", capabilities=("pdf",))
+    bug = TypeError("bug")
+    first = _ScriptedValidator(capability)
+    second = _ScriptedValidator(bug)
+    third = _ScriptedValidator(Validity.VALID)
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=first)
+    builder.validate("b", source="input", using=second)
+    builder.validate("c", source="input", using=third)
+    builder.capability_fallback(
+        "f", alternatives=["a", "b", "c"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document)
+
+    assert caught.value.action_id == "b"
+    assert caught.value.cause is bug
+    assert third.calls == 0
+    partial = caught.value.partial_result
+    assert partial.actions["a"].status is ActionStatus.FAILED
+    assert partial.actions["b"].status is ActionStatus.FAILED
+    assert partial.actions["f"].attempts == (FallbackAttempt("a", ("missing",)),)
+    assert "c" not in partial.execution_order

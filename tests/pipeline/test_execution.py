@@ -13,6 +13,7 @@ from pyxsd.pipeline import (
     ActionResult,
     ActionStatus,
     AdapterContext,
+    AdapterExecutionError,
     AdapterInput,
     BindingView,
     CapabilityUnavailable,
@@ -172,6 +173,64 @@ class _NeverSink:
         pytest.fail("sinks execute in Task 8")
 
 
+class _TwoDocumentImporter:
+    adapter_id = "test.two-document-importer"
+    config_digest = None
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.documents: list[PipelineDocument] = []
+
+    def import_occurrence(self, occurrence, context) -> ImportOutcome:
+        self.calls += 1
+        tree = XdmDocument.parse(BytesIO(b"<item/>"))
+        provenance = DocumentProvenance(
+            occurrence.origin.source, (occurrence.origin,), action_id=context.action_id
+        )
+        document = PipelineDocument((tree,), FormatRef("text/xml"), provenance=provenance)
+        self.documents.append(document)
+        return ImportOutcome(document)
+
+
+class _MixedViewValidator:
+    adapter_id = "test.mixed-view"
+    config_digest = None
+
+    def __init__(self) -> None:
+        self.inputs: list[AdapterInput] = []
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        self.inputs.append(input)
+        view = None
+        if input.occurrence is not None and input.occurrence.ordinal == 1:
+            view = ValidatedXdmView(
+                context.action_id, input.document.tree, input.document.provenance
+            )
+        return ValidationOutcome(
+            Validity.VALID,
+            ValidationReport(),
+            validated_view=view,
+            occurrence=input.occurrence,
+        )
+
+
+class _RecordingBinder:
+    adapter_id = "test.recording-binder"
+    config_digest = None
+
+    def __init__(self) -> None:
+        self.inputs: list[AdapterInput] = []
+
+    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+        self.inputs.append(input)
+        return BindingView(context.action_id, object(), Validity.VALID, "validate")
+
+
+class _UnprintableError(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("no text")
+
+
 def _issue(code: str, message: str) -> ValidationIssue:
     return ValidationIssue(code, message, location=ValidationLocation())
 
@@ -226,7 +285,7 @@ def test_select_import_validate_chain_builds_imported_occurrences_and_json_point
     assert result.actions["schema"].validity is Validity.INVALID
     assert [issue.location.pointer for issue in result.report] == ["/items/0/n", "/version"]
     assert len(result.native_reports["schema"]) == 2
-    assert result.views["schema"] == ()
+    assert result.views["schema"] == (None, None)
 
 
 def test_zero_occurrences_skip_import_validate_and_bind(document_from_xml):
@@ -705,8 +764,6 @@ def test_action_result_stores_payloads_by_identity(memory_provenance, xml_docume
         bindings=[binding],
         occurrences=OccurrenceSet([occurrence]),
         attempts=[attempt],
-        reason="why",
-        cause=ValueError("x"),
     )
 
     assert action.report is report
@@ -716,8 +773,8 @@ def test_action_result_stores_payloads_by_identity(memory_provenance, xml_docume
     assert action.bindings == (binding,)
     assert action.occurrences == OccurrenceSet([occurrence])
     assert action.attempts == (attempt,)
-    assert action.reason == "why"
-    assert isinstance(action.cause, ValueError)
+    assert action.reason is None
+    assert action.cause is None
 
 
 class _Text(str):
@@ -726,7 +783,14 @@ class _Text(str):
 
 
 def test_result_values_store_plain_strings(memory_provenance, xml_document):
-    action = ActionResult(_Text("v"), ActionStatus.EXECUTED, Validity.VALID, reason=_Text("why"))
+    cause = ValueError("x")
+    action = ActionResult(
+        _Text("v"),
+        ActionStatus.FAILED,
+        Validity.NOT_EVALUATED,
+        reason=_Text("why"),
+        cause=cause,
+    )
     attempt = FallbackAttempt(_Text("a"), (_Text("code"),))
     provenance = RunProvenance(_Text("hash"), [(_Text("uri"), _Text("digest"))], (), ())
     document = PipelineDocument(
@@ -748,6 +812,7 @@ def test_result_values_store_plain_strings(memory_provenance, xml_document):
 
     assert type(action.node_id) is str and action.node_id == "v"
     assert type(action.reason) is str and action.reason == "why"
+    assert action.cause is cause
     assert type(attempt.alternative_id) is str and attempt.alternative_id == "a"
     assert type(attempt.codes[0]) is str and attempt.codes == ("code",)
     assert type(provenance.plan_identity) is str and provenance.plan_identity == "hash"
@@ -883,3 +948,199 @@ def test_pipeline_result_copies_and_freezes_mappings(simple_result):
     assert result.views["v"] == ()
     assert result.bindings == {}
     assert list(result.outputs) == ["out"]
+
+
+def test_fan_out_views_keep_occurrence_slots_and_bind_their_own_documents(document_from_xml):
+    document = document_from_xml(b"<root><item>A</item><item>B</item></root>")
+    importer = _TwoDocumentImporter()
+    validator = _MixedViewValidator()
+    binder = _RecordingBinder()
+    builder = PlanBuilder()
+    builder.select("s", source="input", selector=XPathSelector("/root/item"))
+    builder.import_occurrences("i", source="s", using=importer)
+    builder.validate("v", source="i", using=validator)
+    builder.bind("b", source="v", using=binder)
+    result = execute_plan(builder.build("b"), document)
+
+    assert result.execution_order == ("s", "i", "v", "b")
+    views = result.actions["v"].views
+    assert len(views) == 2
+    assert views[0] is None
+    assert views[1] is not None
+    assert views == result.views["v"]
+    assert result.actions["v"].native_reports == (None, None)
+    assert len(binder.inputs) == 1
+    assert binder.inputs[0].view is views[1]
+    assert binder.inputs[0].document is importer.documents[1]
+    binding = result.actions["b"].bindings[0]
+    assert result.actions["b"].binding is binding
+    assert result.bindings["b"] is binding
+
+
+def test_bind_calls_once_with_view_none_when_no_outcome_has_a_view(schematron, source_document):
+    binder = _RecordingBinder()
+    builder = PlanBuilder()
+    builder.validate("v", source="input", using=SchematronValidator(schematron))
+    builder.bind("b", source="v", using=binder)
+    result = execute_plan(builder.build("b"), source_document)
+
+    assert result.actions["v"].views == (None,)
+    assert result.views["v"] == (None,)
+    assert len(binder.inputs) == 1
+    assert binder.inputs[0].view is None
+    assert binder.inputs[0].document is source_document
+
+
+def test_bind_without_any_view_surfaces_the_binders_view_error(schematron, source_document):
+    builder = PlanBuilder()
+    builder.validate("v", source="input", using=SchematronValidator(schematron))
+    builder.bind("b", source="v", using=XsdBinding())
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("b"), source_document)
+
+    assert caught.value.action_id == "b"
+    assert isinstance(caught.value.cause, AdapterExecutionError)
+    assert caught.value.cause.reason == "view"
+    assert caught.value.partial_result.actions["v"].views == (None,)
+
+
+def test_group_report_follows_execution_order_for_sibling_dependencies(source_document):
+    issue_a = _issue("a", "a")
+    issue_b = _issue("b", "b")
+    view_b = ValidatedXdmView("b", source_document.tree, source_document.provenance)
+    first = _CountingValidator(Validity.VALID, report=ValidationReport([issue_b]), view=view_b)
+    second = _CountingValidator(Validity.VALID, report=ValidationReport([issue_a]))
+    builder = PlanBuilder()
+    builder.validate("b", source="input", using=first)
+    builder.validate("a", source="b", using=second)
+    builder.all("g", children=["a", "b"])
+    result = execute_plan(builder.build("g"), source_document)
+
+    assert result.execution_order == ("b", "a")
+    assert result.actions["g"].report.issues == (issue_b, issue_a)
+    assert result.report.issues == (issue_b, issue_a)
+    assert second.inputs[0][0].view is view_b
+
+
+def test_policy_accessor_capability_error_is_not_fallback_matched(source_document):
+    failure = CapabilityUnavailable("missing", "policy exploded", capabilities=("pdf",))
+
+    class HostilePolicy:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        @property
+        def read(self):
+            self.reads += 1
+            if self.reads > 1:
+                raise failure
+            return self._read
+
+        @property
+        def parse(self):
+            return self._parse
+
+        def _read(self, *args, **kwargs):
+            pytest.fail("the executor does not read resources")
+
+        def _parse(self, *args, **kwargs):
+            pytest.fail("the executor does not parse resources")
+
+    policy = HostilePolicy()
+    first = _CountingValidator()
+    second = _CountingValidator()
+    builder = PlanBuilder()
+    builder.validate("a", source="input", using=first)
+    builder.validate("b", source="input", using=second)
+    builder.capability_fallback(
+        "f", alternatives=["a", "b"], codes=["missing"], capabilities=["pdf"]
+    )
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(builder.build("f"), source_document, resource_policy=policy)
+
+    assert caught.value.action_id == "a"
+    assert caught.value.cause is failure
+    assert first.calls == second.calls == 0
+    partial = caught.value.partial_result
+    assert partial.actions["a"].status is ActionStatus.FAILED
+    assert partial.actions["f"].attempts == ()
+
+
+def test_unprintable_cause_keeps_identity_and_names_the_class(source_document):
+    failure = _UnprintableError()
+    plan = PlanBuilder().validate("v", source="input", using=_RaisingValidator(failure)).build("v")
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(plan, source_document)
+
+    assert caught.value.cause is failure
+    assert caught.value.__cause__ is failure
+    assert "_UnprintableError" in str(caught.value)
+    failed = caught.value.partial_result.actions["v"]
+    assert failed.cause is failure
+    assert "_UnprintableError" in (failed.reason or "")
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "cause"),
+    [
+        (ActionStatus.EXECUTED, "why", None),
+        (ActionStatus.EXECUTED, None, ValueError("x")),
+        (ActionStatus.FAILED, None, ValueError("x")),
+        (ActionStatus.FAILED, "why", None),
+        (ActionStatus.BLOCKED, None, None),
+        (ActionStatus.BLOCKED, "why", ValueError("x")),
+        (ActionStatus.SKIPPED, None, None),
+        (ActionStatus.SKIPPED, "why", ValueError("x")),
+    ],
+)
+def test_action_result_rejects_inconsistent_status_fields(status, reason, cause):
+    with pytest.raises(ValueError, match=status.name):
+        ActionResult(**_action_args(status=status, reason=reason, cause=cause))
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "cause"),
+    [
+        (ActionStatus.EXECUTED, None, None),
+        (ActionStatus.FAILED, "why", ValueError("x")),
+        (ActionStatus.BLOCKED, "why", None),
+        (ActionStatus.SKIPPED, "why", None),
+    ],
+)
+def test_action_result_accepts_consistent_status_fields(status, reason, cause):
+    action = ActionResult(**_action_args(status=status, reason=reason, cause=cause))
+
+    assert action.status is status
+    assert action.reason == reason
+    assert action.cause is cause
+
+
+def test_action_result_requires_binding_to_match_bindings():
+    binding = BindingView("b", object(), Validity.VALID, "v")
+    other = BindingView("b", object(), Validity.VALID, "v")
+    for overrides in (
+        {"binding": binding},
+        {"bindings": [binding]},
+        {"binding": binding, "bindings": [other]},
+        {"binding": binding, "bindings": [binding, other]},
+    ):
+        with pytest.raises(ValueError, match="binding"):
+            ActionResult(**_action_args(**overrides))
+
+    action = ActionResult(**_action_args(binding=binding, bindings=[binding]))
+    assert action.binding is binding
+    assert action.bindings == (binding,)
+
+
+def test_long_linear_validation_chain_executes_iteratively(source_document):
+    length = 2000
+    builder = PlanBuilder()
+    builder.validate("v0", source="input", using=_CountingValidator())
+    for index in range(1, length):
+        builder.validate(f"v{index}", source=f"v{index - 1}", using=_CountingValidator())
+    result = execute_plan(builder.build(f"v{length - 1}"), source_document)
+
+    expected = tuple(f"v{index}" for index in range(length))
+    assert result.execution_order == expected
+    assert tuple(result.actions) == expected
+    assert all(result.actions[node_id].status is ActionStatus.EXECUTED for node_id in expected)

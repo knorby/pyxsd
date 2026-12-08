@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from pyxsd.pipeline.adapters import (
@@ -17,6 +17,7 @@ from pyxsd.pipeline.errors import (
     CapabilityUnavailable,
     PipelineExecutionError,
     Remediation,
+    _exception_text,
 )
 from pyxsd.pipeline.plans import (
     BindNode,
@@ -46,6 +47,26 @@ if TYPE_CHECKING:
 
 __all__ = ["execute_plan"]
 
+_LeafNode = SelectNode | ImportNode | ValidateNode | BindNode
+
+
+class _AdapterFailure(Exception):
+    """An adapter invocation failed; the original exception is the cause."""
+
+    def __init__(self, node_id: str, cause: Exception) -> None:
+        super().__init__(node_id)
+        self.node_id = node_id
+        self.cause = cause
+
+
+class _NodeFailure(Exception):
+    """A node failed outside its adapter call; never fallback-matched."""
+
+    def __init__(self, node_id: str, cause: Exception) -> None:
+        super().__init__(node_id)
+        self.node_id = node_id
+        self.cause = cause
+
 
 def _merge_reports(reports: Iterable[ValidationReport]) -> ValidationReport:
     return ValidationReport(issue for report in reports for issue in report.issues)
@@ -68,7 +89,7 @@ def _combine_any(validities: list[Validity]) -> Validity:
 
 
 def _failure_reason(cause: BaseException) -> str:
-    message = str(cause)
+    message = _exception_text(cause)
     return f"{type(cause).__name__}: {message}" if message else type(cause).__name__
 
 
@@ -95,6 +116,12 @@ def _failed(
         cause=cause,
         attempts=attempts,
     )
+
+
+def _leaf_dependency(node: _LeafNode) -> str | None:
+    if isinstance(node, (SelectNode, ValidateNode)):
+        return None if node.source == "input" else node.source
+    return node.source
 
 
 def _owned_nodes(plan: ProcessingPlan) -> set[str]:
@@ -135,7 +162,14 @@ def _aggregate_report(
 
 
 class _Run:
-    """One sequential pass over a plan with memoized successful node results."""
+    """One sequential pass over a plan with incremental, memoized records.
+
+    Evaluation uses an explicit generator stack rather than Python recursion
+    per plan level, so a long dependency chain is limited by memory rather
+    than the interpreter recursion limit. Successful node results and adapter
+    failures are memoized by node ID. Action records enter the result as soon
+    as they are known, including a fallback's attempts and progress.
+    """
 
     def __init__(
         self,
@@ -146,18 +180,20 @@ class _Run:
         self.plan = plan
         self.document = document
         self.resource_policy = resource_policy
-        self.failure: tuple[str, BaseException] | None = None
         self._actions: dict[str, ActionResult] = {}
+        self._record_order: dict[str, int] = {}
+        self._sequence = 0
         self._execution_order: list[str] = []
         self._adapter_ids: list[str] = []
         self._adapter_id_set: set[str] = set()
         self._called: set[str] = set()
         self._memo: dict[str, ActionResult] = {}
+        self._failures: dict[str, _AdapterFailure | _NodeFailure] = {}
         self._documents: dict[str, PipelineDocument] = {}
         self._validation_documents: dict[str, tuple[PipelineDocument, ...]] = {}
         self._validation_views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
         self._native_reports: dict[str, tuple[object, ...]] = {}
-        self._views: dict[str, tuple[ValidatedXdmView, ...]] = {}
+        self._views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
 
     def run(self) -> None:
         roots = [self.plan.terminal]
@@ -166,60 +202,53 @@ class _Run:
             self.evaluate(root)
 
     def evaluate(self, node_id: str) -> ActionResult:
-        memoized = self._memo.get(node_id)
-        if memoized is not None:
-            return memoized
-        node = self.plan.nodes[node_id]
-        if isinstance(node, (TransformNode, GateNode, SinkNode)):
-            raise NotImplementedError(
-                f"{node.kind} node {node_id!r} execution arrives with transforms and sinks"
-            )
-        if isinstance(node, SelectNode):
-            result = self._select(node)
-        elif isinstance(node, ImportNode):
-            result = self._import(node)
-        elif isinstance(node, ValidateNode):
-            result = self._validate(node)
-        elif isinstance(node, BindNode):
-            result = self._bind(node)
-        elif isinstance(node, GroupNode):
-            result = self._group(node)
-        else:
-            result = self._fallback(node)
-        self._memo[node_id] = result
-        self._actions[node_id] = result
-        return result
+        stack: list[Generator[str, Any, ActionResult]] = [self._node_gen(node_id)]
+        pending_value: ActionResult | None = None
+        pending_error: BaseException | None = None
+        while stack:
+            generator = stack[-1]
+            try:
+                if pending_error is not None:
+                    error, pending_error = pending_error, None
+                    requested = generator.throw(error)
+                else:
+                    value, pending_value = pending_value, None
+                    requested = generator.send(value)
+            except StopIteration as stop:
+                pending_value = stop.value
+                stack.pop()
+                continue
+            except Exception as exc:
+                pending_error = exc
+                stack.pop()
+                continue
+            stack.append(self._node_gen(requested))
+            pending_value = None
+            pending_error = None
+        if pending_error is not None:
+            raise pending_error
+        assert pending_value is not None
+        return pending_value
 
-    def result(self, actions: Mapping[str, ActionResult] | None = None) -> PipelineResult:
-        current = self._actions if actions is None else actions
+    def result(self) -> PipelineResult:
         bindings = {
             node_id: action.binding
-            for node_id, action in current.items()
+            for node_id, action in self._actions.items()
             if action.binding is not None
         }
         return PipelineResult(
-            _overall_validity(self.plan, current),
+            _overall_validity(self.plan, self._actions),
             self.document,
             self.document,
-            current,
+            self._actions,
             self._execution_order,
-            _aggregate_report(self.plan, self._execution_order, current),
+            _aggregate_report(self.plan, self._execution_order, self._actions),
             self._native_reports,
             self._views,
             cast("Mapping[str, BindingView]", bindings),
             {},
             self._provenance(),
         )
-
-    def partial(
-        self,
-        node_id: str,
-        cause: BaseException,
-        attempts: Iterable[FallbackAttempt] = (),
-    ) -> PipelineResult:
-        actions = dict(self._actions)
-        actions[node_id] = _failed(node_id, cause, attempts)
-        return self.result(actions)
 
     def _provenance(self) -> RunProvenance:
         resources = self.document.resources
@@ -235,12 +264,39 @@ class _Run:
             (),
         )
 
+    def _next_sequence(self) -> int:
+        sequence = self._sequence
+        self._sequence += 1
+        return sequence
+
+    def _record(self, node_id: str, action: ActionResult) -> None:
+        if node_id not in self._actions:
+            self._record_order[node_id] = self._next_sequence()
+        self._actions[node_id] = action
+
+    def _adapter_failure(self, node_id: str, cause: Exception) -> _AdapterFailure:
+        self._record(node_id, _failed(node_id, cause))
+        failure = _AdapterFailure(node_id, cause)
+        self._failures[node_id] = failure
+        return failure
+
+    def _node_failure(self, node_id: str, cause: Exception) -> _NodeFailure:
+        self._record(node_id, _failed(node_id, cause))
+        failure = _NodeFailure(node_id, cause)
+        self._failures[node_id] = failure
+        return failure
+
     def _context(self, node_id: str) -> AdapterContext:
-        return AdapterContext(
-            node_id,
-            resource_policy=self.resource_policy,
-            provenance=self.document.provenance,
-        )
+        try:
+            return AdapterContext(
+                node_id,
+                resource_policy=self.resource_policy,
+                provenance=self.document.provenance,
+            )
+        except Exception as exc:
+            # A policy accessor or another non-adapter seam failed. This is an
+            # operational failure of this node and must never be fallback-matched.
+            raise self._node_failure(node_id, exc) from exc
 
     def _call(
         self,
@@ -257,19 +313,116 @@ class _Run:
         if adapter_id not in self._adapter_id_set:
             self._adapter_id_set.add(adapter_id)
             self._adapter_ids.append(adapter_id)
-        self.failure = None
         try:
             return method(*args, **kwargs)
         except Exception as exc:
-            self.failure = (node_id, exc)
-            raise
+            raise self._adapter_failure(node_id, exc) from exc
 
-    def _select(self, node: SelectNode) -> ActionResult:
+    def _progress(self, node: CapabilityFallbackNode, attempts: list[FallbackAttempt]) -> None:
+        self._record(
+            node.id,
+            ActionResult(
+                node.id,
+                ActionStatus.EXECUTED,
+                Validity.NOT_EVALUATED,
+                attempts=attempts,
+            ),
+        )
+
+    def _skip(self, child_id: str, group: GroupNode) -> None:
+        self._actions.setdefault(
+            child_id,
+            ActionResult(
+                child_id,
+                ActionStatus.SKIPPED,
+                Validity.NOT_EVALUATED,
+                reason=f"short-circuited after a valid child in first_valid group {group.id!r}",
+            ),
+        )
+        self._record_order.setdefault(child_id, self._next_sequence())
+
+    def _node_gen(self, node_id: str) -> Generator[str, Any, ActionResult]:
+        memoized = self._memo.get(node_id)
+        if memoized is not None:
+            return memoized
+        failure = self._failures.get(node_id)
+        if failure is not None:
+            raise failure
+        node = self.plan.nodes[node_id]
+        if isinstance(node, (TransformNode, GateNode, SinkNode)):
+            raise NotImplementedError(
+                f"{node.kind} node {node_id!r} execution arrives with transforms and sinks"
+            )
+
+        if isinstance(node, GroupNode):
+            results: list[ActionResult] = []
+            stopped = False
+            for child in node.children:
+                if stopped:
+                    self._skip(child, node)
+                    continue
+                child_result = yield child
+                assert child_result is not None
+                results.append(child_result)
+                if node.mode is GroupMode.FIRST_VALID and child_result.validity is Validity.VALID:
+                    stopped = True
+            final = self._group_result(node, results)
+        elif isinstance(node, CapabilityFallbackNode):
+            attempts: list[FallbackAttempt] = []
+            last: CapabilityUnavailable | None = None
+            for alternative in node.alternatives:
+                self._progress(node, attempts)
+                try:
+                    alternative_result = yield alternative
+                except _AdapterFailure as adapter_failure:
+                    cause = adapter_failure.cause
+                    if not isinstance(cause, CapabilityUnavailable) or not _matches(cause, node):
+                        raise
+                    attempts.append(FallbackAttempt(alternative, cause.codes))
+                    last = cause
+                    continue
+                assert alternative_result is not None
+                attempts.append(FallbackAttempt(alternative, ()))
+                final = ActionResult(
+                    node.id,
+                    ActionStatus.EXECUTED,
+                    alternative_result.validity,
+                    report=alternative_result.report,
+                    native_reports=alternative_result.native_reports,
+                    views=alternative_result.views,
+                    attempts=attempts,
+                )
+                self._memo[node.id] = final
+                self._record(node.id, final)
+                return final
+            assert last is not None
+            self._record(node.id, _failed(node.id, last, attempts))
+            raise PipelineExecutionError(
+                node.id,
+                self.result(),
+                last,
+                last.remediation,
+            ) from last
+        else:
+            dependency = _leaf_dependency(node)
+            dependency_result = (yield dependency) if dependency is not None else None
+            final = self._leaf_result(node, dependency_result)
+
+        self._memo[node_id] = final
+        self._record(node_id, final)
+        return final
+
+    def _leaf_result(self, node: _LeafNode, dependency_result: ActionResult | None) -> ActionResult:
+        if isinstance(node, SelectNode):
+            return self._select_result(node)
+        if isinstance(node, ImportNode):
+            return self._import_result(node, dependency_result)
+        if isinstance(node, ValidateNode):
+            return self._validate_result(node, dependency_result)
+        return self._bind_result(node, dependency_result)
+
+    def _select_result(self, node: SelectNode) -> ActionResult:
         document = self.document
-        if node.source != "input":
-            # A select source is the original document or a transform; the
-            # unsupported-kind arm raises while evaluating the transform.
-            self.evaluate(node.source)
         occurrences = self._call(
             node.id,
             node.selector,
@@ -285,9 +438,11 @@ class _Run:
             occurrences=occurrences,
         )
 
-    def _import(self, node: ImportNode) -> ActionResult:
-        source = self.evaluate(node.source)
-        occurrences = source.occurrences
+    def _import_result(
+        self, node: ImportNode, dependency_result: ActionResult | None
+    ) -> ActionResult:
+        assert dependency_result is not None
+        occurrences = dependency_result.occurrences
         assert occurrences is not None
         context = self._context(node.id)
         adapter = cast(Any, node.adapter)
@@ -315,14 +470,16 @@ class _Run:
             occurrences=OccurrenceSet(imported),
         )
 
-    def _validation_inputs(self, node: ValidateNode) -> tuple[AdapterInput, ...]:
+    def _validation_inputs(
+        self, node: ValidateNode, dependency_result: ActionResult | None
+    ) -> tuple[AdapterInput, ...]:
         if node.source == "input":
             self._validation_documents[node.id] = (self.document,)
             return (AdapterInput(self.document),)
+        assert dependency_result is not None
         source_node = self.plan.nodes[node.source]
-        source = self.evaluate(node.source)
         if isinstance(source_node, SelectNode):
-            occurrences = source.occurrences
+            occurrences = dependency_result.occurrences
             assert occurrences is not None
             document = self._documents[node.source]
             self._validation_documents[node.id] = (document,) * len(occurrences)
@@ -330,7 +487,7 @@ class _Run:
                 AdapterInput(document, occurrence=occurrence) for occurrence in occurrences
             )
         if isinstance(source_node, ImportNode):
-            occurrences = source.occurrences
+            occurrences = dependency_result.occurrences
             assert occurrences is not None
             imported = [cast(ImportedOccurrence, occurrence) for occurrence in occurrences]
             self._validation_documents[node.id] = tuple(
@@ -347,8 +504,10 @@ class _Run:
             for document, view in zip(documents, views, strict=True)
         )
 
-    def _validate(self, node: ValidateNode) -> ActionResult:
-        inputs = self._validation_inputs(node)
+    def _validate_result(
+        self, node: ValidateNode, dependency_result: ActionResult | None
+    ) -> ActionResult:
+        inputs = self._validation_inputs(node, dependency_result)
         context = self._context(node.id)
         adapter = cast(Any, node.adapter)
         outcomes = [
@@ -368,10 +527,11 @@ class _Run:
         else:
             validity = Validity.VALID
         reports = _merge_reports(outcome.report for outcome in outcomes)
-        native_reports = tuple(outcome.native_report for outcome in outcomes)
-        outcome_views = tuple(outcome.validated_view for outcome in outcomes)
-        views = tuple(view for view in outcome_views if view is not None)
-        self._validation_views[node.id] = outcome_views
+        native_reports: tuple[object, ...] = tuple(outcome.native_report for outcome in outcomes)
+        views: tuple[ValidatedXdmView | None, ...] = tuple(
+            outcome.validated_view for outcome in outcomes
+        )
+        self._validation_views[node.id] = views
         self._native_reports[node.id] = native_reports
         self._views[node.id] = views
         return ActionResult(
@@ -383,22 +543,37 @@ class _Run:
             views=views,
         )
 
-    def _bind(self, node: BindNode) -> ActionResult:
-        self.evaluate(node.source)
+    def _bind_result(self, node: BindNode, dependency_result: ActionResult | None) -> ActionResult:
+        assert dependency_result is not None
         documents = self._validation_documents[node.source]
         views = self._validation_views[node.source]
         context = self._context(node.id)
         adapter = cast(Any, node.adapter)
-        bindings = [
-            self._call(
-                node.id,
-                adapter,
-                adapter.bind,
-                AdapterInput(document, view=view),
-                context,
-            )
-            for document, view in zip(documents, views, strict=True)
-        ]
+        bindings: list[BindingView] = []
+        if views:
+            if any(view is not None for view in views):
+                for document, view in zip(documents, views, strict=True):
+                    if view is None:
+                        continue
+                    bindings.append(
+                        self._call(
+                            node.id,
+                            adapter,
+                            adapter.bind,
+                            AdapterInput(document, view=view),
+                            context,
+                        )
+                    )
+            else:
+                bindings.append(
+                    self._call(
+                        node.id,
+                        adapter,
+                        adapter.bind,
+                        AdapterInput(documents[0], view=None),
+                        context,
+                    )
+                )
         return ActionResult(
             node.id,
             ActionStatus.EXECUTED,
@@ -407,68 +582,18 @@ class _Run:
             bindings=bindings,
         )
 
-    def _group(self, node: GroupNode) -> ActionResult:
-        results: list[ActionResult] = []
-        stopped = False
-        for child in node.children:
-            if stopped:
-                self._skip(child, node)
-                continue
-            result = self.evaluate(child)
-            results.append(result)
-            if node.mode is GroupMode.FIRST_VALID and result.validity is Validity.VALID:
-                stopped = True
+    def _group_result(self, node: GroupNode, results: list[ActionResult]) -> ActionResult:
         validities = [result.validity for result in results]
         validity = (
             _combine_all(validities) if node.mode is GroupMode.ALL else _combine_any(validities)
         )
+        ordered = sorted(results, key=lambda result: self._record_order[result.node_id])
         return ActionResult(
             node.id,
             ActionStatus.EXECUTED,
             validity,
-            report=_merge_reports(result.report for result in results),
+            report=_merge_reports(result.report for result in ordered),
         )
-
-    def _skip(self, child_id: str, group: GroupNode) -> None:
-        self._actions.setdefault(
-            child_id,
-            ActionResult(
-                child_id,
-                ActionStatus.SKIPPED,
-                Validity.NOT_EVALUATED,
-                reason=f"short-circuited after a valid child in first_valid group {group.id!r}",
-            ),
-        )
-
-    def _fallback(self, node: CapabilityFallbackNode) -> ActionResult:
-        attempts: list[FallbackAttempt] = []
-        last: CapabilityUnavailable | None = None
-        for alternative in node.alternatives:
-            try:
-                result = self.evaluate(alternative)
-            except CapabilityUnavailable as error:
-                if not _matches(error, node):
-                    raise
-                attempts.append(FallbackAttempt(alternative, error.codes))
-                last = error
-                continue
-            attempts.append(FallbackAttempt(alternative, ()))
-            return ActionResult(
-                node.id,
-                ActionStatus.EXECUTED,
-                result.validity,
-                report=result.report,
-                native_reports=result.native_reports,
-                views=result.views,
-                attempts=attempts,
-            )
-        assert last is not None
-        raise PipelineExecutionError(
-            node.id,
-            self.partial(node.id, last, attempts),
-            last,
-            last.remediation,
-        ) from last
 
 
 def execute_plan(
@@ -481,13 +606,16 @@ def execute_plan(
     """Run a checked plan once over an immutable pipeline document.
 
     Nodes execute sequentially, dependencies first, with each successful node
-    result computed once and reused. Groups evaluate their owned children in
-    authored order and combine validity by mode. A child skipped by a
-    ``first_valid`` group is never executed later in the same run: plan
-    definition gives every group child one owner and forbids references into a
-    group from outside. Capability fallback catches only a
-    :class:`~pyxsd.pipeline.errors.CapabilityUnavailable` whose codes and
-    capabilities both intersect the node's declarations.
+    result computed once and reused. Evaluation uses an explicit worklist, so
+    a plan's depth is not limited by the interpreter recursion limit. Groups
+    evaluate their owned children in authored order and combine validity by
+    mode; their common reports merge direct children in execution order. A
+    child skipped by a ``first_valid`` group is never executed later in the
+    same run: plan definition gives every group child one owner and forbids
+    references into a group from outside. Capability fallback catches only a
+    :class:`~pyxsd.pipeline.errors.CapabilityUnavailable` raised by an adapter
+    invocation whose codes and capabilities both intersect the node's
+    declarations.
 
     An adapter exception is an operational failure: the raised
     :class:`~pyxsd.pipeline.errors.PipelineExecutionError` carries the action
@@ -517,15 +645,20 @@ def execute_plan(
     run = _Run(plan, document, resource_policy)
     try:
         run.run()
-    except Exception as exc:
-        failure = run.failure
-        if failure is not None and failure[1] is exc:
-            action_id, cause = failure
-            raise PipelineExecutionError(
-                action_id,
-                run.partial(action_id, cause),
-                cause,
-                _failure_remediation(cause),
-            ) from cause
-        raise
+    except _AdapterFailure as failure:
+        cause = failure.cause
+        raise PipelineExecutionError(
+            failure.node_id,
+            run.result(),
+            cause,
+            _failure_remediation(cause),
+        ) from cause
+    except _NodeFailure as failure:
+        cause = failure.cause
+        raise PipelineExecutionError(
+            failure.node_id,
+            run.result(),
+            cause,
+            _failure_remediation(cause),
+        ) from cause
     return run.result()

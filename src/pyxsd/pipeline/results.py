@@ -27,7 +27,8 @@ class ActionStatus(StrEnum):
     """How an action ended during one plan run.
 
     ``EXECUTED`` actions ran their adapter, including an action with zero
-    occurrences. ``FAILED`` actions raised an operational failure. ``BLOCKED``
+    occurrences; group and fallback nodes are ``EXECUTED`` without an adapter
+    call. ``FAILED`` actions raised an operational failure. ``BLOCKED``
     actions were prevented by a gate, and ``SKIPPED`` actions were short-
     circuited by a ``first_valid`` group without ever running in this run.
     """
@@ -54,12 +55,12 @@ def _strings(value: object, field: str) -> tuple[str, ...]:
     return tuple(_name(entry, field) for entry in _items(value, field))
 
 
-def _validated_views(value: object, field: str) -> tuple[ValidatedXdmView, ...]:
+def _view_slots(value: object, field: str) -> tuple[ValidatedXdmView | None, ...]:
     entries = _items(value, field)
     for entry in entries:
-        if type(entry) is not ValidatedXdmView:
-            raise TypeError(f"{field} must contain ValidatedXdmView values")
-    return cast(tuple[ValidatedXdmView, ...], entries)
+        if entry is not None and type(entry) is not ValidatedXdmView:
+            raise TypeError(f"{field} must contain ValidatedXdmView or None values")
+    return cast(tuple[ValidatedXdmView | None, ...], entries)
 
 
 def _binding_views(value: object, field: str) -> tuple[BindingView, ...]:
@@ -151,12 +152,14 @@ class ActionResult:
     """One node's recorded outcome for one plan run.
 
     ``report`` is the common projected report. ``native_reports`` and
-    ``views`` keep every fan-out outcome in order. ``binding`` is set only
+    ``views`` keep one slot per fan-out outcome in order, with ``None`` for an
+    outcome that produced no native report or view. ``binding`` is set only
     when exactly one binding was produced, while ``bindings`` keeps all of
     them. ``occurrences`` carries a select or import occurrence set.
-    ``attempts`` records capability-fallback alternatives that raised a
-    matching error. ``reason`` explains a skipped, blocked, or failed action,
-    and ``cause`` retains the exception of a failed action.
+    ``attempts`` records every invoked capability-fallback alternative,
+    including the selected alternative with an empty ``codes`` tuple.
+    ``reason`` explains a skipped, blocked, or failed action, and ``cause``
+    retains the exception of a failed action.
     """
 
     node_id: str
@@ -164,7 +167,7 @@ class ActionResult:
     validity: Validity
     report: ValidationReport
     native_reports: tuple[object, ...]
-    views: tuple[ValidatedXdmView, ...]
+    views: tuple[ValidatedXdmView | None, ...]
     binding: BindingView | None
     bindings: tuple[BindingView, ...]
     occurrences: OccurrenceSet | None
@@ -180,7 +183,7 @@ class ActionResult:
         *,
         report: ValidationReport = _EMPTY_REPORT,
         native_reports: Iterable[object] = (),
-        views: Iterable[ValidatedXdmView] = (),
+        views: Iterable[ValidatedXdmView | None] = (),
         binding: BindingView | None = None,
         bindings: Iterable[BindingView] = (),
         occurrences: OccurrenceSet | None = None,
@@ -203,13 +206,25 @@ class ActionResult:
             reason = _name(reason, "reason")
         if cause is not None and not isinstance(cause, BaseException):
             raise TypeError("cause must be a BaseException or None")
+        copied_bindings = _binding_views(bindings, "bindings")
+        expected_binding = copied_bindings[0] if len(copied_bindings) == 1 else None
+        if binding is not expected_binding:
+            raise ValueError("binding must be bindings[0] when exactly one binding was produced")
+        if status is ActionStatus.EXECUTED:
+            if reason is not None or cause is not None:
+                raise ValueError("EXECUTED actions cannot have a reason or cause")
+        elif status is ActionStatus.FAILED:
+            if reason is None or cause is None:
+                raise ValueError("FAILED actions require a reason and cause")
+        elif reason is None or cause is not None:
+            raise ValueError(f"{status.name} actions require a reason and cannot have a cause")
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "validity", validity)
         object.__setattr__(self, "report", report)
         object.__setattr__(self, "native_reports", _items(native_reports, "native_reports"))
-        object.__setattr__(self, "views", _validated_views(views, "views"))
+        object.__setattr__(self, "views", _view_slots(views, "views"))
         object.__setattr__(self, "binding", binding)
-        object.__setattr__(self, "bindings", _binding_views(bindings, "bindings"))
+        object.__setattr__(self, "bindings", copied_bindings)
         object.__setattr__(self, "occurrences", occurrences)
         object.__setattr__(self, "attempts", _attempts(attempts, "attempts"))
         object.__setattr__(self, "reason", reason)
@@ -239,7 +254,7 @@ class PipelineResult:
     execution_order: tuple[str, ...]
     report: ValidationReport
     native_reports: Mapping[str, tuple[object, ...]]
-    views: Mapping[str, tuple[ValidatedXdmView, ...]]
+    views: Mapping[str, tuple[ValidatedXdmView | None, ...]]
     bindings: Mapping[str, BindingView]
     outputs: Mapping[str, object]
     provenance: RunProvenance
@@ -253,7 +268,7 @@ class PipelineResult:
         execution_order: Iterable[str],
         report: ValidationReport,
         native_reports: Mapping[str, Iterable[object]],
-        views: Mapping[str, Iterable[ValidatedXdmView]],
+        views: Mapping[str, Iterable[ValidatedXdmView | None]],
         bindings: Mapping[str, BindingView],
         outputs: Mapping[str, object],
         provenance: RunProvenance,
@@ -278,9 +293,9 @@ class PipelineResult:
                 reports, "native_reports value"
             )
 
-        copied_views: dict[str, tuple[ValidatedXdmView, ...]] = {}
+        copied_views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
         for key, entries in _mapping(views, "views").items():
-            copied_views[_name(key, "views key")] = _validated_views(entries, "views value")
+            copied_views[_name(key, "views key")] = _view_slots(entries, "views value")
 
         copied_bindings: dict[str, BindingView] = {}
         for key, binding in _mapping(bindings, "bindings").items():

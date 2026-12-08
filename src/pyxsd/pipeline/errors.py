@@ -36,6 +36,14 @@ def _optional_text(value: str | None, name: str) -> str | None:
     return None if value is None else _required_text(value, name)
 
 
+def _exception_text(exc: BaseException) -> str:
+    """Format an exception without letting a failing ``__str__`` escape."""
+    try:
+        return str(exc)
+    except Exception:
+        return type(exc).__name__
+
+
 def _text_tuple(values: Iterable[str], name: str) -> tuple[str, ...]:
     if isinstance(values, (str, bytes, bytearray, Mapping)):
         raise TypeError(f"{name} must be an iterable of non-empty strings")
@@ -161,7 +169,7 @@ class PipelineExecutionError(PyXSDError):
             raise TypeError("cause must be a BaseException")
         if remediation is not None and type(remediation) is not Remediation:
             raise TypeError("remediation must be a Remediation or None")
-        super().__init__(f"action {action_id!r} failed: {cause}")
+        super().__init__(f"action {action_id!r} failed: {_exception_text(cause)}")
         self.action_id = action_id
         self.partial_result = partial_result
         self.cause = cause
