@@ -306,17 +306,39 @@ def test_materialized_file_limit_is_checked_before_extraction(store, monkeypatch
     limited = VerifiedResourceStore(store.cache, ResourceLimits(max_materialized_files=1))
     content = zip_bytes([(FIRST, MAIN), (SECOND, INCLUDED)])
     archive = limited.put(zip_record(content), ResourceData(URL, content)).archive
+    original = Path.open
 
-    def write(*args, **kwargs):
-        pytest.fail("write before checking the number of files")
+    def trap(path, mode="r", *args, **kwargs):
+        if any(flag in mode for flag in "wax+"):
+            pytest.fail("write before checking the number of files")
+        return original(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_bytes", write)
+    monkeypatch.setattr(Path, "open", trap)
     with (
         pytest.raises(ResourceVerificationError, match="max_materialized_files") as exc,
         archive.materialize(),
     ):
         pytest.fail("materialized above the limit")
     assert exc.value.remediation.configuration_keys == ("max_materialized_files",)
+
+
+def test_extraction_opens_every_entry_for_exclusive_write(store, monkeypatch):
+    content = zip_bytes([(FIRST, MAIN), (SECOND, INCLUDED)])
+    archive = store.put(zip_record(content), ResourceData(URL, content)).archive
+    original = Path.open
+    opened = []
+
+    def record(path, mode="r", *args, **kwargs):
+        if "x" in mode:
+            opened.append((path.name, mode))
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", record)
+    with archive.materialize() as root:
+        assert (root / FIRST).read_bytes() == MAIN
+        assert (root / SECOND).read_bytes() == INCLUDED
+    assert [name for name, _ in opened] == [SECOND.rsplit("/", 1)[-1], FIRST.rsplit("/", 1)[-1]]
+    assert all(mode == "xb" for _, mode in opened)
 
 
 @pytest.mark.parametrize("field", ["member_bytes", "total_bytes"])
