@@ -58,8 +58,6 @@ path = "src/pyxsd/__init__.py"
 dev = [
     "pytest>=8.4",
     "pytest-cov>=7",
-    # The public-docstring RST contract publishes docstrings directly.
-    "docutils>=0.20",
     "hypothesis>=6.140",
     "mypy>=1.18",
     "ruff==0.16.6",
