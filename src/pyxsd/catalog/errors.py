@@ -73,7 +73,20 @@ class CatalogCompatibilityError(CatalogError):
 
 
 class CatalogLockError(CatalogError):
-    """A catalog lock is invalid or cannot be honored."""
+    """A catalog lock is invalid or cannot be honored.
+
+    ``pointer`` is an RFC 6901 JSON Pointer into the lock document, or
+    ``None`` if no location is available. The empty string denotes the whole
+    document.
+
+    :raises TypeError: ``pointer`` is neither a string nor ``None``.
+    """
+
+    def __init__(self, message: str, *, pointer: str | None = None) -> None:
+        if pointer is not None and not isinstance(pointer, str):
+            raise TypeError("pointer must be a string or None")
+        super().__init__(message)
+        self.pointer = pointer
 
 
 class UnsupportedCatalogEntry(CatalogError):

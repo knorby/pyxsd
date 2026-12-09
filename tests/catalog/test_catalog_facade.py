@@ -9,6 +9,7 @@ from pyxsd.catalog import (
     errors,
     fetch,
     ids,
+    lock,
     manifest,
     overlays,
     policy,
@@ -39,6 +40,7 @@ EXPORTS = {
         "UnsupportedCatalogEntry",
     ),
     ids: ("CatalogId", "CatalogKind", "CatalogRef"),
+    lock: ("CatalogLock", "LockChange", "LockedResolution", "LockUpdate"),
     manifest: ("Manifest", "ManifestReader"),
     overlays: ("AddAction", "ProfileOverlay", "RemoveAction", "ReplaceAction", "ResolvedProfile"),
     records: (

@@ -16,6 +16,7 @@ __all__ = [
     "CatalogIdentityError",
     "CatalogKind",
     "CatalogLayer",
+    "CatalogLock",
     "CatalogLockError",
     "CatalogRecord",
     "CatalogRef",
@@ -26,6 +27,9 @@ __all__ = [
     "FileCatalogSource",
     "FormatRecord",
     "LayeredSettings",
+    "LockChange",
+    "LockUpdate",
+    "LockedResolution",
     "Manifest",
     "ManifestOffer",
     "ManifestProvenance",
@@ -77,6 +81,7 @@ if TYPE_CHECKING:
     )
     from pyxsd.catalog.fetch import ResourceFetcher
     from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
+    from pyxsd.catalog.lock import CatalogLock, LockChange, LockedResolution, LockUpdate
     from pyxsd.catalog.manifest import Manifest, ManifestReader
     from pyxsd.catalog.overlays import (
         AddAction,
@@ -161,6 +166,10 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import ids
 
         return getattr(ids, name)
+    if name in ("CatalogLock", "LockChange", "LockedResolution", "LockUpdate"):
+        from pyxsd.catalog import lock
+
+        return getattr(lock, name)
     if name in (
         "CatalogCompatibilityError",
         "CatalogConflict",

@@ -1,0 +1,55 @@
+{
+  "aliases": {
+    "catalog:demo/schema/legacy": "catalog:demo/schema/direct@1"
+  },
+  "lock_version": 1,
+  "manifests": {
+    "lock.toml": {
+      "distribution": null,
+      "distribution_version": null,
+      "entry_point": null,
+      "manifest_path": null,
+      "manifest_revision": "1",
+      "sha256": "6f010b8259b85777e253a590b0590afe06c2222d63f4984db2f9a6d507e424ce",
+      "source_id": "lock.toml"
+    }
+  },
+  "overlay": {
+    "base_profile_id": "catalog:demo/profile/locked@1",
+    "overlay_id": "locked-extra",
+    "sha256": "66674e1af4488df2274d8f3bb5b352a6de8498f030ab2cf5e7808c7240fe0788"
+  },
+  "plane": "pyxsd.catalog",
+  "profile": {
+    "id": "catalog:demo/profile/locked@1",
+    "manifest": "lock.toml"
+  },
+  "resources": {
+    "catalog:demo/resource/archive@1": {
+      "archive_entry": "member.xsd",
+      "member_sha256": "52ac52061e89189805c546520927044d967e6b238e5d90bed5e409b7a1b0ba10",
+      "origins": [
+        [
+          "https://a.example/types.xsd",
+          "https://a.example/types.xsd"
+        ]
+      ],
+      "path": null,
+      "sha256": "64878d3be9b9b9342b5a293195e159c1957f3ec1124a0b63fc07757c4407dbaf",
+      "url": "https://a.example/types.xsd"
+    },
+    "catalog:demo/resource/direct@1": {
+      "archive_entry": null,
+      "member_sha256": null,
+      "origins": [
+        [
+          "https://a.example/root.xsd",
+          "https://a.example/root.xsd"
+        ]
+      ],
+      "path": null,
+      "sha256": "f8222ab439b02d31da1a9992da9bc5f82bee7b163678abb82c9836032666f494",
+      "url": "https://a.example/root.xsd"
+    }
+  }
+}
