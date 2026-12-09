@@ -150,6 +150,30 @@ def test_relative_uri_result_resolves_against_xml_base():
     )
 
 
+def test_non_hierarchical_document_uri_rejects_a_relative_replacement():
+    with pytest.raises(CatalogDefinitionError) as caught:
+        XmlCatalog.parse(document('<uri name="x" uri="mapped.xml"/>'), uri="urn:example:catalog")
+    message = str(caught.value)
+    assert "urn:example:catalog" in message
+    assert "'mapped.xml'" in message
+
+
+def test_non_hierarchical_document_uri_rejects_a_relative_xml_base():
+    with pytest.raises(CatalogDefinitionError) as caught:
+        XmlCatalog.parse(document("", base="base/"), uri="urn:example:catalog")
+    message = str(caught.value)
+    assert "urn:example:catalog" in message
+    assert "'base/'" in message
+
+
+def test_non_hierarchical_document_uri_accepts_an_absolute_replacement():
+    catalog = XmlCatalog.parse(
+        document('<uri name="x" uri="https://example.invalid/mapped.xml"/>'),
+        uri="urn:example:catalog",
+    )
+    assert XmlCatalogResolver(catalog).resolve_uri("x") == "https://example.invalid/mapped.xml"
+
+
 def test_host_case_difference_does_not_match():
     root = XmlCatalog.parse(
         document('<uri name="https://EXAMPLE.invalid/schema/exact.xsd" uri="mapped.xsd"/>'),
@@ -288,6 +312,42 @@ def test_missing_next_catalog_document_fails_before_a_later_sibling():
         XmlCatalogResolver(A, documents=documents).resolve_uri(A)
 
 
+def test_next_catalog_loader_failure_names_the_catalog():
+    documents = {A: document(f'<nextCatalog catalog="{B}"/>')}
+
+    def loader(uri):
+        if uri == B:
+            raise OSError("unreadable")
+        return documents[uri]
+
+    with pytest.raises(CatalogDefinitionError) as caught:
+        XmlCatalogResolver(A, loader=loader).resolve_uri(MISSING)
+    assert B in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
+def test_ununderstandable_next_catalog_document_is_reported():
+    documents = {
+        A: document(f'<nextCatalog catalog="{B}"/>'),
+        B: f'<notcatalog xmlns="{NS}"/>'.encode(),
+    }
+    with pytest.raises(CatalogDefinitionError) as caught:
+        XmlCatalogResolver(A, documents=documents).resolve_uri(MISSING)
+    assert B in str(caught.value)
+    assert isinstance(caught.value.__cause__, CatalogDefinitionError)
+
+
+def test_malformed_next_catalog_document_is_reported():
+    documents = {
+        A: document(f'<nextCatalog catalog="{B}"/>'),
+        B: b"<catalog",
+    }
+    with pytest.raises(CatalogDefinitionError) as caught:
+        XmlCatalogResolver(A, documents=documents).resolve_uri(MISSING)
+    assert B in str(caught.value)
+    assert isinstance(caught.value.__cause__, ET.ParseError)
+
+
 def test_loader_supplies_next_catalog_documents():
     documents = {
         A: document(f'<nextCatalog catalog="{B}"/>'),
@@ -313,6 +373,14 @@ def test_malformed_xml_base_is_rejected():
 def test_malformed_lookup_uri_returns_none():
     assert resolver().resolve_uri("http://[bad") is None
     assert resolver().resolve_system("http://[bad") is None
+
+
+def test_lookup_userinfo_matches_a_catalog_name():
+    name = "https://user:secret@example.invalid/x.xsd"
+    catalog = XmlCatalog.parse(
+        document(f'<uri name="{name}" uri="https://example.invalid/mapped.xml"/>'), uri=A
+    )
+    assert XmlCatalogResolver(catalog).resolve_uri(name) == "https://example.invalid/mapped.xml"
 
 
 def test_missing_required_attribute_is_rejected():

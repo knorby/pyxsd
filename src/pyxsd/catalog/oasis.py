@@ -66,18 +66,23 @@ def _escape(value: str) -> str:
     return "".join(escaped)
 
 
-def _escaped_reference(value: str) -> str:
+def _escaped_reference(value: str, *, reject_userinfo: bool = True) -> str:
     """Return the escaped form of a URI reference after checking it.
 
-    :raises ValueError: *value* is not a parseable URI reference, or it
-        carries user information.
+    A catalog URI-reference attribute must not carry user information; that is
+    a local policy applied to the document at parse time. A lookup passed to
+    the resolver is compared exactly as written, so it is parsed without that
+    check.
+
+    :raises ValueError: *value* is not a parseable URI reference, or
+        *reject_userinfo* is set and it carries user information.
     """
     escaped = _escape(value)
     try:
         parts = urlsplit(escaped)
     except ValueError as exc:
         raise ValueError(value) from exc
-    if parts.username is not None or parts.password is not None:
+    if reject_userinfo and (parts.username is not None or parts.password is not None):
         raise ValueError(value)
     return escaped
 
@@ -157,8 +162,11 @@ class XmlCatalog:
         :raises TypeError: *data* is not a byte buffer, *uri* is not a
             non-empty string, or *limits* is not an
             :class:`~pyxsd.xml_policy.XmlLimits`.
-        :raises CatalogDefinitionError: *uri* is relative, or the document is
-            not a supported catalog.
+        :raises CatalogDefinitionError: *uri* is relative, the document is not
+            a supported catalog, or a relative reference does not resolve to an
+            absolute URI. A non-hierarchical document URI such as a ``urn:``
+            name cannot resolve a relative reference; an absolute replacement
+            stays legal for such a document.
         :raises xml.etree.ElementTree.ParseError: The document is not
             well-formed XML.
         :raises ResourcePolicyError: The strict parser policy or a parse
@@ -189,7 +197,7 @@ class XmlCatalog:
         if root.tag != f"{_PREFIX}catalog":
             raise CatalogDefinitionError(f"catalog document root must be {_PREFIX}catalog")
         entries: list[_Entry] = []
-        _collect(root, uri, entries)
+        _collect(root, uri, uri, entries)
         return _new_catalog(uri, tuple(entries))
 
 
@@ -225,8 +233,16 @@ def _checked_reference(element: ET.Element, local: str, attribute: str, value: s
         ) from None
 
 
-def _element_base(parent_base: str, element: ET.Element) -> str:
-    """The base URI in effect for *element* and its children."""
+def _element_base(parent_base: str, element: ET.Element, uri: str) -> str:
+    """The base URI in effect for *element* and its children.
+
+    A document identified by a non-hierarchical URI (``urn:``, ``mailto:``,
+    ``tag:``) cannot resolve a relative ``xml:base``; that raises instead of
+    silently keeping a relative base.
+
+    :raises CatalogDefinitionError: ``xml:base`` is not a valid URI reference,
+        or it does not resolve to an absolute URI against *parent_base*.
+    """
     value = element.get(_XML_BASE)
     if value is None:
         return parent_base
@@ -237,44 +253,58 @@ def _element_base(parent_base: str, element: ET.Element) -> str:
             f"catalog xml:base is not a valid URI reference: {value!r}"
         ) from None
     result = urljoin(parent_base, value)
-    assert _absolute(result)
+    if not _absolute(result):
+        raise CatalogDefinitionError(
+            f"catalog {uri} requires an absolute base URI but xml:base {value!r} "
+            f"resolves to {result!r}"
+        )
     return result
 
 
-def _entry(element: ET.Element, local: str, parent_base: str) -> _Entry:
-    """Build one supported entry whose replacements are already absolute."""
-    base = _element_base(parent_base, element)
+def _entry(element: ET.Element, local: str, uri: str, parent_base: str) -> _Entry:
+    """Build one supported entry whose replacements are already absolute.
+
+    :raises CatalogDefinitionError: A relative reference does not resolve to an
+        absolute URI against the base URI in effect.
+    """
+    base = _element_base(parent_base, element, uri)
     if local == "nextCatalog":
-        target = _required(element, local, "catalog")
-        _checked_reference(element, local, "catalog", target)
-        return _Entry(local, "", urljoin(base, target))
-    match_attribute, replacement_attribute = _MATCH_ATTRIBUTES[local]
-    match = _required(element, local, match_attribute)
-    replacement = _required(element, local, replacement_attribute)
-    _checked_reference(element, local, replacement_attribute, replacement)
-    return _Entry(local, _escape(match), urljoin(base, replacement))
+        match = ""
+        attribute = "catalog"
+    else:
+        match_attribute, attribute = _MATCH_ATTRIBUTES[local]
+        match = _required(element, local, match_attribute)
+    target = _required(element, local, attribute)
+    _checked_reference(element, local, attribute, target)
+    resolved = urljoin(base, target)
+    if not _absolute(resolved):
+        raise CatalogDefinitionError(
+            f"catalog {uri} requires an absolute {attribute} but {target!r} "
+            f"resolves to {resolved!r}"
+        )
+    return _Entry(local, _escape(match), resolved)
 
 
-def _collect(element: ET.Element, parent_base: str, entries: list[_Entry]) -> None:
+def _collect(element: ET.Element, uri: str, parent_base: str, entries: list[_Entry]) -> None:
     """Append the entries of *element*'s subtree in document order.
 
     :raises CatalogDefinitionError: An entry is malformed or an element in the
         catalog namespace is not recognized.
     """
-    base = _element_base(parent_base, element)
+    base = _element_base(parent_base, element, uri)
     for child in element:
         local = _local_name(child)
         if local is None:
             continue
         if local == "group":
-            _collect(child, base, entries)
+            _collect(child, uri, base, entries)
         elif local in _INERT:
             attribute = _INERT[local]
             value = child.get(attribute)
             if value is not None and value != "":
                 _checked_reference(child, local, attribute, value)
         elif local in _MATCH_ATTRIBUTES or local == "nextCatalog":
-            entries.append(_entry(child, local, base))
+            entries.append(_entry(child, local, uri, base))
         else:
             raise CatalogDefinitionError(f"catalog element {local} is not recognized")
 
@@ -388,14 +418,19 @@ class XmlCatalogResolver:
     lexical escaping of OASIS section 6.3 only; they are then compared by code
     point, so the case of a host and an explicit default port are significant.
     Only replacement values are made absolute, against the base URI in effect.
+    A relative reference that cannot be made absolute — for example against a
+    ``urn:`` document URI — raises
+    :class:`~pyxsd.catalog.CatalogDefinitionError` naming the document and the
+    value; an absolute replacement stays legal for such a document.
 
     This resolver reads only the documents the caller supplies and never
     fetches, opens a socket or touches a file. Documents are parsed per call,
     so one resolver is read-only and safe to share. A ``nextCatalog`` document
-    that is missing or unreadable raises
+    that is missing, unreadable or not an understandable catalog raises
     :class:`~pyxsd.catalog.CatalogDefinitionError` instead of being ignored,
-    which deliberately deviates from OASIS section 8 so that a broken catalog
-    chain cannot silently fall back to the original reference.
+    with the retrieval or parse error as its ``__cause__``. That deliberately
+    deviates from OASIS section 8 so that a broken catalog chain cannot
+    silently fall back to the original reference.
 
     This class implements the subset above; it makes no claim to resolve every
     entry type of the standard.
@@ -523,7 +558,7 @@ class XmlCatalogResolver:
 
     def _locate(self, reference: str, family: _Family) -> CatalogResolution | None:
         try:
-            lookup = _escaped_reference(reference)
+            lookup = _escaped_reference(reference, reject_userinfo=False)
         except ValueError:
             return None
         catalog = self._root
@@ -589,6 +624,10 @@ class XmlCatalogResolver:
             except (KeyError, OSError) as exc:
                 raise CatalogDefinitionError(
                     f"nextCatalog {target} is not available from the configured documents"
+                ) from exc
+            except (CatalogDefinitionError, ET.ParseError) as exc:
+                raise CatalogDefinitionError(
+                    f"nextCatalog {target} is not an understandable catalog: {exc}"
                 ) from exc
             resolution = self._walk(
                 target,
