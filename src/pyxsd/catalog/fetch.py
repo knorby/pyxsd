@@ -76,11 +76,10 @@ def _resolve_record(
         )
     candidate = policy._candidate(url)
     if not refresh:
+        authorizer = remote._chain_authorizer(url, base=base, purpose=purpose)
 
         def authorize(_record: ResourceRecord, origins: tuple[ResourceOrigin, ...]) -> None:
-            remote._authorize_chains(
-                url, base=base, purpose=purpose, chains=tuple(origin.chain for origin in origins)
-            )
+            authorizer(tuple(origin.chain for origin in origins))
 
         view = store.cached(record, provenance=provenance, authorize=authorize)
         if view is not None:

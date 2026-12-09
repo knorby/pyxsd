@@ -16,9 +16,11 @@ separates expected absence from a broken adapter. When a provider is
 unavailable, the probe carries display-only remediation the caller can show
 without guessing at installation steps.
 
-Observed names and versions are diagnostics. A probe never installs a
-distribution, never runs a package manager or operating-system command, and
-never executes a document transform.
+Observed names and versions are diagnostics. The registry never installs a
+distribution, never runs a package manager, and never executes manifest text or
+a document transform. An adapter may run a bounded probe or version command to
+observe a provider; when it does, it enforces the configured probe budget on
+that process.
 
 ## Declare a provider record
 
@@ -89,10 +91,9 @@ unsupported declared capability returns an unavailable `ProviderProbe` with
 that is not callable, a probe that breaks its contract, or an unexpected
 exception raises `ProviderProbeError` instead.
 
-A probe never installs a distribution, never invokes `pip`, `uv`, or an
-operating-system package manager, and does not execute a document transform.
-Capability detection is separate from execution: the catalog layer reports
-capabilities only.
+A probe never installs a distribution, never runs a package manager to install
+or remove one, and does not execute a document transform. Capability detection
+is separate from execution: the catalog layer reports capabilities only.
 
 ## Failure matrix
 

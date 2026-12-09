@@ -350,7 +350,11 @@ def test_same_content_under_distinct_urls_requires_origin_evidence(store):
     assert store.cached(first, authorize=authorize).digest == DIGEST
     assert store.cached(second, authorize=authorize).read_bytes() == CONTENT
     assert store.cached(unrecorded, authorize=authorize) is None
-    assert seen == [(first, (origin_none, origin_a, origin_z)), (second, (origin_other,))]
+    assert seen == [
+        (first, (origin_none, origin_a, origin_z)),
+        (second, (origin_other,)),
+        (second, (origin_other,)),
+    ]
     raw = metadata_path(store).read_text(encoding="utf-8")
     payload = {
         "entries": {},
@@ -791,6 +795,32 @@ def test_optional_directory_sync_errors_do_not_prevent_publication(store, monkey
     monkeypatch.setattr(cache.os, "fsync", sync_directory)
     assert store.put(record(), DATA).read_bytes() == CONTENT
     assert store.cached(record(), authorize=allow).read_bytes() == CONTENT
+
+
+def test_cached_direct_view_reauthorizes_before_each_read_and_materialize(store):
+    store.put(record(), DATA)
+    state = {"allow": True}
+    calls = []
+    error = ResourcePolicyError("revoked")
+
+    def authorize(record, origins):
+        calls.append((record, origins))
+        if not state["allow"]:
+            raise error
+
+    view = store.cached(record(), authorize=authorize)
+    assert view is not None
+    assert view.read_bytes() == CONTENT
+    assert view.read_bytes() == CONTENT
+    assert len(calls) == 3
+    state["allow"] = False
+    with pytest.raises(ResourcePolicyError) as caught:
+        view.read_bytes()
+    assert caught.value is error
+    with pytest.raises(ResourcePolicyError) as caught, view.materialize():
+        pytest.fail("materialized revoked bytes")
+    assert caught.value is error
+    assert len(calls) == 5
 
 
 def test_abandoned_lock_is_removed_and_live_lock_times_out(store, monkeypatch):

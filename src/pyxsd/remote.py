@@ -494,6 +494,22 @@ class _Closure:
         self.depths = {}
         self.root_origin = None
 
+    def with_root_origin(self, root_origin: _Origin | None) -> _Closure:
+        """Return a read-only view of this closure at an earlier root origin.
+
+        Rechecking an issued chain must judge it against the trust state that
+        was in effect when it was admitted, not the root origin admission later
+        installed. The returned view shares the live budgets and depths, which
+        a non-admitting recheck only reads.
+        """
+        clone = _Closure(root_pending=self.root_pending)
+        clone.resources = self.resources
+        clone.closure_bytes = self.closure_bytes
+        clone.redirects = self.redirects
+        clone.depths = self.depths
+        clone.root_origin = root_origin
+        return clone
+
     def claim_root(self) -> bool:
         """Consume the one root read this closure allows, if any."""
         if not self.root_pending:
@@ -521,6 +537,14 @@ class _AuthorizationCall:
     defer_admission: bool
     reference: _AuthorizedReference | None = None
     prior_origin: _Origin | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Replay:
+    """The admission position a cached-view recheck must reproduce."""
+
+    closure: _Closure
+    is_root: bool
 
 
 @dataclass(slots=True)
@@ -618,6 +642,9 @@ class RemoteResourcePolicy:
         self._budget: ContextVar[_RetrievalBudget | None] = ContextVar(
             f"pyxsd_remote_budget_{id(self)}", default=None
         )
+        self._replay_authorization: ContextVar[_Replay | None] = ContextVar(
+            f"pyxsd_remote_replay_{id(self)}", default=None
+        )
         self._standalone = _Closure(root_pending=True)
         # Private capability marker: ``pyxsd.schema`` discovers the
         # per-compilation scope by this name, so a third-party policy can use
@@ -692,6 +719,9 @@ class RemoteResourcePolicy:
         return reference.target
 
     def _start_read(self, base: str | None, purpose: ResourcePurpose) -> tuple[_Closure, bool]:
+        replay = self._replay_authorization.get()
+        if replay is not None:
+            return replay.closure, replay.is_root
         active = self._closure_state.get()
         closure = self._standalone if active is None else active
         if active is None:
@@ -836,17 +866,62 @@ class RemoteResourcePolicy:
         base: str | None,
         purpose: ResourcePurpose,
         chains: tuple[tuple[str, ...], ...],
-    ) -> None:
-        target, closure, is_root, depth, _ = self._call_authorize(
+    ) -> tuple[_Closure, bool, _Origin | None]:
+        target, closure, is_root, depth, prior_origin = self._call_authorize(
             source, base, purpose, defer_admission=True
         )
+        final = self._check_chains(target, closure, chains, depth)
+        self._record_resource(final, depth, closure)
+        self._finish_read(final, depth, closure, is_root)
+        return closure, is_root, prior_origin
+
+    def _reauthorize_chains(
+        self,
+        source: str,
+        *,
+        base: str | None,
+        purpose: ResourcePurpose,
+        chains: tuple[tuple[str, ...], ...],
+        admission: tuple[_Closure, bool, _Origin | None],
+    ) -> None:
+        """Re-run a cached view's authorization without admitting it again.
+
+        The policy's current state is consulted through the same ``authorize``
+        path as issuance, while *admission* reproduces the original closure
+        position and root origin. No resource, redirect, byte, or depth budget
+        is consumed, so repeated reads of one view stay within the budget it
+        already paid.
+        """
+        closure, is_root, root_origin = admission
+        token = self._replay_authorization.set(
+            _Replay(closure.with_root_origin(root_origin), is_root)
+        )
+        try:
+            target, checked, _, depth, _ = self._call_authorize(
+                source, base, purpose, defer_admission=True
+            )
+        finally:
+            self._replay_authorization.reset(token)
+        self._check_chains(target, checked, chains, depth)
+
+    def _check_chains(
+        self,
+        target: str,
+        closure: _Closure,
+        chains: tuple[tuple[str, ...], ...],
+        depth: int,
+    ) -> str:
         selected, *other_chains = chains
         final = self._authorize_chain(target, selected, closure, debit_redirects=False)
         for chain in other_chains:
             self._authorize_chain(target, chain, closure, debit_redirects=False)
         self._check_depth(depth)
-        self._record_resource(final, depth, closure)
-        self._finish_read(final, depth, closure, is_root)
+        return final
+
+    def _chain_authorizer(
+        self, source: str, *, base: str | None, purpose: ResourcePurpose
+    ) -> _ChainAuthorizer:
+        return _ChainAuthorizer(self, source, base=base, purpose=purpose)
 
     def _fetch_authorized(
         self,
@@ -1042,6 +1117,46 @@ class RemoteResourcePolicy:
                     f"the remote host '{host}' resolves to the non-public address "
                     f"'{address}'; set allow_private_addresses=True only for trusted hosts"
                 )
+
+
+class _ChainAuthorizer:
+    """Re-runnable authorization for one cached view's selected chains.
+
+    The first call admits the chains through the policy, as an ordinary cached
+    hit does. Later calls re-run the same decision against the policy's current
+    state without admitting again, so a view cannot outlive a revocation and a
+    second read cannot spend budget twice.
+    """
+
+    __slots__ = ("admission", "base", "policy", "purpose", "source")
+
+    def __init__(
+        self,
+        policy: RemoteResourcePolicy,
+        source: str,
+        *,
+        base: str | None,
+        purpose: ResourcePurpose,
+    ) -> None:
+        self.policy = policy
+        self.source = source
+        self.base = base
+        self.purpose = purpose
+        self.admission: tuple[_Closure, bool, _Origin | None] | None = None
+
+    def __call__(self, chains: tuple[tuple[str, ...], ...]) -> None:
+        if self.admission is None:
+            self.admission = self.policy._authorize_chains(
+                self.source, base=self.base, purpose=self.purpose, chains=chains
+            )
+        else:
+            self.policy._reauthorize_chains(
+                self.source,
+                base=self.base,
+                purpose=self.purpose,
+                chains=chains,
+                admission=self.admission,
+            )
 
 
 __all__ = [

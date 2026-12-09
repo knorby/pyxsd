@@ -24,7 +24,7 @@ from pyxsd.catalog import (
     VerifiedResourceStore,
     resources,
 )
-from pyxsd.resource_policy import ResourceData
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 
 URL = "https://example.invalid/schema.zip"
 FIRST = "schema/main.xsd"
@@ -417,3 +417,37 @@ def test_package_paths_use_traversables_from_a_zip_import(store, tmp_path, monke
     finally:
         sys.modules.pop(anchor, None)
     assert not list((store.cache.root / "members").iterdir())
+
+
+def test_cached_archive_member_reauthorizes_member_and_materialize(store):
+    content = zip_bytes([(FIRST, MAIN), (SECOND, INCLUDED)])
+    record = zip_record(content)
+    store.put(record, ResourceData(URL, content))
+    state = {"allow": True}
+    error = ResourcePolicyError("revoked")
+
+    def authorize(record, origins):
+        assert origins[0].chain[0] == record.url
+        if not state["allow"]:
+            raise error
+
+    view = store.cached(record, authorize=authorize)
+    assert view is not None
+    archive = view.archive
+    assert archive is not None
+    assert view.read_bytes() == MAIN
+    member = archive.read_member(SECOND)
+    assert member.read_bytes() == INCLUDED
+    state["allow"] = False
+    with pytest.raises(ResourcePolicyError) as caught:
+        archive.read_member(SECOND)
+    assert caught.value is error
+    with pytest.raises(ResourcePolicyError) as caught, member.materialize():
+        pytest.fail("materialized a revoked member")
+    assert caught.value is error
+    with pytest.raises(ResourcePolicyError) as caught:
+        view.read_bytes()
+    assert caught.value is error
+    with pytest.raises(ResourcePolicyError) as caught, archive.materialize():
+        pytest.fail("materialized a revoked archive")
+    assert caught.value is error

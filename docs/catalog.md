@@ -127,8 +127,10 @@ inside an ordered `ProfileOverlay` over one full base profile can.
 ## Fetch explicitly or reuse offline
 
 `CatalogResourcePolicy` serves a cache hit only after the recorded origins are
-authorized again, so possession of cache bytes never bypasses a currently denied
-URI. The default is `FetchMode.OFFLINE`. An offline miss raises
+authorized again, and every later byte or archive-member read of an issued view
+repeats that check against the current policy. Possession of cache bytes
+therefore never bypasses a currently denied URI. The default is
+`FetchMode.OFFLINE`. An offline miss raises
 `ResourceUnavailable`, whose remediation names `Catalog.fetch`. `ON_DEMAND`
 lets a miss consult the configured policy, but constructing a catalog or
 building a plan never enables network access by itself.
@@ -232,7 +234,9 @@ points:
 ```{eval-rst}
 .. py:type:: pyxsd.catalog.ActionValue
 
-   One immutable native TOML action value: a scalar, list, or table.
+   One immutable action value: a native TOML scalar, list, or table, or an
+   ordered tuple of :class:`~pyxsd.catalog.ActionSpec` values for a group
+   action's ``actions`` field.
 
 .. py:type:: pyxsd.catalog.NativeScalar
 

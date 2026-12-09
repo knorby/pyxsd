@@ -333,9 +333,10 @@ class VerifiedResourceStore:
     ) -> ResolvedResource | None:
         """Resolve a cached URL with matching origin evidence, or return ``None``.
 
-        ``authorize(record, origins)`` runs once before object bytes are read;
-        its exception propagates unchanged. Direct bytes remain lazy. No read
-        repairs a corrupt source object.
+        ``authorize(record, origins)`` runs before object bytes are read and
+        again before every later byte read of the returned view, evaluated
+        against the policy's current state; its exception propagates unchanged.
+        Direct bytes remain lazy. No read repairs a corrupt source object.
 
         :raises TypeError: An argument has the wrong type.
         :raises ValueError: The record declares no ``url``.
@@ -354,7 +355,7 @@ class VerifiedResourceStore:
         if not origins:
             return None
         authorize(record, origins)
-        return _resolve(self._cached_source(record, url, provenance, origins))
+        return _resolve(self._cached_source(record, url, provenance, origins, authorize=authorize))
 
     def put(
         self,
@@ -418,11 +419,20 @@ class VerifiedResourceStore:
         origins: tuple[ResourceOrigin, ...],
         *,
         retrieved_url: str | None = None,
+        authorize: Callable[[ResourceRecord, tuple[ResourceOrigin, ...]], None] | None = None,
     ) -> _Source:
         path = self.cache._object_path(record.sha256)
         reader = partial(_read_file, path, record, self.limits, "source_bytes")
         return _Source(
-            record, url, provenance, self.limits, reader, self.cache, origins, retrieved_url
+            record,
+            url,
+            provenance,
+            self.limits,
+            reader,
+            self.cache,
+            origins,
+            retrieved_url,
+            authorize,
         )
 
 
@@ -436,11 +446,24 @@ class _Source:
     cache: ResourceCache | None = None
     origins: tuple[ResourceOrigin, ...] = ()
     retrieved_url: str | None = None
+    authorize: Callable[[ResourceRecord, tuple[ResourceOrigin, ...]], None] | None = None
+
+    def _authorize(self) -> None:
+        if self.authorize is not None:
+            self.authorize(self.record, self.origins)
 
     def _read_verified(self) -> bytes:
+        self._authorize()
         content = self.read()
         _check_source(self.record, content, self.limits)
         return content
+
+    def _guarded(self, read: Callable[[], bytes]) -> Callable[[], bytes]:
+        def guarded() -> bytes:
+            self._authorize()
+            return read()
+
+        return guarded
 
 
 def _check_record(record: ResourceRecord, provenance: ManifestProvenance | None) -> None:
@@ -752,7 +775,7 @@ def _resolve_member(
     if expected is not None:
         _check_digest(digest, expected, f"ZIP entry {name!r} of resource {source.record.id}")
     if source.cache is None:
-        reader = partial(_read_local_member, source, name, digest)
+        reader: Callable[[], bytes] = partial(_read_local_member, source, name, digest)
     else:
         # Index evidence does not authenticate the binding from name to digest.
         # Capture it from the verified ZIP, then use the member file on reads.
@@ -764,7 +787,7 @@ def _resolve_member(
             else:
                 _read_cached_member(source, path, name, digest)
             metadata.entries[name] = digest
-        reader = partial(_read_cached_member, source, path, name, digest)
+        reader = source._guarded(partial(_read_cached_member, source, path, name, digest))
     return _new_resource(source, record_id, digest, reader, archive=view, entry=name)
 
 

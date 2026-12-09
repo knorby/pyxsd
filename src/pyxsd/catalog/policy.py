@@ -23,6 +23,7 @@ from pyxsd.resource_policy import (
     validate_purpose,
 )
 from pyxsd.resource_refs import classify_resource, resolve_reference
+from pyxsd.validation import ValidationReport
 
 __all__ = ["CatalogResourcePolicy"]
 
@@ -164,3 +165,12 @@ class CatalogResourcePolicy:
     def parse(self, data: ResourceData, context: NamespaceContext) -> Element:
         """Delegate XML parsing and namespace evidence to the underlying policy."""
         return self.policy.parse(data, context)
+
+    def new_report(self) -> ValidationReport:
+        """Return a validation report from the wrapped policy's optional factory.
+
+        A policy that defines ``new_report()`` contributes its configured
+        diagnostic retention budget; otherwise an unbounded report is returned.
+        """
+        factory = getattr(self.policy, "new_report", None)
+        return ValidationReport() if factory is None else factory()
