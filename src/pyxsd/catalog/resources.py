@@ -101,7 +101,9 @@ class ResolvedResource:
     the entire source. ``record_id`` is absent for a browsed member. ``source``
     is canonical for the source kind: the declared HTTPS URL for a URL record,
     the resolved absolute path for a file-backed record, and
-    ``package:<anchor>:<path>`` for a package-backed record. ``base_directory``
+    ``package:<anchor>:<directory>/<path>`` (or
+    ``package:<anchor>:<path>`` when the locator directory is empty) for a
+    package-backed record. ``base_directory``
     and ``package`` are set only when they anchor a relative local ``path``.
     ``final_url`` is the last URL of the selected retrieval chain, or ``None``
     for local and package sources. The local anchors and retrieval origins
@@ -254,7 +256,9 @@ class VerifiedResourceStore:
         A file-backed path is resolved once, when this method is called: its
         absolute path becomes ``source``, and an unanchored or escaping
         relative path raises here without opening the file. A package-backed
-        path stays lazy and is reported as ``package:<anchor>:<path>``.
+        path stays lazy and is reported as
+        ``package:<anchor>:<directory>/<path>``, or ``package:<anchor>:<path>``
+        when the locator directory is empty.
         Direct bytes remain lazy. A selected ZIP member is verified on
         resolution and read again on access. Local and package reads never
         write the cache. When *content* is supplied, verify those bytes
