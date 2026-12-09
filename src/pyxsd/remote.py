@@ -545,6 +545,10 @@ class _Replay:
 
     closure: _Closure
     is_root: bool
+    depth: int
+
+
+_Admission = tuple[_Closure, bool, _Origin | None, int]
 
 
 @dataclass(slots=True)
@@ -808,7 +812,10 @@ class RemoteResourcePolicy:
                 base_ref = classify_resource(base)
                 if base_ref.kind == "remote":
                     parent = _canonical_url(base_ref.value)
-                    depth = self._child_depth(parent, closure)
+                    replay = self._replay_authorization.get()
+                    depth = (
+                        replay.depth if replay is not None else self._child_depth(parent, closure)
+                    )
                     parent_origin = _origin(parent)
                     if not (
                         origin == parent_origin
@@ -855,7 +862,10 @@ class RemoteResourcePolicy:
         # implementation. Establish the closure position of the authorized URL.
         closure, is_root = self._start_read(base, purpose)
         depth = 0
-        if base is not None and classify_resource(base).kind == "remote":
+        replay = self._replay_authorization.get()
+        if replay is not None:
+            depth = replay.depth
+        elif base is not None and classify_resource(base).kind == "remote":
             depth = self._child_depth(_canonical_url(base), closure)
         return target, closure, is_root, depth, closure.root_origin
 
@@ -866,14 +876,14 @@ class RemoteResourcePolicy:
         base: str | None,
         purpose: ResourcePurpose,
         chains: tuple[tuple[str, ...], ...],
-    ) -> tuple[_Closure, bool, _Origin | None]:
+    ) -> _Admission:
         target, closure, is_root, depth, prior_origin = self._call_authorize(
             source, base, purpose, defer_admission=True
         )
         final = self._check_chains(target, closure, chains, depth)
         self._record_resource(final, depth, closure)
         self._finish_read(final, depth, closure, is_root)
-        return closure, is_root, prior_origin
+        return closure, is_root, prior_origin, depth
 
     def _reauthorize_chains(
         self,
@@ -882,19 +892,19 @@ class RemoteResourcePolicy:
         base: str | None,
         purpose: ResourcePurpose,
         chains: tuple[tuple[str, ...], ...],
-        admission: tuple[_Closure, bool, _Origin | None],
+        admission: _Admission,
     ) -> None:
         """Re-run a cached view's authorization without admitting it again.
 
         The policy's current state is consulted through the same ``authorize``
         path as issuance, while *admission* reproduces the original closure
-        position and root origin. No resource, redirect, byte, or depth budget
-        is consumed, so repeated reads of one view stay within the budget it
-        already paid.
+        position, root origin, and depth. No resource, redirect, byte, or depth
+        budget is consumed, so repeated reads of one view stay within the budget
+        it already paid.
         """
-        closure, is_root, root_origin = admission
+        closure, is_root, root_origin, recorded_depth = admission
         token = self._replay_authorization.set(
-            _Replay(closure.with_root_origin(root_origin), is_root)
+            _Replay(closure.with_root_origin(root_origin), is_root, recorded_depth)
         )
         try:
             target, checked, _, depth, _ = self._call_authorize(
@@ -930,10 +940,13 @@ class RemoteResourcePolicy:
         base: str | None,
         purpose: ResourcePurpose,
         chain: tuple[str, ...] = (),
+        authorizer: _ChainAuthorizer | None = None,
     ) -> tuple[str, bytes, tuple[str, ...]]:
         target, closure, is_root, depth, prior_origin = self._call_authorize(
             source, base, purpose, defer_admission=False
         )
+        if authorizer is not None:
+            authorizer.seed((closure, is_root, prior_origin, depth))
         # Admission records the logical root; redirect rules use the origin
         # that was in effect before the read until a final response succeeds.
         admitted_origin = closure.root_origin
@@ -1142,7 +1155,11 @@ class _ChainAuthorizer:
         self.source = source
         self.base = base
         self.purpose = purpose
-        self.admission: tuple[_Closure, bool, _Origin | None] | None = None
+        self.admission: _Admission | None = None
+
+    def seed(self, admission: _Admission) -> None:
+        """Record admission performed by a retrieval that issued this view."""
+        self.admission = admission
 
     def __call__(self, chains: tuple[tuple[str, ...], ...]) -> None:
         if self.admission is None:

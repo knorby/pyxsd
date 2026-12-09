@@ -823,6 +823,27 @@ def test_cached_direct_view_reauthorizes_before_each_read_and_materialize(store)
     assert len(calls) == 5
 
 
+def test_put_retains_an_authorizer_for_later_reads(store):
+    state = {"allow": True}
+    calls = []
+    error = ResourcePolicyError("revoked")
+
+    def authorize(record, origins):
+        calls.append((record, origins))
+        if not state["allow"]:
+            raise error
+
+    view = store.put(record(), DATA, authorize=authorize)
+    assert view.read_bytes() == CONTENT
+    assert len(calls) == 1
+    state["allow"] = False
+    with pytest.raises(ResourcePolicyError) as caught:
+        view.read_bytes()
+    assert caught.value is error
+    with pytest.raises(TypeError, match="authorize"):
+        store.put(record(), DATA, authorize=object())
+
+
 def test_abandoned_lock_is_removed_and_live_lock_times_out(store, monkeypatch):
     lock = store.cache.root / "locks" / f"{DIGEST}.lock"
     lock.touch()

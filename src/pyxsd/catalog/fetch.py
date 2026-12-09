@@ -75,12 +75,12 @@ def _resolve_record(
             f"{type(policy.policy).__name__} is not compatible"
         )
     candidate = policy._candidate(url)
+    authorizer = remote._chain_authorizer(url, base=base, purpose=purpose)
+
+    def authorize(_record: ResourceRecord, origins: tuple[ResourceOrigin, ...]) -> None:
+        authorizer(tuple(origin.chain for origin in origins))
+
     if not refresh:
-        authorizer = remote._chain_authorizer(url, base=base, purpose=purpose)
-
-        def authorize(_record: ResourceRecord, origins: tuple[ResourceOrigin, ...]) -> None:
-            authorizer(tuple(origin.chain for origin in origins))
-
         view = store.cached(record, provenance=provenance, authorize=authorize)
         if view is not None:
             return view
@@ -96,7 +96,11 @@ def _resolve_record(
     try:
         with remote._retrieval_budget(deadline=deadline, source_bytes=limits.source_bytes):
             final, content, chain = remote._fetch_authorized(
-                url, base=base, purpose=purpose, chain=() if candidate is None else (url, candidate)
+                url,
+                base=base,
+                purpose=purpose,
+                chain=() if candidate is None else (url, candidate),
+                authorizer=authorizer,
             )
     except _SourceBudgetExceeded as exc:
         raise ResourceVerificationError(
@@ -120,6 +124,7 @@ def _resolve_record(
         provenance=provenance,
         redirect_chain=chain[1:-1],
         refresh=refresh,
+        authorize=authorize,
     )
 
 

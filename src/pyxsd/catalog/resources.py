@@ -365,15 +365,17 @@ class VerifiedResourceStore:
         provenance: ManifestProvenance | None = None,
         redirect_chain: tuple[str, ...] = (),
         refresh: bool = False,
+        authorize: Callable[[ResourceRecord, tuple[ResourceOrigin, ...]], None] | None = None,
     ) -> ResolvedResource:
         """Verify and publish bytes retrieved elsewhere, with their URL evidence.
 
         ``redirect_chain`` contains intermediate hops. ``data.source_id`` is
         the final URL. Only ``refresh=True`` can replace a corrupt source
         object. If a selected member fails verification, the verified source
-        stays cached.
+        stays cached. When *authorize* is supplied, the returned view keeps it
+        and runs it before every later byte read, as :meth:`cached` does.
 
-        :raises TypeError: An argument has the wrong type.
+        :raises TypeError: An argument has the wrong type or *authorize* is not callable.
         :raises ValueError: The record declares no ``url``.
         :raises CatalogDefinitionError: A retrieval URL violates the HTTPS rule.
         :raises ResourceVerificationError: A pin, ZIP check, or limit fails.
@@ -384,6 +386,8 @@ class VerifiedResourceStore:
         url = record.url
         if url is None:
             raise ValueError("put requires a record with url")
+        if authorize is not None and not callable(authorize):
+            raise TypeError("authorize must be callable or None")
         if type(data) is not ResourceData or type(data.content) is not bytes:
             raise TypeError("data must be a ResourceData with bytes content")
         _check_source(record, data.content, self.limits)
@@ -408,7 +412,14 @@ class VerifiedResourceStore:
             metadata.origins.add((retrieved_origin.chain, retrieved_origin.source_id))
             origins = _select_origins(metadata._sorted_origins(), url)
         return _resolve(
-            self._cached_source(record, url, provenance, origins, retrieved_url=data.source_id)
+            self._cached_source(
+                record,
+                url,
+                provenance,
+                origins,
+                retrieved_url=data.source_id,
+                authorize=authorize,
+            )
         )
 
     def _cached_source(

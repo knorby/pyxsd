@@ -290,10 +290,11 @@ def test_catalog_miss_and_hit_honor_authorize_override_per_read(catalog, store):
     remote = BothOverrides(transport=transport, resolver=Resolver())
     policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
     assert policy.read(REF, base=None, purpose="schema") == ResourceData(ROOT, XSD)
-    assert remote.authorizations == [(ROOT, None, "schema")]
+    # The miss authorizes the retrieval and the returned view rechecks its read.
+    assert remote.authorizations == [(ROOT, None, "schema")] * 2
     assert policy.read(REF, base=None, purpose="schema") == ResourceData(ROOT, XSD)
     # The cached hit authorizes at issuance and again before the byte read.
-    assert remote.authorizations == [(ROOT, None, "schema")] * 3
+    assert remote.authorizations == [(ROOT, None, "schema")] * 4
     assert remote.reads == []
     assert transport.requests == [ROOT]
     view = store.cached(catalog.resolve(REF), authorize=lambda *_: None)
@@ -680,6 +681,49 @@ def test_issued_cached_view_rechecks_a_mutable_policy_on_every_read(catalog, sto
         pytest.fail("materialized revoked cached bytes")
     assert str(caught.value) == "revoked by mutable policy"
     assert remote.reads == []
+
+
+def test_fetched_miss_view_rechecks_a_mutable_policy_before_read(catalog, store):
+    transport = Transport({ROOT: response(ROOT, XSD)})
+    remote = RevocablePolicy(transport=transport, resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    view = fetch_module._resolve_record(
+        policy,
+        catalog.resolve(REF),
+        base=None,
+        purpose="schema",
+        refresh=False,
+        allow_network=True,
+    )
+    assert view.read_bytes() == XSD
+    assert transport.requests == [ROOT]
+    remote.allowed = False
+    with pytest.raises(ResourcePolicyError) as caught:
+        view.read_bytes()
+    assert str(caught.value) == "revoked by mutable policy"
+    assert transport.requests == [ROOT]
+
+
+def test_issued_cached_view_rechecks_the_recorded_depth_after_a_reset(catalog, store):
+    cached(store, catalog, SECOND, final=TYPES)
+    remote = RemoteResourcePolicy()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    assert remote.authorize(ROOT, base=None, purpose="schema") == ROOT
+    assert remote.authorize(MID, base=ROOT, purpose="schema") == MID
+    view = fetch_module._resolve_record(
+        policy,
+        catalog.resolve(SECOND),
+        base=MID,
+        purpose="schema",
+        refresh=False,
+        allow_network=False,
+    )
+    assert view.read_bytes() == XSD
+    # A standalone root read from another caller resets the fallback closure.
+    assert remote.authorize(ROOT, base=None, purpose="schema") == ROOT
+    remote.limits = RemoteLimits(depth=1)
+    with pytest.raises(ResourcePolicyError, match="exceeds depth=1"):
+        view.read_bytes()
 
 
 def test_issued_cached_view_rechecks_a_revoked_redirect_origin(catalog, store):
