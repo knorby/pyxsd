@@ -20,6 +20,7 @@ __all__ = [
     "CatalogLockError",
     "CatalogRecord",
     "CatalogRef",
+    "CatalogResolution",
     "CatalogResourcePolicy",
     "CatalogSettings",
     "CatalogSource",
@@ -61,6 +62,9 @@ __all__ = [
     "TransformRecord",
     "UnsupportedCatalogEntry",
     "VerifiedResourceStore",
+    "XmlCatalog",
+    "XmlCatalogLimits",
+    "XmlCatalogResolver",
     "validate_archive_entry",
 ]
 
@@ -83,6 +87,12 @@ if TYPE_CHECKING:
     from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
     from pyxsd.catalog.lock import CatalogLock, LockChange, LockedResolution, LockUpdate
     from pyxsd.catalog.manifest import Manifest, ManifestReader
+    from pyxsd.catalog.oasis import (
+        CatalogResolution,
+        XmlCatalog,
+        XmlCatalogLimits,
+        XmlCatalogResolver,
+    )
     from pyxsd.catalog.overlays import (
         AddAction,
         ProfileOverlay,
@@ -140,6 +150,10 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import fetch
 
         return fetch.ResourceFetcher
+    if name in ("CatalogResolution", "XmlCatalog", "XmlCatalogLimits", "XmlCatalogResolver"):
+        from pyxsd.catalog import oasis
+
+        return getattr(oasis, name)
     if name in ("ResourceCache", "ResourceLimits"):
         from pyxsd.catalog import cache
 

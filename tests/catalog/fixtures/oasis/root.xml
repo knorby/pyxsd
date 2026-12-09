@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog" prefer="system" xml:base="root/">
+  <uri name="https://example.invalid/schema/exact.xsd" uri="schemas/exact.xsd"/><system systemId="https://example.invalid/system/exact.dtd" uri="dtds/exact.dtd"/>
+  <rewriteURI uriStartString="https://example.invalid/schema/" rewritePrefix="mapped/"/><rewriteURI uriStartString="https://example.invalid/schema/deep/" rewritePrefix="deep/"/>
+  <rewriteSystem systemIdStartString="https://example.invalid/system/" rewritePrefix="mapped-system/"/><rewriteSystem systemIdStartString="https://example.invalid/system/deep/" rewritePrefix="deep-system/"/>
+  <uriSuffix uriSuffix="only.xsd" uri="suffix/shorter.xsd"/><uriSuffix uriSuffix="/only.xsd" uri="suffix/longer.xsd"/>
+  <uriSuffix uriSuffix="tie.xsd" uri="suffix/tie-first.xsd"/><uriSuffix uriSuffix="tie.xsd" uri="suffix/tie-second.xsd"/>
+  <systemSuffix systemIdSuffix="only.dtd" uri="suffix/shorter.dtd"/><systemSuffix systemIdSuffix="/only.dtd" uri="suffix/longer.dtd"/>
+  <uri name="https://example.invalid/tie/dup.xsd" uri="tie/first.xsd"/><uri name="https://example.invalid/tie/dup.xsd" uri="tie/second.xsd"/>
+  <rewriteURI uriStartString="https://example.invalid/tie/" rewritePrefix="tie/first/"/><rewriteURI uriStartString="https://example.invalid/tie/" rewritePrefix="tie/second/"/>
+  <group xml:base="nested/"><uri name="https://example.invalid/group/exact.xsd" uri="relative.xsd"/>
+    <group xml:base="deeper/"><system systemId="https://example.invalid/group/system.dtd" uri="system.dtd"/></group></group>
+  <public publicId="-//EXAMPLE//DTD Demo//EN" uri="public/demo.dtd"/><delegatePublic publicIdStartString="-//EXAMPLE//" catalog="../next.xml"/>
+  <delegateURI uriStartString="https://example.invalid/delegate/" catalog="../next.xml"/><delegateSystem systemIdStartString="https://example.invalid/delegate-system/" catalog="../next.xml"/>
+  <nextCatalog catalog="../next.xml"/>
+</catalog>

@@ -11,6 +11,7 @@ from pyxsd.catalog import (
     ids,
     lock,
     manifest,
+    oasis,
     overlays,
     policy,
     records,
@@ -42,6 +43,7 @@ EXPORTS = {
     ids: ("CatalogId", "CatalogKind", "CatalogRef"),
     lock: ("CatalogLock", "LockChange", "LockedResolution", "LockUpdate"),
     manifest: ("Manifest", "ManifestReader"),
+    oasis: ("CatalogResolution", "XmlCatalog", "XmlCatalogLimits", "XmlCatalogResolver"),
     overlays: ("AddAction", "ProfileOverlay", "RemoveAction", "ReplaceAction", "ResolvedProfile"),
     records: (
         "ActionSpec",
