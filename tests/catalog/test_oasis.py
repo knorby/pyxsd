@@ -439,6 +439,32 @@ def test_malformed_xml_base_on_inert_entries_is_rejected(body):
         XmlCatalog.parse(document(body), uri=A)
 
 
+def test_inert_entries_use_the_base_in_effect_under_a_non_hierarchical_document():
+    root = XmlCatalog.parse(
+        document(
+            '<group xml:base="https://example.invalid/base/">'
+            '<public xml:base="nested/" publicId="p" uri="public.xml"/>'
+            "</group>"
+        ),
+        uri="urn:example:catalog",
+    )
+    assert XmlCatalogResolver(root).resolve_uri("https://example.invalid/unrelated.xml") is None
+
+
+def test_supported_entries_use_the_base_in_effect_under_a_non_hierarchical_document():
+    root = XmlCatalog.parse(
+        document(
+            '<group xml:base="https://example.invalid/base/">'
+            '<uri name="https://example.invalid/schema/x.xsd" uri="mapped.xsd"/>'
+            "</group>"
+        ),
+        uri="urn:example:catalog",
+    )
+    assert XmlCatalogResolver(root).resolve_uri("https://example.invalid/schema/x.xsd") == (
+        "https://example.invalid/base/mapped.xsd"
+    )
+
+
 def test_wrong_catalog_namespace_is_rejected():
     with pytest.raises(CatalogDefinitionError, match="catalog document root"):
         XmlCatalog.parse(b'<catalog xmlns="urn:not-oasis"/>', uri=A)

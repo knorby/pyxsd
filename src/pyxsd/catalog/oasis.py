@@ -299,7 +299,7 @@ def _collect(element: ET.Element, uri: str, parent_base: str, entries: list[_Ent
         if local == "group":
             _collect(child, uri, base, entries)
         elif local in _INERT:
-            _element_base(parent_base, child, uri)
+            _element_base(base, child, uri)
             attribute = _INERT[local]
             value = child.get(attribute)
             if value is not None and value != "":
