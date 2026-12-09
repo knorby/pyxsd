@@ -202,11 +202,12 @@ on-demand policy might fetch.
 A local resource `path` may be absolute; an absolute path is used as-is. A
 relative `path` resolves against the manifest source directory, must remain
 inside it, and may not contain a parent (`..`) segment or NUL. Archive entries
-and installed manifest paths follow a stricter rule: they must be canonical
-relative POSIX names, so absolute paths, backslashes, NUL, and empty, dot, or
-parent segments are rejected. Duplicate archive names and encrypted archive
-members are also rejected. Installed code that supplies a source is trusted
-machine code; the manifests it offers remain declarative.
+must be canonical relative POSIX names, so absolute paths, backslashes, NUL,
+and empty, dot, or parent segments are rejected. An installed manifest requires
+a package anchor and a nonblank package-relative path, and rejects a leading
+`/`, backslashes, NUL, and parent (`..`) segments. Duplicate archive names and
+encrypted archive members are also rejected. Installed code that supplies a
+source is trusted machine code; the manifests it offers remain declarative.
 
 ## The `pyxsd-catalog` distribution
 

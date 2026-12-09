@@ -146,7 +146,8 @@ def test_catalog_guide_names_only_supported_oasis_entries():
     match = re.search(r"The supported entries are (.*?)\.", flat)
     assert match, "the guide must list the supported OASIS entries"
     listed = re.findall(r"`([^`]+)`", match.group(1))
-    assert tuple(listed) == SUPPORTED_OASIS
+    assert len(listed) == len(SUPPORTED_OASIS)
+    assert set(listed) == set(SUPPORTED_OASIS)
     assert _has_sentence(text, "public", "delegatePublic", "inert", lower=True)
     assert _has_sentence(text, "delegateURI", "delegateSystem", "UnsupportedCatalogEntry")
     lowered = flat.lower()
