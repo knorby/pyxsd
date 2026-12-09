@@ -7,9 +7,11 @@ import pyxsd.catalog as catalog
 from pyxsd.catalog import (
     cache,
     errors,
+    fetch,
     ids,
     manifest,
     overlays,
+    policy,
     records,
     registry,
     resources,
@@ -21,6 +23,8 @@ from pyxsd.pipeline.errors import Remediation
 
 EXPORTS = {
     cache: ("ResourceCache", "ResourceLimits"),
+    fetch: ("ResourceFetcher",),
+    policy: ("CatalogResourcePolicy",),
     errors: (
         "CatalogCompatibilityError",
         "CatalogConflict",

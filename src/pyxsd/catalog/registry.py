@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from operator import attrgetter
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from pyxsd.catalog.errors import (
     CatalogConflict,
@@ -23,7 +23,7 @@ from pyxsd.catalog.manifest import (
     _supported_names,
 )
 from pyxsd.catalog.records import _REFERENCE_FIELDS, CatalogRecord, ManifestProvenance
-from pyxsd.catalog.settings import CatalogSettings
+from pyxsd.catalog.settings import CatalogSettings, FetchMode
 from pyxsd.catalog.sources import (
     CatalogSource,
     EntryPointSourceLoader,
@@ -31,6 +31,11 @@ from pyxsd.catalog.sources import (
     ManifestStream,
 )
 from pyxsd.schemaless.toml_values import TomlLimits
+
+if TYPE_CHECKING:
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.resources import ResolvedResource, VerifiedResourceStore
+    from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = ["Catalog"]
 
@@ -245,6 +250,43 @@ class Catalog:
             raise CatalogDefinitionError(
                 f"alias {reference} target {target} from CatalogSettings.aliases names no record"
             ) from None
+
+    def fetch(
+        self,
+        refs: Iterable[str | CatalogRef | CatalogId],
+        store: VerifiedResourceStore,
+        policy: CatalogResourcePolicy | ResourcePolicy,
+        refresh: bool = False,
+    ) -> tuple[ResolvedResource, ...]:
+        """Explicitly fetch catalog resources in reference order using *store*.
+
+        Cached remote resources are re-authorized. A miss or *refresh* may use
+        the supplied policy's transport. Verified resources fetched before a
+        failure stay in the store.
+
+        :raises TypeError: An argument or the authorization policy is invalid.
+        :raises ValueError: A catalog policy belongs to another catalog or store.
+        :raises KeyError: A reference does not exist.
+        :raises CatalogIdentityError: A reference is malformed.
+        :raises CatalogDefinitionError: A reference is not a resource.
+        :raises ResourceVerificationError: The resource violates a pin or limit.
+        """
+        from pyxsd.catalog.fetch import ResourceFetcher
+        from pyxsd.catalog.policy import CatalogResourcePolicy
+        from pyxsd.catalog.resources import VerifiedResourceStore
+
+        if type(store) is not VerifiedResourceStore:
+            raise TypeError("store must be a VerifiedResourceStore")
+        if isinstance(policy, CatalogResourcePolicy):
+            if policy.catalog is not self:
+                raise ValueError("policy belongs to another catalog")
+            if policy.store is not store:
+                raise ValueError("policy uses a different store")
+        else:
+            policy = CatalogResourcePolicy(
+                self, policy, store=store, fetch_mode=FetchMode.ON_DEMAND
+            )
+        return ResourceFetcher(policy).fetch(refs, refresh=refresh)
 
 
 def _new_catalog(

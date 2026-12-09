@@ -116,6 +116,7 @@ class ResolvedResource:
     origins: tuple[ResourceOrigin, ...]
     _read: Callable[[], bytes] = field(repr=False, compare=False)
     _archive: ResolvedArchive | None = field(repr=False, compare=False)
+    _retrieved_url: str | None = field(repr=False, compare=False)
 
     def __init__(self) -> None:
         raise TypeError("obtain a ResolvedResource through a store or an archive view")
@@ -204,13 +205,35 @@ class VerifiedResourceStore:
         if type(self.limits) is not ResourceLimits:
             raise TypeError("limits must be a ResourceLimits")
 
-    def read_local(
+    def local_path(
         self, record: ResourceRecord, *, provenance: ManifestProvenance | None = None
+    ) -> str:
+        """Resolve a file-backed path and check manifest containment without opening it.
+
+        :raises TypeError: An argument has the wrong type.
+        :raises ValueError: The record is not file-backed.
+        :raises CatalogDefinitionError: A relative path has no anchor or escapes its base.
+        :raises OSError: The path cannot be resolved.
+        """
+        _check_record(record, provenance)
+        path = record.path
+        if path is None or _package_path(path, provenance):
+            raise ValueError("local_path requires a file-backed record")
+        return str(_resolve_file_path(Path(path), provenance))
+
+    def read_local(
+        self,
+        record: ResourceRecord,
+        *,
+        provenance: ManifestProvenance | None = None,
+        content: bytes | None = None,
     ) -> ResolvedResource:
         """Resolve a local path, using the manifest anchor for relative paths.
 
         Direct bytes remain lazy. A selected ZIP member is verified on resolution
         and read again on access. Local and package reads never write the cache.
+        When *content* is supplied, verify those bytes without opening the
+        resource file. The view retains the resolved file name.
 
         :raises TypeError: An argument has the wrong type.
         :raises ValueError: The record declares no ``path``.
@@ -222,8 +245,33 @@ class VerifiedResourceStore:
         path = record.path
         if path is None:
             raise ValueError("read_local requires a record with path")
-        reader = partial(_read_local, record, path, provenance, self.limits)
+        if content is not None:
+            reader = self._provided_reader(record, content)
+            if _package_path(path, provenance) is None:
+                path = self.local_path(record, provenance=provenance)
+        else:
+            reader = partial(_read_local, record, path, provenance, self.limits)
         return _resolve(_Source(record, path, provenance, self.limits, reader))
+
+    def _file_view(
+        self,
+        record: ResourceRecord,
+        path: str,
+        provenance: ManifestProvenance | None,
+        content: bytes | None = None,
+    ) -> ResolvedResource:
+        reader = (
+            partial(_read_file, Path(path), record, self.limits, "source_bytes")
+            if content is None
+            else self._provided_reader(record, content)
+        )
+        return _resolve(_Source(record, path, provenance, self.limits, reader))
+
+    def _provided_reader(self, record: ResourceRecord, content: bytes) -> Callable[[], bytes]:
+        if type(content) is not bytes:
+            raise TypeError("content must be bytes or None")
+        _check_source(record, content, self.limits)
+        return lambda: content
 
     def cached(
         self,
@@ -297,9 +345,17 @@ class VerifiedResourceStore:
             )
         origin = _retrieval_origin(url, redirect_chain, data.source_id, provenance)
         with self.cache._edit_metadata(record.sha256) as metadata:
+            if refresh is True:
+                metadata.origins = {origin for origin in metadata.origins if origin[0][0] != url}
+                members = self.cache.root / "members" / record.sha256
+                for member in members.glob("*"):
+                    member.unlink(missing_ok=True)
+                metadata.entries.clear()
             metadata.origins.add((origin.chain, origin.source_id))
             origins = _select_origins(metadata._sorted_origins(), url)
-        return _resolve(self._cached_source(record, url, provenance, origins))
+        return _resolve(
+            self._cached_source(record, url, provenance, origins, retrieved_url=data.source_id)
+        )
 
     def _cached_source(
         self,
@@ -307,10 +363,14 @@ class VerifiedResourceStore:
         url: str,
         provenance: ManifestProvenance | None,
         origins: tuple[ResourceOrigin, ...],
+        *,
+        retrieved_url: str | None = None,
     ) -> _Source:
         path = self.cache._object_path(record.sha256)
         reader = partial(_read_file, path, record, self.limits, "source_bytes")
-        return _Source(record, url, provenance, self.limits, reader, self.cache, origins)
+        return _Source(
+            record, url, provenance, self.limits, reader, self.cache, origins, retrieved_url
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +382,7 @@ class _Source:
     read: Callable[[], bytes]
     cache: ResourceCache | None = None
     origins: tuple[ResourceOrigin, ...] = ()
+    retrieved_url: str | None = None
 
     def _read_verified(self) -> bytes:
         content = self.read()
@@ -425,17 +486,36 @@ def _read_file(path: Path, record: ResourceRecord, limits: ResourceLimits, field
     return content
 
 
+def _package_path(path: str, provenance: ManifestProvenance | None) -> PackageLocator | None:
+    if provenance is not None and not Path(path).is_absolute():
+        return provenance.package
+    return None
+
+
+def _resolve_file_path(path: Path, provenance: ManifestProvenance | None) -> Path:
+    if path.is_absolute():
+        return path.resolve()
+    if provenance is None or provenance.base_directory is None:
+        raise CatalogDefinitionError(
+            "relative path resource requires a manifest base directory or package", path=("path",)
+        )
+    base = Path(provenance.base_directory).resolve()
+    target = (base / path).resolve()
+    if not target.is_relative_to(base):
+        raise CatalogDefinitionError(
+            "path resource escapes the manifest base directory", path=("path",)
+        )
+    return target
+
+
 def _read_local(
     record: ResourceRecord,
     path: str,
     provenance: ManifestProvenance | None,
     limits: ResourceLimits,
 ) -> bytes:
-    target = Path(path)
-    if target.is_absolute():
-        return _read_file(target, record, limits, "source_bytes")
-    if provenance is not None and provenance.package is not None:
-        package = provenance.package
+    package = _package_path(path, provenance)
+    if package is not None:
         root = importlib.resources.files(package.anchor)
         if package.directory:
             root = root.joinpath(*package.directory.split("/"))
@@ -444,17 +524,7 @@ def _read_local(
             raise FileNotFoundError(f"package resource {package.anchor}:{path} is not a file")
         with member.open("rb") as stream:
             return _read_bounded(stream, limits.source_bytes)
-    if provenance is None or provenance.base_directory is None:
-        raise CatalogDefinitionError(
-            "relative path resource requires a manifest base directory or package", path=("path",)
-        )
-    base = Path(provenance.base_directory).resolve()
-    target = (base / target).resolve()
-    if not target.is_relative_to(base):
-        raise CatalogDefinitionError(
-            "path resource escapes the manifest base directory", path=("path",)
-        )
-    return _read_file(target, record, limits, "source_bytes")
+    return _read_file(_resolve_file_path(Path(path), provenance), record, limits, "source_bytes")
 
 
 def _resolve(source: _Source) -> ResolvedResource:
@@ -493,6 +563,7 @@ def _new_resource(
     object.__setattr__(value, "origins", source.origins)
     object.__setattr__(value, "_read", read)
     object.__setattr__(value, "_archive", archive)
+    object.__setattr__(value, "_retrieved_url", source.retrieved_url)
     return value
 
 
@@ -614,12 +685,12 @@ def _resolve_member(
         # Index evidence does not authenticate the binding from name to digest.
         # Capture it from the verified ZIP, then use the member file on reads.
         path = source.cache._member_path(view.digest, digest)
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _publish(path, content, digest)
-        else:
-            _read_cached_member(source, path, name, digest)
         with source.cache._edit_metadata(view.digest) as metadata:
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _publish(path, content, digest)
+            else:
+                _read_cached_member(source, path, name, digest)
             metadata.entries[name] = digest
         reader = partial(_read_cached_member, source, path, name, digest)
     return _new_resource(source, record_id, digest, reader, archive=view, entry=name)

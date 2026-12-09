@@ -4,9 +4,11 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, fields, replace
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -57,6 +59,51 @@ def object_path(store):
 
 def metadata_path(store):
     return store.cache.root / "metadata" / f"{DIGEST}.json"
+
+
+def test_local_path_resolves_inside_anchor_without_opening_file(tmp_path, store):
+    path = tmp_path / "actual.xsd"
+    (tmp_path / "link.xsd").symlink_to(path)
+    local = record(url=None, path="link.xsd")
+    origin = evidence(base_directory=str(tmp_path))
+    assert store.local_path(local, provenance=origin) == str(path)
+    assert store.read_local(local, provenance=origin, content=CONTENT).read_bytes() == CONTENT
+    with pytest.raises(TypeError, match="content"):
+        store.read_local(local, provenance=origin, content=bytearray(CONTENT))
+    absolute = record(url=None, path=str(path))
+    assert store.local_path(absolute) == str(path)
+    with pytest.raises(ValueError, match="local_path requires a file-backed record"):
+        store.local_path(record())
+
+
+def test_refresh_replaces_only_origins_for_requested_url(store):
+    alternate = "https://example.invalid/alternate.xsd"
+    unrelated = "https://other.invalid/schema.xsd"
+    store.put(record(url=unrelated), ResourceData(unrelated, CONTENT))
+    store.put(record(), DATA)
+    combined = store.put(record(), ResourceData(alternate, CONTENT))
+    assert {origin.chain for origin in combined.origins} == {(URL, URL), (URL, alternate)}
+    refreshed = store.put(record(), ResourceData(alternate, CONTENT), refresh=True)
+    assert tuple(origin.chain for origin in refreshed.origins) == ((URL, alternate),)
+    retained = store.cached(record(url=unrelated), authorize=allow)
+    assert tuple(origin.chain for origin in retained.origins) == ((unrelated, unrelated),)
+
+
+def test_refresh_discards_derived_members_while_ordinary_cache_reads_fail_closed(store):
+    stream = BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("schema.xsd", CONTENT)
+    archive = stream.getvalue()
+    pinned = record(archive_entry="schema.xsd", sha256=sha256(archive).hexdigest())
+    data = ResourceData(URL, archive)
+    view = store.put(pinned, data)
+    member = store.cache._member_path(view.source_digest, view.digest)
+    member.write_bytes(b"tampered")
+    with pytest.raises(ResourceVerificationError, match="SHA-256"):
+        store.cached(pinned, authorize=allow)
+    store.put(pinned, data, refresh=True)
+    restored = store.cached(pinned, authorize=allow)
+    assert restored.read_bytes() == member.read_bytes() == CONTENT
 
 
 def test_limit_defaults_and_storage_types():

@@ -37,7 +37,7 @@ import ssl
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, Protocol, cast
@@ -498,6 +498,33 @@ class _Closure:
         return True
 
 
+def _pivot_error(base: str, reference: str) -> ResourcePolicyError:
+    return ResourcePolicyError(
+        f"the remote document '{base}' cannot pivot to the local resource '{reference}'"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthorizedReference:
+    target: str
+    closure: _Closure
+    is_root: bool
+    depth: int | None = None
+
+
+@dataclass(slots=True)
+class _AuthorizationCall:
+    defer_admission: bool
+    reference: _AuthorizedReference | None = None
+    prior_origin: _Origin | None = None
+
+
+@dataclass(slots=True)
+class _RetrievalBudget:
+    deadline: float | None
+    remaining_bytes: int | None
+
+
 class RemoteResourcePolicy:
     """Opt-in HTTPS schema loading with per-compilation budgets and trust rules.
 
@@ -581,6 +608,12 @@ class RemoteResourcePolicy:
         self._closure_state: ContextVar[_Closure | None] = ContextVar(
             f"pyxsd_remote_closure_{id(self)}", default=None
         )
+        self._authorization_call: ContextVar[_AuthorizationCall | None] = ContextVar(
+            f"pyxsd_remote_authorization_{id(self)}", default=None
+        )
+        self._budget: ContextVar[_RetrievalBudget | None] = ContextVar(
+            f"pyxsd_remote_budget_{id(self)}", default=None
+        )
         self._standalone = _Closure(root_pending=True)
         # Private capability marker: ``pyxsd.schema`` discovers the
         # per-compilation scope by this name, so a third-party policy can use
@@ -607,35 +640,85 @@ class RemoteResourcePolicy:
         finally:
             self._closure_state.reset(token)
 
+    @contextmanager
+    def _standalone_reads(self) -> Iterator[None]:
+        """Keep explicit bulk reads independent of any surrounding compilation."""
+        token = self._closure_state.set(None)
+        try:
+            yield
+        finally:
+            self._closure_state.reset(token)
+
     def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
         """Read a local resource or an authorized remote schema."""
-        checked = validate_purpose(purpose)
+        reference = self._authorize_reference(source, base, purpose, resolve_symlinks=True)
+        if reference.depth is None:
+            return self._read_local(reference.target)
+        final, content, _ = self._fetch(
+            reference.target, depth=reference.depth, closure=reference.closure
+        )
+        self._finish_read(final, reference.depth, reference.closure, reference.is_root)
+        return ResourceData(final, content)
+
+    def authorize(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> str:
+        """Authorize a reference and return the first canonical URL or lexical absolute path.
+
+        Check purpose, scheme, origin, local/remote pivots, and remote closure
+        depth and membership. This may reset or claim the closure root and
+        admits a remote reference to that closure. It opens no socket, performs
+        no DNS lookup, and reads no file. Redirects and addresses are checked
+        separately by a live read.
+
+        :raises ValueError: The purpose is unknown or the URL cannot be parsed.
+        :raises TypeError: The reference or base is not a text path.
+        :raises pyxsd.ResourcePolicyError: A reference or closure limit is refused.
+        """
+        reference = self._authorize_reference(source, base, purpose, resolve_symlinks=False)
+        if reference.depth is None:
+            return reference.target
+        call = self._authorization_call.get()
+        if call is not None:
+            call.reference = reference
+            call.prior_origin = reference.closure.root_origin
+        if call is None or not call.defer_admission:
+            self._record_resource(reference.target, reference.depth, reference.closure)
+            self._finish_read(
+                reference.target, reference.depth, reference.closure, reference.is_root
+            )
+        return reference.target
+
+    def _start_read(self, base: str | None, purpose: ResourcePurpose) -> tuple[_Closure, bool]:
         active = self._closure_state.get()
         closure = self._standalone if active is None else active
         if active is None:
             # Direct calls outside a compilation: each explicit root read starts
             # a fresh fallback closure, preserving single-read behavior.
-            is_root = base is None and checked != "instance"
+            is_root = base is None and purpose != "instance"
             if is_root:
                 closure.reset()
         else:
-            is_root = checked != "instance" and base is None and closure.claim_root()
-        reference = resolve_reference(source, base=base)
+            is_root = purpose != "instance" and base is None and closure.claim_root()
+        return closure, is_root
+
+    def _authorize_reference(
+        self, source: str, base: str | None, purpose: ResourcePurpose, *, resolve_symlinks: bool
+    ) -> _AuthorizedReference:
+        checked = validate_purpose(purpose)
+        closure, is_root = self._start_read(base, checked)
+        reference = resolve_reference(source, base=base, resolve_symlinks=resolve_symlinks)
         classified = classify_resource(reference)
         if (
             base is not None
             and classified.kind != "remote"
             and classify_resource(base).kind == "remote"
         ):
-            raise ResourcePolicyError(
-                f"the remote document '{base}' cannot pivot to the local resource "
-                f"'{classified.value}'"
-            )
+            raise _pivot_error(base, classified.value)
         if classified.kind == "remote":
-            return self._read_remote(
+            canonical, depth = self._authorize_remote(
                 classified.value, base=base, purpose=checked, is_root=is_root, closure=closure
             )
-        return self._read_local(classified.value)
+            return _AuthorizedReference(canonical, closure, is_root, depth)
+        return _AuthorizedReference(classified.value, closure, is_root)
 
     def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
         """Parse admitted bytes with the strict defused profile and XML limits."""
@@ -654,7 +737,7 @@ class RemoteResourcePolicy:
         path = Path(reference)
         return ResourceData(str(path), path.read_bytes())
 
-    def _read_remote(
+    def _authorize_remote(
         self,
         url: str,
         *,
@@ -662,7 +745,7 @@ class RemoteResourcePolicy:
         purpose: ResourcePurpose,
         is_root: bool,
         closure: _Closure,
-    ) -> ResourceData:
+    ) -> tuple[str, int]:
         canonical = _canonical_url(url)
         origin = _origin(canonical)
         if purpose == "instance":
@@ -691,7 +774,7 @@ class RemoteResourcePolicy:
                 base_ref = classify_resource(base)
                 if base_ref.kind == "remote":
                     parent = _canonical_url(base_ref.value)
-                    depth = closure.depths.get(parent, 0) + 1
+                    depth = self._child_depth(parent, closure)
                     parent_origin = _origin(parent)
                     if not (
                         origin == parent_origin
@@ -707,13 +790,139 @@ class RemoteResourcePolicy:
                         f"the remote dependency '{canonical}' was referenced by a local "
                         "resource; set allow_local_remote=True to permit local-to-remote loading"
                     )
-        final_url, content = self._fetch(canonical, depth=depth, closure=closure)
+        self._check_depth(depth)
+        return canonical, depth
+
+    @staticmethod
+    def _child_depth(parent: str, closure: _Closure) -> int:
+        return closure.depths.get(parent, 0) + 1
+
+    @staticmethod
+    def _finish_read(final_url: str, depth: int, closure: _Closure, is_root: bool) -> None:
         if is_root or closure.root_origin is None:
             closure.root_origin = _origin(final_url)
         closure.depths.setdefault(final_url, depth)
-        return ResourceData(final_url, content)
 
-    def _fetch(self, url: str, *, depth: int, closure: _Closure) -> tuple[str, bytes]:
+    def _call_authorize(
+        self, source: str, base: str | None, purpose: ResourcePurpose, *, defer_admission: bool
+    ) -> tuple[str, _Closure, bool, int, _Origin | None]:
+        call = _AuthorizationCall(defer_admission)
+        token = self._authorization_call.set(call)
+        try:
+            target = self.authorize(source, base=base, purpose=purpose)
+        finally:
+            self._authorization_call.reset(token)
+        reference = call.reference
+        if reference is not None:
+            assert reference.depth is not None
+            return target, reference.closure, reference.is_root, reference.depth, call.prior_origin
+
+        # A policy may supply its own authorization without using the base
+        # implementation. Establish the closure position of the authorized URL.
+        closure, is_root = self._start_read(base, purpose)
+        depth = 0
+        if base is not None and classify_resource(base).kind == "remote":
+            depth = self._child_depth(_canonical_url(base), closure)
+        return target, closure, is_root, depth, closure.root_origin
+
+    def _authorize_chains(
+        self,
+        source: str,
+        *,
+        base: str | None,
+        purpose: ResourcePurpose,
+        chains: tuple[tuple[str, ...], ...],
+    ) -> None:
+        target, closure, is_root, depth, _ = self._call_authorize(
+            source, base, purpose, defer_admission=True
+        )
+        selected, *other_chains = chains
+        final = self._authorize_chain(target, selected, closure, debit_redirects=False)
+        for chain in other_chains:
+            self._authorize_chain(target, chain, closure, debit_redirects=False)
+        self._check_depth(depth)
+        self._record_resource(final, depth, closure)
+        self._finish_read(final, depth, closure, is_root)
+
+    def _fetch_authorized(
+        self,
+        source: str,
+        *,
+        base: str | None,
+        purpose: ResourcePurpose,
+        chain: tuple[str, ...] = (),
+    ) -> tuple[str, bytes, tuple[str, ...]]:
+        target, closure, is_root, depth, prior_origin = self._call_authorize(
+            source, base, purpose, defer_admission=False
+        )
+        # Admission records the logical root; redirect rules use the origin
+        # that was in effect before the read until a final response succeeds.
+        admitted_origin = closure.root_origin
+        closure.root_origin = prior_origin
+        try:
+            current = (
+                self._authorize_chain(target, chain, closure, debit_redirects=True)
+                if chain
+                else target
+            )
+            final, content, later = self._fetch(current, depth=depth, closure=closure)
+        finally:
+            closure.root_origin = admitted_origin
+        self._finish_read(final, depth, closure, is_root or prior_origin is None)
+        # The final identity already has its own place after the intermediate hops.
+        return final, content, (target, *chain[1:], *later[:-1], final)
+
+    def _authorize_chain(
+        self, target: str, chain: tuple[str, ...], closure: _Closure, *, debit_redirects: bool
+    ) -> str:
+        first = _canonical_url(chain[0])
+        if first != target:
+            raise ResourcePolicyError(
+                f"the recorded resource '{first}' does not match the authorized URL '{target}'"
+            )
+        current = first
+        for url in chain[1:]:
+            next_url = _canonical_url(url)
+            if debit_redirects:
+                self._debit_redirect(current, closure)
+            self._check_redirect(current, next_url, closure)
+            current = next_url
+        return current
+
+    @contextmanager
+    def _retrieval_budget(
+        self, *, deadline: float | None, source_bytes: int | None
+    ) -> Iterator[None]:
+        """Clamp transport limits per hop; DNS is outside the transport timer."""
+        token = self._budget.set(_RetrievalBudget(deadline, source_bytes))
+        try:
+            yield
+        finally:
+            self._budget.reset(token)
+
+    def _hop_limits(self, url: str, budget: _RetrievalBudget) -> RemoteLimits:
+        limits = self.limits
+        if budget.deadline is not None:
+            remaining = budget.deadline - monotonic()
+            if remaining <= 0:
+                raise RemoteTransportError(f"the retrieval of '{url}' exhausted its deadline")
+            limits = replace(
+                limits,
+                connect_timeout=min(limits.connect_timeout, remaining),
+                read_timeout=min(limits.read_timeout, remaining),
+                request_seconds=min(limits.request_seconds, remaining),
+            )
+        if budget.remaining_bytes is not None:
+            if budget.remaining_bytes <= 0:
+                raise RemoteTransportError(f"the retrieval of '{url}' exhausted source_bytes")
+            limits = replace(
+                limits, response_bytes=min(limits.response_bytes, budget.remaining_bytes)
+            )
+        return limits
+
+    def _fetch(
+        self, url: str, *, depth: int, closure: _Closure
+    ) -> tuple[str, bytes, tuple[str, ...]]:
         """Fetch one resource, authorizing and revalidating each redirect hop.
 
         Redirect and error bodies are downloaded bytes and therefore count
@@ -721,10 +930,15 @@ class RemoteResourcePolicy:
         per resource.
         """
         current = url
+        later: list[str] = []
+        budget = self._budget.get()
         while True:
             self._admit(current, depth, closure=closure)
-            response = self._transport.fetch(current, limits=self.limits)
+            limits = self.limits if budget is None else self._hop_limits(current, budget)
+            response = self._transport.fetch(current, limits=limits)
             size = len(response.content)
+            if budget is not None and budget.remaining_bytes is not None:
+                budget.remaining_bytes -= size
             if size > self.limits.response_bytes:
                 raise ResourcePolicyError(
                     f"the response from '{current}' exceeds "
@@ -743,36 +957,48 @@ class RemoteResourcePolicy:
                         f"the redirect response from '{current}' has no Location header"
                     )
                 target = _canonical_url(urljoin(current, location))
-                closure.redirects += 1
-                if closure.redirects > self.limits.redirects:
-                    raise ResourcePolicyError(
-                        f"the redirect from '{current}' exceeds redirects={self.limits.redirects}"
-                    )
-                target_origin = _origin(target)
-                if (
-                    target_origin != _origin(current)
-                    and target_origin not in self.allowed_origins
-                    and target_origin != closure.root_origin
-                ):
-                    raise ResourcePolicyError(
-                        f"the redirect to '{target}' is cross-origin; "
-                        "add its origin to allowed_origins"
-                    )
+                self._debit_redirect(current, closure)
+                self._check_redirect(current, target, closure)
                 current = target
+                later.append(current)
                 continue
             if not 200 <= status < 300:
                 raise ResourcePolicyError(
                     f"the remote resource '{current}' returned status {status}"
                 )
-            return current, response.content
+            return current, response.content, tuple(later)
+
+    def _debit_redirect(self, current: str, closure: _Closure) -> None:
+        closure.redirects += 1
+        if closure.redirects > self.limits.redirects:
+            raise ResourcePolicyError(
+                f"the redirect from '{current}' exceeds redirects={self.limits.redirects}"
+            )
+
+    def _check_redirect(self, current: str, target: str, closure: _Closure) -> None:
+        target_origin = _origin(target)
+        if (
+            target_origin != _origin(current)
+            and target_origin not in self.allowed_origins
+            and target_origin != closure.root_origin
+        ):
+            raise ResourcePolicyError(
+                f"the redirect to '{target}' is cross-origin; add its origin to allowed_origins"
+            )
 
     def _admit(self, url: str, depth: int, *, closure: _Closure) -> None:
         """Check address, depth, and resource-count budgets before a fetch."""
+        self._check_depth(depth)
+        self._check_addresses(url)
+        self._record_resource(url, depth, closure)
+
+    def _check_depth(self, depth: int) -> None:
         if depth > self.limits.depth:
             raise ResourcePolicyError(
                 f"the remote schema dependency depth exceeds depth={self.limits.depth}"
             )
-        self._check_addresses(url)
+
+    def _record_resource(self, url: str, depth: int, closure: _Closure) -> None:
         if url not in closure.resources:
             if len(closure.resources) >= self.limits.resources:
                 raise ResourcePolicyError(

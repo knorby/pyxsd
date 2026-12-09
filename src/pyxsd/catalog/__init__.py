@@ -19,6 +19,7 @@ __all__ = [
     "CatalogLockError",
     "CatalogRecord",
     "CatalogRef",
+    "CatalogResourcePolicy",
     "CatalogSettings",
     "CatalogSource",
     "FetchMode",
@@ -45,6 +46,7 @@ __all__ = [
     "ResolvedProfile",
     "ResolvedResource",
     "ResourceCache",
+    "ResourceFetcher",
     "ResourceLimits",
     "ResourceOrigin",
     "ResourceRecord",
@@ -73,6 +75,7 @@ if TYPE_CHECKING:
         ResourceVerificationError,
         UnsupportedCatalogEntry,
     )
+    from pyxsd.catalog.fetch import ResourceFetcher
     from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
     from pyxsd.catalog.manifest import Manifest, ManifestReader
     from pyxsd.catalog.overlays import (
@@ -82,6 +85,7 @@ if TYPE_CHECKING:
         ReplaceAction,
         ResolvedProfile,
     )
+    from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.records import (
         ActionSpec,
         ActionValue,
@@ -123,6 +127,14 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> Any:
+    if name == "CatalogResourcePolicy":
+        from pyxsd.catalog import policy
+
+        return policy.CatalogResourcePolicy
+    if name == "ResourceFetcher":
+        from pyxsd.catalog import fetch
+
+        return fetch.ResourceFetcher
     if name in ("ResourceCache", "ResourceLimits"):
         from pyxsd.catalog import cache
 

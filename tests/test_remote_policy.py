@@ -9,11 +9,13 @@ from __future__ import annotations
 import io
 import socket
 import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 import pyxsd
+import pyxsd.remote as remote_module
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
 from pyxsd.remote import (
     AddressResolver,
@@ -159,6 +161,191 @@ def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(socket, "socket", deny)
     monkeypatch.setattr(socket, "getaddrinfo", deny)
+
+
+@pytest.mark.parametrize(
+    ("source", "base", "purpose", "root_read", "preload", "expected"),
+    [
+        ("https://A.example:443/root.xsd#part", None, "schema", True, (), ROOT),
+        ("types.xsd", ROOT, "schema", True, (), TYPES),
+        (ROOT, None, "schema", False, (), "anonymous resource"),
+        (ROOT, "local.xsd", "schema", True, (), "local resource"),
+        ("C:/schema.xsd", ROOT, "schema", True, (), "cannot pivot"),
+        (ROOT, None, "instance", True, (), "remote instance"),
+        (ROOT, None, "schema-hint", True, (), "allow_remote_hints"),
+        (OTHER, ROOT, "schema", True, (), "cross-origin"),
+        ("https://a.example:444/schema.xsd", ROOT, "schema", True, (), "cross-origin"),
+        ("http://a.example/root.xsd", None, "schema", True, (), "not https"),
+        ("https:///root.xsd", None, "schema", True, (), "has no host"),
+        ("https://a.example:bad/root.xsd", None, "schema", True, (), "invalid port"),
+        (TYPES, MID, "schema", True, ((MID, ROOT),), "depth=1"),
+        (TYPES, ROOT, "schema", True, ((ROOT, None), (MID, ROOT)), "resources=2"),
+    ],
+)
+def test_authorize_matches_read_before_transport(
+    source, base, purpose, root_read, preload, expected
+):
+    transport = FakeTransport({url: response(url, SIMPLE_DOC) for url in (ROOT, MID, TYPES)})
+    resolver = Resolver()
+    policy = remote_policy(transport, resolver=resolver, limits=RemoteLimits(depth=1, resources=2))
+    errors = []
+    for operation in (policy.authorize, policy.read):
+        with policy.compilation(root_read=root_read):
+            for parent, parent_base in preload:
+                operation(parent, base=parent_base, purpose="schema")
+            transport.requests.clear()
+            resolver.calls.clear()
+            if expected.startswith("https:"):
+                result = operation(source, base=base, purpose=purpose)
+                if operation == policy.authorize:
+                    assert result == expected
+                    assert transport.requests == resolver.calls == []
+                else:
+                    assert transport.requests[0] == result.source_id == expected
+            else:
+                with pytest.raises(ResourcePolicyError, match=expected) as caught:
+                    operation(source, base=base, purpose=purpose)
+                errors.append((type(caught.value), str(caught.value)))
+                assert transport.requests == []
+                if operation == policy.authorize:
+                    assert resolver.calls == []
+    assert len(set(errors)) <= 1
+
+
+def test_authorize_never_resolves_symlinks_or_reads_files(tmp_path, monkeypatch):
+    target = tmp_path / "target.xsd"
+    link = tmp_path / "link.xsd"
+    link.symlink_to(target)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("authorization accessed the filesystem")
+
+    monkeypatch.setattr(Path, "resolve", forbidden)
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    policy = remote_policy(FakeTransport({}))
+    assert policy.authorize(str(link), base=None, purpose="schema") == str(link)
+    with pytest.raises(ValueError, match="unknown resource purpose"):
+        policy.authorize(str(link), base=None, purpose="unknown")
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_authorize_is_independent_of_redirects(redirect):
+    transport = FakeTransport(
+        {
+            ROOT: response(ROOT, b"", status=302, headers={"Location": FINAL})
+            if redirect
+            else response(ROOT, SIMPLE_DOC),
+            FINAL: response(FINAL, SIMPLE_DOC),
+        }
+    )
+    resolver = Resolver()
+    policy = remote_policy(transport, resolver=resolver)
+    assert policy.authorize(ROOT, base=None, purpose="schema") == ROOT
+    assert transport.requests == resolver.calls == []
+    assert policy.read(ROOT, base=None, purpose="schema").source_id == (FINAL if redirect else ROOT)
+    assert transport.requests[0] == ROOT
+
+
+def test_direct_authorize_resets_claims_and_admits_without_an_address_check():
+    transport = FakeTransport({})
+    resolver = Resolver({"a.example": "127.0.0.1"})
+    policy = remote_policy(transport, resolver=resolver, limits=RemoteLimits(resources=2))
+    for start in (ROOT, FINAL):
+        assert policy.authorize(start, base=None, purpose="schema") == start
+        assert policy._standalone.resources == {start}
+    with policy.compilation():
+        policy.authorize(ROOT, base=None, purpose="schema")
+        policy.authorize(MID, base=ROOT, purpose="schema")
+        assert policy._closure_state.get().depths == {ROOT: 0, MID: 1}
+        with pytest.raises(ResourcePolicyError, match="anonymous"):
+            policy.authorize(FINAL, base=None, purpose="schema")
+    assert resolver.calls == []
+    with pytest.raises(ResourcePolicyError, match="non-public address"):
+        policy.read(ROOT, base=None, purpose="schema")
+    assert transport.requests == []
+
+
+def test_authorized_chains_check_first_url_and_every_origin_without_io():
+    transport = FakeTransport({})
+    resolver = Resolver()
+    policy = remote_policy(transport, resolver=resolver, limits=RemoteLimits(redirects=1))
+    with pytest.raises(ResourcePolicyError, match=f"{MID}.*{ROOT}"):
+        policy._authorize_chains(ROOT, base=None, purpose="schema", chains=((MID, FINAL),))
+    with pytest.raises(ResourcePolicyError, match=f"redirect to '{OTHER}' is cross-origin"):
+        policy._authorize_chains(
+            ROOT, base=None, purpose="schema", chains=((ROOT, FINAL), (ROOT, OTHER))
+        )
+    policy._authorize_chains(ROOT, base=None, purpose="schema", chains=((ROOT, MID, TYPES, FINAL),))
+    assert policy._standalone.resources == {FINAL}
+    assert policy._standalone.redirects == 0
+    assert transport.requests == resolver.calls == []
+
+
+def test_fetch_authorized_counts_mapping_and_transport_redirects():
+    transport = FakeTransport(
+        {
+            MID: response(MID, b"", status=302, headers={"Location": FINAL}),
+            FINAL: response(FINAL, SIMPLE_DOC),
+        }
+    )
+    policy = remote_policy(transport, limits=RemoteLimits(redirects=2))
+    result = policy._fetch_authorized(ROOT, base=None, purpose="schema", chain=(ROOT, MID))
+    assert result == (FINAL, SIMPLE_DOC.encode(), (ROOT, MID, FINAL))
+    assert policy._standalone.redirects == 2
+    assert transport.requests == [MID, FINAL]
+
+
+def test_mapped_hop_uses_the_same_redirect_limit_as_transport():
+    transport = FakeTransport({MID: response(MID, b"", status=302, headers={"Location": FINAL})})
+    policy = remote_policy(transport, limits=RemoteLimits(redirects=1))
+    with pytest.raises(ResourcePolicyError) as caught:
+        policy._fetch_authorized(ROOT, base=None, purpose="schema", chain=(ROOT, MID))
+    assert str(caught.value) == f"the redirect from '{MID}' exceeds redirects=1"
+    assert transport.requests == [MID]
+
+
+@pytest.mark.parametrize("limit", ["deadline", "source_bytes", "none"])
+def test_retrieval_budget_is_per_hop(monkeypatch, limit):
+    now = [10.0]
+    monkeypatch.setattr(remote_module, "monotonic", lambda: now[0])
+
+    class Transport(FakeTransport):
+        def __init__(self):
+            super().__init__(
+                {
+                    ROOT: response(ROOT, b"abc", status=302, headers={"Location": MID}),
+                    MID: response(MID, b"xy"),
+                }
+            )
+            self.limits = []
+
+        def fetch(self, url, *, limits):
+            self.limits.append(limits)
+            reply = super().fetch(url, limits=limits)
+            now[0] += 2
+            return reply
+
+    transport = Transport()
+    policy = remote_policy(transport)
+    deadline = 12.0 if limit == "deadline" else None
+    source_bytes = 3 if limit == "source_bytes" else None
+    with policy._retrieval_budget(deadline=deadline, source_bytes=source_bytes):
+        if limit == "none":
+            assert policy.read(ROOT, base=None, purpose="schema") == ResourceData(MID, b"xy")
+            assert transport.limits == [policy.limits, policy.limits]
+        else:
+            with pytest.raises(RemoteTransportError, match=f"{MID}.*{limit}"):
+                policy.read(ROOT, base=None, purpose="schema")
+            assert transport.requests == [ROOT]
+            first = transport.limits[0]
+            if deadline is not None:
+                assert (first.connect_timeout, first.read_timeout, first.request_seconds) == (
+                    2,
+                    2,
+                    2,
+                )
+            else:
+                assert first.response_bytes == 3
 
 
 # --- the authorization matrix -------------------------------------------------
