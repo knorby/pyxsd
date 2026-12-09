@@ -239,7 +239,9 @@ def test_package_records_do_not_call_the_policy_for_a_path(tmp_path, store, monk
     record = catalog.resolve(REF)
     remote = factory()
     policy = CatalogResourcePolicy(catalog, remote, store=store)
-    assert policy.read(REF, base=ROOT, purpose="schema") == ResourceData("schema.xsd", XSD)
+    assert policy.read(REF, base=ROOT, purpose="schema") == ResourceData(
+        f"package:{anchor}:schema.xsd", XSD
+    )
     assert remote.reads == []
     if isinstance(remote, BothOverrides):
         assert remote.authorizations == []
@@ -295,6 +297,25 @@ def test_custom_file_reads_are_verified_and_keep_resolved_identity(tmp_path, sto
     with pytest.raises(ResourcePolicyError) as caught:
         policy.read(REF, base=None, purpose="schema")
     assert caught.value is error
+
+
+def test_relative_file_source_identity_is_shared_by_read_and_fetch(tmp_path, store):
+    target = tmp_path / "schema.xsd"
+    target.write_bytes(XSD)
+    catalog = load_catalog(tmp_path, entry("root", path="schema.xsd"))
+    record = catalog.resolve(REF)
+    direct = store.read_local(record, provenance=record.provenance)
+    provided = store.read_local(record, provenance=record.provenance, content=XSD)
+    remote = RemoteResourcePolicy(transport=Transport({}), resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    fetched = catalog.fetch([REF], store, policy)[0]
+    assert policy.read(REF, base=None, purpose="schema") == ResourceData(str(target), XSD)
+    for view in (direct, provided, fetched):
+        assert view.source == str(target)
+        assert view.base_directory == str(tmp_path)
+        assert view.package is None
+        assert view.digest == record.sha256
+        assert view.record_id == record.id
 
 
 @pytest.mark.parametrize("factory", [BothOverrides, CustomPolicy])

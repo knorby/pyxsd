@@ -16,6 +16,7 @@ import pytest
 from pyxsd.catalog import (
     CatalogDefinitionError,
     ManifestProvenance,
+    PackageLocator,
     ResolvedResource,
     ResourceCache,
     ResourceLimits,
@@ -74,6 +75,87 @@ def test_local_path_resolves_inside_anchor_without_opening_file(tmp_path, store)
     assert store.local_path(absolute) == str(path)
     with pytest.raises(ValueError, match="local_path requires a file-backed record"):
         store.local_path(record())
+
+
+def test_relative_file_source_is_the_resolved_absolute_path(tmp_path, store):
+    target = tmp_path / "nested" / "schema.xsd"
+    target.parent.mkdir()
+    target.write_bytes(CONTENT)
+    local = record(url=None, path="nested/schema.xsd")
+    provenance = evidence(base_directory=str(tmp_path))
+    for view in (
+        store.read_local(local, provenance=provenance),
+        store.read_local(local, provenance=provenance, content=CONTENT),
+    ):
+        assert view.source == str(target)
+        assert view.base_directory == str(tmp_path)
+        assert view.package is None
+        assert view.digest == DIGEST
+        assert view.record_id == local.id
+        assert view.read_bytes() == CONTENT
+
+
+def test_absolute_file_source_has_no_local_anchors(tmp_path, store):
+    target = tmp_path / "schema.xsd"
+    target.write_bytes(CONTENT)
+    absolute = record(url=None, path=str(target))
+    package = PackageLocator("_pyxsd_absolute_anchor", "data")
+    for provenance in (
+        evidence(base_directory=str(tmp_path)),
+        evidence(package=package),
+    ):
+        view = store.read_local(absolute, provenance=provenance)
+        assert view.source == str(target)
+        assert view.base_directory is None
+        assert view.package is None
+
+
+def test_package_source_identity_uses_the_locator(tmp_path, store, monkeypatch):
+    anchor = "_pyxsd_catalog_source_package"
+    package = tmp_path / anchor
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "schema.xsd").write_bytes(CONTENT)
+    (package / "data").mkdir()
+    (package / "data" / "schema.xsd").write_bytes(CONTENT)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    local = record(url=None, path="schema.xsd")
+    for directory, expected in (
+        ("", f"package:{anchor}:schema.xsd"),
+        ("data", f"package:{anchor}:data/schema.xsd"),
+    ):
+        locator = PackageLocator(anchor, directory)
+        view = store.read_local(local, provenance=evidence(package=locator))
+        assert view.source == expected
+        assert view.package == locator
+        assert view.base_directory is None
+        assert view.read_bytes() == CONTENT
+
+
+def test_file_view_reports_package_identity_for_supplied_bytes(tmp_path, store):
+    anchor = "_pyxsd_file_view_package"
+    package = tmp_path / anchor
+    package.mkdir()
+    (package / "__init__.py").touch()
+    local = record(url=None, path="schema.xsd")
+    locator = PackageLocator(anchor, "data")
+    view = store._file_view(local, "data/schema.xsd", evidence(package=locator), content=CONTENT)
+    assert view.source == f"package:{anchor}:data/schema.xsd"
+    assert view.package == locator
+    assert view.base_directory is None
+    assert view.read_bytes() == CONTENT
+
+
+def test_read_local_rejects_an_escaping_relative_path_at_the_call(store, tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "outside.xsd"
+    outside.write_bytes(CONTENT)
+    (base / "schema.xsd").symlink_to(outside)
+    local = record(url=None, path="schema.xsd")
+    with pytest.raises(CatalogDefinitionError, match="escapes") as exc:
+        store.read_local(local, provenance=evidence(base_directory=str(base)))
+    assert exc.value.path == ("path",)
 
 
 def test_refresh_replaces_only_origins_for_requested_url(store):

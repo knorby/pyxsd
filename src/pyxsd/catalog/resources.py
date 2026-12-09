@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.resources
 import io
+import posixpath
 import stat
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
@@ -97,8 +98,14 @@ class ResolvedResource:
     """A verified direct resource or a selected member of a verified archive.
 
     ``digest`` identifies the selected bytes and ``source_digest`` identifies
-    the entire source. ``record_id`` is absent for a browsed member. The local
-    anchors and retrieval origins describe how the source was located.
+    the entire source. ``record_id`` is absent for a browsed member. ``source``
+    is canonical for the source kind: the declared HTTPS URL for a URL record,
+    the resolved absolute path for a file-backed record, and
+    ``package:<anchor>:<path>`` for a package-backed record. ``base_directory``
+    and ``package`` are set only when they anchor a relative local ``path``.
+    ``final_url`` is the last URL of the selected retrieval chain, or ``None``
+    for local and package sources. The local anchors and retrieval origins
+    describe how the source was located.
 
     Obtain this value through :class:`VerifiedResourceStore` or
     :meth:`ResolvedArchive.read_member`; direct construction raises
@@ -230,10 +237,14 @@ class VerifiedResourceStore:
     ) -> ResolvedResource:
         """Resolve a local path, using the manifest anchor for relative paths.
 
-        Direct bytes remain lazy. A selected ZIP member is verified on resolution
-        and read again on access. Local and package reads never write the cache.
-        When *content* is supplied, verify those bytes without opening the
-        resource file. The view retains the resolved file name.
+        A file-backed path is resolved once, when this method is called: its
+        absolute path becomes ``source``, and an unanchored or escaping
+        relative path raises here without opening the file. A package-backed
+        path stays lazy and is reported as ``package:<anchor>:<path>``.
+        Direct bytes remain lazy. A selected ZIP member is verified on
+        resolution and read again on access. Local and package reads never
+        write the cache. When *content* is supplied, verify those bytes
+        without opening the resource file.
 
         :raises TypeError: An argument has the wrong type.
         :raises ValueError: The record declares no ``path``.
@@ -245,13 +256,22 @@ class VerifiedResourceStore:
         path = record.path
         if path is None:
             raise ValueError("read_local requires a record with path")
-        if content is not None:
-            reader = self._provided_reader(record, content)
-            if _package_path(path, provenance) is None:
-                path = self.local_path(record, provenance=provenance)
+        package = _package_path(path, provenance)
+        if package is not None:
+            name = _package_source(package, path)
+            reader = (
+                partial(_read_package, package, path, self.limits)
+                if content is None
+                else self._provided_reader(record, content)
+            )
         else:
-            reader = partial(_read_local, record, path, provenance, self.limits)
-        return _resolve(_Source(record, path, provenance, self.limits, reader))
+            name = self.local_path(record, provenance=provenance)
+            reader = (
+                partial(_read_file, Path(name), record, self.limits, "source_bytes")
+                if content is None
+                else self._provided_reader(record, content)
+            )
+        return _resolve(_Source(record, name, provenance, self.limits, reader))
 
     def _file_view(
         self,
@@ -260,12 +280,13 @@ class VerifiedResourceStore:
         provenance: ManifestProvenance | None,
         content: bytes | None = None,
     ) -> ResolvedResource:
+        name = _local_source(record, path, provenance)
         reader = (
             partial(_read_file, Path(path), record, self.limits, "source_bytes")
             if content is None
             else self._provided_reader(record, content)
         )
-        return _resolve(_Source(record, path, provenance, self.limits, reader))
+        return _resolve(_Source(record, name, provenance, self.limits, reader))
 
     def _provided_reader(self, record: ResourceRecord, content: bytes) -> Callable[[], bytes]:
         if type(content) is not bytes:
@@ -492,6 +513,31 @@ def _package_path(path: str, provenance: ManifestProvenance | None) -> PackageLo
     return None
 
 
+def _package_source(package: PackageLocator, path: str) -> str:
+    joined = posixpath.join(package.directory, path) if package.directory else path
+    return f"package:{package.anchor}:{joined}"
+
+
+def _local_source(record: ResourceRecord, path: str, provenance: ManifestProvenance | None) -> str:
+    assert record.path is not None, "local views require a record path"
+    package = _package_path(record.path, provenance)
+    if package is not None:
+        return _package_source(package, record.path)
+    return path
+
+
+def _local_anchors(
+    record: ResourceRecord, provenance: ManifestProvenance | None
+) -> tuple[str | None, PackageLocator | None]:
+    path = record.path
+    if provenance is None or path is None or Path(path).is_absolute():
+        return None, None
+    package = _package_path(path, provenance)
+    if package is not None:
+        return None, package
+    return provenance.base_directory, None
+
+
 def _resolve_file_path(path: Path, provenance: ManifestProvenance | None) -> Path:
     if path.is_absolute():
         return path.resolve()
@@ -508,23 +554,19 @@ def _resolve_file_path(path: Path, provenance: ManifestProvenance | None) -> Pat
     return target
 
 
-def _read_local(
-    record: ResourceRecord,
+def _read_package(
+    package: PackageLocator,
     path: str,
-    provenance: ManifestProvenance | None,
     limits: ResourceLimits,
 ) -> bytes:
-    package = _package_path(path, provenance)
-    if package is not None:
-        root = importlib.resources.files(package.anchor)
-        if package.directory:
-            root = root.joinpath(*package.directory.split("/"))
-        member = root.joinpath(*path.split("/"))
-        if not member.is_file():
-            raise FileNotFoundError(f"package resource {package.anchor}:{path} is not a file")
-        with member.open("rb") as stream:
-            return _read_bounded(stream, limits.source_bytes)
-    return _read_file(_resolve_file_path(Path(path), provenance), record, limits, "source_bytes")
+    root = importlib.resources.files(package.anchor)
+    if package.directory:
+        root = root.joinpath(*package.directory.split("/"))
+    member = root.joinpath(*path.split("/"))
+    if not member.is_file():
+        raise FileNotFoundError(f"package resource {package.anchor}:{path} is not a file")
+    with member.open("rb") as stream:
+        return _read_bounded(stream, limits.source_bytes)
 
 
 def _resolve(source: _Source) -> ResolvedResource:
@@ -549,17 +591,15 @@ def _new_resource(
     entry: str | None = None,
 ) -> ResolvedResource:
     value = object.__new__(ResolvedResource)
-    local_anchor = source.provenance if source.cache is None else None
+    base_directory, package = _local_anchors(source.record, source.provenance)
     object.__setattr__(value, "record_id", record_id)
     object.__setattr__(value, "source", source.name)
     object.__setattr__(value, "digest", digest)
     object.__setattr__(value, "source_digest", source.record.sha256)
     object.__setattr__(value, "archive_entry", entry)
     object.__setattr__(value, "provenance", source.provenance)
-    object.__setattr__(
-        value, "base_directory", local_anchor.base_directory if local_anchor else None
-    )
-    object.__setattr__(value, "package", local_anchor.package if local_anchor else None)
+    object.__setattr__(value, "base_directory", base_directory)
+    object.__setattr__(value, "package", package)
     object.__setattr__(value, "origins", source.origins)
     object.__setattr__(value, "_read", read)
     object.__setattr__(value, "_archive", archive)

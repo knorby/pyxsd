@@ -99,6 +99,9 @@ def test_cached_member_views_capture_digests_and_expose_sorted_read_only_entries
     browsed = archive.read_member(SECOND)
     assert browsed.record_id is None and browsed.archive is archive
     assert browsed.origins == resource.origins and browsed.read_bytes() == INCLUDED
+    assert browsed.source == resource.source
+    assert browsed.base_directory == resource.base_directory
+    assert browsed.package == resource.package
     other = archive.read_member(UNICODE)
     assert other.archive_entry == UNICODE and other.read_bytes() == b"other"
     metadata = json.loads((store.cache.root / "metadata" / f"{record.sha256}.json").read_bytes())
@@ -366,14 +369,22 @@ def test_package_paths_use_traversables_from_a_zip_import(store, tmp_path, monke
     )
     monkeypatch.syspath_prepend(os.fspath(source))
     try:
-        for package in (PackageLocator(anchor, "data"), PackageLocator(anchor)):
+        for package, expected_source in (
+            (PackageLocator(anchor, "data"), f"package:{anchor}:data/archive.zip"),
+            (PackageLocator(anchor), f"package:{anchor}:archive.zip"),
+        ):
             provenance = ManifestProvenance(
                 "zip-package", sha256="0" * 64, manifest_revision="1", package=package
             )
             record = zip_record(content, url=None, path="archive.zip")
             selected = store.read_local(record, provenance=provenance)
             assert selected.package == package and selected.base_directory is None
-            assert selected.archive.read_member(SECOND).read_bytes() == INCLUDED
+            assert selected.source == expected_source
+            member = selected.archive.read_member(SECOND)
+            assert member.source == selected.source
+            assert member.package == selected.package
+            assert member.base_directory == selected.base_directory
+            assert member.read_bytes() == INCLUDED
             with pytest.raises(FileNotFoundError):
                 store.read_local(replace(record, path="absent.zip"), provenance=provenance)
             limited = VerifiedResourceStore(
