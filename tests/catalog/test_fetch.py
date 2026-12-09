@@ -85,6 +85,8 @@ def test_on_demand_tracks_mapped_redirects_and_final_identity(catalog, store):
     view = catalog.fetch([REF], store, policy)[0]
     assert view.origins[0].chain == (ROOT, MID, hop, FINAL)
     assert view.origins[0].source_id == catalog.resolve(REF).provenance.source_id
+    assert view.final_url == FINAL
+    assert policy.read(REF, base=None, purpose="schema").source_id == view.final_url
     remaining = store.limits.source_bytes - len(b"redirect")
     assert transport.limits[1].response_bytes == min(remote.limits.response_bytes, remaining)
 

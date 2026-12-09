@@ -110,8 +110,11 @@ class ResourceCache:
     def _object_path(self, digest: str) -> Path:
         return self.root / "objects" / "sha256" / digest
 
+    def _member_directory(self, archive_digest: str) -> Path:
+        return self.root / "members" / archive_digest
+
     def _member_path(self, archive_digest: str, member_digest: str) -> Path:
-        return self.root / "members" / archive_digest / member_digest
+        return self._member_directory(archive_digest) / member_digest
 
     def _metadata_path(self, digest: str) -> Path:
         return self.root / "metadata" / f"{digest}.json"

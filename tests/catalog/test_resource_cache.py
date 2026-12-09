@@ -146,6 +146,31 @@ def test_file_view_reports_package_identity_for_supplied_bytes(tmp_path, store):
     assert view.read_bytes() == CONTENT
 
 
+def test_final_url_selects_the_stored_origin_chain(store):
+    hop = "https://example.invalid/hop.xsd"
+    final = "https://example.invalid/final.xsd"
+    stored = store.put(record(), ResourceData(final, CONTENT), redirect_chain=(hop,))
+    assert stored.final_url == final
+    hit = store.cached(record(), authorize=allow)
+    assert hit is not None
+    assert hit.origins[0].chain == (URL, hop, final)
+    assert hit.final_url == final
+
+
+def test_final_url_is_none_for_file_and_package_sources(tmp_path, store):
+    target = tmp_path / "schema.xsd"
+    target.write_bytes(CONTENT)
+    local = store.read_local(record(url=None, path=str(target)))
+    package = PackageLocator("_pyxsd_final_url_package")
+    packaged = store.read_local(
+        record(url=None, path="schema.xsd"),
+        provenance=evidence(package=package),
+        content=CONTENT,
+    )
+    assert local.final_url is None
+    assert packaged.final_url is None
+
+
 def test_read_local_rejects_an_escaping_relative_path_at_the_call(store, tmp_path):
     base = tmp_path / "base"
     base.mkdir()

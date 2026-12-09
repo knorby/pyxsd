@@ -133,6 +133,20 @@ class ResolvedResource:
         """Return the verified archive view for a member, or ``None`` for direct bytes."""
         return self._archive
 
+    @property
+    def final_url(self) -> str | None:
+        """Return the last URL of the selected retrieval chain, or ``None``.
+
+        A cached hit reports the last URL of its first selected origin chain; a
+        freshly stored resource reports the retrieval's final URL. File-backed
+        and package-backed resources return ``None``.
+        """
+        if self._retrieved_url is not None:
+            return self._retrieved_url
+        if self.origins:
+            return self.origins[0].chain[-1]
+        return None
+
     def read_bytes(self) -> bytes:
         """Read the selected content and verify it again against ``digest``.
 
@@ -280,6 +294,18 @@ class VerifiedResourceStore:
         provenance: ManifestProvenance | None,
         content: bytes | None = None,
     ) -> ResolvedResource:
+        """Build a view for a path the caller already resolved and authorized.
+
+        This private builder performs no containment or policy check itself:
+        catalog file reads pass the path returned by :meth:`local_path` after
+        the active policy authorized it, or the policy supplies its own read
+        bytes as *content*. Supplied *content* is verified immediately against
+        the record's ``byte_size`` and SHA-256 and returned without opening
+        *path*. Otherwise direct bytes stay lazy, so :exc:`OSError` and
+        :exc:`ResourceVerificationError` surface from
+        :meth:`ResolvedResource.read_bytes`; a record that selects a ZIP member
+        is verified when the view is built.
+        """
         name = _local_source(record, path, provenance)
         reader = (
             partial(_read_file, Path(path), record, self.limits, "source_bytes")
@@ -364,15 +390,17 @@ class VerifiedResourceStore:
             _check_digest(
                 sha256(existing).hexdigest(), record.sha256, f"cached resource {record.id}"
             )
-        origin = _retrieval_origin(url, redirect_chain, data.source_id, provenance)
+        retrieved_origin = _retrieval_origin(url, redirect_chain, data.source_id, provenance)
         with self.cache._edit_metadata(record.sha256) as metadata:
             if refresh is True:
-                metadata.origins = {origin for origin in metadata.origins if origin[0][0] != url}
-                members = self.cache.root / "members" / record.sha256
+                metadata.origins = {
+                    retained for retained in metadata.origins if retained[0][0] != url
+                }
+                members = self.cache._member_directory(record.sha256)
                 for member in members.glob("*"):
                     member.unlink(missing_ok=True)
                 metadata.entries.clear()
-            metadata.origins.add((origin.chain, origin.source_id))
+            metadata.origins.add((retrieved_origin.chain, retrieved_origin.source_id))
             origins = _select_origins(metadata._sorted_origins(), url)
         return _resolve(
             self._cached_source(record, url, provenance, origins, retrieved_url=data.source_id)

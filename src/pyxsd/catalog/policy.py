@@ -141,9 +141,11 @@ class CatalogResourcePolicy:
             view = _resolve_record(
                 self, record, base=base, purpose=purpose, refresh=False, allow_network=allow_network
             )
-            source_id = view.source
             if record.url is not None:
-                source_id = view._retrieved_url or view.origins[0].chain[-1]
+                source_id = view.final_url
+                assert source_id is not None
+            else:
+                source_id = view.source
             return ResourceData(source_id, view.read_bytes())
 
         location = source
