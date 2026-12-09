@@ -78,7 +78,8 @@ without changing configuration.
 
 A path change for one provider invalidates only that provider's probes. The new
 configuration produces a new token; other providers keep their cached results.
-The registry owns immutable copies of every slice.
+The registry owns copies of every slice and exposes them immutably through
+`ProviderContext`.
 
 ## Distinguish absence from breakage
 
@@ -90,7 +91,8 @@ exception raises `ProviderProbeError` instead.
 
 A probe never installs a distribution, never invokes `pip`, `uv`, or an
 operating-system package manager, and does not execute a document transform.
-Capability detection is separate from execution: D3 reports capabilities only.
+Capability detection is separate from execution: the catalog layer reports
+capabilities only.
 
 ## Failure matrix
 
@@ -105,13 +107,6 @@ Capability detection is separate from execution: D3 reports capabilities only.
 | The probe exceeds its time budget | `ProviderProbeError` after the call returns; the adapter enforces the budget. |
 | An adapter calls back into the probing registry | A deadlock risk by contract; use a separate registry. |
 
-## References
-
-- {doc}`catalog`: provider records, catalog sources, and locks.
-- {doc}`pipelines`: plans that may later consume provider capabilities.
-- {doc}`pyxsd.providers API <autoapi/pyxsd/providers/index>`: every supported
-  import and its reference.
-
 ## Discover providers
 
 ```python
@@ -121,3 +116,10 @@ from pyxsd.providers import ProviderRegistry
 registry = ProviderRegistry(settings=CatalogSettings())
 entries = registry.discover()
 ```
+
+## References
+
+- {doc}`catalog`: provider records, catalog sources, and locks.
+- {doc}`pipelines`: plans that may later consume provider capabilities.
+- {doc}`pyxsd.providers API <autoapi/pyxsd/providers/index>`: every supported
+  import and its reference.

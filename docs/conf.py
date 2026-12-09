@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import sys
 from pathlib import Path
@@ -285,13 +284,17 @@ class StaticImportFilter(logging.Filter):
 def prepare_api_templates(env):
     # AutoAPI cannot see imports guarded by TYPE_CHECKING. Autodoc can
     # resolve these exports directly through the package's lazy __getattr__.
-    # Type aliases are documented as types on their guide pages, so only
-    # classes and functions are emitted as autoclass/autofunction entries.
+    # The three catalog type aliases are documented as types on the catalog
+    # page, so the two new facades omit them; the pre-existing pyxsd and
+    # pipeline pages keep their original class-or-function classification.
+    catalog_aliases = {"ActionValue", "NativeScalar", "NativeValue"}
     exports = {}
     for package in (pyxsd, pipeline, catalog, providers):
         members = []
         for name in package.__all__:
             if name.startswith("_"):
+                continue
+            if package in (catalog, providers) and name in catalog_aliases:
                 continue
             member = getattr(package, name)
             if package is providers and member.__module__ == "pyxsd.catalog.errors":
@@ -299,10 +302,7 @@ def prepare_api_templates(env):
                 # autodocumenting the re-export again would register a
                 # duplicate object target.
                 continue
-            if inspect.isclass(member):
-                members.append((name, "class"))
-            elif inspect.isfunction(member):
-                members.append((name, "function"))
+            members.append((name, "class" if isinstance(member, type) else "function"))
         exports[package.__name__] = members
     env.globals["lazy_exports"] = exports
 

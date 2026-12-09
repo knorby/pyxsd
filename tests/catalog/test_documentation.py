@@ -19,6 +19,8 @@ RECORD_TYPES = (
     "ProviderRecord",
 )
 
+MANIFEST_TABLES = ("resources", "schemas", "formats", "profiles", "transforms", "providers")
+
 SUPPORTED_OASIS = (
     "catalog",
     "group",
@@ -81,6 +83,8 @@ def test_catalog_guide_names_all_six_record_types():
     text = _flat(_doc("catalog.md"))
     for name in RECORD_TYPES:
         assert name in text, name
+    for table in MANIFEST_TABLES:
+        assert f"[{table}." in text, table
 
 
 def test_catalog_guide_documents_offline_and_explicit_fetch():
@@ -127,6 +131,11 @@ def test_catalog_guide_has_no_provider_release_pins():
     assert pinned
     for sentence in pinned:
         assert re.search(r"\b(?:no|not|never)\b", sentence.lower()), sentence
+    for sentence in _lower_sentences(text):
+        mentions_version = "provider version" in sentence or "observed" in sentence
+        mentions_lock = "lock input" in sentence or "inputs to a lock" in sentence
+        if mentions_version and mentions_lock:
+            assert re.search(r"\b(?:no|not|never)\b", sentence), sentence
     assert "diagnostic" in flat.lower()
     assert not re.search(r"(?:requires?|pins?|inputs?)[^.]*release pin", flat.lower())
 
@@ -134,8 +143,10 @@ def test_catalog_guide_has_no_provider_release_pins():
 def test_catalog_guide_names_only_supported_oasis_entries():
     text = _doc("catalog.md")
     flat = _flat(text)
-    for name in SUPPORTED_OASIS:
-        assert re.search(rf"`{re.escape(name)}`", flat), name
+    match = re.search(r"The supported entries are (.*?)\.", flat)
+    assert match, "the guide must list the supported OASIS entries"
+    listed = re.findall(r"`([^`]+)`", match.group(1))
+    assert tuple(listed) == SUPPORTED_OASIS
     assert _has_sentence(text, "public", "delegatePublic", "inert", lower=True)
     assert _has_sentence(text, "delegateURI", "delegateSystem", "UnsupportedCatalogEntry")
     lowered = flat.lower()
@@ -200,7 +211,7 @@ def test_guides_document_the_separate_distribution():
     ):
         assert token in flat, token
     assert "0.1.0" not in flat
-    assert "1.5.0" not in flat
+    assert not re.search(r"\b\d+\.\d+\.\d+\b", flat)
     assert "pip install pyxsd-catalog" not in flat.lower()
     assert "uv build catalog --offline" in flat
 
@@ -252,7 +263,8 @@ def test_readme_index_changelog_capability_lists():
     changelog = _root("CHANGELOG.md")
     block = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
     assert "### Added" in block
-    assert "catalog.html" in block and "providers.html" in block
+    added = block.split("### Added", 1)[1].split("\n### ", 1)[0]
+    assert "catalog.html" in added and "providers.html" in added
 
 
 def test_public_api_modules_include_both_facades():

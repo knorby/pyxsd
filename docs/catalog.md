@@ -24,7 +24,8 @@ install software.
 ## Declare records in native TOML
 
 A manifest starts with the catalog contract and one plural table for each record
-kind:
+kind: `resources`, `schemas`, `formats`, `profiles`, `transforms`, and
+`providers`.
 
 ```toml
 catalog_version = 1
@@ -53,14 +54,28 @@ actions = [
   { id = "check", kind = "validate", schema = "schema/invoice@1" },
 ]
 
+[transforms.render]
+revision = "1"
+input = "format/invoice@1"
+output = "format/invoice@1"
+provider = "provider/render@1"
+capability = "render-invoice"
+
+[providers.render]
+revision = "1"
+kind = "python"
+distribution = "example-renderer"
+entry_point = "render"
+capabilities = ["render-invoice"]
+
 [aliases]
 "schema/legacy" = "schema/invoice@1"
 ```
 
 The six record types are `ResourceRecord`, `SchemaRecord`, `FormatRecord`,
-`ProfileRecord`, `TransformRecord`, and `ProviderRecord`. Each exposes its
-canonical `id`, revision, description, provenance, and immutable extension data
-through `CatalogRecord`.
+`ProfileRecord`, `TransformRecord`, and `ProviderRecord`. Each concrete record
+carries its namespace, name, and revision, and `CatalogRecord` exposes its
+`id`, `description`, `provenance`, and immutable extension data.
 
 `catalog_version` must be `1`. Unknown ordinary keys fail with the exact RFC
 6901 pointer and the expected keys. Optional extension data lives under
@@ -100,7 +115,7 @@ recorded in resolution provenance.
 `CatalogSettings.layer(core, catalog, user, project, explicit)` applies five
 layers in that order. Later non-`None` values win, and alias and mirror maps
 merge by key. `mirrors` and `cache_root` are validated and carried for later
-use, but D3 does not consume them; the resource store is always passed
+use, but the catalog layer does not consume them; the resource store is always passed
 explicitly. There is no process-global mutable configuration.
 
 A `ProfileOverlay` changes profile structure rather than configuration. It names
@@ -164,8 +179,10 @@ publisher is acceptable.
 `XmlCatalogResolver` walks one document chain. The supported entries are
 `catalog`, `group`, `uri`, `uriSuffix`, `rewriteURI`, `system`,
 `systemSuffix`, `rewriteSystem`, and `nextCatalog`. Matching uses namespace,
-`xml:base`, document order, longest prefix or suffix, URI normalization, cycle
-detection, and configured depth and resource budgets.
+`xml:base`, document order, longest prefix or suffix, OASIS 1.1 section 6.3
+lexical escaping, and code-point comparison, plus cycle detection and
+configured depth and resource budgets. Host case and an explicit default port
+are significant; this is not a normalized URI comparison.
 
 `public` and `delegatePublic` entries are recognized but inert. A matching
 `delegateURI` or `delegateSystem` raises `UnsupportedCatalogEntry`; a
@@ -182,11 +199,14 @@ on-demand policy might fetch.
 
 ## Keep local manifests safe
 
-A relative manifest `path` resolves against the manifest source directory and
-must remain inside it unless the caller explicitly supplies an absolute local
-path. Absolute paths, `..`, backslashes, NUL characters, duplicate archive
-names, and encrypted archive members are rejected. Installed code that supplies
-a source is trusted machine code; the manifests it offers remain declarative.
+A local resource `path` may be absolute; an absolute path is used as-is. A
+relative `path` resolves against the manifest source directory, must remain
+inside it, and may not contain a parent (`..`) segment or NUL. Archive entries
+and installed manifest paths follow a stricter rule: they must be canonical
+relative POSIX names, so absolute paths, backslashes, NUL, and empty, dot, or
+parent segments are rejected. Duplicate archive names and encrypted archive
+members are also rejected. Installed code that supplies a source is trusted
+machine code; the manifests it offers remain declarative.
 
 ## The `pyxsd-catalog` distribution
 
@@ -200,7 +220,7 @@ provenance and never makes a lock stale.
 Build it locally from the repository without reaching the network:
 
 ```sh
-uv build catalog --offline --out-dir /tmp/pyxsd-catalog-dist
+uv build catalog --offline --out-dir "$(mktemp -d)"
 ```
 
 ## Type aliases
