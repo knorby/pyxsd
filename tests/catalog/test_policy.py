@@ -1,6 +1,7 @@
 import zipfile
 from hashlib import sha256
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from tests.test_remote_policy import (
@@ -374,6 +375,98 @@ def test_cached_root_origin_and_nonroot_depth_belong_to_final_urls(tmp_path, sto
         assert state.depths == {OTHER: 0, final: 1}
 
 
+def test_cached_redirect_chain_fetched_on_demand_uses_one_resource(catalog, store):
+    transport = Transport(
+        {
+            ROOT: response(ROOT, b"", status=302, headers={"Location": MID}),
+            MID: response(MID, b"", status=302, headers={"Location": FINAL}),
+            FINAL: response(FINAL, XSD),
+        }
+    )
+    resolver = Resolver()
+    remote = RemoteResourcePolicy(transport=transport, resolver=resolver)
+    on_demand = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    assert on_demand.read(REF, base=None, purpose="schema") == ResourceData(FINAL, XSD)
+    assert transport.requests == [ROOT, MID, FINAL]
+    view = store.cached(catalog.resolve(REF), authorize=lambda *_: None)
+    assert tuple(origin.chain for origin in view.origins) == ((ROOT, MID, FINAL),)
+    transport.requests.clear()
+    resolver.calls.clear()
+
+    limited = RemoteResourcePolicy(
+        transport=transport, resolver=resolver, limits=RemoteLimits(resources=1)
+    )
+    offline = CatalogResourcePolicy(catalog, limited, store=store)
+    with offline._pyxsd_compilation_scope(root_read=True):
+        closure = limited._closure_state.get()
+        assert not closure.resources
+        assert offline.read(REF, base=None, purpose="schema") == ResourceData(FINAL, XSD)
+        assert closure.resources == {FINAL}
+    assert transport.requests == resolver.calls == []
+
+
+def test_two_cached_redirect_chains_share_one_admission(tmp_path, store):
+    types = TYPES_DOC.encode()
+    catalog = load_catalog(
+        tmp_path, entry("root", url=ROOT), entry("second", url=TYPES, content=types)
+    )
+    cached(store, catalog, final=FINAL, redirects=(MID,))
+    alternate = "https://a.example/second-final.xsd"
+    view = cached(store, catalog, final=alternate, redirects=(FINAL,))
+    assert tuple(origin.chain for origin in view.origins) == (
+        (ROOT, MID, FINAL),
+        (ROOT, FINAL, alternate),
+    )
+    cached(store, catalog, SECOND, final=TYPES, content=types)
+    remote = RemoteResourcePolicy(
+        transport=Transport({}), resolver=Resolver(), limits=RemoteLimits(resources=1)
+    )
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with policy._pyxsd_compilation_scope(root_read=True):
+        closure = remote._closure_state.get()
+        assert not closure.resources
+        assert policy.read(REF, base=None, purpose="schema") == ResourceData(FINAL, XSD)
+        assert closure.resources == {FINAL}
+        with pytest.raises(
+            ResourcePolicyError, match="the remote schema closure exceeds resources=1"
+        ):
+            policy.read(SECOND, base=FINAL, purpose="schema")
+        assert closure.resources == {FINAL}
+
+
+def test_cross_origin_hop_in_second_cached_chain_is_refused_before_open(
+    catalog, store, monkeypatch
+):
+    cached(store, catalog, final=FINAL, redirects=(MID,))
+    view = cached(store, catalog, final=OTHER, redirects=(FINAL,))
+    assert tuple(origin.chain for origin in view.origins) == (
+        (ROOT, MID, FINAL),
+        (ROOT, FINAL, OTHER),
+    )
+    object_path = store.cache._object_path(view.source_digest)
+    original_open = Path.open
+
+    def guard_open(path, *args, **kwargs):
+        assert path != object_path, "opened cached resource before authorizing all chains"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard_open)
+    transport = Transport({})
+    resolver = Resolver()
+    remote = RemoteResourcePolicy(
+        transport=transport, resolver=resolver, limits=RemoteLimits(resources=1)
+    )
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with policy._pyxsd_compilation_scope(root_read=True):
+        with pytest.raises(ResourcePolicyError) as caught:
+            policy.read(REF, base=None, purpose="schema")
+        assert str(caught.value) == (
+            f"the redirect to '{OTHER}' is cross-origin; add its origin to allowed_origins"
+        )
+        assert not remote._closure_state.get().resources
+    assert transport.requests == resolver.calls == []
+
+
 def test_catalog_policy_settings_scope_parse_and_argument_validation(tmp_path, catalog, store):
     remote = CustomPolicy()
     configured = load_catalog(tmp_path, settings=CatalogSettings(fetch_mode=FetchMode.ON_DEMAND))
@@ -440,6 +533,21 @@ def test_non_catalog_sources_delegate_or_fail_offline(catalog, store):
     )
     enabled.read(FINAL, base=None, purpose="schema")
     assert remote.reads == [("local.xml", None, "instance"), (OTHER, None, "schema")]
+
+
+def test_on_demand_relative_non_catalog_read_delegates_source_or_candidate(catalog, store):
+    remote = CustomPolicy()
+    locations = Locations()
+    policy = CatalogResourcePolicy(
+        catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND, location_resolver=locations
+    )
+    source = "undeclared.xsd"
+    logical = "https://a.example/undeclared.xsd"
+    assert policy.read(source, base=ROOT, purpose="text").source_id == "custom:document"
+    locations.uri = OTHER
+    assert policy.read(source, base=ROOT, purpose="text").source_id == "custom:document"
+    assert remote.reads == [(source, ROOT, "text"), (OTHER, ROOT, "text")]
+    assert locations.calls == [("uri", logical), ("system", logical), ("uri", logical)]
 
 
 @pytest.mark.parametrize(("candidate", "requested"), [(None, ROOT), (MID, MID)])
