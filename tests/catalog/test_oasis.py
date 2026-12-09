@@ -312,6 +312,18 @@ def test_missing_next_catalog_document_fails_before_a_later_sibling():
         XmlCatalogResolver(A, documents=documents).resolve_uri(A)
 
 
+def test_root_loader_failure_names_the_catalog():
+    error = OSError("unreadable")
+
+    def loader(uri):
+        raise error
+
+    with pytest.raises(CatalogDefinitionError) as caught:
+        XmlCatalogResolver(ROOT_URI, loader=loader).resolve_uri(MISSING)
+    assert ROOT_URI in str(caught.value)
+    assert caught.value.__cause__ is error
+
+
 def test_next_catalog_loader_failure_names_the_catalog():
     documents = {A: document(f'<nextCatalog catalog="{B}"/>')}
 
@@ -405,6 +417,26 @@ def test_public_and_delegate_public_entries_are_ignored():
         uri=A,
     )
     assert XmlCatalogResolver(inert).resolve_uri(A) is None
+    based = XmlCatalog.parse(
+        document(
+            '<public xml:base="nested/" publicId="p" uri="public.xml"/>'
+            '<delegatePublic xml:base="nested/" publicIdStartString="p" catalog="next.xml"/>'
+        ),
+        uri=A,
+    )
+    assert XmlCatalogResolver(based).resolve_uri(A) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<public xml:base="http://[bad" publicId="p" uri="public.xml"/>',
+        '<delegatePublic xml:base="http://[bad" publicIdStartString="p" catalog="next.xml"/>',
+    ],
+)
+def test_malformed_xml_base_on_inert_entries_is_rejected(body):
+    with pytest.raises(CatalogDefinitionError, match="xml:base"):
+        XmlCatalog.parse(document(body), uri=A)
 
 
 def test_wrong_catalog_namespace_is_rejected():

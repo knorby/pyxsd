@@ -130,7 +130,7 @@ def test_record_remediation_overrides_registry_detected_absence():
     assert registry.probe(record).remediation is remediation
 
 
-@pytest.mark.parametrize("reason", [{}, {"reason": "disabled"}])
+@pytest.mark.parametrize("reason", [{}, {"reason": "disabled"}, {"reason": ""}])
 def test_adapter_absence_keeps_its_remediation_and_reason(reason):
     record = provider(remediation=Remediation("Record remedy"))
     adapter = Unavailable(
@@ -141,10 +141,19 @@ def test_adapter_absence_keeps_its_remediation_and_reason(reason):
     result = registry.probe(record)
     assert not result.available
     assert result.remediation is adapter.remediation
-    assert result.details["reason"] == reason.get("reason", "unavailable")
+    assert result.details["reason"] == (reason.get("reason") or "unavailable")
     assert result.details["system"] == "missing"
     assert "entry_point" not in result.details
     assert "distribution" not in result.details
+
+
+@pytest.mark.parametrize("dist", [("demo-dist", None), (None, "1.0"), (" ", 1)])
+def test_incomplete_distribution_metadata_is_omitted_from_probe_details(dist):
+    record = provider()
+    registry, _ = _registry_for(Available, dist=dist)
+    details = registry.probe(record).details
+    assert "distribution" not in details
+    assert details["entry_point"] == "render = engine:factory"
 
 
 def test_available_probe_missing_a_declared_capability_becomes_unavailable():
@@ -237,11 +246,14 @@ def test_unexpected_failures_keep_their_cause_and_are_not_cached(stage):
         with pytest.raises(ProviderProbeError) as caught:
             registry.probe(record)
         assert str(record.id) in str(caught.value)
-        if stage != "registered":
-            assert str(caught.value) == (
-                f"the probe of provider {record.id} through entry point 'render' failed: "
-                "RuntimeError: bad engine"
-            )
+        source = (
+            f"its registered factory for entry point {record.entry_point!r}"
+            if stage == "registered"
+            else "entry point 'render'"
+        )
+        assert str(caught.value) == (
+            f"the probe of provider {record.id} through {source} failed: RuntimeError: bad engine"
+        )
         assert caught.value.__cause__ is error
         assert caught.value.remediation.summary == str(caught.value)
     assert point.load.arguments == ([] if stage == "registered" else [(), ()])

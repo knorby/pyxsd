@@ -396,6 +396,35 @@ def test_provider_methods_reject_incorrect_argument_kinds(method):
         assert type(caught.value.remediation) is Remediation
 
 
+def test_noncatalog_argument_errors_carry_no_remediation():
+    registry = ProviderRegistry(catalog=catalog_for())
+    with pytest.raises(TypeError) as wrong_type:
+        registry.probe(1)
+    with pytest.raises(CatalogIdentityError) as identity:
+        registry.probe("provider/render@1")
+    with pytest.raises(KeyError) as missing:
+        registry.probe("catalog:demo/provider/absent@1")
+    assert type(wrong_type.value) is TypeError
+    assert type(identity.value) is CatalogIdentityError
+    assert type(missing.value) is KeyError
+    for caught in (wrong_type, identity, missing):
+        assert not hasattr(caught.value, "remediation")
+
+
+def test_sorting_normalizes_blank_and_non_string_distribution_fields():
+    points = [
+        Point(entry_point("a", "a", dist=(" ", "2"))),
+        Point(entry_point("a", "a", dist=(None, 1))),
+        Point(entry_point("a", "a", dist=("x", "1"))),
+    ]
+    registry = ProviderRegistry(entry_points=lambda: points)
+    assert registry.discover() == (
+        ProviderEntry("a", "a", None, None),
+        ProviderEntry("a", "a", None, "2"),
+        ProviderEntry("a", "a", "x", "1"),
+    )
+
+
 @pytest.mark.parametrize(
     ("kwargs", "error", "message"),
     [

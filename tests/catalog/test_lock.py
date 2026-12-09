@@ -102,8 +102,10 @@ representation = "xdm-document"
 
 def _zip_bytes():
     buffer = BytesIO()
+    info = ZipInfo("member.xsd", date_time=(1980, 1, 1, 0, 0, 0))
+    info.create_system = 3
     with ZipFile(buffer, "w", ZIP_STORED) as archive:
-        archive.writestr(ZipInfo("member.xsd", date_time=(1980, 1, 1, 0, 0, 0)), MEMBER)
+        archive.writestr(info, MEMBER)
     return buffer.getvalue()
 
 
@@ -408,6 +410,31 @@ def test_read_order_and_existing_validator_messages():
         assert message in str(caught.value)
 
 
+def test_malformed_map_entries_report_the_sorted_first_pointer():
+    cases = [
+        (
+            "aliases",
+            {"catalog:demo/schema/zeta": 1, "catalog:demo/schema/alpha": 1},
+            "/aliases/catalog:demo~1schema~1alpha",
+        ),
+        ("manifests", {"zzz": [], "aaa": []}, "/manifests/aaa"),
+        (
+            "resources",
+            {
+                "catalog:demo/resource/zeta@1": [],
+                "catalog:demo/resource/alpha@1": [],
+            },
+            "/resources/catalog:demo~1resource~1alpha@1",
+        ),
+    ]
+    for section, entries, pointer in cases:
+        document = json.loads(_fixture_text())
+        document[section].update(entries)
+        with pytest.raises(CatalogLockError) as caught:
+            CatalogLock.from_json(json.dumps(document))
+        assert caught.value.pointer == pointer
+
+
 def test_path_validation_reuses_record_rules():
     doc = json.loads(_fixture_text())
     resource = doc["resources"][DIRECT_ID]
@@ -541,6 +568,16 @@ def test_manifest_identity_collision_rejected_and_equal_evidence_deduplicated():
         assert entry["distribution"] == distribution
         assert entry["distribution_version"] == version
         assert lock.verify(_catalog(root, extra=offers[::-1])) == ()
+
+
+def test_manifest_identity_collision_is_reported_by_verify():
+    catalog = _catalog()
+    lock = CatalogLock.create(catalog, PROFILE, aliases=[ALIAS])
+    colliding = _catalog(MANIFEST, extra=(ManifestOffer(HEADER + ALIAS_TABLE, "lock.toml"),))
+    with pytest.raises(CatalogConflict) as caught:
+        lock.verify(colliding)
+    assert str(caught.value) == "the manifest identity 'lock.toml' denotes two different manifests"
+    assert not hasattr(caught.value, "pointer")
 
 
 def _assert_mismatch(
@@ -886,6 +923,15 @@ def test_update_rerecords_only_the_selected_items(selection):
     )
     assert changed.lock.verify(new, overlay=_overlay(action="another")) == ()
     assert lock.to_json() == _fixture_text()
+
+
+def test_update_rejects_the_same_overlay_id_on_another_base(selection):
+    catalog, _, _ = selection
+    lock = CatalogLock.create(catalog, PROFILE, overlay=_overlay())
+    text = lock.to_json()
+    with pytest.raises(CatalogConflict, match="targets"):
+        lock.update(catalog, overlay=_overlay(base=PROFILE[:-1] + "2"))
+    assert lock.to_json() == text
 
 
 def test_offline_resolution_repeats_and_propagates_cache_errors(selection, tmp_path):

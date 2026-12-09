@@ -148,6 +148,11 @@ def _enumerator(value: _Enumerator | None) -> _Enumerator:
     return value
 
 
+def _diagnostic(value: object) -> str | None:
+    """Return a nonblank string diagnostic, or ``None``."""
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def _entry(point: importlib.metadata.EntryPoint) -> ProviderEntry:
     name, value, group = point.name, point.value, point.group
     if not name.strip() or not value.strip() or group != _GROUP:
@@ -156,7 +161,10 @@ def _entry(point: importlib.metadata.EntryPoint) -> ProviderEntry:
         )
     distribution = getattr(point, "dist", None)
     return ProviderEntry(
-        name, value, getattr(distribution, "name", None), getattr(distribution, "version", None)
+        name,
+        value,
+        _diagnostic(getattr(distribution, "name", None)),
+        _diagnostic(getattr(distribution, "version", None)),
     )
 
 
@@ -277,7 +285,7 @@ def _validated_probe(
             f"{adapter} reports capabilities the record does not declare: {', '.join(sorted(extra))}",
         )
     if not result.available:
-        reason = result.details.get("reason", "unavailable")
+        reason = result.details.get("reason") or "unavailable"
         return replace(result, details=_details(reason, elapsed, entry, result.details))
 
     missing = sorted(declared - result.capabilities)
@@ -305,6 +313,12 @@ class ProviderRegistry:
     ``entry_points`` optionally supplies the provider group's metadata.
     ``paths`` and ``environment`` are keyed by canonical provider ID, and the
     registry owns a copy of each slice.
+
+    A factory or adapter must not call :meth:`register`, :meth:`configure` or
+    :meth:`invalidate` on the same registry during discovery or probing. The
+    registry holds a non-reentrant lock for the whole probe, so such a callback
+    deadlocks; a reentrant invalidation would also leave the outer probe free
+    to cache a result that the invalidation had already dropped.
 
     :raises TypeError: An argument has the wrong type or the budget is invalid.
     :raises ProviderRegistryError: A configuration key is not a canonical provider ID.
@@ -375,7 +389,7 @@ class ProviderRegistry:
         return discovery
 
     def discover(self) -> tuple[ProviderEntry, ...]:
-        """List entry points in metadata order by name, target, distribution, and version.
+        """List entry points sorted by name, target, distribution, and version.
 
         The registry enumerates at most once. Duplicate names remain visible;
         discovery does not load factories. Enumerator errors propagate unchanged.
@@ -450,7 +464,9 @@ class ProviderRegistry:
         Probes within one registry are serialized. The registry measures normal
         probe returns and cannot interrupt a running probe; the adapter must
         enforce the time budget on any process it starts. The probe never
-        transforms a document or installs anything.
+        transforms a document or installs anything. An adapter or factory must
+        not call :meth:`register`, :meth:`configure` or :meth:`invalidate` on
+        this registry while it is probed: the probe lock is not reentrant.
 
         :raises TypeError: ``provider`` is not a record, ID, or string.
         :raises CatalogIdentityError: ``provider`` is not canonical text.

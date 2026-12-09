@@ -37,11 +37,15 @@ class CatalogIdentityError(CatalogError):
 
     ``pointer`` locates the error in a manifest, if available. ``path`` holds
     the keys and array indices relative to a constructor's input table.
+
+    :raises TypeError: ``pointer`` is neither a string nor ``None``.
     """
 
     def __init__(
         self, message: str, *, pointer: str | None = None, path: tuple[str | int, ...] = ()
     ) -> None:
+        if pointer is not None and not isinstance(pointer, str):
+            raise TypeError("pointer must be a string or None")
         super().__init__(message)
         self.pointer = pointer
         self.path = path
@@ -54,11 +58,15 @@ class CatalogDefinitionError(CatalogError):
     Records constructed in code have no manifest pointer. ``path`` holds the
     keys and array indices relative to a constructor's input table; it is
     empty when no individual field can be identified.
+
+    :raises TypeError: ``pointer`` is neither a string nor ``None``.
     """
 
     def __init__(
         self, message: str, *, pointer: str | None = None, path: tuple[str | int, ...] = ()
     ) -> None:
+        if pointer is not None and not isinstance(pointer, str):
+            raise TypeError("pointer must be a string or None")
         super().__init__(message)
         self.pointer = pointer
         self.path = path

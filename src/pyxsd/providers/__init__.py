@@ -23,8 +23,12 @@ def __getattr__(name: str) -> Any:
         from pyxsd.providers import base
 
         return getattr(base, name)
-    if name in {"ProviderEntry", "ProviderProbeError", "ProviderRegistry", "ProviderRegistryError"}:
+    if name in {"ProviderEntry", "ProviderRegistry"}:
         from pyxsd.providers import registry
 
-        return getattr(registry, f"_{name}" if name.endswith("Error") else name)
+        return getattr(registry, name)
+    if name in {"ProviderProbeError", "ProviderRegistryError"}:
+        from pyxsd.catalog import errors
+
+        return getattr(errors, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

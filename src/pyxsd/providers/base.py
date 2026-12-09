@@ -66,7 +66,10 @@ class ProviderAdapter(Protocol):
     def probe(self, context: ProviderContext) -> ProviderProbe:
         """Report capabilities without transforming a document or installing anything.
 
-        Enforce ``context.probe_timeout`` on any process the probe starts.
+        Enforce ``context.probe_timeout`` on any process the probe starts. The
+        probe must not call ``register()``, ``configure()`` or ``invalidate()``
+        on the registry that is probing it: that registry holds a non-reentrant
+        lock for the whole probe, so such a callback deadlocks.
         """
 
 

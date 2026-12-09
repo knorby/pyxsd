@@ -299,6 +299,7 @@ def _collect(element: ET.Element, uri: str, parent_base: str, entries: list[_Ent
         if local == "group":
             _collect(child, uri, base, entries)
         elif local in _INERT:
+            _element_base(parent_base, child, uri)
             attribute = _INERT[local]
             value = child.get(attribute)
             if value is not None and value != "":
@@ -323,26 +324,26 @@ def _longest(
 
 
 def _match(
-    entries: tuple[_Entry, ...], lookup: str, reference: str, family: _Family
+    entries: tuple[_Entry, ...], escaped_lookup: str, raw_reference: str, family: _Family
 ) -> _Entry | None:
-    """Select one entry for *lookup* in the section 7.1.2/7.2.2 order.
+    """Select one entry for the escaped lookup in the section 7.1.2/7.2.2 order.
 
-    :raises UnsupportedCatalogEntry: A delegate entry matches *reference*.
+    :raises UnsupportedCatalogEntry: A delegate entry matches *raw_reference*.
     """
     for entry in entries:
-        if entry.kind == family.exact and entry.match == lookup:
+        if entry.kind == family.exact and entry.match == escaped_lookup:
             return entry
     for kind, matches in (
-        (family.rewrite, lookup.startswith),
-        (family.suffix, lookup.endswith),
+        (family.rewrite, escaped_lookup.startswith),
+        (family.suffix, escaped_lookup.endswith),
     ):
         best = _longest(entries, kind, matches)
         if best is not None:
             return best
-    delegate = _longest(entries, family.delegate, lookup.startswith)
+    delegate = _longest(entries, family.delegate, escaped_lookup.startswith)
     if delegate is not None:
         raise UnsupportedCatalogEntry(
-            f"catalog entry {delegate.kind} matches {reference} and is not supported"
+            f"catalog entry {delegate.kind} matches {raw_reference} and is not supported"
         )
     return None
 
@@ -556,9 +557,9 @@ class XmlCatalogResolver:
             raise TypeError("system must be a string")
         return self._locate(system, _SYSTEM)
 
-    def _locate(self, reference: str, family: _Family) -> CatalogResolution | None:
+    def _locate(self, raw_reference: str, family: _Family) -> CatalogResolution | None:
         try:
-            lookup = _escaped_reference(reference, reject_userinfo=False)
+            escaped_lookup = _escaped_reference(raw_reference, reject_userinfo=False)
         except ValueError:
             return None
         catalog = self._root
@@ -571,7 +572,14 @@ class XmlCatalogResolver:
                     "from the configured documents"
                 ) from exc
         return self._walk(
-            self._root_uri, catalog, lookup, reference, family, depth=0, path=(), loaded=[1]
+            self._root_uri,
+            catalog,
+            escaped_lookup,
+            raw_reference,
+            family,
+            depth=0,
+            path=(),
+            loaded=[self._root_uri],
         )
 
     def _read(self, uri: str) -> bytes | bytearray | memoryview:
@@ -586,20 +594,20 @@ class XmlCatalogResolver:
         self,
         uri: str,
         catalog: XmlCatalog,
-        lookup: str,
-        reference: str,
+        escaped_lookup: str,
+        raw_reference: str,
         family: _Family,
         *,
         depth: int,
         path: tuple[str, ...],
-        loaded: list[int],
+        loaded: list[str],
     ) -> CatalogResolution | None:
         path = (*path, uri)
-        entry = _match(catalog._entries, lookup, reference, family)
+        entry = _match(catalog._entries, escaped_lookup, raw_reference, family)
         if entry is not None:
             location = entry.target
             if entry.kind == family.rewrite:
-                location += lookup[len(entry.match) :]
+                location += escaped_lookup[len(entry.match) :]
             return CatalogResolution(location, path)
         for next_catalog in catalog._entries:
             if next_catalog.kind != "nextCatalog":
@@ -614,11 +622,11 @@ class XmlCatalogResolver:
                 raise CatalogDefinitionError(
                     f"catalog nextCatalog depth exceeds max_depth={self._limits.max_depth}"
                 )
-            if loaded[0] + 1 > self._limits.max_catalogs:
+            if len(loaded) + 1 > self._limits.max_catalogs:
                 raise CatalogDefinitionError(
                     f"catalog resolution exceeds max_catalogs={self._limits.max_catalogs}"
                 )
-            loaded[0] += 1
+            loaded.append(target)
             try:
                 document = self._load(target)
             except (KeyError, OSError) as exc:
@@ -632,8 +640,8 @@ class XmlCatalogResolver:
             resolution = self._walk(
                 target,
                 document,
-                lookup,
-                reference,
+                escaped_lookup,
+                raw_reference,
                 family,
                 depth=depth + 1,
                 path=path,
