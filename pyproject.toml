@@ -201,6 +201,7 @@ module = [
     "pyxsd.source_spans",
     "pyxsd.remote",
     "pyxsd.catalog.*",
+    "pyxsd.providers.*",
     "pyxsd.resource_refs",
     "pyxsd.schematron.*",
     "pyxsd.mcp.*",
