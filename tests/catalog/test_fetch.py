@@ -28,6 +28,8 @@ from pyxsd.catalog import (
     FetchMode,
     ResourceCache,
     ResourceFetcher,
+    ResourceLimits,
+    ResourceUnavailable,
     ResourceVerificationError,
     VerifiedResourceStore,
 )
@@ -83,7 +85,74 @@ def test_on_demand_tracks_mapped_redirects_and_final_identity(catalog, store):
     view = catalog.fetch([REF], store, policy)[0]
     assert view.origins[0].chain == (ROOT, MID, hop, FINAL)
     assert view.origins[0].source_id == catalog.resolve(REF).provenance.source_id
-    assert transport.limits[1].response_bytes <= transport.limits[0].response_bytes
+    remaining = store.limits.source_bytes - len(b"redirect")
+    assert transport.limits[1].response_bytes == min(remote.limits.response_bytes, remaining)
+
+
+BUDGET_CONTENT = b"abcd"
+REDIRECT_BODY = b"123456"
+
+
+def budget_transport():
+    return Transport(
+        {
+            ROOT: response(ROOT, REDIRECT_BODY, status=302, headers={"Location": MID}),
+            MID: response(MID, BUDGET_CONTENT),
+        }
+    )
+
+
+def assert_nothing_published(store, catalog):
+    record = catalog.resolve(REF)
+    assert not (store.cache.root / "objects" / "sha256" / record.sha256).exists()
+    assert not (store.cache.root / "metadata" / f"{record.sha256}.json").exists()
+
+
+def test_on_demand_source_budget_rejects_the_aggregate_before_publication(tmp_path, store):
+    catalog = load_catalog(tmp_path, entry("root", url=ROOT, content=BUDGET_CONTENT))
+    transport = budget_transport()
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    limited = VerifiedResourceStore(store.cache, ResourceLimits(source_bytes=8))
+    policy = CatalogResourcePolicy(catalog, remote, store=limited, fetch_mode=FetchMode.ON_DEMAND)
+    with pytest.raises(ResourceVerificationError) as caught:
+        policy.read(REF, base=None, purpose="schema")
+    summary = "the resource exceeds ResourceLimits.source_bytes"
+    assert str(caught.value) == summary
+    assert caught.value.remediation.summary == summary
+    assert_nothing_published(limited, catalog)
+    with pytest.raises(ResourceUnavailable):
+        CatalogResourcePolicy(catalog, remote, store=limited).read(REF, base=None, purpose="schema")
+    assert transport.requests == [ROOT, MID]
+
+
+def test_bulk_fetch_source_budget_rejects_the_aggregate_before_publication(tmp_path, store):
+    catalog = load_catalog(tmp_path, entry("root", url=ROOT, content=BUDGET_CONTENT))
+    transport = budget_transport()
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    limited = VerifiedResourceStore(store.cache, ResourceLimits(source_bytes=8))
+    policy = CatalogResourcePolicy(catalog, remote, store=limited, fetch_mode=FetchMode.ON_DEMAND)
+    with pytest.raises(ResourceVerificationError) as caught:
+        catalog.fetch([REF], limited, policy)
+    assert caught.value.remediation.configuration_keys == ()
+    assert caught.value.remediation.summary == ("the resource exceeds ResourceLimits.source_bytes")
+    assert_nothing_published(limited, catalog)
+    assert transport.requests == [ROOT, MID]
+
+
+def test_source_budget_that_exactly_fits_publishes_the_resource(tmp_path, store):
+    catalog = load_catalog(tmp_path, entry("root", url=ROOT, content=BUDGET_CONTENT))
+    transport = budget_transport()
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    limited = VerifiedResourceStore(store.cache, ResourceLimits(source_bytes=10))
+    policy = CatalogResourcePolicy(catalog, remote, store=limited, fetch_mode=FetchMode.ON_DEMAND)
+    assert policy.read(REF, base=None, purpose="schema").content == BUDGET_CONTENT
+    record = catalog.resolve(REF)
+    assert (limited.cache.root / "objects" / "sha256" / record.sha256).read_bytes() == (
+        BUDGET_CONTENT
+    )
+    offline = CatalogResourcePolicy(catalog, remote, store=limited)
+    assert offline.read(REF, base=None, purpose="schema").content == BUDGET_CONTENT
+    assert transport.requests == [ROOT, MID]
 
 
 def test_bulk_digest_failure_leaves_earlier_resource_cached(tmp_path, store):

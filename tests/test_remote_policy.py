@@ -122,6 +122,18 @@ def response(
     return RemoteResponse(url, status, headers or {}, body)
 
 
+class BudgetTransport(FakeTransport):
+    """A fake transport that also records the limits of every request."""
+
+    def __init__(self, responses: dict[str, Any]) -> None:
+        super().__init__(responses)
+        self.limits: list[RemoteLimits] = []
+
+    def fetch(self, url: str, *, limits: RemoteLimits) -> RemoteResponse:
+        self.limits.append(limits)
+        return super().fetch(url, limits=limits)
+
+
 def remote_policy(
     transport: FakeTransport, *, resolver: Any = None, **kwargs: Any
 ) -> RemoteResourcePolicy:
@@ -346,6 +358,85 @@ def test_retrieval_budget_is_per_hop(monkeypatch, limit):
                 )
             else:
                 assert first.response_bytes == 3
+
+
+def test_source_budget_rejects_an_oversized_final_response_after_a_redirect():
+    transport = BudgetTransport(
+        {
+            ROOT: response(ROOT, b"123456", status=302, headers={"Location": MID}),
+            MID: response(MID, b"abcdef"),
+        }
+    )
+    policy = remote_policy(transport)
+    with (
+        pytest.raises(remote_module._SourceBudgetExceeded) as caught,
+        policy._retrieval_budget(deadline=None, source_bytes=8),
+    ):
+        policy._fetch(ROOT, depth=0, closure=policy._standalone)
+    assert str(caught.value) == (f"the response from '{MID}' exceeds the remaining source_bytes=2")
+    assert transport.requests == [ROOT, MID]
+    assert [limits.response_bytes for limits in transport.limits] == [8, 2]
+
+
+def test_source_budget_rejects_a_first_response_above_its_clamp():
+    transport = BudgetTransport({ROOT: response(ROOT, b"123456789")})
+    policy = remote_policy(transport)
+    with (
+        pytest.raises(remote_module._SourceBudgetExceeded) as caught,
+        policy._retrieval_budget(deadline=None, source_bytes=8),
+    ):
+        policy._fetch(ROOT, depth=0, closure=policy._standalone)
+    assert str(caught.value) == (f"the response from '{ROOT}' exceeds the remaining source_bytes=8")
+    assert transport.requests == [ROOT]
+    assert [limits.response_bytes for limits in transport.limits] == [8]
+
+
+def test_source_budget_exhausted_by_a_redirect_stops_before_the_next_request():
+    transport = BudgetTransport(
+        {ROOT: response(ROOT, b"12345678", status=302, headers={"Location": MID})}
+    )
+    policy = remote_policy(transport)
+    with (
+        pytest.raises(remote_module._SourceBudgetExceeded) as caught,
+        policy._retrieval_budget(deadline=None, source_bytes=8),
+    ):
+        policy._fetch(ROOT, depth=0, closure=policy._standalone)
+    assert str(caught.value) == f"the retrieval of '{MID}' exhausted source_bytes"
+    assert transport.requests == [ROOT]
+    assert [limits.response_bytes for limits in transport.limits] == [8]
+
+
+def test_source_budget_accepts_an_aggregate_that_exactly_fits():
+    transport = BudgetTransport(
+        {
+            ROOT: response(ROOT, b"123456", status=302, headers={"Location": MID}),
+            MID: response(MID, b"ab"),
+        }
+    )
+    policy = remote_policy(transport)
+    with policy._retrieval_budget(deadline=None, source_bytes=8):
+        final, content, later = policy._fetch(ROOT, depth=0, closure=policy._standalone)
+        assert policy._budget.get().remaining_bytes == 0
+    assert (final, content, later) == (MID, b"ab", (MID,))
+    assert [limits.response_bytes for limits in transport.limits] == [8, 2]
+
+
+def test_source_budget_larger_than_the_policy_keeps_the_base_oversize_error():
+    transport = BudgetTransport({ROOT: response(ROOT, b"12345")})
+    policy = remote_policy(transport, limits=RemoteLimits(response_bytes=4))
+    with (
+        pytest.raises(ResourcePolicyError) as caught,
+        policy._retrieval_budget(deadline=None, source_bytes=8),
+    ):
+        policy._fetch(ROOT, depth=0, closure=policy._standalone)
+    assert type(caught.value) is ResourcePolicyError
+    assert str(caught.value) == f"the response from '{ROOT}' exceeds response_bytes=4"
+    assert transport.requests == [ROOT]
+    assert [limits.response_bytes for limits in transport.limits] == [4]
+
+
+def test_source_budget_error_is_a_remote_transport_error():
+    assert issubclass(remote_module._SourceBudgetExceeded, RemoteTransportError)
 
 
 # --- the authorization matrix -------------------------------------------------

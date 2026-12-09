@@ -17,7 +17,7 @@ from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import ResourceRecord, _resource_url
 from pyxsd.catalog.resources import ResolvedResource, ResourceOrigin, _package_path
 from pyxsd.pipeline.errors import Remediation
-from pyxsd.remote import RemoteResourcePolicy, _pivot_error
+from pyxsd.remote import RemoteResourcePolicy, _pivot_error, _SourceBudgetExceeded
 from pyxsd.resource_policy import ResourceData, ResourcePolicy, ResourcePolicyError, ResourcePurpose
 from pyxsd.resource_refs import classify_resource, resolve_reference
 
@@ -99,14 +99,16 @@ def _resolve_record(
             final, content, chain = remote._fetch_authorized(
                 url, base=base, purpose=purpose, chain=() if candidate is None else (url, candidate)
             )
+    except _SourceBudgetExceeded as exc:
+        raise ResourceVerificationError(
+            _SOURCE_BYTES, remediation=Remediation(_SOURCE_BYTES)
+        ) from exc
     except ResourcePolicyError:
         raise
     except Exception as exc:
         if time.monotonic() >= deadline:
             raise ResourceVerificationError(_TIMEOUT, remediation=Remediation(_TIMEOUT)) from exc
         raise
-    if len(content) > limits.source_bytes:
-        raise ResourceVerificationError(_SOURCE_BYTES, remediation=Remediation(_SOURCE_BYTES))
     if time.monotonic() >= deadline:
         raise ResourceVerificationError(_TIMEOUT, remediation=Remediation(_TIMEOUT))
     try:

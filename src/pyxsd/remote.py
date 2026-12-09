@@ -64,6 +64,10 @@ class RemoteTransportError(PyXSDError):
     """A bounded remote fetch failed; no response is available."""
 
 
+class _SourceBudgetExceeded(RemoteTransportError):
+    """A retrieval consumed its whole ``source_bytes`` budget."""
+
+
 @dataclass(frozen=True)
 class RemoteLimits:
     """Finite budgets for remote retrieval and the XML it admits.
@@ -914,7 +918,7 @@ class RemoteResourcePolicy:
             )
         if budget.remaining_bytes is not None:
             if budget.remaining_bytes <= 0:
-                raise RemoteTransportError(f"the retrieval of '{url}' exhausted source_bytes")
+                raise _SourceBudgetExceeded(f"the retrieval of '{url}' exhausted source_bytes")
             limits = replace(
                 limits, response_bytes=min(limits.response_bytes, budget.remaining_bytes)
             )
@@ -938,12 +942,19 @@ class RemoteResourcePolicy:
             response = self._transport.fetch(current, limits=limits)
             size = len(response.content)
             if budget is not None and budget.remaining_bytes is not None:
-                budget.remaining_bytes -= size
+                clamped = limits.response_bytes < self.limits.response_bytes
+                if clamped and size > limits.response_bytes:
+                    raise _SourceBudgetExceeded(
+                        f"the response from '{current}' exceeds the remaining "
+                        f"source_bytes={limits.response_bytes}"
+                    )
             if size > self.limits.response_bytes:
                 raise ResourcePolicyError(
                     f"the response from '{current}' exceeds "
                     f"response_bytes={self.limits.response_bytes}"
                 )
+            if budget is not None and budget.remaining_bytes is not None:
+                budget.remaining_bytes -= size
             closure.closure_bytes += size
             if closure.closure_bytes > self.limits.closure_bytes:
                 raise ResourcePolicyError(
