@@ -1,4 +1,20 @@
-"""Discover installed provider factories and probe their capabilities."""
+"""Discover installed provider capabilities lazily and probe them without installing.
+
+Only entry points in the ``pyxsd.providers`` group are read. Constructing a
+:class:`ProviderRegistry` enumerates nothing; an entry point's ``.load()`` runs
+only when that provider is probed. A factory takes no arguments and returns an
+adapter whose ``probe(context)`` reports capabilities. Expected absence returns
+an unavailable :class:`ProviderProbe` with display-only remediation; a malformed
+adapter or an unexpected probe exception raises :class:`ProviderProbeError` and
+is not misreported as document invalidity. Observed provider names and versions
+are diagnostics, never catalog lock inputs. A probe never installs a
+distribution and never executes a document transform.
+
+:meth:`ProviderRegistry.probe` serializes probes within one registry and holds
+a non-reentrant lock for the whole probe, so an adapter or factory must not call
+back into the same registry. A path or environment change creates a new
+configuration token and invalidates only that provider's probes.
+"""
 
 from typing import TYPE_CHECKING, Any
 

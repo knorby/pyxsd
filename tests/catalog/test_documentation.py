@@ -1,0 +1,293 @@
+"""The catalog and provider guides are indexed and state their contracts."""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DOCS = ROOT / "docs"
+PAGES = ("catalog.md", "providers.md")
+
+RECORD_TYPES = (
+    "ResourceRecord",
+    "SchemaRecord",
+    "FormatRecord",
+    "ProfileRecord",
+    "TransformRecord",
+    "ProviderRecord",
+)
+
+SUPPORTED_OASIS = (
+    "catalog",
+    "group",
+    "uri",
+    "uriSuffix",
+    "rewriteURI",
+    "system",
+    "systemSuffix",
+    "rewriteSystem",
+    "nextCatalog",
+)
+
+
+def _doc(name: str) -> str:
+    return (DOCS / name).read_text(encoding="utf-8")
+
+
+def _root(name: str) -> str:
+    return (ROOT / name).read_text(encoding="utf-8")
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _lower(text: str) -> str:
+    return _flat(text).lower()
+
+
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=[.!?])\s+", _flat(text))
+
+
+def _lower_sentences(text: str) -> list[str]:
+    return [sentence.lower() for sentence in _sentences(text)]
+
+
+def _has_sentence(text: str, *parts: str, lower: bool = False) -> bool:
+    source = _lower_sentences(text) if lower else _sentences(text)
+    wanted = tuple(part.lower() for part in parts) if lower else parts
+    return any(all(part in sentence for part in wanted) for sentence in source)
+
+
+def _lead(text: str) -> str:
+    return text.split("\n## ", 1)[0].lower()
+
+
+def test_guides_are_indexed():
+    for page in PAGES:
+        assert (DOCS / page).is_file(), page
+    index = _doc("index.md")
+    toctree_blocks = re.findall(r"```\{toctree\}\n(.*?)```", index, re.S)
+    entries = {line.strip() for block in toctree_blocks for line in block.splitlines()}
+    assert {"catalog", "providers"} <= entries
+    for name in ("catalog", "providers"):
+        assert f"{{doc}}`{name}`" in index, name
+
+
+def test_catalog_guide_names_all_six_record_types():
+    text = _flat(_doc("catalog.md"))
+    for name in RECORD_TYPES:
+        assert name in text, name
+
+
+def test_catalog_guide_documents_offline_and_explicit_fetch():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    for token in ("FetchMode.OFFLINE", "ON_DEMAND", "Catalog.fetch", "ResourceUnavailable"):
+        assert token in flat, token
+    assert _has_sentence(text, "FetchMode.OFFLINE", "default")
+    assert _has_sentence(text, "ResourceUnavailable", "Catalog.fetch")
+
+
+def test_catalog_guide_documents_exact_local_overrides():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    for token in ("FileCatalogSource", "overrides="):
+        assert token in flat, token
+    assert _has_sentence(text, "canonical", "exact", lower=True)
+    assert _has_sentence(text, "installed", "override", "cannot", lower=True)
+
+
+def test_catalog_guide_documents_structural_overlays():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    for token in ("ProfileOverlay", "AddAction", "RemoveAction", "ReplaceAction"):
+        assert token in flat, token
+    assert "ordered" in flat.lower()
+    assert "base profile" in flat.lower()
+    assert _has_sentence(text, "settings", "validation", "remove", lower=True)
+
+
+def test_catalog_guide_documents_resource_and_member_locks():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    for token in ("CatalogLock", "SHA-256", "archive", "member", "informational"):
+        assert token in flat, token
+    assert _has_sentence(text, "distribution version", "stale", lower=True)
+    assert _has_sentence(text, "manifest", "sha-256", lower=True)
+
+
+def test_catalog_guide_has_no_provider_release_pins():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    pinned = [sentence for sentence in _sentences(text) if "release pin" in sentence.lower()]
+    assert pinned
+    for sentence in pinned:
+        assert re.search(r"\b(?:no|not|never)\b", sentence.lower()), sentence
+    assert "diagnostic" in flat.lower()
+    assert not re.search(r"(?:requires?|pins?|inputs?)[^.]*release pin", flat.lower())
+
+
+def test_catalog_guide_names_only_supported_oasis_entries():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    for name in SUPPORTED_OASIS:
+        assert re.search(rf"`{re.escape(name)}`", flat), name
+    assert _has_sentence(text, "public", "delegatePublic", "inert", lower=True)
+    assert _has_sentence(text, "delegateURI", "delegateSystem", "UnsupportedCatalogEntry")
+    lowered = flat.lower()
+    for phrase in (
+        "full oasis",
+        "oasis conformance",
+        "resolves public",
+        "resolves delegate",
+        "supports all oasis",
+    ):
+        assert phrase not in lowered, phrase
+
+
+def test_catalog_guide_documents_the_fail_closed_next_catalog_deviation():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    lowered = flat.lower()
+    for phrase in ("`nextCatalog`", "missing or unreadable", "CatalogDefinitionError"):
+        assert phrase in flat, phrase
+    assert "fails closed" in lowered
+    assert "deliberate" in lowered
+
+
+def test_providers_guide_documents_paths_and_remediation():
+    text = _doc("providers.md")
+    flat = _flat(text)
+    for token in (
+        "ProviderEntry",
+        "paths=",
+        "configure(",
+        "invalidate(",
+        "ProviderProbe",
+        "available",
+        "Remediation",
+        "ProviderProbeError",
+    ):
+        assert token in flat, token
+    assert _has_sentence(text, "path change", "invalidate", "only", lower=True)
+
+
+def test_providers_guide_documents_absence_and_no_installation():
+    text = _doc("providers.md")
+    lowered = _lower(text)
+    assert "unavailable" in lowered and "broken" in lowered
+    assert "never installs" in lowered or "does not install" in lowered
+    assert "does not execute" in lowered
+    assert "observed" in lowered and "diagnostic" in lowered
+    for phrase in ("automatically installs", "will install", "runs transforms"):
+        assert phrase not in lowered, phrase
+
+
+def test_guides_document_the_separate_distribution():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    for token in (
+        "pyxsd-catalog",
+        "official",
+        "pyxsd_catalog.manifests",
+        "catalog_version",
+        "manifest_revision",
+        "informational",
+    ):
+        assert token in flat, token
+    assert "0.1.0" not in flat
+    assert "1.5.0" not in flat
+    assert "pip install pyxsd-catalog" not in flat.lower()
+    assert "uv build catalog --offline" in flat
+
+
+def test_guides_distinguish_integrity_from_trust_and_detection_from_execution():
+    catalog_text = _lower(_doc("catalog.md"))
+    provider_text = _lower(_doc("providers.md"))
+    assert "publisher" in catalog_text and "integrity" in catalog_text
+    assert "capability" in provider_text and "execution" in provider_text
+
+
+def test_guides_lead_with_capabilities():
+    catalog_lead = _lead(_doc("catalog.md"))
+    for word in ("offline", "verified", "reuse"):
+        assert word in catalog_lead, word
+    provider_lead = _lead(_doc("providers.md"))
+    for word in ("lazy", "capabilit", "remediation"):
+        assert word in provider_lead, word
+    for lead in (catalog_lead, provider_lead):
+        for forbidden in ("experimental", "limitation", "not supported"):
+            assert forbidden not in lead, forbidden
+
+
+def test_guides_carry_no_markers_or_unsupported_claims():
+    forbidden = (
+        "generated by",
+        "rendered by",
+        "docs/superpowers",
+        "/users/",
+        "xslt replacement",
+        "browser xslt",
+        "full oasis",
+        "oasis conformance",
+        "automatically installs",
+        "will install",
+    )
+    for page in PAGES:
+        lowered = _lower(_doc(page))
+        for phrase in forbidden:
+            assert phrase not in lowered, (page, phrase)
+
+
+def test_readme_index_changelog_capability_lists():
+    readme = _flat(_root("README.md"))
+    lowered = readme.lower()
+    assert "catalog.html" in readme and "providers.html" in readme
+    assert "catalog record" in lowered and "verified" in lowered
+    assert "provider" in lowered and ("lazy" in lowered or "lazily" in lowered)
+    changelog = _root("CHANGELOG.md")
+    block = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+    assert "### Added" in block
+    assert "catalog.html" in block and "providers.html" in block
+
+
+def test_public_api_modules_include_both_facades():
+    conf = DOCS / "conf.py"
+    module = ast.parse(conf.read_text(encoding="utf-8"))
+    (registered,) = (
+        statement.value
+        for statement in module.body
+        if isinstance(statement, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "PUBLIC_API_MODULES"
+            for target in statement.targets
+        )
+    )
+    names = set(ast.literal_eval(registered.args[0]))
+    assert {"pyxsd.catalog", "pyxsd.providers"} <= names
+    assert not {
+        name
+        for name in names
+        if name.startswith("pyxsd.catalog.") or name.startswith("pyxsd.providers.")
+    }
+
+
+def test_catalog_guide_documents_the_type_aliases():
+    text = _doc("catalog.md")
+    for name in ("ActionValue", "NativeScalar", "NativeValue"):
+        assert f".. py:type:: pyxsd.catalog.{name}" in text, name
+
+
+def test_guide_python_blocks_parse():
+    blocks = [
+        block
+        for page in PAGES
+        for block in re.findall(r"^```python\n(.*?)^```", _doc(page), re.S | re.M)
+    ]
+    assert blocks
+    for block in blocks:
+        ast.parse(block)

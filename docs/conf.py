@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ copyright = "2026, the pyxsd contributors"
 author = "the pyxsd contributors"
 
 import pyxsd  # noqa: E402
-from pyxsd import pipeline  # noqa: E402
+from pyxsd import catalog, pipeline, providers  # noqa: E402
 
 #: Full version (MAJOR.MINOR.MICRO) shown in the docs header and search.
 release = pyxsd.__version__
@@ -70,7 +71,9 @@ copybutton_exclude = ".linenos"
 llms_txt_summary = (
     "XML schema processing in Python: XSD and RELAX NG bindings, Schematron "
     "validation, and schema-aware XSLT. Compile and inspect schemas, work with "
-    "runtime classes, convert XML/JSON/TOML data, and project models and records."
+    "runtime classes, convert XML/JSON/TOML data, project models and records, "
+    "resolve catalog records and verified offline resources, and probe "
+    "installed providers."
 )
 
 # --- External links (scheduled/manual only, never a per-PR gate) -------------
@@ -116,6 +119,7 @@ PUBLIC_API_MODULES = frozenset(
     {
         "pyxsd",
         "pyxsd.batch",
+        "pyxsd.catalog",
         "pyxsd.integrations",
         "pyxsd.integrations.arrow",
         "pyxsd.integrations.dataset",
@@ -135,6 +139,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.pipeline.selectors",
         "pyxsd.pipeline.sinks",
         "pyxsd.pipeline.values",
+        "pyxsd.providers",
         "pyxsd.relaxng",
         "pyxsd.relaxng.comparison",
         "pyxsd.relaxng.datatypes",
@@ -204,13 +209,20 @@ def replace_autodoc_annotations(app, what, name, obj, options, lines):
             recorded_annotations[parameter] = annotation
 
 
+PREFERRED_AMBIGUOUS_TARGETS = {
+    "Remediation": "pyxsd.pipeline.errors",
+    "ResourcePolicy": "pyxsd.resource_policy",
+    "ResourcePolicyError": "pyxsd.resource_policy",
+}
+
+
 def preferred_diagnostic_family(modname, name):
     """Return the family whose short diagnostic reference is preferred."""
-    if name not in {"ValidationIssue", "ValidationReport"}:
-        return None
-    if modname == "pyxsd.pipeline" or (modname or "").startswith("pyxsd.pipeline."):
-        return "pyxsd.pipeline.adapters"
-    return "pyxsd.validation"
+    if name in {"ValidationIssue", "ValidationReport"}:
+        if modname == "pyxsd.pipeline" or (modname or "").startswith("pyxsd.pipeline."):
+            return "pyxsd.pipeline.adapters"
+        return "pyxsd.validation"
+    return PREFERRED_AMBIGUOUS_TARGETS.get(name)
 
 
 class ReferencePythonDomain(PythonDomain):
@@ -273,14 +285,26 @@ class StaticImportFilter(logging.Filter):
 def prepare_api_templates(env):
     # AutoAPI cannot see imports guarded by TYPE_CHECKING. Autodoc can
     # resolve these exports directly through the package's lazy __getattr__.
-    env.globals["lazy_exports"] = {
-        package.__name__: [
-            (name, "class" if isinstance(getattr(package, name), type) else "function")
-            for name in package.__all__
-            if not name.startswith("_")
-        ]
-        for package in (pyxsd, pipeline)
-    }
+    # Type aliases are documented as types on their guide pages, so only
+    # classes and functions are emitted as autoclass/autofunction entries.
+    exports = {}
+    for package in (pyxsd, pipeline, catalog, providers):
+        members = []
+        for name in package.__all__:
+            if name.startswith("_"):
+                continue
+            member = getattr(package, name)
+            if package is providers and member.__module__ == "pyxsd.catalog.errors":
+                # These two provider errors are canonical on the catalog page;
+                # autodocumenting the re-export again would register a
+                # duplicate object target.
+                continue
+            if inspect.isclass(member):
+                members.append((name, "class"))
+            elif inspect.isfunction(member):
+                members.append((name, "function"))
+        exports[package.__name__] = members
+    env.globals["lazy_exports"] = exports
 
 
 autoapi_prepare_jinja_env = prepare_api_templates

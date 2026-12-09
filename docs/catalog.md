@@ -1,0 +1,260 @@
+(catalog-and-resources)=
+
+# Catalog records and verified resources
+
+```{eval-rst}
+.. meta::
+   :description: Declare catalog records in native TOML, resolve exact overrides and structural overlays, and reuse verified offline resources through portable locks.
+```
+
+## What catalogs enable
+
+A catalog declares resources, schemas, formats, profiles, transforms, and
+providers once, then resolves them deterministically for validation, binding,
+and processing workflows. Verified bytes are reused offline from a
+content-addressed cache, and a portable lock records the selected manifest and
+resource identity so a later run can prove it read the same inputs without
+contacting the network. The lock also lets a caller browse the verified members
+of an archive without a second cache implementation.
+
+Catalogs are declarative. A manifest supplies records and integrity pins; it
+does not contain executable content, does not fetch automatically, and does not
+install software.
+
+## Declare records in native TOML
+
+A manifest starts with the catalog contract and one plural table for each record
+kind:
+
+```toml
+catalog_version = 1
+namespace = "example"
+manifest_revision = "2026-12-06"
+
+[resources.invoice]
+revision = "1"
+url = "https://example.invalid/invoice.xsd"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+media_type = "application/xml"
+
+[schemas.invoice]
+revision = "1"
+language = "xsd"
+resource = "resource/invoice@1"
+
+[formats.invoice]
+revision = "1"
+representation = "xdm-document"
+
+[profiles.invoice]
+revision = "1"
+source_format = "format/invoice@1"
+actions = [
+  { id = "check", kind = "validate", schema = "schema/invoice@1" },
+]
+
+[aliases]
+"schema/legacy" = "schema/invoice@1"
+```
+
+The six record types are `ResourceRecord`, `SchemaRecord`, `FormatRecord`,
+`ProfileRecord`, `TransformRecord`, and `ProviderRecord`. Each exposes its
+canonical `id`, revision, description, provenance, and immutable extension data
+through `CatalogRecord`.
+
+`catalog_version` must be `1`. Unknown ordinary keys fail with the exact RFC
+6901 pointer and the expected keys. Optional extension data lives under
+`[extensions.<namespace>]`; `required_extensions` may name extensions the reader
+must support, and unsupported optional extension data is preserved without
+affecting core semantics.
+
+Canonical IDs use the form
+`catalog:<namespace>/<kind>/<name>@<record-revision>`. Record revisions version
+the catalog contract, not an installed provider release.
+
+## Load explicit and installed sources
+
+`FileCatalogSource` reads one explicit TOML file or a directory whose immediate
+`*.toml` children are read in sorted filename order. `PackageCatalogSource`
+reads sorted TOML resources through `importlib.resources` and never assumes a
+filesystem path. Neither scans recursively, the current directory, or the home
+directory.
+
+`Catalog.load` is explicit-only and never enumerates entry points.
+`Catalog.discover` owns installed discovery: with `installed=True` it enumerates
+the `pyxsd.catalog` entry-point group and appends those sources after the
+explicit ones. `discover(installed=False)` reads only the explicit sources.
+Enumeration order never selects a duplicate winner: two sources that define the
+same canonical ID fail with both source identities.
+
+## Apply exact local overrides
+
+A local explicit source may pass `overrides=` with a tuple of full canonical
+IDs. Installed sources cannot override a record; only an explicit local source
+may list the exact full canonical IDs in `overrides=`, and two explicit sources
+cannot override the same ID. An override replaces only those exact IDs and is
+recorded in resolution provenance.
+
+## Layer settings and structural overlays
+
+`CatalogSettings.layer(core, catalog, user, project, explicit)` applies five
+layers in that order. Later non-`None` values win, and alias and mirror maps
+merge by key. `mirrors` and `cache_root` are validated and carried for later
+use, but D3 does not consume them; the resource store is always passed
+explicitly. There is no process-global mutable configuration.
+
+A `ProfileOverlay` changes profile structure rather than configuration. It names
+one full base profile and an ordered operation tuple of `AddAction`,
+`RemoveAction`, and `ReplaceAction`; `apply()` returns a `ResolvedProfile`.
+Ordinary settings cannot remove validation; only an explicit `RemoveAction`
+inside an ordered `ProfileOverlay` over one full base profile can.
+
+## Fetch explicitly or reuse offline
+
+`CatalogResourcePolicy` serves a cache hit only after the recorded origins are
+authorized again, so possession of cache bytes never bypasses a currently denied
+URI. The default is `FetchMode.OFFLINE`. An offline miss raises
+`ResourceUnavailable`, whose remediation names `Catalog.fetch`. `ON_DEMAND`
+lets a miss consult the configured policy, but constructing a catalog or
+building a plan never enables network access by itself.
+
+`Catalog.fetch` is the explicit bulk operation. It may use the supplied policy's
+transport, verifies every returned byte against the manifest, and records the
+final URL, digest, and retrieval chain. `refresh=True` deliberately re-fetches
+and verifies; ordinary reads never mutate a resolved resource.
+
+## Verify resources and ZIP archives
+
+`VerifiedResourceStore` hashes the selected bytes and compares them with the
+expected source or member SHA-256 on every authoritative read. Provenance
+metadata cannot authorize altered bytes, and a corrupt object fails instead of
+being silently overwritten. `ResourceCache` stores immutable objects, extracted
+members, and provenance under a caller-supplied root; the caller never receives
+a mutable cache directory to modify.
+
+`ResourceLimits` bounds source bytes, member bytes, entry count, total expanded
+bytes, expansion ratio, materialized files, and fetch time. ZIP is supported as
+a resource container with POSIX entry names, duplicate and traversal rejection,
+and scoped extraction. ZIP support is not DOCX, EPUB, or TAR semantics, and
+executable permission bits are stripped.
+
+## Lock manifest and resource identity
+
+`CatalogLock` is deterministic, sorted, UTF-8 JSON with lock format `1`. For
+each contributing manifest, the lock records its source identity, revision, and
+exact SHA-256. For an archive it records the selected entry and the verified
+member SHA-256, and for a direct resource the expected content digest. A
+distribution version is informational provenance and never makes a lock stale
+by itself.
+
+The lock stores no provider release pin; observed provider versions are
+diagnostics and are never inputs to a lock. `CatalogLock.verify` checks the
+normative manifest, alias, record, overlay, and resource identity and stops at
+the first mismatch. `CatalogLock.resolve` never falls back to a new alias or
+manifest after a mismatch. `CatalogLock.update` is a separate deliberate
+operation with before and after provenance.
+
+A digest proves integrity, not publisher trust: it identifies the bytes the
+catalog expects, and the caller remains responsible for deciding whether that
+publisher is acceptable.
+
+## Map OASIS catalog locations
+
+`XmlCatalog` parses one OASIS XML Catalogs 1.1 document, and
+`XmlCatalogResolver` walks one document chain. The supported entries are
+`catalog`, `group`, `uri`, `uriSuffix`, `rewriteURI`, `system`,
+`systemSuffix`, `rewriteSystem`, and `nextCatalog`. Matching uses namespace,
+`xml:base`, document order, longest prefix or suffix, URI normalization, cycle
+detection, and configured depth and resource budgets.
+
+`public` and `delegatePublic` entries are recognized but inert. A matching
+`delegateURI` or `delegateSystem` raises `UnsupportedCatalogEntry`; a
+non-matching delegation entry falls through. `resolve_uri()` and
+`resolve_system()` return a location and nothing else; the pure `locate_uri()`
+and `locate_system()` lookups return the provenance. Nothing is fetched. This
+guide lists exactly the supported entries and makes no conformance claim.
+
+This implementation deliberately fails closed when a `nextCatalog` document is
+missing or unreadable: it raises `CatalogDefinitionError` naming the catalog URI
+instead of ignoring the document. That deviates from OASIS 1.1 section 8 so a
+broken chain cannot silently fall back to the original reference, which an
+on-demand policy might fetch.
+
+## Keep local manifests safe
+
+A relative manifest `path` resolves against the manifest source directory and
+must remain inside it unless the caller explicitly supplies an absolute local
+path. Absolute paths, `..`, backslashes, NUL characters, duplicate archive
+names, and encrypted archive members are rejected. Installed code that supplies
+a source is trusted machine code; the manifests it offers remain declarative.
+
+## The `pyxsd-catalog` distribution
+
+`pyxsd-catalog` is a separate declarative distribution. It contains no engine,
+provider, or domain code and no upstream archives. Its `official` entry point
+loads the `pyxsd_catalog.manifests` package, and every immediate `*.toml`
+resource of that package is a manifest. The manifest `catalog_version` and
+`manifest_revision` are the contract; the distribution version is informational
+provenance and never makes a lock stale.
+
+Build it locally from the repository without reaching the network:
+
+```sh
+uv build catalog --offline --out-dir /tmp/pyxsd-catalog-dist
+```
+
+## Type aliases
+
+The following describe native TOML action values, not additional runtime entry
+points:
+
+```{eval-rst}
+.. py:type:: pyxsd.catalog.ActionValue
+
+   One immutable native TOML action value: a scalar, list, or table.
+
+.. py:type:: pyxsd.catalog.NativeScalar
+
+   A native TOML scalar: string, integer, float, boolean, or date/time value.
+
+.. py:type:: pyxsd.catalog.NativeValue
+
+   A recursive native TOML value made of scalars, lists, and string-keyed
+   tables.
+```
+
+## Resolve a record
+
+```python
+from pyxsd.catalog import Catalog, CatalogSettings, FetchMode, FileCatalogSource
+
+catalog = Catalog.load(
+    [FileCatalogSource("catalog.toml")],
+    settings=CatalogSettings(fetch_mode=FetchMode.OFFLINE),
+)
+record = catalog.get("catalog:example/schema/invoice@1")
+```
+
+## Failure matrix
+
+| Situation | What the caller gets |
+| --- | --- |
+| A manifest names an unknown ordinary key | `CatalogDefinitionError` with the exact RFC 6901 pointer. |
+| Two sources define one canonical ID | `CatalogConflict` naming both source identities. |
+| An installed source declares an override, or two local sources override one ID | `CatalogConflict`. |
+| An offline read misses the cache | `ResourceUnavailable` whose remediation names `Catalog.fetch`. |
+| Cached bytes no longer match their pin | `ResourceVerificationError`; the object is not refreshed implicitly. |
+| An archive has a duplicate, traversal, or encrypted member | `ResourceVerificationError` or `CatalogDefinitionError` before member use. |
+| A resource exceeds a byte, entry, expansion, or time budget | `ResourceVerificationError` under the configured `ResourceLimits`. |
+| A lock's manifest, alias, record, overlay, or resource identity changed | `CatalogLockError` with a JSON Pointer; no fallback. |
+| A matching `delegateURI` or `delegateSystem` is resolved | `UnsupportedCatalogEntry`. |
+| A `nextCatalog` document is missing or unreadable | `CatalogDefinitionError` naming the URI; the chain fails closed. |
+
+## References
+
+- {doc}`providers`: provider records, lazy probes, and remediation.
+- {doc}`pipelines`: plans that consume resolved records and resources.
+- {doc}`xml-security`: parser and resource policy limits for untrusted input.
+- {doc}`supported`: supported schema languages and format boundaries.
+- {doc}`pyxsd.catalog API <autoapi/pyxsd/catalog/index>`: every supported
+  import and its reference.

@@ -1,4 +1,28 @@
-"""Catalog identities, immutable records, sources, and resolution."""
+"""Declare catalog records in native TOML and resolve verified resources offline.
+
+A catalog manifest declares six record kinds in declarative TOML:
+resources, schemas, formats, profiles, transforms, and providers. Explicit
+sources are the default; installed entry points are enumerated only by
+:meth:`Catalog.discover`. Resolution is deterministic: canonical records are
+indexed before named overrides and aliases, so source enumeration order never
+selects a duplicate. :class:`VerifiedResourceStore` reuses verified bytes
+offline from a content-addressed cache, and :class:`CatalogLock` records the
+selected manifest, record, overlay, and resource identity for a later run.
+:class:`XmlCatalogResolver` maps identifiers through the supported OASIS XML
+Catalogs 1.1 URI subset without fetching anything.
+
+Importing this package performs no provider enumeration, network access, or
+installation. Implementation modules remain importable for the library but are
+not supported deep import paths; use only the names exported here.
+
+A :class:`Catalog` is immutable and read-only after :meth:`Catalog.load` or
+:meth:`Catalog.discover`, and it is safe to share for lookups. One catalog
+object must not be parsed concurrently or reentrantly; concurrent work uses
+separate objects, though independent builds may run concurrently.
+:class:`ResourceCache` and :class:`VerifiedResourceStore` may be shared by
+threads and processes. A path from ``materialize()`` is unusable after its
+scope ends. A resource digest proves integrity, not publisher trust.
+"""
 
 from typing import TYPE_CHECKING, Any
 

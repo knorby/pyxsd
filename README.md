@@ -113,6 +113,14 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Coordinate processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   check one document with several validators, pass named bindings to gated
   transforms, and write through explicit sinks.
+- [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
+  schemas, formats, profiles, transforms, providers, and resources in native
+  TOML, apply exact overrides and structural overlays, and reuse verified
+  offline resources behind portable locks.
+- [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
+  provider entry points lazily, inspect declared and observed capabilities, and
+  read remediation for absent or broken adapters. No provider is installed and
+  no document is executed.
 - [Run schema-aware XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
   1.0/2.0/3.0 stylesheets, use XSD types and `xsl:import-schema`, validate
   XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or

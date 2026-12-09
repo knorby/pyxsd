@@ -17,6 +17,15 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and
   deliver results to caller-chosen destinations.
+- [Catalog records and verified resources](https://pyxsd.knorby.com/catalog.html):
+  declare schemas, formats, profiles, transforms, providers, and resources in
+  native TOML, apply exact overrides and structural overlays, and reuse verified
+  offline resources behind portable locks. The separate `pyxsd-catalog`
+  distribution ships declarative manifests and entry-point metadata only.
+- [Provider capability probes](https://pyxsd.knorby.com/providers.html): discover
+  installed provider entry points lazily, inspect declared and observed
+  capabilities, and read remediation for absent or broken adapters without
+  installing anything or executing a document.
 - [Native TOML documents](https://pyxsd.knorby.com/schemaless-data.html):
   parse TOML with `tomllib`, retain native scalar kinds, address values with
   RFC 6901 pointers, inspect XDM and profiles, emit deterministic semantic
