@@ -144,6 +144,7 @@ class FullMessage:
 
 
 _OPTION_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+_BAD_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
 def _validate_option_name(name: str) -> str:
@@ -163,9 +164,13 @@ def _validate_option_name(name: str) -> str:
         raise ValueError(f"option name must be an absolute URI: {name!r}")
     try:
         parts = urlsplit(name)
+        # Force authority validation: urlsplit defers port errors until access.
+        _ = parts.port
     except ValueError:
         raise ValueError(f"option name must be an absolute URI: {name!r}") from None
     if _OPTION_SCHEME_RE.fullmatch(parts.scheme) is None or not (parts.path or parts.netloc):
+        raise ValueError(f"option name must be an absolute URI: {name!r}")
+    if _BAD_PERCENT_ESCAPE_RE.search(name) is not None:
         raise ValueError(f"option name must be an absolute URI: {name!r}")
     return name
 

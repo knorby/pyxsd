@@ -1420,6 +1420,8 @@ def test_parser_retains_inline_element_descendant_namespace_frames():
         "https://exa mple.test/x",
         "1urn:x",
         "https://[invalid",
+        "https://example.test:bad/options/phase",
+        "urn:option:%ZZ",
     ],
 )
 def test_parser_rejects_non_absolute_option_names(name):
@@ -1434,7 +1436,15 @@ def test_parser_rejects_non_absolute_option_names(name):
     assert caught.value.location.attribute == "name"
 
 
-@pytest.mark.parametrize("name", ["urn:option:phase", "https://example.test/options/phase"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "urn:option:phase",
+        "https://example.test/options/phase",
+        "https://example.test:8443/options/phase",
+        "urn:option:pha%20se",
+    ],
+)
 def test_parser_accepts_absolute_option_names(name):
     text = doc(
         '<namespace ns="urn:a"><validate schema="a.rng">'

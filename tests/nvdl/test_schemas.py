@@ -2427,7 +2427,17 @@ def test_inline_text_cache_key_includes_inherited_bindings():
 
 
 @pytest.mark.parametrize(
-    "name", ["", " ", "phase", "/options/phase", "urn:", "https://exa mple.test/x"]
+    "name",
+    [
+        "",
+        " ",
+        "phase",
+        "/options/phase",
+        "urn:",
+        "https://exa mple.test/x",
+        "https://example.test:bad/options/phase",
+        "urn:option:%ZZ",
+    ],
 )
 def test_loader_rejects_non_absolute_option_names(name, tmp_path, policy_factory):
     policy = policy_factory(_both_spellings(tmp_path / "root.xsd", VALID_XSD.encode()))
@@ -2439,6 +2449,17 @@ def test_loader_rejects_non_absolute_option_names(name, tmp_path, policy_factory
         )
     assert policy.reads == []
     assert fake.compile_calls == []
+
+
+@pytest.mark.parametrize("name", ["https://example.test:8443/options/phase", "urn:option:pha%20se"])
+def test_loader_accepts_valid_port_and_percent_option_names(name):
+    fake = FakeAdapter(effective_options={name: "check"})
+    loader, _ = make_loader(fake=fake)
+    entry = loader.load(
+        ref_text(VALID_RNC, "application/relax-ng-compact-syntax"),
+        options=(SimpleOption(name, "check", True),),
+    )
+    assert dict(entry.effective_options) == {name: "check"}
 
 
 def test_loader_rejects_relative_full_option_name(tmp_path, policy_factory):
