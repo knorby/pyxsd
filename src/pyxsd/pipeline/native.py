@@ -272,6 +272,8 @@ def _validate_xsd_attribute_section(
     from pyxsd.pipeline.documents import ValidatedXdmView
     from pyxsd.resource_policy import new_validation_report
     from pyxsd.xdm.document import _capture_element
+    from pyxsd.xdm.validation import _constraint
+    from pyxsd.xsd_data_types import xsd_value_key
 
     element = _convert_tree(input, schema, adapter_id)
     report = new_validation_report(schema.resource_policy)
@@ -299,7 +301,19 @@ def _validate_xsd_attribute_section(
                 location=location,
             )
             continue
-        typed[name] = type_adapter.cast(lexical)
+        typed_value = type_adapter.cast(lexical)
+        fixed = _constraint(getattr(declaration, "_er", None), "getFixed")
+        if fixed is not None and xsd_value_key(typed_value) != xsd_value_key(
+            type_adapter.cast(fixed)
+        ):
+            report.add_error(
+                f"attribute {name!r} conflicts with its fixed value",
+                code="fixed-attribute",
+                element=local_name(name),
+                location=location,
+            )
+            continue
+        typed[name] = typed_value
     bound = SimpleNamespace(
         _name_=element.tag,
         _attribs_=typed,

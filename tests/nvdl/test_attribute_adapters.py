@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 from hashlib import sha256
-from typing import cast
+from typing import Any, cast
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -583,6 +583,45 @@ def test_xsd_global_attribute_declarations_validate_without_virtual_element(xml,
     assert second.validated_view is not None
     assert outcome.validated_view is not None
     assert second.validated_view.xdm is not outcome.validated_view.xdm
+
+
+GLOBAL_FIXED_ATTRIBUTE_XSD = (
+    f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="urn:attrs">'
+    '<xs:attribute name="code" type="xs:int" fixed="7"/>'
+    "</xs:schema>"
+)
+
+
+@pytest.mark.parametrize(
+    "value,validity",
+    [("7", Validity.VALID), ("07", Validity.VALID), ("8", Validity.INVALID)],
+)
+def test_xsd_global_fixed_attribute_compares_typed_values(value, validity):
+    candidate, document = attribute_candidate(f'<root xmlns:g="urn:attrs" g:code="{value}"/>')
+    entry = load_text(GLOBAL_FIXED_ATTRIBUTE_XSD, "application/xml", attribute_mode=True)
+    outcome = XsdCandidateAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is validity
+    if validity is Validity.INVALID:
+        assert outcome.report.issues
+        assert outcome.report.issues[0].code == "xsd-invalid"
+
+
+def test_xsd_global_default_attribute_is_not_invented_absent():
+    schema_text = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="urn:attrs">'
+        '<xs:attribute name="code" type="xs:int" default="7"/>'
+        '<xs:attribute name="other" type="xs:int"/>'
+        "</xs:schema>"
+    )
+    candidate, document = attribute_candidate('<root xmlns:g="urn:attrs" g:other="1"/>')
+    entry = load_text(schema_text, "application/xml", attribute_mode=True)
+    outcome = XsdCandidateAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.VALID
+    assert outcome.binding is not None
+    assert cast(Any, outcome.binding)._attribs_ == {"{urn:attrs}other": 1}
+    assert outcome.validated_view is not None
+    xdm = cast(XdmDocument, outcome.validated_view.xdm)
+    assert [attribute.name for attribute in xdm.root_element.attributes] == ["{urn:attrs}other"]
 
 
 def test_xsd_attribute_section_validator_guards_its_inputs():
