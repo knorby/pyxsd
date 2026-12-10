@@ -255,8 +255,10 @@ class NvdlProgram:
     through the shared loader).  ``identity`` is stable for equal semantic
     recompiles and changes when schema bytes change; ``diagnostics`` holds
     the compile-time findings (for example ignored optional options);
-    ``schema_closure`` lists every loaded schema identity in loader
-    completion order.
+    ``schema_closure`` contains this program's direct validate schemas and
+    recursive nested-NVDL closures only, in deterministic loader completion
+    order — unrelated entries in a shared loader are excluded, including on
+    cache hits, while genuinely shared child dependencies remain.
     """
 
     _simple: SimpleNvdlScript
@@ -324,7 +326,7 @@ class NvdlProgram:
             limits=limits,
             compiled=entries,
             diagnostics=diagnostics,
-            schema_closure=loader.closure,
+            schema_closure=_program_closure(entries),
         )
 
     @property
@@ -339,7 +341,16 @@ class NvdlProgram:
 
     @property
     def schema_closure(self) -> tuple[SchemaResourceIdentity, ...]:
-        """Every schema identity loaded for this program, in completion order."""
+        """This program's direct and recursive nested schema identities.
+
+        Identities appear in deterministic loader completion order: a nested
+        child's closure precedes the nested schema's own identity, and an
+        identity reachable more than once (a genuinely shared dependency)
+        appears once, at its first completion.  Ancestor identities recorded
+        only in a child identity's ``parents`` chain are not closure entries
+        of the child; they join an enclosing program's closure only as that
+        program's own direct entries.
+        """
         return self._schema_closure
 
     def dispatch(self, document: PipelineDocument) -> NvdlDispatch:
@@ -436,6 +447,29 @@ class NvdlProgram:
 
 def _digest(material: object) -> str:
     return hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
+
+
+def _program_closure(
+    compiled: Mapping[str, CompiledCandidateSchema],
+) -> tuple[SchemaResourceIdentity, ...]:
+    """Direct entries plus recursive nested closures, in completion order.
+
+    Entries are visited in load order.  A nested entry contributes its child
+    program's already-filtered closure before its own identity, mirroring
+    loader completion (child schemas complete before the nested schema
+    itself is recorded).  Identities are taken from the compiled entries
+    themselves — never from the shared loader's global closure — so entries
+    loaded earlier by unrelated programs or siblings are excluded on cache
+    misses and hits alike, while a dependency genuinely shared with a child
+    (the same cached entry object) remains, deduplicated by identity.
+    """
+    ordered: dict[SchemaResourceIdentity, None] = {}
+    for entry in compiled.values():
+        if isinstance(entry.native, NvdlProgram):
+            for identity in entry.native.schema_closure:
+                ordered.setdefault(identity)
+        ordered.setdefault(entry.identity)
+    return tuple(ordered)
 
 
 def _program_identity(

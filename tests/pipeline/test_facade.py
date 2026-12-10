@@ -83,29 +83,22 @@ def test_compile_nvdl_program_rejects_unknown_options(source_document):
         Pipeline().compile(_nvdl_program(), document=source_document, bogus=1)
 
 
-def test_compile_processing_plan_returns_it_unchanged(source_document):
-    pipeline = Pipeline()
-    plan = pipeline.compile(_nvdl_program(), document=source_document)
-    assert pipeline.compile(plan) is plan
-    with pytest.raises(TypeError, match="document"):
-        pipeline.compile(plan, document=source_document)
-    with pytest.raises(TypeError, match="bogus"):
-        pipeline.compile(plan, bogus=1)
-
-
-def test_compile_builder_requires_terminal(xsd, source_document):
+def test_compile_rejects_processing_plan_and_builder_sources(xsd, source_document):
     from pyxsd.pipeline import XsdValidator
 
-    builder = Pipeline().builder().validate("check", source="input", using=XsdValidator(xsd))
-    with pytest.raises(PlanDefinitionError, match="terminal"):
-        Pipeline().compile(builder)
-    plan = Pipeline().compile(builder, terminal="check")
-    assert type(plan) is ProcessingPlan
-    assert plan.terminal == "check"
-    with pytest.raises(TypeError, match="document"):
-        Pipeline().compile(builder, document=source_document, terminal="check")
-    with pytest.raises(TypeError, match="bogus"):
-        Pipeline().compile(builder, terminal="check", bogus=1)
+    pipeline = Pipeline()
+    plan = pipeline.compile(_nvdl_program(), document=source_document)
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(plan)
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(plan, document=source_document)
+    builder = pipeline.builder().validate("check", source="input", using=XsdValidator(xsd))
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(builder)
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(builder, terminal="check")
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(builder, document=source_document, terminal="check")
 
 
 def test_compile_rejects_unsupported_sources():

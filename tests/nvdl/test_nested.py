@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 from xml.sax.saxutils import escape
@@ -21,6 +22,7 @@ from pyxsd.nvdl.adapters import (
     XsdCandidateAdapter,
 )
 from pyxsd.nvdl.candidates import CandidateKind
+from pyxsd.nvdl.compiler import NvdlProgram
 from pyxsd.nvdl.errors import NvdlLimitError, NvdlSchemaError, NvdlScriptError
 from pyxsd.nvdl.model import SchemaReference
 from pyxsd.nvdl.schemas import (
@@ -390,6 +392,120 @@ def test_nested_malformed_child_script_is_script_error(tmp_path):
     with pytest.raises(NvdlScriptError) as caught:
         nvdl.compile(str(parent))
     assert "bogus" in str(caught.value)
+
+
+# -- per-program schema closure ------------------------------------------------------------
+
+
+UNRELATED_XSD = (
+    f'<xs:schema xmlns:xs="{XSD_NS}"><xs:element name="outer"><xs:complexType>'
+    "<xs:sequence/></xs:complexType></xs:element></xs:schema>"
+)
+
+CLOSURE_CHILD_SCRIPT = (
+    f'<rules xmlns="{NVDL_NS}" startMode="c"><mode name="c">'
+    '<anyNamespace match="elements"><validate schema="child.xsd" useMode="c"/></anyNamespace>'
+    '<anyNamespace match="attributes"><attach/></anyNamespace>'
+    "</mode></rules>"
+)
+
+# The start mode's unrelated validate loads before the nested child in
+# program-compilation (mode) order, so a loader-global snapshot taken at
+# child construction would wrongly include unrelated.xsd in the child.
+CLOSURE_PARENT_SCRIPT = (
+    f'<rules xmlns="{NVDL_NS}" startMode="m">'
+    '<trigger ns="" nameList="inner"/>'
+    '<mode name="m">'
+    '<anyNamespace match="elements"><validate schema="unrelated.xsd" useMode="inner"/>'
+    "</anyNamespace>"
+    '<anyNamespace match="attributes"><attach/></anyNamespace>'
+    "</mode>"
+    '<mode name="inner">'
+    '<anyNamespace match="elements"><validate schema="child.nvdl" useMode="inner"/>'
+    "</anyNamespace>"
+    '<anyNamespace match="attributes"><attach/></anyNamespace>'
+    "</mode></rules>"
+)
+
+
+def _closure_tree(tmp_path: Path) -> tuple[Path, Path, bytes]:
+    write(tmp_path, "unrelated.xsd", UNRELATED_XSD)
+    child_xsd = XSD_ROOT_ITEM.encode()
+    write(tmp_path, "child.xsd", XSD_ROOT_ITEM)
+    child_path = write(tmp_path, "child.nvdl", CLOSURE_CHILD_SCRIPT)
+    parent_path = write(tmp_path, "parent.nvdl", CLOSURE_PARENT_SCRIPT)
+    return parent_path, child_path, child_xsd
+
+
+def _basenames(closure) -> list[str]:
+    return [Path(identity.location).name for identity in closure]
+
+
+def test_child_schema_closure_excludes_unrelated_earlier_loads(tmp_path):
+    parent_path, child_path, child_xsd = _closure_tree(tmp_path)
+    program = nvdl.compile(str(parent_path))
+    assert _basenames(program.schema_closure) == [
+        "unrelated.xsd",
+        "child.xsd",
+        "child.nvdl",
+    ]
+
+    child_entry = program._compiled["inner/rule1/validate-1"]
+    child_program = child_entry.native
+    assert isinstance(child_program, NvdlProgram)
+    assert _basenames(child_program.schema_closure) == ["child.xsd"]
+    assert child_program.schema_closure[0].digest == sha256(child_xsd).hexdigest()
+    # The active parent is provenance on the child identity, not a closure entry.
+    assert [Path(parent.location).name for parent in child_program.schema_closure[0].parents] == [
+        "child.nvdl"
+    ]
+
+    # Repeat through the same loader: the child load is a cache hit and must
+    # return the identical program with the identical closure.
+    loader = program._loader
+    again_entry = loader.load(SchemaReference(uri=str(child_path)))
+    assert again_entry is child_entry
+    assert again_entry.native is child_program
+    assert isinstance(again_entry.native, NvdlProgram)
+    assert again_entry.native.schema_closure == child_program.schema_closure
+
+    # Rebuilding the parent from its simple script also hits every cache
+    # entry; identities and closures are unchanged.
+    rebuilt = NvdlProgram._from_simple(
+        program._simple,
+        loader=loader,
+        limits=program._limits,
+    )
+    assert rebuilt.schema_closure == program.schema_closure
+    assert rebuilt.identity == program.identity
+    assert rebuilt._compiled["inner/rule1/validate-1"].native is child_program
+
+
+def test_nested_parent_program_closure_excludes_active_ancestors(tmp_path):
+    parent_path, _child_path, _child_xsd = _closure_tree(tmp_path)
+    loader = NvdlSchemaLoader()
+    parent_entry = loader.load(SchemaReference(uri=str(parent_path)))
+    parent_program = parent_entry.native
+    assert isinstance(parent_program, NvdlProgram)
+    assert _basenames(parent_program.schema_closure) == [
+        "unrelated.xsd",
+        "child.xsd",
+        "child.nvdl",
+    ]
+    child_program = parent_program._compiled["inner/rule1/validate-1"].native
+    assert isinstance(child_program, NvdlProgram)
+    assert _basenames(child_program.schema_closure) == ["child.xsd"]
+    assert "parent.nvdl" not in _basenames(child_program.schema_closure)
+    assert [Path(parent.location).name for parent in child_program.schema_closure[0].parents] == [
+        "parent.nvdl",
+        "child.nvdl",
+    ]
+
+    again_entry = loader.load(SchemaReference(uri=str(parent_path)))
+    assert again_entry is parent_entry
+    assert again_entry.native is parent_program
+    assert isinstance(again_entry.native, NvdlProgram)
+    assert again_entry.native.schema_closure == parent_program.schema_closure
 
 
 # -- sequential reuse of one compiled schema --------------------------------------------
