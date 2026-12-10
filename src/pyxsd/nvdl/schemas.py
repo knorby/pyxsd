@@ -57,7 +57,7 @@ from pyxsd.namespaces import (
     namespace_of,
     parse_with_namespaces,
 )
-from pyxsd.nvdl.adapters import CandidateAdapterRegistry
+from pyxsd.nvdl.adapters import CandidateAdapterRegistry, default_candidate_adapter_registry
 from pyxsd.nvdl.constants import (
     PREDEFINED_SCHEMA_NS,
     RELAXNG_COMPACT_LEGACY_MEDIA_TYPE,
@@ -86,6 +86,7 @@ from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 if TYPE_CHECKING:
     from pyxsd.catalog import Catalog, VerifiedResourceStore, XmlCatalogResolver
+    from pyxsd.pipeline.documents import PipelineDocument
 
 __all__ = [
     "CandidateContext",
@@ -362,7 +363,12 @@ class CandidateContext:
     posture fields mirror the posture the entry was compiled under and
     must never combine a policy with XML overrides.  ``attribute_mode``
     records whether the candidate is an attribute-section candidate.
+    ``original_document`` retains the authoritative original
+    ``PipelineDocument`` concrete candidate adapters derive candidate
+    inputs from; it defaults to ``None`` so existing fake adapters remain
+    constructible without it, while every concrete adapter requires it.
 
+    :raises TypeError: ``original_document`` is not a ``PipelineDocument``.
     :raises ValueError: A resource policy is combined with XML overrides.
     """
 
@@ -375,10 +381,16 @@ class CandidateContext:
     loader: NvdlSchemaLoader | None = field(default=None, repr=False)
     depth: int = 0
     parents: tuple[SchemaResourceIdentity, ...] = ()
+    original_document: PipelineDocument | None = None
 
     def __post_init__(self) -> None:
         reject_parser_override(self.resource_policy, self.xml_policy, self.xml_limits)
         object.__setattr__(self, "parents", tuple(self.parents))
+        if self.original_document is not None:
+            from pyxsd.pipeline.documents import PipelineDocument
+
+            if type(self.original_document) is not PipelineDocument:
+                raise TypeError("original_document must be a PipelineDocument or None")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -544,7 +556,7 @@ class NvdlSchemaLoader:
         from pyxsd.catalog.registry import Catalog as _Catalog
 
         if registry is None:
-            registry = CandidateAdapterRegistry()
+            registry = default_candidate_adapter_registry()
         elif not isinstance(registry, CandidateAdapterRegistry):
             raise TypeError("registry must be a CandidateAdapterRegistry or None")
         if limits is None:
