@@ -5,7 +5,7 @@ language, optionally rewrites it for attribute-section validation, and
 validates temporary candidates against the compiled entry.  This module
 defines the protocol and the registry that resolves adapters by
 language, plus the concrete predefined-schema, XSD, RELAX NG (XML and
-compact), and Schematron adapters.  Native schema engines are imported
+compact), Schematron, and nested NVDL adapters.  Native schema engines are imported
 lazily inside compile/validate calls so importing this module stays
 free of engine and import-cycle costs; validation itself wraps the D2
 native validators rather than duplicating their conversion, diagnostic,
@@ -42,8 +42,9 @@ from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
 from pyxsd.namespaces import NamespaceContext
-from pyxsd.nvdl.constants import PREDEFINED_ALLOW_NAME, PREDEFINED_REJECT_NAME
+from pyxsd.nvdl.constants import INSTANCE_NS, PREDEFINED_ALLOW_NAME, PREDEFINED_REJECT_NAME
 from pyxsd.nvdl.errors import NvdlSchemaError
+from pyxsd.nvdl.model import SimpleAction, SimpleMode, SimpleNvdlScript, SimpleRule
 from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
@@ -52,7 +53,12 @@ from pyxsd.pipeline.adapters import (
     ValidationOutcome,
     ValidationReport,
 )
-from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, Remediation
+from pyxsd.pipeline.errors import (
+    AdapterExecutionError,
+    CapabilityUnavailable,
+    PipelineExecutionError,
+    Remediation,
+)
 from pyxsd.pipeline.values import SectionProvenance, Validity
 from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
@@ -69,6 +75,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CandidateAdapterRegistry",
     "CandidateSchemaAdapter",
+    "NestedNvdlCandidateAdapter",
     "PredefinedSchemaAdapter",
     "RelaxNgCandidateAdapter",
     "SchematronCandidateAdapter",
@@ -834,8 +841,178 @@ class SchematronCandidateAdapter:
         return SchematronValidator(native).validate(adapter_input, adapter_context)
 
 
+# -- nested NVDL ---------------------------------------------------------------------------------
+
+
+def _attribute_wrapper_script(simple: SimpleNvdlScript) -> SimpleNvdlScript:
+    """Wrap *simple* so an attribute candidate's virtual owner is permitted.
+
+    The wrapper mode is the new start mode.  Its instance-namespace element
+    rule (backed by an ``anyNamespace`` element rule) attaches the virtual
+    owner element, and that attach action's ``useMode`` is the authored
+    start mode, so the candidate's attribute sections are interpreted
+    directly in the child start mode.  Authored modes are retained
+    unchanged; the generated mode name cannot collide with an authored
+    NCName or with simplification's ``#implicit``/``#mode-N`` names.
+    """
+    start_mode = simple.start_mode
+    attach = SimpleAction(kind="attach", use_mode=start_mode)
+    wrapper = SimpleMode(
+        name="#nvdl-attribute-wrapper",
+        rules=(
+            SimpleRule(
+                kind="namespace",
+                match="elements",
+                namespace_uri=INSTANCE_NS,
+                wild_card="*",
+                actions=(attach,),
+            ),
+            SimpleRule(
+                kind="anyNamespace",
+                match="elements",
+                namespace_uri=None,
+                wild_card=None,
+                actions=(attach,),
+            ),
+        ),
+    )
+    modes = dict(simple.modes)
+    modes[wrapper.name] = wrapper
+    return SimpleNvdlScript(
+        start_mode=wrapper.name,
+        modes=modes,
+        triggers=simple.triggers,
+        location=simple.location,
+        base_uri=simple.base_uri,
+        source=simple.source,
+    )
+
+
+class NestedNvdlCandidateAdapter:
+    """Validate candidates by recursively dispatching a child NVDL program.
+
+    Compilation parses and simplifies the child script from the loaded
+    schema input and builds its program through the loader bound in the
+    schema context, so child schemas share the parent loader's policy,
+    closure, cache, and active-stack cycle/depth protections.  The child
+    program is completed (and only then cached by the loader) before its
+    entry is returned; a cycle therefore leaves no partially recursive
+    program behind.  In attribute mode the child script is wrapped so the
+    virtual owner element is permitted while the child start mode applies
+    to its attributes.
+
+    Validation derives the candidate document from the authoritative
+    original document, dispatches and compiles the child plan (candidate
+    validate nodes plus their terminal ``all`` group, or the no-duty
+    equivalent — never transforms or sinks), and executes that plan
+    synchronously to completion before any sibling candidate resumes.  The
+    child's native :class:`~pyxsd.pipeline.PipelineResult` becomes the
+    outcome's native report with validity and report preserved, and no
+    merged binding object is produced.  No parent native schema parse guard
+    is held while the child executes: the parent entry's native object is
+    the child program itself, not an entered native schema.
+    """
+
+    adapter_id: str = "pyxsd.nvdl.nested"
+    languages: frozenset[str] = frozenset({"nvdl"})
+
+    def compile(self, schema: SchemaInput, context: SchemaContext) -> CompiledCandidateSchema:
+        """Compile a nested NVDL schema to its child program.
+
+        :raises CapabilityUnavailable: The schema language is not ``nvdl``.
+        :raises AdapterExecutionError: ``reason="shape"`` when the context
+            is not bound to a schema loader.
+        :raises NvdlScriptError: The child script is malformed or
+            inconsistent.
+        :raises NvdlSchemaError: A child schema cannot be loaded (including
+            nested cycles).
+        :raises NvdlLimitError: A child budget is exhausted.
+        :raises ResourcePolicyError: The effective policy refuses a read.
+        """
+        from pyxsd.nvdl.compiler import NvdlProgram
+        from pyxsd.nvdl.parser import parse_script
+        from pyxsd.nvdl.schemas import CompiledCandidateSchema
+        from pyxsd.nvdl.simplify import simplify_script
+
+        _require_language(schema, self.languages, self.adapter_id)
+        if context.loader is None:
+            raise AdapterExecutionError(
+                "nested NVDL compilation requires a loader-bound schema context",
+                adapter_id=self.adapter_id,
+                reason="shape",
+            )
+        full = parse_script(
+            schema.open_stream(),
+            resource_policy=context.resource_policy,
+            limits=context.limits,
+        )
+        simple = simplify_script(full, limits=context.limits)
+        if context.attribute_mode:
+            simple = _attribute_wrapper_script(simple)
+        program = NvdlProgram._from_simple(simple, loader=context.loader, limits=context.limits)
+        return CompiledCandidateSchema(
+            identity=schema.identity,
+            adapter_id=self.adapter_id,
+            language=schema.language,
+            schema=schema,
+            native=program,
+            diagnostics=program.diagnostics,
+            attribute_mode=context.attribute_mode,
+        )
+
+    def rewrite_attributes(self, schema: SchemaInput) -> SchemaInput:
+        """Return *schema* unchanged; nested scripts are wrapped at compile time.
+
+        Attribute-mode wrapping belongs to compilation (see
+        :meth:`compile`), exactly as RELAX NG's start wrapper does, so the
+        authored schema input itself is never rewritten.
+
+        :raises CapabilityUnavailable: The schema language is not ``nvdl``.
+        """
+        _require_language(schema, self.languages, self.adapter_id)
+        return schema
+
+    def validate(self, candidate: NvdlCandidate, context: CandidateContext) -> ValidationOutcome:
+        """Validate *candidate* with a synchronous child plan execution.
+
+        The child's validity and projected report are preserved, its native
+        ``PipelineResult`` is retained as the outcome's native report, and
+        no binding or single validated view is merged from the child.
+
+        :raises AdapterExecutionError: ``reason="view"`` when the compiled
+            entry is not a nested NVDL program entry;
+            ``reason="provenance"`` for original-document failures.  A child
+            operational failure propagates its original cause, never an
+            invalid verdict.
+        """
+        from pyxsd.nvdl.compiler import NvdlProgram
+        from pyxsd.pipeline.executor import execute_plan
+
+        compiled = context.compiled
+        if compiled.language != "nvdl" or not isinstance(compiled.native, NvdlProgram):
+            raise _view_error(
+                self.adapter_id, "nested NVDL validation requires a compiled child program"
+            )
+        _original, adapter_input, adapter_context = _candidate_call(
+            candidate, context, self.adapter_id
+        )
+        program = compiled.native
+        derived = adapter_input.document
+        dispatch = program.dispatch(derived)
+        plan = program.compile_plan(derived, dispatch=dispatch)
+        try:
+            result = execute_plan(plan, derived, resource_policy=adapter_context.resource_policy)
+        except PipelineExecutionError as exc:
+            raise exc.cause from exc
+        return ValidationOutcome(
+            result.validity,
+            result.report,
+            native_report=result,
+        )
+
+
 def default_candidate_adapter_registry() -> CandidateAdapterRegistry:
-    """Return a registry holding the four built-in candidate adapters.
+    """Return a registry holding the five built-in candidate adapters.
 
     Registration reuses :class:`CandidateAdapterRegistry` semantics:
     each adapter is validated on entry and duplicate identifiers or
@@ -847,5 +1024,6 @@ def default_candidate_adapter_registry() -> CandidateAdapterRegistry:
             XsdCandidateAdapter(),
             RelaxNgCandidateAdapter(),
             SchematronCandidateAdapter(),
+            NestedNvdlCandidateAdapter(),
         ]
     )

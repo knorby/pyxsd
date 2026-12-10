@@ -14,6 +14,7 @@ from pyxsd.document import Document
 from pyxsd.namespaces import NamespaceBindings, NamespaceContext, parse_with_namespaces
 from pyxsd.nvdl import NvdlLimits, parse_script
 from pyxsd.nvdl.adapters import (
+    NestedNvdlCandidateAdapter,
     PredefinedSchemaAdapter,
     RelaxNgCandidateAdapter,
     SchematronCandidateAdapter,
@@ -245,6 +246,7 @@ def assert_unchanged(
 def test_default_registry_registers_the_concrete_adapters():
     registry = default_candidate_adapter_registry()
     assert [a.adapter_id for a in registry.adapters] == [
+        "pyxsd.nvdl.nested",
         "pyxsd.nvdl.predefined",
         "pyxsd.nvdl.relaxng",
         "pyxsd.nvdl.schematron",
@@ -255,8 +257,9 @@ def test_default_registry_registers_the_concrete_adapters():
     assert isinstance(registry.get("relaxng"), RelaxNgCandidateAdapter)
     assert isinstance(registry.get("relaxng-compact"), RelaxNgCandidateAdapter)
     assert isinstance(registry.get("schematron"), SchematronCandidateAdapter)
+    assert isinstance(registry.get("nvdl"), NestedNvdlCandidateAdapter)
     assert registry.languages == frozenset(
-        {"predefined", "xsd", "relaxng", "relaxng-compact", "schematron"}
+        {"nvdl", "predefined", "xsd", "relaxng", "relaxng-compact", "schematron"}
     )
     assert default_candidate_adapter_registry() is not registry
 

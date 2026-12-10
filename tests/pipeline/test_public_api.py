@@ -192,4 +192,4 @@ def test_supported_namespaces_expose_no_future_stubs():
         name
         for name, member in inspect.getmembers(pipeline.Pipeline, inspect.isfunction)
         if name == "__init__" or not name.startswith("_")
-    } == {"__init__", "builder", "run"}
+    } == {"__init__", "builder", "compile", "run"}

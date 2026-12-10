@@ -1,0 +1,515 @@
+"""Reusable NVDL programs, immutable dispatches, and D2 plan compilation.
+
+:func:`compile` parses and simplifies a strict NVDL script once, then loads
+every simple ``validate`` action's schema through one
+:class:`~pyxsd.nvdl.schemas.NvdlSchemaLoader` into an immutable
+``action_id -> CompiledCandidateSchema`` mapping.  The returned
+:class:`NvdlProgram` is reusable across documents: :meth:`NvdlProgram.dispatch`
+composes only the section, interpretation, and candidate builders (it performs
+no validation and no writes), and :meth:`NvdlProgram.compile_plan` turns one
+dispatch into an ordinary D2 plan — one ``all`` group of candidate validators
+in deterministic document/action order, or a single internal no-duty validator
+when the dispatch has no validate candidates.
+
+Each candidate validator is a D2 ``ValidatorAdapter`` holding one
+:class:`~pyxsd.nvdl.candidates.NvdlCandidate` together with its selected
+compiled entry and concrete candidate adapter.  At execution it receives the
+authoritative original document through the D2 adapter input and passes that
+document, the compiled entry, the posture, loader, parents, and attribute mode
+through :class:`~pyxsd.nvdl.schemas.CandidateContext`; the concrete adapter
+derives the temporary candidate document from the original with
+``replace_xdm()``.  The constant component kind is ``pyxsd.nvdl.candidate``;
+canonical program, schema, and candidate identity lives in ``config_digest``,
+so a plan's identity changes when schema bytes or document structure change
+while equal semantic recompiles keep the same identity.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import TYPE_CHECKING, cast
+
+from pyxsd.nvdl.candidates import CandidateBuilder, CandidateSet, NvdlCandidate
+from pyxsd.nvdl.errors import NvdlDiagnostic
+from pyxsd.nvdl.interpretations import InterpretationBuilder, InterpretationSet
+from pyxsd.nvdl.model import NvdlLimits, SchemaReference, SimpleNvdlScript
+from pyxsd.nvdl.schemas import (
+    CandidateContext,
+    CompiledCandidateSchema,
+    NvdlSchemaLoader,
+    SchemaResourceIdentity,
+)
+from pyxsd.nvdl.sections import SectionBuilder, SectionSet
+from pyxsd.pipeline.adapters import (
+    AdapterContext,
+    AdapterInput,
+    ValidationOutcome,
+    ValidationReport,
+)
+from pyxsd.pipeline.documents import PipelineDocument
+from pyxsd.pipeline.errors import PlanDefinitionError
+from pyxsd.pipeline.plans import GroupMode, GroupNode, ProcessingPlan, ValidateNode
+from pyxsd.pipeline.values import Validity
+from pyxsd.xdm.nodes import NodeKind, XdmNode
+
+if TYPE_CHECKING:
+    from pyxsd.catalog import Catalog, VerifiedResourceStore, XmlCatalogResolver
+    from pyxsd.nvdl.adapters import CandidateAdapterRegistry, CandidateSchemaAdapter
+    from pyxsd.nvdl.parser import XmlSource
+    from pyxsd.resource_policy import ResourcePolicy
+
+__all__ = [
+    "NvdlDispatch",
+    "NvdlProgram",
+    "compile",
+]
+
+
+def compile(
+    source: XmlSource,
+    *,
+    resource_policy: ResourcePolicy | None = None,
+    catalog: Catalog | None = None,
+    resource_store: VerifiedResourceStore | None = None,
+    uri_resolver: XmlCatalogResolver | None = None,
+    adapters: CandidateAdapterRegistry | None = None,
+    limits: NvdlLimits | None = None,
+) -> NvdlProgram:
+    """Compile a strict NVDL script into a reusable :class:`NvdlProgram`.
+
+    The script is parsed and simplified once.  Every simple ``validate``
+    action's schema is then loaded and compiled through one shared schema
+    loader, using the action's own ``options`` and the attribute rewriting
+    mode its rule's ``match`` class selects, into an immutable mapping from
+    structural action IDs to compiled candidate schemas.  Catalog or store
+    compilation requires an explicit non-``None`` ``resource_policy`` and is
+    rejected before any read when it is missing, exactly as the loader
+    requires; the composed catalog policy then serves the root script read
+    and every transitive schema read.
+
+    :raises CatalogDefinitionError: A catalog or store is supplied without
+        the explicit underlying policy it needs.
+    :raises NvdlScriptError: The script is malformed or inconsistent.
+    :raises NvdlSchemaError: A referenced schema cannot be loaded or compiled.
+    :raises CapabilityUnavailable: No adapter serves a schema language, or a
+        required option is unsupported.
+    :raises ResourcePolicyError: The effective policy refuses a read or parse.
+    """
+    from pyxsd.nvdl.parser import parse_script
+    from pyxsd.nvdl.simplify import simplify_script
+
+    loader = NvdlSchemaLoader(
+        resource_policy=resource_policy,
+        catalog=catalog,
+        resource_store=resource_store,
+        uri_resolver=uri_resolver,
+        registry=adapters,
+        limits=limits,
+    )
+    effective_limits = loader.limits
+    full = parse_script(source, resource_policy=loader.resource_policy, limits=effective_limits)
+    simple = simplify_script(full, limits=effective_limits)
+    return NvdlProgram._from_simple(simple, loader=loader, limits=effective_limits)
+
+
+class CandidateValidator:
+    """Validate one NVDL candidate through its selected concrete adapter.
+
+    This is the D2 bridge owned by plan compilation.  ``candidate`` is the
+    immutable temporary candidate, ``compiled`` its action's compiled schema
+    entry, and ``adapter`` the concrete candidate adapter selected for the
+    entry's language.  The component kind is the constant
+    ``pyxsd.nvdl.candidate``; ``config_digest`` carries the canonical
+    program, dispatch, candidate, and compiled-schema identity.
+    """
+
+    __slots__ = ("adapter", "candidate", "compiled", "config_digest", "limits", "loader")
+
+    adapter_id = "pyxsd.nvdl.candidate"
+
+    def __init__(
+        self,
+        candidate: NvdlCandidate,
+        compiled: CompiledCandidateSchema,
+        adapter: CandidateSchemaAdapter,
+        *,
+        config_digest: str,
+        loader: NvdlSchemaLoader,
+        limits: NvdlLimits,
+    ) -> None:
+        self.candidate = candidate
+        self.compiled = compiled
+        self.adapter = adapter
+        self.config_digest = config_digest
+        self.loader = loader
+        self.limits = limits
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        """Validate the held candidate against the authoritative input document.
+
+        ``input.document`` is the original document the executor is running;
+        it is passed unchanged as ``CandidateContext.original_document`` so the
+        concrete adapter derives its temporary candidate input from that
+        document's provenance, format, and resources.
+        """
+        compiled = self.compiled
+        if context.resource_policy is not None:
+            resource_policy: ResourcePolicy | None = context.resource_policy
+            xml_policy = None
+            xml_limits = None
+        elif compiled.resource_policy is not None:
+            resource_policy = compiled.resource_policy
+            xml_policy = None
+            xml_limits = None
+        else:
+            resource_policy = None
+            xml_policy = compiled.xml_policy
+            xml_limits = compiled.xml_limits
+        candidate_context = CandidateContext(
+            compiled=compiled,
+            attribute_mode=compiled.attribute_mode,
+            resource_policy=resource_policy,
+            xml_policy=xml_policy,
+            xml_limits=xml_limits,
+            limits=self.limits,
+            loader=self.loader,
+            depth=len(compiled.identity.parents) + 1,
+            parents=compiled.identity.parents,
+            original_document=input.document,
+        )
+        return self.adapter.validate(self.candidate, candidate_context)
+
+
+class _NoDutiesValidator:
+    """The internal validator of a dispatch with no validate candidates."""
+
+    __slots__ = ("config_digest",)
+
+    adapter_id = "pyxsd.nvdl.no-duties"
+
+    def __init__(self, config_digest: str) -> None:
+        self.config_digest = config_digest
+
+    def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
+        """Accept the input with an empty report and no view."""
+        return ValidationOutcome(Validity.VALID, ValidationReport())
+
+
+@dataclass(frozen=True, slots=True)
+class NvdlDispatch:
+    """One immutable, document-specific NVDL dispatch.
+
+    ``sections``, ``interpretations``, and ``candidates`` are the builder
+    products for exactly one original document, held by identity in
+    ``document``.  ``program_identity`` names the compiling program and
+    ``input_digest`` is the structural digest of the original tree.
+    ``diagnostics`` is the program's immutable diagnostics snapshot; dispatch
+    itself produces no new diagnostics.  ``identity`` is the stable digest
+    over the program identity, input digest, section and interpretation IDs,
+    and candidate IDs.
+    """
+
+    program_identity: str
+    input_digest: str
+    document: PipelineDocument
+    sections: SectionSet
+    interpretations: InterpretationSet
+    candidates: tuple[NvdlCandidate, ...]
+    diagnostics: tuple[NvdlDiagnostic, ...] = ()
+    _identity: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "candidates", tuple(self.candidates))
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        material = (
+            self.program_identity,
+            self.input_digest,
+            tuple(section.section_id for section in self.sections.elements),
+            tuple(section.section_id for section in self.sections.attributes),
+            tuple(interpretation.interpretation_id for interpretation in self.interpretations),
+            tuple(candidate.candidate_id for candidate in self.candidates),
+        )
+        object.__setattr__(
+            self, "_identity", hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
+        )
+
+    @property
+    def identity(self) -> str:
+        """The stable digest of this dispatch."""
+        return self._identity
+
+    @property
+    def candidate_set(self) -> CandidateSet:
+        """The candidates as a :class:`CandidateSet` in execution order."""
+        return CandidateSet(self.candidates)
+
+
+@dataclass(frozen=True, slots=True, init=False, eq=False)
+class NvdlProgram:
+    """A reusable compiled NVDL script, independent of any one document.
+
+    Programs are created by :func:`compile` (or by the nested NVDL adapter
+    through the shared loader).  ``identity`` is stable for equal semantic
+    recompiles and changes when schema bytes change; ``diagnostics`` holds
+    the compile-time findings (for example ignored optional options);
+    ``schema_closure`` lists every loaded schema identity in loader
+    completion order.
+    """
+
+    _simple: SimpleNvdlScript
+    _loader: NvdlSchemaLoader
+    _limits: NvdlLimits
+    _compiled: Mapping[str, CompiledCandidateSchema]
+    _diagnostics: tuple[NvdlDiagnostic, ...]
+    _schema_closure: tuple[SchemaResourceIdentity, ...]
+    _identity: str
+
+    def __init__(
+        self,
+        *,
+        simple: SimpleNvdlScript,
+        loader: NvdlSchemaLoader,
+        limits: NvdlLimits,
+        compiled: Mapping[str, CompiledCandidateSchema],
+        diagnostics: tuple[NvdlDiagnostic, ...],
+        schema_closure: tuple[SchemaResourceIdentity, ...],
+    ) -> None:
+        object.__setattr__(self, "_simple", simple)
+        object.__setattr__(self, "_loader", loader)
+        object.__setattr__(self, "_limits", limits)
+        object.__setattr__(self, "_compiled", MappingProxyType(dict(compiled)))
+        object.__setattr__(self, "_diagnostics", tuple(diagnostics))
+        object.__setattr__(self, "_schema_closure", tuple(schema_closure))
+        object.__setattr__(
+            self,
+            "_identity",
+            _program_identity(simple, limits, compiled, schema_closure, diagnostics),
+        )
+
+    @classmethod
+    def _from_simple(
+        cls, simple: SimpleNvdlScript, *, loader: NvdlSchemaLoader, limits: NvdlLimits
+    ) -> NvdlProgram:
+        """Build a program from a simplified script through *loader*.
+
+        Every validate action is loaded with its own options before the
+        program object exists, so a partially constructed (in particular a
+        partially recursive nested) program is never cached or returned.
+        """
+        entries: dict[str, CompiledCandidateSchema] = {}
+        for mode_name, mode in simple.modes.items():
+            for rule_index, rule in enumerate(mode.rules):
+                for action_index, action in enumerate(rule.actions):
+                    if action.kind != "validate":
+                        continue
+                    action_id = f"{mode_name}/rule{rule_index + 1}/{action.kind}-{action_index + 1}"
+                    entries[action_id] = loader.load(
+                        cast(SchemaReference, action.schema),
+                        attribute_mode=rule.match == "attributes",
+                        options=action.options,
+                    )
+        diagnostics = tuple(
+            dict.fromkeys(
+                diagnostic
+                for action_id in sorted(entries)
+                for diagnostic in entries[action_id].diagnostics
+            )
+        )
+        return cls(
+            simple=simple,
+            loader=loader,
+            limits=limits,
+            compiled=entries,
+            diagnostics=diagnostics,
+            schema_closure=loader.closure,
+        )
+
+    @property
+    def identity(self) -> str:
+        """The stable identity of this program's script and schema closure."""
+        return self._identity
+
+    @property
+    def diagnostics(self) -> tuple[NvdlDiagnostic, ...]:
+        """The compile-time diagnostics of this program."""
+        return self._diagnostics
+
+    @property
+    def schema_closure(self) -> tuple[SchemaResourceIdentity, ...]:
+        """Every schema identity loaded for this program, in completion order."""
+        return self._schema_closure
+
+    def dispatch(self, document: PipelineDocument) -> NvdlDispatch:
+        """Dispatch this program's script against one original document.
+
+        Composition is section building, interpretation building, and
+        candidate building only: no candidate validation runs and nothing is
+        written to the document.
+
+        :raises TypeError: ``document`` is not a ``PipelineDocument``.
+        """
+        if type(document) is not PipelineDocument:
+            raise TypeError("document must be a PipelineDocument")
+        limits = self._limits
+        sections = SectionBuilder(self._simple, limits).build(document)
+        interpretations = InterpretationBuilder(self._simple, limits).build(sections)
+        candidates = CandidateBuilder(limits).build(sections, interpretations)
+        return NvdlDispatch(
+            program_identity=self._identity,
+            input_digest=_input_digest(document),
+            document=document,
+            sections=sections,
+            interpretations=interpretations,
+            candidates=candidates.candidates,
+            diagnostics=self._diagnostics,
+        )
+
+    def compile_plan(
+        self,
+        document: PipelineDocument,
+        *,
+        dispatch: NvdlDispatch | None = None,
+    ) -> ProcessingPlan:
+        """Compile one dispatch into an ordinary D2 processing plan.
+
+        A supplied ``dispatch`` is reused only when it belongs to this
+        program's identity and to the exact original ``document`` object;
+        any other dispatch is rejected.  Without a dispatch one is composed
+        for ``document`` (again without validating).  A dispatch with
+        candidates becomes one terminal ``all`` group of candidate validate
+        nodes in dispatch order; a dispatch with none becomes the single
+        internal ``nvdl/no-duties`` validate node, because D2 forbids empty
+        groups.
+
+        :raises TypeError: ``document`` or ``dispatch`` has the wrong type.
+        :raises PlanDefinitionError: ``dispatch`` belongs to another program
+            or another document.
+        """
+        if type(document) is not PipelineDocument:
+            raise TypeError("document must be a PipelineDocument")
+        if dispatch is None:
+            dispatch = self.dispatch(document)
+        elif type(dispatch) is not NvdlDispatch:
+            raise TypeError("dispatch must be an NvdlDispatch or None")
+        elif dispatch.program_identity != self._identity:
+            raise PlanDefinitionError(
+                "dispatch belongs to a different NvdlProgram and cannot be compiled by this one"
+            )
+        elif dispatch.document is not document:
+            raise PlanDefinitionError(
+                "dispatch was created for a different document and cannot be reused here"
+            )
+        return self._plan_for(dispatch)
+
+    def _plan_for(self, dispatch: NvdlDispatch) -> ProcessingPlan:
+        """Build the D2 plan graph for one already-matched dispatch."""
+        if not dispatch.candidates:
+            config_digest = _digest((self._identity, dispatch.identity, "nvdl/no-duties"))
+            node = ValidateNode("nvdl/no-duties", "input", _NoDutiesValidator(config_digest))
+            return ProcessingPlan({node.id: node}, node.id)
+        nodes: dict[str, ValidateNode | GroupNode] = {}
+        children: list[str] = []
+        for candidate in dispatch.candidates:
+            compiled = self._compiled[candidate.action_id]
+            adapter = self._loader.registry.require(compiled.language)
+            config_digest = _candidate_config_digest(
+                self._identity, dispatch.identity, candidate, compiled
+            )
+            validator = CandidateValidator(
+                candidate,
+                compiled,
+                adapter,
+                config_digest=config_digest,
+                loader=self._loader,
+                limits=self._limits,
+            )
+            node_id = f"nvdl/{candidate.candidate_id}"
+            nodes[node_id] = ValidateNode(node_id, "input", validator)
+            children.append(node_id)
+        group = GroupNode("group", GroupMode.ALL, children)
+        nodes[group.id] = group
+        return ProcessingPlan(nodes, group.id)
+
+
+def _digest(material: object) -> str:
+    return hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
+
+
+def _program_identity(
+    simple: SimpleNvdlScript,
+    limits: NvdlLimits,
+    compiled: Mapping[str, CompiledCandidateSchema],
+    closure: tuple[SchemaResourceIdentity, ...],
+    diagnostics: tuple[NvdlDiagnostic, ...],
+) -> str:
+    """The stable program digest over script, limits, entries, and closure."""
+    material = (
+        simple.identity,
+        repr(limits),
+        tuple(
+            sorted(
+                (action_id, compiled[action_id].adapter_id, compiled[action_id].key)
+                for action_id in compiled
+            )
+        ),
+        repr(closure),
+        tuple((diagnostic.code, diagnostic.message) for diagnostic in diagnostics),
+    )
+    return _digest(material)
+
+
+def _candidate_config_digest(
+    program_identity: str,
+    dispatch_identity: str,
+    candidate: NvdlCandidate,
+    compiled: CompiledCandidateSchema,
+) -> str:
+    """The per-candidate configuration digest carried by its D2 validator."""
+    return _digest(
+        (
+            program_identity,
+            dispatch_identity,
+            candidate.candidate_id,
+            candidate.kind.value,
+            candidate.section_id,
+            candidate.action_id,
+            compiled.adapter_id,
+            compiled.key,
+            compiled.identity.location,
+            compiled.identity.digest,
+            compiled.identity.language,
+            compiled.attribute_mode,
+        )
+    )
+
+
+def _input_digest(document: PipelineDocument) -> str:
+    """The structural digest of one original document tree."""
+    return _digest(_structure_value(document.tree))
+
+
+def _structure_value(node: XdmNode) -> tuple:
+    """The content-only structural value of one original node."""
+    if node.kind is NodeKind.DOCUMENT:
+        return ("document", tuple(_structure_value(child) for child in node.children))
+    if node.kind is NodeKind.ELEMENT:
+        return (
+            "element",
+            node.namespace_uri,
+            node.local_name,
+            tuple(
+                sorted((attribute.name, attribute.string_value) for attribute in node.attributes)
+            ),
+            tuple(
+                sorted(
+                    (prefix, uri)
+                    for prefix, uri in node.in_scope_namespaces.items()
+                    if prefix != "xml"
+                )
+            ),
+            tuple(_structure_value(child) for child in node.children),
+        )
+    return (str(node.kind), node.string_value)

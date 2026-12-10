@@ -1,12 +1,14 @@
-"""Strict NVDL full-syntax parsing (ISO/IEC 19757-4:2006 with Corrigendum 1).
+"""Strict NVDL compilation (ISO/IEC 19757-4:2006 with Corrigendum 1).
 
 :func:`parse_script` admits a script through a caller resource policy or, by
 default, through the strict local parser profile, and returns immutable
-full-syntax values.  Referenced schemas are not fetched and full syntax is
-not simplified at this stage; those steps build on the same
-:class:`SchemaReference` values.
+full-syntax values.  :func:`compile` builds on the same values: it simplifies
+the script, loads and compiles every validate action's schema, and returns a
+reusable :class:`NvdlProgram` whose dispatches compile into ordinary D2
+processing plans.
 """
 
+from pyxsd.nvdl.compiler import NvdlDispatch, NvdlProgram, compile
 from pyxsd.nvdl.constants import (
     EXTENSION_NS,
     INSTANCE_NS,
@@ -60,10 +62,13 @@ __all__ = [
     "FullRule",
     "FullTrigger",
     "NvdlDiagnostic",
+    "NvdlDispatch",
     "NvdlLimitError",
     "NvdlLimits",
+    "NvdlProgram",
     "NvdlScriptError",
     "SchemaReference",
     "XmlSource",
+    "compile",
     "parse_script",
 ]

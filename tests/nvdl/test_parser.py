@@ -43,7 +43,7 @@ def parse(text: str, **kwargs):
 # -- exports, limits, diagnostics, and value objects ---------------------------
 
 
-def test_public_exports_are_task_one_surface():
+def test_public_exports_include_task_one_surface_and_compiler():
     for name in (
         "parse_script",
         "FullNvdlScript",
@@ -63,8 +63,9 @@ def test_public_exports_are_task_one_surface():
     assert nvdl.INSTANCE_NS == INSTANCE_NS
     assert nvdl.PREDEFINED_SCHEMA_NS == "http://purl.oclc.org/dsdl/nvdl/ns/predefinedSchema/1.0"
     assert nvdl.EXTENSION_NS == EXTENSION_NS
-    assert not hasattr(nvdl, "compile")
-    assert not hasattr(nvdl, "NvdlProgram")
+    for name in ("compile", "NvdlProgram", "NvdlDispatch"):
+        assert name in nvdl.__all__
+        assert hasattr(nvdl, name)
 
 
 def test_limits_defaults_are_positive_and_documented_values():
