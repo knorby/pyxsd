@@ -17,14 +17,16 @@ content (whose Clark name is ``inline_name``).
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import Literal, cast
+from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 from pyxsd.locations import IssueLocation
-from pyxsd.namespaces import NamespaceBindings
+from pyxsd.namespaces import NamespaceBindings, NamespaceContext
 
 __all__ = [
     "ContextPath",
@@ -141,6 +143,33 @@ class FullMessage:
         )
 
 
+_OPTION_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+
+def _validate_option_name(name: str) -> str:
+    """Return *name* when it is an absolute URI, else raise :exc:`ValueError`.
+
+    Shared by the parser (which converts the failure into a located script
+    error) and by programmatic loader option normalization, so both paths
+    enforce the same absolute-option-URI contract.  Relative references,
+    scheme-only values, whitespace/control characters, and malformed
+    authorities are rejected.
+
+    :raises ValueError: *name* is not an absolute URI.
+    """
+    if not name or any(
+        character.isspace() or ord(character) < 32 or character == "\\" for character in name
+    ):
+        raise ValueError(f"option name must be an absolute URI: {name!r}")
+    try:
+        parts = urlsplit(name)
+    except ValueError:
+        raise ValueError(f"option name must be an absolute URI: {name!r}") from None
+    if _OPTION_SCHEME_RE.fullmatch(parts.scheme) is None or not (parts.path or parts.netloc):
+        raise ValueError(f"option name must be an absolute URI: {name!r}")
+    return name
+
+
 @dataclass(frozen=True, slots=True)
 class FullOption:
     """An ``option`` element: ``name``, optional ``arg``, and ``must_support``.
@@ -170,9 +199,12 @@ class SchemaReference:
     of an inline element payload.  ``annotations`` holds the foreign
     attributes authored on a ``schema`` element, preserved for the
     simplifier's annotation-removal pass; its ``elements`` are always empty.
-    Identity equality is used because element payloads have no value
-    equality; structural identity belongs to digests computed by the schema
-    loader.
+    ``inline_context`` is the parser-owned live namespace context keyed to
+    the owned inline-element copy, preserving descendant rebindings that
+    the root snapshot cannot express; it is ``None`` for other payloads
+    and hand-built references.  Identity equality is used because element
+    payloads have no value equality; structural identity belongs to
+    digests computed by the schema loader.
 
     :raises ValueError: When zero or several payloads are present.
     """
@@ -186,6 +218,7 @@ class SchemaReference:
     namespace_context: NamespaceBindings | None = None
     location: IssueLocation | None = None
     annotations: ForeignAnnotations = field(default_factory=ForeignAnnotations)
+    inline_context: NamespaceContext | None = None
 
     def __post_init__(self) -> None:
         present = (self.uri is not None) + (self.text is not None) + (self.element is not None)
@@ -432,7 +465,13 @@ def _schema_value(reference: SchemaReference) -> tuple:
     context = None
     if reference.namespace_context is not None:
         context = tuple(sorted(reference.namespace_context.as_dict().items()))
-    return (payload, reference.schema_type, reference.base_uri, context)
+    frames = None
+    if reference.inline_context is not None:
+        frames = tuple(
+            tuple(sorted(reference.inline_context.bindings_for(node).items()))
+            for node in cast(ET.Element, reference.element).iter()
+        )
+    return (payload, reference.schema_type, reference.base_uri, context, frames)
 
 
 def _element_value(root: ET.Element) -> tuple:

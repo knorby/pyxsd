@@ -57,6 +57,7 @@ from pyxsd.nvdl.model import (
     FullTrigger,
     NvdlLimits,
     SchemaReference,
+    _validate_option_name,
 )
 from pyxsd.resource_policy import (
     ResourceData,
@@ -890,14 +891,21 @@ class _Parser:
             self._fail(
                 "unexpected text beside the inline schema element", child, code="nvdl-invalid-text"
             )
+        owned = copy.deepcopy(child)
+        # Transfer every per-element frame to the owned copy so descendant
+        # rebindings survive; the root snapshot alone cannot express them.
+        inline_context = NamespaceContext()
+        for original, copied in zip(child.iter(), owned.iter(), strict=True):
+            inline_context.record(copied, dict(self._context.bindings_for(original)))
         return SchemaReference(
-            element=copy.deepcopy(child),
+            element=owned,
             inline_name=child.tag,
             schema_type=schema_type,
             base_uri=base,
             namespace_context=self._context.snapshot(child),
             location=self._location(element),
             annotations=annotations,
+            inline_context=inline_context,
         )
 
     def _parse_simple_action(
@@ -985,6 +993,10 @@ class _Parser:
         _ = base
         attrs, foreign_attrs = self._attributes(element, {"name", "arg", "mustSupport"})
         name = self._required(attrs, "name", element)
+        try:
+            _validate_option_name(name)
+        except ValueError as exc:
+            self._fail(str(exc), element, code="nvdl-invalid-option-name", attribute="name")
         must_support = self._optional_bool(attrs.get("mustSupport"), element, "mustSupport")
         foreign_elements = self._only_foreign_children(element)
         return FullOption(

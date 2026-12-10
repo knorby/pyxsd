@@ -1384,3 +1384,61 @@ def test_referenced_schema_has_empty_annotations():
     assert schema is not None
     assert dict(schema.annotations.attributes) == {}
     assert schema.annotations.elements == ()
+
+
+def test_parser_retains_inline_element_descendant_namespace_frames():
+    xsd = "http://www.w3.org/2001/XMLSchema"
+    text = doc(
+        '<namespace ns="urn:example" xmlns:p="urn:outer">'
+        "<validate><schema>"
+        f'<xs:schema xmlns:xs="{xsd}" targetNamespace="urn:inner">'
+        '<xs:element xmlns:p="urn:inner" name="root" type="p:Number"/>'
+        "</xs:schema>"
+        "</schema></validate></namespace>"
+    )
+    schema = parse(text).rules[0].actions[0].schema
+    assert schema is not None
+    assert schema.kind == "inline-element"
+    assert schema.inline_context is not None
+    assert schema.namespace_context is not None
+    assert schema.namespace_context.as_dict()["p"] == "urn:outer"
+    assert schema.inline_context.bindings_for(schema.element)["p"] == "urn:outer"
+    descendants = [el for el in schema.element.iter() if el.tag == f"{{{xsd}}}element"]
+    assert len(descendants) == 1
+    assert schema.inline_context.bindings_for(descendants[0])["p"] == "urn:inner"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        " ",
+        "phase",
+        "/options/phase",
+        "//example.test/phase",
+        "urn:",
+        "https://exa mple.test/x",
+        "1urn:x",
+        "https://[invalid",
+    ],
+)
+def test_parser_rejects_non_absolute_option_names(name):
+    text = doc(
+        '<namespace ns="urn:a"><validate schema="a.rng">'
+        f'<option name="{name}"/></validate></namespace>'
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        parse(text)
+    assert caught.value.code == "nvdl-invalid-option-name"
+    assert caught.value.location is not None
+    assert caught.value.location.attribute == "name"
+
+
+@pytest.mark.parametrize("name", ["urn:option:phase", "https://example.test/options/phase"])
+def test_parser_accepts_absolute_option_names(name):
+    text = doc(
+        '<namespace ns="urn:a"><validate schema="a.rng">'
+        f'<option name="{name}"/></validate></namespace>'
+    )
+    action = parse(text).rules[0].actions[0]
+    assert action.options[0].name == name

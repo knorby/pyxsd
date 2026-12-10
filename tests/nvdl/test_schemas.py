@@ -21,7 +21,7 @@ from pyxsd.catalog import (
 )
 from pyxsd.exceptions import ValidationError
 from pyxsd.locations import IssueLocation, PathStep, SourceTextSpan
-from pyxsd.namespaces import XSD_NS, NamespaceBindings, parse_with_namespaces
+from pyxsd.namespaces import XSD_NS, NamespaceBindings, NamespaceContext, parse_with_namespaces
 from pyxsd.nvdl.adapters import CandidateAdapterRegistry, CandidateSchemaAdapter
 from pyxsd.nvdl.constants import PREDEFINED_SCHEMA_NS, RELAXNG_COMPACT_LEGACY_MEDIA_TYPE
 from pyxsd.nvdl.errors import NvdlDiagnostic, NvdlLimitError, NvdlSchemaError, NvdlScriptError
@@ -1123,7 +1123,7 @@ def test_nested_loads_share_closure_with_parent_chain():
 
 def test_nested_depth_budget():
     def factory(schema, call):
-        return ref_element(ET.fromstring(f'<rules xmlns="{STRUCTURE_NS}"/>'))
+        return ref_text(f'<rules xmlns="{STRUCTURE_NS}">depth-{call}</rules>', "application/xml")
 
     fake = FakeAdapter(languages={"nvdl"}, nested_factory=factory)
     loader, _ = make_loader(fake=fake, limits=NvdlLimits(max_schema_depth=2))
@@ -2183,3 +2183,363 @@ def test_loader_rejects_resolver_with_only_uri_method():
 
     with pytest.raises(TypeError):
         NvdlSchemaLoader(uri_resolver=PartialResolver())  # type: ignore[arg-type]
+
+
+# -- descendant namespace rebindings on inline payloads -----------------------------------
+
+
+def _framed_element_reference(root, frames, *, base, root_bindings):
+    context = NamespaceContext()
+    for element, frame in frames:
+        context.record(element, dict(frame))
+    context.root_bindings = dict(root_bindings)
+    return SchemaReference(
+        element=root,
+        inline_name=root.tag,
+        base_uri=base,
+        namespace_context=NamespaceBindings.from_mapping(root_bindings),
+        inline_context=context,
+    )
+
+
+def _number_include(tmp_path, namespace="urn:inner"):
+    (tmp_path / "inc.xsd").write_text(
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{namespace}">'
+        '<xs:simpleType name="Number"><xs:restriction base="xs:int"/></xs:simpleType>'
+        "</xs:schema>",
+        encoding="utf-8",
+    )
+
+
+def test_inline_text_xsd_descendant_rebinding_uses_inner_uri(tmp_path):
+    _number_include(tmp_path)
+    inner = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="urn:inner">'
+        '<xs:include schemaLocation="inc.xsd"/>'
+        '<xs:element xmlns:p="urn:inner" name="root" type="p:Number"/></xs:schema>'
+    )
+    loader, _ = make_loader()
+    entry = loader.load(
+        ref_text(
+            inner,
+            "application/xml",
+            base=str(tmp_path / "script.nvdl"),
+            namespace={"xs": XSD_NS, "p": "urn:outer"},
+        )
+    )
+    assert entry.language == "xsd"
+    outer_only = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="urn:inner">'
+        '<xs:include schemaLocation="inc.xsd"/>'
+        '<xs:element name="root" type="p:Number"/></xs:schema>'
+    )
+    with pytest.raises(NvdlSchemaError):
+        loader.load(
+            ref_text(
+                outer_only,
+                "application/xml",
+                base=str(tmp_path / "script.nvdl"),
+                namespace={"xs": XSD_NS, "p": "urn:outer"},
+            )
+        )
+
+
+def test_inline_element_xsd_descendant_rebinding_uses_inner_uri(tmp_path):
+    _number_include(tmp_path)
+    root_frame = {"xs": XSD_NS, "p": "urn:outer"}
+
+    def build(descendant_frame):
+        element_el = _element(f"{{{XSD_NS}}}element", {"name": "root", "type": "p:Number"})
+        root = _xsd_element(
+            {"targetNamespace": "urn:inner"},
+            children=[
+                _element(f"{{{XSD_NS}}}include", {"schemaLocation": "inc.xsd"}),
+                element_el,
+            ],
+        )
+        reference = _framed_element_reference(
+            root,
+            [(root, root_frame), (element_el, descendant_frame)],
+            base=str(tmp_path / "script.nvdl"),
+            root_bindings=root_frame,
+        )
+        return reference, element_el
+
+    loader, fake = make_loader()
+    reference, _element_el = build({**root_frame, "p": "urn:inner"})
+    entry = loader.load(reference)
+    assert entry.language == "xsd"
+    schema = fake.compile_calls[0][0]
+    assert schema.parsed_context is not None
+    descendants = [el for el in schema.element.iter() if el.tag == f"{{{XSD_NS}}}element"]
+    assert schema.parsed_context.bindings_for(descendants[0])["p"] == "urn:inner"
+    control, _ = build(dict(root_frame))
+    with pytest.raises(NvdlSchemaError):
+        loader.load(control)
+
+
+def _rng_element_payload(element_frame_p):
+    element_el = _element(
+        f"{{{RNG_NS}}}element",
+        {"name": "p:root"},
+        children=[_element(f"{{{RNG_NS}}}empty")],
+    )
+    start_el = _element(f"{{{RNG_NS}}}start", children=[element_el])
+    grammar = _element(f"{{{RNG_NS}}}grammar", children=[start_el])
+    outer = {"p": "urn:outer"}
+    context = NamespaceContext()
+    context.record(grammar, dict(outer))
+    context.record(start_el, dict(outer))
+    context.record(element_el, {"p": element_frame_p})
+    context.root_bindings = dict(outer)
+    reference = SchemaReference(
+        element=grammar,
+        inline_name=grammar.tag,
+        base_uri="https://example.test/script.nvdl",
+        namespace_context=NamespaceBindings.from_mapping(outer),
+        inline_context=context,
+    )
+    return reference
+
+
+def _native_accepts(entry, uri):
+    instance = ET.fromstring(f'<root xmlns="{uri}"/>')
+    return entry.native.parse(instance, typed=False).is_valid
+
+
+def test_inline_element_rng_descendant_rebinding_uses_inner_uri():
+    loader, fake = make_loader()
+    entry = loader.load(_rng_element_payload("urn:inner"))
+    assert entry.language == "relaxng"
+    data = fake.compile_calls[0][0].open_stream().read()
+    assert b"urn:inner" in data
+    assert _native_accepts(entry, "urn:inner") is True
+    assert _native_accepts(entry, "urn:outer") is False
+    control = loader.load(_rng_element_payload("urn:outer"))
+    assert _native_accepts(control, "urn:outer") is True
+    assert _native_accepts(control, "urn:inner") is False
+
+
+def test_inline_text_rng_descendant_rebinding_uses_inner_uri():
+    inner = (
+        f'<grammar xmlns="{RNG_NS}"><start>'
+        '<element xmlns:p="urn:inner" name="p:root"><empty/></element>'
+        "</start></grammar>"
+    )
+    loader, fake = make_loader()
+    entry = loader.load(
+        ref_text(
+            inner,
+            "application/xml",
+            base="https://example.test/script.nvdl",
+            namespace={"p": "urn:outer"},
+        )
+    )
+    assert entry.language == "relaxng"
+    data = fake.compile_calls[0][0].open_stream().read()
+    assert b"urn:inner" in data
+    assert _native_accepts(entry, "urn:inner") is True
+    assert _native_accepts(entry, "urn:outer") is False
+    outer_only = (
+        f'<grammar xmlns="{RNG_NS}"><start>'
+        '<element name="p:root"><empty/></element>'
+        "</start></grammar>"
+    )
+    control = loader.load(
+        ref_text(
+            outer_only,
+            "application/xml",
+            base="https://example.test/script.nvdl",
+            namespace={"p": "urn:outer"},
+        )
+    )
+    assert _native_accepts(control, "urn:outer") is True
+    assert _native_accepts(control, "urn:inner") is False
+
+
+# -- inline-text cache identity includes inherited bindings -------------------------------
+
+
+def test_inline_text_cache_equal_contexts_compile_once():
+    loader, fake = make_loader()
+    reference = lambda: ref_text(  # noqa: E731 - factory for two equal references
+        "start = element p:root { empty }\n",
+        "application/relax-ng-compact-syntax",
+        base="https://example.test/inline.rnc",
+        namespace={"p": "urn:a"},
+    )
+    first = loader.load(reference())
+    second = loader.load(reference())
+    assert first is second
+    assert len(fake.compile_calls) == 1
+
+
+def test_inline_text_cache_key_includes_inherited_bindings():
+    loader, fake = make_loader()
+    text = "start = element p:root { empty }\n"
+    first = loader.load(
+        ref_text(
+            text,
+            "application/relax-ng-compact-syntax",
+            base="https://example.test/inline.rnc",
+            namespace={"p": "urn:a"},
+        )
+    )
+    second = loader.load(
+        ref_text(
+            text,
+            "application/relax-ng-compact-syntax",
+            base="https://example.test/inline.rnc",
+            namespace={"p": "urn:b"},
+        )
+    )
+    assert first is not second
+    assert first.key != second.key
+    assert first.identity.digest == second.identity.digest
+    assert len(fake.compile_calls) == 2
+    # Actual native outcomes differ under the two inherited bindings.
+    assert _native_accepts(first, "urn:a") is True
+    assert _native_accepts(first, "urn:b") is False
+    assert _native_accepts(second, "urn:b") is True
+    assert _native_accepts(second, "urn:a") is False
+    third = loader.load(
+        ref_text(
+            "start = element root { empty }\n",
+            "application/relax-ng-compact-syntax",
+            base="https://example.test/inline.rnc",
+            namespace={"": "urn:a"},
+        )
+    )
+    fourth = loader.load(
+        ref_text(
+            "start = element root { empty }\n",
+            "application/relax-ng-compact-syntax",
+            base="https://example.test/inline.rnc",
+            namespace={"": "urn:b"},
+        )
+    )
+    assert third is not fourth
+    assert _native_accepts(third, "urn:a") is True
+    assert _native_accepts(fourth, "urn:b") is True
+
+
+# -- option absolute URIs at the loader boundary -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name", ["", " ", "phase", "/options/phase", "urn:", "https://exa mple.test/x"]
+)
+def test_loader_rejects_non_absolute_option_names(name, tmp_path, policy_factory):
+    policy = policy_factory(_both_spellings(tmp_path / "root.xsd", VALID_XSD.encode()))
+    loader, fake = make_loader(policy=policy)
+    with pytest.raises(ValueError, match="absolute"):
+        loader.load(
+            ref_uri(str(tmp_path / "root.xsd"), "application/xml"),
+            options=(SimpleOption(name, "check", True),),
+        )
+    assert policy.reads == []
+    assert fake.compile_calls == []
+
+
+def test_loader_rejects_relative_full_option_name(tmp_path, policy_factory):
+    policy = policy_factory(_both_spellings(tmp_path / "root.xsd", VALID_XSD.encode()))
+    loader, fake = make_loader(policy=policy)
+    with pytest.raises(ValueError, match="absolute"):
+        loader.load(
+            ref_uri(str(tmp_path / "root.xsd"), "application/xml"),
+            options=(FullOption("relative", "check", True),),
+        )
+    assert policy.reads == []
+    assert fake.compile_calls == []
+
+
+# -- nested-schema cycles --------------------------------------------------------------------
+
+
+def test_direct_nested_cycle_rejected_before_cache_or_compile():
+    def factory(schema, _call):
+        if schema.language == "nvdl":
+            return ref_element(ET.fromstring(f'<rules xmlns="{STRUCTURE_NS}"/>'))
+        return None
+
+    fake = FakeAdapter(nested_factory=factory)
+    loader, _ = make_loader(fake=fake)
+    with pytest.raises(NvdlSchemaError) as caught:
+        loader.load(ref_element(ET.fromstring(f'<rules xmlns="{STRUCTURE_NS}"/>')))
+    assert caught.value.code == "nvdl-schema-cycle"
+    assert len(caught.value.chain) == 2
+    assert caught.value.chain[0].location == caught.value.chain[1].location
+    assert caught.value.chain[0].digest == caught.value.chain[1].digest
+    assert loader.closure == ()
+    assert loader.cache_size == 0
+    assert len(fake.compile_calls) == 1
+
+
+def test_indirect_nested_cycle_rejected_with_full_chain():
+    text_a = f'<rules xmlns="{STRUCTURE_NS}">a</rules>'
+    text_b = f'<rules xmlns="{STRUCTURE_NS}">b</rules>'
+
+    def factory(schema, _call):
+        # Inline-text nvdl stream bytes are the serialized parsed root.
+        if schema.content is not None and b">a<" in schema.content:
+            return ref_text(text_b, "application/xml")
+        if schema.content is not None and b">b<" in schema.content:
+            return ref_text(text_a, "application/xml")
+        return None
+
+    fake = FakeAdapter(nested_factory=factory)
+    loader, _ = make_loader(fake=fake)
+    with pytest.raises(NvdlSchemaError) as caught:
+        loader.load(ref_text(text_a, "application/xml"))
+    assert caught.value.code == "nvdl-schema-cycle"
+    digests = [identity.digest for identity in caught.value.chain]
+    assert len(digests) == 3
+    assert digests[0] == digests[2] != digests[1]
+    assert loader.closure == ()
+    assert loader.cache_size == 0
+    assert len(fake.compile_calls) == 2
+
+
+def test_seeded_cache_cannot_hide_nested_cycle():
+    state = {"nest": False}
+
+    def factory(schema, _call):
+        if state["nest"] and schema.language == "nvdl":
+            return ref_element(ET.fromstring(f'<rules xmlns="{STRUCTURE_NS}"/>'))
+        return None
+
+    fake = FakeAdapter(nested_factory=factory)
+    loader, _ = make_loader(fake=fake)
+    reference = lambda: ref_element(ET.fromstring(f'<rules xmlns="{STRUCTURE_NS}"/>'))  # noqa: E731
+    seeded = loader.load(reference())
+    assert loader.cache_size == 1
+    state["nest"] = True
+    with pytest.raises(NvdlSchemaError) as caught:
+        loader.load(reference(), attribute_mode=True)
+    assert caught.value.code == "nvdl-schema-cycle"
+    assert loader.cache_size == 1
+    assert loader.closure == (seeded.identity,)
+    # Seeded compile + attribute-mode attempt; the nested load never recompiled.
+    assert len(fake.compile_calls) == 2
+
+
+def test_repeated_non_active_load_reuses_cache_after_cycle():
+    state = {"nest": True}
+
+    def factory(schema, _call):
+        if state["nest"] and schema.language == "nvdl":
+            return ref_element(ET.fromstring(f'<rules xmlns="{STRUCTURE_NS}"/>'))
+        return None
+
+    fake = FakeAdapter(nested_factory=factory)
+    loader, _ = make_loader(fake=fake)
+    reference = lambda: ref_element(ET.fromstring(f'<rules xmlns="{STRUCTURE_NS}"/>'))  # noqa: E731
+    with pytest.raises(NvdlSchemaError):
+        loader.load(reference())
+    assert loader.closure == ()
+    state["nest"] = False
+    first = loader.load(reference())
+    second = loader.load(reference())
+    assert first is second
+    assert len(fake.compile_calls) == 2
+    assert loader.closure == (first.identity,)

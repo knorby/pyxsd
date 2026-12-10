@@ -72,6 +72,7 @@ from pyxsd.nvdl.model import (
     SchemaReference,
     SimpleOption,
     _element_value,
+    _validate_option_name,
 )
 from pyxsd.pipeline.errors import CapabilityUnavailable, Remediation
 from pyxsd.resource_policy import (
@@ -140,13 +141,41 @@ def _language_for_namespace(uri: str | None) -> str | None:
     return _LANGUAGE_BY_NAMESPACE.get(uri)
 
 
-def _serialize_element(element: ET.Element, bindings: NamespaceBindings | None) -> bytes:
-    """Serialize an inline element with its inherited bindings declared."""
+def _declare_bindings(node: ET.Element, bindings: Mapping[str, str]) -> None:
+    """Declare every binding on *node* unless it already declares the prefix."""
+    for prefix, uri in bindings.items():
+        attribute = "xmlns" if prefix == "" else f"xmlns:{prefix}"
+        node.attrib.setdefault(attribute, uri)
+
+
+def _transfer_context(
+    source: ET.Element, copied: ET.Element, context: NamespaceContext
+) -> NamespaceContext:
+    """Re-key *context*'s per-element frames onto a deepcopy of *source*."""
+    transferred = NamespaceContext()
+    for original, duplicate in zip(source.iter(), copied.iter(), strict=True):
+        transferred.record(duplicate, dict(context.bindings_for(original)))
+    transferred.root_bindings = dict(context.bindings_for(source))
+    return transferred
+
+
+def _serialize_element(
+    element: ET.Element,
+    bindings: NamespaceBindings | None,
+    context: NamespaceContext | None = None,
+) -> bytes:
+    """Serialize an inline element with inherited bindings declared.
+
+    With a live *context*, declarations are emitted on the elements that
+    own each frame so descendant rebindings keep their inner URIs;
+    otherwise the flat *bindings* snapshot is declared at the root only.
+    """
     root = copy.deepcopy(element)
-    if bindings is not None:
-        for prefix, uri in bindings.as_dict().items():
-            attribute = "xmlns" if prefix == "" else f"xmlns:{prefix}"
-            root.attrib.setdefault(attribute, uri)
+    if context is not None:
+        for original, duplicate in zip(element.iter(), root.iter(), strict=True):
+            _declare_bindings(duplicate, context.bindings_for(original))
+    elif bindings is not None:
+        _declare_bindings(root, bindings.as_dict())
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
@@ -269,7 +298,9 @@ class SchemaInput:
             else:
                 data = self.content
         else:
-            data = _serialize_element(cast(ET.Element, self.element), self.namespace_context)
+            data = _serialize_element(
+                cast(ET.Element, self.element), self.namespace_context, self.parsed_context
+            )
         name = self.base_uri if self.base_uri is not None else self.identity.location
         return _NamedBytesIO(data, name)
 
@@ -412,12 +443,19 @@ OptionInput = SimpleOption | FullOption
 def _normalize_options(
     options: Iterable[OptionInput],
 ) -> tuple[SimpleOption, ...]:
-    """Normalize full/simple option values, defaulting ``mustSupport``."""
+    """Normalize full/simple option values, defaulting ``mustSupport``.
+
+    Every name must be an absolute URI, under the same validator the
+    parser applies, so programmatic inputs are rejected before any read
+    or adapter call.
+    """
     normalized: list[SimpleOption] = []
     for option in options:
         if isinstance(option, SimpleOption):
+            _validate_option_name(option.name)
             normalized.append(option)
         elif isinstance(option, FullOption):
+            _validate_option_name(option.name)
             normalized.append(
                 SimpleOption(
                     name=option.name,
@@ -668,12 +706,28 @@ class NvdlSchemaLoader:
                 location=reference.location,
             )
         schema = self._detect(reference)
+        resource_key = (schema.identity.location, schema.identity.digest, schema.language)
+        if any(
+            (active.location, active.digest, active.language) == resource_key
+            for active in self._active
+        ):
+            raise NvdlSchemaError(
+                f"nested schema cycle detected at {schema.identity.location!r} "
+                f"({schema.identity.language})",
+                code="nvdl-schema-cycle",
+                location=reference.location,
+                chain=schema.identity.chain,
+            )
+        bindings_key: tuple[tuple[str, str], ...] = ()
+        if reference.kind == "inline-text" and reference.namespace_context is not None:
+            bindings_key = tuple(sorted(reference.namespace_context.as_dict().items()))
         cache_key: tuple[object, ...] = (
             schema.identity.location,
             schema.identity.digest,
             schema.language,
             attribute_mode,
             _options_key(requested),
+            bindings_key,
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -681,7 +735,6 @@ class NvdlSchemaLoader:
             return cached
         adapter = self._registry.require(schema.language)
         counted = self._counted_resource_keys()
-        resource_key = (schema.identity.location, schema.identity.digest, schema.language)
         if resource_key not in counted and len(counted) >= self._limits.max_schema_resources:
             raise NvdlLimitError(
                 "schema-load",
@@ -1031,11 +1084,17 @@ class NvdlSchemaLoader:
         language = _language_for_namespace(_root_uri(root.tag))
         if language is None:
             raise self._unknown_language(reference, root.tag)
-        merged = dict(reference.namespace_context.as_dict()) if reference.namespace_context else {}
-        merged.update(live.bindings_for(root))
-        merged_context = NamespaceContext()
-        merged_context.root_bindings = dict(merged)
-        merged_context.record(root, dict(merged))
+        inherited = (
+            dict(reference.namespace_context.as_dict()) if reference.namespace_context else {}
+        )
+        # Merge inherited bindings under every live frame without overwriting
+        # local declarations, preserving descendant rebindings.
+        for node in root.iter():
+            frame = {**inherited, **live.bindings_for(node)}
+            live.record(node, frame)
+        merged_context = live
+        merged_context.root_bindings = dict(live.bindings_for(root))
+        merged = dict(live.bindings_for(root))
         identity = SchemaResourceIdentity(location, digest, language, parents, media)
         # Stream-based languages re-read the root from bytes, so serialize the
         # parsed root with inherited bindings declared.  XSD keeps the exact
@@ -1043,7 +1102,7 @@ class NvdlSchemaLoader:
         stream_content = (
             content
             if language == "xsd"
-            else _serialize_element(root, NamespaceBindings.from_mapping(merged))
+            else _serialize_element(root, NamespaceBindings.from_mapping(merged), merged_context)
         )
         return SchemaInput(
             identity=identity,
@@ -1058,7 +1117,11 @@ class NvdlSchemaLoader:
         )
 
     def _detect_inline_element(self, reference: SchemaReference) -> SchemaInput:
-        element = copy.deepcopy(cast(ET.Element, reference.element))
+        source_element = cast(ET.Element, reference.element)
+        element = copy.deepcopy(source_element)
+        parsed_context = None
+        if reference.inline_context is not None:
+            parsed_context = _transfer_context(source_element, element, reference.inline_context)
         tag = element.tag if isinstance(element.tag, str) else reference.inline_name
         media = _normalized_media(reference.schema_type, reference.location)
         language = _language_for_namespace(_root_uri(tag))
@@ -1075,7 +1138,13 @@ class NvdlSchemaLoader:
             if reference.namespace_context is not None
             else ()
         )
-        material = (reference.inline_name, _element_value(element), context_items)
+        frames: tuple[tuple[tuple[str, str], ...], ...] = ()
+        if reference.inline_context is not None:
+            frames = tuple(
+                tuple(sorted(reference.inline_context.bindings_for(node).items()))
+                for node in source_element.iter()
+            )
+        material = (reference.inline_name, _element_value(element), context_items, frames)
         digest = hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
         identity = SchemaResourceIdentity(
             location, digest, language, self._current_parents(), media
@@ -1086,6 +1155,7 @@ class NvdlSchemaLoader:
             element=element,
             media_type=media,
             namespace_context=reference.namespace_context,
+            parsed_context=parsed_context,
             base_uri=reference.base_uri,
             location=reference.location,
             diagnostics=tuple(warnings),
@@ -1193,7 +1263,9 @@ class NvdlSchemaLoader:
             if schema.element is not None:
                 element = copy.deepcopy(schema.element)
                 context = schema.parsed_context
-                if context is None:
+                if context is not None:
+                    context = _transfer_context(schema.element, element, context)
+                else:
                     context = NamespaceContext()
                     bindings = (
                         schema.namespace_context.as_dict()
