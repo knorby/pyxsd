@@ -43,12 +43,12 @@ class Pipeline:
     ) -> _pipeline.ProcessingPlan:
         """Compile an NVDL program into a processing plan.
 
-        D4 accepts only an ``NvdlProgram`` source, which delegates to its
+        Only an ``NvdlProgram`` source is accepted.  It delegates to its
         ``compile_plan(document)`` and therefore requires ``document``; the
         only accepted option is ``dispatch``, forwarded to ``compile_plan``.
-        Plan, builder, catalog, and profile source semantics belong to
-        their owning deliverables and are rejected here.  The NVDL check is
-        a local import so this module gains no import cycle with
+        Plan, builder, catalog, and profile source semantics are owned by
+        their respective APIs and are rejected here.  The NVDL check is a
+        local import so this module gains no import cycle with
         ``pyxsd.nvdl``.
 
         :raises ~pyxsd.pipeline.errors.PlanDefinitionError: An NVDL program

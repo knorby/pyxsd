@@ -60,7 +60,7 @@ class NvdlConcurrencyError(PyXSDError):
     A program owns one non-reentrant run guard at the candidate-validator
     boundary: overlapping execution of the same program (including through
     separately compiled plans for it) raises this operational error before
-    any native validation, so the D2 executor surfaces it as
+    any native validation, so the pipeline executor surfaces it as
     ``PipelineExecutionError.cause`` with partial evidence intact.
     Sequential candidate execution and nested child programs (which own
     separate guards) are unaffected.  ``program_identity`` names the

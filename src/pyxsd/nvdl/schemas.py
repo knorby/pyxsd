@@ -44,7 +44,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 from pyxsd.catalog.errors import CatalogDefinitionError
@@ -303,22 +302,65 @@ def _serialize_element(
     return "".join(output).encode("utf-8")
 
 
+def _compact_namespace_declarations(content: bytes) -> tuple[frozenset[str], bool]:
+    """Return authored prefix declarations and whether a default exists.
+
+    The native compact lexer supplies the token stream, so declaration-like
+    text in comments, documentation comments, or quoted strings is one opaque
+    token and cannot suppress inherited bindings.  Only the actual
+    ``namespace prefix = ...`` and ``default namespace [prefix] = ...``
+    preamble productions count.
+    """
+    from pyxsd.relaxng.compact.lexer import TokenKind, lex_compact
+    from pyxsd.relaxng.limits import BudgetCounter
+
+    tokens = lex_compact(
+        content,
+        source_id=MEMORY_SOURCE,
+        budget=BudgetCounter("compile"),
+    )
+    prefixes: set[str] = set()
+    default = False
+    index = 0
+    while index < len(tokens) - 1:
+        token = tokens[index]
+        if token.kind is TokenKind.KEYWORD and token.value == "namespace":
+            # The grammar uses this keyword only for a declaration; the next
+            # token is the authored prefix (or EOF in malformed input, which
+            # native compilation reports after this streaming step).
+            prefixes.add(tokens[index + 1].value)
+            index += 3
+            continue
+        if token.kind is TokenKind.KEYWORD and token.value == "default":
+            first = min(index + 2, len(tokens) - 1)
+            if tokens[first].kind is TokenKind.SYMBOL and tokens[first].value == "=":
+                default = True
+                index = first + 1
+            else:
+                prefixes.add(tokens[first].value)
+                default = True
+                index = first + 2
+            continue
+        break
+    return frozenset(prefixes), default
+
+
 def _compact_stream_bytes(content: bytes, bindings: NamespaceBindings | None) -> bytes:
     """Prepend inherited namespace declarations a compact text does not own."""
     if bindings is None:
         return content
-    text = content.decode("utf-8")
+    declared, default_declared = _compact_namespace_declarations(content)
     lines: list[str] = []
     for prefix, uri in bindings.as_dict().items():
         if prefix == "xml":
             continue
         escaped = uri.replace("\\", "\\\\").replace('"', '\\"')
         if prefix == "":
-            if re.search(r"(?<![\w-])default\s+namespace\b", text):
+            if default_declared:
                 continue
             lines.append(f'default namespace = "{escaped}"')
         else:
-            if re.search(rf"(?<![\w-])namespace\s+{re.escape(prefix)}\s*=", text):
+            if prefix in declared:
                 continue
             lines.append(f'namespace {prefix} = "{escaped}"')
     if not lines:
@@ -1059,7 +1101,7 @@ class NvdlSchemaLoader:
 
     def _detect_reference(self, reference: SchemaReference) -> SchemaInput:
         uri = cast(str, reference.uri)
-        if urlsplit(uri).fragment:
+        if "#" in uri:
             raise NvdlScriptError(
                 "fragment identifiers are not supported for NVDL schema references",
                 code="nvdl-schema-fragment-unsupported",

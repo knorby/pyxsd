@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -461,11 +462,12 @@ def test_referenced_legacy_rnc_warns_once(tmp_path, policy_factory):
     assert [d.code for d in entry.diagnostics] == ["nvdl-legacy-rnc-media-type"]
 
 
-def test_referenced_fragment_is_rejected_before_any_read(tmp_path, policy_factory):
+@pytest.mark.parametrize("suffix", ["#part", "#"])
+def test_referenced_fragment_is_rejected_before_any_read(tmp_path, policy_factory, suffix):
     policy = policy_factory({})
     loader, _ = make_loader(policy=policy)
     with pytest.raises(NvdlScriptError) as caught:
-        loader.load(ref_uri(str(tmp_path / "root.xsd") + "#part", "application/xml"))
+        loader.load(ref_uri(str(tmp_path / "root.xsd") + suffix, "application/xml"))
     assert caught.value.code == "nvdl-schema-fragment-unsupported"
     assert policy.reads == []
 
@@ -1007,6 +1009,89 @@ def test_inline_rnc_default_namespace_injection():
     )
     data = fake.compile_calls[0][0].open_stream().read()
     assert b'default namespace = "urn:default"' in data
+
+
+def test_compact_namespace_detection_handles_declaration_only_text():
+    from pyxsd.nvdl.schemas import _compact_namespace_declarations
+
+    assert _compact_namespace_declarations(b'namespace p = "urn:p"\n') == (
+        frozenset({"p"}),
+        False,
+    )
+    assert _compact_namespace_declarations(b'default namespace = "urn:d"\n') == (
+        frozenset(),
+        True,
+    )
+    assert _compact_namespace_declarations(b"namespace p =") == (frozenset({"p"}), False)
+    assert _compact_namespace_declarations(b"default namespace =") == (frozenset(), True)
+
+
+def _inline_rnc_native_report(text: str, namespace: dict[str, str], instance: str):
+    loader = NvdlSchemaLoader()
+    entry = loader.load(
+        SchemaReference(
+            text=text,
+            schema_type="application/relax-ng-compact-syntax",
+            namespace_context=NamespaceBindings.from_mapping(namespace),
+        )
+    )
+    native = cast(Any, entry.native)
+    return native.parse(io.BytesIO(instance.encode()), typed=False).report
+
+
+@pytest.mark.parametrize(
+    ("text", "namespace", "instance"),
+    [
+        (
+            '# namespace p = "urn:comment"\nstart = element p:root { empty }\n',
+            {"p": "urn:inherited"},
+            '<p:root xmlns:p="urn:inherited"/>',
+        ),
+        (
+            'doc = """namespace p = "urn:string"\n"""\nstart = element p:root { empty }\n',
+            {"p": "urn:inherited"},
+            '<p:root xmlns:p="urn:inherited"/>',
+        ),
+        (
+            '# default namespace = "urn:comment"\nstart = element root { empty }\n',
+            {"": "urn:inherited"},
+            '<root xmlns="urn:inherited"/>',
+        ),
+        (
+            'doc = """default namespace = "urn:string"\n"""\nstart = element root { empty }\n',
+            {"": "urn:inherited"},
+            '<root xmlns="urn:inherited"/>',
+        ),
+    ],
+)
+def test_inline_rnc_ignores_declaration_text_in_comments_and_strings(text, namespace, instance):
+    report = _inline_rnc_native_report(text, namespace, instance)
+    assert not report.has_errors
+
+
+@pytest.mark.parametrize(
+    ("text", "namespace", "instance"),
+    [
+        (
+            'namespace p = "urn:declared"\nstart = element p:root { empty }\n',
+            {"p": "urn:inherited"},
+            '<p:root xmlns:p="urn:declared"/>',
+        ),
+        (
+            'default namespace = "urn:declared"\nstart = element root { empty }\n',
+            {"": "urn:inherited"},
+            '<root xmlns="urn:declared"/>',
+        ),
+        (
+            'default namespace p = "urn:declared"\nstart = element p:root { empty }\n',
+            {"p": "urn:inherited"},
+            '<p:root xmlns:p="urn:declared"/>',
+        ),
+    ],
+)
+def test_inline_rnc_keeps_genuine_authored_declarations(text, namespace, instance):
+    report = _inline_rnc_native_report(text, namespace, instance)
+    assert not report.has_errors
 
 
 def test_rewrite_can_supply_stream_for_xsd_gate(tmp_path):

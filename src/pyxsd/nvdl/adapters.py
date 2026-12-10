@@ -149,7 +149,7 @@ class CandidateAdapterRegistry:
     entry, duplicate identifiers or language claims are rejected, and
     :attr:`adapters` reports registrations sorted by adapter identifier.
     The registry holds no engine state and performs no imports beyond the
-    D2 error types.
+    pipeline error types.
     """
 
     def __init__(self, adapters: Iterable[CandidateSchemaAdapter] = ()) -> None:
@@ -631,11 +631,14 @@ def _compile_xsd(schema: SchemaInput, context: SchemaContext) -> object:
 
 
 class XsdCandidateAdapter:
-    """Validate candidates with the D2 XSD validator.
+    """Validate candidates with the native XSD validator.
 
-    Attribute candidates receive no synthetic rewrite: the authored XSD
-    must itself declare the NVDL ``virtualElement`` root, and a schema
-    that does not simply makes the candidate invalid.
+    Attribute candidates receive no synthetic rewrite.  An authored schema
+    that explicitly declares the NVDL ``virtualElement`` root uses ordinary
+    XSD element semantics.  Without that declaration, a native fallback
+    resolves each candidate attribute by expanded name against global
+    attribute declarations and applies their datatypes and fixed values;
+    unknown globals and lexical or fixed failures are ordinary invalidity.
     """
 
     adapter_id: str = "pyxsd.nvdl.xsd"

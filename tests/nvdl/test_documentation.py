@@ -18,12 +18,14 @@ illustrative form.
 
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
 
 import pytest
 
 import pyxsd.nvdl as nvdl
+from pyxsd.nvdl.adapters import XsdCandidateAdapter
 from pyxsd.pipeline import Pipeline, Validity
 from pyxsd.pipeline.errors import CapabilityUnavailable as PipelineCapabilityUnavailable
 from pyxsd.validation import ValidationReport
@@ -126,6 +128,55 @@ def test_public_module_docstring_has_no_internal_d_label():
     docstring = nvdl.__doc__ or ""
     assert "ordinary processing plan" in docstring
     assert not re.search(r"\bD\d+\b", docstring)
+
+
+def _public_docstrings() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+
+    def add(label: str, docstring: str | None) -> None:
+        if docstring:
+            found.append((label, docstring))
+
+    for name in EXPECTED_ALL:
+        obj = getattr(nvdl, name)
+        add(name, getattr(obj, "__doc__", None))
+        if not inspect.isclass(obj):
+            continue
+        for member_name, member in inspect.getmembers(obj):
+            if member_name.startswith("_"):
+                continue
+            if isinstance(member, property):
+                add(f"{name}.{member_name}", member.fget.__doc__ if member.fget else None)
+            elif callable(member):
+                add(f"{name}.{member_name}", getattr(member, "__doc__", None))
+    add("Pipeline.compile", Pipeline.compile.__doc__)
+    return found
+
+
+def test_all_public_docstrings_have_no_internal_d_labels():
+    inspected = _public_docstrings()
+    assert len(inspected) >= len(EXPECTED_ALL)
+    offenders = [label for label, docstring in inspected if re.search(r"\bD\d+\b", docstring)]
+    assert offenders == []
+
+
+def test_xsd_adapter_summary_documents_global_attribute_fallback():
+    summary = " ".join((XsdCandidateAdapter.__doc__ or "").split())
+    assert "global attribute declarations" in summary
+    assert "virtualElement" in summary
+    assert "must itself declare" not in summary
+
+
+def test_guide_uses_the_mode_inclusion_clause_for_cancel_nested_actions():
+    guide = _read("docs/nvdl.md")
+    assert "6.4.10" in guide
+    assert "6.4.9" not in guide
+
+
+def test_guide_describes_requested_option_cache_identity():
+    guide = " ".join(_read("docs/nvdl.md").split()).lower()
+    assert "normalized requested options" in guide
+    assert "adapter-effective" in guide
 
 
 # -- documentation content ----------------------------------------------------

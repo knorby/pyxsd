@@ -193,7 +193,7 @@ included modes, and is not a runtime hint.
 | `attach` | Attach the child section into the enclosing candidate. |
 | `unwrap` | Contribute the bubbles of the child sections; the unwrapped section's own elements and text do not contribute. |
 | `attachPlaceholder` | Contribute an empty `{http://purl.oclc.org/dsdl/nvdl/ns/instance/1.0}placeholder` carrying the detached root's namespace URI and local name as unqualified `ns` and `localName` attributes. |
-| `cancelNestedActions` | Simplification-time only: drop nested actions of included modes before splicing them (clause 6.4.9). |
+| `cancelNestedActions` | Simplification-time only: drop nested actions of included modes before splicing them (clause 6.4.10). |
 
 Attribute sections validated as candidates become an empty
 `{http://purl.oclc.org/dsdl/nvdl/ns/instance/1.0}virtualElement` carrying the
@@ -263,10 +263,12 @@ before any read. Offline misses and policy refusals never trigger network
 access.
 
 Compiled schemas are cached per program compilation by resolved location,
-content digest, language, attribute-rewriting mode, effective options, and
-(for inline text) the inherited namespace-binding snapshot — equal inline
-bytes under different bindings never share an entry, and a newly resolved
-alias is distinct even with identical bytes. Exactly repeated referenced
+content digest, language, attribute-rewriting mode, normalized requested
+options, and (for inline text) the inherited namespace-binding snapshot —
+equal inline bytes under different bindings never share an entry, and a
+newly resolved alias is distinct even with identical bytes. Adapter-effective
+option values are retained on the compiled entry; the cache lookup key uses
+the normalized requested option set. Exactly repeated referenced
 schemas within one compilation read their resources once; a later
 compilation observes changed bytes. Cache identity never depends on
 addresses, hash randomization, locale, or filesystem encoding. Nested NVDL

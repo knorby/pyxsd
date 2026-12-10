@@ -507,7 +507,7 @@ class NvdlProgram:
         *,
         dispatch: NvdlDispatch | None = None,
     ) -> ProcessingPlan:
-        """Compile one dispatch into an ordinary D2 processing plan.
+        """Compile one dispatch into an ordinary processing plan.
 
         A supplied ``dispatch`` is reused only when it belongs to this
         program's identity and to the exact original ``document`` object;
@@ -515,8 +515,8 @@ class NvdlProgram:
         for ``document`` (again without validating).  A dispatch with
         candidates becomes one terminal ``all`` group of candidate validate
         nodes in dispatch order; a dispatch with none becomes the single
-        internal ``nvdl/no-duties`` validate node, because D2 forbids empty
-        groups.
+        internal ``nvdl/no-duties`` validate node, because an empty group is
+        not a valid processing plan.
 
         :raises TypeError: ``document`` or ``dispatch`` has the wrong type.
         :raises ~pyxsd.pipeline.errors.PlanDefinitionError: ``dispatch``
