@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from dataclasses import replace
 from hashlib import sha256
-from typing import cast
+from typing import Any, cast
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -64,6 +64,14 @@ SCHEMATRON_NS = "http://purl.oclc.org/dsdl/schematron"
 ELEMENT_SCRIPT = (
     f'<rules xmlns="{NVDL_NS}" startMode="m"><mode name="m">'
     '<anyNamespace match="elements"><validate schema="x.xsd" useMode="m"/></anyNamespace>'
+    '<anyNamespace match="attributes"><attach/></anyNamespace>'
+    "</mode></rules>"
+)
+
+REJECT_SCRIPT = (
+    f'<rules xmlns="{NVDL_NS}" startMode="m"><mode name="m">'
+    '<anyNamespace match="elements"><reject message="authored refusal">'
+    '<message xml:lang="fr">refus</message></reject></anyNamespace>'
     '<anyNamespace match="attributes"><attach/></anyNamespace>'
     "</mode></rules>"
 )
@@ -306,6 +314,63 @@ def test_predefined_allow_and_reject_element_candidates(name, validity):
         assert candidate.candidate_id in issue.message
         assert issue.location.node_id == str(candidate.root.node_id)
     assert_unchanged(candidate, document, before_candidate, before_document)
+
+
+def test_predefined_reject_retains_authored_messages_and_identities():
+    candidates, document = build_candidates("<root><item>x</item></root>", script=REJECT_SCRIPT)
+    candidate = element_candidate(candidates)
+    assert [(message.text, message.language) for message in candidate.messages] == [
+        ("authored refusal", None),
+        ("refus", "fr"),
+    ]
+    entry = load_element(ET.Element(PREDEFINED_REJECT_NAME))
+    outcome = PredefinedSchemaAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.INVALID
+    messages = [issue.message for issue in outcome.report.issues]
+    assert messages == ["authored refusal", "refus"]
+    for issue, language in zip(outcome.report.issues, (None, "fr"), strict=True):
+        evidence = cast(Any, issue.native)
+        assert evidence[0] is not None
+        assert evidence[0].text == issue.message
+        assert evidence[0].language == language
+        assert evidence[1] == candidate.action_id
+        assert evidence[2] == candidate.candidate_id
+        assert issue.code == "nvdl-predefined-reject"
+        assert issue.location.node_id == str(candidate.root.node_id)
+
+
+def test_predefined_reject_without_messages_keeps_a_deterministic_diagnostic():
+    script = (
+        f'<rules xmlns="{NVDL_NS}" startMode="m"><mode name="m">'
+        '<anyNamespace match="elements"><reject/></anyNamespace>'
+        '<anyNamespace match="attributes"><attach/></anyNamespace>'
+        "</mode></rules>"
+    )
+    candidates, document = build_candidates("<root><item>x</item></root>", script=script)
+    candidate = element_candidate(candidates)
+    assert candidate.messages == ()
+    entry = load_element(ET.Element(PREDEFINED_REJECT_NAME))
+    outcome = PredefinedSchemaAdapter().validate(candidate, context_for(entry, document))
+    [issue] = outcome.report.issues
+    assert candidate.action_id in issue.message
+    assert candidate.candidate_id in issue.message
+    assert issue.native == (None, candidate.action_id, candidate.candidate_id)
+
+
+def test_predefined_allow_with_authored_messages_has_no_diagnostic():
+    script = (
+        f'<rules xmlns="{NVDL_NS}" startMode="m"><mode name="m">'
+        '<anyNamespace match="elements"><allow message="fine"/></anyNamespace>'
+        '<anyNamespace match="attributes"><attach/></anyNamespace>'
+        "</mode></rules>"
+    )
+    candidates, document = build_candidates("<root><item>x</item></root>", script=script)
+    candidate = element_candidate(candidates)
+    assert [(message.text, message.language) for message in candidate.messages] == [("fine", None)]
+    entry = load_element(ET.Element(PREDEFINED_ALLOW_NAME))
+    outcome = PredefinedSchemaAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.VALID
+    assert outcome.report.issues == ()
 
 
 def test_predefined_allow_via_schema_content():

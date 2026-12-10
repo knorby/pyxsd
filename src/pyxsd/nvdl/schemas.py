@@ -51,9 +51,11 @@ from pyxsd.catalog.errors import CatalogDefinitionError
 from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.locations import IssueLocation
 from pyxsd.namespaces import (
+    XML_NS,
     XSD_NS,
     NamespaceBindings,
     NamespaceContext,
+    local_name,
     namespace_of,
     parse_with_namespaces,
 )
@@ -82,6 +84,7 @@ from pyxsd.resource_policy import (
     reject_parser_override,
 )
 from pyxsd.resource_refs import MEMORY_SOURCE, require_local_reference, resolve_reference
+from pyxsd.writers.xml_tag_writer import _escape_attribute, _escape_text
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 if TYPE_CHECKING:
@@ -142,11 +145,35 @@ def _language_for_namespace(uri: str | None) -> str | None:
     return _LANGUAGE_BY_NAMESPACE.get(uri)
 
 
-def _declare_bindings(node: ET.Element, bindings: Mapping[str, str]) -> None:
-    """Declare every binding on *node* unless it already declares the prefix."""
-    for prefix, uri in bindings.items():
-        attribute = "xmlns" if prefix == "" else f"xmlns:{prefix}"
-        node.attrib.setdefault(attribute, uri)
+def _declaration_spelling(prefix: str) -> str:
+    """The XML attribute spelling of one namespace declaration."""
+    return "xmlns" if prefix == "" else f"xmlns:{prefix}"
+
+
+def _bound_prefix(frame: Mapping[str, str], uri: str, *, attribute: bool) -> str | None:
+    """An existing prefix bound to *uri*, preferring an authored spelling.
+
+    Attributes never use the default namespace, so *attribute* excludes
+    the empty prefix.  The frame preserves parse order, so the first
+    authored binding for a URI wins without inventing a prefix.
+    """
+    for prefix, bound in frame.items():
+        if bound != uri:
+            continue
+        if prefix == "" and attribute:
+            continue
+        return prefix
+    return None
+
+
+def _fresh_prefix(frame: Mapping[str, str], declarations: Mapping[str, str]) -> str:
+    """A deterministic generated prefix that collides with no binding."""
+    index = 0
+    while True:
+        prefix = f"ns{index}"
+        if prefix not in frame and prefix not in declarations:
+            return prefix
+        index += 1
 
 
 def _transfer_context(
@@ -170,14 +197,107 @@ def _serialize_element(
     With a live *context*, declarations are emitted on the elements that
     own each frame so descendant rebindings keep their inner URIs;
     otherwise the flat *bindings* snapshot is declared at the root only.
+
+    The writer chooses lexical names from the recorded frames and
+    generates a prefix only for a namespace no authored prefix names.
+    Generated prefixes therefore never collide with an authored
+    ``ns0``-style prefix (ElementTree's writer ignores manually declared
+    ``xmlns:*`` attributes and can emit the same name twice).  Expanded
+    names, frames, authored prefixes, text, tails, comments, and
+    processing instructions are otherwise preserved, and the input tree
+    is never mutated.
     """
-    root = copy.deepcopy(element)
-    if context is not None:
-        for original, duplicate in zip(element.iter(), root.iter(), strict=True):
-            _declare_bindings(duplicate, context.bindings_for(original))
-    elif bindings is not None:
-        _declare_bindings(root, bindings.as_dict())
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    output: list[str] = ["<?xml version='1.0' encoding='utf-8'?>\n"]
+    operations: list[tuple[str, object, dict[str, str]]] = [("node", element, {})]
+    while operations:
+        kind, payload, inherited = operations.pop()
+        if kind == "text" or kind == "tail":
+            output.append(_escape_text(payload))
+            continue
+        if kind == "close":
+            output.append(f"</{payload}>")
+            continue
+        node = cast(ET.Element, payload)
+        if node.tag is ET.Comment:
+            output.append(f"<!--{node.text or ''}-->")
+            continue
+        if node.tag is ET.ProcessingInstruction:
+            output.append(f"<?{node.text or ''}?>")
+            continue
+        if context is not None:
+            target = dict(context.bindings_for(node))
+        elif node is element and bindings is not None:
+            target = dict(bindings.as_dict())
+        else:
+            target = dict(inherited)
+        declarations: dict[str, str] = {}
+        for prefix, uri in target.items():
+            if prefix == "xml":
+                continue
+            if inherited.get(prefix) == uri:
+                continue
+            if prefix == "" and uri == "" and "" not in inherited:
+                continue
+            declarations[prefix] = uri
+        if "" in inherited and not target.get("") and inherited.get(""):
+            declarations[""] = ""
+        frame = dict(target)
+        attributes = dict(node.attrib)
+        for name in tuple(attributes):
+            if name == "xmlns":
+                frame[""] = attributes.pop(name)
+                declarations[""] = frame[""]
+            elif name.startswith("xmlns:"):
+                declared_prefix = name.split(":", 1)[1]
+                frame[declared_prefix] = attributes.pop(name)
+                declarations[declared_prefix] = frame[declared_prefix]
+        tag = node.tag
+        assert isinstance(tag, str)
+        namespace_uri = namespace_of(tag)
+        local = local_name(tag)
+        if namespace_uri is None:
+            lexical_name = local
+        elif namespace_uri == XML_NS:
+            lexical_name = f"xml:{local}"
+        else:
+            element_prefix = _bound_prefix(frame, namespace_uri, attribute=False)
+            if element_prefix is None:
+                element_prefix = _fresh_prefix(frame, declarations)
+                frame[element_prefix] = namespace_uri
+                declarations[element_prefix] = namespace_uri
+            lexical_name = f"{element_prefix}:{local}" if element_prefix else local
+        attribute_values: list[tuple[str, str]] = []
+        for name, value in attributes.items():
+            attribute_uri = namespace_of(name)
+            if attribute_uri is None:
+                lexical_attribute = name
+            elif attribute_uri == XML_NS:
+                lexical_attribute = f"xml:{local_name(name)}"
+            else:
+                attribute_prefix = _bound_prefix(frame, attribute_uri, attribute=True)
+                if attribute_prefix is None:
+                    attribute_prefix = _fresh_prefix(frame, declarations)
+                    frame[attribute_prefix] = attribute_uri
+                    declarations[attribute_prefix] = attribute_uri
+                lexical_attribute = f"{attribute_prefix}:{local_name(name)}"
+            attribute_values.append((lexical_attribute, value))
+        output.append(f"<{lexical_name}")
+        for prefix, declared_uri in declarations.items():
+            output.append(f' {_declaration_spelling(prefix)}="{_escape_attribute(declared_uri)}"')
+        for name, value in attribute_values:
+            output.append(f' {name}="{_escape_attribute(value)}"')
+        if node.text is None and not len(node):
+            output.append("/>")
+            continue
+        output.append(">")
+        operations.append(("close", lexical_name, {}))
+        for child in reversed(list(node)):
+            operations.append(("tail", child.tail or "", {}))
+            operations.append(("node", child, frame))
+        if node.text:
+            operations.append(("text", node.text, {}))
+        continue
+    return "".join(output).encode("utf-8")
 
 
 def _compact_stream_bytes(content: bytes, bindings: NamespaceBindings | None) -> bytes:

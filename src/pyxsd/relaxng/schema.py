@@ -15,7 +15,7 @@ import os
 import threading
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from enum import Enum
 from functools import cached_property
@@ -53,7 +53,8 @@ from pyxsd.relaxng.diagnostics import report_mismatches
 from pyxsd.relaxng.document import RelaxNGDocument
 from pyxsd.relaxng.evidence import EvidenceGraph, build_binding_evidence
 from pyxsd.relaxng.limits import BudgetCounter, RelaxNGLimits
-from pyxsd.relaxng.patterns import Data, DataExcept, Pattern, PatternPool, Ref
+from pyxsd.relaxng.names import AnyName
+from pyxsd.relaxng.patterns import Data, DataExcept, Element, Pattern, PatternPool, Ref
 from pyxsd.relaxng.projection import ProjectionPlan, plan_projections
 from pyxsd.relaxng.readers import SchemaSyntax, read_schema_syntax, select_root_syntax
 from pyxsd.relaxng.resources import (
@@ -384,6 +385,7 @@ class RelaxNGSchema:
         xml_policy: XmlParserPolicy | None = None,
         xml_limits: XmlLimits | None = None,
         limits: RelaxNGLimits | None = None,
+        _attribute_start: bool = False,
     ) -> RelaxNGSchema:
         """Compile one RELAX NG 1.0 schema in XML or compact syntax.
 
@@ -424,6 +426,14 @@ class RelaxNGSchema:
           ``max_compact_depth`` is a high-water observation.  Truncation never
           raises a limit error or removes an invalid verdict.
 
+        The private ``_attribute_start`` switch serves NVDL attribute-section
+        validation: after every include and external reference is composed, it
+        wraps the effective start in ``element * { ... }`` so an authored
+        attribute pattern validates a synthesized element.  Applying the
+        wrapper to the composed graph also covers a start supplied only by an
+        included grammar, and it never rewrites source bytes, namespace
+        frames, prefixes, comments, strings, or datatype declarations.
+
         Grammatical errors are recorded on :attr:`report` instead of raising.
         A malformed compact root raises
         :class:`~pyxsd.relaxng.errors.RelaxNGCompactSyntaxError`; a malformed
@@ -438,6 +448,8 @@ class RelaxNGSchema:
         reject_parser_override(resource_policy, xml_policy, xml_limits)
         if limits is not None and not isinstance(limits, RelaxNGLimits):
             raise TypeError("limits must be a RelaxNGLimits value or None")
+        if type(_attribute_start) is not bool:
+            raise TypeError("_attribute_start must be a bool")
         effective_limits = limits if limits is not None else RelaxNGLimits()
         budget = BudgetCounter("compile", effective_limits)
         registry = _datatype_registry(datatype_libraries)
@@ -459,6 +471,8 @@ class RelaxNGSchema:
                 registry,
             ).simplify(full)
             compiled = compose_grammars(bundle, loader, budget=budget)
+            if _attribute_start:
+                compiled = replace(compiled, start=Element(AnyName(), compiled.start))
             check_compiled_grammar(compiled, compiler_report)
         report._set_diagnostics_complete(report.suppressed_count == 0)
         schema = cls(

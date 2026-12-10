@@ -792,6 +792,14 @@ def test_limits_must_be_a_relaxng_limits_value():
     assert stream.reads == 0
 
 
+def test_attribute_start_is_an_internal_bool_switch():
+    stream = CountingStream(VALID)
+
+    with pytest.raises(TypeError, match="_attribute_start"):
+        RelaxNGSchema.compile(stream, _attribute_start=1)  # type: ignore[arg-type]
+    assert stream.reads == 0
+
+
 # ----------------------------------------------------------------------
 # Datatype registries and identity
 

@@ -35,15 +35,13 @@ ambiguous node translation is an operational
 from __future__ import annotations
 
 import copy
-import io
-import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
-from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
+from pyxsd.namespaces import NamespaceContext
 from pyxsd.nvdl.constants import PREDEFINED_ALLOW_NAME, PREDEFINED_REJECT_NAME
 from pyxsd.nvdl.errors import NvdlSchemaError
 from pyxsd.pipeline.adapters import (
@@ -58,7 +56,6 @@ from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, 
 from pyxsd.pipeline.values import SectionProvenance, Validity
 from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
-from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 if TYPE_CHECKING:
     from pyxsd.nvdl.candidates import NvdlCandidate
@@ -79,10 +76,6 @@ __all__ = [
     "default_candidate_adapter_registry",
 ]
 
-_RELAXNG_NS = "http://relaxng.org/ns/structure/1.0"
-_RNC_WRAPPED_START = "pyxsd-nvdl-attribute-start"
-_RNC_START_RE = re.compile(r"(?m)^([ \t]*)start(?=[ \t]*=)")
-_STRICT_XML_LIMITS = XmlLimits(max_bytes=16 * 1024 * 1024, max_depth=256)
 _COMPILE_ERRORS = (PyXSDError, ET.ParseError, LookupError, ValueError, OSError)
 _TRANSLATABLE_KINDS = (NodeKind.ELEMENT, NodeKind.TEXT, NodeKind.ATTRIBUTE)
 
@@ -551,6 +544,16 @@ class PredefinedSchemaAdapter:
     def validate(self, candidate: NvdlCandidate, context: CandidateContext) -> ValidationOutcome:
         """Return the deterministic allow/reject outcome for *candidate*.
 
+        A reject action's authored ``SimpleMessage`` values become one
+        issue each, in authored order, with the authored text as the
+        message.  Because D2 :class:`ValidationIssue` has no language
+        field, each issue's ``native`` evidence is ``(message, action_id,
+        candidate_id)``; the message retains ``xml:lang``.  A reject with
+        no authored messages emits one deterministic fallback naming the
+        action and candidate (its native evidence carries ``None`` as the
+        message).  An allow action emits no diagnostic regardless of any
+        authored messages.
+
         :raises AdapterExecutionError: ``reason="provenance"`` without
             an original document or with an unknown source ID;
             ``reason="view"`` when the compiled entry is not a
@@ -564,12 +567,27 @@ class PredefinedSchemaAdapter:
             )
         if compiled.native == "allow":
             return ValidationOutcome(Validity.VALID, ValidationReport())
-        issue = ValidationIssue(
-            "nvdl-predefined-reject",
-            f"NVDL action {candidate.action_id!r} rejected candidate {candidate.candidate_id!r}",
-            location=ValidationLocation(node_id=str(candidate.root.node_id)),
+        location = ValidationLocation(node_id=str(candidate.root.node_id))
+        evidence = (candidate.action_id, candidate.candidate_id)
+        if not candidate.messages:
+            issue = ValidationIssue(
+                "nvdl-predefined-reject",
+                f"NVDL action {candidate.action_id!r} rejected candidate "
+                f"{candidate.candidate_id!r}",
+                location=location,
+                native=(None, *evidence),
+            )
+            return ValidationOutcome(Validity.INVALID, ValidationReport((issue,)))
+        issues = tuple(
+            ValidationIssue(
+                "nvdl-predefined-reject",
+                message.text,
+                location=location,
+                native=(message, *evidence),
+            )
+            for message in candidate.messages
         )
-        return ValidationOutcome(Validity.INVALID, ValidationReport((issue,)))
+        return ValidationOutcome(Validity.INVALID, ValidationReport(issues))
 
 
 # -- XSD ------------------------------------------------------------------------------------
@@ -661,162 +679,21 @@ class XsdCandidateAdapter:
 # -- RELAX NG ---------------------------------------------------------------------------------
 
 
-def _copy_schema_element(
-    source: ET.Element, live: NamespaceContext, frames: dict[int, dict[str, str]]
-) -> ET.Element:
-    """Deep-copy *source*, remembering each copied element's bindings."""
-    clone = ET.Element(source.tag, dict(source.attrib))
-    clone.text = source.text
-    clone.tail = source.tail
-    frames[id(clone)] = dict(live.bindings_for(source))
-    for child in source:
-        clone.append(_copy_schema_element(child, live, frames))
-    return clone
-
-
-def _relaxng_xml_source(schema: SchemaInput) -> tuple[ET.Element, NamespaceContext]:
-    """The authored XML element and its live namespace context.
-
-    The retained element is preferred over the content stream: the
-    loader's stream serialization may introduce generated prefixes
-    that the authored bindings never carried.  Content-only inputs are
-    parsed strictly with their own authored bindings.
-    """
-    element = schema.element
-    if element is not None and isinstance(element.tag, str):
-        live = schema.parsed_context
-        if live is not None:
-            return element, live
-        live = NamespaceContext()
-        bindings = (
-            schema.namespace_context.as_dict() if schema.namespace_context is not None else {}
-        )
-        live.root_bindings = dict(bindings)
-        live.record(element, dict(bindings))
-        return element, live
-    if schema.content is None:
-        raise NvdlSchemaError(
-            f"schema {schema.identity.location!r} ({schema.language}) has no XML "
-            "element or content to rewrite for attribute candidates",
-            code="nvdl-schema-invalid",
-            location=schema.location,
-            chain=schema.identity.chain,
-        )
-    live = NamespaceContext()
-    try:
-        root = parse_with_namespaces(
-            io.BytesIO(schema.open_stream().read()),
-            live,
-            policy=XmlParserPolicy.strict(),
-            limits=_STRICT_XML_LIMITS,
-        )
-    except ET.ParseError as exc:
-        raise NvdlSchemaError(
-            f"schema {schema.identity.location!r} ({schema.language}) could not be compiled: {exc}",
-            code="nvdl-schema-invalid",
-            location=schema.location,
-            chain=schema.identity.chain,
-        ) from exc
-    return root, live
-
-
-def _rewrite_relaxng_xml(schema: SchemaInput) -> SchemaInput:
-    """Wrap a RELAX NG XML start pattern in an any-name element.
-
-    Clause 8.7.3 rewriting keeps every other grammar child (includes,
-    definitions, datatype context) and every original namespace binding,
-    so prefixed attribute names in the original pattern still denote
-    the same expanded names.  A pattern-root schema gains a grammar
-    wrapper around the same rewritten start.
-    """
-    source_root, live = _relaxng_xml_source(schema)
-    frames: dict[int, dict[str, str]] = {}
-    root = _copy_schema_element(source_root, live, frames)
-    grammar_tag = f"{{{_RELAXNG_NS}}}grammar"
-    start_tag = f"{{{_RELAXNG_NS}}}start"
-    element_tag = f"{{{_RELAXNG_NS}}}element"
-    any_name_tag = f"{{{_RELAXNG_NS}}}anyName"
-    if root.tag == grammar_tag:
-        start = next((child for child in root if child.tag == start_tag), None)
-        if start is None:
-            return schema
-        wrapper = ET.Element(element_tag)
-        frames[id(wrapper)] = dict(frames[id(start)])
-        any_name = ET.Element(any_name_tag)
-        frames[id(any_name)] = dict(frames[id(start)])
-        wrapper.append(any_name)
-        for child in list(start):
-            start.remove(child)
-            wrapper.append(child)
-        start.text = None
-        start.append(wrapper)
-    else:
-        grammar = ET.Element(grammar_tag)
-        frames[id(grammar)] = dict(frames[id(root)])
-        start = ET.Element(start_tag)
-        frames[id(start)] = dict(frames[id(root)])
-        wrapper = ET.Element(element_tag)
-        frames[id(wrapper)] = dict(frames[id(root)])
-        any_name = ET.Element(any_name_tag)
-        frames[id(any_name)] = dict(frames[id(root)])
-        wrapper.append(any_name)
-        wrapper.append(root)
-        start.append(wrapper)
-        grammar.append(start)
-        root = grammar
-    for element in root.iter():
-        for prefix, uri in frames[id(element)].items():
-            attribute = "xmlns" if prefix == "" else f"xmlns:{prefix}"
-            element.attrib.setdefault(attribute, uri)
-    content = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    return replace(schema, content=content, element=root)
-
-
-def _rewrite_relaxng_compact(schema: SchemaInput) -> SchemaInput:
-    """Wrap a RELAX NG compact start definition in an any-name element.
-
-    The authored ``start`` definition is renamed and a new ``start``
-    wraps it as ``element * { ... }``; declarations, includes, and
-    datatype context in the authored text are preserved byte-for-byte
-    apart from that renaming.  A start defined only by an included
-    resource cannot be renamed without rewriting that resource, so it
-    fails operationally instead of being silently miscompiled.
-
-    :raises NvdlSchemaError: The schema bytes are not UTF-8, or the
-        schema root defines no ``start``.
-    """
-    data = schema.open_stream().read()
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise NvdlSchemaError(
-            f"schema {schema.identity.location!r} ({schema.language}) could not be compiled: {exc}",
-            code="nvdl-schema-invalid",
-            location=schema.location,
-            chain=schema.identity.chain,
-        ) from exc
-    match = _RNC_START_RE.search(text)
-    if match is None:
-        raise NvdlSchemaError(
-            f"schema {schema.identity.location!r} ({schema.language}) defines no "
-            "start definition to rewrite for attribute candidates",
-            code="nvdl-schema-invalid",
-            location=schema.location,
-            chain=schema.identity.chain,
-        )
-    renamed = text[: match.start()] + match.group(1) + _RNC_WRAPPED_START + text[match.end() :]
-    rewritten = renamed.rstrip("\n") + f"\nstart = element * {{ {_RNC_WRAPPED_START} }}\n"
-    return replace(schema, content=rewritten.encode("utf-8"), element=None)
-
-
 def _compile_relaxng(schema: SchemaInput, context: SchemaContext) -> object:
-    """Compile a RELAX NG schema input through the native compiler."""
+    """Compile a RELAX NG schema input through the native compiler.
+
+    Attribute-section validation asks the native compiler to wrap the
+    composed start pattern after include/external resolution.  The
+    authored bytes, retained element, namespace frames, prefixes,
+    comments, strings, and datatype declarations are never rewritten.
+    """
     from pyxsd.relaxng import RelaxNGSchema
 
     syntax: Any = "compact" if schema.language == "relaxng-compact" else "xml"
     return RelaxNGSchema.compile(
         schema.open_stream(),
         syntax=syntax,
+        _attribute_start=context.attribute_mode,
         **_native_posture(context, compact=syntax == "compact"),  # type: ignore[arg-type]
     )
 
@@ -847,18 +724,20 @@ class RelaxNgCandidateAdapter:
         )
 
     def rewrite_attributes(self, schema: SchemaInput) -> SchemaInput:
-        """Rewrite *schema* for attribute candidates per clause 8.7.3.
+        """Return *schema* unchanged for attribute candidates.
+
+        Clause 8.7.3's start-pattern wrapper belongs to compilation: the
+        native compiler applies it to the composed grammar, after every
+        include and external reference has resolved.  Keeping the
+        authored input unchanged is what preserves exact bytes, authored
+        prefixes and frames, comments, multiline strings, quoted
+        identifiers, datatype declarations, and include-only starts.
 
         :raises CapabilityUnavailable: The schema language is neither
             ``relaxng`` nor ``relaxng-compact``.
-        :raises NvdlSchemaError: An XML schema is malformed, a compact
-            schema is not UTF-8, or a compact schema defines no
-            ``start`` in its root text.
         """
         _require_language(schema, self.languages, self.adapter_id)
-        if schema.language == "relaxng-compact":
-            return _rewrite_relaxng_compact(schema)
-        return _rewrite_relaxng_xml(schema)
+        return schema
 
     def validate(self, candidate: NvdlCandidate, context: CandidateContext) -> ValidationOutcome:
         """Validate *candidate* with RELAX NG and translate view provenance.

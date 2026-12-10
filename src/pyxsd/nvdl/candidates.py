@@ -65,7 +65,7 @@ from pyxsd.locations import IssueLocation
 from pyxsd.nvdl.constants import INSTANCE_NS
 from pyxsd.nvdl.errors import NvdlLimitError, NvdlScriptError
 from pyxsd.nvdl.interpretations import ActionAssignment, InterpretationSet
-from pyxsd.nvdl.model import NvdlLimits, SimpleAction, _schema_value
+from pyxsd.nvdl.model import NvdlLimits, SimpleAction, SimpleMessage, _schema_value
 from pyxsd.nvdl.sections import (
     AttributeSection,
     ElementSection,
@@ -113,9 +113,11 @@ class NvdlCandidate:
     (the root and document node have the empty path).  ``assignment_id``
     and ``interpretation_id`` name the generating branch assignment;
     ``section_id`` and ``action_id`` name the validated section and its
-    source validate action.  ``schema_reference_identity`` is the
-    deterministic digest of the action's schema reference; no compiled
-    schema lives on the candidate.
+    source validate action.  ``messages`` is the selected action's
+    immutable authored ``SimpleMessage`` tuple, retained so predefined
+    reject diagnostics can use the authored text and language.
+    ``schema_reference_identity`` is the deterministic digest of the
+    action's schema reference; no compiled schema lives on the candidate.
     """
 
     candidate_id: str
@@ -132,11 +134,13 @@ class NvdlCandidate:
     descendant_element_count: int
     structural_digest: str
     schema_reference_identity: str
+    messages: tuple[SimpleMessage, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_map", MappingProxyType(dict(self.source_map)))
         object.__setattr__(self, "origin_map", MappingProxyType(dict(self.origin_map)))
         object.__setattr__(self, "structural_paths", MappingProxyType(dict(self.structural_paths)))
+        object.__setattr__(self, "messages", tuple(self.messages))
 
     def source_for(self, node_id: int) -> tuple[int, ...]:
         """The original node IDs *node_id* was copied from, or ``()``."""
@@ -272,6 +276,7 @@ class CandidateBuilder:
                         descendant_element_count=descendant_count,
                         structural_digest=digest,
                         schema_reference_identity=_schema_reference_identity(assignment.action),
+                        messages=tuple(assignment.action.messages),
                     )
                 )
 

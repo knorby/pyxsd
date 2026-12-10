@@ -26,13 +26,16 @@ from pyxsd.nvdl.schemas import (
     CandidateContext,
     CompiledCandidateSchema,
     NvdlSchemaLoader,
+    SchemaContext,
     SchemaInput,
     SchemaResourceIdentity,
 )
 from pyxsd.nvdl.sections import SectionBuilder
 from pyxsd.nvdl.simplify import simplify_script
 from pyxsd.pipeline import DocumentProvenance, FormatRef, PipelineDocument, SourceRef, Validity
-from pyxsd.relaxng import RelaxNGDocument
+from pyxsd.relaxng import RelaxNGDocument, RelaxNGSchema
+from pyxsd.relaxng.names import AnyName
+from pyxsd.relaxng.patterns import Element as RelaxNGElementPattern
 from pyxsd.schematron import SchematronReport
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
 
@@ -131,6 +134,13 @@ def snapshot(tree: XdmDocument | XdmNode) -> tuple:
     return tuple((n.node_id, n.kind, n.annotations) for n in walk_nodes(tree))
 
 
+def assert_attribute_start_wrapped(entry: CompiledCandidateSchema) -> None:
+    assert isinstance(entry.native, RelaxNGSchema)
+    start = entry.native.grammar.start
+    assert isinstance(start, RelaxNGElementPattern)
+    assert isinstance(start.name_class, AnyName)
+
+
 def assert_attribute_provenance(candidate, outcome, document) -> None:
     view = outcome.validated_view
     assert view is not None
@@ -171,7 +181,10 @@ def test_relaxng_xml_attribute_rewrite_accepts_exactly_the_declared_attributes(x
     assert candidate.root.name == f"{{{INSTANCE_NS}}}virtualElement"
     entry = load_text(RNG_ATTRIBUTE_XML, "application/xml", attribute_mode=True)
     assert entry.attribute_mode is True
-    assert "anyName" in (entry.schema.content or b"").decode()
+    assert_attribute_start_wrapped(entry)
+    assert entry.schema.content is not None
+    assert b'name="code"' in entry.schema.content
+    assert b"anyName" not in entry.schema.content
     before_candidate = snapshot(candidate.document)
     before_document = snapshot(document.tree)
     outcome = RelaxNgCandidateAdapter().validate(candidate, context_for(entry, document))
@@ -183,18 +196,19 @@ def test_relaxng_xml_attribute_rewrite_accepts_exactly_the_declared_attributes(x
     assert snapshot(document.tree) == before_document
 
 
-def test_relaxng_xml_attribute_rewrite_does_not_mutate_the_input_schema():
+def test_relaxng_xml_attribute_rewrite_keeps_the_input_schema_unchanged():
     schema = SchemaInput(
         identity=identity(),
         language="relaxng",
         content=RNG_ATTRIBUTE_XML.encode(),
     )
     rewritten = RelaxNgCandidateAdapter().rewrite_attributes(schema)
-    assert rewritten is not schema
+    assert rewritten is schema
     assert schema.content == RNG_ATTRIBUTE_XML.encode()
-    text = (rewritten.content or b"").decode()
-    assert "anyName" in text
-    assert 'name="code"' in text
+    entry = RelaxNgCandidateAdapter().compile(schema, SchemaContext(attribute_mode=True))
+    assert entry.schema is schema
+    assert schema.content == RNG_ATTRIBUTE_XML.encode()
+    assert_attribute_start_wrapped(entry)
 
 
 def test_relaxng_xml_attribute_rewrite_pattern_root(tmp_path):
@@ -265,15 +279,22 @@ def test_relaxng_xml_rewrite_without_a_start_returns_the_schema_unchanged():
 
 
 def test_relaxng_xml_rewrite_from_a_contextless_element():
+    element = ET.fromstring(RNG_ATTRIBUTE_XML)
     schema = SchemaInput(
         identity=identity(),
         language="relaxng",
-        element=ET.fromstring(RNG_ATTRIBUTE_XML),
+        element=element,
         namespace_context=NamespaceBindings.from_mapping({}),
     )
     rewritten = RelaxNgCandidateAdapter().rewrite_attributes(schema)
-    assert b"anyName" in (rewritten.content or b"")
-    assert b'name="code"' in (rewritten.content or b"")
+    assert rewritten is schema
+    assert schema.element is element
+    entry = RelaxNgCandidateAdapter().compile(schema, SchemaContext(attribute_mode=True))
+    assert entry.schema.element is element
+    assert ET.tostring(element, encoding="unicode") == ET.tostring(
+        ET.fromstring(RNG_ATTRIBUTE_XML), encoding="unicode"
+    )
+    assert_attribute_start_wrapped(entry)
 
 
 def test_relaxng_xml_rewrite_from_an_element_without_bindings():
@@ -284,21 +305,85 @@ def test_relaxng_xml_rewrite_from_an_element_without_bindings():
         namespace_context=None,
     )
     rewritten = RelaxNgCandidateAdapter().rewrite_attributes(schema)
-    assert b"anyName" in (rewritten.content or b"")
+    assert rewritten is schema
+    entry = RelaxNgCandidateAdapter().compile(schema, SchemaContext(attribute_mode=True))
+    assert_attribute_start_wrapped(entry)
 
 
-def test_relaxng_xml_rewrite_without_element_or_content_is_operational():
+def test_relaxng_xml_attribute_compile_without_a_document_element_is_operational():
     schema = SchemaInput(
         identity=identity(), language="relaxng", element=cast(ET.Element, ET.Comment("payload"))
     )
+    assert RelaxNgCandidateAdapter().rewrite_attributes(schema) is schema
     with pytest.raises(NvdlSchemaError):
-        RelaxNgCandidateAdapter().rewrite_attributes(schema)
+        RelaxNgCandidateAdapter().compile(schema, SchemaContext(attribute_mode=True))
 
 
-def test_relaxng_xml_rewrite_malformed_schema_is_operational():
+def test_relaxng_xml_attribute_compile_malformed_schema_is_operational():
     schema = SchemaInput(identity=identity(), language="relaxng", content=b"<grammar")
+    assert RelaxNgCandidateAdapter().rewrite_attributes(schema) is schema
     with pytest.raises(NvdlSchemaError):
-        RelaxNgCandidateAdapter().rewrite_attributes(schema)
+        RelaxNgCandidateAdapter().compile(schema, SchemaContext(attribute_mode=True))
+
+
+NS0_ATTRIBUTE_SCHEMA = (
+    f'<grammar xmlns="{RNG_NS}" xmlns:ns0="urn:ex"><start>'
+    '<attribute name="ns0:code"><text/></attribute></start></grammar>'
+)
+
+
+def test_relaxng_xml_content_only_schema_keeps_authored_ns0_prefix():
+    candidate, document = attribute_candidate('<root xmlns:p="urn:ex" p:code="7"/>')
+    schema = SchemaInput(
+        identity=identity(),
+        language="relaxng",
+        content=NS0_ATTRIBUTE_SCHEMA.encode(),
+    )
+    entry = RelaxNgCandidateAdapter().compile(schema, SchemaContext(attribute_mode=True))
+    assert entry.schema is schema
+    assert schema.content == NS0_ATTRIBUTE_SCHEMA.encode()
+    assert isinstance(entry.native, RelaxNGSchema)
+    start = entry.native.grammar.start
+    assert isinstance(start, RelaxNGElementPattern)
+    assert isinstance(start.name_class, AnyName)
+    outcome = RelaxNgCandidateAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.VALID
+
+
+def test_relaxng_xml_attribute_start_supplied_only_by_include(tmp_path):
+    (tmp_path / "types.rng").write_text(
+        f'<grammar xmlns="{RNG_NS}"><start><attribute name="code">'
+        '<data datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes" type="int"/>'
+        "</attribute></start></grammar>",
+        encoding="utf-8",
+    )
+    root = tmp_path / "root.rng"
+    root.write_text(
+        f'<grammar xmlns="{RNG_NS}"><include href="types.rng"/></grammar>',
+        encoding="utf-8",
+    )
+    candidate, document = attribute_candidate('<root code="7"/>')
+    entry = load_uri(str(root), "application/xml", attribute_mode=True)
+    assert entry.schema.content == root.read_bytes()
+    outcome = RelaxNgCandidateAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.VALID
+    bad_candidate, bad_document = attribute_candidate('<root code="bad"/>')
+    bad_outcome = RelaxNgCandidateAdapter().validate(
+        bad_candidate, context_for(entry, bad_document)
+    )
+    assert bad_outcome.validity is Validity.INVALID
+
+
+def test_relaxng_xml_inline_text_schema_keeps_authored_ns0_prefix():
+    candidate, document = attribute_candidate('<root xmlns:p="urn:ex" p:code="7"/>')
+    entry = load_text(NS0_ATTRIBUTE_SCHEMA, "application/xml", attribute_mode=True)
+    assert entry.schema.namespace_context is not None
+    assert entry.schema.namespace_context.as_dict()["ns0"] == "urn:ex"
+    assert entry.schema.content is not None
+    assert entry.schema.content.count(b"xmlns:ns0") == 1
+    assert b'name="ns0:code"' in entry.schema.content
+    outcome = RelaxNgCandidateAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.VALID
 
 
 # -- RELAX NG compact ---------------------------------------------------------------------
@@ -316,9 +401,8 @@ def test_relaxng_compact_attribute_rewrite_accepts_exactly_the_declared_attribut
     candidate, document = attribute_candidate(xml)
     entry = load_text(RNC_ATTRIBUTE, "application/relax-ng-compact-syntax", attribute_mode=True)
     assert entry.attribute_mode is True
-    text = (entry.schema.content or b"").decode()
-    assert "element *" in text
-    assert "pyxsd-nvdl-attribute-start" in text
+    assert_attribute_start_wrapped(entry)
+    assert entry.schema.content == RNC_ATTRIBUTE.encode()
     outcome = RelaxNgCandidateAdapter().validate(candidate, context_for(entry, document))
     assert outcome.validity is validity
     assert_attribute_provenance(candidate, outcome, document)
@@ -351,20 +435,64 @@ def test_relaxng_compact_attribute_rewrite_preserves_namespace_declarations():
     assert_attribute_provenance(candidate, outcome, document)
 
 
-def test_relaxng_compact_rewrite_without_a_start_definition_is_operational():
-    schema = SchemaInput(
-        identity=identity(),
-        language="relaxng-compact",
-        content=b"foo = attribute code { xsd:int }\n",
-    )
+def test_relaxng_compact_attribute_compile_without_a_start_is_operational():
     with pytest.raises(NvdlSchemaError):
-        RelaxNgCandidateAdapter().rewrite_attributes(schema)
+        load_text(
+            "foo = attribute code { xsd:int }\n",
+            "application/relax-ng-compact-syntax",
+            attribute_mode=True,
+        )
 
 
-def test_relaxng_compact_rewrite_with_invalid_utf8_is_operational():
+def test_relaxng_compact_attribute_compile_with_invalid_utf8_is_operational():
     schema = SchemaInput(identity=identity(), language="relaxng-compact", content=b"start = \xff\n")
+    assert RelaxNgCandidateAdapter().rewrite_attributes(schema) is schema
     with pytest.raises(NvdlSchemaError):
-        RelaxNgCandidateAdapter().rewrite_attributes(schema)
+        RelaxNgCandidateAdapter().compile(schema, SchemaContext(attribute_mode=True))
+
+
+def test_relaxng_compact_attribute_start_supplied_only_by_include(tmp_path):
+    (tmp_path / "types.rnc").write_text("start = attribute code { xsd:int }\n", encoding="utf-8")
+    root = tmp_path / "root.rnc"
+    root.write_text('include "types.rnc"\n', encoding="utf-8")
+    candidate, document = attribute_candidate('<root code="7"/>')
+    entry = load_uri(
+        str(root),
+        "application/relax-ng-compact-syntax",
+        attribute_mode=True,
+    )
+    assert entry.schema.content == root.read_bytes()
+    outcome = RelaxNgCandidateAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.VALID
+    bad_candidate, bad_document = attribute_candidate('<root code="bad"/>')
+    bad_outcome = RelaxNgCandidateAdapter().validate(
+        bad_candidate, context_for(entry, bad_document)
+    )
+    assert bad_outcome.validity is Validity.INVALID
+
+
+def test_relaxng_compact_attribute_rewrite_preserves_misleading_authored_text():
+    authored = (
+        "# start = attribute commented { text }\n"
+        'datatypes t = "http://www.w3.org/2001/XMLSchema-datatypes"\n'
+        'doc = """start = attribute stringed { text }\n'
+        '"""\n'
+        "\\quoted = attribute other { text }\n"
+        "start = attribute code { t:int }\n"
+    )
+    candidate, document = attribute_candidate('<root code="7"/>')
+    entry = load_text(
+        authored,
+        "application/relax-ng-compact-syntax",
+        attribute_mode=True,
+    )
+    assert entry.schema.content == authored.encode()
+    assert isinstance(entry.native, RelaxNGSchema)
+    start = entry.native.grammar.start
+    assert isinstance(start, RelaxNGElementPattern)
+    assert isinstance(start.name_class, AnyName)
+    outcome = RelaxNgCandidateAdapter().validate(candidate, context_for(entry, document))
+    assert outcome.validity is Validity.VALID
 
 
 def test_relaxng_rewrite_rejects_an_unsupported_language():

@@ -21,7 +21,13 @@ from pyxsd.catalog import (
 )
 from pyxsd.exceptions import ValidationError
 from pyxsd.locations import IssueLocation, PathStep, SourceTextSpan
-from pyxsd.namespaces import XSD_NS, NamespaceBindings, NamespaceContext, parse_with_namespaces
+from pyxsd.namespaces import (
+    XML_NS,
+    XSD_NS,
+    NamespaceBindings,
+    NamespaceContext,
+    parse_with_namespaces,
+)
 from pyxsd.nvdl.adapters import CandidateAdapterRegistry, CandidateSchemaAdapter
 from pyxsd.nvdl.constants import PREDEFINED_SCHEMA_NS, RELAXNG_COMPACT_LEGACY_MEDIA_TYPE
 from pyxsd.nvdl.errors import NvdlDiagnostic, NvdlLimitError, NvdlSchemaError, NvdlScriptError
@@ -1673,6 +1679,136 @@ def test_schema_input_open_stream_requires_serializable_element():
     )
     data = schema.open_stream().read()
     assert b"grammar" in data
+
+
+def test_open_stream_generates_a_prefix_avoiding_an_authored_ns0_binding():
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=ET.Element(f"{{{RNG_NS}}}grammar"),
+        namespace_context=NamespaceBindings.from_mapping({"ns0": "urn:ex"}),
+    )
+    data = schema.open_stream().read()
+    assert b'xmlns:ns0="urn:ex"' in data
+    assert b'xmlns:ns1="http://relaxng.org/ns/structure/1.0"' in data
+    assert ET.fromstring(data).tag == f"{{{RNG_NS}}}grammar"
+
+
+def test_open_stream_prefers_authored_prefixes_over_generated_ones():
+    source = '<p:root xmlns:p="urn:ex" p:code="7"/>'
+    context = NamespaceContext()
+    root = parse_with_namespaces(io.BytesIO(source.encode()), context)
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=root,
+        namespace_context=context.snapshot(root),
+        parsed_context=context,
+    )
+    data = schema.open_stream().read()
+    assert b"<p:root" in data
+    assert b'p:code="7"' in data
+    assert b"ns0" not in data
+
+
+def test_open_stream_honors_literal_xmlns_attributes_on_a_built_element():
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=ET.Element(
+            "{urn:a}root",
+            {
+                "xmlns": "urn:a",
+                "xmlns:p": "urn:b",
+                "{urn:b}code": "1",
+            },
+        ),
+        namespace_context=None,
+    )
+    data = schema.open_stream().read()
+    assert b'xmlns="urn:a"' in data
+    assert b'xmlns:p="urn:b"' in data
+    assert b'p:code="1"' in data
+    reparsed = ET.fromstring(data)
+    assert reparsed.get("{urn:b}code") == "1"
+
+
+def test_open_stream_uses_and_does_not_redeclare_the_xml_prefix():
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=ET.Element(
+            f"{{{XML_NS}}}doc",
+            {f"{{{XML_NS}}}lang": "en"},
+        ),
+        namespace_context=NamespaceBindings.from_mapping({"xml": XML_NS}),
+    )
+    data = schema.open_stream().read()
+    assert b"<xml:doc" in data
+    assert b'xml:lang="en"' in data
+    assert b"xmlns:xml" not in data
+
+
+def test_open_stream_generates_a_non_default_prefix_for_a_defaulted_attribute():
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=ET.Element("{urn:a}root", {"{urn:a}code": "1"}),
+        namespace_context=NamespaceBindings.from_mapping({"": "urn:a"}),
+    )
+    data = schema.open_stream().read()
+    assert b'xmlns="urn:a"' in data
+    assert b'xmlns:ns0="urn:a"' in data
+    assert b'ns0:code="1"' in data
+
+
+def test_open_stream_undeclares_a_default_namespace_absent_from_a_child_frame():
+    context = NamespaceContext()
+    root = ET.fromstring('<root xmlns="urn:a"><child xmlns=""/></root>')
+    child = root[0]
+    context.record(root, {"": "urn:a"})
+    context.record(child, {})
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=root,
+        parsed_context=context,
+    )
+    data = schema.open_stream().read()
+    assert b"<child" in data
+    assert b'xmlns=""' in data
+
+
+def test_open_stream_does_not_emit_an_empty_default_declaration():
+    context = NamespaceContext()
+    root = parse_with_namespaces(io.BytesIO(b'<root xmlns=""/>'), context)
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=root,
+        parsed_context=context,
+    )
+    data = schema.open_stream().read()
+    assert b'xmlns=""' not in data
+    assert b"<root" in data
+
+
+def test_open_stream_preserves_comments_processing_instructions_and_tails():
+    element = ET.Element("root")
+    element.text = "head"
+    comment = ET.Comment("note")
+    comment.tail = "after"
+    instruction = ET.ProcessingInstruction("target", "data")
+    instruction.tail = "end"
+    element.extend([comment, instruction])
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=element,
+        namespace_context=None,
+    )
+    data = schema.open_stream().read()
+    assert b"<root>head<!--note-->after<?target data?>end</root>" in data
 
 
 def test_identity_validation_and_chain():
