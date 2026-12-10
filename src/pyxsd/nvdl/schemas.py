@@ -331,6 +331,22 @@ def _compact_namespace_declarations(content: bytes) -> tuple[frozenset[str], boo
             prefixes.add(tokens[index + 1].value)
             index += 3
             continue
+        if token.kind is TokenKind.KEYWORD and token.value == "datatypes":
+            # ``datatypes prefix = literal`` is another preamble production.
+            # A literal may concatenate segments with ``~``; comments and
+            # whitespace are absent from the native token stream.
+            index += 3
+            while index < len(tokens) - 1 and tokens[index].kind is TokenKind.LITERAL_SEGMENT:
+                index += 1
+                if (
+                    index < len(tokens) - 1
+                    and tokens[index].kind is TokenKind.SYMBOL
+                    and tokens[index].value == "~"
+                ):
+                    index += 1
+                    continue
+                break
+            continue
         if token.kind is TokenKind.KEYWORD and token.value == "default":
             first = min(index + 2, len(tokens) - 1)
             if tokens[first].kind is TokenKind.SYMBOL and tokens[first].value == "=":

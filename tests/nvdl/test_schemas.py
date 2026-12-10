@@ -1011,6 +1011,26 @@ def test_inline_rnc_default_namespace_injection():
     assert b'default namespace = "urn:default"' in data
 
 
+@pytest.mark.parametrize(
+    ("text", "namespace", "instance"),
+    [
+        (
+            'datatypes t = "urn:datatype-library"\nstart = element p:root { empty }\n',
+            {"p": "urn:inherited"},
+            '<p:root xmlns:p="urn:inherited"/>',
+        ),
+        (
+            'datatypes t = "urn:datatype-library"\nstart = element root { empty }\n',
+            {"": "urn:inherited"},
+            '<root xmlns="urn:inherited"/>',
+        ),
+    ],
+)
+def test_inline_rnc_datatypes_does_not_block_required_inherited_bindings(text, namespace, instance):
+    report = _inline_rnc_native_report(text, namespace, instance)
+    assert not report.has_errors
+
+
 def test_compact_namespace_detection_handles_declaration_only_text():
     from pyxsd.nvdl.schemas import _compact_namespace_declarations
 
@@ -1024,6 +1044,7 @@ def test_compact_namespace_detection_handles_declaration_only_text():
     )
     assert _compact_namespace_declarations(b"namespace p =") == (frozenset({"p"}), False)
     assert _compact_namespace_declarations(b"default namespace =") == (frozenset(), True)
+    assert _compact_namespace_declarations(b"datatypes t =") == (frozenset(), False)
 
 
 def _inline_rnc_native_report(text: str, namespace: dict[str, str], instance: str):
@@ -1086,6 +1107,27 @@ def test_inline_rnc_ignores_declaration_text_in_comments_and_strings(text, names
             'default namespace p = "urn:declared"\nstart = element p:root { empty }\n',
             {"p": "urn:inherited"},
             '<p:root xmlns:p="urn:declared"/>',
+        ),
+        (
+            'datatypes t = "urn:datatype-library"\n'
+            'namespace p = "urn:declared"\n'
+            "start = element p:root { empty }\n",
+            {"p": "urn:inherited"},
+            '<p:root xmlns:p="urn:declared"/>',
+        ),
+        (
+            'datatypes t = "urn:data" ~ "types"\n'
+            'namespace p = "urn:declared"\n'
+            "start = element p:root { empty }\n",
+            {"p": "urn:inherited"},
+            '<p:root xmlns:p="urn:declared"/>',
+        ),
+        (
+            'datatypes t = "urn:datatype-library"\n'
+            'default namespace = "urn:declared"\n'
+            "start = element root { empty }\n",
+            {"": "urn:inherited"},
+            '<root xmlns="urn:declared"/>',
         ),
     ],
 )
