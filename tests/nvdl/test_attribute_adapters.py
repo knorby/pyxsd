@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 import pytest
 
 from pyxsd.namespaces import NamespaceBindings
-from pyxsd.nvdl import NvdlLimits, parse_script
+from pyxsd.nvdl import NvdlLimits
 from pyxsd.nvdl.adapters import (
     PredefinedSchemaAdapter,
     RelaxNgCandidateAdapter,
@@ -22,6 +22,7 @@ from pyxsd.nvdl.constants import INSTANCE_NS, PREDEFINED_ALLOW_NAME, PREDEFINED_
 from pyxsd.nvdl.errors import NvdlSchemaError
 from pyxsd.nvdl.interpretations import InterpretationBuilder
 from pyxsd.nvdl.model import SchemaReference
+from pyxsd.nvdl.parser import parse_script
 from pyxsd.nvdl.schemas import (
     CandidateContext,
     CompiledCandidateSchema,

@@ -12,7 +12,7 @@ import pytest
 
 from pyxsd.document import Document
 from pyxsd.namespaces import NamespaceBindings, NamespaceContext, parse_with_namespaces
-from pyxsd.nvdl import NvdlLimits, parse_script
+from pyxsd.nvdl import NvdlLimits
 from pyxsd.nvdl.adapters import (
     NestedNvdlCandidateAdapter,
     PredefinedSchemaAdapter,
@@ -26,6 +26,7 @@ from pyxsd.nvdl.constants import INSTANCE_NS, PREDEFINED_ALLOW_NAME, PREDEFINED_
 from pyxsd.nvdl.errors import NvdlSchemaError
 from pyxsd.nvdl.interpretations import InterpretationBuilder
 from pyxsd.nvdl.model import SchemaReference
+from pyxsd.nvdl.parser import parse_script
 from pyxsd.nvdl.schemas import (
     CandidateContext,
     CompiledCandidateSchema,

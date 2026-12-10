@@ -1,0 +1,228 @@
+"""Public NVDL surface, support documentation, and executable guide examples.
+
+The exact export contract is the supported ``pyxsd.nvdl`` root: private
+module paths stay internal.  The guide examples are extracted from
+``docs/nvdl.md`` and executed, so the published XSD and RELAX NG snippets
+are the code these tests run.  Source action IDs (for example
+``main/rule1/validate-1``) name the authored validate action in the simple
+script, while the derived D2 node ID (``nvdl/<candidate_id>``) names the
+plan node; the two namespaces stay distinct.
+
+Note on the brief's illustrative ``rules/validate-1`` spelling: the approved
+implementation formats action IDs as ``<mode>/rule<N>/<kind>-<M>`` (the rule
+segment keeps two rules in one mode from colliding), so a mode named
+``rules`` would yield ``rules/rule1/validate-1``, never ``rules/validate-1``.
+These tests assert the actual documented ID instead of the unreachable
+illustrative form.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+import pyxsd.nvdl as nvdl
+from pyxsd.pipeline import Pipeline, Validity
+from pyxsd.pipeline.errors import CapabilityUnavailable as PipelineCapabilityUnavailable
+from pyxsd.validation import ValidationReport
+
+REPO = Path(__file__).resolve().parents[2]
+GUIDE = REPO / "docs" / "nvdl.md"
+
+EXPECTED_ALL = {
+    "compile",
+    "NvdlProgram",
+    "NvdlDispatch",
+    "NvdlLimits",
+    "NvdlDiagnostic",
+    "NvdlScriptError",
+    "NvdlLimitError",
+    "CapabilityUnavailable",
+    "NvdlConcurrencyError",
+    "SchemaResourceIdentity",
+    "CandidateSchemaAdapter",
+    "CandidateAdapterRegistry",
+    "SchemaInput",
+    "SchemaContext",
+    "CandidateContext",
+    "CompiledCandidateSchema",
+    "NvdlCandidate",
+    "CandidateKind",
+}
+
+SEVEN_ACTIONS = (
+    "validate",
+    "allow",
+    "reject",
+    "attach",
+    "unwrap",
+    "attachPlaceholder",
+    "cancelNestedActions",
+)
+
+ADAPTER_FAMILIES = ("predefined", "XSD", "RELAX NG", "Schematron", "nested NVDL")
+
+INSTANCE_ELEMENTS = (
+    "{http://purl.oclc.org/dsdl/nvdl/ns/instance/1.0}placeholder",
+    "{http://purl.oclc.org/dsdl/nvdl/ns/instance/1.0}virtualElement",
+)
+
+JING_COMMAND = "UV_NO_SYNC=1 uv run pytest tests/nvdl/test_jing.py -q"
+
+
+def _read(relative: str) -> str:
+    return (REPO / relative).read_text(encoding="utf-8")
+
+
+def _guide_blocks() -> dict[str, str]:
+    assert GUIDE.is_file(), f"Missing NVDL guide: {GUIDE}"
+    blocks = re.findall(
+        r"^```python\n# guide-example: ([\w-]+)\n(.*?)^```$",
+        GUIDE.read_text(encoding="utf-8"),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert [name for name, _ in blocks] == ["nvdl-xsd", "nvdl-rng"]
+    return dict(blocks)
+
+
+def _run_guide(name: str) -> dict:
+    namespace: dict = {}
+    exec(compile(_guide_blocks()[name], str(GUIDE), "exec"), namespace)
+    return namespace
+
+
+# -- public export contract ---------------------------------------------------
+
+
+def test_public_all_is_exactly_the_supported_eighteen_names():
+    assert len(nvdl.__all__) == len(set(nvdl.__all__)), "duplicate export names"
+    assert set(nvdl.__all__) == EXPECTED_ALL
+    for name in EXPECTED_ALL:
+        assert hasattr(nvdl, name), name
+        assert getattr(nvdl, name) is not None
+    assert nvdl.CapabilityUnavailable is PipelineCapabilityUnavailable
+
+
+def test_dispatch_has_no_candidate_set_convenience_property():
+    # Task 8 added an undocumented ``candidate_set`` convenience on
+    # ``NvdlDispatch``; it is not part of the supported surface (the
+    # ``candidates`` tuple is), so it was removed rather than ratified.
+    assert not hasattr(nvdl.NvdlDispatch, "candidate_set")
+
+
+def test_conf_registers_pyxsd_nvdl():
+    assert '"pyxsd.nvdl"' in _read("docs/conf.py")
+
+
+# -- documentation content ----------------------------------------------------
+
+
+@pytest.mark.parametrize("action", SEVEN_ACTIONS)
+def test_guide_names_every_action(action):
+    assert re.search(rf"\b{re.escape(action)}\b", _read("docs/nvdl.md"))
+
+
+@pytest.mark.parametrize("family", ADAPTER_FAMILIES)
+def test_guide_names_every_adapter_family(family):
+    assert family in _read("docs/nvdl.md")
+
+
+@pytest.mark.parametrize("element", INSTANCE_ELEMENTS)
+def test_guide_names_both_instance_namespace_elements(element):
+    assert element in _read("docs/nvdl.md")
+
+
+def test_guide_documents_strict_extensions_limits_and_jing_command():
+    guide = _read("docs/nvdl.md")
+    assert "https://pyxsd.invalid/nvdl/extension/1.0" in guide
+    assert "nvdl-extension-disabled" in guide
+    assert JING_COMMAND in guide
+    for field in (
+        "max_script_elements",
+        "max_modes",
+        "max_sections",
+        "max_interpretations",
+        "max_candidates",
+        "max_candidate_elements",
+        "max_schema_resources",
+        "max_schema_depth",
+    ):
+        assert field in guide
+    # Key capabilities and boundaries, stated precisely.
+    for phrase in (
+        "Pipeline.compile",
+        "document=",
+        "dispatch",
+        "schema_closure",
+        "original_document",
+        "final_document",
+        "NvdlConcurrencyError",
+        "not whole-run mutual exclusion",
+        "application/relax-ng-compact-syntax",
+        "application/x-rnc",
+        "application/xml",
+        "text/xml",
+    ):
+        assert phrase in guide, phrase
+
+
+def test_readme_index_and_changelog_mention_coordinated_nvdl_without_overclaims():
+    for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
+        text = _read(relative)
+        assert "NVDL" in text, relative
+        assert "XSLT replacement" not in text
+        assert "D4" not in text
+        assert "streaming support" not in text
+
+
+def test_guide_makes_no_forbidden_claims():
+    guide = _read("docs/nvdl.md")
+    assert "XSLT replacement" not in guide
+    assert "replaces XSLT" not in guide
+    assert "D4" not in guide
+    assert "streaming support" not in guide
+    assert "full-streaming" not in guide
+
+
+# -- executable guide examples ------------------------------------------------
+
+
+def _check_valid_example(namespace: dict):
+    result = namespace["result"]
+    dispatch = namespace["dispatch"]
+    document = namespace["document"]
+    assert result.validity is Validity.VALID
+    assert [candidate.action_id for candidate in dispatch.candidates] == ["main/rule1/validate-1"]
+    node_id = f"nvdl/{dispatch.candidates[0].candidate_id}"
+    assert node_id != dispatch.candidates[0].action_id
+    assert isinstance(result.native_reports[node_id][0], ValidationReport)
+    assert result.original_document is result.final_document is document
+
+
+def _check_invalid_example(namespace: dict, invalid_xml: str):
+    program = namespace["program"]
+    pipeline_document = namespace["pipeline_document"]
+    document = pipeline_document(invalid_xml)
+    # Ordinary invalidity: a normal result, no operational exception.
+    result = Pipeline().run(Pipeline().compile(program, document=document), document)
+    assert result.validity is Validity.INVALID
+    assert result.original_document is result.final_document is document
+    dispatch = program.dispatch(document)
+    assert [candidate.action_id for candidate in dispatch.candidates] == ["main/rule1/validate-1"]
+    node_id = f"nvdl/{dispatch.candidates[0].candidate_id}"
+    assert node_id != dispatch.candidates[0].action_id
+    assert isinstance(result.native_reports[node_id][0], ValidationReport)
+
+
+def test_documentation_inline_xsd_example_valid_and_invalid():
+    namespace = _run_guide("nvdl-xsd")
+    _check_valid_example(namespace)
+    _check_invalid_example(namespace, "<root><child/></root>")
+
+
+def test_documentation_inline_rng_example_valid_and_invalid():
+    namespace = _run_guide("nvdl-rng")
+    _check_valid_example(namespace)
+    _check_invalid_example(namespace, "<other>hello</other>")

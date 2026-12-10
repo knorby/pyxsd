@@ -168,7 +168,6 @@ def test_program_dispatch_and_plan_are_reusable_across_documents():
     assert dispatch.sections.document is valid
     assert len(dispatch.interpretations) == 1
     assert len(dispatch.candidates) == 1
-    assert dispatch.candidate_set.candidates == dispatch.candidates
 
     other_dispatch = program.dispatch(other)
     assert other_dispatch.identity != dispatch.identity

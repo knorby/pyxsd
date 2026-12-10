@@ -54,6 +54,17 @@ failures; resource policies and compile/validation budgets control execution.
 See {doc}`schematron` for those contracts, supported 2025 constructs, and
 standalone/embedded and certification boundaries.
 
+## NVDL
+
+`pyxsd.nvdl` compiles strict ISO/IEC 19757-4:2006 (with Corrigendum 1)
+scripts once and dispatches each document's sections to XSD, RELAX NG,
+Schematron, predefined, or nested NVDL candidate adapters, keeping the
+original document authoritative. {doc}`nvdl` documents the action and
+adapter matrix, media types, options, resource policies and limits,
+concurrency, and the offline Jing corpus evidence. The core RELAX NG
+profile above still excludes NVDL dispatch itself; NVDL is the separate
+`pyxsd.nvdl` surface.
+
 ## XSD conformance evidence
 
 ```{include} generated/xsts-headline.md

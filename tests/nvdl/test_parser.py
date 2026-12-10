@@ -9,18 +9,13 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-import pyxsd.nvdl as nvdl
 from pyxsd.locations import IssueLocation, PathStep, SourceTextSpan
 from pyxsd.namespaces import NamespaceContext
-from pyxsd.nvdl import (
-    EXTENSION_NS,
-    NvdlDiagnostic,
-    NvdlLimitError,
-    NvdlLimits,
-    NvdlScriptError,
-    SchemaReference,
-    parse_script,
-)
+from pyxsd.nvdl import NvdlDiagnostic, NvdlLimitError, NvdlLimits, NvdlScriptError
+from pyxsd.nvdl.constants import EXTENSION_NS, PREDEFINED_SCHEMA_NS, STRUCTURE_NS
+from pyxsd.nvdl.constants import INSTANCE_NS as CONST_INSTANCE_NS
+from pyxsd.nvdl.model import FullMessage, FullOption, SchemaReference
+from pyxsd.nvdl.parser import parse_script
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 
 NS = "http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0"
@@ -43,29 +38,17 @@ def parse(text: str, **kwargs):
 # -- exports, limits, diagnostics, and value objects ---------------------------
 
 
-def test_public_exports_include_task_one_surface_and_compiler():
-    for name in (
-        "parse_script",
-        "FullNvdlScript",
-        "SchemaReference",
-        "NvdlLimits",
-        "NvdlDiagnostic",
-        "NvdlScriptError",
-        "NvdlLimitError",
-        "STRUCTURE_NS",
-        "INSTANCE_NS",
-        "PREDEFINED_SCHEMA_NS",
-        "EXTENSION_NS",
-        "XmlSource",
-    ):
-        assert name in nvdl.__all__
-    assert nvdl.STRUCTURE_NS == NS
-    assert nvdl.INSTANCE_NS == INSTANCE_NS
-    assert nvdl.PREDEFINED_SCHEMA_NS == "http://purl.oclc.org/dsdl/nvdl/ns/predefinedSchema/1.0"
-    assert nvdl.EXTENSION_NS == EXTENSION_NS
-    for name in ("compile", "NvdlProgram", "NvdlDispatch"):
-        assert name in nvdl.__all__
-        assert hasattr(nvdl, name)
+def test_task_one_values_keep_their_namespace_constants():
+    # The supported ``pyxsd.nvdl`` export set is pinned by
+    # ``tests/nvdl/test_documentation.py``; parser internals such as
+    # ``parse_script`` and the full-syntax values are imported from their
+    # owning modules here and are not public exports.
+    assert STRUCTURE_NS == NS
+    assert CONST_INSTANCE_NS == INSTANCE_NS
+    assert PREDEFINED_SCHEMA_NS == "http://purl.oclc.org/dsdl/nvdl/ns/predefinedSchema/1.0"
+    assert EXTENSION_NS == "https://pyxsd.invalid/nvdl/extension/1.0"
+    assert NvdlLimits().max_modes == 1_000
+    assert NvdlDiagnostic(code="x", message="y").code == "x"
 
 
 def test_limits_defaults_are_positive_and_documented_values():
@@ -166,11 +149,11 @@ def test_schema_reference_requires_exactly_one_payload():
 
 
 def test_model_option_and_message_defaults():
-    option = nvdl.FullOption(name="urn:option:x")
+    option = FullOption(name="urn:option:x")
     assert option.arg is None
     assert option.must_support is None
     assert dict(option.annotations.attributes) == {}
-    message = nvdl.FullMessage(text="hello")
+    message = FullMessage(text="hello")
     assert message.language is None
     assert message.space is None
     assert message.base_uri is None

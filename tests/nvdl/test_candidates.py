@@ -7,7 +7,7 @@ import io
 
 import pytest
 
-from pyxsd.nvdl import NvdlLimitError, NvdlLimits, NvdlScriptError, parse_script
+from pyxsd.nvdl import NvdlLimitError, NvdlLimits, NvdlScriptError
 from pyxsd.nvdl.candidates import CandidateBuilder, CandidateKind, CandidateSet, NvdlCandidate
 from pyxsd.nvdl.interpretations import (
     ActionAssignment,
@@ -22,6 +22,7 @@ from pyxsd.nvdl.model import (
     SimpleNvdlScript,
     SimpleRule,
 )
+from pyxsd.nvdl.parser import parse_script
 from pyxsd.nvdl.sections import ElementSection, SectionBuilder, SectionSet
 from pyxsd.nvdl.simplify import simplify_script
 from pyxsd.pipeline import DocumentProvenance, FormatRef, PipelineDocument, SourceRef

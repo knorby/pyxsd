@@ -1,71 +1,43 @@
 """Strict NVDL compilation (ISO/IEC 19757-4:2006 with Corrigendum 1).
 
-:func:`parse_script` admits a script through a caller resource policy or, by
-default, through the strict local parser profile, and returns immutable
-full-syntax values.  :func:`compile` builds on the same values: it simplifies
-the script, loads and compiles every validate action's schema, and returns a
-reusable :class:`NvdlProgram` whose dispatches compile into ordinary D2
-processing plans.
+:func:`compile` parses and simplifies a strict NVDL script once, loads and
+compiles every validate action's schema, and returns a reusable
+:class:`NvdlProgram`.  A program dispatches one original document at a time
+into immutable candidates — the dispatch performs no validation — and a
+dispatch compiles into an ordinary D2 processing plan, directly or through
+:meth:`Pipeline.compile() <pyxsd.pipeline.Pipeline.compile>`.  The supported
+import root is ``pyxsd.nvdl``; the private implementation modules are not
+public API.  See the NVDL guide for the action and adapter matrix, resource
+policies, limits, and concurrency rules.
 """
 
+from pyxsd.nvdl.adapters import CandidateAdapterRegistry, CandidateSchemaAdapter
+from pyxsd.nvdl.candidates import CandidateKind, NvdlCandidate
 from pyxsd.nvdl.compiler import NvdlDispatch, NvdlProgram, compile
-from pyxsd.nvdl.constants import (
-    EXTENSION_NS,
-    INSTANCE_NS,
-    NVDL_NS,
-    PREDEFINED_ALLOW_NAME,
-    PREDEFINED_REJECT_NAME,
-    PREDEFINED_SCHEMA_NS,
-    RELAXNG_COMPACT_LEGACY_MEDIA_TYPE,
-    RELAXNG_COMPACT_MEDIA_TYPE,
-    STRUCTURE_NS,
-    XML_MEDIA_TYPE,
-)
 from pyxsd.nvdl.errors import (
     NvdlConcurrencyError,
     NvdlDiagnostic,
     NvdlLimitError,
     NvdlScriptError,
 )
-from pyxsd.nvdl.model import (
-    ContextPath,
-    ContextPathAlternative,
-    ForeignAnnotations,
-    FullAction,
-    FullContext,
-    FullMessage,
-    FullMode,
-    FullNvdlScript,
-    FullOption,
-    FullRule,
-    FullTrigger,
-    NvdlLimits,
-    SchemaReference,
+from pyxsd.nvdl.model import NvdlLimits
+from pyxsd.nvdl.schemas import (
+    CandidateContext,
+    CompiledCandidateSchema,
+    SchemaContext,
+    SchemaInput,
+    SchemaResourceIdentity,
 )
-from pyxsd.nvdl.parser import XmlSource, parse_script
+from pyxsd.pipeline.errors import CapabilityUnavailable
 
 __all__ = [
-    "EXTENSION_NS",
-    "INSTANCE_NS",
-    "NVDL_NS",
-    "PREDEFINED_ALLOW_NAME",
-    "PREDEFINED_REJECT_NAME",
-    "PREDEFINED_SCHEMA_NS",
-    "RELAXNG_COMPACT_LEGACY_MEDIA_TYPE",
-    "RELAXNG_COMPACT_MEDIA_TYPE",
-    "STRUCTURE_NS",
-    "XML_MEDIA_TYPE",
-    "ContextPath",
-    "ContextPathAlternative",
-    "ForeignAnnotations",
-    "FullAction",
-    "FullContext",
-    "FullMessage",
-    "FullMode",
-    "FullNvdlScript",
-    "FullOption",
-    "FullRule",
-    "FullTrigger",
+    "CandidateAdapterRegistry",
+    "CandidateContext",
+    "CandidateKind",
+    "CandidateSchemaAdapter",
+    "CapabilityUnavailable",
+    "CompiledCandidateSchema",
+    "NvdlCandidate",
     "NvdlConcurrencyError",
     "NvdlDiagnostic",
     "NvdlDispatch",
@@ -73,8 +45,8 @@ __all__ = [
     "NvdlLimits",
     "NvdlProgram",
     "NvdlScriptError",
-    "SchemaReference",
-    "XmlSource",
+    "SchemaContext",
+    "SchemaInput",
+    "SchemaResourceIdentity",
     "compile",
-    "parse_script",
 ]

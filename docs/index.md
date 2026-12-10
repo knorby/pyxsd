@@ -41,6 +41,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   {doc}`schematron`.
 - Validate one document with several schema languages and choose what to write:
   {doc}`pipelines`.
+- Validate compound documents with coordinated NVDL validation, dispatching
+  sections to their schema languages: {doc}`nvdl`.
 - Resolve catalog records and reuse verified offline resources: {doc}`catalog`.
 - Discover installed provider capabilities and remediation: {doc}`providers`.
 - Run XSLT stylesheets with XSD types and source/target validation: {doc}`xslt`.
@@ -83,6 +85,7 @@ schemaless-data
 relax-ng
 schematron
 pipelines
+nvdl
 catalog
 providers
 xslt

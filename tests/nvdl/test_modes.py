@@ -7,8 +7,9 @@ import io
 
 import pytest
 
-from pyxsd.nvdl import NvdlScriptError, parse_script
+from pyxsd.nvdl import NvdlScriptError
 from pyxsd.nvdl.model import FullMode, FullNvdlScript, FullRule
+from pyxsd.nvdl.parser import parse_script
 from pyxsd.nvdl.simplify import simplify_script
 
 NS = "http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0"

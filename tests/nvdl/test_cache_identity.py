@@ -13,6 +13,9 @@ re-fetches through the underlying remote policy.
 from __future__ import annotations
 
 import io
+import os
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -339,3 +342,77 @@ def test_corrupt_cached_bytes_fail_verification_without_refetch(tmp_path):
         )
     assert transport.requests == []
     assert policy.reads == []
+
+
+# -- cross-process identity under varied hash randomization ---------------------
+
+_CROSS_PROCESS_PROGRAM = """
+import io
+import sys
+
+import pyxsd.nvdl as nvdl
+from pyxsd.pipeline import PipelineDocument, FormatRef, DocumentProvenance, SourceRef
+from pyxsd.xdm.nodes import XdmDocument
+
+NS = "http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0"
+# The schema text is built here so the changed-bytes control cannot differ
+# between processes except through the one authored replacement below.
+SCHEMA = (
+    '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+    '<xs:element name="root" type="xs:string"/></xs:schema>'
+)
+if len(sys.argv) > 1 and sys.argv[1] == "changed":
+    SCHEMA = SCHEMA.replace('type="xs:string"', 'type="xs:int"')
+SCRIPT = (
+    f'<rules xmlns="{NS}" startMode="main"><mode name="main">'
+    f'<anyNamespace match="elements"><validate><schema>{SCHEMA}</schema></validate></anyNamespace>'
+    '<anyNamespace match="attributes"><attach/></anyNamespace>'
+    "</mode></rules>"
+)
+
+program = nvdl.compile(io.BytesIO(SCRIPT.encode("utf-8")))
+document = PipelineDocument(
+    (XdmDocument.parse(io.BytesIO(b"<root>hello</root>")),),
+    FormatRef("application/xml"),
+    provenance=DocumentProvenance(SourceRef("memory")),
+)
+dispatch = program.dispatch(document)
+plan = program.compile_plan(document, dispatch=dispatch)
+print(program.identity)
+print(dispatch.identity)
+print(plan.identity)
+print(program.schema_closure[0].digest)
+print([candidate.candidate_id for candidate in dispatch.candidates][0])
+"""
+
+
+def test_program_identity_is_stable_across_processes_and_hash_seeds():
+    outputs = []
+    for seed in ("0", "1", "42", "random"):
+        completed = subprocess.run(
+            [sys.executable, "-c", _CROSS_PROCESS_PROGRAM],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=120,
+        )
+        outputs.append(completed.stdout)
+    assert outputs[0] == outputs[1] == outputs[2] == outputs[3]
+
+    changed = subprocess.run(
+        [sys.executable, "-c", _CROSS_PROCESS_PROGRAM, "changed"],
+        env={**os.environ, "PYTHONHASHSEED": "0"},
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=120,
+    )
+    # Changed schema bytes are the control: program, plan, and closure
+    # identities move, proving the equal outputs above are semantic
+    # equality rather than a constant.
+    original_lines = outputs[0].splitlines()
+    changed_lines = changed.stdout.splitlines()
+    assert changed_lines[0] != original_lines[0]  # program identity
+    assert changed_lines[2] != original_lines[2]  # plan identity
+    assert changed_lines[3] != original_lines[3]  # closure digest

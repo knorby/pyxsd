@@ -8,7 +8,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from pyxsd.nvdl import NvdlLimitError, NvdlLimits, NvdlScriptError, parse_script
+from pyxsd.nvdl import NvdlLimitError, NvdlLimits, NvdlScriptError
 from pyxsd.nvdl.model import (
     ContextPath,
     ContextPathAlternative,
@@ -21,6 +21,7 @@ from pyxsd.nvdl.model import (
     SimpleNvdlScript,
     SimpleRule,
 )
+from pyxsd.nvdl.parser import parse_script
 from pyxsd.nvdl.simplify import simplify_script
 
 NS = "http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0"

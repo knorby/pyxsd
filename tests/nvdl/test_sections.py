@@ -9,8 +9,9 @@ from typing import cast
 import pytest
 
 from pyxsd.namespaces import XML_NS, NamespaceBindings
-from pyxsd.nvdl import NvdlLimitError, NvdlLimits, parse_script
+from pyxsd.nvdl import NvdlLimitError, NvdlLimits
 from pyxsd.nvdl.model import SimpleNvdlScript
+from pyxsd.nvdl.parser import parse_script
 from pyxsd.nvdl.sections import (
     AttributeSection,
     ElementSection,

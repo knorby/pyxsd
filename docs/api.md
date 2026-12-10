@@ -147,6 +147,19 @@ See {doc}`schematron` for the executed 2025 support matrix, schema/library compo
 native adapters, result types, and explicit sinks. See {doc}`pipelines` for
 executable Python examples that combine validators and gate transforms.
 
+## Strict NVDL validation
+
+`pyxsd.nvdl.compile(source, *, resource_policy=None, catalog=None,
+resource_store=None, uri_resolver=None, adapters=None, limits=None)` returns
+a reusable `NvdlProgram`. `program.dispatch(document)` inspects sections,
+interpretations, and candidates without validating; `program.compile_plan`
+and `Pipeline.compile(program, document=document)` build the ordinary
+processing plan for the exact dispatch-time document. See {doc}`nvdl` for
+the action and adapter matrix, schema sources and media types, resource
+policies, limits, concurrency, and boundaries, and
+{doc}`pyxsd.nvdl <autoapi/pyxsd/nvdl/index>` for the supported exports and
+signatures.
+
 ## XSLT
 
 `pyxsd.xslt` is a Python-native XSLT processor with schema-aware XSLT 2.0 and

@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
-from pyxsd.nvdl.candidates import CandidateBuilder, CandidateSet, NvdlCandidate
+from pyxsd.nvdl.candidates import CandidateBuilder, NvdlCandidate
 from pyxsd.nvdl.errors import NvdlConcurrencyError, NvdlDiagnostic
 from pyxsd.nvdl.interpretations import InterpretationBuilder, InterpretationSet
 from pyxsd.nvdl.model import (
@@ -103,12 +103,14 @@ def compile(
     compilation requires an explicit non-``None`` ``resource_policy`` and is
     rejected before any read when it is missing, exactly as the loader
     requires; the composed catalog policy then serves the root script read
-    and every transitive schema read.
+    and every transitive schema read.  A referenced schema that cannot be
+    loaded or compiled raises the schema loader's ``NvdlSchemaError``
+    (defined in ``pyxsd.nvdl.errors`` and not part of the supported export
+    set), never a candidate-invalid verdict.
 
     :raises CatalogDefinitionError: A catalog or store is supplied without
         the explicit underlying policy it needs.
     :raises NvdlScriptError: The script is malformed or inconsistent.
-    :raises NvdlSchemaError: A referenced schema cannot be loaded or compiled.
     :raises CapabilityUnavailable: No adapter serves a schema language, or a
         required option is unsupported.
     :raises ResourcePolicyError: The effective policy refuses a read or parse.
@@ -344,11 +346,6 @@ class NvdlDispatch:
         """The stable digest of this dispatch."""
         return self._identity
 
-    @property
-    def candidate_set(self) -> CandidateSet:
-        """The candidates as a :class:`CandidateSet` in execution order."""
-        return CandidateSet(self.candidates)
-
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
 class NvdlProgram:
@@ -522,8 +519,8 @@ class NvdlProgram:
         groups.
 
         :raises TypeError: ``document`` or ``dispatch`` has the wrong type.
-        :raises PlanDefinitionError: ``dispatch`` belongs to another program
-            or another document.
+        :raises ~pyxsd.pipeline.errors.PlanDefinitionError: ``dispatch``
+            belongs to another program or another document.
         """
         if type(document) is not PipelineDocument:
             raise TypeError("document must be a PipelineDocument")
