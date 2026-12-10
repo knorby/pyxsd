@@ -257,6 +257,9 @@ def _serialize_element(
         local = local_name(tag)
         if namespace_uri is None:
             lexical_name = local
+            if frame.get(""):
+                declarations[""] = ""
+                frame[""] = ""
         elif namespace_uri == XML_NS:
             lexical_name = f"xml:{local}"
         else:

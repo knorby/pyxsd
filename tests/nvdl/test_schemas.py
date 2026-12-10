@@ -1779,6 +1779,56 @@ def test_open_stream_undeclares_a_default_namespace_absent_from_a_child_frame():
     assert b'xmlns=""' in data
 
 
+def test_open_stream_undeclares_default_for_snapshot_no_namespace_elements():
+    element = ET.Element("{urn:a}root")
+    child = ET.SubElement(element, "child")
+    child.text = "x"
+    ET.SubElement(element, "{urn:a}again").text = "y"
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=element,
+        namespace_context=NamespaceBindings.from_mapping({"": "urn:a"}),
+    )
+    data = schema.open_stream().read()
+    assert b'<root xmlns="urn:a">' in data
+    assert b'<child xmlns="">x</child>' in data
+    reparsed = ET.fromstring(data)
+    assert reparsed.tag == "{urn:a}root"
+    assert reparsed[0].tag == "child"
+    assert reparsed[1].tag == "{urn:a}again"
+
+
+def test_open_stream_undeclares_merged_default_for_no_namespace_descendants():
+    context = NamespaceContext()
+    root = parse_with_namespaces(
+        io.BytesIO(
+            b'<root><child><leaf>x</leaf><deep xmlns="urn:a"/></child><again xmlns="urn:a"/></root>'
+        ),
+        context,
+    )
+    for node in root.iter():
+        context.record(node, {"": "urn:a", **context.bindings_for(node)})
+    schema = SchemaInput(
+        identity=_identity(language="relaxng"),
+        language="relaxng",
+        element=root,
+        parsed_context=context,
+    )
+    data = schema.open_stream().read()
+    assert b'<root xmlns="">' in data
+    assert b'<child xmlns="">' in data
+    assert b'<leaf xmlns="">x</leaf>' in data
+    assert b'<deep xmlns="urn:a"/>' in data
+    reparsed = ET.fromstring(data)
+    assert reparsed.tag == "root"
+    child = reparsed[0]
+    assert child.tag == "child"
+    assert child[0].tag == "leaf"
+    assert child[1].tag == "{urn:a}deep"
+    assert reparsed[1].tag == "{urn:a}again"
+
+
 def test_open_stream_does_not_emit_an_empty_default_declaration():
     context = NamespaceContext()
     root = parse_with_namespaces(io.BytesIO(b'<root xmlns=""/>'), context)
