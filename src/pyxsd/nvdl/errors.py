@@ -14,6 +14,8 @@ the schema-reference chain that reached the failing resource, and it is
 never a candidate-invalid verdict.  Missing schema-language adapters and
 unsupported required options raise the D2
 :class:`~pyxsd.pipeline.errors.CapabilityUnavailable` with remediation.
+Overlapping execution of one NVDL program raises
+:class:`NvdlConcurrencyError` at the candidate boundary.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
     from pyxsd.nvdl.schemas import SchemaResourceIdentity
 
 __all__ = [
+    "NvdlConcurrencyError",
     "NvdlDiagnostic",
     "NvdlLimitError",
     "NvdlSchemaError",
@@ -49,6 +52,29 @@ class NvdlDiagnostic:
     message: str
     location: IssueLocation | None = None
     severity: str = "error"
+
+
+class NvdlConcurrencyError(PyXSDError):
+    """One NVDL program was executed concurrently with itself.
+
+    A program owns one non-reentrant run guard at the candidate-validator
+    boundary: overlapping execution of the same program (including through
+    separately compiled plans for it) raises this operational error before
+    any native validation, so the D2 executor surfaces it as
+    ``PipelineExecutionError.cause`` with partial evidence intact.
+    Sequential candidate execution and nested child programs (which own
+    separate guards) are unaffected.  ``program_identity`` names the
+    program whose execution was already in progress.
+    """
+
+    def __init__(self, message: str, *, program_identity: str) -> None:
+        super().__init__(message)
+        self._program_identity = program_identity
+
+    @property
+    def program_identity(self) -> str:
+        """The identity of the concurrently executing NVDL program."""
+        return self._program_identity
 
 
 class NvdlScriptError(PyXSDError):

@@ -21,7 +21,12 @@ from pyxsd.nvdl.constants import (
     STRUCTURE_NS,
     XML_MEDIA_TYPE,
 )
-from pyxsd.nvdl.errors import NvdlDiagnostic, NvdlLimitError, NvdlScriptError
+from pyxsd.nvdl.errors import (
+    NvdlConcurrencyError,
+    NvdlDiagnostic,
+    NvdlLimitError,
+    NvdlScriptError,
+)
 from pyxsd.nvdl.model import (
     ContextPath,
     ContextPathAlternative,
@@ -61,6 +66,7 @@ __all__ = [
     "FullOption",
     "FullRule",
     "FullTrigger",
+    "NvdlConcurrencyError",
     "NvdlDiagnostic",
     "NvdlDispatch",
     "NvdlLimitError",

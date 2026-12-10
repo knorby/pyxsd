@@ -22,25 +22,40 @@ derives the temporary candidate document from the original with
 canonical program, schema, and candidate identity lives in ``config_digest``,
 so a plan's identity changes when schema bytes or document structure change
 while equal semantic recompiles keep the same identity.
+
+Each program owns one non-reentrant run guard: candidate validators acquire
+it for a single validation and release it afterwards, so overlapping
+execution of one program is rejected with
+:class:`~pyxsd.nvdl.errors.NvdlConcurrencyError` before native validation
+while sequential candidates, nested child programs, concurrent dispatch,
+and separate programs are unaffected.  Exactly repeated referenced schemas
+within one program compilation load once, with no repeated underlying read.
 """
 
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 from pyxsd.nvdl.candidates import CandidateBuilder, CandidateSet, NvdlCandidate
-from pyxsd.nvdl.errors import NvdlDiagnostic
+from pyxsd.nvdl.errors import NvdlConcurrencyError, NvdlDiagnostic
 from pyxsd.nvdl.interpretations import InterpretationBuilder, InterpretationSet
-from pyxsd.nvdl.model import NvdlLimits, SchemaReference, SimpleNvdlScript
+from pyxsd.nvdl.model import (
+    NvdlLimits,
+    SchemaReference,
+    SimpleNvdlScript,
+    SimpleOption,
+)
 from pyxsd.nvdl.schemas import (
     CandidateContext,
     CompiledCandidateSchema,
     NvdlSchemaLoader,
     SchemaResourceIdentity,
+    _options_key,
 )
 from pyxsd.nvdl.sections import SectionBuilder, SectionSet
 from pyxsd.pipeline.adapters import (
@@ -115,6 +130,39 @@ def compile(
     return NvdlProgram._from_simple(simple, loader=loader, limits=effective_limits)
 
 
+class _RunGuard:
+    """One program's non-reentrant execution ownership.
+
+    Candidate validation acquires the guard non-blockingly for the
+    duration of one candidate call and releases it in a ``finally`` block,
+    so sequential candidates of one run never contend while overlapping
+    execution of the same program -- from any thread, through any plan
+    compiled for it -- is rejected before native validation.  Guards are
+    owned by individual programs: no global registry or lock exists, a
+    nested child program holds its own guard while its parent candidate's
+    guard is held, and separate programs never block one another.
+    """
+
+    __slots__ = ("_lock", "_program_identity")
+
+    def __init__(self, program_identity: str) -> None:
+        self._lock = threading.Lock()
+        self._program_identity = program_identity
+
+    def acquire(self) -> None:
+        """Take ownership, or raise :class:`NvdlConcurrencyError`."""
+        if not self._lock.acquire(blocking=False):
+            raise NvdlConcurrencyError(
+                f"NVDL program {self._program_identity!r} is already executing; "
+                "concurrent execution of one program is not supported",
+                program_identity=self._program_identity,
+            )
+
+    def release(self) -> None:
+        """Return ownership taken by :meth:`acquire`."""
+        self._lock.release()
+
+
 class CandidateValidator:
     """Validate one NVDL candidate through its selected concrete adapter.
 
@@ -136,6 +184,7 @@ class CandidateValidator:
         "document",
         "limits",
         "loader",
+        "run_guard",
     )
 
     adapter_id = "pyxsd.nvdl.candidate"
@@ -150,6 +199,7 @@ class CandidateValidator:
         config_digest: str,
         loader: NvdlSchemaLoader,
         limits: NvdlLimits,
+        run_guard: _RunGuard | None = None,
     ) -> None:
         self.candidate = candidate
         self.compiled = compiled
@@ -158,6 +208,7 @@ class CandidateValidator:
         self.config_digest = config_digest
         self.loader = loader
         self.limits = limits
+        self.run_guard = _RunGuard("unbound") if run_guard is None else run_guard
 
     def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
         """Validate the held candidate against the authoritative input document.
@@ -169,6 +220,8 @@ class CandidateValidator:
 
         :raises AdapterExecutionError: ``reason="document"`` when the
             executor input is not the dispatch-time original.
+        :raises NvdlConcurrencyError: The owning program is already
+            executing (possibly on this thread, through a nested plan).
         """
         if input.document is not self.document:
             raise AdapterExecutionError(
@@ -176,32 +229,36 @@ class CandidateValidator:
                 adapter_id=self.adapter_id,
                 reason="document",
             )
-        compiled = self.compiled
-        if context.resource_policy is not None:
-            resource_policy: ResourcePolicy | None = context.resource_policy
-            xml_policy = None
-            xml_limits = None
-        elif compiled.resource_policy is not None:
-            resource_policy = compiled.resource_policy
-            xml_policy = None
-            xml_limits = None
-        else:
-            resource_policy = None
-            xml_policy = compiled.xml_policy
-            xml_limits = compiled.xml_limits
-        candidate_context = CandidateContext(
-            compiled=compiled,
-            attribute_mode=compiled.attribute_mode,
-            resource_policy=resource_policy,
-            xml_policy=xml_policy,
-            xml_limits=xml_limits,
-            limits=self.limits,
-            loader=self.loader,
-            depth=len(compiled.identity.parents) + 1,
-            parents=compiled.identity.parents,
-            original_document=input.document,
-        )
-        return self.adapter.validate(self.candidate, candidate_context)
+        self.run_guard.acquire()
+        try:
+            compiled = self.compiled
+            if context.resource_policy is not None:
+                resource_policy: ResourcePolicy | None = context.resource_policy
+                xml_policy = None
+                xml_limits = None
+            elif compiled.resource_policy is not None:
+                resource_policy = compiled.resource_policy
+                xml_policy = None
+                xml_limits = None
+            else:
+                resource_policy = None
+                xml_policy = compiled.xml_policy
+                xml_limits = compiled.xml_limits
+            candidate_context = CandidateContext(
+                compiled=compiled,
+                attribute_mode=compiled.attribute_mode,
+                resource_policy=resource_policy,
+                xml_policy=xml_policy,
+                xml_limits=xml_limits,
+                limits=self.limits,
+                loader=self.loader,
+                depth=len(compiled.identity.parents) + 1,
+                parents=compiled.identity.parents,
+                original_document=input.document,
+            )
+            return self.adapter.validate(self.candidate, candidate_context)
+        finally:
+            self.run_guard.release()
 
 
 class _NoDutiesValidator:
@@ -212,19 +269,24 @@ class _NoDutiesValidator:
     failure, never a no-duty VALID verdict.
     """
 
-    __slots__ = ("config_digest", "document")
+    __slots__ = ("config_digest", "document", "run_guard")
 
     adapter_id = "pyxsd.nvdl.no-duties"
 
-    def __init__(self, config_digest: str, document: PipelineDocument) -> None:
+    def __init__(
+        self, config_digest: str, document: PipelineDocument, *, run_guard: _RunGuard
+    ) -> None:
         self.config_digest = config_digest
         self.document = document
+        self.run_guard = run_guard
 
     def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
         """Accept the matching input with an empty report and no view.
 
         :raises AdapterExecutionError: ``reason="document"`` when the
             executor input is not the dispatch-time original.
+        :raises NvdlConcurrencyError: The owning program is already
+            executing.
         """
         if input.document is not self.document:
             raise AdapterExecutionError(
@@ -232,7 +294,11 @@ class _NoDutiesValidator:
                 adapter_id=self.adapter_id,
                 reason="document",
             )
-        return ValidationOutcome(Validity.VALID, ValidationReport())
+        self.run_guard.acquire()
+        try:
+            return ValidationOutcome(Validity.VALID, ValidationReport())
+        finally:
+            self.run_guard.release()
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +371,7 @@ class NvdlProgram:
     _diagnostics: tuple[NvdlDiagnostic, ...]
     _schema_closure: tuple[SchemaResourceIdentity, ...]
     _identity: str
+    _run_guard: _RunGuard
 
     def __init__(
         self,
@@ -322,11 +389,9 @@ class NvdlProgram:
         object.__setattr__(self, "_compiled", MappingProxyType(dict(compiled)))
         object.__setattr__(self, "_diagnostics", tuple(diagnostics))
         object.__setattr__(self, "_schema_closure", tuple(schema_closure))
-        object.__setattr__(
-            self,
-            "_identity",
-            _program_identity(simple, limits, compiled, schema_closure, diagnostics),
-        )
+        identity = _program_identity(simple, limits, compiled, schema_closure, diagnostics)
+        object.__setattr__(self, "_identity", identity)
+        object.__setattr__(self, "_run_guard", _RunGuard(identity))
 
     @classmethod
     def _from_simple(
@@ -337,19 +402,43 @@ class NvdlProgram:
         Every validate action is loaded with its own options before the
         program object exists, so a partially constructed (in particular a
         partially recursive nested) program is never cached or returned.
+        Exactly repeated referenced schemas within this one compilation
+        load once: the loader cache would return the same entry, but only
+        after re-reading the resource to recompute its digest, so the
+        second action reuses the first entry without a repeated underlying
+        read (including transitive resource reads).  Loads through
+        separate compilations are unaffected and still observe changed
+        bytes.
         """
         entries: dict[str, CompiledCandidateSchema] = {}
+        by_reference: dict[tuple[object, ...], CompiledCandidateSchema] = {}
         for mode_name, mode in simple.modes.items():
             for rule_index, rule in enumerate(mode.rules):
                 for action_index, action in enumerate(rule.actions):
                     if action.kind != "validate":
                         continue
                     action_id = f"{mode_name}/rule{rule_index + 1}/{action.kind}-{action_index + 1}"
-                    entries[action_id] = loader.load(
-                        cast(SchemaReference, action.schema),
-                        attribute_mode=rule.match == "attributes",
-                        options=action.options,
+                    reference = cast(SchemaReference, action.schema)
+                    attribute_mode = rule.match == "attributes"
+                    if reference.uri is None:
+                        entries[action_id] = loader.load(
+                            reference,
+                            attribute_mode=attribute_mode,
+                            options=action.options,
+                        )
+                        continue
+                    key = _reference_key(
+                        reference, attribute_mode=attribute_mode, options=action.options
                     )
+                    entry = by_reference.get(key)
+                    if entry is None:
+                        entry = loader.load(
+                            reference,
+                            attribute_mode=attribute_mode,
+                            options=action.options,
+                        )
+                        by_reference[key] = entry
+                    entries[action_id] = entry
         diagnostics = tuple(
             dict.fromkeys(
                 diagnostic
@@ -459,7 +548,7 @@ class NvdlProgram:
             node = ValidateNode(
                 "nvdl/no-duties",
                 "input",
-                _NoDutiesValidator(config_digest, dispatch.document),
+                _NoDutiesValidator(config_digest, dispatch.document, run_guard=self._run_guard),
             )
             return ProcessingPlan({node.id: node}, node.id)
         nodes: dict[str, ValidateNode | GroupNode] = {}
@@ -478,6 +567,7 @@ class NvdlProgram:
                 config_digest=config_digest,
                 loader=self._loader,
                 limits=self._limits,
+                run_guard=self._run_guard,
             )
             node_id = f"nvdl/{candidate.candidate_id}"
             nodes[node_id] = ValidateNode(node_id, "input", validator)
@@ -485,6 +575,34 @@ class NvdlProgram:
         group = GroupNode("group", GroupMode.ALL, children)
         nodes[group.id] = group
         return ProcessingPlan(nodes, group.id)
+
+
+def _reference_key(
+    reference: SchemaReference,
+    *,
+    attribute_mode: bool,
+    options: tuple[SimpleOption, ...],
+) -> tuple[object, ...]:
+    """The within-compilation identity of one referenced schema action.
+
+    Equal keys are loaded once by :meth:`NvdlProgram._from_simple`; every
+    component that can change the loader entry -- the authored URI, its
+    media type and base, the inherited namespace snapshot, the attribute
+    rewriting mode, and the offered options -- contributes, so distinct
+    aliases and distinct option sets never share an entry through this
+    shortcut.  Inline payloads never reach this helper.
+    """
+    bindings: tuple[tuple[str, str], ...] = ()
+    if reference.namespace_context is not None:
+        bindings = tuple(sorted(reference.namespace_context.as_dict().items()))
+    return (
+        reference.uri,
+        reference.schema_type,
+        reference.base_uri,
+        bindings,
+        attribute_mode,
+        _options_key(options),
+    )
 
 
 def _digest(material: object) -> str:
