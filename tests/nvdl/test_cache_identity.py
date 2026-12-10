@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from tests.nvdl.test_policy import DictPolicy, FakeResolver, FakeTransport, RevocableRemotePolicy
+from tests.nvdl.test_nvdl_policy import (
+    DictPolicy,
+    FakeResolver,
+    FakeTransport,
+    RevocableRemotePolicy,
+)
 
 import pyxsd.nvdl as nvdl
 from pyxsd.catalog import (
