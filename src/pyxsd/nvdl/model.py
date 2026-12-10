@@ -16,10 +16,11 @@ content (whose Clark name is ``inline_name``).
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, cast
 from xml.etree import ElementTree as ET
 
 from pyxsd.locations import IssueLocation
@@ -39,6 +40,14 @@ __all__ = [
     "FullTrigger",
     "NvdlLimits",
     "SchemaReference",
+    "SimpleAction",
+    "SimpleContext",
+    "SimpleMessage",
+    "SimpleMode",
+    "SimpleNvdlScript",
+    "SimpleOption",
+    "SimpleRule",
+    "SimpleTrigger",
 ]
 
 
@@ -288,3 +297,209 @@ class FullNvdlScript:
     location: IssueLocation | None = None
     base_uri: str | None = None
     source: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleTrigger:
+    """A ``trigger`` element in simple syntax: split sections at the names."""
+
+    ns: str
+    name_list: tuple[str, ...]
+    location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleMessage:
+    """A ``message`` element in simple syntax: text plus optional ``xml:lang``.
+
+    Simplification removes every other qualified attribute, so ``text`` and
+    ``language`` are the only content a simple message carries.
+    """
+
+    text: str
+    language: str | None = None
+    location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleOption:
+    """An ``option`` element in simple syntax, with ``must_support`` defaulted."""
+
+    name: str
+    arg: str | None = None
+    must_support: bool = False
+    location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleContext:
+    """A ``context`` element in simple syntax, with ``use_mode`` defaulted."""
+
+    path: ContextPath
+    use_mode: str
+    location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleAction:
+    """One action in simple syntax.
+
+    ``kind`` is ``validate``, ``attach``, ``attachPlaceholder``, or
+    ``unwrap``; ``allow`` and ``reject`` have been lowered to ``validate``
+    actions carrying predefined inline schemas.  ``schema`` is present only
+    on ``validate`` and retains the shared :class:`SchemaReference` type.
+    ``use_mode`` is always present: simplification defaults a missing value
+    from the ancestor mode.
+    """
+
+    kind: str
+    use_mode: str
+    schema: SchemaReference | None = None
+    messages: tuple[SimpleMessage, ...] = ()
+    options: tuple[SimpleOption, ...] = ()
+    contexts: tuple[SimpleContext, ...] = ()
+    location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleRule:
+    """A ``namespace`` or ``anyNamespace`` rule in simple syntax.
+
+    ``match`` is the single token ``"elements"`` or ``"attributes"`` and
+    ``wild_card`` is defaulted on ``namespace`` rules; both are ``None`` on
+    ``anyNamespace`` rules where they do not apply.
+    """
+
+    kind: str
+    match: str
+    namespace_uri: str | None = None
+    wild_card: str | None = None
+    actions: tuple[SimpleAction, ...] = ()
+    location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleMode:
+    """A named ``mode`` element in simple syntax: flattened, split rules."""
+
+    name: str
+    rules: tuple[SimpleRule, ...] = ()
+    location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SimpleNvdlScript:
+    """A simplified NVDL script: the only input to dispatch.
+
+    ``modes`` maps mode names to their flattened rules and is read-only.
+    ``identity`` is the SHA-256 digest of the canonical semantic values
+    (start mode, triggers, and modes with their rules, actions, messages,
+    options, contexts, and schema references); source locations, source
+    names, and annotations never contribute, so equivalent scripts share an
+    identity.
+    """
+
+    start_mode: str
+    modes: Mapping[str, SimpleMode]
+    triggers: tuple[SimpleTrigger, ...] = ()
+    location: IssueLocation | None = None
+    base_uri: str | None = None
+    source: str | None = None
+    _identity: str = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "modes", MappingProxyType(dict(self.modes)))
+        object.__setattr__(self, "_identity", _script_identity(self))
+
+    @property
+    def identity(self) -> str:
+        """The SHA-256 digest over this script's canonical semantic values."""
+        return self._identity
+
+
+def _schema_value(reference: SchemaReference) -> tuple:
+    """The canonical semantic value of one schema reference."""
+    if reference.uri is not None:
+        payload: tuple = ("reference", reference.uri)
+    elif reference.text is not None:
+        payload = ("inline-text", reference.text)
+    else:
+        payload = (
+            "inline-element",
+            reference.inline_name,
+            _element_value(cast(ET.Element, reference.element)),
+        )
+    context = None
+    if reference.namespace_context is not None:
+        context = tuple(sorted(reference.namespace_context.as_dict().items()))
+    return (payload, reference.schema_type, reference.base_uri, context)
+
+
+def _element_value(root: ET.Element) -> tuple:
+    """The canonical structural value of an inline schema element tree.
+
+    Attribute order never contributes; text, tails, and child order do.
+    Comments and processing instructions keep their text under a marker
+    derived from the node kind.  The walk is iterative so deeply nested
+    payloads cannot exhaust the Python call stack.
+    """
+
+    def header(element: ET.Element) -> tuple:
+        tag = element.tag
+        name = tag if isinstance(tag, str) else f"!{getattr(tag, '__name__', type(tag).__name__)}"
+        return (name, tuple(sorted(element.attrib.items())), element.text or "")
+
+    # Frames are [element, next_child_index, accumulated_parts].
+    stack: list[list] = [[root, 0, [header(root)]]]
+    while stack:
+        frame = stack[-1]
+        element, index, parts = frame[0], frame[1], frame[2]
+        if index < len(element):
+            frame[1] = index + 1
+            child = element[index]
+            stack.append([child, 0, [header(child)]])
+        else:
+            value = tuple(parts)
+            stack.pop()
+            if stack:
+                stack[-1][2].append((value, element.tail or ""))
+            else:
+                return (value, element.tail or "")
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _action_value(action: SimpleAction) -> tuple:
+    schema = None if action.schema is None else _schema_value(action.schema)
+    messages = tuple((m.text, m.language) for m in action.messages)
+    options = tuple((o.name, o.arg, o.must_support) for o in action.options)
+    contexts = tuple(
+        (
+            tuple((a.rooted, a.names) for a in c.path.alternatives),
+            c.use_mode,
+        )
+        for c in action.contexts
+    )
+    return (action.kind, action.use_mode, schema, messages, options, contexts)
+
+
+def _script_identity(script: SimpleNvdlScript) -> str:
+    """SHA-256 over the script's canonical semantic values."""
+    modes = tuple(
+        (
+            name,
+            tuple(
+                (
+                    rule.kind,
+                    rule.namespace_uri,
+                    rule.wild_card,
+                    rule.match,
+                    tuple(_action_value(action) for action in rule.actions),
+                )
+                for rule in script.modes[name].rules
+            ),
+        )
+        for name in sorted(script.modes)
+    )
+    triggers = tuple((t.ns, t.name_list) for t in script.triggers)
+    value = (script.start_mode, triggers, modes)
+    return hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
