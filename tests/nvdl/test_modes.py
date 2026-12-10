@@ -1,4 +1,4 @@
-"""Tests for NVDL mode correctness: competition, cycles, and references (Task 2)."""
+"""Tests for NVDL mode correctness: competition, inclusion, and references (Task 2)."""
 
 from __future__ import annotations
 
@@ -246,10 +246,12 @@ def test_undefined_use_mode_on_result_action_is_rejected():
     assert caught.value.code == "nvdl-undefined-mode"
 
 
-# -- named inclusion and extension cycles -------------------------------------------------------
+# -- textual mode inclusion -------------------------------------------------------------------
 
 
-def test_named_included_mode_splices_referenced_rules():
+def test_named_empty_inclusion_never_copies_same_named_top_mode():
+    # Clause 6.4.10 defines only textual inclusion: an empty included mode
+    # contributes no rules, even when a top-level mode shares its name.
     text = doc(
         '<mode name="main">'
         '<mode name="base"/>'
@@ -260,82 +262,36 @@ def test_named_included_mode_splices_referenced_rules():
     )
     simple = simplified(text)
     rules = [r for r in simple.modes["main"].rules if r.kind == "namespace"]
-    assert [r.namespace_uri for r in rules] == ["urn:a", "urn:b"]
+    assert [r.namespace_uri for r in rules] == ["urn:b"]
+    # The same-named top-level mode itself is untouched.
+    base_rules = [r for r in simple.modes["base"].rules if r.kind == "namespace"]
+    assert [r.namespace_uri for r in base_rules] == ["urn:a"]
 
 
-def test_named_inclusion_is_overridden_by_referencing_mode_rules():
+def test_named_empty_inclusion_without_matching_top_mode_is_inert():
     text = doc(
-        '<mode name="main">'
-        '<mode name="base"/>'
-        '<namespace ns="urn:a"><attach/></namespace>'
-        "</mode>"
-        '<mode name="base"><namespace ns="urn:a"><reject/></namespace>'
-        '<namespace ns="urn:b"><reject/></namespace></mode>',
-        attrs='startMode="main"',
-    )
-    simple = simplified(text)
-    rules = [r for r in simple.modes["main"].rules if r.kind == "namespace"]
-    by_ns = {r.namespace_uri: r.actions[0].kind for r in rules}
-    assert by_ns == {"urn:b": "validate", "urn:a": "attach"}
-
-
-def test_reference_copies_do_not_share_mutable_actions():
-    # The same base mode referenced twice: lowering must not corrupt either copy.
-    text = doc(
-        '<mode name="main">'
-        '<mode name="base"/><mode name="base"/>'
-        "</mode>"
-        '<mode name="base"><namespace ns="urn:a"><allow/></namespace></mode>',
-        attrs='startMode="main"',
-    )
-    simple = simplified(text)
-    rules = [r for r in simple.modes["main"].rules if r.namespace_uri == "urn:a"]
-    assert len(rules) == 1  # second inclusion overridden by the first splice
-    assert rules[0].actions[0].kind == "validate"
-
-
-def test_jing_cyclic_mode_shape_is_a_script_error():
-    # Jing's incorrect case: two modes extending each other. In the strict
-    # grammar the same shape is mutual named inclusion.
-    text = doc(
-        '<mode name="foo"><mode name="bar"/></mode><mode name="bar"><mode name="foo"/></mode>',
-        attrs='startMode="foo"',
-    )
-    with pytest.raises(NvdlScriptError) as caught:
-        simplified(text)
-    assert caught.value.code == "nvdl-mode-cycle"
-
-
-def test_self_including_mode_is_a_cycle():
-    text = doc(
-        '<mode name="foo"><mode name="foo"/></mode>',
-        attrs='startMode="foo"',
-    )
-    with pytest.raises(NvdlScriptError) as caught:
-        simplified(text)
-    assert caught.value.code == "nvdl-mode-cycle"
-
-
-def test_indirect_cycle_through_three_modes_is_detected():
-    text = doc(
-        '<mode name="a"><mode name="b"/></mode>'
-        '<mode name="b"><mode name="c"/></mode>'
-        '<mode name="c"><mode name="a"/></mode>',
-        attrs='startMode="a"',
-    )
-    with pytest.raises(NvdlScriptError) as caught:
-        simplified(text)
-    assert caught.value.code == "nvdl-mode-cycle"
-
-
-def test_undefined_named_inclusion_is_rejected():
-    text = doc(
-        '<mode name="root"><mode name="missing"/></mode>',
+        '<mode name="root"><mode name="missing"/><namespace ns="urn:a"><allow/></namespace></mode>',
         attrs='startMode="root"',
     )
+    simple = simplified(text)
+    rules = [r for r in simple.modes["root"].rules if r.kind == "namespace"]
+    assert [r.namespace_uri for r in rules] == ["urn:a"]
+    assert "missing" not in simple.modes
+
+
+def test_jing_extends_shape_is_rejected_by_strict_parser():
+    # Jing's incorrect cyclic-mode fixture uses nonstandard extends
+    # attributes; the strict grammar has no such attribute, so parsing
+    # itself fails deterministically (no recursion is ever attempted).
+    text = doc(
+        '<mode name="foo" extends="bar"/><mode name="bar" extends="foo"/>',
+        attrs='startMode="foo"',
+    )
     with pytest.raises(NvdlScriptError) as caught:
-        simplified(text)
-    assert caught.value.code == "nvdl-undefined-mode"
+        parse(text)
+    assert caught.value.code == "nvdl-unknown-attribute"
+    assert caught.value.location is not None
+    assert caught.value.location.attribute == "extends"
 
 
 def test_named_included_mode_with_rules_is_flattened_inline():
@@ -351,9 +307,24 @@ def test_named_included_mode_with_rules_is_flattened_inline():
     assert "inline" not in simple.modes
 
 
-def test_use_mode_may_reference_question_mark_free_generated_cycle():
-    # Ordinary useMode cross-references are not extension cycles: modes may
-    # legitimately transition to each other at dispatch time.
+def test_named_included_mode_name_is_not_a_use_mode_target():
+    # The optional name on an included mode never registers a target:
+    # useMode resolves only actual top-level modes.
+    text = doc(
+        '<mode name="root">'
+        '<mode name="inline"><namespace ns="urn:a"><attach/></namespace></mode>'
+        '<namespace ns="urn:b"><validate schema="b.rng" useMode="inline"/></namespace>'
+        "</mode>",
+        attrs='startMode="root"',
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        simplified(text)
+    assert caught.value.code == "nvdl-undefined-mode"
+
+
+def test_use_mode_cross_references_between_top_modes_are_accepted():
+    # Ordinary useMode cross-references between top-level modes are
+    # legitimate dispatch transitions, not inclusion cycles.
     text = doc(
         '<mode name="a"><namespace ns="urn:x">'
         '<validate schema="x.rng" useMode="b"/></namespace></mode>'

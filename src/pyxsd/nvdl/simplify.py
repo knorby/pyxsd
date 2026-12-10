@@ -12,9 +12,9 @@ checks, 6.4.12 default rules, 6.4.13 ``allow``/``reject`` lowering, and
 6.4.14 inherited ``useMode`` values.
 
 Generated mode names are deterministic (``#implicit``, ``#mode-1``, ...)
-and never collide with authored names.  Duplicate or undefined modes,
-mode-extension cycles, duplicate ``anyNamespace`` matches, and competing
-``namespace`` rules raise :class:`~pyxsd.nvdl.NvdlScriptError`;
+and never collide with authored names.  Duplicate or undefined top-level
+modes, duplicate ``anyNamespace`` matches, and competing ``namespace``
+rules raise :class:`~pyxsd.nvdl.NvdlScriptError`;
 ``max_modes`` exhaustion raises :class:`~pyxsd.nvdl.NvdlLimitError`.
 Traversal, inclusion, lifting, and the competition relation are iterative
 with explicit accounting, so deeply nested scripts cannot exhaust the
@@ -23,7 +23,7 @@ Python call stack.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from xml.etree import ElementTree as ET
 
@@ -199,9 +199,9 @@ def simplify_script(
     authored, implicit, and lifted simple modes.
 
     :raises NvdlScriptError: When the script is structurally inconsistent,
-        references an undefined mode, defines a mode twice, extends modes
-        cyclically, duplicates an ``anyNamespace`` match in one mode, or
-        holds competing ``namespace`` rules.
+        references an undefined top-level mode, defines a top-level mode
+        twice, duplicates an ``anyNamespace`` match in one mode, or holds
+        competing ``namespace`` rules.
     :raises NvdlLimitError: When simplification exceeds ``max_modes``.
     """
     effective = NvdlLimits() if limits is None else limits
@@ -621,11 +621,6 @@ def _rule_key(rule: _Rule) -> tuple:
     return ("namespace", rule.match, rule.namespace_uri, rule.wild_card)
 
 
-def _is_reference(mode: _Mode) -> bool:
-    """A named, empty included mode names the top-level mode it includes."""
-    return mode.name is not None and not mode.included and not mode.rules
-
-
 def _combine(parent: _Mode, child_results: list[list[_Rule]]) -> list[_Rule]:
     """Splice child results into *parent*, applying cancel and override rules.
 
@@ -650,8 +645,13 @@ def _combine(parent: _Mode, child_results: list[list[_Rule]]) -> list[_Rule]:
     return combined
 
 
-def _flatten_tree(root: _Mode, resolve: Callable[[_Mode], list[_Rule]]) -> list[_Rule]:
-    """Flatten *root*'s included tree bottom-up, iteratively."""
+def _flatten_tree(root: _Mode) -> list[_Rule]:
+    """Flatten *root*'s included tree bottom-up, iteratively.
+
+    Inclusion is purely textual (clause 6.4.10): every included mode,
+    named or not, contributes its own rules; an included mode's optional
+    name never references a top-level mode.
+    """
     # Frames: [mode, next_child_index, child_results].
     stack: list[list] = [[root, 0, []]]
     while stack:
@@ -661,11 +661,7 @@ def _flatten_tree(root: _Mode, resolve: Callable[[_Mode], list[_Rule]]) -> list[
         results: list[list[_Rule]] = frame[2]
         if index < len(mode.included):
             frame[1] = index + 1
-            child = mode.included[index]
-            if _is_reference(child):
-                results.append(resolve(child))
-            else:
-                stack.append([child, 0, []])
+            stack.append([mode.included[index], 0, []])
         else:
             combined = _combine(mode, results)
             stack.pop()
@@ -677,44 +673,8 @@ def _flatten_tree(root: _Mode, resolve: Callable[[_Mode], list[_Rule]]) -> list[
 
 
 def _flatten_modes(script: _Script) -> None:
-    tops: dict[str, _Mode] = {}
     for mode in script.modes:
-        assert mode.name is not None
-        tops[mode.name] = mode
-    memo: dict[str, list[_Rule]] = {}
-    resolving: set[str] = set()
-
-    def template(name: str, location: IssueLocation | None) -> list[_Rule]:
-        if name in resolving:
-            raise NvdlScriptError(
-                f"mode {name!r} cyclically includes itself",
-                code="nvdl-mode-cycle",
-                location=location,
-            )
-        cached = memo.get(name)
-        if cached is not None:
-            return cached
-        resolving.add(name)
-        try:
-            flattened = _flatten_tree(tops[name], resolve)
-        finally:
-            resolving.discard(name)
-        memo[name] = flattened
-        return flattened
-
-    def resolve(child: _Mode) -> list[_Rule]:
-        assert child.name is not None
-        if child.name not in tops:
-            raise NvdlScriptError(
-                f"included mode {child.name!r} is not defined",
-                code="nvdl-undefined-mode",
-                location=child.location,
-            )
-        return [_copy_rule(rule) for rule in template(child.name, child.location)]
-
-    for mode in script.modes:
-        assert mode.name is not None
-        flattened = template(mode.name, mode.location)
+        flattened = _flatten_tree(mode)
         mode.rules = [rule for rule in flattened if not _is_cancel(rule)]
         mode.included = []
 
