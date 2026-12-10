@@ -1220,3 +1220,167 @@ def test_context_children_are_checked(inner, code):
     with pytest.raises(NvdlScriptError) as caught:
         parse(text)
     assert caught.value.code == code
+
+
+# -- fix round 1: extension namespace inside foreign annotation subtrees -------
+
+
+def test_nested_extension_element_inside_generic_annotation_is_rejected():
+    text = (
+        f'<rules xmlns="{NS}" xmlns:doc="urn:doc" xmlns:ext="{EXTENSION_NS}">'
+        "<doc:note><ext:feature/></doc:note>"
+        '<namespace ns="urn:a"><allow/></namespace></rules>'
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        parse(text)
+    err = caught.value
+    assert err.code == "nvdl-extension-disabled"
+    assert err.location is not None
+    assert [step.name for step in err.location.path] == [
+        f"{{{NS}}}rules",
+        "{urn:doc}note",
+        f"{{{EXTENSION_NS}}}feature",
+    ]
+
+
+def test_extension_attribute_on_generic_annotation_is_rejected():
+    text = (
+        f'<rules xmlns="{NS}" xmlns:doc="urn:doc" xmlns:ext="{EXTENSION_NS}">'
+        '<doc:note ext:flag="1"/>'
+        '<namespace ns="urn:a"><allow/></namespace></rules>'
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        parse(text)
+    err = caught.value
+    assert err.code == "nvdl-extension-disabled"
+    assert err.location is not None
+    assert err.location.attribute == f"{{{EXTENSION_NS}}}flag"
+    assert err.location.path[-1].name == "{urn:doc}note"
+
+
+def test_extension_attribute_nested_under_generic_annotation_is_rejected():
+    text = (
+        f'<rules xmlns="{NS}" xmlns:doc="urn:doc" xmlns:ext="{EXTENSION_NS}">'
+        '<namespace ns="urn:a"><validate schema="a.rng">'
+        '<doc:note><doc:inner ext:flag="2"/></doc:note>'
+        "</validate></namespace></rules>"
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        parse(text)
+    err = caught.value
+    assert err.code == "nvdl-extension-disabled"
+    assert err.location is not None
+    assert err.location.attribute == f"{{{EXTENSION_NS}}}flag"
+    assert [step.name for step in err.location.path[-2:]] == [
+        "{urn:doc}note",
+        "{urn:doc}inner",
+    ]
+
+
+def test_nested_extension_inside_option_annotation_is_rejected():
+    text = doc(
+        '<namespace ns="urn:a"><validate schema="a.rng">'
+        f'<option name="urn:o"><doc:note xmlns:doc="urn:doc">'
+        f'<ext:feature xmlns:ext="{EXTENSION_NS}"/></doc:note></option>'
+        "</validate></namespace>"
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        parse(text)
+    assert caught.value.code == "nvdl-extension-disabled"
+    assert caught.value.location is not None
+    assert caught.value.location.path[-1].name == f"{{{EXTENSION_NS}}}feature"
+
+
+def test_extension_namespace_remains_allowed_inside_inline_schema_payload():
+    text = (
+        f'<rules xmlns="{NS}" xmlns:ext="{EXTENSION_NS}">'
+        '<namespace ns="urn:a"><validate><schema>'
+        '<ext:grammar ext:flag="1"><ext:child/></ext:grammar>'
+        "</schema></validate></namespace></rules>"
+    )
+    schema = parse(text).rules[0].actions[0].schema
+    assert schema is not None
+    assert schema.kind == "inline-element"
+    assert schema.inline_name == f"{{{EXTENSION_NS}}}grammar"
+    assert schema.element is not None
+    assert schema.element.attrib[f"{{{EXTENSION_NS}}}flag"] == "1"
+    assert [child.tag for child in schema.element] == [f"{{{EXTENSION_NS}}}child"]
+
+
+def test_comment_inside_generic_annotation_from_element_input_is_kept():
+    root = ET.fromstring(
+        f'<rules xmlns="{NS}" xmlns:doc="urn:doc"><doc:note/>'
+        '<namespace ns="urn:a"><allow/></namespace></rules>'
+    )
+    note = root[0]
+    note.append(ET.Comment("annotation comment"))
+    script = parse_script(root)
+    assert [e.tag for e in script.annotations.elements] == ["{urn:doc}note"]
+    assert len(script.annotations.elements[0]) == 1
+
+
+# -- fix round 1: foreign attributes on <schema> elements -----------------------
+
+
+def test_schema_element_foreign_attributes_survive_on_text_reference():
+    text = (
+        f'<rules xmlns="{NS}" xmlns:doc="urn:doc" xml:base="https://example.test/">'
+        '<namespace ns="urn:a"><validate schemaType="application/x-rnc">'
+        '<schema doc:a="1" doc:b="2">element a { empty }</schema>'
+        "</validate></namespace></rules>"
+    )
+    schema = parse(text).rules[0].actions[0].schema
+    assert schema is not None
+    assert schema.kind == "inline-text"
+    assert schema.text == "element a { empty }"
+    assert dict(schema.annotations.attributes) == {"{urn:doc}a": "1", "{urn:doc}b": "2"}
+    assert schema.annotations.elements == ()
+    assert schema.base_uri == "https://example.test/"
+    assert schema.location is not None
+    assert schema.location.path[-1].name == f"{{{NS}}}schema"
+    assert schema.namespace_context is not None
+    assert schema.namespace_context.prefix_for("urn:doc") == "doc"
+    with pytest.raises(TypeError):
+        schema.annotations.attributes["{urn:doc}c"] = "3"
+
+
+def test_schema_element_foreign_attributes_survive_on_element_reference():
+    text = (
+        f'<rules xmlns="{NS}" xmlns:doc="urn:doc"><namespace ns="urn:a"><validate>'
+        '<schema doc:origin="inline"><g xmlns="urn:schema"/></schema>'
+        "</validate></namespace></rules>"
+    )
+    schema = parse(text).rules[0].actions[0].schema
+    assert schema is not None
+    assert schema.kind == "inline-element"
+    assert schema.inline_name == "{urn:schema}g"
+    assert dict(schema.annotations.attributes) == {"{urn:doc}origin": "inline"}
+
+
+@pytest.mark.parametrize(
+    "schema_attrs,code",
+    [
+        (f'xmlns:ext="{EXTENSION_NS}" ext:a="1"', "nvdl-extension-disabled"),
+        ('plain="1"', "nvdl-unknown-attribute"),
+        (f'xmlns:nvdl="{NS}" nvdl:a="1"', "nvdl-unknown-attribute"),
+    ],
+)
+def test_schema_element_disallowed_attributes_are_rejected(schema_attrs, code):
+    text = doc(
+        '<namespace ns="urn:a"><validate>'
+        f"<schema {schema_attrs}>element a {{ empty }}</schema>"
+        "</validate></namespace>"
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        parse(text)
+    assert caught.value.code == code
+    assert caught.value.location is not None
+    assert caught.value.location.path[-1].name == f"{{{NS}}}schema"
+
+
+def test_referenced_schema_has_empty_annotations():
+    text = doc('<namespace ns="urn:a"><validate schema="a.rng"/></namespace>')
+    schema = parse(text).rules[0].actions[0].schema
+    assert schema is not None
+    assert dict(schema.annotations.attributes) == {}
+    assert schema.annotations.elements == ()

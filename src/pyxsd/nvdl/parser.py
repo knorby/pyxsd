@@ -458,6 +458,34 @@ class _Parser:
             alternatives.append(ContextPathAlternative(rooted=rooted, names=names))
         return ContextPath(alternatives=tuple(alternatives))
 
+    def _copy_annotation(self, element: ET.Element) -> ET.Element:
+        """Copy one foreign annotation subtree, rejecting extension content.
+
+        The reserved extension namespace is disabled at every depth of a
+        generic annotation subtree, in element and attribute names alike;
+        only inline-schema payload content is exempt from this scan.
+        """
+        for node in element.iter():
+            if not isinstance(node.tag, str):
+                continue
+            uri, _local = _split_tag(node.tag)
+            if uri == EXTENSION_NS:
+                self._fail(
+                    "the PyXSD NVDL extension namespace is disabled",
+                    node,
+                    code="nvdl-extension-disabled",
+                )
+            for attr_name in node.attrib:
+                attr_uri, _attr_local = _split_tag(attr_name)
+                if attr_uri == EXTENSION_NS:
+                    self._fail(
+                        "the PyXSD NVDL extension namespace is disabled",
+                        node,
+                        code="nvdl-extension-disabled",
+                        attribute=attr_name,
+                    )
+        return copy.deepcopy(element)
+
     def _only_foreign_children(self, element: ET.Element) -> tuple[ET.Element, ...]:
         """Return foreign annotation children, rejecting NVDL/extension children."""
         self._check_text(element)
@@ -476,7 +504,7 @@ class _Parser:
                     child,
                     code="nvdl-unknown-element",
                 )
-            foreign.append(copy.deepcopy(child))
+            foreign.append(self._copy_annotation(child))
         return tuple(foreign)
 
     def _attribute_message(self, element: ET.Element, attrs: dict[str, str]) -> FullMessage | None:
@@ -511,7 +539,7 @@ class _Parser:
                     code="nvdl-extension-disabled",
                 )
             if uri != STRUCTURE_NS:
-                foreign_elements.append(copy.deepcopy(child))
+                foreign_elements.append(self._copy_annotation(child))
                 continue
             if local == "trigger":
                 if seen_rule or seen_mode:
@@ -611,7 +639,7 @@ class _Parser:
                     code="nvdl-extension-disabled",
                 )
             if uri != STRUCTURE_NS:
-                foreign_elements.append(copy.deepcopy(child))
+                foreign_elements.append(self._copy_annotation(child))
                 continue
             if local == "mode":
                 if seen_rule:
@@ -663,7 +691,7 @@ class _Parser:
                     code="nvdl-extension-disabled",
                 )
             if uri != STRUCTURE_NS:
-                foreign_elements.append(copy.deepcopy(child))
+                foreign_elements.append(self._copy_annotation(child))
                 continue
             if child_local == "validate":
                 actions.append(self._parse_validate(child, base))
@@ -749,7 +777,7 @@ class _Parser:
                     code="nvdl-extension-disabled",
                 )
             if uri != STRUCTURE_NS:
-                foreign_elements.append(copy.deepcopy(child))
+                foreign_elements.append(self._copy_annotation(child))
                 continue
             if local in ("message", "option"):
                 if seen_schema_element or nested_mode is not None or seen_context:
@@ -826,7 +854,8 @@ class _Parser:
         self, element: ET.Element, parent_base: str | None, schema_type: str | None
     ) -> SchemaReference:
         base = self._effective_base(parent_base, element)
-        self._attributes(element, set())
+        _attrs, foreign_attrs = self._attributes(element, set())
+        annotations = ForeignAnnotations(foreign_attrs, ())
         children = self._children(element)
         if not children:
             return SchemaReference(
@@ -835,6 +864,7 @@ class _Parser:
                 base_uri=base,
                 namespace_context=self._context.snapshot(element),
                 location=self._location(element),
+                annotations=annotations,
             )
         if len(children) > 1:
             self._fail(
@@ -867,6 +897,7 @@ class _Parser:
             base_uri=base,
             namespace_context=self._context.snapshot(child),
             location=self._location(element),
+            annotations=annotations,
         )
 
     def _parse_simple_action(
@@ -893,7 +924,7 @@ class _Parser:
                     code="nvdl-extension-disabled",
                 )
             if uri != STRUCTURE_NS:
-                foreign_elements.append(copy.deepcopy(child))
+                foreign_elements.append(self._copy_annotation(child))
                 continue
             if local == "message":
                 if nested_mode is not None or seen_context:
@@ -1040,7 +1071,7 @@ class _Parser:
                     code="nvdl-extension-disabled",
                 )
             if uri != STRUCTURE_NS:
-                foreign_elements.append(copy.deepcopy(child))
+                foreign_elements.append(self._copy_annotation(child))
                 continue
             if local != "mode":
                 self._fail(

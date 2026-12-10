@@ -158,9 +158,12 @@ class SchemaReference:
     from inherited ``xml:base`` values before annotation removal.
     ``namespace_context`` is the immutable in-scope binding snapshot at the
     inline element or referencing action.  ``inline_name`` is the Clark name
-    of an inline element payload.  Identity equality is used because element
-    payloads have no value equality; structural identity belongs to digests
-    computed by the schema loader.
+    of an inline element payload.  ``annotations`` holds the foreign
+    attributes authored on a ``schema`` element, preserved for the
+    simplifier's annotation-removal pass; its ``elements`` are always empty.
+    Identity equality is used because element payloads have no value
+    equality; structural identity belongs to digests computed by the schema
+    loader.
 
     :raises ValueError: When zero or several payloads are present.
     """
@@ -173,6 +176,7 @@ class SchemaReference:
     base_uri: str | None = None
     namespace_context: NamespaceBindings | None = None
     location: IssueLocation | None = None
+    annotations: ForeignAnnotations = field(default_factory=ForeignAnnotations)
 
     def __post_init__(self) -> None:
         present = (self.uri is not None) + (self.text is not None) + (self.element is not None)
