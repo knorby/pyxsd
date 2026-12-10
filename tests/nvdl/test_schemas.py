@@ -1913,6 +1913,183 @@ def test_relaxng_probe_policy_denial_propagates(tmp_path):
         loader.load(ref_uri(str(tmp_path / "root.rng"), "application/xml"))
 
 
+# -- referenced-schema context isolation and catalog stream base -------------------------
+
+
+def test_referenced_rnc_does_not_inherit_script_bindings(tmp_path, policy_factory):
+    policy = policy_factory(_both_spellings(tmp_path / "root.rnc", VALID_RNC.encode()))
+    loader, fake = make_loader(policy=policy)
+    entry = loader.load(
+        ref_uri(
+            str(tmp_path / "root.rnc"),
+            "application/relax-ng-compact-syntax",
+            namespace={"": STRUCTURE_NS, "p": "urn:script"},
+        )
+    )
+    assert entry.language == "relaxng-compact"
+    schema = fake.compile_calls[0][0]
+    assert schema.namespace_context is None
+    assert schema.open_stream().read() == VALID_RNC.encode("utf-8")
+
+
+def test_referenced_non_xml_does_not_inherit_script_bindings(tmp_path, policy_factory):
+    policy = policy_factory(_both_spellings(tmp_path / "root.bin", b"payload"))
+    loader, fake = make_loader(policy=policy)
+    loader.load(
+        ref_uri(
+            str(tmp_path / "root.bin"),
+            "text/x-custom",
+            namespace={"": STRUCTURE_NS, "p": "urn:script"},
+        )
+    )
+    schema = fake.compile_calls[0][0]
+    assert schema.namespace_context is None
+    assert schema.open_stream().read() == b"payload"
+
+
+def test_catalog_rnc_does_not_inherit_script_bindings(tmp_path, policy_factory):
+    catalog, content = _rnc_catalog(tmp_path)
+    policy = policy_factory(_both_spellings(tmp_path / "root.rnc", content))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, fake = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    entry = loader.load(
+        ref_uri(
+            "catalog:demo/resource/root@1",
+            namespace={"": STRUCTURE_NS, "p": "urn:script"},
+        )
+    )
+    assert entry.language == "relaxng-compact"
+    schema = fake.compile_calls[0][0]
+    assert schema.namespace_context is None
+    assert schema.open_stream().read() == content
+
+
+def test_catalog_relaxng_transitive_include(tmp_path):
+    types = (
+        f'<grammar xmlns="{RNG_NS}"><define name="number">'
+        '<data datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes" type="int"/>'
+        "</define></grammar>"
+    ).encode()
+    root = (
+        f'<grammar xmlns="{RNG_NS}"><include href="types.rng"/>'
+        '<start><element name="root"><ref name="number"/></element></start></grammar>'
+    ).encode()
+    (tmp_path / "types.rng").write_bytes(types)
+    (tmp_path / "root.rng").write_bytes(root)
+    catalog = _catalog(
+        tmp_path, [_entry("root", root, path="root.rng", media_type="application/xml")]
+    )
+    resources = {}
+    resources.update(_both_spellings(tmp_path / "root.rng", root))
+    resources.update(_both_spellings(tmp_path / "types.rng", types))
+    policy = _ResolvingPolicy(resources)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, _ = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    entry = loader.load(ref_uri("catalog:demo/resource/root@1", "application/xml"))
+    assert entry.language == "relaxng"
+    assert entry.identity.location == "catalog:demo/resource/root@1"
+    assert entry.schema.base_uri.endswith("root.rng")
+    assert {purpose for _, _, purpose in policy.reads} == {"schema"}
+    assert sum(1 for source, _, _ in policy.reads if source.endswith("root.rng")) == 1
+    assert any(source.endswith("types.rng") for source, _, _ in policy.reads)
+
+
+def _catalog_compact_transitive(tmp_path, *, via_schema):
+    types = b"number = xsd:int\n"
+    root = b'include "types.rnc"\nstart = element root { number }\n'
+    (tmp_path / "types.rnc").write_bytes(types)
+    (tmp_path / "root.rnc").write_bytes(root)
+    entries = [
+        _entry(
+            "root",
+            root,
+            path="root.rnc",
+            media_type="application/relax-ng-compact-syntax",
+        )
+    ]
+    if via_schema:
+        entries.append(_schema_entry("root", "rnc", "resource/root@1"))
+    catalog = _catalog(tmp_path, entries)
+    resources = {}
+    resources.update(_both_spellings(tmp_path / "root.rnc", root))
+    resources.update(_both_spellings(tmp_path / "types.rnc", types))
+    policy = _ResolvingPolicy(resources)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, _ = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    alias = "catalog:demo/schema/root@1" if via_schema else "catalog:demo/resource/root@1"
+    entry = loader.load(ref_uri(alias))
+    assert entry.language == "relaxng-compact"
+    assert entry.identity.location == alias
+    assert entry.schema.base_uri.endswith("root.rnc")
+    assert {purpose for _, _, purpose in policy.reads} == {"schema"}
+    assert sum(1 for source, _, _ in policy.reads if source.endswith("root.rnc")) == 1
+    assert any(source.endswith("types.rnc") for source, _, _ in policy.reads)
+
+
+def test_catalog_compact_transitive_include(tmp_path):
+    _catalog_compact_transitive(tmp_path, via_schema=False)
+
+
+def test_catalog_schema_record_compact_transitive_include(tmp_path):
+    _catalog_compact_transitive(tmp_path, via_schema=True)
+
+
+# -- RELAX NG include denial (characterization) -------------------------------------------
+
+DTD_RNG = (
+    '<!DOCTYPE grammar [<!ENTITY x "y">]>'
+    f'<grammar xmlns="{RNG_NS}"><define name="any"><empty/></define></grammar>'
+)
+EXTERNAL_RNG = (
+    '<!DOCTYPE grammar [<!ENTITY x SYSTEM "file:///etc/hostname">]>'
+    f'<grammar xmlns="{RNG_NS}"><define name="any"><empty/></define></grammar>'
+)
+INCLUDE_ROOT_RNG = (
+    f'<grammar xmlns="{RNG_NS}"><include href="bad.rng"/>'
+    '<start><element name="root"><empty/></element></start></grammar>'
+)
+
+
+def _load_expecting_rng_denial(loader, reference):
+    """Accept either operational denial shape; success is always a failure."""
+    try:
+        loader.load(reference)
+    except NvdlSchemaError as caught:
+        assert caught.chain
+        assert caught.chain[-1].language == "relaxng"
+        assert caught.diagnostics
+        assert isinstance(caught.__cause__, ValidationError)
+        return caught
+    except ResourcePolicyError:
+        return None
+    raise AssertionError("denied RELAX NG include must not produce a compiled entry")
+
+
+@pytest.mark.parametrize("content", [DTD_RNG, EXTERNAL_RNG])
+def test_relaxng_include_denial_without_policy(tmp_path, content):
+    (tmp_path / "bad.rng").write_text(content, encoding="utf-8")
+    (tmp_path / "root.rng").write_text(INCLUDE_ROOT_RNG, encoding="utf-8")
+    loader, fake = make_loader()
+    _load_expecting_rng_denial(loader, ref_uri(str(tmp_path / "root.rng"), "application/xml"))
+    assert loader.closure == ()
+    assert loader.cache_size == 0
+    assert len(fake.compile_calls) == 1
+
+
+@pytest.mark.parametrize("content", [DTD_RNG, EXTERNAL_RNG])
+def test_relaxng_include_denial_with_caller_policy(tmp_path, content):
+    resources = {}
+    resources.update(_both_spellings(tmp_path / "root.rng", INCLUDE_ROOT_RNG.encode()))
+    resources.update(_both_spellings(tmp_path / "bad.rng", content.encode()))
+    policy = _ResolvingPolicy(resources)
+    loader, _ = make_loader(policy=policy)
+    _load_expecting_rng_denial(loader, ref_uri(str(tmp_path / "root.rng"), "application/xml"))
+    assert loader.closure == ()
+    assert loader.cache_size == 0
+    assert {purpose for _, _, purpose in policy.reads} == {"schema"}
+    assert any(source.endswith("bad.rng") for source, _, _ in policy.reads)
+
+
 def test_inline_text_relaxng_retains_prefix_and_relative_include(tmp_path):
     (tmp_path / "types.rng").write_text(
         f'<grammar xmlns="{RNG_NS}"><define name="number">'

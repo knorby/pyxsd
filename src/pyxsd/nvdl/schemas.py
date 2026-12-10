@@ -255,11 +255,13 @@ class SchemaInput:
     def open_stream(self) -> io.BytesIO:
         """Return a named in-memory stream over this schema's bytes.
 
-        The stream name is the identity location, which for inline
-        payloads is the inherited base URI, so relative resources resolve
-        as authored.  Inline elements serialize with their inherited
-        namespace bindings declared; compact text gains declarations for
-        inherited prefixes it does not already declare.
+        The stream name is ``base_uri`` when present — the canonical
+        verified source for referenced schemas, the inherited base for
+        inline payloads — falling back to the identity location, so
+        relative resources resolve as authored.  Inline elements
+        serialize with their inherited namespace bindings declared;
+        compact text gains declarations for inherited prefixes it does
+        not already declare.
         """
         if self.content is not None:
             if self.language == "relaxng-compact":
@@ -268,7 +270,8 @@ class SchemaInput:
                 data = self.content
         else:
             data = _serialize_element(cast(ET.Element, self.element), self.namespace_context)
-        return _NamedBytesIO(data, self.identity.location)
+        name = self.base_uri if self.base_uri is not None else self.identity.location
+        return _NamedBytesIO(data, name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -949,7 +952,9 @@ class NvdlSchemaLoader:
                 language="relaxng-compact",
                 content=content,
                 media_type=media,
-                namespace_context=reference.namespace_context,
+                # External documents stand alone: the script's bindings must
+                # not rewrite compact declarations or QName values.
+                namespace_context=None,
                 base_uri=source_id,
                 location=reference.location,
                 diagnostics=tuple(warnings),
@@ -961,7 +966,7 @@ class NvdlSchemaLoader:
                 language=media,
                 content=content,
                 media_type=media,
-                namespace_context=reference.namespace_context,
+                namespace_context=None,
                 base_uri=source_id,
                 location=reference.location,
             )
