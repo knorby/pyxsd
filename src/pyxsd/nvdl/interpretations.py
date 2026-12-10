@@ -16,9 +16,13 @@ construction (with the Corrigendum 1 restatement) over a
   replaced by an arbitrary (possibly empty) string; an empty/absent
   wildcard requires exact equality.  ``anyNamespace`` rules apply only
   when no sibling namespace rule matches, separately for the
-  ``elements`` and ``attributes`` match classes.  Attribute sections are
-  selected by their own namespace through the attributes rules of their
-  owner section's mode, never by the owner element's name.
+  ``elements`` and ``attributes`` match classes.  Per Corrigendum 1
+  §8.4 bullet 3, an attribute section's mode is likewise fixed by
+  ``applies`` on its owner section's assigned action, evaluated at the
+  attribute path (the local-name chain from the owner section root down
+  to the owner element), and its actions are then selected by the
+  attribute section's own namespace in that mode — never by the owner
+  element's name or selecting mode.
 - Every action of the matching rule yields a distinct interpretation
   branch, exactly as clause 8.4 constructs all interpretations; the
   union over branches preserves each validate action as a separate
@@ -58,8 +62,8 @@ from pyxsd.nvdl.model import (
     SimpleMode,
     SimpleNvdlScript,
 )
-from pyxsd.nvdl.sections import ElementSection, SectionSet
-from pyxsd.xdm.nodes import NodeKind
+from pyxsd.nvdl.sections import AttributeSection, ElementSection, SectionSet
+from pyxsd.xdm.nodes import NodeKind, XdmNode
 
 __all__ = [
     "ActionAssignment",
@@ -129,7 +133,11 @@ class Interpretation:
         return tuple(a for a in self.assignments if a.section_id == section_id)
 
     def mode_for(self, section_id: str) -> str | None:
-        """The mode an element section was processed in, when known."""
+        """The mode an element section was processed in, when known.
+
+        Attribute sections have no entry here; their mode is the
+        ``mode`` of their assignment.
+        """
         return self.element_modes.get(section_id)
 
     def result_for(self, section_id: str) -> ActionAssignment | None:
@@ -184,7 +192,12 @@ class InterpretationBuilder:
         self._limits = limits
 
     def _charge(self, count: int, location: IssueLocation | None) -> None:
-        """Raise once the interpretation count crosses the budget."""
+        """Raise once the interpretation count crosses the budget.
+
+        Charged as each partial is constructed, so ``observed`` is the
+        first count past the configured limit (``limit + 1``) and at most
+        ``limit + 1`` new partials are ever materialised for one section.
+        """
         if count > self._limits.max_interpretations:
             raise NvdlLimitError(
                 "interpretations",
@@ -200,9 +213,12 @@ class InterpretationBuilder:
         Element sections are assigned in document order: the root
         section uses the start mode, and each child section's mode comes
         from ``applies`` on its parent section's branch assignment.
-        Attribute sections follow, selected in their owner section's
-        mode by the attribute section's own namespace.  Each matching
-        action forks a new partial interpretation.
+        Attribute sections follow: per Corrigendum 1 §8.4 bullet 3 each
+        branch's mode comes from ``applies`` on the owner section's
+        assigned action at the attribute path, then actions are selected
+        by the attribute section's own namespace in that mode.  Each
+        matching action forks a new partial interpretation, charged
+        against ``max_interpretations`` as it is constructed.
 
         :raises NvdlScriptError: When a mode name is undefined, no rule
             in the selecting mode matches a section, a matching rule
@@ -260,13 +276,16 @@ class InterpretationBuilder:
                             {**assigned, section.section_id: assignment},
                         )
                     )
-            self._charge(len(expanded), section.root.source_location())
+                    self._charge(len(expanded), section.root.source_location())
             partials = expanded
 
         for attribute_section in sections.attributes:
             expanded = []
             for assignments, element_modes, assigned in partials:
-                mode_name = element_modes[attribute_section.element_section_id]
+                owner_section = sections_by_id[attribute_section.element_section_id]
+                owner_assignment = assigned[owner_section.section_id]
+                path = _attribute_path(attribute_section, owner_section)
+                mode_name = _applies(owner_assignment.action, path, modes)
                 matched = _matching_actions(
                     mode_name,
                     modes[mode_name],
@@ -290,7 +309,7 @@ class InterpretationBuilder:
                             assigned,
                         )
                     )
-            self._charge(len(expanded), attribute_section.owner.source_location())
+                    self._charge(len(expanded), attribute_section.owner.source_location())
             partials = expanded
 
         return InterpretationSet(
@@ -434,8 +453,25 @@ def _applies(action: SimpleAction, path: tuple[str, ...], modes: Mapping[str, Si
 
 
 def _section_path(section: ElementSection, parent: ElementSection) -> tuple[str, ...]:
-    """Clause 8.2 ``path(s)``: local names from the parent section root
-    down to the child root's parent element, inclusive."""
-    chain = [node for node in reversed(section.root.ancestors) if node.kind is NodeKind.ELEMENT]
-    start = chain.index(parent.root)
+    """Clause 8.2 ``path(s)`` for an element section: local names from
+    the parent section root down to the child root's parent element,
+    inclusive."""
+    return _path_to(parent, cast(XdmNode, section.root.parent))
+
+
+def _attribute_path(
+    attribute_section: AttributeSection, owner_section: ElementSection
+) -> tuple[str, ...]:
+    """Clause 8.2 ``path(a)`` as generalised by Corrigendum 1: local
+    names from the owner section root down to the owner element,
+    inclusive (the parent element of the attribute slot node)."""
+    return _path_to(owner_section, attribute_section.owner)
+
+
+def _path_to(section: ElementSection, terminal: XdmNode) -> tuple[str, ...]:
+    """The local-name chain from *section*'s root down to *terminal*."""
+    chain = [
+        node for node in (*reversed(terminal.ancestors), terminal) if node.kind is NodeKind.ELEMENT
+    ]
+    start = chain.index(section.root)
     return tuple(cast(str, node.local_name) for node in chain[start:])

@@ -564,6 +564,109 @@ def test_attribute_rules_use_attribute_namespace_not_owner_element():
     assert schema_ref(thing_duties[0].action).inline_name == f"{{{PREDEFINED}}}reject"
 
 
+def test_attribute_mode_follows_explicit_owner_use_mode():
+    # Corrigendum 1 §8.4 bullet 3: the attribute section's mode comes from
+    # applies(owner_action, path(attribute)), not the owner's selecting mode.
+    script = (
+        f'<rules xmlns="{NVDL_NS}" startMode="root">'
+        '<mode name="root"><namespace ns="urn:doc">'
+        '<validate schema="d.rng" useMode="amode"/></namespace></mode>'
+        '<mode name="amode">'
+        '<namespace ns="urn:q" match="attributes"><validate schema="q.rng"/></namespace>'
+        "</mode></rules>"
+    )
+    instance = '<doc xmlns="urn:doc" xmlns:q="urn:q" q:attr="1"/>'
+    interpreted, sections = both(script, instance)
+    doc = element_section(sections, "doc")
+    q_section = attribute_section(sections, "urn:q")
+
+    doc_duties = interpreted.for_section(doc.section_id)
+    assert [(d.action_id, d.mode) for d in doc_duties] == [("root/rule1/validate-1", "root")]
+
+    duties = interpreted.for_section(q_section.section_id)
+    assert [(d.action_id, d.mode, d.kind, d.section_kind) for d in duties] == [
+        ("amode/rule1/validate-1", "amode", "validate", "attribute")
+    ]
+    assert schema_ref(duties[0].action).uri == "q.rng"
+    assert duties[0].assignment_id == f"{q_section.section_id}|amode|amode/rule1/validate-1"
+
+
+def test_attribute_mode_follows_owner_contexts():
+    def script(contexts: str) -> str:
+        return (
+            f'<rules xmlns="{NVDL_NS}" startMode="root">'
+            '<mode name="root"><namespace ns="urn:doc">'
+            f'<validate schema="d.rng" useMode="plain">{contexts}</validate>'
+            "</namespace></mode>"
+            '<mode name="attrmode">'
+            '<namespace ns="urn:q" match="attributes"><validate schema="qroot.rng"/></namespace>'
+            "</mode>"
+            '<mode name="suffixed">'
+            '<namespace ns="urn:q" match="attributes"><validate schema="qsuffix.rng"/></namespace>'
+            "</mode>"
+            '<mode name="plain">'
+            '<namespace ns="urn:q" match="attributes"><validate schema="qplain.rng"/></namespace>'
+            "</mode></rules>"
+        )
+
+    # The owner element is body inside the html section, so
+    # path(attribute) is ("html", "body").
+    instance = '<html xmlns="urn:doc"><body xmlns:q="urn:q" q:attr="1"/></html>'
+
+    # Rooted form: the whole attribute path must match exactly.
+    interpreted, sections = both(
+        script('<context path="/html/body" useMode="attrmode"/>'), instance
+    )
+    q_section = attribute_section(sections, "urn:q")
+    duties = interpreted.for_section(q_section.section_id)
+    assert [(d.action_id, d.mode) for d in duties] == [("attrmode/rule1/validate-1", "attrmode")]
+    assert schema_ref(duties[0].action).uri == "qroot.rng"
+
+    # Suffix form: "/html" misses the two-step path, then "body" matches
+    # its ending sequence and steers only the attribute duty to suffixed.
+    interpreted, sections = both(
+        script(
+            '<context path="/html" useMode="attrmode"/><context path="body" useMode="suffixed"/>'
+        ),
+        instance,
+    )
+    q_section = attribute_section(sections, "urn:q")
+    duties = interpreted.for_section(q_section.section_id)
+    assert [(d.action_id, d.mode) for d in duties] == [("suffixed/rule1/validate-1", "suffixed")]
+    assert schema_ref(duties[0].action).uri == "qsuffix.rng"
+
+
+def test_attribute_modes_differ_per_owner_branch():
+    script = (
+        f'<rules xmlns="{NVDL_NS}" startMode="root">'
+        '<mode name="root"><namespace ns="urn:doc">'
+        '<validate schema="d.rng" useMode="amode"/><attach useMode="bmode"/>'
+        "</namespace></mode>"
+        '<mode name="amode">'
+        '<namespace ns="urn:q" match="attributes"><validate schema="qa.rng"/></namespace>'
+        "</mode>"
+        '<mode name="bmode">'
+        '<namespace ns="urn:q" match="attributes"><validate schema="qb.rng"/></namespace>'
+        "</mode></rules>"
+    )
+    instance = '<doc xmlns="urn:doc" xmlns:q="urn:q" q:attr="1"/>'
+    interpreted, sections = both(script, instance)
+    q_section = attribute_section(sections, "urn:q")
+    assert len(interpreted.interpretations) == 2
+
+    validate_branch, attach_branch = interpreted.interpretations
+    assert [(d.action_id, d.mode) for d in validate_branch.for_section(q_section.section_id)] == [
+        ("amode/rule1/validate-1", "amode")
+    ]
+    assert [(d.action_id, d.mode) for d in attach_branch.for_section(q_section.section_id)] == [
+        ("bmode/rule1/validate-1", "bmode")
+    ]
+    assert [d.action_id for d in interpreted.for_section(q_section.section_id)] == [
+        "amode/rule1/validate-1",
+        "bmode/rule1/validate-1",
+    ]
+
+
 def test_attribute_multiple_actions_create_multiple_duties():
     script = (
         f'<rules xmlns="{NVDL_NS}">'
@@ -881,7 +984,8 @@ def test_max_interpretations_limit_and_boundary():
     assert error.stage == "interpretations"
     assert error.budget == "max_interpretations"
     assert error.configured == 2
-    assert error.observed == 4
+    # Charging at construction stops at the first crossing: limit + 1.
+    assert error.observed == 3
     assert error.code == "nvdl-limit-exceeded"
     assert error.location is not None
 
@@ -895,6 +999,31 @@ def test_max_interpretations_limit_and_boundary():
         "interpretation-2",
         "interpretation-3",
     ]
+
+
+def test_max_interpretations_charges_at_first_crossing_with_many_actions():
+    # A later section whose rule carries 100 validates must hit the budget
+    # at the first crossing (observed == limit + 1), not after materialising
+    # every partial the rule would fork.
+    many = "".join('<validate schema="b.rng"/>' for _ in range(100))
+    script = (
+        f'<rules xmlns="{NVDL_NS}">'
+        '<namespace ns="urn:a"><validate schema="a.rng"/><validate schema="a.rng"/></namespace>'
+        f'<namespace ns="urn:b">{many}</namespace>'
+        "</rules>"
+    )
+    instance = '<root xmlns="urn:a"><child xmlns="urn:b"/></root>'
+    with pytest.raises(NvdlLimitError) as caught:
+        both(script, instance, limits=NvdlLimits(max_interpretations=2))
+    error = caught.value
+    assert error.stage == "interpretations"
+    assert error.budget == "max_interpretations"
+    assert error.configured == 2
+    assert error.observed == 3
+    assert error.location is not None
+
+    interpreted, _sections = both(script, instance, limits=NvdlLimits(max_interpretations=200))
+    assert len(interpreted.interpretations) == 200
 
 
 def test_max_interpretations_counts_attribute_branches():
