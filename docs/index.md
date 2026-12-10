@@ -41,6 +41,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   {doc}`schematron`.
 - Validate one document with several schema languages and choose what to write:
   {doc}`pipelines`.
+- Resolve catalog records and reuse verified offline resources: {doc}`catalog`.
+- Discover installed provider capabilities and remediation: {doc}`providers`.
 - Run XSLT stylesheets with XSD types and source/target validation: {doc}`xslt`.
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.
@@ -81,6 +83,8 @@ schemaless-data
 relax-ng
 schematron
 pipelines
+catalog
+providers
 xslt
 transforms/index
 batch

@@ -1,0 +1,1114 @@
+"""Catalog lock serialization, verification, and offline resolution."""
+
+import json
+import platform
+import sys
+from dataclasses import FrozenInstanceError, dataclass, replace
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from types import MappingProxyType, ModuleType
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
+
+import pytest
+from tests.catalog.test_policy import BothOverrides, CustomPolicy
+from tests.catalog.test_registry import entry_point
+from tests.test_remote_policy import FINAL, ROOT, TYPES, FakeTransport, Resolver, response
+from tests.test_remote_policy import _no_real_network as _no_real_network
+
+from pyxsd.catalog import (
+    ActionSpec,
+    AddAction,
+    Catalog,
+    CatalogConflict,
+    CatalogDefinitionError,
+    CatalogId,
+    CatalogIdentityError,
+    CatalogLockError,
+    CatalogRef,
+    CatalogResourcePolicy,
+    CatalogSettings,
+    FetchMode,
+    ManifestOffer,
+    PackageCatalogSource,
+    ProfileOverlay,
+    ResourceCache,
+    ResourceUnavailable,
+    ResourceVerificationError,
+    VerifiedResourceStore,
+)
+from pyxsd.catalog.lock import CatalogLock, LockChange, LockedResolution, LockUpdate
+from pyxsd.remote import RemoteResourcePolicy
+from pyxsd.resource_policy import ResourcePolicyError
+
+PROFILE = "catalog:demo/profile/locked@1"
+ALIAS = "catalog:demo/schema/legacy"
+SCHEMA = "catalog:demo/schema/direct@1"
+DIRECT_ID = "catalog:demo/resource/direct@1"
+ARCHIVE_ID = "catalog:demo/resource/archive@1"
+ALIAS_POINTER = "/aliases/catalog:demo~1schema~1legacy"
+DIRECT_POINTER = "/resources/catalog:demo~1resource~1direct@1"
+ARCHIVE_POINTER = "/resources/catalog:demo~1resource~1archive@1"
+DIRECT = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>\n'
+MEMBER = DIRECT.replace(b"/>", b' targetNamespace="urn:member"/>')
+DIRECT_SHA256 = "f8222ab439b02d31da1a9992da9bc5f82bee7b163678abb82c9836032666f494"
+ARCHIVE_SHA256 = "64878d3be9b9b9342b5a293195e159c1957f3ec1124a0b63fc07757c4407dbaf"
+MEMBER_SHA256 = "52ac52061e89189805c546520927044d967e6b238e5d90bed5e409b7a1b0ba10"
+OTHER_SHA256 = "0" * 64
+FIXTURE = Path(__file__).parent / "fixtures" / "lock-v1.json"
+HEADER = b'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+ALIAS_TABLE = b'[aliases]\n"schema/legacy" = "schema/direct@1"\n'
+PROFILE_TABLE = b"""[profiles.locked]
+revision = "1"
+source_format = "format/locked@1"
+actions = [
+  { id = "first", kind = "validate", schema = "schema/direct@1" },
+  { id = "second", kind = "validate", schema = "schema/direct@1" },
+]
+"""
+SCHEMA_TABLE = b"""[schemas.direct]
+revision = "1"
+language = "xsd"
+resource = "resource/direct@1"
+namespaces = ["urn:demo"]
+"""
+MANIFEST = (
+    HEADER
+    + f"""
+[resources.direct]
+revision = "1"
+url = "{ROOT}"
+sha256 = "{DIRECT_SHA256}"
+media_type = "text/xml"
+
+[resources.archive]
+revision = "1"
+url = "{TYPES}"
+sha256 = "{ARCHIVE_SHA256}"
+media_type = "application/zip"
+archive_entry = "member.xsd"
+entry_sha256 = "{MEMBER_SHA256}"
+
+[formats.locked]
+revision = "1"
+representation = "xdm-document"
+
+""".encode()
+    + SCHEMA_TABLE
+    + ALIAS_TABLE
+    + PROFILE_TABLE
+)
+
+
+def _zip_bytes():
+    buffer = BytesIO()
+    info = ZipInfo("member.xsd", date_time=(1980, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    with ZipFile(buffer, "w", ZIP_STORED) as archive:
+        archive.writestr(info, MEMBER)
+    return buffer.getvalue()
+
+
+ARCHIVE = _zip_bytes()
+
+
+@dataclass
+class _Source:
+    offers: tuple[ManifestOffer, ...]
+    overrides: tuple[str, ...] = ()
+
+    def manifests(self):
+        return iter(self.offers)
+
+
+def _catalog(data=MANIFEST, *, source_id="lock.toml", extra=(), settings=None, **provenance):
+    source = _Source((ManifestOffer(data, source_id, **provenance), *extra))
+    return Catalog.load([source], settings=settings)
+
+
+def _overlay(*, base=PROFILE, name="locked-extra", action="extra"):
+    step = ActionSpec(action, "validate", {"schema": "schema/direct@1"})
+    return ProfileOverlay(base, (AddAction(step),), overlay_id=name)
+
+
+def _store(path):
+    return VerifiedResourceStore(ResourceCache(path))
+
+
+def _policy(catalog, store, transport, *, fetch_mode=FetchMode.OFFLINE):
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    return CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=fetch_mode)
+
+
+def _fetch(catalog, store, transport=None):
+    if transport is None:
+        transport = FakeTransport({ROOT: response(ROOT, DIRECT), TYPES: response(TYPES, ARCHIVE)})
+    return catalog.fetch((DIRECT_ID, ARCHIVE_ID), store, _policy(catalog, store, transport))
+
+
+@pytest.fixture
+def selection(tmp_path):
+    catalog = _catalog()
+    store = _store(tmp_path / "store")
+    return catalog, store, _fetch(catalog, store)
+
+
+def _fixture_text():
+    return FIXTURE.read_bytes().decode("utf-8")
+
+
+def test_fixture_matches_real_resolution_and_round_trips(selection):
+    catalog, _, views = selection
+    assert sha256(DIRECT).hexdigest() == DIRECT_SHA256
+    assert sha256(ARCHIVE).hexdigest() == ARCHIVE_SHA256
+    assert sha256(MEMBER).hexdigest() == MEMBER_SHA256
+    lock = CatalogLock.create(
+        catalog, PROFILE, aliases=[ALIAS], overlay=_overlay(), resources=views
+    )
+    text = _fixture_text()
+    assert lock.to_json() == lock.to_json() == text
+    for document in (text, text.encode(), bytearray(text.encode())):
+        assert CatalogLock.from_json(document).to_json() == text
+    equivalent = CatalogLock.create(
+        catalog,
+        catalog.get(PROFILE),
+        aliases=iter((ALIAS, ALIAS)),
+        overlay=_overlay(),
+        resources=reversed(views),
+    )
+    assert lock == equivalent == CatalogLock.from_json(text)
+    assert hash(lock) == hash(equivalent)
+    assert lock != CatalogLock.create(catalog, CatalogRef.parse(PROFILE))
+    with pytest.raises(FrozenInstanceError):
+        lock._text = ""
+
+
+def test_fixture_holds_only_lock_fields():
+    def keys(value):
+        if isinstance(value, dict):
+            return set(value).union(*(keys(child) for child in value.values()))
+        return set()
+
+    text = _fixture_text()
+    assert keys(json.loads(text)) == {
+        "aliases",
+        "lock_version",
+        "manifests",
+        "overlay",
+        "plane",
+        "profile",
+        "resources",
+        ALIAS,
+        "lock.toml",
+        ARCHIVE_ID,
+        DIRECT_ID,
+        "distribution",
+        "distribution_version",
+        "entry_point",
+        "manifest_path",
+        "manifest_revision",
+        "sha256",
+        "source_id",
+        "overlay_id",
+        "base_profile_id",
+        "id",
+        "manifest",
+        "archive_entry",
+        "member_sha256",
+        "origins",
+        "path",
+        "url",
+    }
+    for forbidden in (
+        "requirements",
+        "incompatible_with",
+        "settings",
+        sys.executable,
+        sys.version,
+        platform.python_version(),
+        "example-provider-distribution",
+    ):
+        assert forbidden not in text
+
+
+def test_provider_records_and_environment_are_not_lock_inputs(monkeypatch):
+    provider = b"""
+[providers.extra]
+revision = "1"
+kind = "python"
+distribution = "example-provider-distribution"
+entry_point = "extra:provide"
+capabilities = ["convert"]
+"""
+    catalog = _catalog(extra=(ManifestOffer(HEADER + provider, "provider.toml"),))
+    monkeypatch.setenv("LOCK_TEST_ENV", "separate-environment")
+    lock = CatalogLock.create(catalog, PROFILE)
+    assert lock == CatalogLock.create(_catalog(), PROFILE)
+    assert "separate-environment" not in lock.to_json()
+
+
+@pytest.mark.parametrize(
+    "document,pointer,message",
+    [
+        (b"\xff", "", "the lock document is not valid UTF-8"),
+        ("{broken", "", "the lock document is not valid JSON:"),
+        ("[]", "", "object"),
+        ("NaN", "", "NaN"),
+        ('{"value": Infinity}', "", "Infinity"),
+        ('{"value": -Infinity}', "", "-Infinity"),
+        (
+            '{"nested":' + "[" * 10000 + "]" * 10000 + "}",
+            "",
+            "the lock document is nested too deeply",
+        ),
+        ('{"lock_version": 1, "lock_version": 1}', "", "lock_version"),
+        ('{"manifests":{"a~/b":{}, "a~/b":{}}}', "/manifests/a~0~1b", "a~/b"),
+        ('{"list":[{"x":0,"x":1}]}', "/list/0/x", "x"),
+    ],
+)
+def test_invalid_json_reports_a_pointer(document, pointer, message):
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(document)
+    assert caught.value.pointer == pointer
+    assert message in str(caught.value)
+
+
+_DELETE = object()
+
+
+def _modified(text, path, value):
+    document = json.loads(text)
+    node = document
+    for key in path[:-1]:
+        node = node[key]
+    if value is _DELETE:
+        del node[path[-1]]
+    else:
+        node[path[-1]] = value
+    return json.dumps(document)
+
+
+@pytest.mark.parametrize(
+    "path,value,pointer",
+    [
+        (("lock_version",), _DELETE, "/lock_version"),
+        (("lock_version",), 2, "/lock_version"),
+        (("lock_version",), "1", "/lock_version"),
+        (("lock_version",), 1.0, "/lock_version"),
+        (("lock_version",), True, "/lock_version"),
+        (("unknown~/",), None, "/unknown~0~1"),
+        (("plane",), _DELETE, "/plane"),
+        (("plane",), "another.plane", "/plane"),
+        (("profile",), [], "/profile"),
+        (("profile", "unknown"), None, "/profile/unknown"),
+        (("profile", "id"), _DELETE, "/profile/id"),
+        (("profile", "id"), 1, "/profile/id"),
+        (("profile", "id"), "profile/locked", "/profile/id"),
+        (("profile", "id"), SCHEMA, "/profile/id"),
+        (("profile", "manifest"), "  ", "/profile/manifest"),
+        (("profile", "manifest"), "unlisted", "/profile/manifest"),
+        (("aliases",), [], "/aliases"),
+        (("aliases",), {"schema/legacy": SCHEMA}, "/aliases/schema~1legacy"),
+        (("aliases",), {SCHEMA: SCHEMA}, "/aliases/catalog:demo~1schema~1direct@1"),
+        (("aliases", ALIAS), "catalog:demo/schema/direct", ALIAS_POINTER),
+        (("aliases", ALIAS), SCHEMA.replace(":demo/", ":other/"), ALIAS_POINTER),
+        (("aliases", ALIAS), PROFILE, ALIAS_POINTER),
+        (("manifests",), [], "/manifests"),
+        (("manifests", "lock.toml"), [], "/manifests/lock.toml"),
+        (("manifests", "lock.toml", "source_id"), None, "/manifests/lock.toml/distribution"),
+        (("manifests", "lock.toml", "source_id"), " ", "/manifests/lock.toml/source_id"),
+        (("manifests", "lock.toml", "source_id"), "other", "/manifests/lock.toml"),
+        (("manifests", "lock.toml", "entry_point"), "entry", "/manifests/lock.toml/entry_point"),
+        (("manifests", "lock.toml", "manifest_path"), "foo", "/manifests/lock.toml/manifest_path"),
+        (("manifests", "lock.toml", "distribution"), 1, "/manifests/lock.toml/distribution"),
+        (
+            ("manifests", "lock.toml", "distribution_version"),
+            "",
+            "/manifests/lock.toml/distribution_version",
+        ),
+        (
+            ("manifests", "lock.toml", "manifest_revision"),
+            "@",
+            "/manifests/lock.toml/manifest_revision",
+        ),
+        (("manifests", "lock.toml", "sha256"), "A" * 64, "/manifests/lock.toml/sha256"),
+        (("overlay",), [], "/overlay"),
+        (("overlay", "overlay_id"), "@", "/overlay/overlay_id"),
+        (("overlay", "base_profile_id"), PROFILE[:-1] + "2", "/overlay/base_profile_id"),
+        (("overlay", "base_profile_id"), SCHEMA, "/overlay/base_profile_id"),
+        (("overlay", "sha256"), 123, "/overlay/sha256"),
+        (("resources",), [], "/resources"),
+        (("resources", SCHEMA), {}, "/resources/catalog:demo~1schema~1direct@1"),
+        (("resources", DIRECT_ID), [], DIRECT_POINTER),
+        (("resources", DIRECT_ID, "url"), None, DIRECT_POINTER + "/url"),
+        (("resources", DIRECT_ID, "path"), "also.xml", DIRECT_POINTER + "/path"),
+        (("resources", DIRECT_ID, "url"), "file://remote", DIRECT_POINTER + "/url"),
+        (("resources", DIRECT_ID, "url"), 1, DIRECT_POINTER + "/url"),
+        (("resources", DIRECT_ID, "sha256"), "fake", DIRECT_POINTER + "/sha256"),
+        (("resources", ARCHIVE_ID, "archive_entry"), "../bad", ARCHIVE_POINTER + "/archive_entry"),
+        (("resources", ARCHIVE_ID, "archive_entry"), 1, ARCHIVE_POINTER + "/archive_entry"),
+        (("resources", ARCHIVE_ID, "member_sha256"), None, ARCHIVE_POINTER + "/member_sha256"),
+        (
+            ("resources", DIRECT_ID, "member_sha256"),
+            MEMBER_SHA256,
+            DIRECT_POINTER + "/member_sha256",
+        ),
+        (("resources", ARCHIVE_ID, "member_sha256"), "x", ARCHIVE_POINTER + "/member_sha256"),
+        (("resources", DIRECT_ID, "origins"), {}, DIRECT_POINTER + "/origins"),
+        (("resources", DIRECT_ID, "origins"), ["url"], DIRECT_POINTER + "/origins/0"),
+        (("resources", DIRECT_ID, "origins"), [[]], DIRECT_POINTER + "/origins/0"),
+        (("resources", DIRECT_ID, "origins"), [[""]], DIRECT_POINTER + "/origins/0/0"),
+        (("resources", DIRECT_ID, "origins"), [[None]], DIRECT_POINTER + "/origins/0/0"),
+    ],
+)
+def test_invalid_wire_field_reports_its_pointer(path, value, pointer):
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(_modified(_fixture_text(), path, value))
+    assert caught.value.pointer == pointer
+    assert caught.value.message
+
+
+def test_read_order_and_existing_validator_messages():
+    text = _fixture_text()
+    doc = json.loads(text)
+    doc["lock_version"] = False
+    doc["z"] = doc["a"] = None
+    del doc["profile"]
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(json.dumps(doc))
+    assert caught.value.pointer == "/lock_version"
+    assert str(caught.value) == "unsupported lock version False; this pyxsd reads lock version 1"
+    doc["lock_version"] = 1
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(json.dumps(doc))
+    assert caught.value.pointer == "/a"
+    assert str(caught.value) == "unknown lock key 'a'"
+    del doc["a"], doc["z"], doc["plane"]
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(json.dumps(doc))
+    assert caught.value.pointer == "/plane"
+    for path, value, message in [
+        (("profile", "id"), "relative", "expected 'catalog:' prefix at position 0"),
+        (
+            ("profile", "id"),
+            SCHEMA,
+            f"the locked selection must be a profile; {SCHEMA!r} is a schema",
+        ),
+        (
+            ("resources", SCHEMA),
+            {},
+            f"locked resources must be resource records; {SCHEMA!r} is a schema",
+        ),
+        (
+            ("resources", DIRECT_ID, "url"),
+            "http://a.example",
+            "url must be a valid absolute HTTPS URL",
+        ),
+    ]:
+        with pytest.raises(CatalogLockError) as caught:
+            CatalogLock.from_json(_modified(text, path, value))
+        assert message in str(caught.value)
+
+
+def test_malformed_map_entries_report_the_sorted_first_pointer():
+    cases = [
+        (
+            "aliases",
+            {"catalog:demo/schema/zeta": 1, "catalog:demo/schema/alpha": 1},
+            "/aliases/catalog:demo~1schema~1alpha",
+        ),
+        ("manifests", {"zzz": [], "aaa": []}, "/manifests/aaa"),
+        (
+            "resources",
+            {
+                "catalog:demo/resource/zeta@1": [],
+                "catalog:demo/resource/alpha@1": [],
+            },
+            "/resources/catalog:demo~1resource~1alpha@1",
+        ),
+    ]
+    for section, entries, pointer in cases:
+        document = json.loads(_fixture_text())
+        document[section].update(entries)
+        with pytest.raises(CatalogLockError) as caught:
+            CatalogLock.from_json(json.dumps(document))
+        assert caught.value.pointer == pointer
+
+
+def test_path_validation_reuses_record_rules():
+    doc = json.loads(_fixture_text())
+    resource = doc["resources"][DIRECT_ID]
+    resource["url"] = None
+    resource["origins"] = []
+    for path in ("../local.xml", 123):
+        resource["path"] = path
+        with pytest.raises(CatalogLockError) as caught:
+            CatalogLock.from_json(json.dumps(doc))
+        assert caught.value.pointer == DIRECT_POINTER + "/path"
+    resource["path"] = "déclaré.xml"
+    lock = CatalogLock.from_json(json.dumps(doc))
+    assert "déclaré.xml" in lock.to_json()
+
+
+def test_factory_only_types_and_error_pointer():
+    for constructor in (CatalogLock, LockedResolution, LockUpdate):
+        with pytest.raises(TypeError):
+            constructor()
+    with pytest.raises(TypeError):
+        CatalogLock.from_json(1)
+    error = CatalogLockError("invalid")
+    assert error.pointer is None and str(error) == "invalid"
+    assert CatalogLockError("invalid", pointer="").pointer == ""
+    with pytest.raises(TypeError, match="pointer"):
+        CatalogLockError("invalid", pointer=1)
+
+
+@pytest.mark.parametrize("name", ["aliases", "resources"])
+@pytest.mark.parametrize("value", [1, "", b"", bytearray(), {}, [None]])
+def test_create_checks_argument_types_before_lookup(name, value):
+    with pytest.raises(TypeError, match=name):
+        CatalogLock.create(_catalog(), "unknown", **{name: value})
+
+
+def test_type_errors_precede_definition_errors_in_argument_order():
+    with pytest.raises(TypeError, match="catalog"):
+        CatalogLock.create(None, "unknown", aliases=None, overlay=0, resources=None)
+    with pytest.raises(TypeError, match="aliases"):
+        CatalogLock.create(_catalog(), "unknown", aliases=[0], overlay=0, resources=None)
+    with pytest.raises(TypeError, match="overlay"):
+        CatalogLock.create(_catalog(), "unknown", overlay=0, resources=None)
+    with pytest.raises(TypeError, match="ref"):
+        CatalogLock.create(_catalog(), 1)
+
+    class NotIterable:
+        __iter__ = None
+
+    with pytest.raises(TypeError, match="aliases"):
+        CatalogLock.create(_catalog(), PROFILE, aliases=NotIterable())
+
+
+def _view_with(view, **fields):
+    """Change evidence to simulate a view from another record or resolution."""
+    clone = object.__new__(type(view))
+    for field in view.__dataclass_fields__:
+        object.__setattr__(clone, field, fields.get(field, getattr(view, field)))
+    return clone
+
+
+def test_create_rejects_incompatible_or_missing_records(selection):
+    catalog, _, (direct, member) = selection
+    with pytest.raises(CatalogIdentityError):
+        CatalogLock.create(catalog, "profile/locked")
+    with pytest.raises(KeyError, match="locked@2"):
+        CatalogLock.create(catalog, PROFILE[:-1] + "2")
+    with pytest.raises(KeyError, match="locked@1"):
+        CatalogLock.create(catalog, replace(catalog.get(PROFILE)))
+    with pytest.raises(CatalogDefinitionError, match="requires a profile record"):
+        CatalogLock.create(catalog, SCHEMA)
+    with pytest.raises(KeyError, match="schema/missing"):
+        CatalogLock.create(catalog, PROFILE, aliases=["catalog:demo/schema/missing"])
+    with pytest.raises(CatalogConflict, match="targets"):
+        CatalogLock.create(catalog, PROFILE, overlay=_overlay(base=PROFILE[:-1] + "2"))
+    with pytest.raises(KeyError, match="resource/missing"):
+        CatalogLock.create(
+            catalog,
+            PROFILE,
+            resources=[
+                _view_with(
+                    direct, record_id=CatalogId.parse(DIRECT_ID.replace("direct", "missing"))
+                )
+            ],
+        )
+    with pytest.raises(CatalogDefinitionError, match="requires a resource record"):
+        CatalogLock.create(
+            catalog, PROFILE, resources=[_view_with(direct, record_id=CatalogId.parse(PROFILE))]
+        )
+    with pytest.raises(CatalogConflict, match=f"{OTHER_SHA256}.*{DIRECT_SHA256}"):
+        CatalogLock.create(
+            catalog, PROFILE, resources=[_view_with(direct, source_digest=OTHER_SHA256)]
+        )
+    with pytest.raises(ValueError, match="has no catalog record"):
+        CatalogLock.create(catalog, PROFILE, resources=[member.archive.read_member("member.xsd")])
+    with pytest.raises(ValueError, match="given twice"):
+        CatalogLock.create(catalog, PROFILE, resources=[direct, direct])
+
+
+def test_manifest_identity_collision_rejected_and_equal_evidence_deduplicated():
+    root = MANIFEST.replace(ALIAS_TABLE, b"")
+    declarations = HEADER + ALIAS_TABLE
+    with pytest.raises(
+        CatalogConflict, match="the manifest identity 'x' denotes two different manifests"
+    ):
+        CatalogLock.create(
+            _catalog(root, source_id="x", extra=(ManifestOffer(declarations, "x"),)),
+            PROFILE,
+            aliases=[ALIAS],
+        )
+    for offers, distribution, version in [
+        (
+            (
+                ManifestOffer(declarations, "x", distribution_version="0.1.1"),
+                ManifestOffer(declarations, "x"),
+            ),
+            None,
+            None,
+        ),
+        (
+            (
+                ManifestOffer(declarations, "x", distribution="zeta"),
+                ManifestOffer(declarations, "x", distribution="alpha", distribution_version="2"),
+            ),
+            "alpha",
+            "2",
+        ),
+    ]:
+        catalog = _catalog(root, extra=offers)
+        lock = CatalogLock.create(catalog, PROFILE, aliases=[ALIAS])
+        entry = json.loads(lock.to_json())["manifests"]["x"]
+        assert entry["distribution"] == distribution
+        assert entry["distribution_version"] == version
+        assert lock.verify(_catalog(root, extra=offers[::-1])) == ()
+
+
+def test_manifest_identity_collision_is_reported_by_verify():
+    catalog = _catalog()
+    lock = CatalogLock.create(catalog, PROFILE, aliases=[ALIAS])
+    colliding = _catalog(MANIFEST, extra=(ManifestOffer(HEADER + ALIAS_TABLE, "lock.toml"),))
+    with pytest.raises(CatalogConflict) as caught:
+        lock.verify(colliding)
+    assert str(caught.value) == "the manifest identity 'lock.toml' denotes two different manifests"
+    assert not hasattr(caught.value, "pointer")
+
+
+def _assert_mismatch(
+    lock, catalog, pointer, *message_parts, overlay=None, resolves=True, resources=()
+):
+    text = lock.to_json()
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(catalog, overlay=overlay, resources=resources)
+    assert caught.value.pointer == pointer
+    for part in message_parts:
+        assert part in caught.value.message
+    if resolves:
+        with pytest.raises(CatalogLockError) as resolved:
+            lock.resolve(catalog, overlay=overlay)
+        assert resolved.value.pointer == pointer
+        assert resolved.value.message == caught.value.message
+    assert lock.to_json() == text
+
+
+@pytest.mark.parametrize(
+    "old,new,pointer,parts",
+    [
+        (
+            b'namespaces = ["urn:demo"]',
+            b'namespaces = ["urn:changed"]',
+            "/manifests/lock.toml/sha256",
+            ("changed", "lock.toml"),
+        ),
+        (
+            b'manifest_revision = "1"',
+            b'manifest_revision = "2"',
+            "/manifests/lock.toml/manifest_revision",
+            ("lock.toml", "1", "2"),
+        ),
+        (
+            PROFILE_TABLE,
+            PROFILE_TABLE.replace(b'revision = "1"', b'revision = "2"'),
+            "/profile/id",
+            (PROFILE, "not in the catalog"),
+        ),
+        (PROFILE_TABLE, b"", "/profile/id", (PROFILE, "not in the catalog")),
+        (ALIAS_TABLE, b"", ALIAS_POINTER, (ALIAS, "not in the catalog")),
+        (ROOT.encode(), FINAL.encode(), DIRECT_POINTER + "/url", (DIRECT_ID, ROOT, FINAL)),
+        (
+            DIRECT_SHA256.encode(),
+            OTHER_SHA256.encode(),
+            DIRECT_POINTER + "/sha256",
+            (DIRECT_ID, DIRECT_SHA256, OTHER_SHA256),
+        ),
+        (
+            MEMBER_SHA256.encode(),
+            OTHER_SHA256.encode(),
+            ARCHIVE_POINTER + "/member_sha256",
+            (ARCHIVE_ID, MEMBER_SHA256, OTHER_SHA256),
+        ),
+        (
+            b"member.xsd",
+            b"other.xsd",
+            ARCHIVE_POINTER + "/archive_entry",
+            (ARCHIVE_ID, "member.xsd", "other.xsd"),
+        ),
+    ],
+)
+def test_catalog_side_mutations_fail_closed(selection, old, new, pointer, parts):
+    catalog, _, views = selection
+    overlay = _overlay()
+    lock = CatalogLock.create(catalog, PROFILE, aliases=[ALIAS], overlay=overlay, resources=views)
+    changed = MANIFEST.replace(old, new)
+    if pointer.endswith("/sha256") and pointer.startswith("/manifests"):
+        parts = (*parts, sha256(MANIFEST).hexdigest(), sha256(changed).hexdigest())
+    _assert_mismatch(lock, _catalog(changed), pointer, *parts, overlay=overlay)
+
+
+def test_alias_change_precedes_manifest_digest_and_other_defects(selection):
+    catalog, _, views = selection
+    overlay = _overlay()
+    lock = CatalogLock.create(catalog, PROFILE, aliases=[ALIAS], overlay=overlay, resources=views)
+    other_schema = SCHEMA_TABLE.replace(b"schemas.direct", b"schemas.other")
+    updated_alias = ALIAS_TABLE.replace(b"schema/direct@1", b"schema/other@1")
+    data = MANIFEST.replace(ALIAS_TABLE, other_schema + updated_alias).replace(
+        b'namespaces = ["urn:demo"]',
+        b'namespaces = ["urn:changed"]',
+    )
+    _assert_mismatch(
+        lock,
+        _catalog(data),
+        ALIAS_POINTER,
+        ALIAS,
+        SCHEMA,
+        SCHEMA.replace("direct", "other"),
+        overlay=overlay,
+    )
+    _assert_mismatch(lock, _catalog(data.replace(PROFILE_TABLE, b"")), "/profile/id", PROFILE)
+    changed_resource = _catalog(MANIFEST.replace(ROOT.encode(), FINAL.encode()))
+    _assert_mismatch(lock, changed_resource, "/overlay", "pass that overlay")
+    _assert_mismatch(lock, changed_resource, DIRECT_POINTER + "/url", ROOT, FINAL, overlay=overlay)
+
+
+def test_overlay_mismatches_are_specific():
+    catalog = _catalog()
+    original = _overlay()
+    lock = CatalogLock.create(catalog, PROFILE, overlay=original)
+    updated = _overlay(action="another")
+    _assert_mismatch(lock, catalog, "/overlay", "locked-extra", "pass that overlay")
+    _assert_mismatch(
+        lock,
+        catalog,
+        "/overlay/overlay_id",
+        "locked-extra",
+        "other",
+        overlay=_overlay(name="other"),
+    )
+    _assert_mismatch(
+        lock,
+        catalog,
+        "/overlay/base_profile_id",
+        PROFILE,
+        PROFILE[:-1] + "2",
+        overlay=_overlay(base=PROFILE[:-1] + "2"),
+    )
+    _assert_mismatch(
+        lock,
+        catalog,
+        "/overlay/sha256",
+        "locked-extra",
+        original.sha256,
+        updated.sha256,
+        overlay=updated,
+    )
+    empty = CatalogLock.create(catalog, PROFILE)
+    _assert_mismatch(
+        empty, catalog, "/overlay", "records no overlay", "locked-extra", overlay=original
+    )
+
+
+def test_current_views_check_membership_and_pins_without_resolving(selection):
+    catalog, _, (direct, member) = selection
+    lock = CatalogLock.create(catalog, PROFILE, resources=[member])
+    assert lock.verify(catalog, resources=[member]) == ()
+    for field, value, pointer, expected in [
+        ("archive_entry", None, "/archive_entry", "member.xsd"),
+        ("source_digest", OTHER_SHA256, "/sha256", ARCHIVE_SHA256),
+        ("digest", OTHER_SHA256, "/member_sha256", MEMBER_SHA256),
+    ]:
+        _assert_mismatch(
+            lock,
+            catalog,
+            ARCHIVE_POINTER + pointer,
+            ARCHIVE_ID,
+            expected,
+            resolves=False,
+            resources=[_view_with(member, **{field: value})],
+        )
+    with pytest.raises(KeyError, match="resource/direct@1"):
+        lock.verify(catalog, resources=[direct])
+    with pytest.raises(ValueError, match="has no catalog record"):
+        lock.verify(catalog, resources=[member.archive.read_member("member.xsd")])
+    with pytest.raises(ValueError, match="given twice"):
+        lock.verify(catalog, resources=[member, member])
+
+
+def test_configured_alias_targets_must_exist_without_a_declarer():
+    data = (
+        MANIFEST.replace(ALIAS_TABLE, b"")
+        .replace(SCHEMA_TABLE, b"")
+        .replace(
+            PROFILE_TABLE,
+            PROFILE_TABLE.replace(b'"schema/direct@1"', b'"schema/legacy"'),
+        )
+    )
+    settings = CatalogSettings(aliases={ALIAS: SCHEMA})
+    catalog = _catalog(
+        data, settings=settings, extra=(ManifestOffer(HEADER + SCHEMA_TABLE, "target"),)
+    )
+    lock = CatalogLock.create(catalog, PROFILE, aliases=[ALIAS])
+    assert set(json.loads(lock.to_json())["manifests"]) == {"lock.toml", "target"}
+    assert lock.verify(catalog) == ()
+    missing = _catalog(data, settings=settings)
+    _assert_mismatch(
+        lock,
+        missing,
+        ALIAS_POINTER,
+        f"the locked alias {ALIAS} resolves to {SCHEMA}, which is not in the catalog",
+    )
+    with pytest.raises(KeyError, match="schema/direct@1"):
+        CatalogLock.create(missing, PROFILE, aliases=[ALIAS])
+
+
+def test_contributing_manifests_added_removed_and_unrelated():
+    data = MANIFEST.replace(ALIAS_TABLE, b"").replace(SCHEMA_TABLE, b"")
+    alias = ManifestOffer(HEADER + ALIAS_TABLE, "alias~/one")
+    schema = ManifestOffer(HEADER + SCHEMA_TABLE, "target")
+    irrelevant = ManifestOffer(HEADER + b"# unused", "unrelated")
+    old = _catalog(data, extra=(alias, schema, irrelevant))
+    lock = CatalogLock.create(old, PROFILE, aliases=[ALIAS])
+    assert set(json.loads(lock.to_json())["manifests"]) == {"lock.toml", "target", "alias~/one"}
+    new_alias = replace(alias, source_id="alias/two")
+    with_both = _catalog(data, extra=(alias, new_alias, schema, replace(irrelevant, data=HEADER)))
+    assert lock.verify(with_both) == ()
+    assert lock.resolve(with_both).profile is with_both.get(PROFILE)
+    replacement = _catalog(data, extra=(new_alias, schema))
+    _assert_mismatch(
+        lock, replacement, "/manifests/alias~0~1one", "alias~/one", "no longer contributes"
+    )
+    update = lock.update(replacement)
+    assert isinstance(update, LockUpdate)
+    assert update.lock.verify(replacement) == ()
+    changes = {
+        (change.pointer, change.kind): (change.before, change.after) for change in update.changes
+    }
+    assert len(changes) == 14
+    assert changes[("/manifests/alias~0~1one/source_id", "removed")] == ("alias~/one", None)
+    assert changes[("/manifests/alias~1two/source_id", "added")] == (None, "alias/two")
+    assert changes[("/manifests/alias~1two/entry_point", "added")] == (None, None)
+    assert update.changes == tuple(
+        sorted(update.changes, key=lambda change: (change.pointer, change.kind))
+    )
+
+
+def test_installed_manifest_version_and_root_are_informational(tmp_path, monkeypatch):
+    package_name = "test_lock_catalog_package"
+    monkeypatch.setitem(sys.modules, package_name, ModuleType(package_name))
+
+    def installed(root, version, *, data=MANIFEST, dist="demo-dist"):
+        package = tmp_path / root / package_name
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "lock.toml").write_bytes(data)
+        monkeypatch.syspath_prepend(str(package.parent))
+        monkeypatch.delitem(sys.modules, package_name)
+        module = ModuleType("test_lock_factory")
+        module.make = lambda: PackageCatalogSource(package_name)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        point = entry_point(module.__name__ + ":make", dist=(dist, version))
+        return Catalog.discover(entry_points=lambda: [point])
+
+    old = installed("old", "0.1.1")
+    views = _fetch(old, _store(tmp_path / "store"))
+    overlay = _overlay()
+    lock = CatalogLock.create(old, PROFILE, aliases=[ALIAS], overlay=overlay, resources=views)
+    text = lock.to_json()
+    old_key = "installed:demo-dist:official:lock.toml"
+    entry = json.loads(text)["manifests"][old_key]
+    assert entry == {
+        "source_id": None,
+        "distribution": "demo-dist",
+        "entry_point": "official",
+        "manifest_path": "lock.toml",
+        "distribution_version": "0.1.1",
+        "manifest_revision": "1",
+        "sha256": sha256(MANIFEST).hexdigest(),
+    }
+    assert str(tmp_path) not in text
+    assert lock.verify(installed("moved", "0.1.1"), overlay=overlay) == ()
+    current = installed("updated", "0.1.2")
+    expected = (
+        LockChange(f"/manifests/{old_key}/distribution_version", "changed", "0.1.1", "0.1.2"),
+    )
+    assert lock.verify(current, overlay=overlay) == expected
+    update = lock.update(current, overlay=overlay, resources=views)
+    assert update.changes == expected
+    assert update.lock.to_json() == text.replace('"0.1.1"', '"0.1.2"')
+    assert lock.to_json() == text
+    _assert_mismatch(
+        lock,
+        installed("changed", "0.1.2", data=MANIFEST + b"\n"),
+        f"/manifests/{old_key}/sha256",
+        old_key,
+        overlay=overlay,
+    )
+    _assert_mismatch(
+        lock,
+        installed("renamed", "0.1.2", dist="renamed"),
+        "/profile/manifest",
+        old_key,
+        "installed:renamed:official:lock.toml",
+        overlay=overlay,
+    )
+
+
+def test_installed_wire_identity_fields_are_validated():
+    key = "installed:demo-dist:official:sub/lock.toml"
+    pointer = "/manifests/installed:demo-dist:official:sub~1lock.toml"
+    doc = json.loads(_fixture_text())
+    entry = doc["manifests"].pop("lock.toml")
+    doc["profile"]["manifest"] = key
+    doc["manifests"][key] = entry
+    entry.update(
+        source_id=None,
+        distribution="demo-dist",
+        entry_point="official",
+        manifest_path="sub/lock.toml",
+    )
+    for field in ("entry_point", "manifest_path"):
+        with pytest.raises(CatalogLockError) as caught:
+            CatalogLock.from_json(_modified(json.dumps(doc), ("manifests", key, field), None))
+        assert caught.value.pointer == pointer + "/" + field
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(
+            _modified(json.dumps(doc), ("manifests", key, "entry_point"), "moved")
+        )
+    assert caught.value.pointer == pointer
+    assert CatalogLock.from_json(json.dumps(doc)).to_json().endswith("\n")
+
+
+def test_update_rerecords_only_the_selected_items(selection):
+    catalog, _, views = selection
+    lock = CatalogLock.create(
+        catalog, PROFILE, aliases=[ALIAS], overlay=_overlay(), resources=views
+    )
+    unchanged = lock.update(catalog, overlay=_overlay(), resources=views)
+    assert unchanged.lock == lock and unchanged.changes == ()
+    with pytest.raises(FrozenInstanceError):
+        unchanged.changes = ()
+    for overlay, resources, message in [
+        (None, views, "keeps the locked selection"),
+        (_overlay(name="other"), views, "keeps the locked selection"),
+        (_overlay(), views[1:], f"needs the current resolution of the resource {DIRECT_ID}"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            lock.update(catalog, overlay=overlay, resources=resources)
+    bare = CatalogLock.create(catalog, PROFILE)
+    with pytest.raises(ValueError, match=r"use CatalogLock\.create"):
+        bare.update(catalog, overlay=_overlay())
+    with pytest.raises(ValueError, match=f"the resource {DIRECT_ID} is not locked"):
+        bare.update(catalog, resources=views[:1])
+    with pytest.raises(KeyError, match="schema/legacy"):
+        lock.update(
+            _catalog(MANIFEST.replace(ALIAS_TABLE, b"")), overlay=_overlay(), resources=views
+        )
+    new = _catalog(MANIFEST + b"# changed")
+    changed = lock.update(new, overlay=_overlay(action="another"), resources=views)
+    assert changed.changes == (
+        LockChange(
+            "/manifests/lock.toml/sha256",
+            "changed",
+            sha256(MANIFEST).hexdigest(),
+            sha256(MANIFEST + b"# changed").hexdigest(),
+        ),
+        LockChange(
+            "/overlay/sha256", "changed", _overlay().sha256, _overlay(action="another").sha256
+        ),
+    )
+    assert changed.lock.verify(new, overlay=_overlay(action="another")) == ()
+    assert lock.to_json() == _fixture_text()
+
+
+def test_update_rejects_the_same_overlay_id_on_another_base(selection):
+    catalog, _, _ = selection
+    lock = CatalogLock.create(catalog, PROFILE, overlay=_overlay())
+    text = lock.to_json()
+    with pytest.raises(CatalogConflict, match="targets"):
+        lock.update(catalog, overlay=_overlay(base=PROFILE[:-1] + "2"))
+    assert lock.to_json() == text
+
+
+def test_offline_resolution_repeats_and_propagates_cache_errors(selection, tmp_path):
+    catalog, store, views = selection
+    overlay = _overlay()
+    lock = CatalogLock.create(catalog, PROFILE, aliases=[ALIAS], overlay=overlay, resources=views)
+    current = _catalog()
+    transport = FakeTransport({})
+    offline = _policy(current, store, transport)
+    with offline.policy.compilation(root_read=False):
+        closure = offline.policy._closure_state.get()
+        first = lock.resolve(current, overlay=overlay, policy=offline)
+        assert offline.policy._closure_state.get() is closure
+        assert not closure.resources
+    second = lock.resolve(current, overlay=overlay, policy=offline)
+    assert first == second
+    assert first.profile is current.get(PROFILE)
+    assert first.overlay.overlay_sha256 == overlay.sha256
+    assert isinstance(first.aliases, MappingProxyType)
+    assert first.aliases == {ALIAS: CatalogId.parse(SCHEMA)}
+    with pytest.raises(TypeError):
+        first.aliases[ALIAS] = CatalogId.parse(SCHEMA)
+    assert [(view.record_id, view.read_bytes(), view.digest) for view in first.resources] == [
+        (CatalogId.parse(ARCHIVE_ID), MEMBER, MEMBER_SHA256),
+        (CatalogId.parse(DIRECT_ID), DIRECT, DIRECT_SHA256),
+    ]
+    assert transport.requests == []
+    with pytest.raises(ValueError, match=r"the lock holds 2 resource\(s\)"):
+        lock.resolve(current, overlay=overlay)
+    with pytest.raises(ValueError, match=r"policy\.catalog is not the catalog being resolved"):
+        lock.resolve(current, overlay=overlay, policy=_policy(catalog, store, transport))
+    with pytest.raises(TypeError, match="policy"):
+        lock.resolve(current, overlay=overlay, policy=object())
+    empty = _policy(current, _store(tmp_path / "empty"), transport, fetch_mode=FetchMode.ON_DEMAND)
+    with pytest.raises(ResourceUnavailable, match="not in the verified cache"):
+        lock.resolve(current, overlay=overlay, policy=empty)
+    assert transport.requests == []
+    bare = CatalogLock.create(catalog, PROFILE)
+    assert bare.resolve(current, policy=_policy(catalog, store, transport)).resources == ()
+    with pytest.raises(FrozenInstanceError):
+        first.profile = second.profile
+
+
+def test_offline_member_digest_comes_from_verified_member_not_lock_metadata(tmp_path):
+    catalog = _catalog(MANIFEST.replace(f'entry_sha256 = "{MEMBER_SHA256}"\n'.encode(), b""))
+    store = _store(tmp_path / "store")
+    _, member = _fetch(catalog, store)
+    lock = CatalogLock.create(catalog, PROFILE, resources=[member])
+    text = _modified(lock.to_json(), ("resources", ARCHIVE_ID, "member_sha256"), OTHER_SHA256)
+    tampered = CatalogLock.from_json(text)
+    assert tampered.verify(catalog) == ()
+    policy = _policy(catalog, store, FakeTransport({}))
+    with pytest.raises(CatalogLockError) as caught:
+        tampered.resolve(catalog, policy=policy)
+    assert caught.value.pointer == ARCHIVE_POINTER + "/member_sha256"
+    assert (
+        caught.value.message
+        == f"the resource {ARCHIVE_ID} resolves to the member digest {MEMBER_SHA256}, the lock records {OTHER_SHA256}"
+    )
+    assert lock.resolve(catalog, policy=policy).resources[0].read_bytes() == MEMBER
+
+
+def test_offline_member_resolution_propagates_read_errors(selection):
+    catalog, store, (_, member) = selection
+    lock = CatalogLock.create(catalog, PROFILE, resources=[member])
+    denial = ResourcePolicyError("test refuses the cached URL")
+
+    class DenyingPolicy(BothOverrides):
+        def authorize(self, source, *, base, purpose):
+            raise denial
+
+    policy = CatalogResourcePolicy(catalog, DenyingPolicy(), store=store)
+    with pytest.raises(ResourcePolicyError) as caught:
+        lock.resolve(catalog, policy=policy)
+    assert caught.value is denial
+
+    store.cache._object_path(ARCHIVE_SHA256).write_bytes(b"corrupt")
+    policy = _policy(catalog, store, FakeTransport({}))
+    with pytest.raises(ResourceVerificationError, match="SHA-256"):
+        lock.resolve(catalog, policy=policy)
+
+
+def test_resource_path_and_origins_are_handled_by_source_kind(tmp_path, selection):
+    catalog, store, (direct, _) = selection
+    lock = CatalogLock.create(catalog, PROFILE, resources=[direct])
+    redirected = FakeTransport(
+        {
+            ROOT: response(ROOT, b"", status=302, headers={"Location": FINAL}),
+            FINAL: response(FINAL, DIRECT),
+        }
+    )
+    new_view = catalog.fetch([DIRECT_ID], store, _policy(catalog, store, redirected), refresh=True)
+    change = LockChange(
+        DIRECT_POINTER + "/origins", "changed", f'[["{ROOT}","{ROOT}"]]', f'[["{ROOT}","{FINAL}"]]'
+    )
+    assert lock.verify(catalog, resources=new_view) == (change,)
+    assert lock.update(catalog, resources=new_view).changes == (change,)
+    assert lock.verify(catalog) == ()
+    local = _catalog(
+        MANIFEST.replace(f'url = "{ROOT}"'.encode(), b'path = "direct.xsd"'),
+        base_directory=str(tmp_path),
+    )
+    (tmp_path / "direct.xsd").write_bytes(DIRECT)
+    local_view = local.fetch([DIRECT_ID], store, _policy(local, store, FakeTransport({})))
+    local_lock = CatalogLock.create(local, PROFILE, resources=local_view)
+    entry = json.loads(local_lock.to_json())["resources"][DIRECT_ID]
+    assert (entry["path"], entry["url"], entry["origins"]) == ("direct.xsd", None, [])
+    assert str(tmp_path) not in local_lock.to_json()
+    underlying = CustomPolicy(DIRECT)
+    local_policy = CatalogResourcePolicy(local, underlying, store=store)
+    resolved = local_lock.resolve(local, policy=local_policy)
+    assert resolved.resources[0].read_bytes() == DIRECT
+    assert underlying.reads == [(str((tmp_path / "direct.xsd").resolve()), None, "schema")]
+    other_path = _catalog(MANIFEST.replace(f'url = "{ROOT}"'.encode(), b'path = "other.xsd"'))
+    _assert_mismatch(local_lock, other_path, DIRECT_POINTER + "/path", "direct.xsd", "other.xsd")
+
+
+def test_missing_resource_record_reports_its_id(selection):
+    catalog, _, (_, member) = selection
+    lock = CatalogLock.create(catalog, PROFILE, resources=[member])
+    start = MANIFEST.index(b"[resources.archive]")
+    end = MANIFEST.index(b"[formats.locked]")
+    current = _catalog(MANIFEST[:start] + MANIFEST[end:])
+    _assert_mismatch(lock, current, ARCHIVE_POINTER, ARCHIVE_ID, "not in the catalog")
+
+
+def test_manifest_of_a_locked_resource_contributes_even_without_aliases(tmp_path):
+    start = MANIFEST.index(b"[resources.archive]")
+    end = MANIFEST.index(b"[formats.locked]")
+    base = MANIFEST[:start] + MANIFEST[end:]
+    resource = ManifestOffer(
+        HEADER + MANIFEST[start:end],
+        "installed:data-dist:archive:resources.toml",
+        distribution="data-dist",
+        entry_point="archive",
+        manifest_path="resources.toml",
+    )
+    catalog = _catalog(base, extra=(resource,))
+    _, member = _fetch(catalog, _store(tmp_path / "store"))
+    lock = CatalogLock.create(catalog, PROFILE, resources=[member])
+    assert set(json.loads(lock.to_json())["manifests"]) == {"lock.toml", resource.source_id}
+    renamed = replace(
+        resource,
+        source_id="installed:renamed-dist:archive:resources.toml",
+        distribution="renamed-dist",
+    )
+    _assert_mismatch(
+        lock,
+        _catalog(base, extra=(renamed,)),
+        f"/manifests/{resource.source_id}",
+        resource.source_id,
+        "no longer contributes",
+    )
+
+
+def test_package_resource_locks_declared_path_and_explicit_identity(tmp_path, monkeypatch):
+    anchor = "test_lock_resources_package"
+    package = tmp_path / anchor
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "lock.toml").write_bytes(
+        MANIFEST.replace(f'url = "{ROOT}"'.encode(), b'path = "local.xsd"')
+    )
+    (package / "local.xsd").write_bytes(DIRECT)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setitem(sys.modules, anchor, ModuleType(anchor))
+    monkeypatch.delitem(sys.modules, anchor)
+    catalog = Catalog.load([PackageCatalogSource(anchor)])
+    store = _store(tmp_path / "store")
+    policy = CatalogResourcePolicy(catalog, CustomPolicy(), store=store)
+    views = catalog.fetch([DIRECT_ID], store, policy)
+    lock = CatalogLock.create(catalog, PROFILE, resources=views)
+    doc = json.loads(lock.to_json())
+    identity = f"package:{anchor}:lock.toml"
+    assert doc["manifests"][identity]["source_id"] == identity
+    assert doc["manifests"][identity]["manifest_path"] is None
+    locked = doc["resources"][DIRECT_ID]
+    assert (locked["path"], locked["url"], locked["origins"]) == ("local.xsd", None, [])
+    assert f"package:{anchor}:local.xsd" not in lock.to_json()
+    assert lock.resolve(catalog, policy=policy).resources[0].read_bytes() == DIRECT

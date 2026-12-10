@@ -1,0 +1,880 @@
+import zipfile
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+from tests.test_remote_policy import (
+    FINAL,
+    MID,
+    OTHER,
+    ROOT,
+    ROOT_DOC,
+    SIMPLE_DOC,
+    TYPES,
+    TYPES_DOC,
+    FakeTransport,
+    Resolver,
+    response,
+)
+from tests.test_remote_policy import (
+    _no_real_network as _no_real_network,
+)
+
+import pyxsd
+import pyxsd.remote as remote_module
+from pyxsd.catalog import (
+    Catalog,
+    CatalogDefinitionError,
+    CatalogResourcePolicy,
+    CatalogSettings,
+    FetchMode,
+    FileCatalogSource,
+    PackageCatalogSource,
+    ResourceCache,
+    ResourceLimits,
+    ResourceUnavailable,
+    ResourceVerificationError,
+    VerifiedResourceStore,
+)
+from pyxsd.catalog import fetch as fetch_module
+from pyxsd.namespaces import NamespaceContext
+from pyxsd.remote import RemoteLimits, RemoteResourcePolicy, RemoteTransportError
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError, new_validation_report
+from pyxsd.validation import ValidationReport
+
+XSD = SIMPLE_DOC.encode()
+REF = "catalog:demo/resource/root@1"
+SECOND = "catalog:demo/resource/second@1"
+SCHEMA = "catalog:demo/schema/root@1"
+
+
+def entry(name, *, url=None, path=None, content=XSD, extra=""):
+    location = f"url = {url!r}" if url is not None else f"path = {path!r}"
+    return (
+        f'[resources.{name}]\nrevision = "1"\n{location}\n'
+        f'sha256 = "{sha256(content).hexdigest()}"\nmedia_type = "text/xml"\n{extra}\n'
+    )
+
+
+def load_catalog(tmp_path, *entries, settings=None):
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n' + "".join(entries),
+        encoding="utf-8",
+    )
+    return Catalog.load([FileCatalogSource(manifest)], settings=settings)
+
+
+class Transport(FakeTransport):
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.limits = []
+
+    def fetch(self, url, *, limits):
+        self.limits.append(limits)
+        return super().fetch(url, limits=limits)
+
+
+class CustomPolicy:
+    def __init__(self, result=XSD):
+        self.result = result
+        self.reads = []
+        self.parses = []
+
+    def read(self, source, *, base, purpose):
+        self.reads.append((source, base, purpose))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return ResourceData("custom:document", self.result)
+
+    def parse(self, data, context):
+        self.parses.append((data, context))
+        return RemoteResourcePolicy().parse(data, context)
+
+
+class BothOverrides(RemoteResourcePolicy):
+    def __init__(self, *, skip_inherited=False, **kwargs):
+        super().__init__(**kwargs)
+        self.skip_inherited = skip_inherited
+        self.authorizations = []
+        self.reads = []
+
+    def authorize(self, source, *, base, purpose):
+        self.authorizations.append((source, base, purpose))
+        if self.skip_inherited:
+            return source
+        return super().authorize(source, base=base, purpose=purpose)
+
+    def read(self, source, *, base, purpose):
+        self.reads.append((source, base, purpose))
+        return super().read(source, base=base, purpose=purpose)
+
+
+class ReadOverride(RemoteResourcePolicy):
+    def read(self, source, *, base, purpose):
+        return ResourceData("custom:read", XSD)
+
+
+class Inherited(RemoteResourcePolicy):
+    pass
+
+
+class AuthorizeOverride(RemoteResourcePolicy):
+    def authorize(self, source, *, base, purpose):
+        return super().authorize(source, base=base, purpose=purpose)
+
+
+class ReportPolicy(CustomPolicy):
+    def __init__(self):
+        super().__init__()
+        self.reports = []
+
+    def new_report(self):
+        report = ValidationReport(max_issues=0)
+        self.reports.append(report)
+        return report
+
+
+class RevocablePolicy(BothOverrides):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.allowed = True
+
+    def authorize(self, source, *, base, purpose):
+        if not self.allowed:
+            raise ResourcePolicyError("revoked by mutable policy")
+        return super().authorize(source, base=base, purpose=purpose)
+
+
+class Locations:
+    def __init__(self, uri=None, system=None):
+        self.uri = uri
+        self.system = system
+        self.calls = []
+
+    def resolve_uri(self, uri):
+        self.calls.append(("uri", uri))
+        return self.uri
+
+    def resolve_system(self, system):
+        self.calls.append(("system", system))
+        return self.system
+
+
+@pytest.fixture
+def store(tmp_path):
+    return VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+
+
+@pytest.fixture
+def catalog(tmp_path):
+    return load_catalog(
+        tmp_path,
+        entry("root", url=ROOT),
+        entry("second", url=TYPES),
+        '[schemas.root]\nrevision = "1"\nlanguage = "xsd"\nresource = "resource/root@1"\n',
+    )
+
+
+def cached(store, catalog, ref=REF, *, final=ROOT, redirects=(), content=XSD):
+    record = catalog.resolve(ref)
+    return store.put(
+        record,
+        ResourceData(final, content),
+        provenance=record.provenance,
+        redirect_chain=redirects,
+    )
+
+
+def test_cached_remote_is_reauthorized_and_offline_miss_never_fetches(catalog, store):
+    transport = Transport({})
+    dns = Resolver()
+    cached(store, catalog, final=OTHER)
+    permitted = RemoteResourcePolicy(
+        allowed_origins=["https://b.example"],
+        transport=transport,
+        resolver=dns,
+    )
+    allowed = CatalogResourcePolicy(catalog, permitted, store=store)
+    assert allowed.read(ROOT, base=None, purpose="schema") == ResourceData(OTHER, XSD)
+    denied = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=dns),
+        store=store,
+    )
+    with pytest.raises(ResourcePolicyError, match=r"redirect .* cross-origin"):
+        denied.read(ROOT, base=None, purpose="schema")
+    with pytest.raises(ResourceUnavailable) as caught:
+        allowed.read(TYPES, base=None, purpose="schema")
+    assert transport.requests == dns.calls == []
+    assert caught.value.remediation.summary == (
+        f"the catalog resource {TYPES} is not in the verified cache; "
+        "run Catalog.fetch to retrieve it deliberately"
+    )
+
+
+@pytest.mark.parametrize(
+    ("purpose", "message"), [("schema-hint", "allow_remote_hints"), ("instance", "remote instance")]
+)
+def test_cached_schema_cannot_bypass_purpose(catalog, store, purpose, message):
+    cached(store, catalog)
+    policy = CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=store)
+    with pytest.raises(ResourcePolicyError, match=message):
+        policy.read(REF, base=None, purpose=purpose)
+
+
+def test_file_record_cannot_pivot_from_remote_base(tmp_path, store):
+    catalog = load_catalog(tmp_path, entry("root", path="missing.xsd"))
+    remote = BothOverrides()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with pytest.raises(ResourcePolicyError) as caught:
+        policy.read(REF, base=ROOT, purpose="schema")
+    assert str(caught.value) == (
+        f"the remote document '{ROOT}' cannot pivot to the local resource "
+        "'https://a.example/missing.xsd'"
+    )
+    assert remote.authorizations == []
+
+
+def test_p9_file_record_authorizes_the_resolved_path_before_reading(tmp_path, store):
+    target = tmp_path / "target.xsd"
+    target.write_bytes(XSD)
+    (tmp_path / "link.xsd").symlink_to(target)
+    catalog = load_catalog(tmp_path, entry("root", path="link.xsd"))
+    remote = BothOverrides()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    assert policy.read(REF, base=None, purpose="schema") == ResourceData(str(target), XSD)
+    assert remote.authorizations == [(str(target), None, "schema")]
+    assert remote.reads == []
+
+
+@pytest.mark.parametrize("factory", [CustomPolicy, BothOverrides])
+def test_package_records_do_not_call_the_policy_for_a_path(tmp_path, store, monkeypatch, factory):
+    anchor = f"_pyxsd_catalog_policy_package_{factory.__name__.lower()}"
+    package = tmp_path / anchor
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "schema.xsd").write_bytes(XSD)
+    load_catalog(package, entry("root", path="schema.xsd"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    catalog = Catalog.load([PackageCatalogSource(anchor)])
+    record = catalog.resolve(REF)
+    remote = factory()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    assert policy.read(REF, base=ROOT, purpose="schema") == ResourceData(
+        f"package:{anchor}:schema.xsd", XSD
+    )
+    assert remote.reads == []
+    if isinstance(remote, BothOverrides):
+        assert remote.authorizations == []
+    with pytest.raises(ValueError, match="local_path requires a file-backed record"):
+        store.local_path(record, provenance=record.provenance)
+    assert store.read_local(record, provenance=record.provenance, content=XSD).read_bytes() == XSD
+
+
+@pytest.mark.parametrize("factory", [CustomPolicy, ReadOverride, AuthorizeOverride])
+def test_unsupported_remote_shape_is_rejected_at_boundary(catalog, store, factory):
+    cached(store, catalog)
+    record = catalog.resolve(REF)
+    store.cache._object_path(record.sha256).write_bytes(b"unverified")
+    policy = CatalogResourcePolicy(catalog, factory(), store=store, fetch_mode=FetchMode.ON_DEMAND)
+    with pytest.raises(TypeError, match=rf"authorize\(\).*{factory.__name__}"):
+        policy.read(REF, base=None, purpose="schema")
+    with pytest.raises(TypeError, match=factory.__name__):
+        policy.read(SECOND, base=None, purpose="schema")
+
+
+def test_catalog_miss_and_hit_honor_authorize_override_per_read(catalog, store):
+    transport = Transport({ROOT: response(ROOT, XSD)})
+    remote = BothOverrides(transport=transport, resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    assert policy.read(REF, base=None, purpose="schema") == ResourceData(ROOT, XSD)
+    # The miss authorizes the retrieval and the returned view rechecks its read.
+    assert remote.authorizations == [(ROOT, None, "schema")] * 2
+    assert policy.read(REF, base=None, purpose="schema") == ResourceData(ROOT, XSD)
+    # The cached hit authorizes at issuance and again before the byte read.
+    assert remote.authorizations == [(ROOT, None, "schema")] * 4
+    assert remote.reads == []
+    assert transport.requests == [ROOT]
+    view = store.cached(catalog.resolve(REF), authorize=lambda *_: None)
+    assert view.origins[0].chain == (ROOT, ROOT)
+    assert remote.read(ROOT, base=None, purpose="schema").content == XSD
+    assert remote.reads == [(ROOT, None, "schema")]
+
+
+def test_custom_file_reads_are_verified_and_keep_resolved_identity(tmp_path, store):
+    target = tmp_path / "target.xsd"
+    (tmp_path / "link.xsd").symlink_to(target)
+    catalog = load_catalog(tmp_path, entry("root", path="link.xsd"))
+    remote = CustomPolicy()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    assert policy.read("custom.xml", base=None, purpose="instance").source_id == "custom:document"
+    assert policy.read(REF, base=None, purpose="schema") == ResourceData(str(target), XSD)
+    assert remote.reads[-1] == (str(target), None, "schema")
+    remote.result = b"incorrect"
+    with pytest.raises(ResourceVerificationError, match="SHA-256"):
+        policy.read(REF, base=None, purpose="schema")
+    remote.result = None
+    with pytest.raises(TypeError, match="content must be bytes"):
+        policy.read(REF, base=None, purpose="schema")
+    error = ResourcePolicyError("custom refusal")
+    remote.result = error
+    with pytest.raises(ResourcePolicyError) as caught:
+        policy.read(REF, base=None, purpose="schema")
+    assert caught.value is error
+
+
+def test_relative_file_source_identity_is_shared_by_read_and_fetch(tmp_path, store):
+    target = tmp_path / "schema.xsd"
+    target.write_bytes(XSD)
+    catalog = load_catalog(tmp_path, entry("root", path="schema.xsd"))
+    record = catalog.resolve(REF)
+    direct = store.read_local(record, provenance=record.provenance)
+    provided = store.read_local(record, provenance=record.provenance, content=XSD)
+    remote = RemoteResourcePolicy(transport=Transport({}), resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    fetched = catalog.fetch([REF], store, policy)[0]
+    assert policy.read(REF, base=None, purpose="schema") == ResourceData(str(target), XSD)
+    for view in (direct, provided, fetched):
+        assert view.source == str(target)
+        assert view.base_directory == str(tmp_path)
+        assert view.package is None
+        assert view.digest == record.sha256
+        assert view.record_id == record.id
+
+
+@pytest.mark.parametrize("factory", [BothOverrides, CustomPolicy])
+def test_escaping_file_symlink_is_rejected_before_policy(tmp_path, store, factory):
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    (manifests / "link.xsd").symlink_to(tmp_path / "target.xsd")
+    catalog = load_catalog(manifests, entry("root", path="link.xsd"))
+    remote = factory()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with pytest.raises(CatalogDefinitionError, match="escapes the manifest base"):
+        policy.read(REF, base=None, purpose="schema")
+    assert remote.reads == []
+    if isinstance(remote, BothOverrides):
+        assert remote.authorizations == []
+
+
+def test_cached_compilations_claim_and_isolate_closures(tmp_path, store):
+    root = ROOT_DOC.replace('schemaLocation="types.xsd"', f'schemaLocation="{MID}"').encode()
+    middle = f'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="{TYPES}"/></xs:schema>'.encode()
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=ROOT, content=root),
+        entry("middle", url=MID, content=middle),
+        entry("second", url=TYPES, content=TYPES_DOC.encode()),
+    )
+    cached(store, catalog, content=root)
+    cached(store, catalog, "catalog:demo/resource/middle@1", final=MID, content=middle)
+    cached(store, catalog, SECOND, final=TYPES, content=TYPES_DOC.encode())
+    remote = RemoteResourcePolicy(limits=RemoteLimits(resources=3))
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    for _ in range(2):
+        schema = pyxsd.compile(REF, resource_policy=policy)
+        assert schema is not None
+    with policy._pyxsd_compilation_scope(root_read=True):
+        policy.read(REF, base=None, purpose="schema")
+        with pytest.raises(ResourcePolicyError, match="anonymous resource"):
+            policy.read(SECOND, base=None, purpose="schema")
+
+
+@pytest.mark.parametrize("skip_inherited", [False, True])
+def test_cached_chain_charges_only_final_even_if_already_admitted(catalog, store, skip_inherited):
+    cached(store, catalog, final=OTHER, redirects=(MID,))
+    cached(store, catalog, final=FINAL)
+    cached(store, catalog, SECOND, final=TYPES)
+    remote = BothOverrides(
+        limits=RemoteLimits(resources=1),
+        allowed_origins=["https://b.example"],
+        skip_inherited=skip_inherited,
+    )
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with policy._pyxsd_compilation_scope(root_read=True):
+        assert policy.read(REF, base=None, purpose="schema").source_id == OTHER
+        state = remote._closure_state.get()
+        assert state.resources == {OTHER}
+        assert state.depths == {OTHER: 0}
+        assert state.root_origin == ("https", "b.example", 443)
+        assert state.redirects == state.closure_bytes == 0
+        policy.read(REF, base=ROOT, purpose="schema")
+        assert state.resources == {OTHER}
+        store.cache._object_path(catalog.resolve(SECOND).sha256).write_bytes(b"unverified")
+        with pytest.raises(ResourcePolicyError, match="exceeds resources=1"):
+            policy.read(SECOND, base=FINAL, purpose="schema")
+
+
+def test_cached_root_origin_and_nonroot_depth_belong_to_final_urls(tmp_path, store):
+    catalog = load_catalog(tmp_path, entry("root", url=ROOT), entry("second", url=OTHER))
+    cached(store, catalog, final=OTHER, redirects=(MID,))
+    final = "https://b.example/final.xsd"
+    cached(store, catalog, SECOND, final=final)
+    remote = RemoteResourcePolicy(allowed_origins=["https://b.example"])
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with policy._pyxsd_compilation_scope(root_read=True):
+        assert policy.read(REF, base=None, purpose="schema").source_id == OTHER
+        state = remote._closure_state.get()
+        assert state.root_origin == ("https", "b.example", 443)
+        assert policy.read(SECOND, base=OTHER, purpose="schema").source_id == final
+        assert state.depths == {OTHER: 0, final: 1}
+
+
+def test_cached_redirect_chain_fetched_on_demand_uses_one_resource(catalog, store):
+    transport = Transport(
+        {
+            ROOT: response(ROOT, b"", status=302, headers={"Location": MID}),
+            MID: response(MID, b"", status=302, headers={"Location": FINAL}),
+            FINAL: response(FINAL, XSD),
+        }
+    )
+    resolver = Resolver()
+    remote = RemoteResourcePolicy(transport=transport, resolver=resolver)
+    on_demand = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    assert on_demand.read(REF, base=None, purpose="schema") == ResourceData(FINAL, XSD)
+    assert transport.requests == [ROOT, MID, FINAL]
+    view = store.cached(catalog.resolve(REF), authorize=lambda *_: None)
+    assert tuple(origin.chain for origin in view.origins) == ((ROOT, MID, FINAL),)
+    transport.requests.clear()
+    resolver.calls.clear()
+
+    limited = RemoteResourcePolicy(
+        transport=transport, resolver=resolver, limits=RemoteLimits(resources=1)
+    )
+    offline = CatalogResourcePolicy(catalog, limited, store=store)
+    with offline._pyxsd_compilation_scope(root_read=True):
+        closure = limited._closure_state.get()
+        assert not closure.resources
+        assert offline.read(REF, base=None, purpose="schema") == ResourceData(FINAL, XSD)
+        assert closure.resources == {FINAL}
+    assert transport.requests == resolver.calls == []
+
+
+def test_two_cached_redirect_chains_share_one_admission(tmp_path, store):
+    types = TYPES_DOC.encode()
+    catalog = load_catalog(
+        tmp_path, entry("root", url=ROOT), entry("second", url=TYPES, content=types)
+    )
+    cached(store, catalog, final=FINAL, redirects=(MID,))
+    alternate = "https://a.example/second-final.xsd"
+    view = cached(store, catalog, final=alternate, redirects=(FINAL,))
+    assert tuple(origin.chain for origin in view.origins) == (
+        (ROOT, MID, FINAL),
+        (ROOT, FINAL, alternate),
+    )
+    cached(store, catalog, SECOND, final=TYPES, content=types)
+    remote = RemoteResourcePolicy(
+        transport=Transport({}), resolver=Resolver(), limits=RemoteLimits(resources=1)
+    )
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with policy._pyxsd_compilation_scope(root_read=True):
+        closure = remote._closure_state.get()
+        assert not closure.resources
+        assert policy.read(REF, base=None, purpose="schema") == ResourceData(FINAL, XSD)
+        assert closure.resources == {FINAL}
+        with pytest.raises(
+            ResourcePolicyError, match="the remote schema closure exceeds resources=1"
+        ):
+            policy.read(SECOND, base=FINAL, purpose="schema")
+        assert closure.resources == {FINAL}
+
+
+def test_cross_origin_hop_in_second_cached_chain_is_refused_before_open(
+    catalog, store, monkeypatch
+):
+    cached(store, catalog, final=FINAL, redirects=(MID,))
+    view = cached(store, catalog, final=OTHER, redirects=(FINAL,))
+    assert tuple(origin.chain for origin in view.origins) == (
+        (ROOT, MID, FINAL),
+        (ROOT, FINAL, OTHER),
+    )
+    object_path = store.cache._object_path(view.source_digest)
+    original_open = Path.open
+
+    def guard_open(path, *args, **kwargs):
+        assert path != object_path, "opened cached resource before authorizing all chains"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard_open)
+    transport = Transport({})
+    resolver = Resolver()
+    remote = RemoteResourcePolicy(
+        transport=transport, resolver=resolver, limits=RemoteLimits(resources=1)
+    )
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with policy._pyxsd_compilation_scope(root_read=True):
+        with pytest.raises(ResourcePolicyError) as caught:
+            policy.read(REF, base=None, purpose="schema")
+        assert str(caught.value) == (
+            f"the redirect to '{OTHER}' is cross-origin; add its origin to allowed_origins"
+        )
+        assert not remote._closure_state.get().resources
+    assert transport.requests == resolver.calls == []
+
+
+def test_catalog_policy_settings_scope_parse_and_argument_validation(tmp_path, catalog, store):
+    remote = CustomPolicy()
+    configured = load_catalog(tmp_path, settings=CatalogSettings(fetch_mode=FetchMode.ON_DEMAND))
+    policy = CatalogResourcePolicy(configured, remote, store=store)
+    assert policy.fetch_mode is FetchMode.ON_DEMAND
+    assert not hasattr(policy, "__dict__")
+    data = ResourceData(ROOT, XSD)
+    context = NamespaceContext()
+    assert policy.parse(data, context).tag.endswith("}schema")
+    assert remote.parses == [(data, context)]
+    assert type(new_validation_report(policy)) is type(new_validation_report(None))
+    with pytest.raises(ValueError, match="unknown resource purpose"):
+        policy.read("catalog:bad", base=None, purpose="bad")
+    with pytest.raises(
+        CatalogDefinitionError,
+        match=f"policy reads require a resource record; {SCHEMA} is a schema",
+    ):
+        CatalogResourcePolicy(catalog, remote, store=store).read(
+            SCHEMA, base=None, purpose="schema"
+        )
+    for args, kwargs, message in (
+        ((None, remote), {"store": store}, "catalog"),
+        ((catalog, object()), {"store": store}, "policy"),
+        ((catalog, type("NoParse", (), {"read": remote.read})()), {"store": store}, "policy"),
+        ((catalog, remote), {"store": None}, "store"),
+        ((catalog, remote), {"store": store, "fetch_mode": "offline"}, "fetch_mode"),
+        ((catalog, remote), {"store": store, "location_resolver": None}, None),
+        ((catalog, remote), {"store": store, "location_resolver": object()}, "location_resolver"),
+        (
+            (catalog, remote),
+            {
+                "store": store,
+                "location_resolver": type("NoSystem", (), {"resolve_uri": lambda *_: None})(),
+            },
+            "location_resolver",
+        ),
+    ):
+        if message is None:
+            assert CatalogResourcePolicy(*args, **kwargs).location_resolver is None
+        else:
+            with pytest.raises(TypeError, match=message):
+                CatalogResourcePolicy(*args, **kwargs)
+
+
+def test_non_catalog_sources_delegate_or_fail_offline(catalog, store):
+    remote = CustomPolicy()
+    locations = Locations(uri=OTHER)
+    policy = CatalogResourcePolicy(catalog, remote, store=store, location_resolver=locations)
+    policy.read("local.xml", base=None, purpose="instance")
+    assert locations.calls == []
+    with pytest.raises(ResourceUnavailable) as caught:
+        policy.read(FINAL, base=None, purpose="schema")
+    assert caught.value.remediation.summary == (
+        f"{FINAL} is not a catalog resource; declare it in a manifest and run Catalog.fetch"
+    )
+    with pytest.raises(ResourceUnavailable, match=r"https://a\.example/undeclared\.xsd"):
+        policy.read("undeclared.xsd", base=ROOT, purpose="schema")
+    enabled = CatalogResourcePolicy(
+        catalog,
+        remote,
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+        location_resolver=locations,
+    )
+    enabled.read(FINAL, base=None, purpose="schema")
+    assert remote.reads == [("local.xml", None, "instance"), (OTHER, None, "schema")]
+
+
+def test_on_demand_relative_non_catalog_read_delegates_source_or_candidate(catalog, store):
+    remote = CustomPolicy()
+    locations = Locations()
+    policy = CatalogResourcePolicy(
+        catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND, location_resolver=locations
+    )
+    source = "undeclared.xsd"
+    logical = "https://a.example/undeclared.xsd"
+    assert policy.read(source, base=ROOT, purpose="text").source_id == "custom:document"
+    locations.uri = OTHER
+    assert policy.read(source, base=ROOT, purpose="text").source_id == "custom:document"
+    assert remote.reads == [(source, ROOT, "text"), (OTHER, ROOT, "text")]
+    assert locations.calls == [("uri", logical), ("system", logical), ("uri", logical)]
+
+
+@pytest.mark.parametrize(("candidate", "requested"), [(None, ROOT), (MID, MID)])
+def test_location_mapping_records_logical_url_and_fallback(catalog, store, candidate, requested):
+    locations = Locations(system=candidate)
+    transport = Transport({requested: response(requested, XSD)})
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    policy = CatalogResourcePolicy(
+        catalog,
+        remote,
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+        location_resolver=locations,
+    )
+    assert policy.read(REF, base=None, purpose="schema").source_id == requested
+    assert transport.requests == [requested]
+    assert locations.calls == [("uri", ROOT), ("system", ROOT)]
+    view = store.cached(catalog.resolve(REF), authorize=lambda *_: None)
+    assert view.origins[0].chain == ((ROOT, ROOT) if requested == ROOT else (ROOT, MID, MID))
+
+
+@pytest.mark.parametrize(("candidate", "error"), [(OTHER, ResourcePolicyError), (1, TypeError)])
+def test_denied_or_invalid_candidate_never_requests(catalog, store, candidate, error):
+    transport = Transport({})
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+        location_resolver=Locations(uri=candidate),
+    )
+    with pytest.raises(error):
+        policy.read(REF, base=None, purpose="schema")
+    assert transport.requests == []
+
+
+def test_duplicate_record_url_selects_the_first_id(tmp_path, store):
+    catalog = load_catalog(
+        tmp_path, entry("second", url=ROOT, content=b"other"), entry("root", url=ROOT)
+    )
+    cached(store, catalog)
+    policy = CatalogResourcePolicy(catalog, Inherited(), store=store)
+    assert policy.read(ROOT, base=None, purpose="schema").content == XSD
+
+
+def test_cached_redirect_is_refused_after_origin_is_revoked(catalog, store):
+    transport = Transport(
+        {
+            ROOT: response(ROOT, b"", status=302, headers={"Location": OTHER}),
+            OTHER: response(OTHER, XSD),
+        }
+    )
+    remote = RemoteResourcePolicy(
+        allowed_origins=["https://b.example"], transport=transport, resolver=Resolver()
+    )
+    catalog.fetch([REF], store, remote)
+    assert transport.requests == [ROOT, OTHER]
+    transport.requests.clear()
+    remote.allowed_origins = frozenset()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with pytest.raises(ResourcePolicyError, match=f"the redirect to '{OTHER}' is cross-origin"):
+        policy.read(REF, base=None, purpose="schema")
+    assert transport.requests == []
+
+
+def test_issued_cached_view_rechecks_a_mutable_policy_on_every_read(catalog, store):
+    cached(store, catalog)
+    remote = RevocablePolicy()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    view = fetch_module._resolve_record(
+        policy,
+        catalog.resolve(REF),
+        base=None,
+        purpose="schema",
+        refresh=False,
+        allow_network=False,
+    )
+    assert view.read_bytes() == XSD
+    remote.allowed = False
+    with pytest.raises(ResourcePolicyError) as caught:
+        view.read_bytes()
+    assert str(caught.value) == "revoked by mutable policy"
+    with pytest.raises(ResourcePolicyError) as caught, view.materialize():
+        pytest.fail("materialized revoked cached bytes")
+    assert str(caught.value) == "revoked by mutable policy"
+    assert remote.reads == []
+
+
+def test_fetched_miss_view_rechecks_a_mutable_policy_before_read(catalog, store):
+    transport = Transport({ROOT: response(ROOT, XSD)})
+    remote = RevocablePolicy(transport=transport, resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    view = fetch_module._resolve_record(
+        policy,
+        catalog.resolve(REF),
+        base=None,
+        purpose="schema",
+        refresh=False,
+        allow_network=True,
+    )
+    assert view.read_bytes() == XSD
+    assert transport.requests == [ROOT]
+    remote.allowed = False
+    with pytest.raises(ResourcePolicyError) as caught:
+        view.read_bytes()
+    assert str(caught.value) == "revoked by mutable policy"
+    assert transport.requests == [ROOT]
+
+
+def test_issued_cached_view_rechecks_the_recorded_depth_after_a_reset(catalog, store):
+    cached(store, catalog, SECOND, final=TYPES)
+    remote = RemoteResourcePolicy()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    assert remote.authorize(ROOT, base=None, purpose="schema") == ROOT
+    assert remote.authorize(MID, base=ROOT, purpose="schema") == MID
+    view = fetch_module._resolve_record(
+        policy,
+        catalog.resolve(SECOND),
+        base=MID,
+        purpose="schema",
+        refresh=False,
+        allow_network=False,
+    )
+    assert view.read_bytes() == XSD
+    # A standalone root read from another caller resets the fallback closure.
+    assert remote.authorize(ROOT, base=None, purpose="schema") == ROOT
+    remote.limits = RemoteLimits(depth=1)
+    with pytest.raises(ResourcePolicyError, match="exceeds depth=1"):
+        view.read_bytes()
+
+
+def test_issued_cached_view_rechecks_a_revoked_redirect_origin(catalog, store):
+    transport = Transport(
+        {
+            ROOT: response(ROOT, b"", status=302, headers={"Location": OTHER}),
+            OTHER: response(OTHER, XSD),
+        }
+    )
+    remote = RemoteResourcePolicy(
+        allowed_origins=["https://b.example"], transport=transport, resolver=Resolver()
+    )
+    catalog.fetch([REF], store, remote)
+    assert transport.requests == [ROOT, OTHER]
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    view = fetch_module._resolve_record(
+        policy,
+        catalog.resolve(REF),
+        base=None,
+        purpose="schema",
+        refresh=False,
+        allow_network=False,
+    )
+    assert view.read_bytes() == XSD
+    remote.allowed_origins = frozenset()
+    with pytest.raises(ResourcePolicyError, match=f"the redirect to '{OTHER}' is cross-origin"):
+        view.read_bytes()
+    assert transport.requests == [ROOT, OTHER]
+
+
+def test_cached_view_reads_do_not_double_debit_remote_budgets(catalog, store):
+    cached(store, catalog, final=OTHER, redirects=(MID,))
+    remote = RemoteResourcePolicy(
+        limits=RemoteLimits(resources=1, redirects=1),
+        allowed_origins=["https://b.example"],
+    )
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    with policy._pyxsd_compilation_scope(root_read=True):
+        view = fetch_module._resolve_record(
+            policy,
+            catalog.resolve(REF),
+            base=None,
+            purpose="schema",
+            refresh=False,
+            allow_network=False,
+        )
+        closure = remote._closure_state.get()
+        assert closure.resources == {OTHER}
+        assert view.read_bytes() == XSD
+        assert view.read_bytes() == XSD
+        assert closure.resources == {OTHER}
+        assert closure.redirects == 0
+        assert closure.depths == {OTHER: 0}
+
+
+def test_policy_wrapper_delegates_the_optional_report_factory(catalog, store):
+    remote = ReportPolicy()
+    policy = CatalogResourcePolicy(catalog, remote, store=store)
+    report = new_validation_report(policy)
+    assert report is remote.reports[-1]
+    report.add_error("first issue", code="test")
+    assert len(report) == 0
+
+
+def test_miss_reports_its_final_url_if_other_evidence_arrives_during_retrieval(catalog, store):
+    class PublishingTransport(Transport):
+        def fetch(self, url, *, limits):
+            if url == ROOT:
+                cached(store, catalog, final=MID)
+            return super().fetch(url, limits=limits)
+
+    transport = PublishingTransport(
+        {
+            ROOT: response(ROOT, b"", status=302, headers={"Location": FINAL}),
+            FINAL: response(FINAL, XSD),
+        }
+    )
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    assert policy.read(REF, base=None, purpose="schema").source_id == FINAL
+    assert policy.read(REF, base=None, purpose="schema").source_id == MID
+    assert transport.requests == [ROOT, FINAL]
+
+
+def test_catalog_retrieval_propagates_transport_failure_before_deadline(catalog, store):
+    failure = RemoteTransportError("connection dropped")
+    remote = RemoteResourcePolicy(transport=Transport({ROOT: failure}), resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    with pytest.raises(RemoteTransportError) as caught:
+        policy.read(REF, base=None, purpose="schema")
+    assert caught.value is failure
+
+
+def test_catalog_retrieval_rejects_non_https_final_identity(catalog, store):
+    class WrongFinal(RemoteResourcePolicy):
+        def _fetch(self, url, *, depth, closure):
+            _, content, later = super()._fetch(url, depth=depth, closure=closure)
+            return "https://name@a.example/schema.xsd", content, later
+
+    remote = WrongFinal(transport=Transport({ROOT: response(ROOT, XSD)}), resolver=Resolver())
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    with pytest.raises(ResourceVerificationError, match="valid absolute HTTPS URL"):
+        policy.read(REF, base=None, purpose="schema")
+    assert not store.cache._object_path(catalog.resolve(REF).sha256).exists()
+
+
+@pytest.mark.parametrize(
+    ("behavior", "field"),
+    [("large", "source_bytes"), ("slow", "fetch_timeout"), ("error", "fetch_timeout")],
+)
+def test_catalog_retrieval_enforces_byte_and_time_limits(
+    tmp_path, catalog, monkeypatch, behavior, field
+):
+    now = [10.0]
+    monkeypatch.setattr(fetch_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(remote_module, "monotonic", lambda: now[0])
+
+    class BoundedTransport(Transport):
+        def fetch(self, url, *, limits):
+            result = super().fetch(url, limits=limits)
+            if behavior != "large":
+                now[0] += 3
+            if behavior == "error":
+                raise OSError("slow connection")
+            return result
+
+    transport = BoundedTransport({ROOT: response(ROOT, XSD if behavior == "large" else b"short")})
+    store = VerifiedResourceStore(
+        ResourceCache(tmp_path / "cache"), ResourceLimits(source_bytes=8, fetch_timeout=2)
+    )
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    with pytest.raises(ResourceVerificationError) as caught:
+        policy.read(REF, base=None, purpose="schema")
+    summary = caught.value.remediation.summary
+    assert summary == (
+        "the resource exceeds ResourceLimits.source_bytes"
+        if field == "source_bytes"
+        else "the retrieval exceeded ResourceLimits.fetch_timeout; raise the limit or check the connection"
+    )
+    assert (transport.limits[0].response_bytes, transport.limits[0].request_seconds) == (8, 2)
+    if behavior == "error":
+        assert isinstance(caught.value.__cause__, OSError)
+
+
+def archive_bytes():
+    stream = BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("schema.xsd", XSD)
+    return stream.getvalue()

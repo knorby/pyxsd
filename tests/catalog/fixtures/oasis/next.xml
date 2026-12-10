@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog" xml:base="next/">
+  <uri name="https://example.invalid/next/exact.next" uri="mapped/exact.next"/><uri name="https://example.invalid/schema/deep/a.xsd" uri="shadowed.xsd"/>
+  <system systemId="https://example.invalid/next/system.next" uri="systems/system.next"/>
+  <group xml:base="../deep/"><uri name="https://example.invalid/next/group.next" uri="group.next"/></group>
+</catalog>

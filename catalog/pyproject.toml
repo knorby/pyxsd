@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pyxsd-catalog"
+version = "0.1.0"
+description = "Declarative catalog manifests for pyxsd."
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Kali Norby", email = "kali.norby@gmail.com" }]
+maintainers = [{ name = "Kali Norby", email = "kali.norby@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+
+[project.entry-points."pyxsd.catalog"]
+official = "pyxsd_catalog.manifests"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pyxsd_catalog"]

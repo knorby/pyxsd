@@ -1,0 +1,589 @@
+"""Deterministic catalog index over explicit and installed sources."""
+
+from __future__ import annotations
+
+import importlib.metadata
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field
+from operator import attrgetter
+from types import MappingProxyType
+from typing import TYPE_CHECKING, NamedTuple
+
+from pyxsd.catalog.errors import (
+    CatalogConflict,
+    CatalogDefinitionError,
+    CatalogIdentityError,
+)
+from pyxsd.catalog.ids import CatalogId, CatalogRef
+from pyxsd.catalog.manifest import (
+    Manifest,
+    ManifestReader,
+    _pointer,
+    _read_manifest_stream,
+    _supported_names,
+)
+from pyxsd.catalog.records import _REFERENCE_FIELDS, CatalogRecord, ManifestProvenance
+from pyxsd.catalog.settings import CatalogSettings, FetchMode
+from pyxsd.catalog.sources import (
+    CatalogSource,
+    EntryPointSourceLoader,
+    ManifestOffer,
+    ManifestStream,
+)
+from pyxsd.schemaless.toml_values import TomlLimits
+
+if TYPE_CHECKING:
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.resources import ResolvedResource, VerifiedResourceStore
+    from pyxsd.resource_policy import ResourcePolicy
+
+__all__ = ["Catalog"]
+
+
+class _Loaded(NamedTuple):
+    installed_id: str | None
+    source: CatalogSource
+    manifests: tuple[Manifest, ...]
+
+
+class _Definition(NamedTuple):
+    entry: int
+    record: CatalogRecord
+    provenance: ManifestProvenance
+
+
+class _Declaration(NamedTuple):
+    key: str
+    target: str
+    provenance: ManifestProvenance
+
+
+@dataclass(frozen=True, slots=True)
+class _LockEvidence:
+    """Manifests and alias declarers that contribute to this catalog."""
+
+    manifests: tuple[ManifestProvenance, ...]
+    aliases: Mapping[str, tuple[ManifestProvenance, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexResult:
+    records: Mapping[CatalogId, CatalogRecord]
+    aliases: Mapping[str, str]
+    overrides: Mapping[str, str]
+    sources: tuple[str, ...]
+    evidence: _LockEvidence
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class Catalog:
+    """An immutable, eagerly built index of catalog records and aliases.
+
+    Obtain a catalog through :meth:`Catalog.load` or :meth:`Catalog.discover`;
+    direct construction raises :exc:`TypeError`. Building it collects every
+    manifest's records, lets exact named overrides select their definitions,
+    merges manifest aliases with :attr:`CatalogSettings.aliases` taking
+    precedence, and finally checks every typed record reference and every
+    manifest alias target against the finished index. Canonical records are
+    indexed before named overrides and manifest aliases, so source enumeration
+    order never selects a winner.
+
+    ``records`` maps canonical IDs to records, ``aliases`` maps absolute
+    unversioned references to absolute versioned targets, and ``overrides``
+    maps each overridden canonical ID to the ``source_id`` of the winning
+    manifest. ``sources`` lists every source identity that supplied a
+    manifest once, explicit sources in the order given and installed sources
+    in sorted order. ``configured_aliases`` lists the sorted
+    :attr:`CatalogSettings.aliases` keys this catalog holds, and ``settings``
+    is the settings value the catalog was built with.
+    """
+
+    records: Mapping[CatalogId, CatalogRecord]
+    aliases: Mapping[str, str]
+    overrides: Mapping[str, str]
+    sources: tuple[str, ...]
+    configured_aliases: tuple[str, ...]
+    settings: CatalogSettings
+    _lock_evidence: _LockEvidence = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("obtain a Catalog through Catalog.load() or Catalog.discover()")
+
+    @classmethod
+    def load(
+        cls,
+        sources: Iterable[CatalogSource],
+        *,
+        settings: CatalogSettings | None = None,
+        supported_extensions: Collection[str] = (),
+        limits: TomlLimits | None = None,
+    ) -> Catalog:
+        """Build an index from explicit *sources* only.
+
+        Entry points are never enumerated; use :meth:`discover` for installed
+        sources. ``settings`` defaults to :class:`CatalogSettings`, and
+        ``supported_extensions`` and ``limits`` are passed to every manifest
+        read. All arguments are validated before any source is read, and every
+        source is read exactly once.
+
+        :raises TypeError: ``sources`` is one source or is not iterable, a
+            member is not a :class:`CatalogSource`, ``settings`` is not a
+            :class:`CatalogSettings` or ``None``, ``limits`` is not a
+            :class:`TomlLimits` or ``None``, or ``supported_extensions`` is a
+            text buffer or contains non-strings.
+        :raises CatalogConflict: Two sources define or override one ID without
+            a unique named override, or an installed source declares an
+            override.
+        :raises CatalogDefinitionError: A manifest violates the contract, a
+            typed record reference names no record or alias, or an alias
+            target names no finished record.
+        :raises CatalogCompatibilityError: A manifest requires an unsupported
+            extension or version.
+        :raises CatalogIdentityError: A reference or alias has invalid syntax.
+        :raises TomlParseError: A manifest is not valid native TOML.
+        :raises TomlLimitError: A manifest exceeds a parsing budget.
+        :raises OSError: A source's own I/O fails.
+        """
+        settings = _checked_settings(settings)
+        supported = _supported_names(supported_extensions)
+        limits = _checked_limits(limits)
+        members = _source_tuple(sources)
+        loaded = [_read(member, member.manifests(), supported, limits) for member in members]
+        return _build(loaded, settings)
+
+    @classmethod
+    def discover(
+        cls,
+        sources: Iterable[CatalogSource] = (),
+        *,
+        installed: bool = True,
+        entry_points: Callable[[], Iterable[importlib.metadata.EntryPoint]] | None = None,
+        settings: CatalogSettings | None = None,
+        supported_extensions: Collection[str] = (),
+        limits: TomlLimits | None = None,
+    ) -> Catalog:
+        """Build an index from explicit *sources* and installed sources.
+
+        All arguments are validated before any source is read or any entry
+        point is enumerated. Explicit sources are read and parsed first; only
+        then, when ``installed`` is true, sources from
+        :class:`EntryPointSourceLoader` are read and appended in sorted order.
+        ``entry_points`` injects the loader's zero-argument enumerator. With
+        ``installed=False`` no enumerator is called. ``settings``,
+        ``supported_extensions``, and ``limits`` follow :meth:`load`.
+
+        :raises TypeError: An argument has the same wrong type as in
+            :meth:`load`, ``installed`` is not an exact :class:`bool`, or
+            ``entry_points`` is not callable.
+        :raises CatalogDefinitionError: An entry-point contract is violated,
+            or a manifest violates the contract.
+        :raises CatalogConflict: Records, overrides, or aliases conflict, or
+            an installed entry point supplies the same manifest path twice.
+        """
+        settings = _checked_settings(settings)
+        supported = _supported_names(supported_extensions)
+        limits = _checked_limits(limits)
+        if type(installed) is not bool:
+            raise TypeError("installed must be a bool")
+        if entry_points is not None and not callable(entry_points):
+            raise TypeError("entry_points must be a zero-argument callable")
+        members = _source_tuple(sources)
+        loaded = [_read(member, member.manifests(), supported, limits) for member in members]
+        if installed:
+            for member in EntryPointSourceLoader(entry_points).sources():
+                loaded.append(
+                    _read(
+                        member,
+                        member.manifests(),
+                        supported,
+                        limits,
+                        installed_id=member._installed_id,
+                    )
+                )
+        return _build(loaded, settings)
+
+    def get(self, ref: str | CatalogRef | CatalogId) -> CatalogRecord:
+        """Return the record named by a versioned canonical reference.
+
+        ``ref`` may be a canonical string, a :class:`CatalogId`, or a
+        versioned :class:`CatalogRef`. Relative text raises
+        :exc:`CatalogIdentityError` because there is no implicit namespace,
+        and an unversioned :class:`CatalogRef` raises the error
+        :meth:`CatalogRef.to_id` raises.
+
+        :raises KeyError: The canonical ID names no record.
+        :raises TypeError: ``ref`` is not a string, ``CatalogRef``, or
+            ``CatalogId``.
+        """
+        identity = _identity(ref)
+        try:
+            return self.records[identity]
+        except KeyError:
+            raise KeyError(str(identity)) from None
+
+    def resolve(self, ref: str | CatalogRef | CatalogId) -> CatalogRecord:
+        """Return the record named by a reference, following an alias once.
+
+        The accepted forms are those of :meth:`get` plus an absolute
+        unversioned reference, as text, as a :class:`CatalogRef`, or as an
+        alias key declared by a manifest or by :attr:`CatalogSettings.aliases`.
+        A manifest alias always has a target record; a configured alias whose
+        target names no record raises :exc:`CatalogDefinitionError` here,
+        naming the alias, its target, and :attr:`CatalogSettings.aliases`.
+
+        :raises KeyError: The canonical ID or alias names no record.
+        :raises CatalogIdentityError: The reference is relative or malformed.
+        :raises CatalogDefinitionError: A configured alias target is absent.
+        :raises TypeError: ``ref`` is not a string, ``CatalogRef``, or
+            ``CatalogId``.
+        """
+        reference = _reference(ref)
+        if isinstance(reference, CatalogId):
+            return self.get(reference)
+        try:
+            target = self.aliases[reference]
+        except KeyError:
+            raise KeyError(reference) from None
+        try:
+            return self.records[CatalogId.parse(target)]
+        except KeyError:
+            raise CatalogDefinitionError(
+                f"alias {reference} target {target} from CatalogSettings.aliases names no record"
+            ) from None
+
+    def fetch(
+        self,
+        refs: Iterable[str | CatalogRef | CatalogId],
+        store: VerifiedResourceStore,
+        policy: CatalogResourcePolicy | ResourcePolicy,
+        refresh: bool = False,
+    ) -> tuple[ResolvedResource, ...]:
+        """Explicitly fetch catalog resources in reference order using *store*.
+
+        Cached remote resources are re-authorized. A miss or *refresh* may use
+        the supplied policy's transport. Verified resources fetched before a
+        failure stay in the store.
+
+        :raises TypeError: An argument or the authorization policy is invalid.
+        :raises ValueError: A catalog policy belongs to another catalog or store.
+        :raises KeyError: A reference does not exist.
+        :raises CatalogIdentityError: A reference is malformed.
+        :raises CatalogDefinitionError: A reference is not a resource.
+        :raises ResourceVerificationError: The resource violates a pin or limit.
+        """
+        from pyxsd.catalog.fetch import ResourceFetcher
+        from pyxsd.catalog.policy import CatalogResourcePolicy
+        from pyxsd.catalog.resources import VerifiedResourceStore
+
+        if type(store) is not VerifiedResourceStore:
+            raise TypeError("store must be a VerifiedResourceStore")
+        if isinstance(policy, CatalogResourcePolicy):
+            if policy.catalog is not self:
+                raise ValueError("policy belongs to another catalog")
+            if policy.store is not store:
+                raise ValueError("policy uses a different store")
+        else:
+            policy = CatalogResourcePolicy(
+                self, policy, store=store, fetch_mode=FetchMode.ON_DEMAND
+            )
+        return ResourceFetcher(policy).fetch(refs, refresh=refresh)
+
+
+def _new_catalog(
+    result: _IndexResult, configured: tuple[str, ...], settings: CatalogSettings
+) -> Catalog:
+    catalog = object.__new__(Catalog)
+    object.__setattr__(catalog, "records", result.records)
+    object.__setattr__(catalog, "aliases", result.aliases)
+    object.__setattr__(catalog, "overrides", result.overrides)
+    object.__setattr__(catalog, "sources", result.sources)
+    object.__setattr__(catalog, "configured_aliases", configured)
+    object.__setattr__(catalog, "settings", settings)
+    object.__setattr__(catalog, "_lock_evidence", result.evidence)
+    return catalog
+
+
+def _checked_settings(settings: CatalogSettings | None) -> CatalogSettings:
+    if settings is None:
+        return CatalogSettings()
+    if not isinstance(settings, CatalogSettings):
+        raise TypeError("settings must be a CatalogSettings or None")
+    return settings
+
+
+def _checked_limits(limits: TomlLimits | None) -> TomlLimits | None:
+    if limits is not None and not isinstance(limits, TomlLimits):
+        raise TypeError("limits must be a TomlLimits or None")
+    return limits
+
+
+def _source_tuple(sources: Iterable[CatalogSource]) -> tuple[CatalogSource, ...]:
+    if isinstance(sources, CatalogSource):
+        raise TypeError("sources must be an iterable of CatalogSource, not one source")
+    try:
+        members = tuple(sources)
+    except TypeError:
+        raise TypeError("sources must be an iterable of CatalogSource") from None
+    for index, member in enumerate(members):
+        if not isinstance(member, CatalogSource):
+            raise TypeError(f"sources[{index}] must be a CatalogSource")
+    return members
+
+
+def _read(
+    source: CatalogSource,
+    offers: Iterable[ManifestOffer | ManifestStream],
+    supported: set[str],
+    limits: TomlLimits | None,
+    *,
+    installed_id: str | None = None,
+) -> _Loaded:
+    manifests = tuple(_manifest(offer, supported, limits) for offer in offers)
+    return _Loaded(installed_id, source, manifests)
+
+
+def _manifest(
+    offer: ManifestOffer | ManifestStream, supported: set[str], limits: TomlLimits | None
+) -> Manifest:
+    if isinstance(offer, ManifestStream):
+        return _read_manifest_stream(
+            offer.opener,
+            source_id=offer.source_id,
+            base_directory=offer.base_directory,
+            supported_extensions=supported,
+            limits=limits,
+            package=offer.package,
+            distribution=offer.distribution,
+            distribution_version=offer.distribution_version,
+            entry_point=offer.entry_point,
+            manifest_path=offer.manifest_path,
+        )
+    return ManifestReader.read(
+        offer.data,
+        source_id=offer.source_id,
+        base_directory=offer.base_directory,
+        supported_extensions=supported,
+        limits=limits,
+        package=offer.package,
+        distribution=offer.distribution,
+        distribution_version=offer.distribution_version,
+        entry_point=offer.entry_point,
+        manifest_path=offer.manifest_path,
+    )
+
+
+def _build(loaded: list[_Loaded], settings: CatalogSettings) -> Catalog:
+    result = _index(tuple(loaded), settings)
+    return _new_catalog(result, tuple(settings.aliases), settings)
+
+
+def _identity_list(identities: Iterable[str]) -> str:
+    return ", ".join(sorted(set(identities)))
+
+
+def _source_label(entry: _Loaded, position: int) -> str:
+    identities = _identity_list(manifest.provenance.source_id for manifest in entry.manifests)
+    if identities:
+        return identities
+    if entry.installed_id is not None:
+        return entry.installed_id
+    return f"{type(entry.source).__qualname__} at position {position}"
+
+
+def _reject_installed_overrides(loaded: tuple[_Loaded, ...]) -> None:
+    violations: list[tuple[str, str]] = []
+    for position, entry in enumerate(loaded):
+        if entry.installed_id is None:
+            continue
+        label = _source_label(entry, position)
+        violations.extend((label, identity) for identity in entry.source.overrides)
+    if not violations:
+        return
+    violations.sort()
+    listed = "; ".join(f"{identity} from {label}" for label, identity in violations)
+    raise CatalogConflict(f"installed sources must not declare overrides: {listed}")
+
+
+def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResult:
+    _reject_installed_overrides(loaded)
+
+    definitions: dict[str, list[_Definition]] = {}
+    declarations: dict[str, list[_Declaration]] = {}
+    source_ids: list[str] = []
+    for entry_index, entry in enumerate(loaded):
+        for manifest in entry.manifests:
+            source_ids.append(manifest.provenance.source_id)
+            for record in manifest.records.values():
+                definitions.setdefault(str(record.id), []).append(
+                    _Definition(entry_index, record, manifest.provenance)
+                )
+            for key, alias_target in manifest.aliases.items():
+                declarations.setdefault(f"catalog:{manifest.namespace}/{key}", []).append(
+                    _Declaration(key, str(alias_target.to_id()), manifest.provenance)
+                )
+
+    declarers: dict[str, list[int]] = {}
+    for position, entry in enumerate(loaded):
+        for override in entry.source.overrides:
+            declarers.setdefault(override, []).append(position)
+
+    selected: dict[str, CatalogRecord] = {}
+    selected_provenance: dict[str, ManifestProvenance] = {}
+    overrides: dict[str, str] = {}
+    for identity in sorted(declarers):
+        owners = declarers[identity]
+        if len(owners) > 1:
+            labels = _identity_list(
+                _source_label(loaded[position], position) for position in owners
+            )
+            raise CatalogConflict(f"{identity} is declared as an override by {labels}")
+        owner = owners[0]
+        own = [
+            definition for definition in definitions.get(identity, ()) if definition.entry == owner
+        ]
+        label = _source_label(loaded[owner], owner)
+        if not own:
+            raise CatalogConflict(
+                f"{identity} is declared as an override by {label}, which does not define it"
+            )
+        if len(own) > 1:
+            raise CatalogConflict(
+                f"{identity} has competing definitions in "
+                f"{_identity_list(definition.provenance.source_id for definition in own)}"
+            )
+        selected[identity] = own[0].record
+        selected_provenance[identity] = own[0].provenance
+        overrides[identity] = own[0].provenance.source_id
+
+    for identity in sorted(definitions):
+        if identity in selected:
+            continue
+        entries = definitions[identity]
+        if len(entries) > 1:
+            raise CatalogConflict(
+                f"{identity} has competing definitions in "
+                f"{_identity_list(definition.provenance.source_id for definition in entries)}"
+            )
+        selected[identity] = entries[0].record
+        selected_provenance[identity] = entries[0].provenance
+
+    aliases: dict[str, str] = {}
+    alias_declarers: dict[str, tuple[ManifestProvenance, ...]] = {}
+    for key in sorted(declarations):
+        if key in settings.aliases:
+            continue
+        declared = sorted(
+            declarations[key], key=lambda declaration: _evidence_key(declaration.provenance)
+        )
+        targets = {declaration.target for declaration in declared}
+        if len(targets) > 1:
+            raise CatalogConflict(
+                f"alias {key} has competing targets in "
+                f"{_identity_list(declaration.provenance.source_id for declaration in declared)}: "
+                f"{', '.join(sorted(targets))}"
+            )
+        target = next(iter(targets))
+        aliases[key] = target
+        declarations[key] = declared
+        alias_declarers[key] = tuple(declaration.provenance for declaration in declared)
+    aliases.update(settings.aliases)
+
+    for key, declarer_evidence in alias_declarers.items():
+        target = aliases[key]
+        if target in selected:
+            continue
+        raise CatalogDefinitionError(
+            f"alias {key} target {target} is not defined by "
+            f"{_identity_list(item.source_id for item in declarer_evidence)}",
+            pointer=_pointer("/aliases", declarations[key][0].key),
+        )
+
+    _check_references(selected, selected_provenance, aliases)
+
+    contributing = set(selected_provenance.values())
+    for declarers_for_alias in alias_declarers.values():
+        contributing.update(declarers_for_alias)
+    evidence = _LockEvidence(
+        manifests=tuple(sorted(contributing, key=_evidence_key)),
+        aliases=MappingProxyType(alias_declarers),
+    )
+    records = {CatalogId.parse(identity): selected[identity] for identity in sorted(selected)}
+    return _IndexResult(
+        records=MappingProxyType(records),
+        aliases=MappingProxyType(aliases),
+        overrides=MappingProxyType(overrides),
+        sources=tuple(dict.fromkeys(source_ids)),
+        evidence=evidence,
+    )
+
+
+_evidence_key = attrgetter("source_id", "sha256")
+
+
+def _check_references(
+    selected: Mapping[str, CatalogRecord],
+    provenance: Mapping[str, ManifestProvenance],
+    aliases: Mapping[str, str],
+) -> None:
+    """Require every typed record reference of every selected record to resolve."""
+    for identity in sorted(selected):
+        record = selected[identity]
+        source_id = provenance[identity].source_id
+        for reference_field in _REFERENCE_FIELDS.get(record.id.kind, ()):
+            name = reference_field.name
+            value = getattr(record, name)
+            if reference_field.array:
+                for index, reference in enumerate(value):
+                    _check_reference(record, source_id, name, index, reference, selected, aliases)
+            elif value is not None:
+                _check_reference(record, source_id, name, None, value, selected, aliases)
+
+
+def _check_reference(
+    record: CatalogRecord,
+    source_id: str,
+    field_name: str,
+    index: int | None,
+    reference: CatalogRef,
+    selected: Mapping[str, CatalogRecord],
+    aliases: Mapping[str, str],
+) -> None:
+    if reference.revision is None:
+        target = f"catalog:{reference.namespace}/{reference.kind.value}/{reference.name}"
+        if target in aliases:
+            return
+    else:
+        target = str(reference.to_id())
+        if target in selected:
+            return
+    label = field_name if index is None else f"{field_name}[{index}]"
+    raise CatalogDefinitionError(
+        f"{record.id} from {source_id} field {label} refers to {str(reference)!r}, "
+        f"whose target {target} is not defined",
+        path=(field_name,) if index is None else (field_name, index),
+    )
+
+
+def _identity(ref: object) -> CatalogId:
+    if isinstance(ref, CatalogId):
+        return ref
+    if isinstance(ref, CatalogRef):
+        return ref.to_id()
+    if isinstance(ref, str):
+        return CatalogId.parse(ref)
+    raise TypeError("ref must be a str, CatalogRef, or CatalogId")
+
+
+def _reference(ref: object) -> CatalogId | str:
+    if isinstance(ref, CatalogId):
+        return ref
+    if isinstance(ref, CatalogRef):
+        if ref.revision is not None:
+            return ref.to_id()
+        if ref.relative:
+            raise CatalogIdentityError("an alias reference must be absolute")
+        return str(ref)
+    if isinstance(ref, str):
+        reference = CatalogRef.parse(ref)
+        return reference.to_id() if reference.revision is not None else str(reference)
+    raise TypeError("ref must be a str, CatalogRef, or CatalogId")
