@@ -164,6 +164,55 @@ def test_nested_and_repeated_trigger_splits():
     assert root_triggered.elements[0].section_id == "e:/root[1]#0"
 
 
+# -- same-local-name siblings in different namespaces -------------------------------
+
+
+def test_same_local_siblings_in_different_namespaces_have_unique_ids():
+    sections = build(
+        '<root xmlns:a="urn:1" xmlns:b="urn:2">'
+        '<a:x p="1"><a:t/></a:x><b:x p="2"><b:t/></b:x></root>',
+        trigger("urn:1", "t"),
+        trigger("urn:2", "t"),
+    )
+    element_ids = [section.section_id for section in sections.elements]
+    assert element_ids == [
+        "e:/root[1]#0",
+        "e:/root[1]/x[1]#0",
+        "e:/root[1]/x[1]/t[1]#0",
+        "e:/root[1]/x[2]#1",
+        "e:/root[1]/x[2]/t[1]#0",
+    ]
+    assert len(set(element_ids)) == len(element_ids)
+
+    attribute_ids = [section.section_id for section in sections.attributes]
+    assert attribute_ids == ["a:/root[1]/x[1][]", "a:/root[1]/x[2][]"]
+    assert len(set(attribute_ids)) == len(attribute_ids)
+
+    slot_ids = [slot.slot_id for slot in sections.slots]
+    assert len(slot_ids) == 6
+    assert len(set(slot_ids)) == len(slot_ids)
+
+    root, first_x, first_t, second_x, second_t = sections.elements
+    assert root.child_section_ids == (first_x.section_id, second_x.section_id)
+    assert first_x.child_section_ids == (first_t.section_id,)
+    assert second_x.child_section_ids == (second_t.section_id,)
+    assert first_t.section_id != second_t.section_id
+    for section in sections.elements:
+        assert all(slot.parent_section_id == section.section_id for slot in section.slots)
+    assert [slot.child_section_id for slot in first_x.slots if slot.kind == "element"] == [
+        first_t.section_id
+    ]
+    assert [slot.child_section_id for slot in second_x.slots if slot.kind == "element"] == [
+        second_t.section_id
+    ]
+    assert [slot.child_section_id for slot in first_x.slots if slot.kind == "attribute"] == [
+        sections.attributes[0].section_id
+    ]
+    assert [slot.child_section_id for slot in second_x.slots if slot.kind == "attribute"] == [
+        sections.attributes[1].section_id
+    ]
+
+
 # -- attribute sections -----------------------------------------------------------
 
 

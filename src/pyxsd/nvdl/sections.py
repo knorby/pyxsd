@@ -13,7 +13,7 @@ document-local node IDs, and document order.  Section IDs derive from
 document-order paths plus split ordinals -- never from object identity:
 an element section ID is ``e:<path>#<ordinal>`` where ``<path>`` is the
 slash-separated ``local[index]`` path of the section root (``index`` is
-the one-based position among same-expanded-name element siblings) and
+the one-based position among same-local-name element siblings) and
 ``<ordinal>`` is the root's zero-based position among section roots
 sharing the same parent section.  An attribute section ID is
 ``a:<owner-path>[<namespace-uri>]`` with an empty namespace rendered as
@@ -231,7 +231,7 @@ class SectionBuilder:
                 draft_by_element[node] = draft
                 elements_in_order.append(node)
                 draft.nodes.append(node)
-                key = (parent, name)
+                key = (parent, local_name(name))
                 index = sibling_counts.get(key, 0) + 1
                 sibling_counts[key] = index
                 path_by_element[node] = (
