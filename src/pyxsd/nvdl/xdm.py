@@ -9,8 +9,10 @@ builder's element/attribute/text/finalize operations and with namespace
 scopes supplied through the builder's namespace handling.
 
 The factory additionally records, for every node it creates, the tuple of
-original node IDs the node was copied from (empty for synthesized nodes)
-and the section the node belongs to.  Adjacent text appended through the
+original node IDs the node was copied from (empty for synthesized nodes),
+the section the node belongs to, and its originating
+``(section_id, action_id)`` pair.  The document node and namespace nodes
+the builder synthesizes carry no origin.  Adjacent text appended through the
 builder merges into one node, whose source tuple therefore grows by
 concatenation, matching clause 7.5's text-merging rule.  Namespace
 snapshots handed to :meth:`CandidateXdmFactory.open_element` may include
@@ -43,7 +45,15 @@ __all__ = ["CandidateXdmFactory"]
 class CandidateXdmFactory:
     """Build one temporary candidate document with source provenance."""
 
-    __slots__ = ("_builder", "_finalized", "_node_sections", "_root", "_source_map", "_stack")
+    __slots__ = (
+        "_builder",
+        "_finalized",
+        "_node_sections",
+        "_origin_map",
+        "_root",
+        "_source_map",
+        "_stack",
+    )
 
     def __init__(self) -> None:
         self._builder = ResultBuilder.temporary()
@@ -52,6 +62,7 @@ class CandidateXdmFactory:
         self._finalized = False
         self._source_map: dict[int, tuple[int, ...]] = {self._builder.root.node_id: ()}
         self._node_sections: dict[int, str] = {}
+        self._origin_map: dict[int, tuple[str, str]] = {}
 
     @property
     def root_element(self) -> XdmNode | None:
@@ -67,6 +78,15 @@ class CandidateXdmFactory:
     def node_sections(self) -> Mapping[int, str]:
         """A read-only snapshot of candidate node ID to its section ID."""
         return MappingProxyType(dict(self._node_sections))
+
+    @property
+    def origin_map(self) -> Mapping[int, tuple[str, str]]:
+        """A read-only snapshot of candidate node ID to originating section/action.
+
+        Only element, text, and attribute nodes carry origins; the
+        document node and builder-synthesized namespace nodes do not.
+        """
+        return MappingProxyType(dict(self._origin_map))
 
     def _ensure_active(self) -> None:
         if self._finalized:
@@ -85,10 +105,13 @@ class CandidateXdmFactory:
                 code="nvdl-candidate-construction",
             ) from None
 
-    def _record(self, node: XdmNode, source_ids: tuple[int, ...], section_id: str | None) -> None:
+    def _record(
+        self, node: XdmNode, source_ids: tuple[int, ...], origin: tuple[str, str] | None
+    ) -> None:
         self._source_map[node.node_id] = tuple(source_ids)
-        if section_id is not None:
-            self._node_sections[node.node_id] = section_id
+        if origin is not None:
+            self._node_sections[node.node_id] = origin[0]
+            self._origin_map[node.node_id] = origin
 
     def open_element(
         self,
@@ -97,7 +120,7 @@ class CandidateXdmFactory:
         namespaces: Mapping[str, str] = MappingProxyType({}),
         prefix: str = "",
         source_ids: tuple[int, ...] = (),
-        section_id: str | None = None,
+        origin: tuple[str, str] | None = None,
     ) -> XdmNode:
         """Open one element under the current parent and return it.
 
@@ -126,9 +149,9 @@ class CandidateXdmFactory:
         self._stack.append(node)
         if self._root is None:
             self._root = node
-        self._record(node, source_ids, section_id)
+        self._record(node, source_ids, origin)
         for namespace_node in node.namespace_nodes:
-            self._record(namespace_node, (), section_id)
+            self._record(namespace_node, (), None)
         return node
 
     def close_element(self) -> XdmNode:
@@ -151,7 +174,7 @@ class CandidateXdmFactory:
         *,
         prefix: str = "",
         source_ids: tuple[int, ...] = (),
-        section_id: str | None = None,
+        origin: tuple[str, str] | None = None,
     ) -> XdmNode:
         """Add one attribute to the innermost open element."""
         self._ensure_active()
@@ -162,7 +185,7 @@ class CandidateXdmFactory:
             )
         with self._construction():
             node = self._builder.attribute(name, value, prefix=prefix)
-        self._record(node, source_ids, section_id)
+        self._record(node, source_ids, origin)
         return node
 
     def add_text(
@@ -170,13 +193,14 @@ class CandidateXdmFactory:
         value: str,
         *,
         source_ids: tuple[int, ...] = (),
-        section_id: str | None = None,
+        origin: tuple[str, str] | None = None,
     ) -> XdmNode | None:
         """Append text to the innermost open element.
 
         Adjacent text merges into the previous text node (clause 7.5), in
-        which case that node's source tuple is extended.  Empty text
-        creates no node and returns ``None``.
+        which case that node's source tuple is extended and it keeps the
+        first text's origin.  Empty text creates no node and returns
+        ``None``.
         """
         self._ensure_active()
         if not self._stack:
@@ -191,7 +215,7 @@ class CandidateXdmFactory:
         if node.node_id in self._source_map:
             self._source_map[node.node_id] = self._source_map[node.node_id] + tuple(source_ids)
         else:
-            self._record(node, source_ids, section_id)
+            self._record(node, source_ids, origin)
         return node
 
     def finalize(self) -> XdmDocument:

@@ -37,7 +37,11 @@ Every candidate records an explicit candidate-node to original-node
 source map.  Copied nodes map to their original node IDs; synthesized
 placeholder and ``virtualElement`` nodes (and their synthesized
 attributes) map to the empty tuple while retaining section/action
-provenance.  Structural paths and digests are computed from names,
+provenance in the immutable ``origin_map`` from every candidate
+element/text/attribute node ID to its originating
+``(section_id, action_id)`` (document and namespace nodes excluded),
+so Task 7 can construct captured-view provenance without reconstructing
+branch semantics.  Structural paths and digests are computed from names,
 content, namespaces, and attached sections, so equal source paths with
 different recombination cannot collide, and Task 7 can translate
 candidate node IDs into native captured-view IDs by structural path.
@@ -97,7 +101,14 @@ class NvdlCandidate:
     ``document`` is the candidate's temporary XDM document and ``root``
     its root element.  ``source_map`` maps candidate node IDs to the
     original node IDs they were copied from; synthesized placeholder and
-    virtual-element nodes map to the empty tuple.  ``structural_paths``
+    virtual-element nodes map to the empty tuple.  ``origin_map`` maps
+    every candidate element, text, and attribute node ID to its
+    originating ``(section_id, action_id)`` — the target section's
+    validate action for target copies, each attached or placeholder
+    section's own branch action for its contributions, and the
+    attribute section's selected action for virtual elements and their
+    attributes — independently of source tuples; the document and
+    namespace nodes are excluded.  ``structural_paths``
     maps candidate node IDs to their structural path from the root
     (the root and document node have the empty path).  ``assignment_id``
     and ``interpretation_id`` name the generating branch assignment;
@@ -116,6 +127,7 @@ class NvdlCandidate:
     document: XdmDocument
     root: XdmNode
     source_map: Mapping[int, tuple[int, ...]]
+    origin_map: Mapping[int, tuple[str, str]]
     structural_paths: Mapping[int, tuple[StructuralStep, ...]]
     descendant_element_count: int
     structural_digest: str
@@ -123,11 +135,20 @@ class NvdlCandidate:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_map", MappingProxyType(dict(self.source_map)))
+        object.__setattr__(self, "origin_map", MappingProxyType(dict(self.origin_map)))
         object.__setattr__(self, "structural_paths", MappingProxyType(dict(self.structural_paths)))
 
     def source_for(self, node_id: int) -> tuple[int, ...]:
         """The original node IDs *node_id* was copied from, or ``()``."""
         return self.source_map.get(node_id, ())
+
+    def origin_for(self, node_id: int) -> tuple[str, str] | None:
+        """The originating ``(section_id, action_id)`` of *node_id*, if any.
+
+        Document and namespace nodes have no origin and return ``None``,
+        as do unknown node IDs.
+        """
+        return self.origin_map.get(node_id)
 
     def structural_path_for(self, node_id: int) -> tuple[StructuralStep, ...]:
         """The structural path of *node_id* from the candidate root."""
@@ -246,6 +267,7 @@ class CandidateBuilder:
                         document=document,
                         root=root,
                         source_map=factory.source_map,
+                        origin_map=factory.origin_map,
                         structural_paths=_structural_paths(document, root),
                         descendant_element_count=descendant_count,
                         structural_digest=digest,
@@ -448,15 +470,18 @@ class _Reconstructor:
 
     def emit_tree(self, section: ElementSection, factory: CandidateXdmFactory) -> XdmNode:
         """Emit one section's element tree (its validate/attach form)."""
-        return self._emit_element(section.root, section, factory)
+        return self._emit_element(
+            section.root, section, factory, self._assignment(section).action_id
+        )
 
     def emit_virtual(self, section: AttributeSection, factory: CandidateXdmFactory) -> XdmNode:
         """Emit the empty ``virtualElement`` candidate of an attribute section."""
+        origin = (section.section_id, self._assignment(section).action_id)
         root = factory.open_element(
             f"{{{INSTANCE_NS}}}virtualElement",
             namespaces=section.namespace_context.as_dict(),
             source_ids=(),
-            section_id=section.section_id,
+            origin=origin,
         )
         for attribute in section.attributes:
             factory.add_attribute(
@@ -464,7 +489,7 @@ class _Reconstructor:
                 attribute.string_value,
                 prefix=attribute.prefix,
                 source_ids=(attribute.node_id,),
-                section_id=section.section_id,
+                origin=origin,
             )
         factory.close_element()
         return root
@@ -476,7 +501,7 @@ class _Reconstructor:
         if kind == "validate":
             return
         if kind == "attach":
-            self._emit_element(section.root, section, factory)
+            self._emit_element(section.root, section, factory, assignment.action_id)
             return
         if kind == "attachPlaceholder":
             self._emit_placeholder(section, factory)
@@ -492,58 +517,65 @@ class _Reconstructor:
         )
 
     def _emit_placeholder(self, section: ElementSection, factory: CandidateXdmFactory) -> None:
+        origin = (section.section_id, self._assignment(section).action_id)
         factory.open_element(
             f"{{{INSTANCE_NS}}}placeholder",
             namespaces=section.namespace_context.as_dict(),
             source_ids=(),
-            section_id=section.section_id,
+            origin=origin,
         )
         factory.add_attribute(
             "ns",
             section.namespace_uri,
             source_ids=(),
-            section_id=section.section_id,
+            origin=origin,
         )
         factory.add_attribute(
             "localName",
             cast(str, section.root.local_name),
             source_ids=(),
-            section_id=section.section_id,
+            origin=origin,
         )
         factory.close_element()
 
     def _emit_element(
-        self, node: XdmNode, section: ElementSection, factory: CandidateXdmFactory
+        self,
+        node: XdmNode,
+        section: ElementSection,
+        factory: CandidateXdmFactory,
+        action_id: str,
     ) -> XdmNode:
+        origin = (section.section_id, action_id)
         opened = factory.open_element(
             cast(str, node.name),
             namespaces=node.in_scope_namespaces,
             prefix=node.prefix,
             source_ids=(node.node_id,),
-            section_id=section.section_id,
+            origin=origin,
         )
         for attribute in node.attributes:
             attr_section = self._indexes.attr_section_for(attribute.node_id)
-            if self._assignment(attr_section).kind == "attach":
+            attr_assignment = self._assignment(attr_section)
+            if attr_assignment.kind == "attach":
                 factory.add_attribute(
                     cast(str, attribute.name),
                     attribute.string_value,
                     prefix=attribute.prefix,
                     source_ids=(attribute.node_id,),
-                    section_id=attr_section.section_id,
+                    origin=(attr_section.section_id, attr_assignment.action_id),
                 )
         for child in node.children:
             if child.kind is NodeKind.ELEMENT:
                 child_section = self._indexes.section_by_root(child.node_id)
                 if child_section is None:
-                    self._emit_element(child, section, factory)
+                    self._emit_element(child, section, factory, action_id)
                 else:
                     self.emit_bubble(child_section, factory)
             elif child.kind is NodeKind.TEXT:
                 factory.add_text(
                     child.string_value,
                     source_ids=(child.node_id,),
-                    section_id=section.section_id,
+                    origin=origin,
                 )
             # Comments and processing instructions are excluded from the
             # NVDL candidate data model.

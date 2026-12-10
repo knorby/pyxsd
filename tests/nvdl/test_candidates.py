@@ -374,8 +374,18 @@ def test_candidate_values_are_frozen_and_maps_immutable():
         candidate.source_map[candidate.root.node_id] = ()  # type: ignore[index]
     with pytest.raises(TypeError):
         candidate.structural_paths[candidate.root.node_id] = ()  # type: ignore[index]
+    with pytest.raises(TypeError):
+        candidate.origin_map[candidate.root.node_id] = ("changed", "changed")  # type: ignore[index]
     assert candidate.source_for(-1) == ()
     assert candidate.structural_path_for(-1) == ()
+    assert candidate.origin_for(candidate.root.node_id) == (
+        candidate.section_id,
+        candidate.action_id,
+    )
+    assert candidate.origin_for(candidate.document.node_id) is None
+    assert candidate.origin_for(-1) is None
+    for namespace_node in candidate.root.namespace_nodes:
+        assert candidate.origin_for(namespace_node.node_id) is None
     assert CandidateKind.ELEMENT.value == "element"
     assert CandidateKind.ATTRIBUTE.value == "attribute"
 

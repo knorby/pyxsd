@@ -74,6 +74,42 @@ def child_shape(node: XdmNode) -> list[tuple[str, str | None]]:
     ]
 
 
+def branch_action(interpreted: InterpretationSet, section_id: str) -> str:
+    matches = [
+        a.action_id
+        for a in interpreted.interpretations[0].assignments
+        if a.section_id == section_id
+    ]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def attr_section_id(sections: SectionSet, owner_local: str, namespace_uri: str) -> str:
+    matches = [
+        s.section_id
+        for s in sections.attributes
+        if s.owner.local_name == owner_local and s.namespace_uri == namespace_uri
+    ]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def origin_by_path(candidate: NvdlCandidate) -> dict[tuple, tuple[str, str] | None]:
+    result: dict[tuple, tuple[str, str] | None] = {}
+
+    def visit(node: XdmNode) -> None:
+        result[candidate.structural_paths[node.node_id]] = candidate.origin_for(node.node_id)
+        for attribute in node.attributes:
+            result[candidate.structural_paths[attribute.node_id]] = candidate.origin_for(
+                attribute.node_id
+            )
+        for child in node.children:
+            visit(child)
+
+    visit(candidate.root)
+    return result
+
+
 def original_element(document: PipelineDocument, local: str) -> XdmNode:
     tree = document.tree
     assert tree is not None
@@ -163,13 +199,19 @@ def test_unwrap_bubbles_only_child_section_content():
         "<w:inner>innertext</w:inner>"
         '<e:embed xmlns:e="urn:embed">keep</e:embed></w:wrap></doc>'
     )
-    candidates, sections, _interpreted, _document = build_all(script, instance)
+    candidates, sections, interpreted, _document = build_all(script, instance)
 
     doc_candidates = candidates_for_local(candidates, sections, "doc")
     assert len(doc_candidates) == 1
     candidate = doc_candidates[0]
     assert descendant_names(candidate) == ["embed"]
     assert candidate.root.string_value == "keep"
+    embed_section = element_section(sections, "embed")
+    bubbled = candidate.root.children[0]
+    assert candidate.origin_for(bubbled.node_id) == (
+        embed_section.section_id,
+        branch_action(interpreted, embed_section.section_id),
+    )
 
 
 def test_nested_unwrap_bubbles_through_intermediate_sections():
@@ -208,7 +250,7 @@ def test_attach_placeholder_has_exact_metadata_and_empty_source():
         "<attachPlaceholder/></namespace></mode></rules>"
     )
     instance = '<doc xmlns="urn:doc"><e:embed xmlns:e="urn:embed" a="1">x</e:embed></doc>'
-    candidates, sections, _interpreted, document = build_all(script, instance)
+    candidates, sections, interpreted, document = build_all(script, instance)
 
     assert len(candidates) == 1
     candidate = candidates.candidates[0]
@@ -231,6 +273,12 @@ def test_attach_placeholder_has_exact_metadata_and_empty_source():
     # metadata, even though the placeholder's direct source tuple is empty.
     embed_section = element_section(sections, "embed")
     assert embed_section.root.node_id == original_element(document, "embed").node_id
+    expected_origin = (
+        embed_section.section_id,
+        branch_action(interpreted, embed_section.section_id),
+    )
+    assert candidate.origin_for(placeholder.node_id) == expected_origin
+    assert all(candidate.origin_for(a.node_id) == expected_origin for a in placeholder.attributes)
 
 
 def test_placeholder_for_no_namespace_section_uses_empty_ns():
@@ -263,7 +311,7 @@ def test_attached_attributes_fill_slots_and_other_attributes_form_virtual_candid
         "</rules>"
     )
     instance = '<doc xmlns="urn:doc" xmlns:q="urn:q" q:attr="1" plain="2">x</doc>'
-    candidates, sections, _interpreted, document = build_all(script, instance)
+    candidates, sections, interpreted, document = build_all(script, instance)
 
     doc_candidates = candidates_for_local(candidates, sections, "doc")
     assert len(doc_candidates) == 1
@@ -284,6 +332,11 @@ def test_attached_attributes_fill_slots_and_other_attributes_form_virtual_candid
     assert virtual.source_for(virtual.root.node_id) == ()
     assert virtual.source_for(virtual.root.attributes[0].node_id) == (plain.node_id,)
     assert virtual.descendant_element_count == 0
+    plain_section_id = attr_section_id(sections, "doc", "")
+    expected_origin = (plain_section_id, branch_action(interpreted, plain_section_id))
+    assert virtual.origin_for(virtual.root.node_id) == expected_origin
+    assert virtual.origin_for(virtual.root.attributes[0].node_id) == expected_origin
+    assert virtual.document.node_id not in virtual.origin_map
 
 
 def test_attribute_candidate_carries_namespaced_attributes_and_owner_context():
@@ -295,7 +348,7 @@ def test_attribute_candidate_carries_namespaced_attributes_and_owner_context():
         "</rules>"
     )
     instance = '<doc xmlns="urn:doc" xmlns:q="urn:q" q:attr="1" plain="2"/>'
-    candidates, sections, _interpreted, _document = build_all(script, instance)
+    candidates, sections, interpreted, _document = build_all(script, instance)
 
     attribute_candidates = [c for c in candidates if c.kind is CandidateKind.ATTRIBUTE]
     assert len(attribute_candidates) == 1
@@ -310,6 +363,10 @@ def test_attribute_candidate_carries_namespaced_attributes_and_owner_context():
     assert scope["q"] == "urn:q"
     assert scope[""] == "urn:doc"
     assert scope["xml"] == XML_NS
+    q_section_id = attr_section_id(sections, "doc", "urn:q")
+    expected_origin = (q_section_id, branch_action(interpreted, q_section_id))
+    assert candidate.origin_for(root.node_id) == expected_origin
+    assert candidate.origin_for(root.attributes[0].node_id) == expected_origin
     # The plain attributes attach to the element candidate instead.
     doc_candidates = candidates_for_local(candidates, sections, "doc")
     assert [a.name for a in doc_candidates[0].root.attributes] == ["plain"]
@@ -370,6 +427,150 @@ def test_qname_binding_value_change_changes_structural_digest():
     assert identities[0] != identities[1]
 
 
+# -- origin map --------------------------------------------------------------------------
+
+
+ORIGIN_SCRIPT = (
+    f'<rules xmlns="{NVDL_NS}" startMode="root">'
+    '<mode name="root"><namespace ns="urn:doc">'
+    '<validate schema="d.rng" useMode="inner"/></namespace></mode>'
+    '<mode name="inner">'
+    '<namespace ns="urn:embed"><attach/></namespace>'
+    '<namespace ns="urn:ph"><attachPlaceholder/></namespace>'
+    '<namespace ns="urn:q" match="attributes"><attach/></namespace>'
+    "</mode></rules>"
+)
+ORIGIN_INSTANCE = (
+    '<doc xmlns="urn:doc" xmlns:q="urn:q" q:attr="1" plain="x">before'
+    '<e:embed xmlns:e="urn:embed" epart="v">attached</e:embed>'
+    '<p:thing xmlns:p="urn:ph"/>middle'
+    '<p:thing xmlns:p="urn:ph"/>after'
+    '<e:embed xmlns:e="urn:embed">second</e:embed></doc>'
+)
+
+
+def test_origin_map_covers_every_contribution():
+    candidates, sections, interpreted, document = build_all(ORIGIN_SCRIPT, ORIGIN_INSTANCE)
+    assert len(interpreted) == 1
+    doc_candidates = candidates_for_local(candidates, sections, "doc")
+    assert len(doc_candidates) == 1
+    candidate = doc_candidates[0]
+
+    doc_section = element_section(sections, "doc")
+    doc_action = branch_action(interpreted, doc_section.section_id)
+    embed_sections = [s for s in sections.elements if s.root.local_name == "embed"]
+    thing_sections = [s for s in sections.elements if s.root.local_name == "thing"]
+    assert len(embed_sections) == 2
+    assert len(thing_sections) == 2
+    embed_action = branch_action(interpreted, embed_sections[0].section_id)
+    placeholder_action = branch_action(interpreted, thing_sections[0].section_id)
+    q_section_id = attr_section_id(sections, "doc", "urn:q")
+    plain_section_id = attr_section_id(sections, "doc", "")
+    q_action = branch_action(interpreted, q_section_id)
+    plain_action = branch_action(interpreted, plain_section_id)
+
+    # Every element/text/attribute candidate node has an origin; the
+    # builder-synthesized document and namespace nodes do not.
+    keyed_nodes: list[XdmNode] = []
+
+    def collect(node: XdmNode) -> None:
+        keyed_nodes.append(node)
+        keyed_nodes.extend(node.attributes)
+        for child in node.children:
+            collect(child)
+
+    collect(candidate.root)
+    assert set(candidate.origin_map) == {node.node_id for node in keyed_nodes}
+    assert candidate.document.node_id not in candidate.origin_map
+    for element in [candidate.root, *candidate.root.descendants]:
+        for namespace_node in element.namespace_nodes:
+            assert namespace_node.node_id not in candidate.origin_map
+
+    root = candidate.root
+    assert candidate.origin_for(root.node_id) == (doc_section.section_id, doc_action)
+    assert candidate.source_for(root.node_id) == (doc_section.root.node_id,)
+    copied_attrs = {a.name: a for a in root.attributes}
+    assert candidate.origin_for(copied_attrs["{urn:q}attr"].node_id) == (
+        q_section_id,
+        q_action,
+    )
+    assert candidate.origin_for(copied_attrs["plain"].node_id) == (
+        plain_section_id,
+        plain_action,
+    )
+    original_doc = original_element(document, "doc")
+    assert candidate.source_for(copied_attrs["{urn:q}attr"].node_id) == (
+        original_doc.attribute("{urn:q}attr").node_id,  # type: ignore[union-attr]
+    )
+
+    # Target-section text carries the validate action.
+    texts = [child for child in root.children if child.kind is NodeKind.TEXT]
+    assert [t.string_value for t in texts] == ["before", "middle", "after"]
+    original_texts = [child for child in original_doc.children if child.kind is NodeKind.TEXT]
+    for copied_text, source_text in zip(texts, original_texts, strict=True):
+        assert candidate.origin_for(copied_text.node_id) == (
+            doc_section.section_id,
+            doc_action,
+        )
+        assert candidate.source_for(copied_text.node_id) == (source_text.node_id,)
+
+    # Attached content carries each child section's own attach action.
+    embeds = [
+        node
+        for node in root.descendants
+        if node.kind is NodeKind.ELEMENT and node.local_name == "embed"
+    ]
+    assert len(embeds) == 2
+    for copied_embed, embed_section in zip(embeds, embed_sections, strict=True):
+        assert candidate.origin_for(copied_embed.node_id) == (
+            embed_section.section_id,
+            embed_action,
+        )
+        assert candidate.source_for(copied_embed.node_id) == (embed_section.root.node_id,)
+    first_embed_text = embeds[0].children[0]
+    assert candidate.origin_for(first_embed_text.node_id) == (
+        embed_sections[0].section_id,
+        embed_action,
+    )
+    first_embed_attr = embeds[0].attributes[0]
+    assert candidate.origin_for(first_embed_attr.node_id) == (
+        attr_section_id(sections, "embed", ""),
+        branch_action(interpreted, attr_section_id(sections, "embed", "")),
+    )
+
+    # Repeated same-name placeholders share metadata and action, but their
+    # origins distinguish the detached sections with no name/source lookup.
+    placeholders = [
+        node
+        for node in root.descendants
+        if node.kind is NodeKind.ELEMENT and node.local_name == "placeholder"
+    ]
+    assert len(placeholders) == 2
+    for copied_placeholder, thing_section in zip(placeholders, thing_sections, strict=True):
+        expected = (thing_section.section_id, placeholder_action)
+        assert candidate.origin_for(copied_placeholder.node_id) == expected
+        assert candidate.source_for(copied_placeholder.node_id) == ()
+        assert [(a.name, a.string_value) for a in copied_placeholder.attributes] == [
+            ("ns", "urn:ph"),
+            ("localName", "thing"),
+        ]
+        for metadata in copied_placeholder.attributes:
+            assert candidate.origin_for(metadata.node_id) == expected
+            assert candidate.source_for(metadata.node_id) == ()
+    assert candidate.origin_for(placeholders[0].node_id) != candidate.origin_for(
+        placeholders[1].node_id
+    )
+
+    # Unwrap bubbling keeps the contributing child's origin too.
+    with pytest.raises(TypeError):
+        candidate.origin_map[root.node_id] = ("changed", "changed")  # type: ignore[index]
+
+    rebuilt, _sections2, _interpreted2, _document2 = build_all(ORIGIN_SCRIPT, ORIGIN_INSTANCE)
+    rebuilt_candidate = candidates_for_local(rebuilt, sections, "doc")[0]
+    assert rebuilt_candidate.candidate_id == candidate.candidate_id
+    assert origin_by_path(rebuilt_candidate) == origin_by_path(candidate)
+
+
 # -- text, comments, and PIs ---------------------------------------------------------
 
 
@@ -407,7 +608,7 @@ def test_adjacent_text_merges_when_bubble_is_empty():
         "</rules>"
     )
     instance = '<doc xmlns="urn:doc">before<e:embed xmlns:e="urn:embed">mid</e:embed>after</doc>'
-    candidates, sections, _interpreted, document = build_all(script, instance)
+    candidates, sections, interpreted, document = build_all(script, instance)
     doc_candidates = candidates_for_local(candidates, sections, "doc")
     assert len(doc_candidates) == 1
     candidate = doc_candidates[0]
@@ -417,6 +618,11 @@ def test_adjacent_text_merges_when_bubble_is_empty():
         node for node in original_element(document, "doc").children if node.kind is NodeKind.TEXT
     ]
     assert candidate.source_for(merged.node_id) == tuple(node.node_id for node in texts)
+    doc_section = element_section(sections, "doc")
+    assert candidate.origin_for(merged.node_id) == (
+        doc_section.section_id,
+        branch_action(interpreted, doc_section.section_id),
+    )
 
 
 def test_comments_and_pis_are_excluded_and_not_counted():
@@ -625,15 +831,17 @@ def test_factory_strips_implicit_xml_and_preserves_bindings():
         "{urn:a}root",
         namespaces={"xml": "urn:wrong", "qty": "urn:qualified-types", "": "urn:a"},
         source_ids=(7,),
-        section_id="s1",
+        origin=("s1", "root/rule1/validate-1"),
     )
     assert root.in_scope_namespaces["xml"] == XML_NS
     assert root.in_scope_namespaces["qty"] == "urn:qualified-types"
     assert root.in_scope_namespaces[""] == "urn:a"
     assert factory.source_map[root.node_id] == (7,)
     assert factory.node_sections[root.node_id] == "s1"
+    assert factory.origin_map[root.node_id] == ("s1", "root/rule1/validate-1")
     for namespace_node in root.namespace_nodes:
         assert factory.source_map[namespace_node.node_id] == ()
+        assert namespace_node.node_id not in factory.origin_map
     assert factory.root_element is root
     factory.close_element()
     document = factory.finalize()
@@ -644,12 +852,13 @@ def test_factory_strips_implicit_xml_and_preserves_bindings():
 def test_factory_text_merging_extends_source_map():
     factory = CandidateXdmFactory()
     factory.open_element("{urn:a}root", namespaces={"": "urn:a"})
-    first = factory.add_text("a", source_ids=(1,))
+    first = factory.add_text("a", source_ids=(1,), origin=("s1", "root/rule1/validate-1"))
     assert first is not None
-    merged = factory.add_text("b", source_ids=(2,))
+    merged = factory.add_text("b", source_ids=(2,), origin=("s1", "root/rule1/validate-1"))
     assert merged is first
     assert first.string_value == "ab"
     assert factory.source_map[first.node_id] == (1, 2)
+    assert factory.origin_map[first.node_id] == ("s1", "root/rule1/validate-1")
     assert factory.add_text("") is None
     factory.close_element()
     factory.finalize()
