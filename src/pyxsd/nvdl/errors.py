@@ -6,18 +6,31 @@ raise :class:`NvdlLimitError`, a subclass that also names the stage, budget,
 configured limit, and observed count.  Policy denials raised by a caller
 resource policy or by the strict no-policy parser keep their existing
 ``ResourcePolicyError`` type and propagate unchanged.
+
+A referenced or inline schema that cannot be read, is malformed, or fails
+native semantic compilation raises the operational
+:class:`NvdlSchemaError` instead: it carries structured diagnostics plus
+the schema-reference chain that reached the failing resource, and it is
+never a candidate-invalid verdict.  Missing schema-language adapters and
+unsupported required options raise the D2
+:class:`~pyxsd.pipeline.errors.CapabilityUnavailable` with remediation.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from pyxsd.exceptions import PyXSDError
 from pyxsd.locations import IssueLocation
 
+if TYPE_CHECKING:
+    from pyxsd.nvdl.schemas import SchemaResourceIdentity
+
 __all__ = [
     "NvdlDiagnostic",
     "NvdlLimitError",
+    "NvdlSchemaError",
     "NvdlScriptError",
 ]
 
@@ -142,3 +155,62 @@ class NvdlLimitError(NvdlScriptError):
         # BaseException pickles with the message alone, which cannot rebuild
         # the typed attributes through this constructor.
         return type(self), (self._stage, self._budget, self._configured, self._observed)
+
+
+class NvdlSchemaError(PyXSDError):
+    """A candidate schema could not be loaded or compiled.
+
+    This failure is operational: the schema never produced a compiled
+    candidate entry, so no candidate verdict exists for it.  ``diagnostics``
+    holds the structured findings (the first diagnostic shortcuts ``code``
+    and ``location``), and ``chain`` holds the schema-resource identities
+    from the outermost reference to the failing resource.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "nvdl-schema-invalid",
+        location: IssueLocation | None = None,
+        diagnostics: tuple[NvdlDiagnostic, ...] | None = None,
+        chain: tuple[SchemaResourceIdentity, ...] = (),
+    ) -> None:
+        if not diagnostics:
+            diagnostics = (NvdlDiagnostic(code, message, location),)
+        self._diagnostics = diagnostics
+        self._chain = tuple(chain)
+        super().__init__(self._render(message))
+
+    @property
+    def diagnostics(self) -> tuple[NvdlDiagnostic, ...]:
+        """The structured findings carried by this failure."""
+        return self._diagnostics
+
+    @property
+    def chain(self) -> tuple[SchemaResourceIdentity, ...]:
+        """The reference chain from the outermost schema to the failure."""
+        return self._chain
+
+    @property
+    def location(self) -> IssueLocation | None:
+        """The first diagnostic's source occurrence, when known."""
+        return self._diagnostics[0].location
+
+    @property
+    def code(self) -> str:
+        """The first diagnostic's stable code."""
+        return self._diagnostics[0].code
+
+    def _render(self, message: str) -> str:
+        location = self._diagnostics[0].location
+        if location is None:
+            return message
+        span = location.span
+        if span is not None:
+            if location.source is None:
+                return f"{span.line}:{span.column}: {message}"
+            return f"{location.source}:{span.line}:{span.column}: {message}"
+        if location.source is None:
+            return message
+        return f"{location.source}: {message}"

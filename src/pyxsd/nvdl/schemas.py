@@ -1,0 +1,1226 @@
+"""NVDL candidate-schema loading, language detection, and closure.
+
+:class:`NvdlSchemaLoader` resolves :class:`~pyxsd.nvdl.model.SchemaReference`
+values into immutable :class:`SchemaInput` values, detects each schema
+language, negotiates the options offered to the selected candidate
+adapter, and caches immutable compiled entries under complete keys.
+
+Named references are read through the effective resource policy exactly as
+the resource-policy contract requires: ``read(source, base=..., purpose=
+"schema")`` followed by ``parse(data, context)`` for XML detection.
+Inline text and already-parsed inline elements receive no synthetic read.
+When a catalog or verified store is configured, one composed
+:class:`~pyxsd.catalog.CatalogResourcePolicy` is built in the constructor
+and serves the root and every transitive read, preserving chain-aware
+reauthorization of cached records.  Without a caller policy, only local
+references are read and parsing uses
+:meth:`~pyxsd.xml_policy.XmlParserPolicy.strict` with explicit XML limits;
+strict overrides are never combined with a caller policy.  Both paths
+reject DTD and external-entity declarations and perform no implicit
+network access.
+
+Before a compiled entry is cached or returned, native XSD and RELAX NG
+compilation must pass ``require_valid()``: readable but semantically
+invalid schemas raise :class:`~pyxsd.nvdl.NvdlSchemaError` with the
+reference chain and are never a candidate-invalid verdict.  Inline XSD
+compiles from its retained element, namespace bindings, and base URI;
+stream-based roots use a named in-memory stream whose name is the
+inherited base, so relative includes and QName-valued content keep their
+context without re-reading the root through the policy.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
+from xml.etree import ElementTree as ET
+
+from pyxsd.catalog.errors import CatalogDefinitionError
+from pyxsd.exceptions import PyXSDError, ValidationError
+from pyxsd.locations import IssueLocation
+from pyxsd.namespaces import (
+    XSD_NS,
+    NamespaceBindings,
+    NamespaceContext,
+    namespace_of,
+    parse_with_namespaces,
+)
+from pyxsd.nvdl.adapters import CandidateAdapterRegistry
+from pyxsd.nvdl.constants import (
+    PREDEFINED_SCHEMA_NS,
+    RELAXNG_COMPACT_LEGACY_MEDIA_TYPE,
+    RELAXNG_COMPACT_MEDIA_TYPE,
+    STRUCTURE_NS,
+    XML_MEDIA_TYPE,
+)
+from pyxsd.nvdl.errors import NvdlDiagnostic, NvdlLimitError, NvdlSchemaError, NvdlScriptError
+from pyxsd.nvdl.model import (
+    FullOption,
+    NvdlLimits,
+    SchemaReference,
+    SimpleOption,
+    _element_value,
+)
+from pyxsd.pipeline.errors import CapabilityUnavailable, Remediation
+from pyxsd.resource_policy import (
+    ResourceData,
+    ResourcePolicy,
+    ResourcePolicyError,
+    reject_parser_override,
+)
+from pyxsd.resource_refs import MEMORY_SOURCE, require_local_reference, resolve_reference
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
+
+if TYPE_CHECKING:
+    from pyxsd.catalog import Catalog, VerifiedResourceStore, XmlCatalogResolver
+
+__all__ = [
+    "CandidateContext",
+    "CompiledCandidateSchema",
+    "NvdlSchemaLoader",
+    "SchemaContext",
+    "SchemaInput",
+    "SchemaResourceIdentity",
+]
+
+_RELAXNG_NS = "http://relaxng.org/ns/structure/1.0"
+_SCHEMATRON_NS = "http://purl.oclc.org/dsdl/schematron"
+
+#: Languages recognized from a schema document's root namespace.
+_LANGUAGE_BY_NAMESPACE = {
+    XSD_NS: "xsd",
+    _RELAXNG_NS: "relaxng",
+    _SCHEMATRON_NS: "schematron",
+    STRUCTURE_NS: "nvdl",
+    PREDEFINED_SCHEMA_NS: "predefined",
+}
+
+_XML_MEDIA_TYPES = frozenset({XML_MEDIA_TYPE, "text/xml"})
+_RNC_MEDIA_TYPES = frozenset({RELAXNG_COMPACT_MEDIA_TYPE, RELAXNG_COMPACT_LEGACY_MEDIA_TYPE})
+
+# The no-policy strict budget, matching the values the script parser uses.
+_STRICT_XML_LIMITS = XmlLimits(max_bytes=16 * 1024 * 1024, max_depth=256)
+
+_MEDIA_TYPE_TOKEN = r"[0-9A-Za-z!#$%&'*+\-.^_`{|}~]+"
+_MEDIA_TYPE_RE = re.compile(rf"{_MEDIA_TYPE_TOKEN}/{_MEDIA_TYPE_TOKEN}")
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class _NamedBytesIO(io.BytesIO):
+    """An in-memory byte stream carrying its source identity as ``name``."""
+
+    def __init__(self, content: bytes, name: str) -> None:
+        super().__init__(content)
+        self.name = name
+
+
+def _root_uri(tag: str | None) -> str | None:
+    """The namespace URI of a Clark name, or ``None`` for a plain name."""
+    if tag is None:
+        return None
+    return namespace_of(tag)
+
+
+def _language_for_namespace(uri: str | None) -> str | None:
+    """The detected language for a root namespace URI, if registered."""
+    if uri is None:
+        return None
+    return _LANGUAGE_BY_NAMESPACE.get(uri)
+
+
+def _serialize_element(element: ET.Element, bindings: NamespaceBindings | None) -> bytes:
+    """Serialize an inline element with its inherited bindings declared."""
+    root = copy.deepcopy(element)
+    if bindings is not None:
+        for prefix, uri in bindings.as_dict().items():
+            attribute = "xmlns" if prefix == "" else f"xmlns:{prefix}"
+            root.attrib.setdefault(attribute, uri)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _compact_stream_bytes(content: bytes, bindings: NamespaceBindings | None) -> bytes:
+    """Prepend inherited namespace declarations a compact text does not own."""
+    if bindings is None:
+        return content
+    text = content.decode("utf-8")
+    lines: list[str] = []
+    for prefix, uri in bindings.as_dict().items():
+        if prefix == "xml":
+            continue
+        escaped = uri.replace("\\", "\\\\").replace('"', '\\"')
+        if prefix == "":
+            if re.search(r"(?<![\w-])default\s+namespace\b", text):
+                continue
+            lines.append(f'default namespace = "{escaped}"')
+        else:
+            if re.search(rf"(?<![\w-])namespace\s+{re.escape(prefix)}\s*=", text):
+                continue
+            lines.append(f'namespace {prefix} = "{escaped}"')
+    if not lines:
+        return content
+    return ("\n".join(lines) + "\n").encode("utf-8") + content
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaResourceIdentity:
+    """One resource in a loader closure.
+
+    ``location`` is the resolved alias the resource was read through (the
+    authored ``catalog:`` URI for catalog references), ``digest`` is the
+    SHA-256 of its bytes or, for inline element payloads, of its canonical
+    structural content, ``language`` is the detected language, and
+    ``parents`` is the flattened root-first chain of ancestor identities
+    for nested loads.  ``media_type`` records the authored or inferred
+    media type when one is known.
+
+    :raises TypeError: ``parents`` holds a non-identity value.
+    :raises ValueError: ``location`` or ``language`` is empty, or
+        ``digest`` is not 64 lowercase hexadecimal digits.
+    """
+
+    location: str
+    digest: str
+    language: str
+    parents: tuple[SchemaResourceIdentity, ...] = ()
+    media_type: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.location, str) or not self.location.strip():
+            raise ValueError("location must be a non-empty string")
+        if not isinstance(self.digest, str) or _DIGEST_RE.fullmatch(self.digest) is None:
+            raise ValueError("digest must contain exactly 64 lowercase hexadecimal digits")
+        if not isinstance(self.language, str) or not self.language:
+            raise ValueError("language must be a non-empty string")
+        parents = tuple(self.parents)
+        for parent in parents:
+            if not isinstance(parent, SchemaResourceIdentity):
+                raise TypeError("parents must contain SchemaResourceIdentity values")
+        object.__setattr__(self, "parents", parents)
+
+    @property
+    def chain(self) -> tuple[SchemaResourceIdentity, ...]:
+        """The ancestor chain followed by this identity, root first."""
+        return (*self.parents, self)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SchemaInput:
+    """One loaded schema ready for a candidate adapter.
+
+    ``identity`` is the closure identity computed by the loader.
+    ``content`` holds the bytes to stream to native engines: the exact
+    read bytes for referenced schemas, and for inline-text stream
+    languages the parsed root serialized with inherited bindings declared
+    (the identity digest still covers the authored text); ``element`` holds the retained or
+    policy-parsed root element for XML payloads and is the only payload
+    for inline-element XSD.  ``namespace_context`` is the immutable
+    binding snapshot in scope at the payload and ``parsed_context`` the
+    live parser context for parsed XML roots.  ``base_uri`` is the
+    effective base for this schema's relative resources: the document's
+    canonical source for referenced schemas, the inherited base for
+    inline payloads.  ``location`` is the script occurrence.  At least
+    one of ``content`` and ``element`` must be present.
+
+    :raises ValueError: Neither ``content`` nor ``element`` is present.
+    """
+
+    identity: SchemaResourceIdentity
+    language: str
+    content: bytes | None = None
+    element: ET.Element | None = None
+    media_type: str | None = None
+    namespace_context: NamespaceBindings | None = None
+    parsed_context: NamespaceContext | None = None
+    base_uri: str | None = None
+    location: IssueLocation | None = None
+    diagnostics: tuple[NvdlDiagnostic, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.content is None and self.element is None:
+            raise ValueError("a schema input needs content bytes or an element")
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+
+    def open_stream(self) -> io.BytesIO:
+        """Return a named in-memory stream over this schema's bytes.
+
+        The stream name is the identity location, which for inline
+        payloads is the inherited base URI, so relative resources resolve
+        as authored.  Inline elements serialize with their inherited
+        namespace bindings declared; compact text gains declarations for
+        inherited prefixes it does not already declare.
+        """
+        if self.content is not None:
+            if self.language == "relaxng-compact":
+                data = _compact_stream_bytes(self.content, self.namespace_context)
+            else:
+                data = self.content
+        else:
+            data = _serialize_element(cast(ET.Element, self.element), self.namespace_context)
+        return _NamedBytesIO(data, self.identity.location)
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaContext:
+    """The loading context offered to a candidate adapter's ``compile``.
+
+    ``resource_policy`` is the effective policy (the caller's policy, the
+    composed catalog policy, or ``None``); ``xml_policy`` and
+    ``xml_limits`` carry the strict no-policy posture and must never be
+    combined with a policy.  ``options`` are the normalized options the
+    action offered, ``depth`` is this load's 1-based nesting depth, and
+    ``parents`` is the flattened ancestor identity chain.  :meth:`load_nested`
+    delegates to the bound loader so nested NVDL schemas share this
+    loader's closure, cache, and budgets.
+
+    :raises ValueError: A resource policy is combined with XML overrides.
+    :raises ValueError: From :meth:`load_nested` when no loader is bound.
+    """
+
+    loader: NvdlSchemaLoader | None = field(default=None, repr=False)
+    resource_policy: ResourcePolicy | None = None
+    xml_policy: XmlParserPolicy | None = None
+    xml_limits: XmlLimits | None = None
+    catalog: Catalog | None = None
+    resource_store: VerifiedResourceStore | None = None
+    uri_resolver: XmlCatalogResolver | None = None
+    registry: CandidateAdapterRegistry | None = None
+    limits: NvdlLimits = field(default_factory=NvdlLimits)
+    options: tuple[SimpleOption, ...] = ()
+    attribute_mode: bool = False
+    depth: int = 0
+    parents: tuple[SchemaResourceIdentity, ...] = ()
+
+    def __post_init__(self) -> None:
+        reject_parser_override(self.resource_policy, self.xml_policy, self.xml_limits)
+        object.__setattr__(self, "options", tuple(self.options))
+        object.__setattr__(self, "parents", tuple(self.parents))
+
+    def load_nested(
+        self,
+        reference: SchemaReference,
+        *,
+        attribute_mode: bool = False,
+        options: Iterable[SimpleOption | FullOption] = (),
+    ) -> CompiledCandidateSchema:
+        """Load a nested schema through the bound loader and shared closure."""
+        if self.loader is None:
+            raise ValueError("this schema context is not bound to a loader")
+        return self.loader.load(reference, attribute_mode=attribute_mode, options=options)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateContext:
+    """The validation context offered to a candidate adapter's ``validate``.
+
+    ``compiled`` is the selected compiled entry; the resource-policy
+    posture fields mirror the posture the entry was compiled under and
+    must never combine a policy with XML overrides.  ``attribute_mode``
+    records whether the candidate is an attribute-section candidate.
+
+    :raises ValueError: A resource policy is combined with XML overrides.
+    """
+
+    compiled: CompiledCandidateSchema
+    attribute_mode: bool = False
+    resource_policy: ResourcePolicy | None = None
+    xml_policy: XmlParserPolicy | None = None
+    xml_limits: XmlLimits | None = None
+    limits: NvdlLimits = field(default_factory=NvdlLimits)
+    loader: NvdlSchemaLoader | None = field(default=None, repr=False)
+    depth: int = 0
+    parents: tuple[SchemaResourceIdentity, ...] = ()
+
+    def __post_init__(self) -> None:
+        reject_parser_override(self.resource_policy, self.xml_policy, self.xml_limits)
+        object.__setattr__(self, "parents", tuple(self.parents))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class CompiledCandidateSchema:
+    """One immutable compiled candidate schema.
+
+    ``identity`` is the closure identity of the source resource,
+    ``schema`` the (possibly attribute-rewritten) input that was compiled,
+    ``effective_options`` the read-only option values the adapter actually
+    applied, ``diagnostics`` the detection and negotiation warnings in
+    deterministic order, and ``native`` the adapter's compiled native
+    object when it supplied one, otherwise the loader's native gate
+    result.  The policy posture
+    fields record how transitive resources must be read at candidate
+    validation time, and ``cache_key`` is the complete loader cache key.
+
+    :raises ValueError: ``adapter_id`` or ``language`` is empty, or a
+        resource policy is combined with XML overrides.
+    """
+
+    identity: SchemaResourceIdentity
+    adapter_id: str
+    language: str
+    schema: SchemaInput
+    effective_options: Mapping[str, str | None] = field(default_factory=dict)
+    native: object | None = None
+    diagnostics: tuple[NvdlDiagnostic, ...] = ()
+    attribute_mode: bool = False
+    resource_policy: ResourcePolicy | None = None
+    xml_policy: XmlParserPolicy | None = None
+    xml_limits: XmlLimits | None = None
+    cache_key: tuple[object, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.adapter_id, str) or not self.adapter_id:
+            raise ValueError("adapter_id must be a non-empty string")
+        if not isinstance(self.language, str) or not self.language:
+            raise ValueError("language must be a non-empty string")
+        reject_parser_override(self.resource_policy, self.xml_policy, self.xml_limits)
+        object.__setattr__(
+            self, "effective_options", MappingProxyType(dict(self.effective_options))
+        )
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        object.__setattr__(self, "cache_key", tuple(self.cache_key))
+
+    @property
+    def key(self) -> str:
+        """The deterministic cache-key digest for this compiled entry."""
+        material = (
+            self.identity.location,
+            self.identity.digest,
+            self.language,
+            self.attribute_mode,
+            self.cache_key,
+        )
+        return hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
+
+
+OptionInput = SimpleOption | FullOption
+
+
+def _normalize_options(
+    options: Iterable[OptionInput],
+) -> tuple[SimpleOption, ...]:
+    """Normalize full/simple option values, defaulting ``mustSupport``."""
+    normalized: list[SimpleOption] = []
+    for option in options:
+        if isinstance(option, SimpleOption):
+            normalized.append(option)
+        elif isinstance(option, FullOption):
+            normalized.append(
+                SimpleOption(
+                    name=option.name,
+                    arg=option.arg,
+                    must_support=bool(option.must_support),
+                    location=option.location,
+                )
+            )
+        else:
+            raise TypeError("options must contain SimpleOption or FullOption values")
+    return tuple(normalized)
+
+
+def _options_key(options: tuple[SimpleOption, ...]) -> tuple[tuple[str, bool, str, bool], ...]:
+    """The canonical requested-options component of a cache key."""
+    return tuple(
+        sorted(
+            (option.name, option.arg is not None, option.arg or "", option.must_support)
+            for option in options
+        )
+    )
+
+
+def _normalized_media(value: str | None, location: IssueLocation | None) -> str | None:
+    """Strip and lowercase a media type, rejecting malformed values."""
+    if value is None:
+        return None
+    stripped = value.strip().lower()
+    if _MEDIA_TYPE_RE.fullmatch(stripped) is None:
+        raise NvdlScriptError(
+            f"malformed media type {value!r}",
+            code="nvdl-invalid-media-type",
+            location=location,
+        )
+    return stripped
+
+
+def _legacy_rnc_warning(location: IssueLocation | None) -> NvdlDiagnostic:
+    return NvdlDiagnostic(
+        "nvdl-legacy-rnc-media-type",
+        "media type application/x-rnc is the legacy RELAX NG compact spelling",
+        location,
+        severity="warning",
+    )
+
+
+class NvdlSchemaLoader:
+    """Resolve, detect, compile, and cache candidate schemas.
+
+    The constructor accepts the D3/D2 inputs: an optional underlying
+    :class:`~pyxsd.resource_policy.ResourcePolicy`, an optional
+    :class:`~pyxsd.catalog.Catalog` with a
+    :class:`~pyxsd.catalog.VerifiedResourceStore`, an optional
+    :class:`~pyxsd.catalog.XmlCatalogResolver` for OASIS location
+    resolution, the candidate adapter registry, and NVDL limits.
+    Catalog or store compilation requires an explicit non-``None``
+    underlying policy: the missing-policy case raises
+    :class:`~pyxsd.catalog.CatalogDefinitionError` before any read,
+    because the composed catalog policy needs callable ``read``/``parse``
+    behavior.  A pre-composed ``CatalogResourcePolicy`` for the same
+    catalog and store is reused instead of being wrapped twice.
+
+    One loader owns one closure and one compiled cache.  Loads are
+    sequential: nested loads made by an adapter during ``compile`` share
+    the active stack, charge the depth and resource budgets, and record
+    parent identities in the closure.
+
+    :raises TypeError: An argument has the wrong type; a resolver lacks
+        callable ``resolve_uri``/``resolve_system`` methods.
+    :raises CatalogDefinitionError: A catalog or store is supplied
+        without the explicit underlying policy, store, or catalog needed
+        to compose the effective policy.
+    """
+
+    def __init__(
+        self,
+        *,
+        resource_policy: ResourcePolicy | None = None,
+        catalog: Catalog | None = None,
+        resource_store: VerifiedResourceStore | None = None,
+        uri_resolver: XmlCatalogResolver | None = None,
+        registry: CandidateAdapterRegistry | None = None,
+        limits: NvdlLimits | None = None,
+    ) -> None:
+        from pyxsd.catalog.policy import CatalogResourcePolicy
+        from pyxsd.catalog.registry import Catalog as _Catalog
+
+        if registry is None:
+            registry = CandidateAdapterRegistry()
+        elif not isinstance(registry, CandidateAdapterRegistry):
+            raise TypeError("registry must be a CandidateAdapterRegistry or None")
+        if limits is None:
+            limits = NvdlLimits()
+        elif not isinstance(limits, NvdlLimits):
+            raise TypeError("limits must be an NvdlLimits value or None")
+        if uri_resolver is not None and (
+            not callable(getattr(uri_resolver, "resolve_uri", None))
+            or not callable(getattr(uri_resolver, "resolve_system", None))
+        ):
+            raise TypeError("uri_resolver must provide callable resolve_uri() and resolve_system()")
+        effective = resource_policy
+        if catalog is not None:
+            if type(catalog) is not _Catalog:
+                raise TypeError("catalog must be a Catalog")
+            if resource_policy is None:
+                raise CatalogDefinitionError(
+                    "catalog compilation requires an explicit resource_policy",
+                    path=("resource_policy",),
+                )
+            if resource_store is None:
+                raise CatalogDefinitionError(
+                    "catalog compilation requires a VerifiedResourceStore",
+                    path=("resource_store",),
+                )
+            if isinstance(resource_policy, CatalogResourcePolicy):
+                if resource_policy.catalog is not catalog or (
+                    resource_policy.store is not resource_store
+                ):
+                    raise CatalogDefinitionError(
+                        "resource_policy belongs to another catalog or store"
+                    )
+                effective = resource_policy
+            else:
+                effective = CatalogResourcePolicy(
+                    catalog,
+                    resource_policy,
+                    store=resource_store,
+                    location_resolver=uri_resolver,
+                )
+        elif resource_store is not None:
+            if resource_policy is None:
+                raise CatalogDefinitionError(
+                    "store compilation requires an explicit resource_policy",
+                    path=("resource_policy",),
+                )
+            if isinstance(resource_policy, CatalogResourcePolicy) and (
+                resource_policy.store is resource_store
+            ):
+                effective = resource_policy
+                catalog = resource_policy.catalog
+            else:
+                raise CatalogDefinitionError(
+                    "a VerifiedResourceStore requires a Catalog to compose a policy",
+                    path=("resource_store",),
+                )
+        if isinstance(effective, CatalogResourcePolicy):
+            catalog = effective.catalog
+        self._registry = registry
+        self._limits = limits
+        self._effective_policy = effective
+        self._catalog = catalog
+        self._resource_store = resource_store
+        self._uri_resolver = uri_resolver
+        self._pre_resolve_oasis = uri_resolver is not None and not (
+            isinstance(effective, CatalogResourcePolicy) and effective.location_resolver is not None
+        )
+        self._cache: dict[tuple[object, ...], CompiledCandidateSchema] = {}
+        self._closure: dict[SchemaResourceIdentity, None] = {}
+        self._active: list[SchemaResourceIdentity] = []
+
+    @property
+    def resource_policy(self) -> ResourcePolicy | None:
+        """The effective policy serving every read of this loader."""
+        return self._effective_policy
+
+    @property
+    def catalog(self) -> Catalog | None:
+        """The configured catalog, adopted from a composed policy if given."""
+        return self._catalog
+
+    @property
+    def resource_store(self) -> VerifiedResourceStore | None:
+        """The configured verified resource store, if any."""
+        return self._resource_store
+
+    @property
+    def uri_resolver(self) -> XmlCatalogResolver | None:
+        """The configured OASIS location resolver, if any."""
+        return self._uri_resolver
+
+    @property
+    def registry(self) -> CandidateAdapterRegistry:
+        """The candidate adapter registry consulted by this loader."""
+        return self._registry
+
+    @property
+    def limits(self) -> NvdlLimits:
+        """The NVDL limits charged by this loader."""
+        return self._limits
+
+    @property
+    def closure(self) -> tuple[SchemaResourceIdentity, ...]:
+        """Successfully loaded identities in completion order.
+
+        A nested child completes before its parent, so children precede
+        the parents that loaded them; each identity's ``parents`` chain
+        still records the full ancestry.
+        """
+        return tuple(self._closure)
+
+    @property
+    def cache_size(self) -> int:
+        """The number of compiled entries in this loader's cache."""
+        return len(self._cache)
+
+    def load(
+        self,
+        reference: SchemaReference,
+        *,
+        attribute_mode: bool = False,
+        options: Iterable[OptionInput] = (),
+    ) -> CompiledCandidateSchema:
+        """Load and compile the schema named by *reference*.
+
+        ``options`` are the action's offered options (simple values, or
+        full values whose absent ``mustSupport`` defaults to false).
+        ``attribute_mode`` selects the adapter's attribute rewriting and
+        is part of the cache key.  Equal references with equal options
+        compile once; a resolved alias, changed bytes, language, option,
+        or mode is a distinct entry.
+
+        :raises TypeError: ``attribute_mode`` is not a bool, an option has
+            the wrong type, or the adapter returns a wrong-typed result.
+        :raises ValueError: The adapter raises it without options offered.
+        :raises NvdlScriptError: The reference needs a media type or
+            ``schemaType``, carries an unsupported fragment, or names a
+            malformed media type.
+        :raises NvdlSchemaError: The schema is unreadable, malformed XML,
+            or fails native semantic compilation.
+        :raises NvdlLimitError: ``max_schema_depth`` or
+            ``max_schema_resources`` is exhausted.
+        :raises CapabilityUnavailable: No adapter serves the detected
+            language, or a required option is unsupported, mismatched, or
+            unparseable.
+        :raises ResourcePolicyError: The effective policy or the strict
+            no-policy parser refuses a read or parse.
+        """
+        if type(attribute_mode) is not bool:
+            raise TypeError("attribute_mode must be a bool")
+        requested = _normalize_options(options)
+        depth = len(self._active) + 1
+        if depth > self._limits.max_schema_depth:
+            raise NvdlLimitError(
+                "schema-load",
+                "max_schema_depth",
+                self._limits.max_schema_depth,
+                depth,
+                location=reference.location,
+            )
+        schema = self._detect(reference)
+        cache_key: tuple[object, ...] = (
+            schema.identity.location,
+            schema.identity.digest,
+            schema.language,
+            attribute_mode,
+            _options_key(requested),
+        )
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            self._record_identity(schema.identity)
+            return cached
+        adapter = self._registry.require(schema.language)
+        counted = self._counted_resource_keys()
+        resource_key = (schema.identity.location, schema.identity.digest, schema.language)
+        if resource_key not in counted and len(counted) >= self._limits.max_schema_resources:
+            raise NvdlLimitError(
+                "schema-load",
+                "max_schema_resources",
+                self._limits.max_schema_resources,
+                len(counted) + 1,
+                location=reference.location,
+            )
+        context = self._make_context(schema, requested, attribute_mode, depth)
+        self._active.append(schema.identity)
+        try:
+            compile_input = schema
+            if attribute_mode:
+                compile_input = adapter.rewrite_attributes(schema)
+                if not isinstance(compile_input, SchemaInput):
+                    raise TypeError("rewrite_attributes() must return a SchemaInput")
+            try:
+                compiled = adapter.compile(compile_input, context)
+            except CapabilityUnavailable:
+                raise
+            except ValueError as exc:
+                if requested:
+                    summary = "the candidate adapter could not parse an offered option argument"
+                    raise CapabilityUnavailable(
+                        "nvdl-option-argument-invalid",
+                        summary,
+                        capabilities=tuple(option.name for option in requested),
+                        adapter_id=adapter.adapter_id,
+                        remediation=Remediation(
+                            summary,
+                            adapter_id=adapter.adapter_id,
+                            capabilities=tuple(option.name for option in requested),
+                        ),
+                    ) from exc
+                raise
+            if not isinstance(compiled, CompiledCandidateSchema):
+                raise TypeError("compile() must return a CompiledCandidateSchema")
+            native = self._native_gate(compile_input, compiled.native, schema.identity)
+            warnings = [*schema.diagnostics, *compiled.diagnostics]
+            effective_options = dict(compiled.effective_options)
+            for option in requested:
+                self._negotiate(adapter.adapter_id, option, effective_options, warnings)
+            final = replace(
+                compiled,
+                identity=schema.identity,
+                adapter_id=adapter.adapter_id,
+                language=schema.language,
+                schema=compile_input,
+                effective_options=effective_options,
+                native=compiled.native if compiled.native is not None else native,
+                diagnostics=tuple(warnings),
+                attribute_mode=attribute_mode,
+                resource_policy=self._effective_policy,
+                xml_policy=None if self._effective_policy is not None else XmlParserPolicy.strict(),
+                xml_limits=None if self._effective_policy is not None else _STRICT_XML_LIMITS,
+                cache_key=cache_key,
+            )
+        finally:
+            self._active.pop()
+        self._cache[cache_key] = final
+        self._record_identity(schema.identity)
+        return final
+
+    # -- context and bookkeeping -----------------------------------------------------
+
+    def _current_parents(self) -> tuple[SchemaResourceIdentity, ...]:
+        if self._active:
+            return self._active[-1].chain
+        return ()
+
+    def _make_context(
+        self,
+        schema: SchemaInput,
+        requested: tuple[SimpleOption, ...],
+        attribute_mode: bool,
+        depth: int,
+    ) -> SchemaContext:
+        strict_posture = self._effective_policy is None
+        return SchemaContext(
+            loader=self,
+            resource_policy=self._effective_policy,
+            xml_policy=XmlParserPolicy.strict() if strict_posture else None,
+            xml_limits=_STRICT_XML_LIMITS if strict_posture else None,
+            catalog=self._catalog,
+            resource_store=self._resource_store,
+            uri_resolver=self._uri_resolver,
+            registry=self._registry,
+            limits=self._limits,
+            options=requested,
+            attribute_mode=attribute_mode,
+            depth=depth,
+            parents=schema.identity.parents,
+        )
+
+    def _counted_resource_keys(self) -> set[tuple[str, str, str]]:
+        keys = {
+            (identity.location, identity.digest, identity.language)
+            for identity in (*self._closure, *self._active)
+        }
+        return keys
+
+    def _record_identity(self, identity: SchemaResourceIdentity) -> None:
+        self._closure.setdefault(identity, None)
+
+    def _negotiate(
+        self,
+        adapter_id: str,
+        option: SimpleOption,
+        effective: dict[str, str | None],
+        warnings: list[NvdlDiagnostic],
+    ) -> None:
+        """Apply one offered option against the adapter's effective values."""
+        prefix = f"{option.location}: " if option.location is not None else ""
+        if option.name not in effective:
+            if option.must_support:
+                summary = (
+                    f"{prefix}option {option.name!r} is not supported by adapter {adapter_id!r}"
+                )
+                raise CapabilityUnavailable(
+                    "nvdl-option-unsupported",
+                    summary,
+                    capabilities=(option.name,),
+                    adapter_id=adapter_id,
+                    remediation=Remediation(
+                        summary, adapter_id=adapter_id, capabilities=(option.name,)
+                    ),
+                )
+            warnings.append(
+                NvdlDiagnostic(
+                    "nvdl-option-ignored",
+                    f"option {option.name!r} is not supported by adapter {adapter_id!r} "
+                    "and is ignored",
+                    option.location,
+                    severity="warning",
+                )
+            )
+            return
+        if effective[option.name] != option.arg:
+            if option.must_support:
+                summary = (
+                    f"{prefix}option {option.name!r} requires argument {option.arg!r} "
+                    f"but adapter {adapter_id!r} applied {effective[option.name]!r}"
+                )
+                raise CapabilityUnavailable(
+                    "nvdl-option-value-mismatch",
+                    summary,
+                    capabilities=(option.name,),
+                    adapter_id=adapter_id,
+                    remediation=Remediation(
+                        summary, adapter_id=adapter_id, capabilities=(option.name,)
+                    ),
+                )
+            warnings.append(
+                NvdlDiagnostic(
+                    "nvdl-option-value-mismatch",
+                    f"option {option.name!r} requires argument {option.arg!r} "
+                    f"but adapter {adapter_id!r} applied {effective[option.name]!r}",
+                    option.location,
+                    severity="warning",
+                )
+            )
+
+    # -- detection ---------------------------------------------------------------------
+
+    def _detect(self, reference: SchemaReference) -> SchemaInput:
+        if reference.kind == "reference":
+            return self._detect_reference(reference)
+        if reference.kind == "inline-element":
+            return self._detect_inline_element(reference)
+        return self._detect_inline_text(reference)
+
+    def _unknown_language(
+        self, reference: SchemaReference, root_tag: str | None
+    ) -> CapabilityUnavailable:
+        subject = f"root element {root_tag!r}" if root_tag is not None else "schema"
+        summary = f"no registered schema language recognizes {subject}"
+        return CapabilityUnavailable(
+            "nvdl-unknown-schema-language",
+            summary,
+            capabilities=(root_tag,) if root_tag is not None else (),
+            remediation=Remediation(
+                summary,
+                capabilities=(root_tag,) if root_tag is not None else (),
+                alternatives=tuple(sorted(a.adapter_id for a in self._registry.adapters)),
+            ),
+        )
+
+    def _detect_reference(self, reference: SchemaReference) -> SchemaInput:
+        uri = cast(str, reference.uri)
+        if urlsplit(uri).fragment:
+            raise NvdlScriptError(
+                "fragment identifiers are not supported for NVDL schema references",
+                code="nvdl-schema-fragment-unsupported",
+                location=reference.location,
+            )
+        media = _normalized_media(reference.schema_type, reference.location)
+        is_catalog = uri.startswith("catalog:")
+        warnings: list[NvdlDiagnostic] = []
+        if is_catalog:
+            if self._catalog is None:
+                summary = "a catalog: schema reference requires a configured Catalog"
+                raise CapabilityUnavailable(
+                    "nvdl-catalog-not-configured",
+                    summary,
+                    capabilities=("catalog",),
+                    remediation=Remediation(summary, capabilities=("catalog",)),
+                )
+            read_source = uri
+        else:
+            if reference.base_uri is not None:
+                read_source = resolve_reference(
+                    uri, base=reference.base_uri, resolve_symlinks=False
+                )
+            else:
+                read_source = uri
+            if self._pre_resolve_oasis:
+                resolver = cast("XmlCatalogResolver", self._uri_resolver)
+                mapped = resolver.resolve_uri(read_source)
+                if mapped is None:
+                    mapped = resolver.resolve_system(read_source)
+                if mapped is not None:
+                    read_source = mapped
+        if self._effective_policy is not None:
+            data = self._effective_policy.read(
+                read_source, base=reference.base_uri, purpose="schema"
+            )
+            content = data.content
+            source_id = data.source_id
+            location = uri if is_catalog else read_source
+        else:
+            identifier = resolve_reference(read_source, base=None)
+            local = require_local_reference(identifier, purpose="schema")
+            try:
+                content = Path(local).read_bytes()
+            except OSError as exc:
+                raise NvdlSchemaError(
+                    f"{read_source}: the schema could not be opened: {exc}",
+                    code="nvdl-schema-unavailable",
+                    location=reference.location,
+                ) from exc
+            source_id = identifier
+            location = identifier
+        digest = hashlib.sha256(content).hexdigest()
+        parents = self._current_parents()
+        if media in _RNC_MEDIA_TYPES:
+            if media == RELAXNG_COMPACT_LEGACY_MEDIA_TYPE:
+                warnings.append(_legacy_rnc_warning(reference.location))
+            identity = SchemaResourceIdentity(location, digest, "relaxng-compact", parents, media)
+            return SchemaInput(
+                identity=identity,
+                language="relaxng-compact",
+                content=content,
+                media_type=media,
+                namespace_context=reference.namespace_context,
+                base_uri=source_id,
+                location=reference.location,
+                diagnostics=tuple(warnings),
+            )
+        if media is not None and media not in _XML_MEDIA_TYPES:
+            identity = SchemaResourceIdentity(location, digest, media, parents, media)
+            return SchemaInput(
+                identity=identity,
+                language=media,
+                content=content,
+                media_type=media,
+                namespace_context=reference.namespace_context,
+                base_uri=source_id,
+                location=reference.location,
+            )
+        root, live = self._parse_xml_bytes(content, location, reference, absent_media=media is None)
+        language = _language_for_namespace(_root_uri(root.tag))
+        if language is None:
+            raise self._unknown_language(reference, root.tag)
+        effective_media = media if media is not None else XML_MEDIA_TYPE
+        identity = SchemaResourceIdentity(location, digest, language, parents, effective_media)
+        return SchemaInput(
+            identity=identity,
+            language=language,
+            content=content,
+            element=root,
+            media_type=effective_media,
+            namespace_context=live.snapshot(root),
+            parsed_context=live,
+            base_uri=source_id,
+            location=reference.location,
+            diagnostics=tuple(warnings),
+        )
+
+    def _detect_inline_text(self, reference: SchemaReference) -> SchemaInput:
+        media = _normalized_media(reference.schema_type, reference.location)
+        if media is None:
+            raise NvdlScriptError(
+                "inline schema text requires a schemaType media type",
+                code="nvdl-schema-type-required",
+                location=reference.location,
+            )
+        content = cast(str, reference.text).encode("utf-8")
+        location = reference.base_uri if reference.base_uri is not None else MEMORY_SOURCE
+        digest = hashlib.sha256(content).hexdigest()
+        parents = self._current_parents()
+        warnings: list[NvdlDiagnostic] = []
+        if media in _RNC_MEDIA_TYPES:
+            if media == RELAXNG_COMPACT_LEGACY_MEDIA_TYPE:
+                warnings.append(_legacy_rnc_warning(reference.location))
+            identity = SchemaResourceIdentity(location, digest, "relaxng-compact", parents, media)
+            return SchemaInput(
+                identity=identity,
+                language="relaxng-compact",
+                content=content,
+                media_type=media,
+                namespace_context=reference.namespace_context,
+                base_uri=reference.base_uri,
+                location=reference.location,
+                diagnostics=tuple(warnings),
+            )
+        if media not in _XML_MEDIA_TYPES:
+            identity = SchemaResourceIdentity(location, digest, media, parents, media)
+            return SchemaInput(
+                identity=identity,
+                language=media,
+                content=content,
+                media_type=media,
+                namespace_context=reference.namespace_context,
+                base_uri=reference.base_uri,
+                location=reference.location,
+            )
+        root, live = self._parse_xml_bytes(content, location, reference, absent_media=False)
+        language = _language_for_namespace(_root_uri(root.tag))
+        if language is None:
+            raise self._unknown_language(reference, root.tag)
+        merged = dict(reference.namespace_context.as_dict()) if reference.namespace_context else {}
+        merged.update(live.bindings_for(root))
+        merged_context = NamespaceContext()
+        merged_context.root_bindings = dict(merged)
+        merged_context.record(root, dict(merged))
+        identity = SchemaResourceIdentity(location, digest, language, parents, media)
+        # Stream-based languages re-read the root from bytes, so serialize the
+        # parsed root with inherited bindings declared.  XSD keeps the exact
+        # authored bytes alongside its retained element path.
+        stream_content = (
+            content
+            if language == "xsd"
+            else _serialize_element(root, NamespaceBindings.from_mapping(merged))
+        )
+        return SchemaInput(
+            identity=identity,
+            language=language,
+            content=stream_content,
+            element=root,
+            media_type=media,
+            namespace_context=NamespaceBindings.from_mapping(merged),
+            parsed_context=merged_context,
+            base_uri=reference.base_uri,
+            location=reference.location,
+        )
+
+    def _detect_inline_element(self, reference: SchemaReference) -> SchemaInput:
+        element = copy.deepcopy(cast(ET.Element, reference.element))
+        tag = element.tag if isinstance(element.tag, str) else reference.inline_name
+        media = _normalized_media(reference.schema_type, reference.location)
+        language = _language_for_namespace(_root_uri(tag))
+        warnings: list[NvdlDiagnostic] = []
+        if language is None:
+            if media is None or media in _XML_MEDIA_TYPES:
+                raise self._unknown_language(reference, tag)
+            language = "relaxng-compact" if media in _RNC_MEDIA_TYPES else media
+            if media == RELAXNG_COMPACT_LEGACY_MEDIA_TYPE:
+                warnings.append(_legacy_rnc_warning(reference.location))
+        location = reference.base_uri if reference.base_uri is not None else MEMORY_SOURCE
+        context_items = (
+            tuple(sorted(reference.namespace_context.as_dict().items()))
+            if reference.namespace_context is not None
+            else ()
+        )
+        material = (reference.inline_name, _element_value(element), context_items)
+        digest = hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
+        identity = SchemaResourceIdentity(
+            location, digest, language, self._current_parents(), media
+        )
+        return SchemaInput(
+            identity=identity,
+            language=language,
+            element=element,
+            media_type=media,
+            namespace_context=reference.namespace_context,
+            base_uri=reference.base_uri,
+            location=reference.location,
+            diagnostics=tuple(warnings),
+        )
+
+    def _parse_xml_bytes(
+        self,
+        content: bytes,
+        name: str,
+        reference: SchemaReference,
+        *,
+        absent_media: bool,
+    ) -> tuple[ET.Element, NamespaceContext]:
+        """Parse XML bytes through the effective policy posture."""
+        data = ResourceData(name, content)
+        context = NamespaceContext()
+        try:
+            if self._effective_policy is not None:
+                root = self._effective_policy.parse(data, context)
+            else:
+                root = parse_with_namespaces(
+                    io.BytesIO(content),
+                    context,
+                    policy=XmlParserPolicy.strict(),
+                    limits=_STRICT_XML_LIMITS,
+                )
+        except ResourcePolicyError:
+            raise
+        except (ET.ParseError, LookupError, ValueError) as exc:
+            if absent_media:
+                raise NvdlScriptError(
+                    "a non-XML schema reference requires a schemaType media type",
+                    code="nvdl-schema-type-required",
+                    location=reference.location,
+                ) from exc
+            raise NvdlSchemaError(
+                f"{name}: malformed schema XML: {exc}",
+                code="nvdl-schema-malformed-xml",
+                location=reference.location,
+            ) from exc
+        return root, context
+
+    # -- native semantic gate ------------------------------------------------------------
+
+    def _gate_error(
+        self, schema: SchemaInput, identity: SchemaResourceIdentity, message: str, report=None
+    ) -> NvdlSchemaError:
+        diagnostics: tuple[NvdlDiagnostic, ...] = ()
+        if report is not None:
+            diagnostics = tuple(
+                NvdlDiagnostic("nvdl-schema-invalid", issue.message, issue.location)
+                for issue in report.errors
+            )
+        return NvdlSchemaError(
+            message,
+            code="nvdl-schema-invalid",
+            location=schema.location,
+            diagnostics=diagnostics,
+            chain=identity.chain,
+        )
+
+    def _native_gate(
+        self, schema: SchemaInput, native: object | None, identity: SchemaResourceIdentity
+    ) -> object | None:
+        """Require native XSD/RELAX NG compilation to pass before caching."""
+        if native is not None and callable(getattr(native, "require_valid", None)):
+            try:
+                cast(Any, native).require_valid()
+            except ValidationError as exc:
+                raise self._gate_error(
+                    schema,
+                    identity,
+                    f"schema {identity.location!r} ({schema.language}) is not valid: {exc}",
+                    report=exc.report,
+                ) from exc
+            return native
+        probe: object | None = None
+        if schema.language == "xsd":
+            probe = self._probe_xsd(schema, identity)
+        elif schema.language == "relaxng":
+            probe = self._probe_relaxng(schema, identity, syntax="xml")
+        elif schema.language == "relaxng-compact":
+            probe = self._probe_relaxng(schema, identity, syntax="compact")
+        if probe is not None:
+            try:
+                cast(Any, probe).require_valid()
+            except ValidationError as exc:
+                raise self._gate_error(
+                    schema,
+                    identity,
+                    f"schema {identity.location!r} ({schema.language}) is not valid: {exc}",
+                    report=exc.report,
+                ) from exc
+        return probe
+
+    def _gate_posture(self) -> dict[str, object]:
+        if self._effective_policy is not None:
+            return {"resource_policy": self._effective_policy}
+        return {"xml_policy": XmlParserPolicy.strict(), "xml_limits": _STRICT_XML_LIMITS}
+
+    def _probe_xsd(self, schema: SchemaInput, identity: SchemaResourceIdentity) -> object:
+        from pyxsd.schema import Schema
+
+        try:
+            if schema.element is not None:
+                element = copy.deepcopy(schema.element)
+                context = schema.parsed_context
+                if context is None:
+                    context = NamespaceContext()
+                    bindings = (
+                        schema.namespace_context.as_dict()
+                        if schema.namespace_context is not None
+                        else {}
+                    )
+                    context.root_bindings = dict(bindings)
+                    context.record(element, dict(bindings))
+                return Schema.compile(
+                    element,
+                    namespace_context=context,
+                    base_uri=schema.base_uri,
+                    **self._gate_posture(),  # type: ignore[arg-type]
+                )
+            return Schema.compile(
+                cast(Any, schema.open_stream()),
+                base_uri=schema.base_uri,
+                **self._gate_posture(),  # type: ignore[arg-type]
+            )
+        except ResourcePolicyError:
+            raise
+        except (PyXSDError, ET.ParseError, LookupError, ValueError, OSError) as exc:
+            raise self._gate_error(
+                schema,
+                identity,
+                f"schema {identity.location!r} ({schema.language}) could not be compiled: {exc}",
+            ) from exc
+
+    def _probe_relaxng(
+        self, schema: SchemaInput, identity: SchemaResourceIdentity, *, syntax: str
+    ) -> object:
+        from pyxsd.relaxng import RelaxNGSchema
+
+        posture = (
+            self._gate_posture()
+            if syntax == "xml"
+            else (
+                {"resource_policy": self._effective_policy}
+                if self._effective_policy is not None
+                else {}
+            )
+        )
+        try:
+            return RelaxNGSchema.compile(
+                schema.open_stream(),
+                syntax=cast(Any, syntax),
+                **posture,
+            )
+        except ResourcePolicyError:
+            raise
+        except (PyXSDError, ET.ParseError, LookupError, ValueError, OSError) as exc:
+            raise self._gate_error(
+                schema,
+                identity,
+                f"schema {identity.location!r} ({schema.language}) could not be compiled: {exc}",
+            ) from exc
