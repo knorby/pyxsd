@@ -1,0 +1,8 @@
+<rules xmlns="http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0">
+<namespace match="attributes" ns="http://www.example.org/a">
+  <allow/>
+</namespace>
+<namespace match="attributes" ns="http://www.example.org/b">
+  <allow/>
+</namespace>
+</rules>

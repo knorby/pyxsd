@@ -1,0 +1,126 @@
+{
+  "upstream": {
+    "repository": "https://github.com/relaxng/jing-trang",
+    "commit": "263a35a5e3ebbfccf8eb9752077e59cde9acc9a1",
+    "catalog_path": "mod/nvdl/test/nvdltest.xml",
+    "catalog_url": "https://raw.githubusercontent.com/relaxng/jing-trang/263a35a5e3ebbfccf8eb9752077e59cde9acc9a1/mod/nvdl/test/nvdltest.xml",
+    "catalog_sha256": "8e81b2bfbf9a46e356a1093e58cd5e0bbb18b65fabef1f25085e3b59dabf1874"
+  },
+  "catalog": {
+    "path": "nvdltest.xml",
+    "sha256": "8e81b2bfbf9a46e356a1093e58cd5e0bbb18b65fabef1f25085e3b59dabf1874"
+  },
+  "counts": {
+    "cases": 12,
+    "correct": 10,
+    "incorrect": 2,
+    "valid": 30,
+    "invalid": 23
+  },
+  "resources": [
+    {
+      "case_index": 4,
+      "case_name": "case-04",
+      "name": "ibtwsh6.rng",
+      "path": "resources/case-04/ibtwsh6.rng",
+      "sha256": "7af40b72a1d40cad8858b6e084ad2d29470a9f8f36bd7fe64b844b9bd197f2a4",
+      "size": 7674
+    },
+    {
+      "case_index": 4,
+      "case_name": "case-04",
+      "name": "xhtml.rng",
+      "path": "resources/case-04/xhtml.rng",
+      "sha256": "119d83ba349bd1de3934b6c27122cec2d74192c6bab8fe88c61aa2cb948923af",
+      "size": 130
+    },
+    {
+      "case_index": 4,
+      "case_name": "case-04",
+      "name": "rdfxml.rng",
+      "path": "resources/case-04/rdfxml.rng",
+      "sha256": "993cab2e16c45a1e971cf2bd4a00394053ca0c8689808b7944640af18331a22a",
+      "size": 12049
+    },
+    {
+      "case_index": 5,
+      "case_name": "case-05",
+      "name": "ibtwsh6.rng",
+      "path": "resources/case-05/ibtwsh6.rng",
+      "sha256": "7af40b72a1d40cad8858b6e084ad2d29470a9f8f36bd7fe64b844b9bd197f2a4",
+      "size": 7674
+    },
+    {
+      "case_index": 5,
+      "case_name": "case-05",
+      "name": "version.rnc",
+      "path": "resources/case-05/version.rnc",
+      "sha256": "df1f7b962c5291ca31a4f4425bf9988afd62c0e44cbc833af492feb8b4b20902",
+      "size": 86
+    },
+    {
+      "case_index": 7,
+      "case_name": "case-07",
+      "name": "atts.rnc",
+      "path": "resources/case-07/atts.rnc",
+      "sha256": "c17f84a8e8ac5d9ae0f1e3779767f0391a756573efab8c6c1bf95833d8ac861c",
+      "size": 89
+    },
+    {
+      "case_index": 8,
+      "case_name": "case-08",
+      "name": "ab.mns",
+      "path": "resources/case-08/ab.mns",
+      "sha256": "a2398413ca6a031445667e9deb05016d4fc55ce546b7f75a541740727a8d073d",
+      "size": 204
+    },
+    {
+      "case_index": 9,
+      "case_name": "case-09",
+      "name": "atts.mns",
+      "path": "resources/case-09/atts.mns",
+      "sha256": "13e727965913dbc39df094389c4f429318b6610ffb950fef683f1a842180920a",
+      "size": 242
+    },
+    {
+      "case_index": 10,
+      "case_name": "case-10",
+      "name": "xhtml.rng",
+      "path": "resources/case-10/xhtml.rng",
+      "sha256": "6f94f484ec3bb109985f80a0f4d452faf692d65a4fd3c468fd97762bf76e7bc9",
+      "size": 7708
+    },
+    {
+      "case_index": 10,
+      "case_name": "case-10",
+      "name": "soap-envelope.xsd",
+      "path": "resources/case-10/soap-envelope.xsd",
+      "sha256": "62fe6f990b4182c78f3b7671ea39e247c2c9674dd8442937b2560cfa6bc97bfb",
+      "size": 3215
+    },
+    {
+      "case_index": 11,
+      "case_name": "case-11",
+      "name": "atts1.xsd",
+      "path": "resources/case-11/atts1.xsd",
+      "sha256": "65137c3cc06f66fd66645d0b61b3165294b724ae7c8d93416bc439c9b34c5e8d",
+      "size": 223
+    },
+    {
+      "case_index": 11,
+      "case_name": "case-11",
+      "name": "atts2.xsd",
+      "path": "resources/case-11/atts2.xsd",
+      "sha256": "d56a3fef8cb0bef87e3d9fddb536afe29dc1ea489c43b20fe3df5d047799e2e8",
+      "size": 171
+    },
+    {
+      "case_index": 11,
+      "case_name": "case-11",
+      "name": "root.rnc",
+      "path": "resources/case-11/root.rnc",
+      "sha256": "9f9913d7c2ee270565ee265af0bb2358b4c3c97a3bc89c252c8a923efc7aa6bd",
+      "size": 70
+    }
+  ]
+}
