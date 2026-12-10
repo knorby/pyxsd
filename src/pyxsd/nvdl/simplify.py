@@ -624,23 +624,21 @@ def _rule_key(rule: _Rule) -> tuple:
 def _combine(parent: _Mode, child_results: list[list[_Rule]]) -> list[_Rule]:
     """Splice child results into *parent*, applying cancel and override rules.
 
-    A child rule is overridden only by rules the parent already has when
-    the child is spliced: the parent's own rules plus survivors of earlier
-    siblings.  Duplicates inside one child survive splicing and are left
-    for the clause 6.4.11 competition check.
+    Only the directly containing mode overrides an included rule, so the
+    override set is exactly the parent's own rule keys.  Included siblings
+    never override one another: same-key rules from two siblings (or two
+    rules inside one sibling) all survive splicing and are left for the
+    clause 6.4.11 competition check.
     """
     seen = {_rule_key(rule) for rule in parent.rules}
     combined: list[_Rule] = []
     for child_rules in child_results:
-        survivors: list[_Rule] = []
         for rule in child_rules:
             if _is_cancel(rule):
                 continue
             if _rule_key(rule) in seen:
                 continue
-            survivors.append(rule)
-        combined.extend(survivors)
-        seen.update(_rule_key(rule) for rule in survivors)
+            combined.append(rule)
     combined.extend(parent.rules)
     return combined
 

@@ -198,6 +198,70 @@ def test_duplicate_any_namespace_from_included_mode_is_rejected():
     assert caught.value.code == "nvdl-duplicate-any-namespace"
 
 
+# -- sibling inclusion precedence (clause 6.4.10/6.4.11) -----------------------------------------
+
+
+def test_sibling_namespace_rules_with_same_key_compete():
+    # Neither sibling directly contains the other, so neither overrides:
+    # both rules survive flattening and clause 6.4.11 rejects the pair.
+    text = doc(
+        '<mode name="root">'
+        '<mode><namespace ns="urn:a"><allow/></namespace></mode>'
+        '<mode><namespace ns="urn:a"><reject/></namespace></mode>'
+        "</mode>",
+        attrs='startMode="root"',
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        simplified(text)
+    assert caught.value.code == "nvdl-competing-rules"
+    assert caught.value.location is not None
+    assert caught.value.location.path[-1].name == f"{{{NS}}}namespace"
+
+
+def test_sibling_any_namespace_rules_with_same_match_are_duplicate():
+    text = doc(
+        '<mode name="root">'
+        "<mode><anyNamespace><allow/></anyNamespace></mode>"
+        "<mode><anyNamespace><reject/></anyNamespace></mode>"
+        "</mode>",
+        attrs='startMode="root"',
+    )
+    with pytest.raises(NvdlScriptError) as caught:
+        simplified(text)
+    assert caught.value.code == "nvdl-duplicate-any-namespace"
+    assert caught.value.location is not None
+    assert caught.value.location.path[-1].name == f"{{{NS}}}anyNamespace"
+
+
+def test_distinct_sibling_rules_keep_textual_order():
+    text = doc(
+        '<mode name="root">'
+        '<mode><namespace ns="urn:a"><allow/></namespace></mode>'
+        '<mode><namespace ns="urn:b"><allow/></namespace></mode>'
+        '<namespace ns="urn:c"><allow/></namespace>'
+        "</mode>",
+        attrs='startMode="root"',
+    )
+    simple = simplified(text)
+    rules = [r for r in simple.modes["root"].rules if r.kind == "namespace"]
+    assert [r.namespace_uri for r in rules] == ["urn:a", "urn:b", "urn:c"]
+
+
+def test_sibling_same_ns_different_match_both_survive():
+    # Same namespace in different siblings but different match kinds: the
+    # keys differ and the pair does not compete (per-match scoping).
+    text = doc(
+        '<mode name="root">'
+        '<mode><namespace ns="urn:a"><allow/></namespace></mode>'
+        '<mode><namespace ns="urn:a" match="attributes"><allow/></namespace></mode>'
+        "</mode>",
+        attrs='startMode="root"',
+    )
+    simple = simplified(text)
+    rules = [r for r in simple.modes["root"].rules if r.kind == "namespace"]
+    assert [r.match for r in rules] == ["elements", "attributes"]
+
+
 # -- duplicate and undefined modes --------------------------------------------------------------
 
 
