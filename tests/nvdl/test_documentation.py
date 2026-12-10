@@ -116,6 +116,18 @@ def test_conf_registers_pyxsd_nvdl():
     assert '"pyxsd.nvdl"' in _read("docs/conf.py")
 
 
+def test_docs_workflow_references_the_renamed_catalog_documentation_test():
+    workflow = _read(".github/workflows/docs.yml")
+    assert "tests/catalog/test_catalog_documentation.py" in workflow
+    assert "tests/catalog/test_documentation.py" not in workflow
+
+
+def test_public_module_docstring_has_no_internal_d_label():
+    docstring = nvdl.__doc__ or ""
+    assert "ordinary processing plan" in docstring
+    assert not re.search(r"\bD\d+\b", docstring)
+
+
 # -- documentation content ----------------------------------------------------
 
 

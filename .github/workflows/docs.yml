@@ -62,7 +62,7 @@ jobs:
           PYXSD_DOCS_BUILD: docs/_build/html
 
       - name: Run catalog and provider contract tests
-        run: uv run pytest tests/catalog/test_public_api.py tests/catalog/test_documentation.py
+        run: uv run pytest tests/catalog/test_public_api.py tests/catalog/test_catalog_documentation.py
 
       - name: Setup Pages
         if: github.ref == 'refs/heads/develop' && github.event_name != 'pull_request'
