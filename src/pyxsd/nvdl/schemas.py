@@ -12,7 +12,11 @@ Inline text and already-parsed inline elements receive no synthetic read.
 When a catalog or verified store is configured, one composed
 :class:`~pyxsd.catalog.CatalogResourcePolicy` is built in the constructor
 and serves the root and every transitive read, preserving chain-aware
-reauthorization of cached records.  Without a caller policy, only local
+reauthorization of cached records.  A ``catalog:`` reference resolves its
+record metadata through the catalog first — a schema record through the
+resource it names — and, when the action carries no ``schemaType``, the
+resolved resource record's ``media_type`` drives language detection.
+Without a caller policy, only local
 references are read and parsing uses
 :meth:`~pyxsd.xml_policy.XmlParserPolicy.strict` with explicit XML limits;
 strict overrides are never combined with a caller policy.  Both paths
@@ -882,7 +886,24 @@ class NvdlSchemaLoader:
                     capabilities=("catalog",),
                     remediation=Remediation(summary, capabilities=("catalog",)),
                 )
-            read_source = uri
+            # Metadata resolution only: resolving the record reads no content.
+            # A SchemaRecord is read through the resource it names, never by
+            # passing the schema record itself to the composed policy.
+            from pyxsd.catalog.records import ResourceRecord, SchemaRecord
+
+            record = self._catalog.resolve(uri)
+            if isinstance(record, SchemaRecord):
+                # Catalog loading guarantees a schema's resource names a
+                # ResourceRecord, so the cast cannot hide a kind mismatch.
+                record = cast(ResourceRecord, self._catalog.resolve(record.resource))
+            elif not isinstance(record, ResourceRecord):
+                raise CatalogDefinitionError(
+                    "NVDL schema references require a schema or resource record; "
+                    f"{record.id} is a {record.id.kind.value}"
+                )
+            read_source = str(record.id)
+            if media is None:
+                media = _normalized_media(record.media_type, reference.location)
         else:
             if reference.base_uri is not None:
                 read_source = resolve_reference(

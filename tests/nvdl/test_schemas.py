@@ -1186,12 +1186,16 @@ def _catalog(tmp_path, entries):
     return Catalog.load([FileCatalogSource(manifest)])
 
 
-def _entry(name, content, *, path=None, url=None):
+def _entry(name, content, *, path=None, url=None, media_type="text/xml"):
     location = f"url = {url!r}" if url is not None else f"path = {path!r}"
     return (
         f'[resources.{name}]\nrevision = "1"\n{location}\n'
-        f'sha256 = "{sha256(content).hexdigest()}"\nmedia_type = "text/xml"\n'
+        f'sha256 = "{sha256(content).hexdigest()}"\nmedia_type = "{media_type}"\n'
     )
+
+
+def _schema_entry(name, language, resource):
+    return f'[schemas.{name}]\nrevision = "1"\nlanguage = "{language}"\nresource = "{resource}"\n'
 
 
 def test_catalog_reference_uses_composed_policy(tmp_path, policy_factory):
@@ -1404,6 +1408,111 @@ def test_store_with_precomposed_policy_and_no_catalog(tmp_path, policy_factory):
     loader, _ = make_loader(policy=composed, resource_store=store)
     entry = loader.load(ref_uri("catalog:demo/resource/root@1", "application/xml"))
     assert entry.language == "xsd"
+
+
+# -- catalog record metadata -----------------------------------------------------------
+
+
+def _rnc_catalog(tmp_path, media_type="application/relax-ng-compact-syntax", *, url=None):
+    content = VALID_RNC.encode()
+    if url is None:
+        (tmp_path / "root.rnc").write_bytes(content)
+        entries = [_entry("root", content, path="root.rnc", media_type=media_type)]
+    else:
+        entries = [_entry("root", content, url=url, media_type=media_type)]
+    entries.append(_schema_entry("root", "rnc", "resource/root@1"))
+    return _catalog(tmp_path, entries), content
+
+
+def test_direct_catalog_resource_media_type_detects_rnc(tmp_path, policy_factory):
+    catalog, content = _rnc_catalog(tmp_path)
+    resources = _both_spellings(tmp_path / "root.rnc", content)
+    policy = policy_factory(resources)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, _ = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    entry = loader.load(ref_uri("catalog:demo/resource/root@1"))
+    assert entry.language == "relaxng-compact"
+    assert entry.schema.media_type == "application/relax-ng-compact-syntax"
+    assert entry.diagnostics == ()
+
+
+def test_direct_catalog_resource_legacy_rnc_media_type_warns(tmp_path, policy_factory):
+    catalog, content = _rnc_catalog(tmp_path, media_type="application/x-rnc")
+    policy = policy_factory(_both_spellings(tmp_path / "root.rnc", content))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, _ = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    entry = loader.load(ref_uri("catalog:demo/resource/root@1"))
+    assert entry.language == "relaxng-compact"
+    assert [d.code for d in entry.diagnostics] == ["nvdl-legacy-rnc-media-type"]
+
+
+def test_schema_record_resolves_resource_and_keeps_alias_distinct(tmp_path, policy_factory):
+    catalog, content = _rnc_catalog(tmp_path)
+    policy = policy_factory(_both_spellings(tmp_path / "root.rnc", content))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, fake = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    via_schema = loader.load(ref_uri("catalog:demo/schema/root@1"))
+    via_resource = loader.load(ref_uri("catalog:demo/resource/root@1"))
+    assert via_schema.language == "relaxng-compact"
+    assert via_schema.identity.location == "catalog:demo/schema/root@1"
+    assert via_resource.identity.location == "catalog:demo/resource/root@1"
+    assert via_schema.identity.digest == via_resource.identity.digest == sha256(content).hexdigest()
+    assert via_schema is not via_resource
+    assert via_schema.key != via_resource.key
+    assert len(fake.compile_calls) == 2
+    assert via_schema.schema.base_uri is not None
+    assert via_schema.schema.base_uri.endswith("root.rnc")
+
+
+def test_explicit_schema_type_overrides_catalog_media_type(tmp_path, policy_factory):
+    catalog, content = _rnc_catalog(tmp_path, media_type="text/x-custom")
+    policy = policy_factory(_both_spellings(tmp_path / "root.rnc", content))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, _ = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    entry = loader.load(
+        ref_uri("catalog:demo/resource/root@1", "application/relax-ng-compact-syntax")
+    )
+    assert entry.language == "relaxng-compact"
+    assert entry.schema.media_type == "application/relax-ng-compact-syntax"
+
+
+def test_catalog_non_schema_record_kind_is_definition_error(tmp_path, policy_factory):
+    catalog, content = _rnc_catalog(tmp_path)
+    catalog = _catalog(
+        tmp_path,
+        [
+            _entry("root", content, path="root.rnc"),
+            '[formats.doc]\nrevision = "1"\nrepresentation = "xdm-document"\n',
+        ],
+    )
+    policy = policy_factory(_both_spellings(tmp_path / "root.rnc", content))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader, _ = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    with pytest.raises(CatalogDefinitionError):
+        loader.load(ref_uri("catalog:demo/format/doc@1"))
+    assert policy.reads == []
+
+
+def test_schema_record_cached_denial_reauthorizes_without_content_read(tmp_path):
+    url = "https://a.example/root.rnc"
+    catalog, content = _rnc_catalog(tmp_path, url=url)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    record = catalog.resolve("catalog:demo/resource/root@1")
+    store.put(record, ResourceData(url, content), provenance=record.provenance)
+    transport = _CountingTransport()
+    resolver = _CountingResolver()
+    policy = _RevocableRemotePolicy(transport, resolver)
+    loader, _fake = make_loader(policy=policy, catalog=catalog, resource_store=store)
+    entry = loader.load(ref_uri("catalog:demo/schema/root@1"))
+    assert entry.language == "relaxng-compact"
+    assert transport.requests == []
+    assert resolver.calls == []
+    store.cache._object_path(record.sha256).write_bytes(b"corrupt-content")
+    policy.allowed = False
+    with pytest.raises(ResourcePolicyError):
+        loader.load(ref_uri("catalog:demo/schema/root@1"))
+    assert transport.requests == []
+    assert resolver.calls == []
 
 
 # -- constructor validation ------------------------------------------------------------
