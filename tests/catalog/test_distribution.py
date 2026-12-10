@@ -29,6 +29,36 @@ CORE = PROJECT / "src/pyxsd_catalog/manifests/core.toml"
 SOURCE_ID = "installed:pyxsd-catalog:official:core.toml"
 MANIFEST_SOURCE = "catalog:pyxsd.official"
 CORE_TEXT = 'catalog_version = 1\nnamespace = "pyxsd.official"\nmanifest_revision = "2026-12-06"\n'
+LICENSE_BYTES = b"""BSD 3-Clause License
+
+Copyright (c) 2026 Kali Norby
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+"""
 FORBIDDEN_PREFIXES = (
     "pyxsd.providers",
     "pyxsd.xslt",
@@ -137,7 +167,7 @@ def test_project_declares_a_dependency_free_catalog_distribution():
     ]
     assert CORE.is_file()
     assert (PROJECT / "README.md").is_file()
-    assert (PROJECT / "LICENSE").read_bytes() == (REPO_ROOT / "LICENSE").read_bytes()
+    assert (PROJECT / "LICENSE").read_bytes() == LICENSE_BYTES
 
 
 def test_shipped_core_manifest_is_an_empty_contract():
@@ -244,7 +274,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         ):
             assert member in names
         assert wheel.read("pyxsd_catalog/manifests/core.toml") == CORE.read_bytes()
-        assert wheel.read(f"{info}/licenses/LICENSE") == (REPO_ROOT / "LICENSE").read_bytes()
+        assert wheel.read(f"{info}/licenses/LICENSE") == LICENSE_BYTES
         entry_points = configparser.ConfigParser()
         entry_points.read_string(wheel.read(f"{info}/entry_points.txt").decode("utf-8"))
         assert entry_points["pyxsd.catalog"]["official"] == "pyxsd_catalog.manifests"
@@ -252,6 +282,8 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         assert metadata["Name"] == "pyxsd-catalog"
         assert metadata["Version"] == version
         assert metadata["Requires-Python"] == ">=3.11"
+        assert metadata["License-Expression"] == "BSD-3-Clause"
+        assert metadata.get_all("License-File") == ["LICENSE"]
         assert metadata.get_all("Requires-Dist") in (None, [])
 
     with tarfile.open(sdists[0]) as archive:
@@ -270,6 +302,11 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             assert f"{root}/{member}" in names
         manifest = archive.extractfile(f"{root}/src/pyxsd_catalog/manifests/core.toml")
         license_file = archive.extractfile(f"{root}/LICENSE")
+        pyproject_file = archive.extractfile(f"{root}/pyproject.toml")
         assert manifest is not None and license_file is not None
+        assert pyproject_file is not None
         assert manifest.read() == CORE.read_bytes()
-        assert license_file.read() == (REPO_ROOT / "LICENSE").read_bytes()
+        assert license_file.read() == LICENSE_BYTES
+        built_project = tomllib.loads(pyproject_file.read().decode("utf-8"))
+        assert built_project["project"]["license"] == "BSD-3-Clause"
+        assert built_project["project"]["license-files"] == ["LICENSE"]
