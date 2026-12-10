@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from pyxsd.schematron import SchematronSchema
     from pyxsd.validation import ValidationIssue as NativeIssue
     from pyxsd.xdm.nodes import XdmDocument, XdmNode
+    from pyxsd.xdm.schema import SchemaPool
 
     _GrammarSchema = Schema | RelaxNGSchema
     _StoredRegistry: TypeAlias = Registry[Any] | None
@@ -199,6 +200,135 @@ def _validate_grammar(
             schema_pool=schema,
         ),
         binding=document.root,
+        occurrence=input.occurrence,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _XsdAttributeSectionValidator:
+    """Validate an NVDL attribute candidate against global XSD attributes.
+
+    This is the small private XSD seam behind an NVDL attribute section whose
+    authored schema declares global attributes but no root element for the
+    synthesized NVDL owner.  When the schema declares *element_name*, normal
+    XSD element validation runs unchanged.  Otherwise each candidate
+    attribute is resolved by expanded name against the schema's global
+    attribute declarations and its declared datatype is applied.  No
+    declaration is injected into the authored schema, and missing
+    declarations or lexical failures are ordinary invalidity.
+    """
+
+    schema: _XsdSchema
+    element_name: str
+    adapter_id: ClassVar[str] = "pyxsd.xsd"
+    config_digest: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        from pyxsd.schema import Schema
+
+        if not isinstance(self.schema, Schema):
+            raise TypeError("schema must be a compiled Schema")
+        if not isinstance(self.element_name, str) or not self.element_name:
+            raise TypeError("element_name must be a non-empty string")
+
+    def validate(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.ValidationOutcome:
+        """Return XSD validity for the attribute section or declared element."""
+        from pyxsd.xdm.schema import SchemaPool
+
+        _check_call(input, context)
+        _input_tree(input, self.adapter_id)
+        self.schema.require_valid()
+        pool = SchemaPool.from_schema(self.schema)
+        if pool.get_element(self.element_name) is not None:
+            return _validate_grammar(input, context, self.schema, self.adapter_id, "xsd-invalid")
+        return _validate_xsd_attribute_section(input, context, self.schema, self.adapter_id, pool)
+
+
+def _validate_xsd_attribute_section(
+    input: _pipeline.AdapterInput,
+    context: _pipeline.AdapterContext,
+    schema: _XsdSchema,
+    adapter_id: str,
+    pool: SchemaPool,
+) -> _pipeline.ValidationOutcome:
+    """Assess a virtual owner's attributes against global declarations.
+
+    The native global-attribute adapters (declaration lookup, declared
+    datatype, occurrence annotations) come from the shared XDM schema pool.
+    The result is a normal native :class:`Document`/XDM capture projected by
+    the same grammar report and validated-view helpers as element validation,
+    so candidate provenance translation and independent bindings behave the
+    same on this path.
+    """
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from pyxsd.document import Document
+    from pyxsd.locations import ParseProvenance
+    from pyxsd.namespaces import local_name
+    from pyxsd.pipeline.adapters import ValidationOutcome
+    from pyxsd.pipeline.documents import ValidatedXdmView
+    from pyxsd.resource_policy import new_validation_report
+    from pyxsd.xdm.document import _capture_element
+
+    element = _convert_tree(input, schema, adapter_id)
+    report = new_validation_report(schema.resource_policy)
+    provenance = ParseProvenance(element, None)
+    typed: dict[str, object] = {}
+    for name, lexical in element.attrib.items():
+        declaration = pool.get_attribute(name)
+        location = provenance.source_location(element)
+        assert location is not None
+        location = replace(location, attribute=name)
+        if declaration is None:
+            report.add_error(
+                f"attribute {name!r} has no global declaration in the schema",
+                code="unknown-attribute",
+                element=local_name(name),
+                location=location,
+            )
+            continue
+        type_adapter = declaration.type
+        if type_adapter is None or not type_adapter.is_valid(lexical):
+            report.add_error(
+                f"attribute {name!r} is not valid against its declared type",
+                code="invalid-attribute",
+                element=local_name(name),
+                location=location,
+            )
+            continue
+        typed[name] = type_adapter.cast(lexical)
+    bound = SimpleNamespace(
+        _name_=element.tag,
+        _attribs_=typed,
+        _children_=(),
+        _value_=None,
+        _tail_=None,
+    )
+    capture = _capture_element(element, bound, None)
+    document = Document(
+        schema,
+        bound,
+        element,
+        report,
+        provenance=provenance,
+        xdm_capture=capture,
+    )
+    xdm = document.to_xdm()
+    return ValidationOutcome(
+        _validity(document.is_valid),
+        _grammar_report(document, xdm, "xsd-invalid"),
+        native_report=document.report,
+        native_document=document,
+        validated_view=ValidatedXdmView(
+            action_id=context.action_id,
+            xdm=xdm,
+            source=input.document.provenance,
+            schema_pool=schema,
+        ),
+        binding=bound,
         occurrence=input.occurrence,
     )
 

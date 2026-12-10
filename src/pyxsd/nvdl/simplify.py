@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from typing import Literal
 from xml.etree import ElementTree as ET
 
 from pyxsd.locations import IssueLocation
@@ -188,7 +189,10 @@ class _ModeAllocator:
 
 
 def simplify_script(
-    script: FullNvdlScript, *, limits: NvdlLimits | None = None
+    script: FullNvdlScript,
+    *,
+    limits: NvdlLimits | None = None,
+    _attribute_default: Literal["attach", "reject"] = "attach",
 ) -> SimpleNvdlScript:
     """Simplify a full-syntax NVDL script into simple-syntax semantics.
 
@@ -196,7 +200,10 @@ def simplify_script(
     (see the module documentation) and returns the immutable
     :class:`SimpleNvdlScript` consumed by dispatch.  ``limits`` defaults to
     :class:`~pyxsd.nvdl.NvdlLimits` defaults; ``max_modes`` bounds the
-    authored, implicit, and lifted simple modes.
+    authored, implicit, and lifted simple modes.  The private
+    ``_attribute_default`` selects the implicit attribute rule (``attach``
+    normally, ``reject`` for a nested attribute schema); it never changes an
+    explicitly authored ``anyNamespace`` attribute rule.
 
     :raises NvdlScriptError: When the script is structurally inconsistent,
         references an undefined top-level mode, defines a top-level mode
@@ -217,7 +224,7 @@ def simplify_script(
     _split_matches(working)
     _flatten_modes(working)
     _check_competition(working)
-    _apply_default_rules(working)
+    _apply_default_rules(working, attribute_default=_attribute_default)
     _lower_allow_reject(working)
     _default_use_modes(working)
     return _build_simple(working)
@@ -761,7 +768,9 @@ def _default_rule(kind: str, match: str, location: IssueLocation | None) -> _Rul
     )
 
 
-def _apply_default_rules(script: _Script) -> None:
+def _apply_default_rules(
+    script: _Script, *, attribute_default: Literal["attach", "reject"]
+) -> None:
     for mode in script.modes:
         matches = {
             rule.match[0] for rule in mode.rules if rule.kind == "anyNamespace" and rule.match
@@ -769,7 +778,7 @@ def _apply_default_rules(script: _Script) -> None:
         if "elements" not in matches:
             mode.rules.append(_default_rule("reject", "elements", mode.location))
         if "attributes" not in matches:
-            mode.rules.append(_default_rule("attach", "attributes", mode.location))
+            mode.rules.append(_default_rule(attribute_default, "attributes", mode.location))
 
 
 # -- clause 6.4.13 allow and reject -----------------------------------------------------------------------------------------

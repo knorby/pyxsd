@@ -534,7 +534,79 @@ def test_xsd_explicit_virtual_element_valid_and_invalid(xml, validity):
     assert snapshot(candidate.document) == before
 
 
-def test_xsd_without_virtual_element_declaration_is_invalid_not_rewritten():
+GLOBAL_ATTRIBUTE_XSD = (
+    f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="urn:attrs">'
+    '<xs:attribute name="int" type="xs:int"/>'
+    '<xs:attribute name="flag" type="xs:boolean"/>'
+    '<xs:attribute name="date" type="xs:date"/>'
+    "</xs:schema>"
+)
+
+
+@pytest.mark.parametrize(
+    "xml,validity",
+    [
+        (
+            '<root xmlns:g="urn:attrs" g:int="7" g:flag="true" g:date="2024-01-02"/>',
+            Validity.VALID,
+        ),
+        (
+            '<root xmlns:g="urn:attrs" g:int="7" g:flag="maybe" g:date="2024-01-02"/>',
+            Validity.INVALID,
+        ),
+    ],
+)
+def test_xsd_global_attribute_declarations_validate_without_virtual_element(xml, validity):
+    candidate, document = attribute_candidate(xml)
+    entry = load_text(GLOBAL_ATTRIBUTE_XSD, "application/xml", attribute_mode=True)
+    assert entry.attribute_mode is True
+    assert entry.schema.content == GLOBAL_ATTRIBUTE_XSD.encode()
+    before_candidate = snapshot(candidate.document)
+    before_document = snapshot(document.tree)
+    adapter = XsdCandidateAdapter()
+    outcome = adapter.validate(candidate, context_for(entry, document))
+    assert outcome.validity is validity
+    assert outcome.native_document is not None
+    assert outcome.validated_view is not None
+    assert_attribute_provenance(candidate, outcome, document)
+    if validity is Validity.INVALID:
+        assert outcome.report.issues
+        assert all(issue.code == "xsd-invalid" for issue in outcome.report.issues)
+    else:
+        assert outcome.report.issues == ()
+    assert snapshot(candidate.document) == before_candidate
+    assert snapshot(document.tree) == before_document
+
+    second = adapter.validate(candidate, context_for(entry, document))
+    assert second.binding is not outcome.binding
+    assert second.native_document is not outcome.native_document
+    assert second.validated_view is not None
+    assert outcome.validated_view is not None
+    assert second.validated_view.xdm is not outcome.validated_view.xdm
+
+
+def test_xsd_attribute_section_validator_guards_its_inputs():
+    from pyxsd.pipeline.native import _XsdAttributeSectionValidator
+    from pyxsd.schema import Schema
+
+    native = Schema.compile(io.StringIO(GLOBAL_ATTRIBUTE_XSD))
+    with pytest.raises(TypeError, match="compiled Schema"):
+        _XsdAttributeSectionValidator(object(), f"{{{INSTANCE_NS}}}virtualElement")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="element_name"):
+        _XsdAttributeSectionValidator(native, "")
+
+
+def test_xsd_global_attribute_schema_keeps_ordinary_root_validation():
+    from pyxsd.schema import Schema
+
+    native = Schema.compile(io.StringIO(GLOBAL_ATTRIBUTE_XSD))
+    document = native.parse(
+        io.StringIO(f'<virtualElement xmlns="{INSTANCE_NS}" xmlns:g="urn:attrs" g:int="7"/>')
+    )
+    assert not document.is_valid
+
+
+def test_xsd_without_declaration_rejects_unknown_global_attribute():
     candidate, document = attribute_candidate('<root code="7"/>')
     schema_text = (
         f'<xs:schema xmlns:xs="{XSD_NS}"><xs:element name="root">'
@@ -554,6 +626,7 @@ def test_xsd_without_virtual_element_declaration_is_invalid_not_rewritten():
     outcome = XsdCandidateAdapter().validate(candidate, context_for(entry, document))
     assert outcome.validity is Validity.INVALID
     assert outcome.native_document is not None
+    assert outcome.report.issues
 
 
 # -- Schematron attributes --------------------------------------------------------------------

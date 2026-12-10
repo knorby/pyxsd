@@ -661,16 +661,21 @@ class XsdCandidateAdapter:
     def validate(self, candidate: NvdlCandidate, context: CandidateContext) -> ValidationOutcome:
         """Validate *candidate* with XSD and translate view provenance.
 
-        Native engine failures propagate unchanged as operational
-        errors; document invalidity returns ``Validity.INVALID`` with
-        the native report and captured view.
+        An attribute-section candidate uses the native global-attribute
+        seam when the authored schema has no declaration for the
+        synthesized NVDL owner; an explicitly declared owner still uses
+        ordinary XSD element semantics.  No rewrite or synthetic
+        declaration is applied to the authored schema.  Native engine
+        failures propagate unchanged as operational errors; document
+        invalidity returns ``Validity.INVALID`` with the native report
+        and captured view.
 
         :raises AdapterExecutionError: ``reason="view"`` when the
             compiled entry holds no native XSD schema or the outcome
             has no view; ``reason="provenance"`` for original-document
             or translation failures.
         """
-        from pyxsd.pipeline.native import XsdValidator
+        from pyxsd.pipeline.native import XsdValidator, _XsdAttributeSectionValidator
         from pyxsd.schema import Schema
 
         native = context.compiled.native
@@ -679,7 +684,12 @@ class XsdCandidateAdapter:
         original, adapter_input, adapter_context = _candidate_call(
             candidate, context, self.adapter_id
         )
-        outcome = XsdValidator(native).validate(adapter_input, adapter_context)
+        if context.compiled.attribute_mode:
+            outcome = _XsdAttributeSectionValidator(
+                native, f"{{{INSTANCE_NS}}}virtualElement"
+            ).validate(adapter_input, adapter_context)
+        else:
+            outcome = XsdValidator(native).validate(adapter_input, adapter_context)
         return _with_translated_provenance(candidate, outcome, original, self.adapter_id)
 
 
@@ -946,7 +956,11 @@ class NestedNvdlCandidateAdapter:
             resource_policy=context.resource_policy,
             limits=context.limits,
         )
-        simple = simplify_script(full, limits=context.limits)
+        simple = simplify_script(
+            full,
+            limits=context.limits,
+            _attribute_default="reject" if context.attribute_mode else "attach",
+        )
         if context.attribute_mode:
             simple = _attribute_wrapper_script(simple)
         program = NvdlProgram._from_simple(simple, loader=context.loader, limits=context.limits)

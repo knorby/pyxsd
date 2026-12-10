@@ -27,12 +27,14 @@ from pyxsd.nvdl.adapters import (
 )
 from pyxsd.nvdl.schemas import CandidateContext
 from pyxsd.pipeline import (
+    AdapterExecutionError,
     DocumentProvenance,
     FormatRef,
     GroupMode,
     GroupNode,
     Pipeline,
     PipelineDocument,
+    PipelineExecutionError,
     PlanDefinitionError,
     SourceRef,
     ValidateNode,
@@ -472,6 +474,59 @@ def test_no_duties_plan_is_one_internal_validate_node():
     assert result.views["nvdl/no-duties"] == (None,)
     assert result.original_document is document
     assert result.final_document is document
+
+
+@pytest.mark.parametrize("same_xml", [False, True])
+def test_candidate_plan_rejects_execution_against_another_document(same_xml):
+    adapter = CountingXsdAdapter()
+    program = compile_text(ELEMENT_SCRIPT, adapters=counting_registry(adapter))
+    document = pipeline_document("<root><item>x</item></root>")
+    other = pipeline_document(
+        "<root><item>x</item></root>" if same_xml else "<root><bad>x</bad></root>"
+    )
+    assert other is not document
+    plan = program.compile_plan(document)
+    before = snapshot(other.tree)
+
+    with pytest.raises(PipelineExecutionError) as caught:
+        Pipeline().run(plan, other)
+
+    cause = caught.value.cause
+    assert isinstance(cause, AdapterExecutionError)
+    assert cause.reason == "document"
+    assert cause.adapter_id == "pyxsd.nvdl.candidate"
+    assert caught.value.partial_result.original_document is other
+    assert adapter.validate_calls == []
+    assert snapshot(other.tree) == before
+
+    matched = Pipeline().run(plan, document)
+    assert matched.validity is Validity.VALID
+    assert len(adapter.validate_calls) == 1
+    assert f"nvdl/{adapter.validate_calls[0].candidate_id}" in plan.nodes
+
+
+@pytest.mark.parametrize("same_xml", [False, True])
+def test_no_duties_plan_rejects_execution_against_another_document(same_xml):
+    program = compile_text(ATTACH_ONLY_SCRIPT)
+    document = pipeline_document("<root><item>x</item></root>")
+    other = pipeline_document(
+        "<root><item>x</item></root>" if same_xml else "<root><bad>x</bad></root>"
+    )
+    plan = program.compile_plan(document)
+    before = snapshot(other.tree)
+
+    with pytest.raises(PipelineExecutionError) as caught:
+        Pipeline().run(plan, other)
+
+    cause = caught.value.cause
+    assert isinstance(cause, AdapterExecutionError)
+    assert cause.reason == "document"
+    assert cause.adapter_id == "pyxsd.nvdl.no-duties"
+    assert caught.value.partial_result.original_document is other
+    assert snapshot(other.tree) == before
+
+    matched = Pipeline().run(plan, document)
+    assert matched.validity is Validity.VALID
 
 
 def _both_spellings(path, content: bytes) -> dict[str, bytes]:

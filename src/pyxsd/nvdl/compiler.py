@@ -50,7 +50,7 @@ from pyxsd.pipeline.adapters import (
     ValidationReport,
 )
 from pyxsd.pipeline.documents import PipelineDocument
-from pyxsd.pipeline.errors import PlanDefinitionError
+from pyxsd.pipeline.errors import AdapterExecutionError, PlanDefinitionError
 from pyxsd.pipeline.plans import GroupMode, GroupNode, ProcessingPlan, ValidateNode
 from pyxsd.pipeline.values import Validity
 from pyxsd.xdm.nodes import NodeKind, XdmNode
@@ -121,12 +121,22 @@ class CandidateValidator:
     This is the D2 bridge owned by plan compilation.  ``candidate`` is the
     immutable temporary candidate, ``compiled`` its action's compiled schema
     entry, and ``adapter`` the concrete candidate adapter selected for the
-    entry's language.  The component kind is the constant
-    ``pyxsd.nvdl.candidate``; ``config_digest`` carries the canonical
-    program, dispatch, candidate, and compiled-schema identity.
+    entry's language.  ``document`` is the exact dispatch-time original
+    document; execution against any other object is rejected before a native
+    call.  The component kind is the constant ``pyxsd.nvdl.candidate``;
+    ``config_digest`` carries the canonical program, dispatch, candidate, and
+    compiled-schema identity.
     """
 
-    __slots__ = ("adapter", "candidate", "compiled", "config_digest", "limits", "loader")
+    __slots__ = (
+        "adapter",
+        "candidate",
+        "compiled",
+        "config_digest",
+        "document",
+        "limits",
+        "loader",
+    )
 
     adapter_id = "pyxsd.nvdl.candidate"
 
@@ -136,6 +146,7 @@ class CandidateValidator:
         compiled: CompiledCandidateSchema,
         adapter: CandidateSchemaAdapter,
         *,
+        document: PipelineDocument,
         config_digest: str,
         loader: NvdlSchemaLoader,
         limits: NvdlLimits,
@@ -143,6 +154,7 @@ class CandidateValidator:
         self.candidate = candidate
         self.compiled = compiled
         self.adapter = adapter
+        self.document = document
         self.config_digest = config_digest
         self.loader = loader
         self.limits = limits
@@ -150,11 +162,20 @@ class CandidateValidator:
     def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
         """Validate the held candidate against the authoritative input document.
 
-        ``input.document`` is the original document the executor is running;
-        it is passed unchanged as ``CandidateContext.original_document`` so the
-        concrete adapter derives its temporary candidate input from that
-        document's provenance, format, and resources.
+        ``input.document`` must be the exact document object the dispatch was
+        built from.  A different object, including an equal-structure re-parse,
+        raises an operational error before any native validation, so stale
+        candidate evidence can never label another document.
+
+        :raises AdapterExecutionError: ``reason="document"`` when the
+            executor input is not the dispatch-time original.
         """
+        if input.document is not self.document:
+            raise AdapterExecutionError(
+                "candidate validator was compiled for a different original document",
+                adapter_id=self.adapter_id,
+                reason="document",
+            )
         compiled = self.compiled
         if context.resource_policy is not None:
             resource_policy: ResourcePolicy | None = context.resource_policy
@@ -184,17 +205,33 @@ class CandidateValidator:
 
 
 class _NoDutiesValidator:
-    """The internal validator of a dispatch with no validate candidates."""
+    """The internal validator of a dispatch with no validate candidates.
 
-    __slots__ = ("config_digest",)
+    It accepts a genuinely empty duty set for the exact dispatch-time
+    document.  Execution against any other document object is operational
+    failure, never a no-duty VALID verdict.
+    """
+
+    __slots__ = ("config_digest", "document")
 
     adapter_id = "pyxsd.nvdl.no-duties"
 
-    def __init__(self, config_digest: str) -> None:
+    def __init__(self, config_digest: str, document: PipelineDocument) -> None:
         self.config_digest = config_digest
+        self.document = document
 
     def validate(self, input: AdapterInput, context: AdapterContext) -> ValidationOutcome:
-        """Accept the input with an empty report and no view."""
+        """Accept the matching input with an empty report and no view.
+
+        :raises AdapterExecutionError: ``reason="document"`` when the
+            executor input is not the dispatch-time original.
+        """
+        if input.document is not self.document:
+            raise AdapterExecutionError(
+                "no-duty validator was compiled for a different original document",
+                adapter_id=self.adapter_id,
+                reason="document",
+            )
         return ValidationOutcome(Validity.VALID, ValidationReport())
 
 
@@ -419,7 +456,11 @@ class NvdlProgram:
         """Build the D2 plan graph for one already-matched dispatch."""
         if not dispatch.candidates:
             config_digest = _digest((self._identity, dispatch.identity, "nvdl/no-duties"))
-            node = ValidateNode("nvdl/no-duties", "input", _NoDutiesValidator(config_digest))
+            node = ValidateNode(
+                "nvdl/no-duties",
+                "input",
+                _NoDutiesValidator(config_digest, dispatch.document),
+            )
             return ProcessingPlan({node.id: node}, node.id)
         nodes: dict[str, ValidateNode | GroupNode] = {}
         children: list[str] = []
@@ -433,6 +474,7 @@ class NvdlProgram:
                 candidate,
                 compiled,
                 adapter,
+                document=dispatch.document,
                 config_digest=config_digest,
                 loader=self._loader,
                 limits=self._limits,

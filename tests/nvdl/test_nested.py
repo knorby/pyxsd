@@ -90,6 +90,32 @@ PARENT_ATTRIBUTE_SCRIPT = (
     "</anyNamespace></mode></rules>"
 )
 
+CHILD_NAMESPACE_ATTRIBUTE_SCRIPT = (
+    f'<rules xmlns="{NVDL_NS}" startMode="c"><mode name="c">'
+    '<namespace ns="urn:a" match="attributes"><validate schema="a.rng" useMode="c"/></namespace>'
+    '<namespace ns="urn:b" match="attributes"><validate schema="b.rng" useMode="c"/></namespace>'
+    "</mode></rules>"
+)
+
+EXPLICIT_ATTACH_ATTRIBUTE_SCRIPT = (
+    f'<rules xmlns="{NVDL_NS}" startMode="c"><mode name="c">'
+    '<namespace ns="urn:a" match="attributes"><validate schema="a.rng" useMode="c"/></namespace>'
+    '<namespace ns="urn:b" match="attributes"><validate schema="b.rng" useMode="c"/></namespace>'
+    '<anyNamespace match="attributes"><attach/></anyNamespace>'
+    "</mode></rules>"
+)
+
+NAMESPACE_ATTRIBUTE_SCHEMAS = {
+    "a.rng": (
+        f'<grammar xmlns="{RNG_NS}" xmlns:a="urn:a"><start>'
+        '<attribute name="a:att"><text/></attribute></start></grammar>'
+    ),
+    "b.rng": (
+        f'<grammar xmlns="{RNG_NS}" xmlns:b="urn:b"><start>'
+        '<attribute name="b:att"><text/></attribute></start></grammar>'
+    ),
+}
+
 
 def pipeline_document(xml: str) -> PipelineDocument:
     return PipelineDocument(
@@ -264,6 +290,53 @@ def test_nested_attribute_applies_child_start_mode_to_virtual_owner(tmp_path, xm
         node_id for node_id in native.actions if node_id == "group" or node_id.startswith("nvdl/")
     }
     assert len(native.actions) == 2
+
+
+@pytest.mark.parametrize(
+    "xml,expected",
+    [
+        ('<root xmlns:a="urn:a" a:att="x"/>', Validity.VALID),
+        ('<root xmlns:c="urn:c" c:att="x"/>', Validity.INVALID),
+        ('<root att="x"/>', Validity.INVALID),
+    ],
+)
+def test_nested_attribute_default_rejects_unmatched_attributes(tmp_path, xml, expected):
+    for name, content in NAMESPACE_ATTRIBUTE_SCHEMAS.items():
+        write(tmp_path, name, content)
+    write(tmp_path, "child-attr.nvdl", CHILD_NAMESPACE_ATTRIBUTE_SCRIPT)
+    parent = write(tmp_path, "parent.nvdl", PARENT_ATTRIBUTE_SCRIPT)
+    program = nvdl.compile(str(parent))
+    document = pipeline_document(xml)
+    dispatch = program.dispatch(document)
+    result = Pipeline().run(program.compile_plan(document, dispatch=dispatch), document)
+    assert result.validity is expected
+    native = result.native_reports[f"nvdl/{dispatch.candidates[0].candidate_id}"][0]
+    assert type(native) is PipelineResult
+    assert native.validity is expected
+    if expected is Validity.INVALID:
+        assert native.report.issues
+        assert all(issue.code == "nvdl-predefined-reject" for issue in native.report.issues)
+        assert set(native.actions) != {"nvdl/no-duties"}
+
+
+@pytest.mark.parametrize(
+    "xml",
+    ['<root xmlns:c="urn:c" c:att="x"/>', '<root att="x"/>'],
+)
+def test_nested_attribute_explicit_attach_remains_attach(tmp_path, xml):
+    for name, content in NAMESPACE_ATTRIBUTE_SCHEMAS.items():
+        write(tmp_path, name, content)
+    write(tmp_path, "child-attr.nvdl", EXPLICIT_ATTACH_ATTRIBUTE_SCRIPT)
+    parent = write(tmp_path, "parent.nvdl", PARENT_ATTRIBUTE_SCRIPT)
+    program = nvdl.compile(str(parent))
+    document = pipeline_document(xml)
+    dispatch = program.dispatch(document)
+    result = Pipeline().run(program.compile_plan(document, dispatch=dispatch), document)
+    assert result.validity is Validity.VALID
+    native = result.native_reports[f"nvdl/{dispatch.candidates[0].candidate_id}"][0]
+    assert type(native) is PipelineResult
+    assert native.validity is Validity.VALID
+    assert set(native.actions) == {"nvdl/no-duties"}
 
 
 # -- cycles, depth, capabilities ---------------------------------------------------------
