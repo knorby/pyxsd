@@ -28,7 +28,7 @@ def test_comment_in_prolog_is_ignored(xml_document):
     assert report.issues == ()
 
 
-def test_xml_model_produces_association_and_stylesheet_alone_produces_none(xml_document):
+def test_xml_model_and_stylesheet_produce_associations_in_prolog_order(xml_document):
     report = discover(
         xml_document(
             '<?xml-model href="s.xsd"?><?xml-stylesheet href="s.xsl" type="text/xsl"?><root/>'
@@ -36,7 +36,11 @@ def test_xml_model_produces_association_and_stylesheet_alone_produces_none(xml_d
     )
     assert report.catalogs == ()
     assert [m.href for m in report.xml_models] == ["s.xsd"]
-    assert report.associations == report.xml_models
+    assert [s.href for s in report.stylesheets] == ["s.xsl"]
+    assert [type(a).__name__ for a in report.associations] == [
+        "XmlModelAssociation",
+        "StylesheetAssociation",
+    ]
     assert report.issues == ()
 
 

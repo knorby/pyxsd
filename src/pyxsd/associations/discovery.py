@@ -29,6 +29,17 @@ original prolog order, interleaved with catalogs in
 malformed pseudo-attributes become issues instead.  Each accepted
 ``xml-model`` association records its group selection for the
 requested group in the report's decisions.
+
+Prolog ``xml-stylesheet`` instructions follow the same pattern and
+become ``StylesheetAssociation`` values interleaved in the same prolog
+order; unknown pseudo-attributes and invalid ``alternate``/``title``
+combinations become issues instead of executable associations.
+
+After the prolog associations, XSD instance hints are read from the
+original root element's ``xsi:schemaLocation`` and
+``xsi:noNamespaceSchemaLocation`` attributes and appended in
+attribute-pair order as ``XsdAssociation`` values.  Malformed hints
+become issues; the XDM tree is never edited.
 """
 
 from __future__ import annotations
@@ -50,10 +61,17 @@ from pyxsd.associations.model import (
     CatalogAssociation,
     GroupDecision,
     PseudoAttributeSet,
+    StylesheetAssociation,
     XmlModelAssociation,
+    XsdAssociation,
 )
 from pyxsd.associations.pseudo import PseudoAttributeError, parse_pseudo_attributes
+from pyxsd.associations.stylesheet import (
+    parse_stylesheet_association,
+    validate_stylesheet_attributes,
+)
 from pyxsd.associations.xml_model import decide_xml_model_group, parse_xml_model_association
+from pyxsd.associations.xsd import extract_xsd_associations
 from pyxsd.locations import IssueLocation
 from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
@@ -62,7 +80,8 @@ __all__ = ["discover"]
 
 _CATALOG_TARGET = "oasis-xml-catalog"
 _XML_MODEL_TARGET = "xml-model"
-_URI_BEARING_TARGETS = frozenset({_XML_MODEL_TARGET, "xml-stylesheet"})
+_STYLESHEET_TARGET = "xml-stylesheet"
+_URI_BEARING_TARGETS = frozenset({_XML_MODEL_TARGET, _STYLESHEET_TARGET})
 _KNOWN_TARGETS = _URI_BEARING_TARGETS | {_CATALOG_TARGET}
 
 
@@ -94,11 +113,12 @@ def discover(
     the pipeline provenance source identity for a
     :class:`~pyxsd.pipeline.PipelineDocument`, else the XDM document's
     source name.  Issues are reported in examination order: prolog
-    catalog findings in document order, then out-of-prolog findings in
-    document order.  Each finding carries the processing instruction's
-    ``target`` and candidate ``ordinal`` and a bounded excerpt;
-    document-level findings also carry the exact lexical location.
-    Malformed catalog and ``xml-model`` pseudo-attributes become
+    findings in document order, then XSD instance-hint findings from the
+    root element, then out-of-prolog findings in document order.
+    Processing-instruction findings carry the instruction's ``target``
+    and candidate ``ordinal`` and a bounded excerpt; document-level
+    findings also carry the exact lexical location.  Malformed catalog,
+    ``xml-model``, and ``xml-stylesheet`` pseudo-attributes become
     ``association-pseudo-attributes-invalid`` issues rather than
     raising; pseudo-attribute budget exhaustion still raises
     ``AssociationLimitError``.  Nothing is resolved, fetched, compiled,
@@ -114,7 +134,9 @@ def discover(
     effective_limits = AssociationLimits() if limits is None else limits
     content = xdm_document.source_index.content
     facts = scan_prolog(content)
-    associations: list[CatalogAssociation | XmlModelAssociation] = []
+    associations: list[
+        CatalogAssociation | XmlModelAssociation | StylesheetAssociation | XsdAssociation
+    ] = []
     decisions: list[GroupDecision] = []
     issues: list[AssociationIssue] = []
 
@@ -216,6 +238,22 @@ def discover(
             )
         )
 
+    def accept_stylesheet(
+        node: XdmNode,
+        record: PiByteSpan | None,
+        attributes: PseudoAttributeSet,
+        ordinal: int,
+    ) -> None:
+        check_association_limit(_STYLESHEET_TARGET, ordinal)
+        associations.append(
+            parse_stylesheet_association(
+                attributes,
+                ordinal=ordinal,
+                content=node.string_value,
+                source_location=location_for(record),
+            )
+        )
+
     def is_late(record: PiByteSpan, uri_boundary: int | None) -> bool:
         if facts.doctype_end is not None and record.start >= facts.doctype_end:
             return True
@@ -275,6 +313,41 @@ def discover(
                     )
                     continue
                 accept_xml_model(node, record, attributes, ordinal)
+            else:
+                try:
+                    attributes = parse_pseudo_attributes(
+                        node.string_value,
+                        target=_STYLESHEET_TARGET,
+                        ordinal=ordinal,
+                        limits=effective_limits,
+                    )
+                except PseudoAttributeError as error:
+                    issues.append(
+                        AssociationIssue(
+                            error.code,
+                            error.message,
+                            target=_STYLESHEET_TARGET,
+                            ordinal=ordinal,
+                            location=location_for(record),
+                            excerpt=_excerpt(_STYLESHEET_TARGET, node.string_value),
+                        )
+                    )
+                    continue
+                validation = validate_stylesheet_attributes(attributes)
+                if validation is not None:
+                    code, message = validation
+                    issues.append(
+                        AssociationIssue(
+                            code,
+                            message,
+                            target=_STYLESHEET_TARGET,
+                            ordinal=ordinal,
+                            location=location_for(record),
+                            excerpt=_excerpt(_STYLESHEET_TARGET, node.string_value),
+                        )
+                    )
+                    continue
+                accept_stylesheet(node, record, attributes, ordinal)
             continue
         try:
             attributes = parse_pseudo_attributes(
@@ -336,6 +409,17 @@ def discover(
             )
         else:
             accept_catalog(node, record, attributes, ordinal, ordering_valid=True)
+
+    root_element: XdmNode | None = None
+    for child in xdm_document.children:
+        if child.kind is NodeKind.ELEMENT:
+            root_element = child
+            break
+    xsd_associations, xsd_issues = extract_xsd_associations(root_element)
+    issues.extend(xsd_issues)
+    for association in xsd_associations:
+        check_association_limit(association.source, association.ordinal)
+        associations.append(association)
 
     prolog_ids = {id(node) for node in prolog_pis}
     for node in _walk(xdm_document):

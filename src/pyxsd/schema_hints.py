@@ -13,6 +13,7 @@ report (instance-phase code never writes ``schema.report`` directly).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +92,36 @@ def schema_location_info(
     return None
 
 
+def schema_location_pairs_from_attributes(
+    attributes: Mapping[str, str],
+) -> list[tuple[str | None, str]]:
+    """Returns every ``(namespace, location)`` hint in an attribute mapping.
+
+    This is the shared pair tokenization behind
+    :func:`schema_location_pairs`, factored over any mapping keyed by
+    Clark attribute names so read-only consumers (association discovery
+    over an immutable XDM tree) tokenize hints identically without going
+    through the mutating repair path in :func:`schema_location_info`.
+    It is deliberately not a public export.
+
+    ``xsi:schemaLocation`` contributes its namespace/location pairs only
+    when the token count is even; a ``schemaLocation`` with an odd token
+    count contributes nothing.  ``xsi:noNamespaceSchemaLocation`` yields
+    a single pair with ``None`` for the namespace, appended last.
+    """
+    pairs: list[tuple[str | None, str]] = []
+    schemaLocationTag = attributes.get(clark(XSI_NS, "schemaLocation"))
+    if schemaLocationTag:
+        tokens = schemaLocationTag.split()
+        if len(tokens) % 2 == 0:
+            for i in range(0, len(tokens), 2):
+                pairs.append((tokens[i] or None, tokens[i + 1]))
+    noNamespace = attributes.get(clark(XSI_NS, "noNamespaceSchemaLocation"))
+    if noNamespace:
+        pairs.append((None, noNamespace))
+    return pairs
+
+
 def schema_location_pairs(xml_root: Any) -> list[tuple[str | None, str]]:
     """Returns every ``(namespace, location)`` hint in the instance.
 
@@ -98,17 +129,7 @@ def schema_location_pairs(xml_root: Any) -> list[tuple[str | None, str]]:
     pairs; ``xsi:noNamespaceSchemaLocation`` yields a single pair
     with ``None`` for the namespace.
     """
-    pairs: list[tuple[str | None, str]] = []
-    schemaLocationTag = xml_root.attrib.get(clark(XSI_NS, "schemaLocation"))
-    if schemaLocationTag:
-        tokens = schemaLocationTag.split()
-        if len(tokens) % 2 == 0:
-            for i in range(0, len(tokens), 2):
-                pairs.append((tokens[i] or None, tokens[i + 1]))
-    noNamespace = xml_root.attrib.get(clark(XSI_NS, "noNamespaceSchemaLocation"))
-    if noNamespace:
-        pairs.append((None, noNamespace))
-    return pairs
+    return schema_location_pairs_from_attributes(xml_root.attrib)
 
 
 def _hint_reference(location: str, base_dir: Path | None) -> str:

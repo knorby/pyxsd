@@ -18,12 +18,24 @@ __all__ = [
     "PseudoAttribute",
     "PseudoAttributeSet",
     "SchemaLanguage",
+    "StylesheetAssociation",
     "XmlModelAssociation",
+    "XsdAssociation",
+    "XsdHintSource",
 ]
 
 #: Schema languages an ``xml-model`` association can declare.  The values
 #: are stable identifiers shared with the resolved-program contract.
 SchemaLanguage = Literal["xsd", "rng", "rnc", "schematron", "nvdl"]
+
+#: The root-attribute origin of an :class:`XsdAssociation` hint.
+XsdHintSource = Literal["schemaLocation", "noNamespaceSchemaLocation"]
+
+#: Stylesheet media types discovery treats as supported XSLT evidence.  A
+#: missing type and ``application/xml`` are also supported in this narrow
+#: discovery sense: their actual stylesheet language is undetermined
+#: pending later root evidence, not ruled out.
+_SUPPORTED_STYLESHEET_TYPES = frozenset({"text/xsl", "application/xslt+xml", "application/xml"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +235,75 @@ class XmlModelAssociation:
 
 
 @dataclass(frozen=True, slots=True)
+class StylesheetAssociation:
+    """One accepted ``xml-stylesheet`` processing instruction.
+
+    ``href`` is the required decoded ``href`` pseudo-attribute exactly as
+    authored, including fragment-only values.  ``type`` is the optional
+    advisory media type and is ``None`` when the pseudo-attribute is
+    absent; missing ``title``, ``media``, and ``charset`` are likewise
+    ``None`` and present values are retained exactly as authored.
+    ``alternate`` is ``True`` only for ``alternate="yes"``, which discovery
+    accepts only with a nonempty ``title``.  ``ordinal`` is the candidate
+    processing-instruction ordinal, ``pseudo_attributes`` is the raw
+    parsed pseudo-attribute set, ``content`` is the original
+    processing-instruction content, and ``source_location`` is the exact
+    lexical location, or ``None`` when the document has no lexical source.
+    Discovery never selects a primary stylesheet from ``alternate``,
+    ``title``, ``media``, or prolog position, and never executes one.
+    """
+
+    href: str
+    ordinal: int
+    target: ClassVar[str] = "xml-stylesheet"
+    type: str | None = None
+    title: str | None = None
+    media: str | None = None
+    charset: str | None = None
+    alternate: bool = False
+    pseudo_attributes: PseudoAttributeSet = PseudoAttributeSet()
+    content: str = ""
+    source_location: IssueLocation | None = None
+
+    @property
+    def supported(self) -> bool:
+        """Whether the declared media type is not known to be unsupported.
+
+        ``text/xsl`` and ``application/xslt+xml`` declare XSLT.  A missing
+        type and ``application/xml`` are also supported in this discovery
+        sense: they declare no language yet and later root evidence
+        decides.  Every other media type (including the empty string)
+        remains visible with ``supported`` false and is never treated as
+        XSLT.
+        """
+        return self.type is None or self.type in _SUPPORTED_STYLESHEET_TYPES
+
+
+@dataclass(frozen=True, slots=True)
+class XsdAssociation:
+    """One accepted XSD instance hint from the original root element.
+
+    ``href`` is the hint location exactly as authored on the root's
+    ``xsi:schemaLocation`` or ``xsi:noNamespaceSchemaLocation``
+    attribute; for a ``schemaLocation`` pair, ``namespace`` is the pair's
+    namespace token, and for the no-namespace hint it is ``None``.
+    ``source`` names the attribute the hint came from.  ``ordinal`` is
+    the zero-based hint-pair index within the document's XSD hints
+    (``schemaLocation`` pairs first, then the no-namespace hint), not a
+    processing-instruction ordinal.  ``source_location`` is the original
+    root attribute's location when available, else ``None``.  Hints are
+    read without editing the XDM tree, and discovery neither resolves
+    nor compiles them.
+    """
+
+    href: str
+    namespace: str | None
+    source: XsdHintSource
+    ordinal: int
+    source_location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class GroupDecision:
     """The group-selection outcome for one ``xml-model`` association.
 
@@ -243,19 +324,23 @@ class AssociationReport:
 
     ``source`` names the document when known and ``group`` is the selected
     ``xml-model`` group, or ``None`` for the ungrouped selection.
-    ``associations`` holds accepted associations in document order,
-    ``issues`` holds ignored, invalid, or unsupported findings, and
-    ``decisions`` holds the per-association group-selection decisions for
-    accepted ``xml-model`` associations.  Sequences supplied for the
-    collections are copied into tuples.  The read-only :attr:`catalogs`
-    and :attr:`xml_models` properties return the
-    :class:`CatalogAssociation` and :class:`XmlModelAssociation` members
-    of ``associations``, each in order.
+    ``associations`` holds accepted associations in report order: prolog
+    associations in prolog order, followed by XSD attribute associations
+    in attribute-pair order.  ``issues`` holds ignored, invalid, or
+    unsupported findings, and ``decisions`` holds the per-association
+    group-selection decisions for accepted ``xml-model`` associations.
+    Sequences supplied for the collections are copied into tuples.  The
+    read-only :attr:`catalogs`, :attr:`xml_models`, :attr:`stylesheets`,
+    and :attr:`xsd_associations` properties return the members of each
+    association kind in ``associations``, each in order.
     """
 
     source: str | None = None
     group: str | None = None
-    associations: tuple[CatalogAssociation | XmlModelAssociation, ...] = ()
+    associations: tuple[
+        CatalogAssociation | XmlModelAssociation | StylesheetAssociation | XsdAssociation,
+        ...,
+    ] = ()
     issues: tuple[AssociationIssue, ...] = ()
     decisions: tuple[GroupDecision, ...] = ()
 
@@ -280,4 +365,22 @@ class AssociationReport:
             association
             for association in self.associations
             if isinstance(association, XmlModelAssociation)
+        )
+
+    @property
+    def stylesheets(self) -> tuple[StylesheetAssociation, ...]:
+        """The ``xml-stylesheet`` associations in :attr:`associations`, in order."""
+        return tuple(
+            association
+            for association in self.associations
+            if isinstance(association, StylesheetAssociation)
+        )
+
+    @property
+    def xsd_associations(self) -> tuple[XsdAssociation, ...]:
+        """The XSD instance-hint associations in :attr:`associations`, in order."""
+        return tuple(
+            association
+            for association in self.associations
+            if isinstance(association, XsdAssociation)
         )
