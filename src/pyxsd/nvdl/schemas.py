@@ -46,6 +46,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 from xml.etree import ElementTree as ET
 
+from pyxsd.associations.xml_model import RNC_MEDIA_TYPES as _SHARED_RNC_MEDIA_TYPES
+from pyxsd.associations.xml_model import XML_MEDIA_TYPES as _SHARED_XML_MEDIA_TYPES
 from pyxsd.catalog.errors import CatalogDefinitionError
 from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.locations import IssueLocation
@@ -62,7 +64,6 @@ from pyxsd.nvdl.adapters import CandidateAdapterRegistry, default_candidate_adap
 from pyxsd.nvdl.constants import (
     PREDEFINED_SCHEMA_NS,
     RELAXNG_COMPACT_LEGACY_MEDIA_TYPE,
-    RELAXNG_COMPACT_MEDIA_TYPE,
     STRUCTURE_NS,
     XML_MEDIA_TYPE,
 )
@@ -111,8 +112,11 @@ _LANGUAGE_BY_NAMESPACE = {
     PREDEFINED_SCHEMA_NS: "predefined",
 }
 
-_XML_MEDIA_TYPES = frozenset({XML_MEDIA_TYPE, "text/xml"})
-_RNC_MEDIA_TYPES = frozenset({RELAXNG_COMPACT_MEDIA_TYPE, RELAXNG_COMPACT_LEGACY_MEDIA_TYPE})
+#: Shared with association language evidence: one normalized table decides
+#: which media types are generic XML and which declare RELAX NG compact
+#: syntax (including the ``application/x-rnc`` alias).
+_XML_MEDIA_TYPES = _SHARED_XML_MEDIA_TYPES
+_RNC_MEDIA_TYPES = _SHARED_RNC_MEDIA_TYPES
 
 # The no-policy strict budget, matching the values the script parser uses.
 _STRICT_XML_LIMITS = XmlLimits(max_bytes=16 * 1024 * 1024, max_depth=256)

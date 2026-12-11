@@ -10,9 +10,23 @@ complete metadata.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pyxsd.exceptions import PyXSDError
 
-__all__ = ["AssociationError", "AssociationLimitError"]
+if TYPE_CHECKING:
+    from pyxsd.associations.model import AssociationReport
+    from pyxsd.associations.resolution import (
+        CatalogAssociation,
+        ResolvedAssociations,
+        StylesheetAssociation,
+        XmlModelAssociation,
+        XsdAssociation,
+    )
+    from pyxsd.locations import IssueLocation
+    from pyxsd.pipeline.errors import Remediation
+
+__all__ = ["AssociationError", "AssociationLimitError", "AssociationResolutionError"]
 
 
 class AssociationError(PyXSDError):
@@ -58,3 +72,53 @@ class AssociationLimitError(AssociationError):
         # BaseException pickles with the message alone, which cannot rebuild
         # the typed attributes through this constructor.
         return type(self), (self.budget, self.configured, self.observed, self.target, self.ordinal)
+
+
+class AssociationResolutionError(AssociationError):
+    """Enabled association resolution failed operationally.
+
+    ``code`` is a stable machine-readable identifier: a resource that the
+    policy denied or could not supply is
+    ``association-resource-denied``, a missing fragment target is
+    ``association-resource-unavailable``, and language outcomes are
+    ``association-language-unsupported`` and
+    ``association-language-ambiguous``.  ``report`` is the discovery report
+    being resolved and ``partial`` is the partially resolved result
+    assembled before the failure, when available; neither manufactures a
+    validation verdict for the instance.  ``association`` is the original
+    discovered occurrence that failed, and ``location`` is its source
+    location (taken from the association when not given explicitly).
+    ``remediation`` is display-only guidance for the caller.
+
+    :raises TypeError: ``remediation`` is not a
+        :class:`~pyxsd.pipeline.Remediation` or ``None``.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        report: AssociationReport | None = None,
+        partial: ResolvedAssociations | None = None,
+        association: CatalogAssociation
+        | XmlModelAssociation
+        | StylesheetAssociation
+        | XsdAssociation
+        | None = None,
+        location: IssueLocation | None = None,
+        remediation: Remediation | None = None,
+    ) -> None:
+        if remediation is not None:
+            from pyxsd.pipeline.errors import Remediation as _Remediation
+
+            if type(remediation) is not _Remediation:
+                raise TypeError("remediation must be a Remediation or None")
+        super().__init__(message)
+        self.code = code
+        self.report = report
+        self.partial = partial
+        self.association = association
+        self.location = (
+            location if location is not None else getattr(association, "source_location", None)
+        )
+        self.remediation = remediation
