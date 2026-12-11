@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import codecs
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from xml.parsers import expat
 
@@ -159,27 +160,70 @@ def _decode_source(content: bytes) -> tuple[str, int]:
     return _declared_encoding(content), 0
 
 
-def _line_column(text_prefix: str) -> tuple[int, int]:
-    """Return the one-based ``(line, column)`` just past *text_prefix*."""
-    line = 1
-    column = 1
-    position = 0
-    while position < len(text_prefix):
-        character = text_prefix[position]
-        if character == "\r":
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+
+
+class _TextSpanLocator:
+    """Convert byte spans in one source to character spans, decoding once.
+
+    The source is decoded a single time to precompute line starts for
+    ``bisect`` lookups.  A monotone cursor converts byte offsets to
+    character offsets by decoding only the slice since the previous
+    offset; an out-of-order offset resets the cursor to the start of
+    the decodable source and decodes from there.
+    """
+
+    def __init__(self, content: bytes) -> None:
+        encoding, offset = _decode_source(content)
+        self._content = content
+        self._encoding = encoding
+        self._offset = offset
+        self._cursor_byte = offset
+        self._cursor_char = 0
+        text = content[offset:].decode(encoding)
+        line_starts = [0]
+        line_numbers = [1]
+        line = 1
+        for match in _LINE_BREAK_RE.finditer(text):
             line += 1
-            column = 1
-            position += (
-                2 if position + 1 < len(text_prefix) and text_prefix[position + 1] == "\n" else 1
-            )
-        elif character == "\n":
-            line += 1
-            column = 1
-            position += 1
-        else:
-            column += 1
-            position += 1
-    return line, column
+            if match.group() == "\r\n":
+                # A position between CR and LF already begins the next
+                # line, matching a scan of the prefix ending there.
+                line_starts.append(match.start() + 1)
+                line_numbers.append(line)
+            line_starts.append(match.end())
+            line_numbers.append(line)
+        self._line_starts = line_starts
+        self._line_numbers = line_numbers
+
+    def text_span(self, span: PiByteSpan) -> SourceTextSpan:
+        """Return *span* as a character span in the decoded source."""
+        start = self._char_offset(span.start)
+        end = self._char_offset(span.end)
+        start_line, start_column = self._line_column(start)
+        end_line, end_column = self._line_column(end)
+        return SourceTextSpan(
+            start=start,
+            end=end,
+            line=start_line,
+            column=start_column,
+            end_line=end_line,
+            end_column=end_column,
+        )
+
+    def _char_offset(self, byte_offset: int) -> int:
+        if byte_offset < self._cursor_byte:
+            self._cursor_byte = self._offset
+            self._cursor_char = 0
+        if byte_offset > self._cursor_byte:
+            decoded = self._content[self._cursor_byte : byte_offset].decode(self._encoding)
+            self._cursor_char += len(decoded)
+            self._cursor_byte = byte_offset
+        return self._cursor_char
+
+    def _line_column(self, position: int) -> tuple[int, int]:
+        index = bisect_right(self._line_starts, position) - 1
+        return self._line_numbers[index], position - self._line_starts[index] + 1
 
 
 def byte_span_to_text_span(content: bytes, span: PiByteSpan) -> SourceTextSpan:
@@ -192,20 +236,7 @@ def byte_span_to_text_span(content: bytes, span: PiByteSpan) -> SourceTextSpan:
     declaration's ``encoding`` pseudo-attribute, falling back to UTF-8
     when the declared name is unknown.
     """
-    encoding, offset = _decode_source(content)
-    text = content[offset:].decode(encoding)
-    start = len(content[offset : span.start].decode(encoding))
-    end = len(content[offset : span.end].decode(encoding))
-    start_line, start_column = _line_column(text[:start])
-    end_line, end_column = _line_column(text[:end])
-    return SourceTextSpan(
-        start=start,
-        end=end,
-        line=start_line,
-        column=start_column,
-        end_line=end_line,
-        end_column=end_column,
-    )
+    return _TextSpanLocator(content).text_span(span)
 
 
 def scan_prolog(content: bytes) -> PrologFacts:

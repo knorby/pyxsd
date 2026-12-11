@@ -215,39 +215,112 @@ def test_pi_end_helper_rejects_missing_terminator():
 
 
 @pytest.mark.parametrize(
-    ("content", "needle", "codec"),
+    ("content", "needle", "codec", "expected"),
     [
-        (b'<?xml version="1.0"?>\n<?t?>x', "<?t?>", "utf-8"),
-        (b"\xef\xbb\xbf<?t?>x", "<?t?>", "utf-8"),
-        ("<?t?>\n<r/>".encode("utf-16"), "<?t?>", "utf-16-le"),
-        (b"\xfe\xff" + "<?t?><r/>".encode("utf-16-be"), "<?t?>", "utf-16-be"),
-        ("<?t?><r/>".encode("utf-16-le"), "<?t?>", "utf-16-le"),
-        ("<?t?><r/>".encode("utf-16-be"), "<?t?>", "utf-16-be"),
+        (b'<?xml version="1.0"?>\n<?t?>x', "<?t?>", "utf-8", (22, 27, 2, 1, 2, 6)),
+        (b"\xef\xbb\xbf<?t?>x", "<?t?>", "utf-8", (0, 5, 1, 1, 1, 6)),
+        ("<?t?>\n<r/>".encode("utf-16"), "<?t?>", "utf-16-le", (0, 5, 1, 1, 1, 6)),
+        (b"\xfe\xff" + "<?t?><r/>".encode("utf-16-be"), "<?t?>", "utf-16-be", (0, 5, 1, 1, 1, 6)),
+        ("<?t?><r/>".encode("utf-16-le"), "<?t?>", "utf-16-le", (0, 5, 1, 1, 1, 6)),
+        ("<?t?><r/>".encode("utf-16-be"), "<?t?>", "utf-16-be", (0, 5, 1, 1, 1, 6)),
         (
             b'<?xml version="1.0" encoding="ISO-8859-1"?><?t caf\xe9?><r/>',
             "<?t caf\u00e9?>",
             "iso8859-1",
+            (43, 53, 1, 44, 1, 54),
         ),
-        (b'<?xml version="1.0" encoding="bogus-codec"?><?t?><r/>', "<?t?>", "utf-8"),
-        (b"<r>\r\n<?t?></r>", "<?t?>", "utf-8"),
-        (b"<r>\r<?t?></r>", "<?t?>", "utf-8"),
-        (b"<r>\n<?t?></r>", "<?t?>", "utf-8"),
-        (b"<r><?t?></r>\r", "<?t?>", "utf-8"),
+        (
+            b'<?xml version="1.0" encoding="bogus-codec"?><?t?><r/>',
+            "<?t?>",
+            "utf-8",
+            (44, 49, 1, 45, 1, 50),
+        ),
+        (b"<r>\r\n<?t?></r>", "<?t?>", "utf-8", (5, 10, 2, 1, 2, 6)),
+        (b"<r>\r<?t?></r>", "<?t?>", "utf-8", (4, 9, 2, 1, 2, 6)),
+        (b"<r>\n<?t?></r>", "<?t?>", "utf-8", (4, 9, 2, 1, 2, 6)),
+        (b"<r><?t?></r>\r", "<?t?>", "utf-8", (3, 8, 1, 4, 1, 9)),
     ],
 )
-def test_byte_span_to_text_span(content, needle, codec):
+def test_byte_span_to_text_span(content, needle, codec, expected):
     start = content.find(needle.encode(codec))
     assert start >= 0
     end = start + len(needle.encode(codec))
     span = byte_span_to_text_span(content, PiByteSpan("t", start, end))
-    text = content.decode(codec)
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    expected_start = text.index(needle)
-    assert span.start == expected_start
-    assert span.end == expected_start + len(needle)
-    assert span.line >= 1
-    assert span.column >= 1
+    assert (span.start, span.end, span.line, span.column, span.end_line, span.end_column) == (
+        expected
+    )
+
+
+def test_discover_decodes_source_once_for_multiple_findings(xml_document, monkeypatch):
+    import pyxsd.associations._prolog as prolog
+
+    document = xml_document(
+        '<?oasis-xml-catalog catalog="a.xml"?>'
+        '<?xml-model href="s.xsd"?>'
+        "<root/>"
+        '<?xml-stylesheet href="s.xsl" type="text/xsl"?>'
+    )
+    real_decode_source = prolog._decode_source
+    decode_calls: list[bytes] = []
+
+    def counting_decode_source(content: bytes) -> tuple[str, int]:
+        decode_calls.append(content)
+        return real_decode_source(content)
+
+    monkeypatch.setattr(prolog, "_decode_source", counting_decode_source)
+    report = discover(document)
+    assert [c.catalog for c in report.catalogs] == ["a.xml"]
+    assert [m.href for m in report.xml_models] == ["s.xsd"]
+    assert [i.code for i in report.issues] == ["association-out-of-prolog"]
+    assert report.catalogs[0].source_location is not None
+    assert report.xml_models[0].source_location is not None
+    assert report.issues[0].location is not None
+    assert decode_calls == [document.tree.source_index.content]
+
+
+def test_text_locator_handles_out_of_order_and_repeated_spans():
+    from pyxsd.associations._prolog import _TextSpanLocator
+
+    content = b"<?a?>\n<?b?><r/>"
+    locator = _TextSpanLocator(content)
+    second_span = PiByteSpan("b", 6, 11)
+    first_span = PiByteSpan("a", 0, 5)
+    second = locator.text_span(second_span)
+    assert (second.start, second.end, second.line, second.column, second.end_line) == (
+        6,
+        11,
+        2,
+        1,
+        2,
+    )
+    assert second.end_column == 6
+    first = locator.text_span(first_span)
+    assert (first.start, first.end, first.line, first.column, first.end_line) == (0, 5, 1, 1, 1)
+    assert first.end_column == 6
+    assert locator.text_span(first_span) == first
+    assert locator.text_span(second_span) == second
+
+
+def test_byte_span_to_text_span_crlf_boundary_positions():
+    content = b"<r>\r\n<?t?></r>"
+    at_cr = byte_span_to_text_span(content, PiByteSpan("t", 3, 4))
+    assert (at_cr.start, at_cr.end, at_cr.line, at_cr.column, at_cr.end_line, at_cr.end_column) == (
+        3,
+        4,
+        1,
+        4,
+        2,
+        1,
+    )
+    between_cr_lf = byte_span_to_text_span(content, PiByteSpan("t", 4, 5))
+    assert (
+        between_cr_lf.start,
+        between_cr_lf.end,
+        between_cr_lf.line,
+        between_cr_lf.column,
+        between_cr_lf.end_line,
+        between_cr_lf.end_column,
+    ) == (4, 5, 2, 1, 2, 1)
 
 
 def test_hand_built_document_without_root_element():

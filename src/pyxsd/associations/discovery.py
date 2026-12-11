@@ -39,7 +39,7 @@ from typing import cast
 from pyxsd.associations._prolog import (
     PiByteSpan,
     PrologFacts,
-    byte_span_to_text_span,
+    _TextSpanLocator,
     scan_prolog,
 )
 from pyxsd.associations.errors import AssociationLimitError
@@ -135,13 +135,18 @@ def discover(
             )
         return ordinal
 
+    locator: _TextSpanLocator | None = None
+
     def location_for(record: PiByteSpan | None) -> IssueLocation | None:
+        nonlocal locator
         if record is None:
             return None
+        if locator is None:
+            locator = _TextSpanLocator(content)
         return IssueLocation(
             xdm_document.source_name,
             (),
-            span=byte_span_to_text_span(content, record),
+            span=locator.text_span(record),
         )
 
     def check_association_limit(target: str, ordinal: int) -> None:
