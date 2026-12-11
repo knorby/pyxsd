@@ -26,9 +26,21 @@ document catalogs in processing-instruction order (only when the caller
 separately enables them), then canonical base-URI resolution and policy
 authorization.  Reading through a composed catalog policy verifies a
 matching manifest resource (including cached bytes, which reauthorize
-through the underlying policy before any byte is returned).  Document
-catalogs affect only association resolution here, never authoritative
-profile resources.
+through the underlying policy before any byte is returned).  Every
+occurrence of a resource is re-read through the effective policy within
+one call (there is no resolver-level byte cache), so a policy revoked
+mid-call re-denies later occurrences; the composed catalog policy's own
+verified-byte caching keeps that cheap.  Document catalogs affect only
+association resolution here, never authoritative profile resources.
+
+The document base for relative hrefs comes from the caller's explicit
+``base_uri`` when supplied.  :attr:`AssociationReport.source` is a
+document identity (a source name or provenance id), not a URI, so it is
+used as a base only as a fallback when no ``base_uri`` is given, and the
+baseless placeholders (``""``, ``"<memory>"``, ``"memory"``) never serve
+as a base.  Callers that know the document's real base — Task 6's
+compiler must pass the document's XDM ``base_uri``/``document_uri`` —
+should always supply it explicitly.
 
 Deduplication uses the full resolved action identity ``(language,
 resolved canonical resource identity, namespace, phase, canonical
@@ -307,7 +319,7 @@ class ResolvedAssociations:
 
 @dataclass(frozen=True, slots=True)
 class _ReadEvidence:
-    """Bytes-level evidence for one canonical resource read in this call."""
+    """Bytes-level evidence for one canonical resource read."""
 
     final_uri: str
     content_sha256: str
@@ -326,12 +338,42 @@ def _split_fragment(href: str) -> tuple[str, str]:
     return uri, separator + fragment
 
 
-def _document_base(report: AssociationReport) -> str | None:
-    """The base URI for relative association hrefs, when the report has one."""
+def _document_base(report: AssociationReport, base_uri: str | None = None) -> str | None:
+    """The base URI for relative association hrefs.
+
+    An explicit *base_uri* wins: it is baseless exactly when it is one of
+    the baseless placeholders.  Only when *base_uri* is absent does the
+    report's source identity serve as a fallback base (with the same
+    baseless placeholders yielding ``None``); ``report.source`` is a
+    document identity, not a URI, so callers that know the document's
+    XDM base should pass it explicitly.
+
+    :raises TypeError: *base_uri* is neither a string nor ``None``.
+    """
+    if base_uri is not None:
+        if not isinstance(base_uri, str):
+            raise TypeError("base_uri must be a string or None")
+        if base_uri in _BASELESS_SOURCES:
+            return None
+        return base_uri
     source = report.source
     if source is None or source in _BASELESS_SOURCES:
         return None
     return source
+
+
+def _unresolved_uri(href: str, base: str | None) -> str:
+    """Resolve *href* against *base* lexically, for the zero-I/O path.
+
+    Only the URI portion is resolved; any fragment is restored.  With no
+    base the authored href is retained exactly.
+    """
+    if base is None:
+        return href
+    uri_part, fragment = _split_fragment(href)
+    if uri_part == "":
+        return base + fragment
+    return resolve_reference(uri_part, base=base, resolve_symlinks=False) + fragment
 
 
 def _stylesheet_declared(media: str | None) -> tuple[str, bool]:
@@ -470,7 +512,9 @@ class AssociationResolver:
 
     # -- unresolved (OFF / INSPECT) path -------------------------------------------------
 
-    def resolve_unresolved(self, report: AssociationReport) -> ResolvedAssociations:
+    def resolve_unresolved(
+        self, report: AssociationReport, *, base_uri: str | None = None
+    ) -> ResolvedAssociations:
         """Return unresolved metadata for *report* with zero I/O.
 
         This is the ``OFF``/``INSPECT`` path: no catalog, resolver,
@@ -478,10 +522,21 @@ class AssociationResolver:
         associations become unresolved validation stubs (declared
         language only; bare XML stays undetermined), stylesheet
         associations become disabled candidates, and document catalogs
-        are reported only (never loaded).
+        are reported only (never loaded).  Stubs' ``resolved_uri`` values
+        are resolved lexically against the document base (explicit
+        *base_uri* when given, else the report-source fallback) without
+        any retrieval; with no base they retain the authored href.
+
+        :param base_uri: The document's XDM ``base_uri``/``document_uri``
+            when known; Task 6's compiler must pass it.  ``report.source``
+            is only a fallback identity, never treated as a URI when an
+            explicit base is available.
+        :raises TypeError: *report* is not an :class:`AssociationReport`
+            or *base_uri* is neither a string nor ``None``.
         """
         if not isinstance(report, AssociationReport):
             raise TypeError("report must be an AssociationReport")
+        base = _document_base(report, base_uri)
         validations: list[ResolvedValidation] = []
         stylesheets: list[ResolvedStylesheetAssociation] = []
         counter = 0
@@ -500,7 +555,7 @@ class AssociationResolver:
                         id=next_id(),
                         language=infer_declared_language(association),
                         href=association.href,
-                        resolved_uri=association.href,
+                        resolved_uri=_unresolved_uri(association.href, base),
                         namespace=None,
                         phase=association.phase,
                         options=dict(association.extensions),
@@ -513,7 +568,7 @@ class AssociationResolver:
                         id=next_id(),
                         language="xsd",
                         href=association.href,
-                        resolved_uri=association.href,
+                        resolved_uri=_unresolved_uri(association.href, base),
                         namespace=association.namespace,
                         phase=None,
                         options={},
@@ -531,7 +586,7 @@ class AssociationResolver:
                     ResolvedStylesheetAssociation(
                         id=next_id(),
                         association=association,
-                        resolved_uri=association.href,
+                        resolved_uri=_unresolved_uri(association.href, base),
                         enabled=False,
                         supported=supported,
                         content_sha256=None,
@@ -550,7 +605,11 @@ class AssociationResolver:
     # -- enabled resolution ---------------------------------------------------------------
 
     def resolve_enabled(
-        self, report: AssociationReport, *, allow_document_catalogs: bool
+        self,
+        report: AssociationReport,
+        *,
+        allow_document_catalogs: bool,
+        base_uri: str | None = None,
     ) -> ResolvedAssociations:
         """Resolve the enabled associations of *report* through policy.
 
@@ -562,10 +621,21 @@ class AssociationResolver:
         confirmed; unsupported ones remain disabled candidates.
         Document catalogs are loaded (in PI order, after caller
         catalogs) only when *allow_document_catalogs* is true, and only
-        catalogs whose ordering was proven during discovery.
+        catalogs whose ordering was proven during discovery.  Every
+        occurrence is re-read through the effective policy, so a policy
+        revoked mid-call re-denies later occurrences of the same
+        resource (including document-catalog and ``nextCatalog`` loads,
+        which likewise go through the policy on every use).
 
-        :raises TypeError: *report* is not an :class:`AssociationReport`
-            or *allow_document_catalogs* is not a bool.
+        :param base_uri: The document's XDM ``base_uri``/``document_uri``
+            when known; Task 6's compiler must pass it.  Relative hrefs
+            resolve against it.  ``report.source`` is a document
+            identity, not a URI, and serves as the base only as a
+            fallback when *base_uri* is absent (baseless placeholders
+            never serve as a base).
+        :raises TypeError: *report* is not an :class:`AssociationReport`,
+            *allow_document_catalogs* is not a bool, or *base_uri* is
+            neither a string nor ``None``.
         :raises AssociationResolutionError: A selected resource is
             denied, missing, unsupported, or ambiguous.  The error
             carries the original report, the partially resolved result,
@@ -576,14 +646,13 @@ class AssociationResolver:
         if type(allow_document_catalogs) is not bool:
             raise TypeError("allow_document_catalogs must be a bool")
 
-        base = _document_base(report)
+        base = _document_base(report, base_uri)
         counter = 0
         groups: list[dict[str, Any]] = []
         groups_by_key: dict[tuple[object, ...], dict[str, Any]] = {}
         stylesheets: list[ResolvedStylesheetAssociation] = []
         loaded_catalogs: list[ResolvedCatalogAssociation] = []
         mapped_catalogs: list[str] = []
-        read_cache: dict[tuple[str, str | None], _ReadEvidence] = {}
 
         def next_id() -> str:
             nonlocal counter
@@ -703,11 +772,14 @@ class AssociationResolver:
             association: Any,
             catalogs: tuple[str, ...],
         ) -> _ReadEvidence:
-            """Read and characterize one canonical resource, cached per call."""
-            cache_key = (source, base)
-            cached = read_cache.get(cache_key)
-            if cached is not None:
-                return cached
+            """Read and characterize one canonical resource through policy.
+
+            Deliberately uncached: every occurrence re-reads through the
+            effective policy, so a mid-call revocation re-denies later
+            occurrences of the same resource.  The composed catalog
+            policy reauthorizes its own verified cached bytes on each
+            such read, keeping the re-read cheap.
+            """
             try:
                 final_uri, content = read_bytes(source, base)
             except _READ_FAILURES as exc:
@@ -771,7 +843,7 @@ class AssociationResolver:
                 )
                 if root_language == "xsd":
                     target_namespace = root.get("targetNamespace")
-            evidence = _ReadEvidence(
+            return _ReadEvidence(
                 final_uri=final_uri,
                 content_sha256=hashlib.sha256(content).hexdigest(),
                 record_id=record_id,
@@ -782,8 +854,6 @@ class AssociationResolver:
                 target_namespace=target_namespace,
                 parsed_ok=parsed_ok,
             )
-            read_cache[cache_key] = evidence
-            return evidence
 
         def note_mapped(catalogs: tuple[str, ...]) -> None:
             for catalog_uri in catalogs:

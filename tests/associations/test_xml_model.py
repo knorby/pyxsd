@@ -146,6 +146,15 @@ def test_bare_application_xml_is_not_guessed_as_xsd(xml_document):
     assert report.issues == ()
 
 
+def test_bare_xml_with_normalized_media_type_is_supported(xml_document):
+    for media in ("Text/Xml; charset=utf-8", "APPLICATION/XML", "application/xml; charset=utf-8"):
+        model = discover(
+            xml_document(f'<?xml-model href="bare.xml" type="{media}"?><root/>')
+        ).xml_models[0]
+        assert infer_declared_language(model) is None
+        assert model.supported is True
+
+
 def test_dtd_media_type_remains_visible_but_unsupported(xml_document):
     report = discover(xml_document('<?xml-model href="s.dtd" type="application/xml-dtd"?><root/>'))
     assert [a.href for a in report.xml_models] == ["s.dtd"]

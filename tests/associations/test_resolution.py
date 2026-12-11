@@ -1021,6 +1021,162 @@ def test_memory_source_carries_no_base() -> None:
     assert policy.reads == [("main.xsd", None, "schema-hint")]
 
 
+def test_explicit_base_uri_resolves_relative_xml_model_and_stylesheet() -> None:
+    policy = CountingPolicy({MAIN: XSD_DOC, XSLT_URL: XSLT_DOC})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    report = report_of(
+        xml_model("main.xsd", 0, schematypens=XSD_NS),
+        StylesheetAssociation(href="styles/main.xsl", ordinal=1, type="text/xsl"),
+        source="<memory>",
+    )
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=False, base_uri=BASE)
+    assert resolved.validations[0].resolved_uri == MAIN
+    assert resolved.stylesheets[0].resolved_uri == XSLT_URL
+    assert resolved.stylesheets[0].enabled is True
+    assert policy.reads == [(MAIN, BASE, "schema-hint"), (XSLT_URL, BASE, "schema-hint")]
+
+
+def test_memory_report_with_explicit_base_uri_works() -> None:
+    policy = CountingPolicy({MAIN: XSD_DOC})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    report = report_of(xml_model("main.xsd", schematypens=XSD_NS), source="<memory>")
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=False, base_uri=BASE)
+    assert resolved.validations[0].resolved_uri == MAIN
+    assert policy.reads == [(MAIN, BASE, "schema-hint")]
+
+
+def test_explicit_baseless_base_uri_overrides_report_source() -> None:
+    policy = CountingPolicy({"main.xsd": XSD_DOC})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    report = report_of(xml_model("main.xsd", schematypens=XSD_NS))
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=False, base_uri="<memory>")
+    assert resolved.validations[0].resolved_uri == "main.xsd"
+    assert policy.reads == [("main.xsd", None, "schema-hint")]
+
+
+def test_bad_base_uri_type_is_rejected() -> None:
+    resolver = AssociationResolver(resource_policy=CountingPolicy({MAIN: XSD_DOC}))
+    report = report_of(xml_model(MAIN, schematypens=XSD_NS))
+    with pytest.raises(TypeError, match="base_uri"):
+        resolver.resolve_enabled(report, allow_document_catalogs=False, base_uri=42)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="base_uri"):
+        resolver.resolve_unresolved(report, base_uri=42)  # type: ignore[arg-type]
+
+
+def test_unresolved_with_explicit_base_uri_resolves_hrefs_without_io() -> None:
+    policy = CountingPolicy({MAIN: XSD_DOC, XSLT_URL: XSLT_DOC})
+    oasis = CountingResolver({MAIN: OTHER_XSD})
+    resolver = AssociationResolver(resource_policy=policy, uri_resolver=oasis)  # type: ignore[arg-type]
+    report = report_of(
+        xml_model("main.xsd", 0, schematypens=XSD_NS),
+        StylesheetAssociation(href="styles/main.xsl", ordinal=1, type="text/xsl"),
+        StylesheetAssociation(href="#style", ordinal=2, type="text/xsl"),
+        source="<memory>",
+    )
+    resolved = resolver.resolve_unresolved(report, base_uri=BASE)
+    assert [v.resolved_uri for v in resolved.validations] == [MAIN]
+    assert [s.resolved_uri for s in resolved.stylesheets] == [XSLT_URL, f"{BASE}#style"]
+    assert policy.reads == policy.authorizations == policy.parses == []
+    assert oasis.calls == []
+
+
+def test_unresolved_without_base_keeps_authored_href() -> None:
+    resolver = AssociationResolver(resource_policy=CountingPolicy())
+    report = report_of(xml_model("main.xsd", schematypens=XSD_NS), source=None)
+    resolved = resolver.resolve_unresolved(report)
+    assert resolved.validations[0].resolved_uri == "main.xsd"
+
+
+def test_policy_revoked_mid_call_redenies_second_occurrence(tmp_path: Path) -> None:
+    catalog = load_catalog(tmp_path)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    record = catalog.resolve("catalog:demo/resource/root@1")
+    store.put(record, ResourceData(REMOTE_ROOT, XSD_DOC), provenance=record.provenance)
+    transport = FakeTransport({})
+    remote = CountingRemote(
+        allowed_origins=["https://a.example"],
+        allow_remote_hints=True,
+        allow_local_remote=True,
+        transport=transport,
+        resolver=Resolver(),
+    )
+
+    class RevokeAfterFirstCatalogRead(CatalogResourcePolicy):
+        def read(self, source, *, base, purpose):  # type: ignore[no-untyped-def,override]
+            data = super().read(source, base=base, purpose=purpose)
+            remote.revoked = True
+            return data
+
+    precomposed = RevokeAfterFirstCatalogRead(catalog, remote, store=store)
+    resolver = AssociationResolver(
+        resource_policy=precomposed, catalog=catalog, resource_store=store
+    )
+    second = xml_model(REMOTE_ROOT, 1, schematypens=XSD_NS)
+    report = report_of(xml_model(REMOTE_ROOT, 0, schematypens=XSD_NS), second, source=None)
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)
+    error = caught.value
+    assert error.code == "association-resource-denied"
+    assert error.association is second
+    assert error.partial is not None
+    assert [v.id for v in error.partial.validations] == ["association-0001"]
+    assert transport.requests == []
+
+
+def test_next_catalog_reauthorizes_on_second_occurrence() -> None:
+    mapped = "https://example.test/docs/mapped.xsd"
+    root_catalog = (
+        b'<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">'
+        b'<nextCatalog catalog="cat2.xml"/></catalog>'
+    )
+
+    class RevokeAfterMappedRead(CountingPolicy):
+        def read(self, source, *, base, purpose):  # type: ignore[no-untyped-def,override]
+            data = super().read(source, base=base, purpose=purpose)
+            if source == mapped:
+                self.deny = frozenset(self.resources)
+            return data
+
+    policy = RevokeAfterMappedRead(
+        {
+            mapped: XSD_DOC,
+            "https://example.test/docs/cat.xml": root_catalog,
+            "https://example.test/docs/cat2.xml": oasis_catalog_xml(
+                {"https://example.test/docs/rel.xsd": mapped}
+            ),
+        }
+    )
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    second = xml_model("rel.xsd", 2, schematypens=XSD_NS)
+    report = report_of(
+        CatalogAssociation(catalog="cat.xml", ordinal=0, ordering_valid=True, base_uri=BASE),
+        xml_model("rel.xsd", 1, schematypens=XSD_NS),
+        second,
+    )
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=True)
+    assert caught.value.code == "association-resource-denied"
+    assert caught.value.association is second
+    assert caught.value.partial is not None
+    assert len(caught.value.partial.validations) == 1
+
+
+def test_discovery_supported_agrees_with_unresolved_resolution() -> None:
+    resolver = AssociationResolver(resource_policy=CountingPolicy())
+    for media in (
+        "TEXT/XSL",
+        "Application/XSLT+XML; charset=utf-8",
+        "APPLICATION/XML; charset=utf-8",
+        "Text/Xml",
+        "text/css",
+        "",
+        "application/xslt",
+    ):
+        association = StylesheetAssociation(href=XSLT_URL, ordinal=0, type=media)
+        resolved = resolver.resolve_unresolved(report_of(association))
+        assert resolved.stylesheets[0].supported is association.supported
+
+
 def test_no_policy_rnc_local_file(tmp_path: Path) -> None:
     rules = tmp_path / "rules.rnc"
     rules.write_bytes(RNC_TEXT)

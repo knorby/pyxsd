@@ -31,11 +31,15 @@ SchemaLanguage = Literal["xsd", "rng", "rnc", "schematron", "nvdl"]
 #: The root-attribute origin of an :class:`XsdAssociation` hint.
 XsdHintSource = Literal["schemaLocation", "noNamespaceSchemaLocation"]
 
-#: Stylesheet media types discovery treats as supported XSLT evidence.  A
-#: missing type and ``application/xml`` are also supported in this narrow
-#: discovery sense: their actual stylesheet language is undetermined
-#: pending later root evidence, not ruled out.
-_SUPPORTED_STYLESHEET_TYPES = frozenset({"text/xsl", "application/xslt+xml", "application/xml"})
+#: Stylesheet media types discovery treats as supported XSLT evidence,
+#: compared after normalization (parameters stripped, case folded) by
+#: :class:`StylesheetAssociation.supported` using the same rule resolution
+#: applies.  A missing type and the generic XML types are also supported
+#: in this narrow discovery sense: their actual stylesheet language is
+#: undetermined pending later root evidence, not ruled out.
+_SUPPORTED_STYLESHEET_TYPES = frozenset(
+    {"text/xsl", "application/xslt+xml", "application/xml", "text/xml"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,18 +224,22 @@ class XmlModelAssociation:
     def supported(self) -> bool:
         """Whether the declared evidence is not known to be unsupported.
 
-        A known declared language is supported.  Bare ``application/xml``
-        with no ``schematypens`` is also supported in this narrow
+        A known declared language is supported.  Bare generic XML
+        (``application/xml``/``text/xml``, compared after normalization:
+        parameters stripped, case folded — the same table resolution
+        uses) with no ``schematypens`` is also supported in this narrow
         discovery sense: its language is undetermined pending content
         evidence, not ruled out.  Explicit unsupported evidence — DTD or
         unknown media types and unknown ``schematypens`` namespaces —
         is not supported.
         """
-        from pyxsd.associations.xml_model import infer_declared_language
+        from pyxsd.associations.xml_model import infer_declared_language, media_language_evidence
 
         if infer_declared_language(self) is not None:
             return True
-        return self.schematypens is None and self.type == "application/xml"
+        if self.schematypens is not None:
+            return False
+        return media_language_evidence(self.type).supported
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,13 +278,19 @@ class StylesheetAssociation:
         """Whether the declared media type is not known to be unsupported.
 
         ``text/xsl`` and ``application/xslt+xml`` declare XSLT.  A missing
-        type and ``application/xml`` are also supported in this discovery
-        sense: they declare no language yet and later root evidence
-        decides.  Every other media type (including the empty string)
-        remains visible with ``supported`` false and is never treated as
-        XSLT.
+        type and the generic XML types are also supported in this
+        discovery sense: they declare no language yet and later root
+        evidence decides.  The comparison normalizes the media type
+        (parameters stripped, case folded), matching resolution's
+        evidence rule exactly.  Every other media type (including the
+        empty string) remains visible with ``supported`` false and is
+        never treated as XSLT.
         """
-        return self.type is None or self.type in _SUPPORTED_STYLESHEET_TYPES
+        from pyxsd.associations.xml_model import normalize_media_type
+
+        if self.type is None:
+            return True
+        return normalize_media_type(self.type) in _SUPPORTED_STYLESHEET_TYPES
 
 
 @dataclass(frozen=True, slots=True)
