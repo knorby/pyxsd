@@ -21,6 +21,14 @@ instruction is omitted from the report's catalogs with an
 (synthetic XDM) cannot prove doctype placement, so their catalogs stay
 visible with ``ordering_valid=False`` and an
 ``association-provenance-required`` issue, and must never be loaded.
+
+Prolog ``xml-model`` instructions with a nonempty ``href`` become typed
+:class:`~pyxsd.associations.model.XmlModelAssociation` values in
+original prolog order, interleaved with catalogs in
+``AssociationReport.associations``.  Missing or empty ``href`` and
+malformed pseudo-attributes become issues instead.  Each accepted
+``xml-model`` association records its group selection for the
+requested group in the report's decisions.
 """
 
 from __future__ import annotations
@@ -40,9 +48,12 @@ from pyxsd.associations.model import (
     AssociationLimits,
     AssociationReport,
     CatalogAssociation,
+    GroupDecision,
     PseudoAttributeSet,
+    XmlModelAssociation,
 )
 from pyxsd.associations.pseudo import PseudoAttributeError, parse_pseudo_attributes
+from pyxsd.associations.xml_model import decide_xml_model_group, parse_xml_model_association
 from pyxsd.locations import IssueLocation
 from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
@@ -50,7 +61,8 @@ from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 __all__ = ["discover"]
 
 _CATALOG_TARGET = "oasis-xml-catalog"
-_URI_BEARING_TARGETS = frozenset({"xml-model", "xml-stylesheet"})
+_XML_MODEL_TARGET = "xml-model"
+_URI_BEARING_TARGETS = frozenset({_XML_MODEL_TARGET, "xml-stylesheet"})
 _KNOWN_TARGETS = _URI_BEARING_TARGETS | {_CATALOG_TARGET}
 
 
@@ -66,10 +78,14 @@ def discover(
     *document* may be a :class:`~pyxsd.pipeline.PipelineDocument` holding
     exactly one XDM document or node, a direct
     :class:`~pyxsd.xdm.nodes.XdmDocument`, or any
-    :class:`~pyxsd.xdm.nodes.XdmNode` in the document.  *group* is
-    carried onto the report for the caller's selection bookkeeping;
-    group filtering of ``xml-model`` associations is a later compilation
-    concern.  *limits* defaults to :class:`AssociationLimits`;
+    :class:`~pyxsd.xdm.nodes.XdmNode` in the document.  *group* selects
+    ``xml-model`` associations: ``None`` (or an empty string) selects
+    only missing/empty-group associations, while an explicit nonempty
+    group selects only exact matches and never implicitly includes
+    ungrouped associations.  Every accepted ``xml-model`` association
+    carries its selection outcome and a matching
+    :class:`~pyxsd.associations.model.GroupDecision` appears in the
+    report.  *limits* defaults to :class:`AssociationLimits`;
     exceeding ``max_candidate_pis``, ``max_associations``, or
     ``max_document_catalogs`` raises
     :class:`~pyxsd.associations.errors.AssociationLimitError`.
@@ -82,7 +98,7 @@ def discover(
     document order.  Each finding carries the processing instruction's
     ``target`` and candidate ``ordinal`` and a bounded excerpt;
     document-level findings also carry the exact lexical location.
-    Malformed catalog pseudo-attributes become
+    Malformed catalog and ``xml-model`` pseudo-attributes become
     ``association-pseudo-attributes-invalid`` issues rather than
     raising; pseudo-attribute budget exhaustion still raises
     ``AssociationLimitError``.  Nothing is resolved, fetched, compiled,
@@ -98,10 +114,12 @@ def discover(
     effective_limits = AssociationLimits() if limits is None else limits
     content = xdm_document.source_index.content
     facts = scan_prolog(content)
-    associations: list[CatalogAssociation] = []
+    associations: list[CatalogAssociation | XmlModelAssociation] = []
+    decisions: list[GroupDecision] = []
     issues: list[AssociationIssue] = []
 
     candidates = 0
+    catalog_count = 0
 
     def take_candidate(target: str) -> int:
         nonlocal candidates
@@ -126,6 +144,17 @@ def discover(
             span=byte_span_to_text_span(content, record),
         )
 
+    def check_association_limit(target: str, ordinal: int) -> None:
+        observed = len(associations) + 1
+        if observed > effective_limits.max_associations:
+            raise AssociationLimitError(
+                "max_associations",
+                effective_limits.max_associations,
+                observed,
+                target,
+                ordinal,
+            )
+
     def accept_catalog(
         node: XdmNode,
         record: PiByteSpan | None,
@@ -134,23 +163,18 @@ def discover(
         *,
         ordering_valid: bool,
     ) -> None:
-        observed = len(associations) + 1
-        if observed > effective_limits.max_associations:
-            raise AssociationLimitError(
-                "max_associations",
-                effective_limits.max_associations,
-                observed,
-                _CATALOG_TARGET,
-                ordinal,
-            )
-        if observed > effective_limits.max_document_catalogs:
+        nonlocal catalog_count
+        check_association_limit(_CATALOG_TARGET, ordinal)
+        catalog_observed = catalog_count + 1
+        if catalog_observed > effective_limits.max_document_catalogs:
             raise AssociationLimitError(
                 "max_document_catalogs",
                 effective_limits.max_document_catalogs,
-                observed,
+                catalog_observed,
                 _CATALOG_TARGET,
                 ordinal,
             )
+        catalog_count += 1
         associations.append(
             CatalogAssociation(
                 catalog=attributes.by_name["catalog"].value,
@@ -160,6 +184,30 @@ def discover(
                 pseudo_attributes=attributes,
                 content=node.string_value,
                 source_location=location_for(record),
+            )
+        )
+
+    def accept_xml_model(
+        node: XdmNode,
+        record: PiByteSpan | None,
+        attributes: PseudoAttributeSet,
+        ordinal: int,
+    ) -> None:
+        check_association_limit(_XML_MODEL_TARGET, ordinal)
+        group_attribute = attributes.by_name.get("group")
+        decision = decide_xml_model_group(
+            ordinal,
+            group_attribute.value if group_attribute is not None else None,
+            group,
+        )
+        decisions.append(decision)
+        associations.append(
+            parse_xml_model_association(
+                attributes,
+                ordinal=ordinal,
+                content=node.string_value,
+                source_location=location_for(record),
+                selected=decision.selected,
             )
         )
 
@@ -188,6 +236,40 @@ def discover(
         if target != _CATALOG_TARGET:
             if record is not None and uri_boundary is None:
                 uri_boundary = record.start
+            if target == _XML_MODEL_TARGET:
+                try:
+                    attributes = parse_pseudo_attributes(
+                        node.string_value,
+                        target=_XML_MODEL_TARGET,
+                        ordinal=ordinal,
+                        limits=effective_limits,
+                    )
+                except PseudoAttributeError as error:
+                    issues.append(
+                        AssociationIssue(
+                            error.code,
+                            error.message,
+                            target=_XML_MODEL_TARGET,
+                            ordinal=ordinal,
+                            location=location_for(record),
+                            excerpt=_excerpt(_XML_MODEL_TARGET, node.string_value),
+                        )
+                    )
+                    continue
+                href_attribute = attributes.by_name.get("href")
+                if href_attribute is None or href_attribute.value == "":
+                    issues.append(
+                        AssociationIssue(
+                            "association-href-required",
+                            "xml-model requires a nonempty href pseudo-attribute",
+                            target=_XML_MODEL_TARGET,
+                            ordinal=ordinal,
+                            location=location_for(record),
+                            excerpt=_excerpt(_XML_MODEL_TARGET, node.string_value),
+                        )
+                    )
+                    continue
+                accept_xml_model(node, record, attributes, ordinal)
             continue
         try:
             attributes = parse_pseudo_attributes(
@@ -275,6 +357,7 @@ def discover(
         group=group,
         associations=tuple(associations),
         issues=tuple(issues),
+        decisions=tuple(decisions),
     )
 
 

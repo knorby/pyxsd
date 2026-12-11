@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, fields
 from types import MappingProxyType
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pyxsd.locations import IssueLocation
 
@@ -14,9 +14,16 @@ __all__ = [
     "AssociationLimits",
     "AssociationReport",
     "CatalogAssociation",
+    "GroupDecision",
     "PseudoAttribute",
     "PseudoAttributeSet",
+    "SchemaLanguage",
+    "XmlModelAssociation",
 ]
+
+#: Schema languages an ``xml-model`` association can declare.  The values
+#: are stable identifiers shared with the resolved-program contract.
+SchemaLanguage = Literal["xsd", "rng", "rnc", "schematron", "nvdl"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +165,79 @@ class CatalogAssociation:
 
 
 @dataclass(frozen=True, slots=True)
+class XmlModelAssociation:
+    """One accepted ``xml-model`` processing instruction.
+
+    ``href`` is the required decoded ``href`` pseudo-attribute exactly as
+    authored; ``type`` is the advisory media type and defaults to exactly
+    ``application/xml`` when the pseudo-attribute is missing.  Missing
+    optional pseudo-attributes (``schematypens``, ``charset``, ``title``,
+    ``group``, and ``phase``) are ``None``; present values are retained
+    exactly as authored, including an empty ``group``.  ``phase`` is
+    retained for every language and forwarded only to Schematron by
+    later compilation stages.  ``extensions`` holds the remaining
+    pseudo-attributes, which the W3C grammar permits, as a read-only
+    mapping copied from the supplied values.  ``ordinal`` is the candidate
+    processing-instruction ordinal, ``pseudo_attributes`` is the raw
+    parsed set, ``content`` is the original processing-instruction
+    content, and ``source_location`` is the exact lexical location, or
+    ``None`` when the document has no lexical source.  ``selected``
+    records the group decision made for *requested* group during
+    discovery.
+    """
+
+    href: str
+    ordinal: int
+    target: ClassVar[str] = "xml-model"
+    type: str = "application/xml"
+    schematypens: str | None = None
+    charset: str | None = None
+    title: str | None = None
+    group: str | None = None
+    phase: str | None = None
+    extensions: Mapping[str, str] = field(default_factory=dict, hash=False)
+    pseudo_attributes: PseudoAttributeSet = PseudoAttributeSet()
+    content: str = ""
+    source_location: IssueLocation | None = None
+    selected: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "extensions", MappingProxyType(dict(self.extensions)))
+
+    @property
+    def supported(self) -> bool:
+        """Whether the declared evidence is not known to be unsupported.
+
+        A known declared language is supported.  Bare ``application/xml``
+        with no ``schematypens`` is also supported in this narrow
+        discovery sense: its language is undetermined pending content
+        evidence, not ruled out.  Explicit unsupported evidence — DTD or
+        unknown media types and unknown ``schematypens`` namespaces —
+        is not supported.
+        """
+        from pyxsd.associations.xml_model import infer_declared_language
+
+        if infer_declared_language(self) is not None:
+            return True
+        return self.schematypens is None and self.type == "application/xml"
+
+
+@dataclass(frozen=True, slots=True)
+class GroupDecision:
+    """The group-selection outcome for one ``xml-model`` association.
+
+    ``ordinal`` identifies the candidate processing instruction,
+    ``selected`` says whether the association is selected for the
+    requested group, and ``reason`` is the deterministic human-readable
+    explanation for that outcome.
+    """
+
+    ordinal: int
+    selected: bool
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class AssociationReport:
     """The result of inspecting one document's associations.
 
@@ -165,17 +245,19 @@ class AssociationReport:
     ``xml-model`` group, or ``None`` for the ungrouped selection.
     ``associations`` holds accepted associations in document order,
     ``issues`` holds ignored, invalid, or unsupported findings, and
-    ``decisions`` holds group-selection decisions.  Sequences supplied for
-    the collections are copied into tuples.  The read-only
-    :attr:`catalogs` property returns the :class:`CatalogAssociation`
-    members of ``associations`` in order.
+    ``decisions`` holds the per-association group-selection decisions for
+    accepted ``xml-model`` associations.  Sequences supplied for the
+    collections are copied into tuples.  The read-only :attr:`catalogs`
+    and :attr:`xml_models` properties return the
+    :class:`CatalogAssociation` and :class:`XmlModelAssociation` members
+    of ``associations``, each in order.
     """
 
     source: str | None = None
     group: str | None = None
-    associations: tuple[CatalogAssociation, ...] = ()
+    associations: tuple[CatalogAssociation | XmlModelAssociation, ...] = ()
     issues: tuple[AssociationIssue, ...] = ()
-    decisions: tuple[object, ...] = ()
+    decisions: tuple[GroupDecision, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "associations", tuple(self.associations))
@@ -189,4 +271,13 @@ class AssociationReport:
             association
             for association in self.associations
             if isinstance(association, CatalogAssociation)
+        )
+
+    @property
+    def xml_models(self) -> tuple[XmlModelAssociation, ...]:
+        """The ``xml-model`` associations in :attr:`associations`, in order."""
+        return tuple(
+            association
+            for association in self.associations
+            if isinstance(association, XmlModelAssociation)
         )

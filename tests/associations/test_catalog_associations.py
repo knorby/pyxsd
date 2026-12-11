@@ -38,7 +38,7 @@ def test_catalog_after_xml_model_is_late_and_omitted(xml_document):
         )
     )
     assert report.catalogs == ()
-    assert report.associations == ()
+    assert [m.href for m in report.xml_models] == ["schema.rng"]
     assert [i.code for i in report.issues] == ["association-catalog-order"]
     issue = report.issues[0]
     assert issue.target == "oasis-xml-catalog"
