@@ -33,7 +33,7 @@ from pyxsd.catalog import (
     ResourceCache,
     VerifiedResourceStore,
 )
-from pyxsd.catalog.oasis import CatalogResolution
+from pyxsd.catalog.oasis import CatalogResolution, XmlCatalog, XmlCatalogResolver
 from pyxsd.locations import IssueLocation, SourceTextSpan
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
 from pyxsd.remote import RemoteResourcePolicy
@@ -1134,7 +1134,9 @@ def test_next_catalog_reauthorizes_on_second_occurrence() -> None:
         def read(self, source, *, base, purpose):  # type: ignore[no-untyped-def,override]
             data = super().read(source, base=base, purpose=purpose)
             if source == mapped:
-                self.deny = frozenset(self.resources)
+                # Revoke only the next-catalog document, isolating the
+                # loader path from the mapped-resource read.
+                self.deny = frozenset({"https://example.test/docs/cat2.xml"})
             return data
 
     policy = RevokeAfterMappedRead(
@@ -1188,3 +1190,124 @@ def test_no_policy_rnc_local_file(tmp_path: Path) -> None:
     resolved = resolver.resolve_enabled(report, allow_document_catalogs=False)
     assert resolved.validations[0].language == "rnc"
     assert resolved.validations[0].resolved_uri == str(rules.resolve())
+
+
+def test_validation_fragment_restored_after_uri_portion_read() -> None:
+    policy = CountingPolicy({MAIN: XSD_DOC})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    report = report_of(xml_model("main.xsd#types", schematypens=XSD_NS))
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=False)
+    assert resolved.validations[0].resolved_uri == f"{MAIN}#types"
+    assert policy.reads == [(MAIN, BASE, "schema-hint")]
+
+
+def test_real_catalog_caller_wins_over_document_catalog_exactly_once(tmp_path: Path) -> None:
+    caller_url = "https://a.example/caller.xsd"
+    document_url = "https://a.example/document.xsd"
+    catalog_url = "https://a.example/cat.xml"
+    alias = "https://example.test/alias.xsd"
+
+    def entry(name: str, url: str, content: bytes) -> str:
+        return (
+            f'[resources.{name}]\nrevision = "1"\nurl = {url!r}\n'
+            f'sha256 = "{sha256(content).hexdigest()}"\nmedia_type = "application/xml"\n'
+        )
+
+    # The caller catalog also maps its own target onward: a second
+    # application of the caller resolver would land on document_url.
+    caller_bytes = oasis_catalog_xml({alias: caller_url, caller_url: document_url})
+    document_bytes = oasis_catalog_xml({alias: document_url})
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        + entry("caller", caller_url, XSD_DOC)
+        + entry("document", document_url, XSD_DOC)
+        + entry("cat", catalog_url, document_bytes),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    for name, url, content in (
+        ("caller", caller_url, XSD_DOC),
+        ("document", document_url, XSD_DOC),
+        ("cat", catalog_url, document_bytes),
+    ):
+        record = catalog.resolve(f"catalog:demo/resource/{name}@1")
+        store.put(record, ResourceData(url, content), provenance=record.provenance)
+
+    class CountingRealResolver:
+        """Delegates to a real XmlCatalogResolver while logging every call."""
+
+        def __init__(self, inner: XmlCatalogResolver) -> None:
+            self.inner = inner
+            self.calls: list[tuple[str, str]] = []
+
+        def locate_uri(self, uri: str) -> CatalogResolution | None:
+            self.calls.append(("locate_uri", uri))
+            return self.inner.locate_uri(uri)
+
+        def locate_system(self, system: str) -> CatalogResolution | None:
+            self.calls.append(("locate_system", system))
+            return self.inner.locate_system(system)
+
+        def resolve_uri(self, uri: str) -> str | None:
+            self.calls.append(("resolve_uri", uri))
+            return self.inner.resolve_uri(uri)
+
+        def resolve_system(self, system: str) -> str | None:
+            self.calls.append(("resolve_system", system))
+            return self.inner.resolve_system(system)
+
+    inner = XmlCatalogResolver(
+        XmlCatalog.parse(caller_bytes, uri="https://example.test/caller.xml")
+    )
+    wrapper = CountingRealResolver(inner)
+    transport = FakeTransport({})
+    remote = CountingRemote(
+        allowed_origins=["https://a.example"],
+        allow_remote_hints=True,
+        allow_local_remote=True,
+        transport=transport,
+        resolver=Resolver(),
+    )
+    resolver = AssociationResolver(
+        resource_policy=remote,
+        catalog=catalog,
+        resource_store=store,
+        uri_resolver=wrapper,  # type: ignore[arg-type]
+    )
+    report = AssociationReport(
+        source=None,
+        associations=(
+            CatalogAssociation(
+                catalog=catalog_url,
+                ordinal=0,
+                ordering_valid=True,
+                base_uri="https://a.example/instance.xml",
+            ),
+            xml_model(alias, 1, schematypens=XSD_NS),
+        ),
+    )
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=True)
+    validation = resolved.validations[0]
+    assert validation.resolved_uri == caller_url
+    assert validation.provenance.record_id == "catalog:demo/resource/caller@1"
+    assert validation.provenance.catalogs == ("https://example.test/caller.xml",)
+    assert resolved.provenance.mapped_catalogs == ("https://example.test/caller.xml",)
+    assert resolved.provenance.document_catalogs == (catalog_url,)
+    assert wrapper.calls == [("locate_uri", alias)]
+    assert transport.requests == []
+
+
+def test_precomposed_policy_with_location_resolver_is_rejected(tmp_path: Path) -> None:
+    catalog = load_catalog(tmp_path)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    remote = CountingRemote(transport=FakeTransport({}), resolver=Resolver())
+    oasis = XmlCatalogResolver(
+        XmlCatalog.parse(oasis_catalog_xml({}), uri="https://example.test/caller.xml")
+    )
+    precomposed = CatalogResourcePolicy(catalog, remote, store=store, location_resolver=oasis)
+    with pytest.raises(CatalogDefinitionError, match="location_resolver"):
+        AssociationResolver(resource_policy=precomposed, catalog=catalog, resource_store=store)
+    with pytest.raises(CatalogDefinitionError, match="location_resolver"):
+        AssociationResolver(resource_policy=precomposed)

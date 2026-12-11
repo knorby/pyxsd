@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING
 from pyxsd.exceptions import PyXSDError
 
 if TYPE_CHECKING:
-    from pyxsd.associations.model import AssociationReport
-    from pyxsd.associations.resolution import (
+    from pyxsd.associations.model import (
+        AssociationReport,
         CatalogAssociation,
-        ResolvedAssociations,
         StylesheetAssociation,
         XmlModelAssociation,
         XsdAssociation,
     )
+    from pyxsd.associations.resolution import ResolvedAssociations
     from pyxsd.locations import IssueLocation
     from pyxsd.pipeline.errors import Remediation
 
@@ -89,6 +89,13 @@ class AssociationResolutionError(AssociationError):
     discovered occurrence that failed, and ``location`` is its source
     location (taken from the association when not given explicitly).
     ``remediation`` is display-only guidance for the caller.
+
+    Instances are deliberately not picklable and define no
+    ``__reduce__``: the carried report and association values contain
+    immutable mappings (``mappingproxy`` extension tables) that pickle
+    rejects, so — unlike :class:`AssociationLimitError` — there is no
+    faithful reconstruction to offer.  Transport the code, message, and
+    location instead.
 
     :raises TypeError: ``remediation`` is not a
         :class:`~pyxsd.pipeline.Remediation` or ``None``.

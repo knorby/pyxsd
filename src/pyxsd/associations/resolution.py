@@ -273,9 +273,10 @@ class AssociationResolutionProvenance:
 
     ``enabled`` distinguishes enabled resolution from the zero-I/O
     unresolved path.  ``document_catalogs`` lists the document catalog
-    URIs actually loaded, in PI order.  ``mapped_catalogs`` lists every
-    OASIS catalog document that contributed a mapping, in first-use
-    order.
+    URIs actually loaded, in PI order.  ``mapped_catalogs`` lists the
+    OASIS catalog documents identified by locate provenance that
+    contributed a mapping, in first-use order; a resolver exposing only
+    ``resolve_uri``/``resolve_system`` contributes no document names.
     """
 
     enabled: bool = False
@@ -403,7 +404,11 @@ class AssociationResolver:
     catalog or a store requires a non-``None`` underlying policy; the
     composed :class:`~pyxsd.catalog.CatalogResourcePolicy` is built from
     it and never replaced with a permissive default.  A pre-composed
-    catalog policy for the same catalog and store is reused.
+    catalog policy for the same catalog and store is reused, unless it
+    carries a location resolver: that combination is rejected, because
+    association resolution applies the caller OASIS resolver itself,
+    exactly once and before document catalogs, while a policy-carried
+    resolver would also (or instead) map inside policy reads.
 
     With no policy at all, enabled resolution reads only local files
     (remote references are denied) and parses XML with the strict local
@@ -416,7 +421,8 @@ class AssociationResolver:
         resolver lacks callable ``resolve_uri``/``resolve_system``.
     :raises CatalogDefinitionError: A catalog or store is supplied
         without the explicit underlying policy, store, or catalog
-        needed to compose the effective policy.
+        needed to compose the effective policy, or a pre-composed
+        catalog policy carries a location resolver.
     """
 
     def __init__(
@@ -458,11 +464,15 @@ class AssociationResolver:
                     )
                 effective = resource_policy
             else:
+                # The caller OASIS resolver is deliberately not delegated
+                # as the composed policy's location resolver: this
+                # resolver applies it exactly once, before document
+                # catalogs, so caller-first ordering holds by
+                # construction on every read path.
                 effective = CatalogResourcePolicy(
                     catalog,
                     resource_policy,
                     store=resource_store,
-                    location_resolver=uri_resolver,
                 )
         elif resource_store is not None:
             if resource_policy is None:
@@ -480,15 +490,22 @@ class AssociationResolver:
                     "a VerifiedResourceStore requires a Catalog to compose a policy",
                     path=("resource_store",),
                 )
+        if isinstance(effective, CatalogResourcePolicy) and (
+            effective.location_resolver is not None
+        ):
+            raise CatalogDefinitionError(
+                "resource_policy carries a location_resolver, which would apply "
+                "the caller OASIS resolver inside policy reads in addition to "
+                "association resolution; pass the underlying policy and "
+                "uri_resolver separately instead",
+                path=("resource_policy",),
+            )
         if isinstance(effective, CatalogResourcePolicy):
             catalog = effective.catalog
         self._effective_policy = effective
         self._catalog = catalog
         self._resource_store = resource_store
         self._uri_resolver = uri_resolver
-        self._pre_resolve_oasis = uri_resolver is not None and not (
-            isinstance(effective, CatalogResourcePolicy) and effective.location_resolver is not None
-        )
 
     @property
     def resource_policy(self) -> ResourcePolicy | None:
@@ -740,14 +757,10 @@ class AssociationResolver:
                 if base is not None
                 else uri_part
             )
-            # A composed catalog policy carrying the caller's resolver
-            # applies it during its own read; pre-applying it here (as
-            # the NVDL loader does) would map the target twice.  Document
-            # catalogs, which the policy does not know, force our own
-            # ordered application instead.
-            policy_applies_caller = not self._pre_resolve_oasis and not document_resolvers
-            if policy_applies_caller:
-                return candidate, ()
+            # The effective catalog policy carries no location resolver
+            # (rejected at construction when pre-composed with one), so
+            # this is the only application of the caller resolver, and
+            # it runs before every document catalog on every path.
             try:
                 if self._uri_resolver is not None:
                     mapped, catalogs = locate(self._uri_resolver, candidate)
