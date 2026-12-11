@@ -48,6 +48,14 @@ options)``.  Identical associations discovered through different syntaxes
 collapse into one validation retaining every source occurrence; different
 namespaces, phases, languages, or engine options stay distinct even when
 the underlying bytes are identical.
+
+Root-evidence boundary: when the schema language is already explicit
+(``schematypens``, or an XSD ``xsi:`` hint), a failure to parse the
+fetched bytes for root evidence (for example a DOCTYPE the strict
+parser refuses) degrades to "no root evidence" and never fails the
+association.  When the language is undetermined and root evidence is
+required, the same parse failure raises
+``association-root-evidence-unavailable`` instead of guessing.
 """
 
 from __future__ import annotations
@@ -59,7 +67,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 from pyxsd.associations.errors import AssociationResolutionError
@@ -71,15 +79,10 @@ from pyxsd.associations.model import (
     XmlModelAssociation,
     XsdAssociation,
 )
-from pyxsd.associations.xml_model import (
-    XML_MEDIA_TYPES,
-    MediaLanguageEvidence,
-    infer_declared_language,
-    media_language_evidence,
-    normalize_media_type,
-)
-from pyxsd.catalog.errors import CatalogDefinitionError
+from pyxsd.associations.xml_model import MediaLanguageEvidence, media_language_evidence
+from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError, ResourceUnavailable
 from pyxsd.catalog.oasis import XmlCatalog, XmlCatalogResolver
+from pyxsd.media_types import XML_MEDIA_TYPES, normalize_media_type
 from pyxsd.namespaces import XSD_NS, NamespaceContext, namespace_of, parse_with_namespaces
 from pyxsd.nvdl.constants import NVDL_NS
 from pyxsd.pipeline.errors import Remediation
@@ -110,14 +113,34 @@ __all__ = [
 
 #: Resource errors that enabled resolution turns into an operational
 #: :class:`AssociationResolutionError` naming the failing association.
+#: ``CatalogError`` covers the whole catalog plane (unfetched or
+#: unverified manifest resources, unavailable offline resources,
+#: unsupported catalog entries such as ``delegateURI``).
 _READ_FAILURES = (
     ResourcePolicyError,
-    CatalogDefinitionError,
+    CatalogError,
     OSError,
     KeyError,
     TypeError,
     ValueError,
 )
+
+
+def _failure_code(exc: BaseException) -> str:
+    """Map a contained read/catalog failure to its operational code.
+
+    Catalog-plane unavailability (an unfetched manifest record, a
+    non-manifest remote resource under an offline policy, an
+    unsupported catalog entry) is ``association-resource-unavailable``;
+    policy denials and other read refusals stay
+    ``association-resource-denied``.
+    """
+    if isinstance(exc, ResourceUnavailable):
+        return "association-resource-unavailable"
+    if isinstance(exc, CatalogError):
+        return "association-resource-unavailable"
+    return "association-resource-denied"
+
 
 #: XML root namespaces that confirm a schema language from actual content.
 _ROOT_LANGUAGES: Mapping[str, SchemaLanguage] = {
@@ -159,7 +182,11 @@ class AssociationProvenance:
     ``root_element`` is the Clark name of the parsed XML root when the
     content parsed as XML, ``catalogs`` names the OASIS catalog documents
     that produced the mapping, and ``record_id`` identifies a matching
-    manifest resource record.
+    manifest resource record.  When occurrences collapse, ``catalogs``
+    is the union of every occurrence's mapping evidence in first-use
+    order, while ``record_id``, ``media_type``, and ``root_element``
+    are the first occurrence's evidence (later occurrences of the same
+    resolved identity read the same canonical resource).
     """
 
     occurrences: tuple[XmlModelAssociation | XsdAssociation, ...] = ()
@@ -177,24 +204,24 @@ class AssociationProvenance:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedValidation:
-    """One deduplicated enabled (or unresolved) validation request.
+    """One deduplicated enabled validation request.
 
     ``id`` is the stable ``association-NNNN`` identity assigned in
     selected association order.  ``language`` is the confirmed schema
-    language for enabled resolution; unresolved inspection stubs may
-    carry ``None`` for bare-XML associations whose language is not yet
-    determined.  ``href`` is the first occurrence's authored href and
-    ``resolved_uri`` the canonical resolved URI (final policy identity
-    with any fragment restored).  ``namespace`` is the XSD target
-    namespace for ``xml-model`` occurrences, the pair namespace (or the
-    root target namespace for a no-namespace hint) for XSD hints, and
-    ``None`` for other languages and for unresolved stubs.  ``options``
-    are the canonical engine
-    options (``xml-model`` extensions for PI occurrences).
+    language (enabled resolution always confirms one; the unresolved
+    inspection path returns no validations).  ``href`` is the first
+    occurrence's authored href and ``resolved_uri`` the canonical
+    resolved URI (final policy identity with any fragment restored).
+    ``namespace`` is the XSD target namespace for ``xml-model``
+    occurrences, the pair namespace for ``schemaLocation`` hints and
+    ``None`` for ``noNamespaceSchemaLocation`` hints (whose schema
+    target namespace is evidence only), and ``None`` for other
+    languages.  ``options`` are the canonical engine options
+    (``xml-model`` extensions for PI occurrences).
     """
 
     id: str
-    language: SchemaLanguage | None
+    language: SchemaLanguage
     href: str
     resolved_uri: str
     namespace: str | None
@@ -236,8 +263,9 @@ class ResolvedStylesheetAssociation:
     actual root evidence confirmed XSLT.  ``supported`` follows the
     advisory-then-actual evidence outcome; unsupported and
     fragment-only candidates stay visible but disabled with an
-    ``unsupported_reason``.  Unsupported candidates are never resolved
-    or fetched, so their ``resolved_uri`` retains the authored href.
+    ``unsupported_reason``.  Unsupported candidates are never fetched;
+    their ``resolved_uri`` is resolved lexically against the document
+    base without retrieval, matching the inspection path.
     Resolution never executes the stylesheet.
     """
 
@@ -320,7 +348,13 @@ class ResolvedAssociations:
 
 @dataclass(frozen=True, slots=True)
 class _ReadEvidence:
-    """Bytes-level evidence for one canonical resource read."""
+    """Bytes-level evidence for one canonical resource read.
+
+    ``parse_failed`` records that root-evidence parsing was attempted
+    and failed (malformed XML or a parser-policy refusal); callers
+    decide by language explicitness whether that degrades to no
+    evidence or fails (see the module root-evidence boundary).
+    """
 
     final_uri: str
     content_sha256: str
@@ -331,6 +365,8 @@ class _ReadEvidence:
     root_language: SchemaLanguage | None
     target_namespace: str | None
     parsed_ok: bool
+    parse_failed: bool
+    parse_error: BaseException | None
 
 
 def _split_fragment(href: str) -> tuple[str, str]:
@@ -391,6 +427,53 @@ def _stylesheet_declared(media: str | None) -> tuple[str, bool]:
 
 def _is_absolute_uri(value: str) -> bool:
     return bool(urlsplit(value).scheme)
+
+
+def _bridge_file_uri(value: str) -> str:
+    """Convert a ``file:`` URI to a local path for policy reads.
+
+    OASIS catalogs parsed against a ``file:`` base produce ``file:``
+    targets; the resource policies that serve local documents expect
+    local paths, and a ``file:`` source would be classified remote and
+    denied.  Non-``file:`` values pass through unchanged.
+    """
+    parts = urlsplit(value)
+    if parts.scheme.lower() != "file":
+        return value
+    return unquote(parts.path)
+
+
+def _file_uri_form(value: str) -> str:
+    """Return the ``file:`` URI form of an absolute local path, else *value*.
+
+    Catalog entries parsed against a ``file:`` base match by URI, while
+    a local document base yields plain paths as lookup candidates.
+    """
+    if _is_absolute_uri(value):
+        return value
+    path = Path(value)
+    if path.is_absolute():
+        return path.as_uri()
+    return value
+
+
+def _catalog_parse_uri(resolved: str, final_uri: str) -> str:
+    """URI naming a document catalog for ``XmlCatalog.parse``.
+
+    The resolved catalog URI when it is absolute, else the policy's
+    final identity, bridged from a local path to its ``file:`` URI form
+    because the catalog parser requires a scheme.
+    """
+    value = resolved if _is_absolute_uri(resolved) else final_uri
+    if _is_absolute_uri(value):
+        return value
+    path = Path(value)
+    return path.as_uri() if path.is_absolute() else value
+
+
+def _is_catalog_scheme_href(uri_part: str) -> bool:
+    """Whether an href's URI portion uses the document-undefined ``catalog:`` scheme."""
+    return urlsplit(uri_part).scheme.lower() == "catalog"
 
 
 class AssociationResolver:
@@ -535,14 +618,15 @@ class AssociationResolver:
         """Return unresolved metadata for *report* with zero I/O.
 
         This is the ``OFF``/``INSPECT`` path: no catalog, resolver,
-        policy, transport, or content read happens.  Selected schema
-        associations become unresolved validation stubs (declared
-        language only; bare XML stays undetermined), stylesheet
-        associations become disabled candidates, and document catalogs
-        are reported only (never loaded).  Stubs' ``resolved_uri`` values
-        are resolved lexically against the document base (explicit
-        *base_uri* when given, else the report-source fallback) without
-        any retrieval; with no base they retain the authored href.
+        policy, transport, or content read happens, and
+        ``validations`` is always empty — schema associations are
+        reported only (they remain in ``report.associations``).
+        Stylesheet associations become disabled candidates whose
+        ``resolved_uri`` values are resolved lexically against the
+        document base (explicit *base_uri* when given, else the
+        report-source fallback) without any retrieval; with no base
+        they retain the authored href.  Document catalogs are reported
+        only (never loaded).
 
         :param base_uri: The document's XDM ``base_uri``/``document_uri``
             when known; Task 6's compiler must pass it.  ``report.source``
@@ -554,7 +638,6 @@ class AssociationResolver:
         if not isinstance(report, AssociationReport):
             raise TypeError("report must be an AssociationReport")
         base = _document_base(report, base_uri)
-        validations: list[ResolvedValidation] = []
         stylesheets: list[ResolvedStylesheetAssociation] = []
         counter = 0
 
@@ -564,35 +647,7 @@ class AssociationResolver:
             return f"association-{counter:04d}"
 
         for association in report.associations:
-            if isinstance(association, XmlModelAssociation):
-                if not association.selected:
-                    continue
-                validations.append(
-                    ResolvedValidation(
-                        id=next_id(),
-                        language=infer_declared_language(association),
-                        href=association.href,
-                        resolved_uri=_unresolved_uri(association.href, base),
-                        namespace=None,
-                        phase=association.phase,
-                        options=dict(association.extensions),
-                        provenance=AssociationProvenance(occurrences=(association,)),
-                    )
-                )
-            elif isinstance(association, XsdAssociation):
-                validations.append(
-                    ResolvedValidation(
-                        id=next_id(),
-                        language="xsd",
-                        href=association.href,
-                        resolved_uri=_unresolved_uri(association.href, base),
-                        namespace=association.namespace,
-                        phase=None,
-                        options={},
-                        provenance=AssociationProvenance(occurrences=(association,)),
-                    )
-                )
-            elif isinstance(association, StylesheetAssociation):
+            if isinstance(association, StylesheetAssociation):
                 _, supported = _stylesheet_declared(association.type)
                 reason = (
                     "unresolved: inspection performs no resource resolution"
@@ -613,7 +668,7 @@ class AssociationResolver:
                 )
         return ResolvedAssociations(
             report=report,
-            validations=tuple(validations),
+            validations=(),
             stylesheets=tuple(stylesheets),
             catalogs=(),
             provenance=AssociationResolutionProvenance(enabled=False),
@@ -638,11 +693,12 @@ class AssociationResolver:
         confirmed; unsupported ones remain disabled candidates.
         Document catalogs are loaded (in PI order, after caller
         catalogs) only when *allow_document_catalogs* is true, and only
-        catalogs whose ordering was proven during discovery.  Every
-        occurrence is re-read through the effective policy, so a policy
-        revoked mid-call re-denies later occurrences of the same
-        resource (including document-catalog and ``nextCatalog`` loads,
-        which likewise go through the policy on every use).
+        catalogs whose ordering was proven during discovery.  Root
+        document catalogs are read once per call; ``nextCatalog``
+        documents are re-read through the policy on every locate; and
+        every association resource occurrence is re-read through the
+        effective policy, so a policy revoked mid-call re-denies later
+        occurrences of the same resource.
 
         :param base_uri: The document's XDM ``base_uri``/``document_uri``
             when known; Task 6's compiler must pass it.  Relative hrefs
@@ -750,40 +806,58 @@ class AssociationResolver:
             uri_part: str,
             association: Any,
             document_resolvers: list[Any],
+            effective_base: str | None,
         ) -> tuple[str, tuple[str, ...]]:
             """Resolve *uri_part* through caller, then document, OASIS catalogs."""
             candidate = (
-                resolve_reference(uri_part, base=base, resolve_symlinks=False)
-                if base is not None
+                resolve_reference(uri_part, base=effective_base, resolve_symlinks=False)
+                if effective_base is not None
                 else uri_part
             )
+            # Lookup forms bridge local paths and file: URIs: catalogs
+            # parsed against a file: base match by URI, while a local
+            # document base yields plain paths.  Mapped file: URIs are
+            # converted back to local paths before any policy read.
+            lookup_values = [candidate]
+            bridged_candidate = _bridge_file_uri(candidate)
+            if bridged_candidate != candidate:
+                lookup_values.append(bridged_candidate)
+            file_form = _file_uri_form(candidate)
+            if file_form != candidate:
+                lookup_values.append(file_form)
+            if uri_part not in lookup_values:
+                # Entries authored with a relative name match only the
+                # href as written; try it last, after canonical forms.
+                lookup_values.append(uri_part)
             # The effective catalog policy carries no location resolver
             # (rejected at construction when pre-composed with one), so
             # this is the only application of the caller resolver, and
             # it runs before every document catalog on every path.
             try:
+                ordered_resolvers: list[Any] = []
                 if self._uri_resolver is not None:
-                    mapped, catalogs = locate(self._uri_resolver, candidate)
-                    if mapped is not None:
-                        return mapped, catalogs
-                for document_resolver in document_resolvers:
-                    mapped, catalogs = locate(document_resolver, candidate)
-                    if mapped is not None:
-                        return mapped, catalogs
+                    ordered_resolvers.append(self._uri_resolver)
+                ordered_resolvers.extend(document_resolvers)
+                for resolver in ordered_resolvers:
+                    for lookup in lookup_values:
+                        mapped, catalogs = locate(resolver, lookup)
+                        if mapped is not None:
+                            return _bridge_file_uri(mapped), catalogs
             except (*_READ_FAILURES, ET.ParseError) as exc:
                 fail(
-                    "association-resource-denied",
+                    _failure_code(exc),
                     f"catalog resolution failed for {candidate!r}: {exc}",
                     association,
                     f"fix the catalog consulted for {candidate!r} or remove the broken mapping",
                     cause=exc,
                 )
-            return candidate, ()
+            return _bridge_file_uri(candidate), ()
 
         def read_evidence(
             source: str,
             association: Any,
             catalogs: tuple[str, ...],
+            effective_base: str | None,
         ) -> _ReadEvidence:
             """Read and characterize one canonical resource through policy.
 
@@ -791,13 +865,17 @@ class AssociationResolver:
             effective policy, so a mid-call revocation re-denies later
             occurrences of the same resource.  The composed catalog
             policy reauthorizes its own verified cached bytes on each
-            such read, keeping the re-read cheap.
+            such read, keeping the re-read cheap.  Root-evidence parse
+            failures (malformed XML, parser-policy refusals such as a
+            DOCTYPE the strict parser rejects) are recorded as evidence,
+            not raised: whether one degrades or fails depends on
+            language explicitness (see the module boundary).
             """
             try:
-                final_uri, content = read_bytes(source, base)
+                final_uri, content = read_bytes(source, effective_base)
             except _READ_FAILURES as exc:
                 fail(
-                    "association-resource-denied",
+                    _failure_code(exc),
                     f"resource {source!r} could not be authorized or read: {exc}",
                     association,
                     f"grant the resource policy access to {source!r} or supply a catalog mapping for it",
@@ -825,6 +903,8 @@ class AssociationResolver:
             root_language: SchemaLanguage | None = None
             target_namespace: str | None = None
             parsed_ok = False
+            parse_failed = False
+            parse_error: BaseException | None = None
             try:
                 if self._effective_policy is not None:
                     root = self._effective_policy.parse(
@@ -837,16 +917,10 @@ class AssociationResolver:
                         policy=XmlParserPolicy.strict(),
                         limits=_LOCAL_XML_LIMITS,
                     )
-            except ResourcePolicyError as exc:
-                fail(
-                    "association-resource-denied",
-                    f"resource {source!r} was refused by the parser policy: {exc}",
-                    association,
-                    f"let the resource policy parse {source!r} or supply the resource through a catalog",
-                    cause=exc,
-                )
-            except (ET.ParseError, LookupError, ValueError):
+            except (ResourcePolicyError, ET.ParseError, LookupError, ValueError) as exc:
                 root = None
+                parse_failed = True
+                parse_error = exc
             if root is not None:
                 parsed_ok = True
                 root_element = root.tag
@@ -866,6 +940,8 @@ class AssociationResolver:
                 root_language=root_language,
                 target_namespace=target_namespace,
                 parsed_ok=parsed_ok,
+                parse_failed=parse_failed,
+                parse_error=parse_error,
             )
 
         def note_mapped(catalogs: tuple[str, ...]) -> None:
@@ -932,6 +1008,19 @@ class AssociationResolver:
                 language = record_evidence.language
             elif advisory.language is not None:
                 language = advisory.language
+            elif evidence.parse_failed:
+                # Undetermined language and the bytes could not even be
+                # parsed for root evidence (malformed XML or a refused
+                # DOCTYPE): the boundary case that must not degrade.
+                fail(
+                    "association-root-evidence-unavailable",
+                    f"the content of {href!r} could not be parsed for root "
+                    "evidence and its language is not otherwise determined",
+                    association,
+                    f"supply well-formed XML for {href!r} or identify its schema "
+                    "language with schematypens or a supported media type",
+                    cause=evidence.parse_error,
+                )
             else:
                 fail(
                     "association-language-ambiguous",
@@ -940,7 +1029,9 @@ class AssociationResolver:
                     association,
                     f"identify the schema language of {href!r} with schematypens or a supported media type",
                 )
-            if isinstance(association, XsdAssociation) and association.namespace is not None:
+            if isinstance(association, XsdAssociation):
+                # A no-namespace hint keeps namespace=None; the schema's
+                # targetNamespace is evidence/provenance only.
                 namespace: str | None = association.namespace
             elif language == "xsd":
                 namespace = evidence.target_namespace
@@ -952,6 +1043,16 @@ class AssociationResolver:
             association: XmlModelAssociation | XsdAssociation,
             document_resolvers: list[Any],
         ) -> None:
+            uri_part, fragment = _split_fragment(association.href)
+            if _is_catalog_scheme_href(uri_part):
+                fail(
+                    "association-href-unsupported-scheme",
+                    f"association href {association.href!r} uses the catalog: scheme, "
+                    "which is not a document href",
+                    association,
+                    "use a URI or local path for the association href; "
+                    "catalog IDs are not document hrefs",
+                )
             # Explicitly unsupported declarations never enter validation,
             # and are rejected before any read is spent on them.
             if isinstance(association, XmlModelAssociation):
@@ -972,7 +1073,6 @@ class AssociationResolver:
                         association,
                         "declare the association with schematypens or a supported media type",
                     )
-            uri_part, fragment = _split_fragment(association.href)
             if uri_part == "":
                 fail(
                     "association-resource-unavailable",
@@ -981,8 +1081,12 @@ class AssociationResolver:
                     association,
                     "reference the schema by a URI whose content can be resolved",
                 )
-            source, catalogs = map_uri(uri_part, association, document_resolvers)
-            evidence = read_evidence(source, association, catalogs)
+            # An XSD hint's own root xml:base wins over the document base.
+            effective_base = base
+            if isinstance(association, XsdAssociation) and association.base_uri is not None:
+                effective_base = association.base_uri
+            source, catalogs = map_uri(uri_part, association, document_resolvers, effective_base)
+            evidence = read_evidence(source, association, catalogs, effective_base)
             note_mapped(evidence.catalogs)
             language, namespace, phase, options = confirm_validation(association, evidence)
             resolved_uri = evidence.final_uri + fragment
@@ -996,14 +1100,15 @@ class AssociationResolver:
             existing = groups_by_key.get(key)
             if existing is not None:
                 existing["occurrences"] = (*existing["occurrences"], association)
+                first_evidence: AssociationProvenance = existing["provenance"]
                 existing["provenance"] = AssociationProvenance(
                     occurrences=existing["occurrences"],
-                    final_uri=evidence.final_uri,
-                    content_sha256=evidence.content_sha256,
-                    media_type=evidence.record_media,
-                    root_element=evidence.root_element,
-                    catalogs=evidence.catalogs,
-                    record_id=evidence.record_id,
+                    final_uri=first_evidence.final_uri,
+                    content_sha256=first_evidence.content_sha256,
+                    media_type=first_evidence.media_type,
+                    root_element=first_evidence.root_element,
+                    catalogs=tuple(dict.fromkeys((*first_evidence.catalogs, *evidence.catalogs))),
+                    record_id=first_evidence.record_id,
                 )
                 return
             provenance = AssociationProvenance(
@@ -1036,6 +1141,15 @@ class AssociationResolver:
             candidate_id = next_id()
             _, declared_supported = _stylesheet_declared(association.type)
             uri_part, fragment = _split_fragment(association.href)
+            if _is_catalog_scheme_href(uri_part):
+                fail(
+                    "association-href-unsupported-scheme",
+                    f"association href {association.href!r} uses the catalog: scheme, "
+                    "which is not a document href",
+                    association,
+                    "use a URI or local path for the association href; "
+                    "catalog IDs are not document hrefs",
+                )
             if uri_part == "":
                 resolved_uri = (base or "") + fragment
                 reason: str | None = (
@@ -1062,7 +1176,7 @@ class AssociationResolver:
                     ResolvedStylesheetAssociation(
                         id=candidate_id,
                         association=association,
-                        resolved_uri=association.href,
+                        resolved_uri=_unresolved_uri(association.href, base),
                         enabled=False,
                         supported=False,
                         content_sha256=None,
@@ -1073,8 +1187,8 @@ class AssociationResolver:
                     )
                 )
                 return
-            source, catalogs = map_uri(uri_part, association, document_resolvers)
-            evidence = read_evidence(source, association, catalogs)
+            source, catalogs = map_uri(uri_part, association, document_resolvers, base)
+            evidence = read_evidence(source, association, catalogs, base)
             note_mapped(evidence.catalogs)
             media_type = evidence.record_media or normalize_media_type(association.type)
             if evidence.root_element is not None and _is_xslt_root(evidence.root_element):
@@ -1117,29 +1231,30 @@ class AssociationResolver:
                 if not association.ordering_valid:
                     continue
                 catalog_base = association.base_uri or base
-                resolved = (
-                    resolve_reference(
-                        association.catalog, base=catalog_base, resolve_symlinks=False
-                    )
-                    if catalog_base is not None
-                    else association.catalog
-                )
                 try:
+                    resolved_value = (
+                        resolve_reference(
+                            association.catalog, base=catalog_base, resolve_symlinks=False
+                        )
+                        if catalog_base is not None
+                        else association.catalog
+                    )
+                    resolved = _bridge_file_uri(resolved_value)
                     final_uri, content = read_bytes(resolved, catalog_base)
-                    catalog_uri = resolved if _is_absolute_uri(resolved) else final_uri
+                    catalog_uri = _catalog_parse_uri(resolved_value, final_uri)
                     root_catalog = XmlCatalog.parse(content, uri=catalog_uri)
                 except (*_READ_FAILURES, ET.ParseError) as exc:
                     fail(
-                        "association-resource-denied",
-                        f"document catalog {resolved!r} could not be loaded: {exc}",
+                        _failure_code(exc),
+                        f"document catalog {association.catalog!r} could not be loaded: {exc}",
                         association,
-                        f"grant the resource policy access to catalog {resolved!r} "
+                        f"grant the resource policy access to catalog {association.catalog!r} "
                         "or disable document catalogs",
                         cause=exc,
                     )
 
                 def loader(uri: str, _base: str | None = catalog_base) -> bytes:
-                    _, loaded = read_bytes(uri, _base)
+                    _, loaded = read_bytes(_bridge_file_uri(uri), _base)
                     return loaded
 
                 resolvers.append(XmlCatalogResolver(root_catalog, loader=loader))

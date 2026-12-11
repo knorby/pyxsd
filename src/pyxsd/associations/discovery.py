@@ -415,11 +415,11 @@ def discover(
         if child.kind is NodeKind.ELEMENT:
             root_element = child
             break
-    xsd_associations, xsd_issues = extract_xsd_associations(root_element)
+    xsd_associations, xsd_issues = extract_xsd_associations(
+        root_element, limits=effective_limits, accepted=len(associations)
+    )
     issues.extend(xsd_issues)
-    for association in xsd_associations:
-        check_association_limit(association.source, association.ordinal)
-        associations.append(association)
+    associations.extend(xsd_associations)
 
     prolog_ids = {id(node) for node in prolog_pis}
     for node in _walk(xdm_document):

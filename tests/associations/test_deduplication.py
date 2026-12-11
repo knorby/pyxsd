@@ -139,16 +139,19 @@ def test_same_uri_through_oasis_aliases_collapses() -> None:
     )
 
 
-def test_no_namespace_hint_collapses_with_xml_model_via_target_namespace() -> None:
+def test_no_namespace_hint_keeps_none_namespace_distinct_from_xml_model() -> None:
+    # M2 ruling: a no-namespace hint's namespace stays None (the schema's
+    # targetNamespace is evidence only), so it does not collapse with an
+    # xml-model occurrence whose namespace is that target namespace.
     resolver = resolver_for({MAIN: XSD_DOC})
     report = report_of(
         xml_model(MAIN, 0),
         XsdAssociation(href=MAIN, namespace=None, source="noNamespaceSchemaLocation", ordinal=0),
     )
     resolved = resolver.resolve_enabled(report, allow_document_catalogs=False)
-    assert len(resolved.validations) == 1
-    assert len(resolved.validations[0].provenance.occurrences) == 2
-    assert resolved.validations[0].namespace == "urn:example"
+    assert len(resolved.validations) == 2
+    assert [len(v.provenance.occurrences) for v in resolved.validations] == [1, 1]
+    assert [v.namespace for v in resolved.validations] == ["urn:example", None]
 
 
 def test_identical_bytes_at_different_canonical_uris_stay_distinct() -> None:
@@ -206,7 +209,7 @@ def test_ids_are_assigned_in_selected_order_across_kinds() -> None:
     assert [v.id for v in resolved.validations] == ["association-0002", "association-0003"]
 
 
-def test_unresolved_path_does_not_deduplicate() -> None:
+def test_unresolved_path_has_no_validations_to_deduplicate() -> None:
     policy = MappingPolicy({MAIN: XSD_DOC})
     resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
     report = report_of(
@@ -214,5 +217,5 @@ def test_unresolved_path_does_not_deduplicate() -> None:
         XsdAssociation(href=MAIN, namespace="urn:example", source="schemaLocation", ordinal=0),
     )
     resolved = resolver.resolve_unresolved(report)
-    assert [len(v.provenance.occurrences) for v in resolved.validations] == [1, 1]
+    assert resolved.validations == ()
     assert policy.reads == []

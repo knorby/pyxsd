@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 from pyxsd.locations import IssueLocation
+from pyxsd.media_types import normalize_media_type
 
 if TYPE_CHECKING:
     from pyxsd.associations.resolution import (
@@ -185,9 +186,12 @@ class AssociationIssue:
 
     ``code`` is a stable machine-readable identifier and ``message`` is the
     human-readable explanation.  ``target`` and ``ordinal`` identify the
-    processing instruction when the finding came from one; ``location``
-    carries exact source evidence when the document provided it, ``excerpt``
-    is a safe, bounded excerpt of the offending content, and ``severity`` is
+    processing instruction when the finding came from one; findings from
+    XSD instance hints instead carry the root attribute name
+    (``schemaLocation``/``noNamespaceSchemaLocation``) as ``target`` and
+    the hint-pair ordinal as ``ordinal``.  ``location`` carries exact
+    source evidence when the document provided it, ``excerpt`` is a safe,
+    bounded excerpt of the offending content, and ``severity`` is
     ``"error"``, ``"warning"``, or ``"ignored"``.
     """
 
@@ -335,8 +339,6 @@ class StylesheetAssociation:
         empty string) remains visible with ``supported`` false and is
         never treated as XSLT.
         """
-        from pyxsd.associations.xml_model import normalize_media_type
-
         if self.type is None:
             return True
         return normalize_media_type(self.type) in _SUPPORTED_STYLESHEET_TYPES
@@ -354,7 +356,10 @@ class XsdAssociation:
     the zero-based hint-pair index within the document's XSD hints
     (``schemaLocation`` pairs first, then the no-namespace hint), not a
     processing-instruction ordinal.  ``source_location`` is the original
-    root attribute's location when available, else ``None``.  Hints are
+    root attribute's location when available, else ``None``.
+    ``base_uri`` is the root element's ``xml:base`` in effect for the
+    hint (the XDM node's base URI), when available; resolution prefers
+    it over the document base for relative hint locations.  Hints are
     read without editing the XDM tree, and discovery neither resolves
     nor compiles them.
     """
@@ -364,6 +369,7 @@ class XsdAssociation:
     source: XsdHintSource
     ordinal: int
     source_location: IssueLocation | None = None
+    base_uri: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,9 +461,9 @@ class AssociationValidation:
 
     ``id`` is the stable ``association-NNNN`` identity assigned in
     selected-association order.  ``language`` is the confirmed schema
-    language for enabled resolution; unresolved inspection stubs may
-    carry ``None`` when the language is not yet determined from any
-    evidence.  ``href`` is the first occurrence's authored href and
+    language; programs only ever carry enabled-resolution validations,
+    so it is never ``None``.  ``href`` is the first occurrence's authored
+    href and
     ``resolved_uri`` the canonical resolved URI.  ``options`` are the
     canonical engine options, copied into a read-only mapping.
     ``provenance`` retains every source occurrence that collapsed into
@@ -465,7 +471,7 @@ class AssociationValidation:
     """
 
     id: str
-    language: SchemaLanguage | None
+    language: SchemaLanguage
     href: str
     resolved_uri: str
     namespace: str | None

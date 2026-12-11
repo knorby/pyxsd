@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
@@ -31,6 +34,8 @@ from pyxsd.catalog import (
     FetchMode,
     FileCatalogSource,
     ResourceCache,
+    ResourceUnavailable,
+    UnsupportedCatalogEntry,
     VerifiedResourceStore,
 )
 from pyxsd.catalog.oasis import CatalogResolution, XmlCatalog, XmlCatalogResolver
@@ -266,9 +271,11 @@ def test_unresolved_path_returns_metadata_with_zero_io() -> None:
     assert resolved.provenance.enabled is False
     assert resolved.enabled is False
     assert resolver.uri_resolver is oasis
-    assert [v.language for v in resolved.validations] == ["xsd", "xsd"]
-    assert [v.resolved_uri for v in resolved.validations] == [MAIN, OTHER_XSD]
-    assert [v.provenance.content_sha256 for v in resolved.validations] == [None, None]
+    # I5: inspection never populates validation stubs; the schema
+    # associations remain visible only in the report.
+    assert resolved.validations == ()
+    assert resolved.report is report
+    assert [s.id for s in resolved.stylesheets] == ["association-0001", "association-0002"]
     assert [(s.enabled, s.supported) for s in resolved.stylesheets] == [
         (False, False),
         (False, True),
@@ -359,7 +366,8 @@ def test_oasis_mapping_failure_is_operational() -> None:
     report = report_of(xml_model(MAIN, schematypens=XSD_NS))
     with pytest.raises(AssociationResolutionError) as caught:
         resolver.resolve_enabled(report, allow_document_catalogs=False)
-    assert caught.value.code == "association-resource-denied"
+    # A broken catalog definition is catalog-plane unavailability (I1).
+    assert caught.value.code == "association-resource-unavailable"
     assert caught.value.association is report.associations[0]
     assert policy.reads == []
 
@@ -596,11 +604,17 @@ def test_schematypens_conflicting_with_root_is_ambiguous() -> None:
     assert caught.value.association is association
 
 
-@pytest.mark.parametrize("content", [UNKNOWN_DOC, b"not xml at all"])
-def test_bare_xml_ambiguity_is_operational(content: bytes) -> None:
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        (UNKNOWN_DOC, "association-language-ambiguous"),
+        (b"not xml at all", "association-root-evidence-unavailable"),
+    ],
+)
+def test_bare_xml_ambiguity_is_operational(content: bytes, code: str) -> None:
     with pytest.raises(AssociationResolutionError) as caught:
         _resolve_one(xml_model(MAIN), {MAIN: content})
-    assert caught.value.code == "association-language-ambiguous"
+    assert caught.value.code == code
 
 
 def test_xsi_hint_with_unknown_root_keeps_explicit_xsd() -> None:
@@ -730,11 +744,13 @@ def test_stylesheet_actual_root_overrides_advisory_type() -> None:
 def test_unsupported_stylesheet_type_is_never_read_or_treated_as_xslt() -> None:
     policy = CountingPolicy({XSLT_URL: XSLT_DOC})
     resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
-    report = report_of(StylesheetAssociation(href=XSLT_URL, ordinal=0, type="text/css"))
+    report = report_of(StylesheetAssociation(href="styles/book.css", ordinal=0, type="text/css"))
     resolved = resolver.resolve_enabled(report, allow_document_catalogs=False)
     candidate = resolved.stylesheets[0]
     assert candidate.enabled is False
     assert candidate.supported is False
+    # M1: enabled-mode unsupported candidates resolve lexically like INSPECT.
+    assert candidate.resolved_uri == "https://example.test/docs/styles/book.css"
     assert policy.reads == []
 
 
@@ -915,7 +931,22 @@ def test_document_catalog_next_catalog_chain_loads_through_policy() -> None:
     )
 
 
-def test_parser_policy_denial_is_operational() -> None:
+def test_parser_policy_denial_is_operational_for_undetermined_language() -> None:
+    class ParseDenyingPolicy(CountingPolicy):
+        def parse(self, data: ResourceData, context: NamespaceContext):  # type: ignore[no-untyped-def,override]
+            raise ResourcePolicyError("parser refuses these bytes")
+
+    policy = ParseDenyingPolicy({MAIN: XSD_DOC})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    report = report_of(xml_model(MAIN))
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)
+    assert caught.value.code == "association-root-evidence-unavailable"
+    assert isinstance(caught.value.__cause__, ResourcePolicyError)
+    assert caught.value.remediation is not None
+
+
+def test_parser_policy_denial_degrades_for_explicit_language() -> None:
     class ParseDenyingPolicy(CountingPolicy):
         def parse(self, data: ResourceData, context: NamespaceContext):  # type: ignore[no-untyped-def,override]
             raise ResourcePolicyError("parser refuses these bytes")
@@ -923,10 +954,9 @@ def test_parser_policy_denial_is_operational() -> None:
     policy = ParseDenyingPolicy({MAIN: XSD_DOC})
     resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
     report = report_of(xml_model(MAIN, schematypens=XSD_NS))
-    with pytest.raises(AssociationResolutionError) as caught:
-        resolver.resolve_enabled(report, allow_document_catalogs=False)
-    assert caught.value.code == "association-resource-denied"
-    assert isinstance(caught.value.__cause__, ResourcePolicyError)
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=False)
+    assert resolved.validations[0].language == "xsd"
+    assert resolved.validations[0].provenance.root_element is None
 
 
 def test_on_demand_non_record_resource_has_no_record_evidence(tmp_path: Path) -> None:
@@ -998,7 +1028,7 @@ def test_malformed_document_catalog_is_operational() -> None:
 
 
 def test_shared_media_sets_match_nvdl_constants() -> None:
-    from pyxsd.associations.xml_model import RNC_MEDIA_TYPES, XML_MEDIA_TYPES
+    from pyxsd.media_types import RNC_MEDIA_TYPES, XML_MEDIA_TYPES
     from pyxsd.nvdl.constants import (
         RELAXNG_COMPACT_LEGACY_MEDIA_TYPE,
         RELAXNG_COMPACT_MEDIA_TYPE,
@@ -1074,7 +1104,7 @@ def test_unresolved_with_explicit_base_uri_resolves_hrefs_without_io() -> None:
         source="<memory>",
     )
     resolved = resolver.resolve_unresolved(report, base_uri=BASE)
-    assert [v.resolved_uri for v in resolved.validations] == [MAIN]
+    assert resolved.validations == ()
     assert [s.resolved_uri for s in resolved.stylesheets] == [XSLT_URL, f"{BASE}#style"]
     assert policy.reads == policy.authorizations == policy.parses == []
     assert oasis.calls == []
@@ -1082,9 +1112,12 @@ def test_unresolved_with_explicit_base_uri_resolves_hrefs_without_io() -> None:
 
 def test_unresolved_without_base_keeps_authored_href() -> None:
     resolver = AssociationResolver(resource_policy=CountingPolicy())
-    report = report_of(xml_model("main.xsd", schematypens=XSD_NS), source=None)
+    report = report_of(
+        StylesheetAssociation(href="styles/main.xsl", ordinal=0, type="text/xsl"), source=None
+    )
     resolved = resolver.resolve_unresolved(report)
-    assert resolved.validations[0].resolved_uri == "main.xsd"
+    assert resolved.validations == ()
+    assert resolved.stylesheets[0].resolved_uri == "styles/main.xsl"
 
 
 def test_policy_revoked_mid_call_redenies_second_occurrence(tmp_path: Path) -> None:
@@ -1311,3 +1344,333 @@ def test_precomposed_policy_with_location_resolver_is_rejected(tmp_path: Path) -
         AssociationResolver(resource_policy=precomposed, catalog=catalog, resource_store=store)
     with pytest.raises(CatalogDefinitionError, match="location_resolver"):
         AssociationResolver(resource_policy=precomposed)
+
+
+# -- section review 2 fix wave -----------------------------------------------------------
+
+
+DOCTYPE_XSD_DOC = b'<?xml version="1.0"?><!DOCTYPE schema [<!ENTITY greeting "hi">]>' + XSD_DOC
+
+
+def test_explicit_xsi_hint_tolerates_doctype_root_parse_failure() -> None:
+    association = XsdAssociation(
+        href=MAIN, namespace="urn:example", source="schemaLocation", ordinal=0
+    )
+    resolved, _ = _resolve_one(association, {MAIN: DOCTYPE_XSD_DOC})  # type: ignore[assignment]
+    validation = resolved.validations[0]  # type: ignore[attr-defined]
+    assert validation.language == "xsd"
+    assert validation.namespace == "urn:example"
+    assert validation.provenance.root_element is None
+    assert validation.provenance.content_sha256 == sha256(DOCTYPE_XSD_DOC).hexdigest()
+
+
+def test_explicit_schematypens_tolerates_doctype_root_parse_failure() -> None:
+    resolved, _ = _resolve_one(  # type: ignore[assignment]
+        xml_model(MAIN, schematypens=XSD_NS), {MAIN: DOCTYPE_XSD_DOC}
+    )
+    validation = resolved.validations[0]  # type: ignore[attr-defined]
+    assert validation.language == "xsd"
+    assert validation.namespace is None
+    assert validation.provenance.root_element is None
+
+
+def test_undetermined_bare_xml_doctype_raises_root_evidence_unavailable() -> None:
+    association = xml_model(MAIN)
+    with pytest.raises(AssociationResolutionError) as caught:
+        _resolve_one(association, {MAIN: DOCTYPE_XSD_DOC})
+    error = caught.value
+    assert error.code == "association-root-evidence-unavailable"
+    assert error.association is association
+    assert error.report is not None
+    assert error.partial is not None
+    assert error.remediation is not None
+    assert MAIN in error.remediation.summary
+
+
+@pytest.mark.parametrize(
+    "association",
+    [
+        XmlModelAssociation(
+            href="catalog:demo/resource/root@1", ordinal=0, schematypens=XSD_NS, selected=True
+        ),
+        StylesheetAssociation(href="catalog:demo/transform/root@1", ordinal=0, type="text/xsl"),
+    ],
+)
+def test_catalog_scheme_href_rejected_before_any_read(association) -> None:  # type: ignore[no-untyped-def]
+    policy = CountingPolicy()
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    report = report_of(association)
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)
+    assert caught.value.code == "association-href-unsupported-scheme"
+    assert caught.value.association is association
+    assert caught.value.remediation is not None
+    assert "catalog" in caught.value.remediation.summary
+    assert policy.reads == []
+
+
+def _real_catalog_resolver(tmp_path: Path, *, cache_record: bool = True):  # type: ignore[no-untyped-def]
+    catalog = load_catalog(tmp_path)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    if cache_record:
+        record = catalog.resolve("catalog:demo/resource/root@1")
+        store.put(record, ResourceData(REMOTE_ROOT, XSD_DOC), provenance=record.provenance)
+    transport = FakeTransport({})
+    remote = CountingRemote(
+        allowed_origins=["https://a.example"],
+        allow_remote_hints=True,
+        allow_local_remote=True,
+        transport=transport,
+        resolver=Resolver(),
+    )
+    resolver = AssociationResolver(resource_policy=remote, catalog=catalog, resource_store=store)
+    return resolver, transport
+
+
+def test_unfetched_manifest_record_is_operational_unavailable(tmp_path: Path) -> None:
+    resolver, transport = _real_catalog_resolver(tmp_path, cache_record=False)
+    location = IssueLocation("instance.xml", (), span=SourceTextSpan(0, 5, 1, 1, 1, 6))
+    association = xml_model(REMOTE_ROOT, schematypens=XSD_NS, source_location=location)
+    report = report_of(association, source=None)
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)  # type: ignore[attr-defined]
+    error = caught.value
+    assert error.code == "association-resource-unavailable"
+    assert isinstance(error.__cause__, ResourceUnavailable)
+    assert error.report is report
+    assert error.partial is not None and error.partial.validations == ()
+    assert error.association is association
+    assert error.location is location
+    assert error.remediation is not None
+    assert transport.requests == []
+
+
+def test_nonmanifest_remote_href_offline_is_operational_unavailable(tmp_path: Path) -> None:
+    resolver, transport = _real_catalog_resolver(tmp_path)
+    association = xml_model("https://a.example/undeclared.xsd", schematypens=XSD_NS)
+    report = report_of(association, source=None)
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)  # type: ignore[attr-defined]
+    error = caught.value
+    assert error.code == "association-resource-unavailable"
+    assert isinstance(error.__cause__, ResourceUnavailable)
+    assert error.association is association
+    assert error.remediation is not None
+    assert transport.requests == []
+
+
+DELEGATE_CATALOG_XML = (
+    b'<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">'
+    b'<delegateURI uriStartString="https://example.test/docs/rel" '
+    b'catalog="https://example.test/docs/other-cat.xml"/></catalog>'
+)
+
+
+def test_delegate_uri_in_document_catalog_is_operational() -> None:
+    policy = CountingPolicy(
+        {MAIN: XSD_DOC, "https://example.test/docs/cat.xml": DELEGATE_CATALOG_XML}
+    )
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    association = xml_model("https://example.test/docs/rel.xsd", schematypens=XSD_NS)
+    report = report_of(
+        CatalogAssociation(catalog="cat.xml", ordinal=0, ordering_valid=True, base_uri=BASE),
+        association,
+    )
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=True)
+    error = caught.value
+    assert error.code == "association-resource-unavailable"
+    assert isinstance(error.__cause__, UnsupportedCatalogEntry)
+    assert error.association is association
+    assert error.report is report
+    assert error.partial is not None and error.partial.validations == ()
+    assert error.remediation is not None
+
+
+def test_delegate_uri_in_caller_catalog_is_operational() -> None:
+    policy = CountingPolicy({MAIN: XSD_DOC})
+    oasis = XmlCatalogResolver(
+        XmlCatalog.parse(DELEGATE_CATALOG_XML, uri="https://example.test/caller.xml")
+    )
+    resolver = AssociationResolver(resource_policy=policy, uri_resolver=oasis)  # type: ignore[arg-type]
+    association = xml_model("https://example.test/docs/rel.xsd", schematypens=XSD_NS)
+    report = report_of(association)
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)
+    error = caught.value
+    assert error.code == "association-resource-unavailable"
+    assert isinstance(error.__cause__, UnsupportedCatalogEntry)
+    assert error.association is association
+    assert policy.reads == []
+
+
+def test_document_catalogs_with_local_document_base(tmp_path: Path) -> None:
+    schema = tmp_path / "mapped.xsd"
+    schema.write_bytes(XSD_DOC)
+    (tmp_path / "cat.xml").write_bytes(oasis_catalog_xml({"main.xsd": "mapped.xsd"}))
+    report = AssociationReport(
+        source=str(tmp_path / "instance.xml"),
+        associations=(
+            CatalogAssociation(
+                catalog="cat.xml",
+                ordinal=0,
+                ordering_valid=True,
+                base_uri=str(tmp_path / "instance.xml"),
+            ),
+            xml_model("main.xsd", 1, schematypens=XSD_NS),
+        ),
+    )
+    resolver = AssociationResolver()
+    resolved = resolver.resolve_enabled(
+        report,
+        allow_document_catalogs=True,
+        base_uri=str(tmp_path / "instance.xml"),
+    )
+    assert resolved.validations[0].resolved_uri == str(schema)
+    assert resolved.validations[0].provenance.content_sha256 == sha256(XSD_DOC).hexdigest()
+    assert [c.resolved_uri for c in resolved.catalogs] == [str(tmp_path / "cat.xml")]
+    assert resolved.validations[0].provenance.catalogs == ((tmp_path / "cat.xml").as_uri(),)
+
+
+def test_collapsed_occurrences_union_catalog_provenance() -> None:
+    alias_caller = "https://example.test/alias.xsd"
+    alias_document = "https://example.test/docs/alias.xsd"
+    policy = CountingPolicy(
+        {
+            MAIN: XSD_DOC,
+            "https://example.test/docs/cat.xml": oasis_catalog_xml({alias_document: MAIN}),
+        }
+    )
+    oasis = CountingResolver({alias_caller: MAIN})
+    resolver = AssociationResolver(resource_policy=policy, uri_resolver=oasis)  # type: ignore[arg-type]
+    report = report_of(
+        CatalogAssociation(catalog="cat.xml", ordinal=0, ordering_valid=True, base_uri=BASE),
+        xml_model(alias_caller, 1, schematypens=XSD_NS),
+        xml_model(alias_document, 2, schematypens=XSD_NS),
+    )
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=True)
+    assert len(resolved.validations) == 1
+    validation = resolved.validations[0]
+    assert validation.href == alias_caller
+    assert len(validation.provenance.occurrences) == 2
+    assert validation.provenance.catalogs == (
+        "https://example.test/catalogs/caller.xml",
+        "https://example.test/docs/cat.xml",
+    )
+
+
+def test_default_remote_policy_denies_remote_hint_without_transport() -> None:
+    transport = FakeTransport({REMOTE_ROOT: response(REMOTE_ROOT, XSD_DOC)})
+    policy = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    resolver = AssociationResolver(resource_policy=policy)
+    report = report_of(xml_model(REMOTE_ROOT, schematypens=XSD_NS), source=None)
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)
+    assert caught.value.code == "association-resource-denied"
+    assert "allow_remote_hints" in str(caught.value.__cause__)
+    assert transport.requests == []
+
+
+def test_xsd_hint_prefers_root_base_uri_over_document_base() -> None:
+    based = "https://example.test/other/main.xsd"
+    policy = CountingPolicy({based: XSD_DOC})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    association = XsdAssociation(
+        href="main.xsd",
+        namespace="urn:example",
+        source="schemaLocation",
+        ordinal=0,
+        base_uri="https://example.test/other/",
+    )
+    report = report_of(association)
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=False)
+    assert resolved.validations[0].resolved_uri == based
+    assert policy.reads == [(based, "https://example.test/other/", "schema-hint")]
+
+
+def test_every_public_association_code_is_enumerated() -> None:
+    import re
+
+    package = Path(__file__).parents[2] / "src" / "pyxsd" / "associations"
+    found: set[str] = set()
+    for module in package.glob("*.py"):
+        found.update(re.findall(r'"(association-[a-z0-9-]+)"', module.read_text()))
+    expected = {
+        # issue codes
+        "association-alternate-invalid",
+        "association-alternate-title",
+        "association-catalog-order",
+        "association-catalog-required",
+        "association-href-required",
+        "association-out-of-prolog",
+        "association-provenance-required",
+        "association-pseudo-attributes-invalid",
+        "association-stylesheet-unknown-attribute",
+        "association-xsd-conflicting-hints",
+        "association-xsd-empty-location",
+        "association-xsd-odd-pairs",
+        # operational error codes
+        "association-href-unsupported-scheme",
+        "association-language-ambiguous",
+        "association-language-unsupported",
+        "association-resource-denied",
+        "association-resource-unavailable",
+        "association-root-evidence-unavailable",
+    }
+    assert found == expected
+
+
+def test_importing_nvdl_does_not_import_associations() -> None:
+    src = Path(__file__).parents[2] / "src"
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import pyxsd.nvdl; "
+            "assert 'pyxsd.associations' not in sys.modules, sorted(sys.modules)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_file_uri_document_base_bridges_to_local_path(tmp_path: Path) -> None:
+    schema = tmp_path / "main.xsd"
+    schema.write_bytes(XSD_DOC)
+    report = report_of(xml_model("main.xsd", schematypens=XSD_NS), source="<memory>")
+    resolver = AssociationResolver()
+    resolved = resolver.resolve_enabled(
+        report,
+        allow_document_catalogs=False,
+        base_uri=(tmp_path / "instance.xml").as_uri(),
+    )
+    assert resolved.validations[0].resolved_uri == str(schema)
+
+
+def test_relative_document_catalog_without_base_is_operational() -> None:
+    policy = CountingPolicy({MAIN: XSD_DOC, "cat.xml": oasis_catalog_xml({MAIN: MAIN})})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    catalog = CatalogAssociation(catalog="cat.xml", ordinal=0, ordering_valid=True)
+    report = report_of(catalog, xml_model(MAIN, 1, schematypens=XSD_NS), source=None)
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=True)
+    assert caught.value.code == "association-resource-unavailable"
+    assert isinstance(caught.value.__cause__, CatalogDefinitionError)
+    assert caught.value.association is catalog
+
+
+def test_parse_returning_no_root_is_ambiguous_for_bare_xml() -> None:
+    class NoneParsePolicy(CountingPolicy):
+        def parse(self, data: ResourceData, context: NamespaceContext):  # type: ignore[no-untyped-def,override]
+            return None
+
+    policy = NoneParsePolicy({MAIN: XSD_DOC})
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    report = report_of(xml_model(MAIN))
+    with pytest.raises(AssociationResolutionError) as caught:
+        resolver.resolve_enabled(report, allow_document_catalogs=False)
+    assert caught.value.code == "association-language-ambiguous"

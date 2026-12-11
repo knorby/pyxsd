@@ -21,7 +21,8 @@ from __future__ import annotations
 
 from typing import cast
 
-from pyxsd.associations.model import AssociationIssue, XsdAssociation
+from pyxsd.associations.errors import AssociationLimitError
+from pyxsd.associations.model import AssociationIssue, AssociationLimits, XsdAssociation
 from pyxsd.namespaces import XSI_NS, clark
 from pyxsd.schema_hints import schema_location_pairs_from_attributes
 from pyxsd.xdm.nodes import XdmNode
@@ -36,17 +37,28 @@ _NO_NAMESPACE_TARGET = "noNamespaceSchemaLocation"
 
 def extract_xsd_associations(
     root: XdmNode | None,
+    *,
+    limits: AssociationLimits | None = None,
+    accepted: int = 0,
 ) -> tuple[tuple[XsdAssociation, ...], tuple[AssociationIssue, ...]]:
     """Extract XSD instance-hint associations and findings from *root*.
 
     *root* is the document element (or ``None`` for a document without
     one).  ``schemaLocation`` pairs are reported first, in attribute
     order, then the no-namespace hint; each association's ``ordinal`` is
-    its zero-based index in that combined hint sequence.  An odd-token
+    its zero-based index in that combined hint sequence, and its
+    ``base_uri`` is the root's ``xml:base`` in effect.  An odd-token
     ``schemaLocation``, an empty or whitespace-only hint location, and
     the conflicting shape described in the module docstring each produce
     a diagnostic and no association for the offending hint.  The root's
     attributes are only read, never edited.
+
+    When *limits* is given, extraction stops at the first hint pair
+    that would exceed ``max_associations`` given *accepted* associations
+    already counted by the caller, raising
+    :class:`~pyxsd.associations.errors.AssociationLimitError` naming
+    that pair — matching the processing-instruction limit behavior in
+    discovery, which passes its running accepted count.
     """
     if root is None:
         return (), ()
@@ -60,6 +72,20 @@ def extract_xsd_associations(
     issues: list[AssociationIssue] = []
     ordinal = 0
     schema_location_malformed = False
+    root_base_uri = root.base_uri
+
+    def check_limit(target: str, hint_ordinal: int) -> None:
+        if limits is None:
+            return
+        observed = accepted + len(associations) + 1
+        if observed > limits.max_associations:
+            raise AssociationLimitError(
+                "max_associations",
+                limits.max_associations,
+                observed,
+                target,
+                hint_ordinal,
+            )
 
     if schema_attribute is not None:
         value = schema_attribute.string_value
@@ -90,6 +116,7 @@ def extract_xsd_associations(
         else:
             pairs = schema_location_pairs_from_attributes({_SCHEMA_LOCATION_NAME: value})
             for namespace, location in pairs:
+                check_limit(_SCHEMA_LOCATION_TARGET, ordinal)
                 associations.append(
                     XsdAssociation(
                         href=location,
@@ -97,6 +124,7 @@ def extract_xsd_associations(
                         source="schemaLocation",
                         ordinal=ordinal,
                         source_location=schema_attribute.source_location(),
+                        base_uri=root_base_uri,
                     )
                 )
                 ordinal += 1
@@ -115,6 +143,7 @@ def extract_xsd_associations(
             )
         else:
             no_namespace_ordinal = ordinal
+            check_limit(_NO_NAMESPACE_TARGET, ordinal)
             associations.append(
                 XsdAssociation(
                     href=value,
@@ -122,6 +151,7 @@ def extract_xsd_associations(
                     source="noNamespaceSchemaLocation",
                     ordinal=ordinal,
                     source_location=no_namespace_attribute.source_location(),
+                    base_uri=root_base_uri,
                 )
             )
             ordinal += 1

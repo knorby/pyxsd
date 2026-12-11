@@ -78,9 +78,13 @@ class AssociationResolutionError(AssociationError):
     """Enabled association resolution failed operationally.
 
     ``code`` is a stable machine-readable identifier: a resource that the
-    policy denied or could not supply is
-    ``association-resource-denied``, a missing fragment target is
-    ``association-resource-unavailable``, and language outcomes are
+    policy denied is ``association-resource-denied``, one it could not
+    supply (unfetched/unavailable catalog resources, unsupported
+    catalog entries, a missing fragment target) is
+    ``association-resource-unavailable``, a ``catalog:`` href is
+    ``association-href-unsupported-scheme``, unparseable root evidence
+    for an undetermined language is
+    ``association-root-evidence-unavailable``, and language outcomes are
     ``association-language-unsupported`` and
     ``association-language-ambiguous``.  ``report`` is the discovery report
     being resolved and ``partial`` is the partially resolved result

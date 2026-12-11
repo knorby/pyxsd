@@ -365,6 +365,33 @@ def test_max_associations_counts_the_no_namespace_hint(xml_document):
     assert caught.value.ordinal == 0
 
 
+def test_extract_stops_at_first_excess_pair(xml_document):
+    document = xml_document(
+        f'<root {XSI} xsi:schemaLocation="urn:a a.xsd urn:b b.xsd urn:c c.xsd"/>'
+    )
+    root = document.tree.root_element
+    unlimited, _issues = extract_xsd_associations(root)
+    assert len(unlimited) == 3
+    limits = AssociationLimits(max_associations=2)
+    with pytest.raises(AssociationLimitError) as caught:
+        extract_xsd_associations(root, limits=limits, accepted=1)
+    assert caught.value.budget == "max_associations"
+    assert caught.value.configured == 2
+    assert caught.value.observed == 3
+    assert caught.value.target == "schemaLocation"
+    assert caught.value.ordinal == 1
+
+
+def test_root_xml_base_is_carried_on_xsd_association(xml_document):
+    report = discover(
+        xml_document(
+            f'<root {XSI} xml:base="https://example.test/base/" '
+            'xsi:noNamespaceSchemaLocation="main.xsd"/>'
+        )
+    )
+    assert report.xsd_associations[0].base_uri == "https://example.test/base/"
+
+
 def test_xsd_associations_property_filters_in_order():
     catalog = CatalogAssociation(catalog="cat.xml", ordinal=0, ordering_valid=True)
     model = XmlModelAssociation(href="m.xsd", ordinal=1)

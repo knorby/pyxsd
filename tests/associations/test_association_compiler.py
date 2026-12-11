@@ -176,7 +176,7 @@ def test_settings_defaults_are_inspect_without_document_catalogs():
     ("mode", "validations", "stylesheet_states", "catalogs", "enabled"),
     [
         (HintMode.OFF, 0, (), 0, False),
-        (HintMode.INSPECT, 1, ("disabled",), 0, False),
+        (HintMode.INSPECT, 0, ("disabled",), 0, False),
         (HintMode.ADDITIVE, 1, ("enabled",), 0, True),
         (HintMode.DOCUMENT, 1, ("enabled",), 0, True),
     ],
@@ -250,8 +250,10 @@ def test_inspect_stylesheets_are_visible_but_disabled_and_unresolved(xml_documen
     assert candidate.supported is True
     assert candidate.content_sha256 is None
     assert "unresolved" in candidate.unsupported_reason
-    assert program.validations[0].language == "xsd"
-    assert program.validations[0].resolved_uri == MAIN
+    # I5: inspection reports schema associations only; no validation stubs.
+    assert program.validations == ()
+    assert len(program.report.xml_models) == 1
+    assert program.report.xml_models[0].href == MAIN
     assert policy.reads == []
 
 
@@ -512,15 +514,18 @@ def test_document_uri_is_the_base_when_base_uri_is_absent():
     assert program.validations[0].resolved_uri == MAIN
 
 
-def test_inspect_resolves_stubs_against_the_document_base_without_io():
+def test_inspect_resolves_candidates_against_the_document_base_without_io():
     policy = CountingPolicy()
     compiler = AssociationCompiler(resource_policy=policy)  # type: ignore[arg-type]
     doc = document_with_uris(
-        f'<?xml-model href="main.xsd" schematypens="{XSD_NS}"?><root/>', base_uri=BASE
+        f'<?xml-model href="main.xsd" schematypens="{XSD_NS}"?>'
+        f'<?xml-stylesheet href="styles/main.xsl" type="text/xsl"?><root/>',
+        base_uri=BASE,
     )
     program = compiler.compile(doc, settings=AssociationSettings(hints=HintMode.INSPECT))
-    assert program.validations[0].resolved_uri == MAIN
-    assert program.validations[0].provenance.content_sha256 is None
+    assert program.validations == ()
+    assert program.stylesheets[0].resolved_uri == XSLT_URL
+    assert program.stylesheets[0].content_sha256 is None
     assert policy.reads == []
 
 
@@ -555,6 +560,27 @@ def test_catalog_and_store_with_a_policy_construct_without_reads():
     )
     assert compiler is not None
     assert policy.reads == []
+
+
+@pytest.mark.parametrize("mode", [HintMode.OFF, HintMode.INSPECT])
+def test_off_and_inspect_never_construct_resolver_with_unusable_catalog(xml_document, mode):
+    # M8: even with catalog/store objects that would fail resolver
+    # construction, OFF/INSPECT must not construct the enabled resolver.
+    policy = rich_policy()
+    oasis = CountingResolver()
+    transport = FakeTransport({})
+    compiler = AssociationCompiler(
+        catalog=object(),  # type: ignore[arg-type]
+        verified_store=object(),  # type: ignore[arg-type]
+        resource_policy=policy,  # type: ignore[arg-type]
+        uri_resolver=oasis,  # type: ignore[arg-type]
+    )
+    program = compiler.compile(xml_document(RICH_XML), settings=AssociationSettings(hints=mode))
+    assert compiler._resolver is None
+    assert policy.reads == policy.authorizations == policy.parses == policy.scopes == []
+    assert oasis.calls == []
+    assert transport.requests == []
+    assert program.validations == ()
 
 
 def test_enabled_compile_delegates_catalog_type_validation_to_the_resolver(xml_document):

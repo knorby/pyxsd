@@ -46,11 +46,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 from xml.etree import ElementTree as ET
 
-from pyxsd.associations.xml_model import RNC_MEDIA_TYPES as _SHARED_RNC_MEDIA_TYPES
-from pyxsd.associations.xml_model import XML_MEDIA_TYPES as _SHARED_XML_MEDIA_TYPES
 from pyxsd.catalog.errors import CatalogDefinitionError
 from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.locations import IssueLocation
+from pyxsd.media_types import RNC_MEDIA_TYPES as _SHARED_RNC_MEDIA_TYPES
+from pyxsd.media_types import XML_MEDIA_TYPES as _SHARED_XML_MEDIA_TYPES
 from pyxsd.namespaces import (
     XML_NS,
     XSD_NS,

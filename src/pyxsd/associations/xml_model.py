@@ -29,6 +29,7 @@ from pyxsd.associations.model import (
     XmlModelAssociation,
 )
 from pyxsd.locations import IssueLocation
+from pyxsd.media_types import RNC_MEDIA_TYPES, XML_MEDIA_TYPES, normalize_media_type
 from pyxsd.namespaces import XSD_NS
 from pyxsd.relaxng.syntax import RELAX_NG_NAMESPACE
 from pyxsd.schematron.ir import SCHEMATRON_NS
@@ -49,9 +50,9 @@ __all__ = [
 _LEGACY_SCHEMATRON_NAMESPACE = "http://www.ascc.net/xml/schematron"
 
 #: The NVDL structure namespace, spelled literally here: importing
-#: ``pyxsd.nvdl.constants`` would run the NVDL package initializer, which
-#: imports the NVDL schema loader, which shares this module's media
-#: table -- a cycle.  The loader compares against the same constant.
+#: ``pyxsd.nvdl.constants`` would run the NVDL package initializer (and
+#: its compiler/loader graph) at association-discovery time.  The
+#: constant in ``pyxsd.nvdl.constants`` carries the same value.
 _NVDL_NAMESPACE = "http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0"
 
 _SCHEMATYPENS_LANGUAGES: Mapping[str, SchemaLanguage] = {
@@ -66,29 +67,16 @@ _KNOWN_PSEUDO_ATTRIBUTES = frozenset(
     {"href", "type", "schematypens", "charset", "title", "group", "phase"}
 )
 
-#: Generic XML media types.  They are supported evidence but declare no
-#: specific schema language: the language stays undetermined until actual
-#: retrieval metadata or XML root evidence decides it.
-XML_MEDIA_TYPES = frozenset({"application/xml", "text/xml"})
-
-#: RELAX NG compact syntax media types, including the legacy
-#: ``application/x-rnc`` spelling accepted as an alias.  Spelled
-#: literally for the cycle reason given at ``_NVDL_NAMESPACE``; these are
-#: the values ``pyxsd.nvdl.constants`` publishes as
-#: ``RELAXNG_COMPACT_MEDIA_TYPE``/``RELAXNG_COMPACT_LEGACY_MEDIA_TYPE``.
-RNC_MEDIA_TYPES = frozenset({"application/relax-ng-compact-syntax", "application/x-rnc"})
-
-#: The single normalized media-type table for schema-language evidence.
-#: Keys are normalized by :func:`normalize_media_type`; a ``None`` language
+#: The single normalized media-type table for schema-language evidence,
+#: built from the neutral sets in :mod:`pyxsd.media_types` (shared with
+#: the NVDL schema loader).  Keys are normalized by
+#: :func:`~pyxsd.media_types.normalize_media_type`; a ``None`` language
 #: with ``supported=True`` is the explicit undetermined state (generic XML,
 #: or no media type at all), while ``supported=False`` means the media type
-#: is known not to declare a supported schema language.  The NVDL schema
-#: loader shares the XML/RNC sets above for its detection branches.
+#: is known not to declare a supported schema language.
 _MEDIA_LANGUAGES: Mapping[str, SchemaLanguage | None] = {
-    "application/relax-ng-compact-syntax": "rnc",
-    "application/x-rnc": "rnc",
-    "application/xml": None,
-    "text/xml": None,
+    **dict.fromkeys(RNC_MEDIA_TYPES, "rnc"),
+    **dict.fromkeys(XML_MEDIA_TYPES, None),
 }
 
 
@@ -106,19 +94,6 @@ class MediaLanguageEvidence:
     language: SchemaLanguage | None
     supported: bool
     media_type: str | None = None
-
-
-def normalize_media_type(value: str | None) -> str | None:
-    """Normalize a media type for evidence comparison.
-
-    Parameters after the first ``;`` are stripped, surrounding whitespace
-    is removed, and the result is lowercased.  ``None`` stays ``None``; an
-    explicitly empty value normalizes to the empty string so callers can
-    tell an authored empty type from a missing one.
-    """
-    if value is None:
-        return None
-    return value.split(";", 1)[0].strip().lower()
 
 
 def media_language_evidence(value: str | None) -> MediaLanguageEvidence:

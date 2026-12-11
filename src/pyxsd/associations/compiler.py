@@ -2,10 +2,12 @@
 
 :class:`AssociationCompiler` is the only operation that turns a
 discovery report into a program.  It applies the hint-mode matrix:
-``OFF`` discards every program addition, ``INSPECT`` keeps unresolved
-stubs and disabled stylesheet candidates, and ``ADDITIVE``/``DOCUMENT``
-resolve selected associations through policy and append them as ordered
-validations.  ``DOCUMENT`` with a supplied profile behaves exactly like
+``OFF`` discards every program addition, ``INSPECT`` reports schema
+associations only (``validations`` stays empty; they remain in the
+report) with disabled stylesheet candidates, and
+``ADDITIVE``/``DOCUMENT`` resolve selected associations through policy
+and append them as ordered validations.  ``DOCUMENT`` with a supplied
+profile behaves exactly like
 ``ADDITIVE`` and never replaces that profile; the profile reference and
 its actions are frozen by identity in every mode.
 
@@ -192,8 +194,9 @@ class AssociationCompiler:
 
         ``settings.group`` and ``settings.limits`` feed discovery.
         ``OFF`` returns the unchanged profile with no validations,
-        stylesheets, or catalogs.  ``INSPECT`` returns unresolved stubs
-        and disabled candidates with zero reads.  ``ADDITIVE`` and
+        stylesheets, or catalogs.  ``INSPECT`` returns no validations
+        (schema associations stay in the report) and disabled
+        candidates with zero reads.  ``ADDITIVE`` and
         ``DOCUMENT`` resolve selected associations through policy;
         ``allow_document_catalogs`` is honored only in those modes.
         ``DOCUMENT`` with *profile* behaves exactly like ``ADDITIVE``.
@@ -231,9 +234,10 @@ class AssociationCompiler:
             provenance = AssociationResolutionProvenance(enabled=False)
         elif settings.hints is HintMode.INSPECT:
             # A policy-free resolver: the unresolved path reads nothing
-            # from the configured catalog, policy, resolver, or transport.
+            # from the configured catalog, policy, resolver, or transport,
+            # and yields no validations (reported only, in the report).
             resolved = AssociationResolver().resolve_unresolved(report, base_uri=base_uri)
-            validations = tuple(_to_validation(v) for v in resolved.validations)
+            validations = ()
             stylesheets = tuple(_to_candidate(s) for s in resolved.stylesheets)
             catalogs = resolved.catalogs
             provenance = resolved.provenance
