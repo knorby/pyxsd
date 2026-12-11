@@ -34,6 +34,48 @@ class Pipeline:
 
         return PlanBuilder()
 
+    def compile(
+        self,
+        source: object,
+        *,
+        document: _pipeline.PipelineDocument | None = None,
+        **options: object,
+    ) -> _pipeline.ProcessingPlan:
+        """Compile an NVDL program into a processing plan.
+
+        Only an ``NvdlProgram`` source is accepted.  It delegates to its
+        ``compile_plan(document)`` and therefore requires ``document``; the
+        only accepted option is ``dispatch``, forwarded to ``compile_plan``.
+        Plan, builder, catalog, and profile source semantics are owned by
+        their respective APIs and are rejected here.  The NVDL check is a
+        local import so this module gains no import cycle with
+        ``pyxsd.nvdl``.
+
+        :raises ~pyxsd.pipeline.errors.PlanDefinitionError: An NVDL program
+            is compiled without a document.
+        :raises TypeError: The source is not an ``NvdlProgram``, or an
+            option is not the documented ``dispatch`` option.
+        """
+        from pyxsd.nvdl.compiler import NvdlProgram
+        from pyxsd.pipeline.errors import PlanDefinitionError
+
+        if isinstance(source, NvdlProgram):
+            if document is None:
+                raise PlanDefinitionError(
+                    "compiling an NvdlProgram requires a document; "
+                    "pass document=... to Pipeline.compile()"
+                )
+            dispatch = options.pop("dispatch", None)
+            if options:
+                raise TypeError(
+                    f"unexpected compile options for an NvdlProgram: {', '.join(sorted(options))}"
+                )
+            return source.compile_plan(document, dispatch=dispatch)  # type: ignore[arg-type]
+        raise TypeError(
+            f"unsupported compile source {type(source).__name__!r}: "
+            "Pipeline.compile accepts only an NvdlProgram in D4"
+        )
+
     def run(
         self,
         plan: _pipeline.ProcessingPlan,

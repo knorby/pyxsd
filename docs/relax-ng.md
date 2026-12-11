@@ -971,7 +971,8 @@ on the combined verdict.
   not supported. There are no synthesized defaults or ID/IDREF cross-reference
   checks from that profile. Existing DTD-related preprocessing is not full DTD
   support.
-- **NVDL.** Compound-document dispatch is not part of this implementation.
+- **NVDL.** Compound-document dispatch is not part of the RELAX NG processor;
+  use the separate strict NVDL support in {doc}`nvdl`.
 - **Schema-aware XSLT and XPath typing.** Ordinary XPath reads the bound tree,
   but schema-aware XPath and schema-aware XSLT features remain XSD-only and do
   not accept RELAX NG annotations.
@@ -981,9 +982,10 @@ on the combined verdict.
   actual-type and nil shortcuts are rejected as conversion markers.
 
 Core RELAX NG has neither XSD defaulting nor its identity-constraint semantics.
-Workflows that need direct DTD processing, DTD Compatibility, NVDL, or XSD
+Workflows that need direct DTD processing, DTD Compatibility, or XSD
 schema-aware typing should use an appropriate external processor; pyxsd does
-not plan compatibility layers for these exclusions.
+not plan compatibility layers for these exclusions. NVDL compound documents
+are handled by {doc}`nvdl` instead.
 
 See {doc}`supported` for the XSD coverage page and {doc}`data-conversion` for
 the shared five-format structures.

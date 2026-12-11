@@ -1,15 +1,28 @@
 """The public entry point delegates checked processing runs."""
 
+import io
+
 import pytest
 
 from pyxsd.pipeline import (
     FileDestination,
     Pipeline,
     PipelineExecutionError,
+    PipelineResult,
     PlanBuilder,
+    PlanDefinitionError,
+    ProcessingPlan,
     XmlFileSink,
 )
 from pyxsd.resource_policy import ResourcePolicyError
+
+NVDL_NS = "http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0"
+ATTACH_ONLY_SCRIPT = (
+    f'<rules xmlns="{NVDL_NS}" startMode="m"><mode name="m">'
+    '<anyNamespace match="elements"><attach/></anyNamespace>'
+    '<anyNamespace match="attributes"><attach/></anyNamespace>'
+    "</mode></rules>"
+)
 
 
 class RefusingPolicy:
@@ -25,14 +38,74 @@ class ReadOnlyPolicy:
         pytest.fail("constructor must not read")
 
 
-def test_facade_exposes_only_builder_and_run():
+def test_facade_exposes_only_builder_compile_and_run():
     pipeline = Pipeline()
-    assert {name for name in dir(pipeline) if not name.startswith("_")} == {"builder", "run"}
+    assert {name for name in dir(pipeline) if not name.startswith("_")} == {
+        "builder",
+        "compile",
+        "run",
+    }
     first = pipeline.builder()
     assert type(first) is PlanBuilder
     assert pipeline.builder() is not first
     with pytest.raises(AttributeError):
         pipeline.extra = 1
+
+
+def _nvdl_program():
+    from pyxsd.nvdl import compile as nvdl_compile
+
+    return nvdl_compile(io.BytesIO(ATTACH_ONLY_SCRIPT.encode()))
+
+
+def test_compile_nvdl_program_delegates_to_compile_plan(source_document):
+    program = _nvdl_program()
+    pipeline = Pipeline()
+    plan = pipeline.compile(program, document=source_document)
+    assert type(plan) is ProcessingPlan
+    assert plan.terminal == "nvdl/no-duties"
+    dispatch = program.dispatch(source_document)
+    dispatched = pipeline.compile(program, document=source_document, dispatch=dispatch)
+    assert dispatched.identity == plan.identity
+    result = pipeline.run(dispatched, source_document)
+    assert type(result) is PipelineResult
+    assert result.original_document is source_document
+    assert result.final_document is source_document
+
+
+def test_compile_nvdl_program_without_document_is_definition_error():
+    with pytest.raises(PlanDefinitionError, match="document"):
+        Pipeline().compile(_nvdl_program())
+
+
+def test_compile_nvdl_program_rejects_unknown_options(source_document):
+    with pytest.raises(TypeError, match="bogus"):
+        Pipeline().compile(_nvdl_program(), document=source_document, bogus=1)
+
+
+def test_compile_rejects_processing_plan_and_builder_sources(xsd, source_document):
+    from pyxsd.pipeline import XsdValidator
+
+    pipeline = Pipeline()
+    plan = pipeline.compile(_nvdl_program(), document=source_document)
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(plan)
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(plan, document=source_document)
+    builder = pipeline.builder().validate("check", source="input", using=XsdValidator(xsd))
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(builder)
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(builder, terminal="check")
+    with pytest.raises(TypeError, match="unsupported"):
+        pipeline.compile(builder, document=source_document, terminal="check")
+
+
+def test_compile_rejects_unsupported_sources():
+    with pytest.raises(TypeError, match="unsupported"):
+        Pipeline().compile(object())
+    with pytest.raises(TypeError, match="unsupported"):
+        Pipeline().compile("catalog:demo/profile")
 
 
 def test_facade_checks_keyword_only_structural_policy():

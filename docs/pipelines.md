@@ -239,13 +239,15 @@ resource hashes.
 
 ## What comes next
 
-Catalog-driven resolution, NVDL dispatch, and transform routes and providers
-are planned as additional ways to build and run processing plans.
+Catalog-driven resolution ({doc}`catalog`) and NVDL dispatch ({doc}`nvdl`)
+build ordinary plans through the same run contract; transform routes and
+providers are planned as additional ways to build and run processing plans.
 
 ## References
 
 - {doc}`validation`: XSD reports, issue codes, and source occurrences.
 - {doc}`relax-ng` and {doc}`schematron`: native grammar and rule reports.
+- {doc}`nvdl`: strict NVDL dispatch compiled into a processing plan.
 - {doc}`data-model`: XDM and XPath.
 - {doc}`schemaless-data` and {doc}`data-workflows`: native JSON and TOML,
   JSON Schema, and application workflows.

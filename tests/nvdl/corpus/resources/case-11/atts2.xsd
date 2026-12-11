@@ -1,0 +1,4 @@
+<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="http://example.com/ns/2">
+  <xsd:attribute name="date" type="xsd:date"/>
+</xsd:schema>

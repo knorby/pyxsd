@@ -129,7 +129,7 @@ class CapabilityUnavailable(PyXSDError):
         super().__init__(_optional_text(summary, "summary") or self.code)
 
 
-_AdapterReason = Literal["shape", "conversion", "view", "provenance"]
+_AdapterReason = Literal["shape", "conversion", "view", "provenance", "document"]
 
 
 class AdapterExecutionError(PyXSDError):
@@ -137,8 +137,10 @@ class AdapterExecutionError(PyXSDError):
 
     ``adapter_id`` identifies the adapter kind. ``reason`` is ``"shape"`` for
     an incompatible shape, ``"conversion"`` for a failed conversion,
-    ``"view"`` for a missing or incompatible view, or ``"provenance"`` for
-    an incorrectly derived document. Other reasons raise :exc:`ValueError`.
+    ``"view"`` for a missing or incompatible view, ``"provenance"`` for an
+    incorrectly derived document, or ``"document"`` when the executed input
+    is not the document a plan was compiled for. Other reasons raise
+    :exc:`ValueError`.
     A native failure is retained as ``__cause__`` when available.
     """
 
@@ -149,8 +151,10 @@ class AdapterExecutionError(PyXSDError):
 
         adapter_id = _nonempty_string(adapter_id, "adapter_id")
         checked_reason = str.__str__(reason) if isinstance(reason, str) else None
-        if checked_reason not in ("shape", "conversion", "view", "provenance"):
-            raise ValueError("reason must be 'shape', 'conversion', 'view', or 'provenance'")
+        if checked_reason not in ("shape", "conversion", "view", "provenance", "document"):
+            raise ValueError(
+                "reason must be 'shape', 'conversion', 'view', 'provenance', or 'document'"
+            )
         super().__init__(message)
         self.adapter_id = adapter_id
         self.reason = cast(_AdapterReason, checked_reason)

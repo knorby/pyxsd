@@ -113,6 +113,10 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Coordinate processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   check one document with several validators, pass named bindings to gated
   transforms, and write through explicit sinks.
+- [Validate compound documents with NVDL](https://pyxsd.knorby.com/nvdl.html):
+  compile a strict NVDL script once, dispatch each document by section, and
+  validate every candidate with XSD, RELAX NG, Schematron, predefined, or
+  nested NVDL schemas while the original document stays authoritative.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
   schemas, formats, profiles, transforms, providers, and resources in native
   TOML, apply exact overrides and structural overlays, and reuse verified

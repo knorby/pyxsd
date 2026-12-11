@@ -17,6 +17,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and
   deliver results to caller-chosen destinations.
+- [Strict NVDL validation](https://pyxsd.knorby.com/nvdl.html): compile
+  ISO/IEC 19757-4 scripts once, dispatch sections of a compound document to
+  XSD, RELAX NG, Schematron, predefined, or nested NVDL adapters, and keep
+  native reports mapped to the original document.
 - [Catalog records and verified resources](https://pyxsd.knorby.com/catalog.html):
   declare schemas, formats, profiles, transforms, providers, and resources in
   native TOML, apply exact overrides and structural overlays, and reuse verified

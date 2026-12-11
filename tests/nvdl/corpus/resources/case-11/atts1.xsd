@@ -1,0 +1,5 @@
+<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+           targetNamespace="http://example.com/ns/1">
+  <xsd:attribute name="int" type="xsd:integer"/>
+  <xsd:attribute name="bool" type="xsd:boolean"/>
+</xsd:schema>
