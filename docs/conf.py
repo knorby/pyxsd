@@ -117,6 +117,7 @@ autoapi_options = ["members", "undoc-members", "imported-members", "show-module-
 PUBLIC_API_MODULES = frozenset(
     {
         "pyxsd",
+        "pyxsd.associations",
         "pyxsd.batch",
         "pyxsd.catalog",
         "pyxsd.integrations",
@@ -248,7 +249,12 @@ class ReferencePythonDomain(PythonDomain):
                 del self.objects[name]
         # Autodoc's short annotation names would otherwise match both public
         # paths for these classes, which the guide already documents by module.
-        if generated and name in {"pyxsd.XmlLimits", "pyxsd.XmlParserPolicy"}:
+        if generated and name in {
+            "pyxsd.XmlLimits",
+            "pyxsd.XmlParserPolicy",
+            "pyxsd.associations.StylesheetAssociation.type",
+            "pyxsd.associations.XmlModelAssociation.type",
+        }:
             aliased = True
         super().note_object(name, objtype, node_id, aliased, location)
 

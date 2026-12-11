@@ -113,6 +113,12 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Coordinate processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   check one document with several validators, pass named bindings to gated
   transforms, and write through explicit sinks.
+- [Discover document associations](https://pyxsd.knorby.com/associations.html):
+  inspect a document's `xml-model`, XSD instance-hint, stylesheet, and OASIS
+  catalog associations without resolving them, then compile an immutable,
+  policy-gated program under an explicit hint mode. Discovery fetches
+  nothing by default, executes no stylesheet, and never replaces an
+  authoritative profile.
 - [Validate compound documents with NVDL](https://pyxsd.knorby.com/nvdl.html):
   compile a strict NVDL script once, dispatch each document by section, and
   validate every candidate with XSD, RELAX NG, Schematron, predefined, or

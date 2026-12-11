@@ -30,6 +30,14 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   installed provider entry points lazily, inspect declared and observed
   capabilities, and read remediation for absent or broken adapters without
   installing anything or executing a document.
+- [Policy-gated document associations](https://pyxsd.knorby.com/associations.html):
+  discover `xml-model`, XSD instance-hint, stylesheet, and OASIS catalog
+  associations without resolving them, then compile an immutable program
+  under an explicit hint mode. The default inspect mode fetches nothing;
+  resolving modes reauthorize every read through the caller's resource
+  policy, load document catalogs only on opt-in, deduplicate exact resolved
+  identities, and append validations without replacing an authoritative
+  profile. No stylesheet is executed and no route is selected.
 - [Native TOML documents](https://pyxsd.knorby.com/schemaless-data.html):
   parse TOML with `tomllib`, retain native scalar kinds, address values with
   RFC 6901 pointers, inspect XDM and profiles, emit deterministic semantic
