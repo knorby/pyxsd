@@ -12,6 +12,7 @@ from pyxsd.associations.model import (
     AssociationIssue,
     AssociationLimits,
     AssociationReport,
+    CatalogAssociation,
     PseudoAttribute,
     PseudoAttributeSet,
 )
@@ -403,17 +404,18 @@ def test_association_report_defaults_and_fields():
     assert report.issues == ()
     assert report.decisions == ()
     issue = AssociationIssue("association-test", "note", severity="warning")
-    parsed = parse('href="a.xsd"')
+    catalog = CatalogAssociation(catalog="cat.xml", ordinal=0, ordering_valid=True)
     filled = AssociationReport(
         source="doc.xml",
         group="Strict",
-        associations=(parsed,),
+        associations=(catalog,),
         issues=(issue,),
         decisions=(issue,),
     )
     assert filled.source == "doc.xml"
     assert filled.group == "Strict"
-    assert filled.associations == (parsed,)
+    assert filled.associations == (catalog,)
+    assert filled.catalogs == (catalog,)
     assert filled.issues == (issue,)
     assert filled.decisions == (issue,)
     with pytest.raises(FrozenInstanceError):

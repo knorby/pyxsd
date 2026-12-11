@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, fields
 from types import MappingProxyType
+from typing import ClassVar
 
 from pyxsd.locations import IssueLocation
 
@@ -12,6 +13,7 @@ __all__ = [
     "AssociationIssue",
     "AssociationLimits",
     "AssociationReport",
+    "CatalogAssociation",
     "PseudoAttribute",
     "PseudoAttributeSet",
 ]
@@ -127,6 +129,35 @@ class AssociationIssue:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogAssociation:
+    """One accepted document-catalog hint from an ``oasis-xml-catalog`` PI.
+
+    ``catalog`` is the decoded ``catalog`` pseudo-attribute URI exactly as
+    authored; discovery never catalog-resolves it.  ``base_uri`` retains the
+    containing document's base URI so a relative ``catalog`` keeps its
+    meaning.  ``ordinal`` is the candidate processing-instruction ordinal,
+    ``pseudo_attributes`` is the raw parsed pseudo-attribute set (extra
+    pseudo-attributes are retained), ``content`` is the original
+    processing-instruction content, and ``source_location`` is the exact
+    lexical location of the processing instruction, or ``None`` when the
+    document has no lexical source.  ``ordering_valid`` is ``False`` when
+    doctype placement could not be proven from lexical source; such
+    catalogs are reported but must not be loaded.  Late catalog processing
+    instructions are not represented by this type at all: discovery
+    reports them as issues instead.
+    """
+
+    catalog: str
+    ordinal: int
+    ordering_valid: bool
+    target: ClassVar[str] = "oasis-xml-catalog"
+    base_uri: str | None = None
+    pseudo_attributes: PseudoAttributeSet = PseudoAttributeSet()
+    content: str = ""
+    source_location: IssueLocation | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AssociationReport:
     """The result of inspecting one document's associations.
 
@@ -135,12 +166,14 @@ class AssociationReport:
     ``associations`` holds accepted associations in document order,
     ``issues`` holds ignored, invalid, or unsupported findings, and
     ``decisions`` holds group-selection decisions.  Sequences supplied for
-    the collections are copied into tuples.
+    the collections are copied into tuples.  The read-only
+    :attr:`catalogs` property returns the :class:`CatalogAssociation`
+    members of ``associations`` in order.
     """
 
     source: str | None = None
     group: str | None = None
-    associations: tuple[object, ...] = ()
+    associations: tuple[CatalogAssociation, ...] = ()
     issues: tuple[AssociationIssue, ...] = ()
     decisions: tuple[object, ...] = ()
 
@@ -148,3 +181,12 @@ class AssociationReport:
         object.__setattr__(self, "associations", tuple(self.associations))
         object.__setattr__(self, "issues", tuple(self.issues))
         object.__setattr__(self, "decisions", tuple(self.decisions))
+
+    @property
+    def catalogs(self) -> tuple[CatalogAssociation, ...]:
+        """The catalog associations in :attr:`associations`, in order."""
+        return tuple(
+            association
+            for association in self.associations
+            if isinstance(association, CatalogAssociation)
+        )
