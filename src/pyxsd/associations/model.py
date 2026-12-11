@@ -491,10 +491,13 @@ class StylesheetCandidate:
     ``enabled`` is true only when the candidate was fetched and its
     actual root evidence confirmed XSLT; unsupported, fragment-only, and
     unresolved candidates stay visible but disabled with an
-    ``unsupported_reason``.  ``provenance`` retains the resolution
-    evidence for fetched candidates and is ``None`` when the candidate
-    was never fetched.  A candidate is never executed by association
-    compilation.
+    ``unsupported_reason``.  ``provenance`` always retains the
+    candidate's resolution evidence: the compiler always supplies a
+    :class:`~pyxsd.associations.resolution.StylesheetProvenance`, whose
+    evidence fields are empty for never-fetched candidates
+    (unresolved, fragment-only, or unsupported); ``None`` occurs only
+    on directly constructed candidates using the field default.  A
+    candidate is never executed by association compilation.
     """
 
     id: str

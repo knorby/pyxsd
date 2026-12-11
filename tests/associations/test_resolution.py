@@ -1674,3 +1674,54 @@ def test_parse_returning_no_root_is_ambiguous_for_bare_xml() -> None:
     with pytest.raises(AssociationResolutionError) as caught:
         resolver.resolve_enabled(report, allow_document_catalogs=False)
     assert caught.value.code == "association-language-ambiguous"
+
+
+def test_schema_language_namespace_literals_match_source_constants() -> None:
+    from pyxsd.associations.xml_model import SCHEMA_LANGUAGE_NAMESPACES
+    from pyxsd.namespaces import XSD_NS
+    from pyxsd.nvdl.constants import NVDL_NS
+    from pyxsd.relaxng.syntax import RELAX_NG_NAMESPACE
+    from pyxsd.schematron.ir import SCHEMATRON_NS
+
+    assert SCHEMA_LANGUAGE_NAMESPACES == {
+        XSD_NS: "xsd",
+        RELAX_NG_NAMESPACE: "rng",
+        SCHEMATRON_NS: "schematron",
+        "http://www.ascc.net/xml/schematron": "schematron",
+        NVDL_NS: "nvdl",
+    }
+
+
+def test_importing_associations_does_not_load_engine_packages() -> None:
+    src = Path(__file__).parents[2] / "src"
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import pyxsd.associations; "
+            "assert 'pyxsd.xslt.processor' not in sys.modules, sorted(sys.modules); "
+            "assert 'pyxsd.nvdl' not in sys.modules, sorted(sys.modules)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_unsupported_stylesheet_with_catalog_href_stays_disabled() -> None:
+    policy = CountingPolicy()
+    resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
+    association = StylesheetAssociation(
+        href="catalog:demo/transform/root@1", ordinal=0, type="text/css"
+    )
+    report = report_of(association)
+    resolved = resolver.resolve_enabled(report, allow_document_catalogs=False)
+    candidate = resolved.stylesheets[0]
+    assert candidate.enabled is False
+    assert candidate.supported is False
+    assert candidate.unsupported_reason == "unsupported stylesheet media type: 'text/css'"
+    assert candidate.resolved_uri == "catalog:demo/transform/root@1"
+    assert policy.reads == []

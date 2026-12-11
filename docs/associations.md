@@ -17,9 +17,11 @@ finding in examination order. {py:class}`~pyxsd.associations.AssociationCompiler
 then turns the report into an immutable
 {py:class}`~pyxsd.associations.AssociationProgram` under an explicit
 {py:class}`~pyxsd.associations.HintMode`: the default mode only inspects,
-and only the resolving modes read resources — always through the caller's
-resource policy. The supported import root is `pyxsd.associations`; internal
-resolver and prolog helpers are not public API.
+and only the resolving modes read resources — through the caller's
+resource policy when one is supplied, and local files only (remote
+references denied) otherwise. The supported import root is
+`pyxsd.associations`; internal resolver and prolog helpers are not
+public API.
 
 ## Inspect a document, then compile its associations
 
@@ -184,11 +186,13 @@ resources.
 
 Enabled resolution runs inside a non-root compilation scope so a
 document-authored hint can never become an application-selected root, and
-every read uses `purpose="schema-hint"` through the effective resource
-policy. Every occurrence of a resource is re-read through the policy within
-one call, so each read — including cached verified bytes — is
-reauthorized; a policy revoked mid-call re-denies later occurrences instead
-of serving stale approvals.
+every read uses `purpose="schema-hint"` through the caller's resource
+policy when one is supplied (with no policy supplied, reads are local
+files only and remote references are denied). Every occurrence of a
+resource is re-read through the effective policy within one call, so
+each read — including cached verified bytes — is reauthorized; a policy
+revoked mid-call re-denies later occurrences instead of serving stale
+approvals.
 
 URI mapping is caller-first: caller/user OASIS catalogs first, then valid
 document catalogs in processing-instruction order (only when the caller
@@ -197,9 +201,11 @@ A catalog-scoped policy alone never applies the caller resolver twice.
 The document base comes from the document's explicit XDM base URI when
 known; the report source is only a fallback identity.
 
-A `catalog:` href is not a document href and fails with
-`association-href-unsupported-scheme`. A fragment-only schema href names no
-fetchable resource. Language outcomes are confirmed from explicit evidence
+A `catalog:` href on a validation or supported stylesheet association is
+not a document href and fails with
+`association-href-unsupported-scheme` (an unsupported stylesheet stays a
+disabled candidate, href scheme notwithstanding). A fragment-only schema
+href names no fetchable resource. Language outcomes are confirmed from explicit evidence
 plus actual media and root evidence: an explicit declaration contradicted
 by the root element is `association-language-ambiguous`, an unsupported
 declaration is `association-language-unsupported`, and undetermined content

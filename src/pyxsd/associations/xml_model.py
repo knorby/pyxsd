@@ -31,11 +31,10 @@ from pyxsd.associations.model import (
 from pyxsd.locations import IssueLocation
 from pyxsd.media_types import RNC_MEDIA_TYPES, XML_MEDIA_TYPES, normalize_media_type
 from pyxsd.namespaces import XSD_NS
-from pyxsd.relaxng.syntax import RELAX_NG_NAMESPACE
-from pyxsd.schematron.ir import SCHEMATRON_NS
 
 __all__ = [
     "RNC_MEDIA_TYPES",
+    "SCHEMA_LANGUAGE_NAMESPACES",
     "XML_MEDIA_TYPES",
     "MediaLanguageEvidence",
     "decide_xml_model_group",
@@ -45,23 +44,37 @@ __all__ = [
     "parse_xml_model_association",
 ]
 
+#: Schema-language namespace identifiers, spelled literally here.
+#: Importing the defining modules instead (``pyxsd.relaxng.syntax``,
+#: ``pyxsd.schematron.ir``, ``pyxsd.nvdl.constants``) would load the
+#: RELAX NG, Schematron/XSLT, and NVDL engine packages — hundreds of
+#: modules — merely to read three string constants, defeating lazy
+#: import of lightweight association inspection.  A test pins this
+#: table's equality with the source constants, which remain the
+#: definitions other packages use.
+_RELAXNG_NAMESPACE = "http://relaxng.org/ns/structure/1.0"
+_SCHEMATRON_NAMESPACE = "http://purl.oclc.org/dsdl/schematron"
+
 #: Legacy Schematron namespace identifier accepted alongside
 #: :data:`~pyxsd.schematron.ir.SCHEMATRON_NS`.
 _LEGACY_SCHEMATRON_NAMESPACE = "http://www.ascc.net/xml/schematron"
 
-#: The NVDL structure namespace, spelled literally here: importing
-#: ``pyxsd.nvdl.constants`` would run the NVDL package initializer (and
-#: its compiler/loader graph) at association-discovery time.  The
-#: constant in ``pyxsd.nvdl.constants`` carries the same value.
+#: The NVDL structure namespace; ``pyxsd.nvdl.constants`` carries the
+#: same value under ``NVDL_NS``.
 _NVDL_NAMESPACE = "http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0"
 
-_SCHEMATYPENS_LANGUAGES: Mapping[str, SchemaLanguage] = {
+#: The one shared namespace-to-language table: ``schematypens`` values
+#: identifying a schema language, and equally the XML root namespaces
+#: that confirm a language from actual content during resolution.
+SCHEMA_LANGUAGE_NAMESPACES: Mapping[str, SchemaLanguage] = {
     XSD_NS: "xsd",
-    RELAX_NG_NAMESPACE: "rng",
-    SCHEMATRON_NS: "schematron",
+    _RELAXNG_NAMESPACE: "rng",
+    _SCHEMATRON_NAMESPACE: "schematron",
     _LEGACY_SCHEMATRON_NAMESPACE: "schematron",
     _NVDL_NAMESPACE: "nvdl",
 }
+
+_SCHEMATYPENS_LANGUAGES = SCHEMA_LANGUAGE_NAMESPACES
 
 _KNOWN_PSEUDO_ATTRIBUTES = frozenset(
     {"href", "type", "schematypens", "charset", "title", "group", "phase"}

@@ -79,14 +79,16 @@ from pyxsd.associations.model import (
     XmlModelAssociation,
     XsdAssociation,
 )
-from pyxsd.associations.xml_model import MediaLanguageEvidence, media_language_evidence
+from pyxsd.associations.xml_model import (
+    SCHEMA_LANGUAGE_NAMESPACES,
+    MediaLanguageEvidence,
+    media_language_evidence,
+)
 from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError, ResourceUnavailable
 from pyxsd.catalog.oasis import XmlCatalog, XmlCatalogResolver
 from pyxsd.media_types import XML_MEDIA_TYPES, normalize_media_type
-from pyxsd.namespaces import XSD_NS, NamespaceContext, namespace_of, parse_with_namespaces
-from pyxsd.nvdl.constants import NVDL_NS
+from pyxsd.namespaces import NamespaceContext, namespace_of, parse_with_namespaces
 from pyxsd.pipeline.errors import Remediation
-from pyxsd.relaxng.syntax import RELAX_NG_NAMESPACE
 from pyxsd.resource_policy import (
     ResourceData,
     ResourcePolicy,
@@ -94,7 +96,6 @@ from pyxsd.resource_policy import (
     policy_compilation,
 )
 from pyxsd.resource_refs import require_local_reference, resolve_reference
-from pyxsd.schematron.ir import SCHEMATRON_NS
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 if TYPE_CHECKING:
@@ -142,14 +143,10 @@ def _failure_code(exc: BaseException) -> str:
     return "association-resource-denied"
 
 
-#: XML root namespaces that confirm a schema language from actual content.
-_ROOT_LANGUAGES: Mapping[str, SchemaLanguage] = {
-    XSD_NS: "xsd",
-    RELAX_NG_NAMESPACE: "rng",
-    SCHEMATRON_NS: "schematron",
-    "http://www.ascc.net/xml/schematron": "schematron",
-    NVDL_NS: "nvdl",
-}
+#: XML root namespaces that confirm a schema language from actual
+#: content: the shared namespace table from ``xml_model`` (kept free of
+#: engine-package imports; see :data:`~pyxsd.associations.xml_model.SCHEMA_LANGUAGE_NAMESPACES`).
+_ROOT_LANGUAGES: Mapping[str, SchemaLanguage] = SCHEMA_LANGUAGE_NAMESPACES
 
 #: The XSLT namespace whose ``stylesheet``/``transform`` roots confirm a
 #: stylesheet candidate from actual content.
@@ -1141,15 +1138,6 @@ class AssociationResolver:
             candidate_id = next_id()
             _, declared_supported = _stylesheet_declared(association.type)
             uri_part, fragment = _split_fragment(association.href)
-            if _is_catalog_scheme_href(uri_part):
-                fail(
-                    "association-href-unsupported-scheme",
-                    f"association href {association.href!r} uses the catalog: scheme, "
-                    "which is not a document href",
-                    association,
-                    "use a URI or local path for the association href; "
-                    "catalog IDs are not document hrefs",
-                )
             if uri_part == "":
                 resolved_uri = (base or "") + fragment
                 reason: str | None = (
@@ -1187,6 +1175,18 @@ class AssociationResolver:
                     )
                 )
                 return
+            # Only supported candidates reach the scheme check: an
+            # unsupported stylesheet stays a disabled candidate even
+            # when its href uses the catalog: scheme.
+            if _is_catalog_scheme_href(uri_part):
+                fail(
+                    "association-href-unsupported-scheme",
+                    f"association href {association.href!r} uses the catalog: scheme, "
+                    "which is not a document href",
+                    association,
+                    "use a URI or local path for the association href; "
+                    "catalog IDs are not document hrefs",
+                )
             source, catalogs = map_uri(uri_part, association, document_resolvers, base)
             evidence = read_evidence(source, association, catalogs, base)
             note_mapped(evidence.catalogs)
