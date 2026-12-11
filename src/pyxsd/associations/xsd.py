@@ -7,9 +7,14 @@ Pair tokenization is delegated to the shared mapping helper in
 :mod:`pyxsd.schema_hints`; the mutating legacy repair path
 (``schema_location_info``) is never invoked here, so odd pairs and other
 malformed hints become diagnostics without editing the document.
-Conflicting hints — both attributes yielding usable hints — are
-reported as a warning alongside both associations.  Nothing here
-resolves, fetches, or compiles a schema.
+A conflict exists only in the shape the legacy repair would rewrite:
+a present ``schemaLocation`` whose tokens are empty or odd, alongside a
+usable explicit ``noNamespaceSchemaLocation`` — the repair would delete
+the former and overwrite the latter.  That shape is reported as a
+warning alongside the retained no-namespace association; valid
+``schemaLocation`` pairs and a no-namespace hint are complementary and
+report both associations with no warning.  Nothing here resolves,
+fetches, or compiles a schema.
 """
 
 from __future__ import annotations
@@ -39,9 +44,9 @@ def extract_xsd_associations(
     order, then the no-namespace hint; each association's ``ordinal`` is
     its zero-based index in that combined hint sequence.  An odd-token
     ``schemaLocation``, an empty or whitespace-only hint location, and
-    the combination of usable hints from both attributes each produce
-    exactly one diagnostic and no association for the offending hint.
-    The root's attributes are only read, never edited.
+    the conflicting shape described in the module docstring each produce
+    a diagnostic and no association for the offending hint.  The root's
+    attributes are only read, never edited.
     """
     if root is None:
         return (), ()
@@ -54,11 +59,13 @@ def extract_xsd_associations(
     associations: list[XsdAssociation] = []
     issues: list[AssociationIssue] = []
     ordinal = 0
+    schema_location_malformed = False
 
     if schema_attribute is not None:
         value = schema_attribute.string_value
         tokens = value.split()
         if not tokens:
+            schema_location_malformed = True
             issues.append(
                 _issue(
                     "association-xsd-empty-location",
@@ -69,6 +76,7 @@ def extract_xsd_associations(
                 )
             )
         elif len(tokens) % 2:
+            schema_location_malformed = True
             issues.append(
                 _issue(
                     "association-xsd-odd-pairs",
@@ -92,7 +100,6 @@ def extract_xsd_associations(
                     )
                 )
                 ordinal += 1
-    schema_pair_count = ordinal
 
     if no_namespace_attribute is not None:
         value = no_namespace_attribute.string_value
@@ -118,12 +125,13 @@ def extract_xsd_associations(
                 )
             )
             ordinal += 1
-            if schema_pair_count:
+            if schema_location_malformed:
                 issues.append(
                     AssociationIssue(
                         "association-xsd-conflicting-hints",
-                        "both xsi:schemaLocation and xsi:noNamespaceSchemaLocation "
-                        "provide schema hints; both are reported as associations",
+                        "malformed xsi:schemaLocation would be repaired into "
+                        "xsi:noNamespaceSchemaLocation, conflicting with the explicit "
+                        "no-namespace hint; the explicit hint is reported unchanged",
                         target=_NO_NAMESPACE_TARGET,
                         ordinal=no_namespace_ordinal,
                         location=no_namespace_attribute.source_location(),

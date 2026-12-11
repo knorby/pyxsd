@@ -69,7 +69,9 @@ def test_no_namespace_href_is_preserved_exactly_as_authored(xml_document):
     assert report.issues == ()
 
 
-def test_both_hint_attributes_report_both_with_a_conflict_diagnostic(xml_document):
+def test_both_hint_attributes_are_complementary_and_report_no_conflict(xml_document):
+    # Valid namespaced schemaLocation pairs plus a no-namespace hint are
+    # complementary under XSD semantics, not conflicting.
     report = discover(
         xml_document(
             f'<root {XSI} xsi:schemaLocation="urn:a a.xsd urn:b b.xsd"'
@@ -81,13 +83,7 @@ def test_both_hint_attributes_report_both_with_a_conflict_diagnostic(xml_documen
         ("urn:b", "b.xsd", 1),
         (None, "main.xsd", 2),
     ]
-    assert [i.code for i in report.issues] == ["association-xsd-conflicting-hints"]
-    issue = report.issues[0]
-    assert issue.target == "noNamespaceSchemaLocation"
-    assert issue.ordinal == 2
-    assert issue.severity == "warning"
-    assert issue.location is not None
-    assert issue.location.attribute == NO_NAMESPACE_LOCATION
+    assert report.issues == ()
 
 
 def test_odd_schema_location_pairs_are_a_diagnostic_without_mutation(xml_document):
@@ -109,7 +105,10 @@ def test_odd_schema_location_pairs_are_a_diagnostic_without_mutation(xml_documen
     assert NO_NAMESPACE_LOCATION not in after
 
 
-def test_odd_pairs_with_a_no_namespace_hint_still_report_the_hint(xml_document):
+def test_odd_pairs_with_a_no_namespace_hint_report_the_hint_and_a_conflict(xml_document):
+    # The legacy repair would rewrite the odd schemaLocation into the
+    # no-namespace slot, overwriting the explicit hint: that is exactly
+    # the conflicting shape. The explicit hint stays visible.
     report = discover(
         xml_document(
             f'<root {XSI} xsi:schemaLocation="urn:a a.xsd urn:b"'
@@ -119,7 +118,64 @@ def test_odd_pairs_with_a_no_namespace_hint_still_report_the_hint(xml_document):
     assert [(a.namespace, a.href, a.ordinal) for a in report.xsd_associations] == [
         (None, "main.xsd", 0)
     ]
-    assert [i.code for i in report.issues] == ["association-xsd-odd-pairs"]
+    assert [i.code for i in report.issues] == [
+        "association-xsd-odd-pairs",
+        "association-xsd-conflicting-hints",
+    ]
+    odd_issue, conflict_issue = report.issues
+    assert (odd_issue.target, odd_issue.ordinal) == ("schemaLocation", 1)
+    assert conflict_issue.target == "noNamespaceSchemaLocation"
+    assert conflict_issue.ordinal == 0
+    assert conflict_issue.severity == "warning"
+    assert conflict_issue.location is not None
+    assert conflict_issue.location.attribute == NO_NAMESPACE_LOCATION
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_empty_schema_location_with_a_no_namespace_hint_reports_a_conflict(xml_document, value):
+    report = discover(
+        xml_document(
+            f'<root {XSI} xsi:schemaLocation="{value}" xsi:noNamespaceSchemaLocation="main.xsd"/>'
+        )
+    )
+    assert [(a.namespace, a.href, a.ordinal) for a in report.xsd_associations] == [
+        (None, "main.xsd", 0)
+    ]
+    assert [i.code for i in report.issues] == [
+        "association-xsd-empty-location",
+        "association-xsd-conflicting-hints",
+    ]
+    conflict_issue = report.issues[1]
+    assert conflict_issue.target == "noNamespaceSchemaLocation"
+    assert conflict_issue.ordinal == 0
+    assert conflict_issue.severity == "warning"
+
+
+@pytest.mark.parametrize(
+    ("schema_value", "no_namespace_value", "schema_code"),
+    [
+        ("urn:a a.xsd urn:b", "", "association-xsd-odd-pairs"),
+        ("urn:a a.xsd urn:b", "   ", "association-xsd-odd-pairs"),
+        ("", "", "association-xsd-empty-location"),
+        ("   ", "   ", "association-xsd-empty-location"),
+    ],
+)
+def test_malformed_schema_location_with_an_empty_no_namespace_hint_has_no_conflict(
+    xml_document, schema_value, no_namespace_value, schema_code
+):
+    # No usable no-namespace hint means nothing competes for the slot:
+    # only the malformed-pair and empty-location diagnostics appear.
+    report = discover(
+        xml_document(
+            f'<root {XSI} xsi:schemaLocation="{schema_value}"'
+            f' xsi:noNamespaceSchemaLocation="{no_namespace_value}"/>'
+        )
+    )
+    assert report.xsd_associations == ()
+    assert [i.code for i in report.issues] == [
+        schema_code,
+        "association-xsd-empty-location",
+    ]
 
 
 @pytest.mark.parametrize("value", ["", "   "])
@@ -257,7 +313,7 @@ def test_xsd_associations_follow_all_prolog_associations(xml_document):
         "schemaLocation",
         "noNamespaceSchemaLocation",
     ]
-    assert [i.code for i in report.issues] == ["association-xsd-conflicting-hints"]
+    assert report.issues == ()
 
 
 def test_root_without_hints_has_no_xsd_findings(xml_document):
