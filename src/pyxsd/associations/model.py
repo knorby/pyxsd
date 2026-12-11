@@ -1,0 +1,150 @@
+"""Immutable association diagnostics, limits, and pseudo-attribute values."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, fields
+from types import MappingProxyType
+
+from pyxsd.locations import IssueLocation
+
+__all__ = [
+    "AssociationIssue",
+    "AssociationLimits",
+    "AssociationReport",
+    "PseudoAttribute",
+    "PseudoAttributeSet",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class AssociationLimits:
+    """Inclusive budgets for association discovery and compilation.
+
+    Every field is inclusive: observing exactly the configured value succeeds
+    and the next unit raises
+    :class:`~pyxsd.associations.errors.AssociationLimitError`.
+    ``max_candidate_pis`` bounds candidate processing instructions examined
+    in one document, ``max_pseudo_attributes_per_pi`` bounds pseudo-attributes
+    in one processing instruction, ``max_pi_content_characters`` bounds the
+    characters in one processing instruction's content, ``max_associations``
+    bounds accepted associations in one report, and
+    ``max_document_catalogs`` bounds document-authored catalog hints.
+
+    :raises ValueError: A field is not a positive integer.  Booleans and
+        non-integer values are rejected rather than coerced.
+    """
+
+    max_candidate_pis: int = 1024
+    max_pseudo_attributes_per_pi: int = 64
+    max_pi_content_characters: int = 65536
+    max_associations: int = 1024
+    max_document_catalogs: int = 16
+
+    def __post_init__(self) -> None:
+        for limit in fields(self):
+            value = getattr(self, limit.name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{limit.name} must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
+class PseudoAttribute:
+    """One decoded W3C pseudo-attribute with its exact source offsets.
+
+    ``name_offset`` is the character offset of the attribute name in the
+    processing-instruction content, ``value_offset`` is the offset of the
+    opening quote, and ``end_offset`` is one past the closing quote, so
+    ``content[name_offset:end_offset]`` is the raw pseudo-attribute text.
+    ``value`` is the decoded value: predefined and numeric character
+    references are expanded and no other normalization is applied, so the
+    decoded length may differ from the raw value span.
+    """
+
+    name: str
+    value: str
+    name_offset: int
+    value_offset: int
+    end_offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class PseudoAttributeSet:
+    """The ordered pseudo-attributes of one processing instruction.
+
+    ``values`` preserves authored order and ``by_name`` is the same
+    attributes keyed by name as a read-only mapping.  Duplicate names are
+    rejected so ``by_name`` never silently drops an occurrence.  The set
+    itself is iterable and sized over ``values``; values supplied as any
+    iterable are copied into a tuple.
+
+    :raises ValueError: Two values share one name.
+    """
+
+    values: tuple[PseudoAttribute, ...] = ()
+    by_name: Mapping[str, PseudoAttribute] = field(
+        init=False, repr=False, compare=False, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        values = tuple(self.values)
+        by_name: dict[str, PseudoAttribute] = {}
+        for attribute in values:
+            if attribute.name in by_name:
+                raise ValueError(f"duplicate pseudo-attribute name {attribute.name!r}")
+            by_name[attribute.name] = attribute
+        object.__setattr__(self, "values", values)
+        object.__setattr__(self, "by_name", MappingProxyType(by_name))
+
+    def __len__(self) -> int:
+        """Return the number of pseudo-attributes."""
+        return len(self.values)
+
+    def __iter__(self) -> Iterator[PseudoAttribute]:
+        """Iterate over the pseudo-attributes in authored order."""
+        return iter(self.values)
+
+
+@dataclass(frozen=True, slots=True)
+class AssociationIssue:
+    """One ignored, invalid, or unsupported association finding.
+
+    ``code`` is a stable machine-readable identifier and ``message`` is the
+    human-readable explanation.  ``target`` and ``ordinal`` identify the
+    processing instruction when the finding came from one; ``location``
+    carries exact source evidence when the document provided it, ``excerpt``
+    is a safe, bounded excerpt of the offending content, and ``severity`` is
+    ``"error"``, ``"warning"``, or ``"ignored"``.
+    """
+
+    code: str
+    message: str
+    target: str | None = None
+    ordinal: int | None = None
+    location: IssueLocation | None = None
+    excerpt: str | None = None
+    severity: str = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class AssociationReport:
+    """The result of inspecting one document's associations.
+
+    ``source`` names the document when known and ``group`` is the selected
+    ``xml-model`` group, or ``None`` for the ungrouped selection.
+    ``associations`` holds accepted associations in document order,
+    ``issues`` holds ignored, invalid, or unsupported findings, and
+    ``decisions`` holds group-selection decisions.  Sequences supplied for
+    the collections are copied into tuples.
+    """
+
+    source: str | None = None
+    group: str | None = None
+    associations: tuple[object, ...] = ()
+    issues: tuple[AssociationIssue, ...] = ()
+    decisions: tuple[object, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "associations", tuple(self.associations))
+        object.__setattr__(self, "issues", tuple(self.issues))
+        object.__setattr__(self, "decisions", tuple(self.decisions))
