@@ -4,21 +4,36 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, fields
+from enum import Enum
 from types import MappingProxyType
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from pyxsd.locations import IssueLocation
+
+if TYPE_CHECKING:
+    from pyxsd.associations.resolution import (
+        AssociationProvenance,
+        AssociationResolutionProvenance,
+        ResolvedCatalogAssociation,
+        StylesheetProvenance,
+    )
+    from pyxsd.catalog.overlays import ResolvedProfile
 
 __all__ = [
     "AssociationIssue",
     "AssociationLimits",
+    "AssociationProgram",
     "AssociationReport",
+    "AssociationSettings",
+    "AssociationValidation",
     "CatalogAssociation",
     "GroupDecision",
+    "HintMode",
     "PseudoAttribute",
     "PseudoAttributeSet",
     "SchemaLanguage",
     "StylesheetAssociation",
+    "StylesheetCandidate",
     "XmlModelAssociation",
     "XsdAssociation",
     "XsdHintSource",
@@ -71,6 +86,40 @@ class AssociationLimits:
             value = getattr(self, limit.name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{limit.name} must be a positive integer")
+
+
+class HintMode(Enum):
+    """How strongly document schema associations participate in compilation.
+
+    ``OFF`` ignores schema associations, stylesheets, and document
+    catalogs entirely.  ``INSPECT`` reports them without resolving any
+    resource.  ``ADDITIVE`` resolves selected schema associations and
+    appends them to an optional authoritative profile.  ``DOCUMENT``
+    behaves exactly like ``ADDITIVE`` when a profile is supplied and
+    otherwise builds the program from the document associations alone.
+    """
+
+    OFF = "off"
+    INSPECT = "inspect"
+    ADDITIVE = "additive"
+    DOCUMENT = "document"
+
+
+@dataclass(frozen=True, slots=True)
+class AssociationSettings:
+    """Compiler settings for one association compilation.
+
+    ``hints`` defaults to :attr:`HintMode.INSPECT`, so compiling without
+    explicit settings never fetches a resource.  ``group`` and ``limits``
+    are forwarded to discovery.  ``allow_document_catalogs`` is a separate
+    opt-in honored only in ``ADDITIVE``/``DOCUMENT`` modes; ``OFF`` and
+    ``INSPECT`` never load document catalogs.
+    """
+
+    hints: HintMode = HintMode.INSPECT
+    group: str | None = None
+    allow_document_catalogs: bool = False
+    limits: AssociationLimits = AssociationLimits()
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,3 +447,82 @@ class AssociationReport:
             for association in self.associations
             if isinstance(association, XsdAssociation)
         )
+
+
+@dataclass(frozen=True, slots=True)
+class AssociationValidation:
+    """One ordered schema-validation request in a compiled program.
+
+    ``id`` is the stable ``association-NNNN`` identity assigned in
+    selected-association order.  ``language`` is the confirmed schema
+    language for enabled resolution; unresolved inspection stubs may
+    carry ``None`` when the language is not yet determined from any
+    evidence.  ``href`` is the first occurrence's authored href and
+    ``resolved_uri`` the canonical resolved URI.  ``options`` are the
+    canonical engine options, copied into a read-only mapping.
+    ``provenance`` retains every source occurrence that collapsed into
+    this validation plus the resolution evidence for the fetched bytes.
+    """
+
+    id: str
+    language: SchemaLanguage | None
+    href: str
+    resolved_uri: str
+    namespace: str | None
+    phase: str | None
+    options: Mapping[str, str]
+    provenance: AssociationProvenance
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
+
+
+@dataclass(frozen=True, slots=True)
+class StylesheetCandidate:
+    """One stylesheet route candidate in a compiled program.
+
+    ``association`` is the discovered ``xml-stylesheet`` occurrence.
+    ``enabled`` is true only when the candidate was fetched and its
+    actual root evidence confirmed XSLT; unsupported, fragment-only, and
+    unresolved candidates stay visible but disabled with an
+    ``unsupported_reason``.  ``provenance`` retains the resolution
+    evidence for fetched candidates and is ``None`` when the candidate
+    was never fetched.  A candidate is never executed by association
+    compilation.
+    """
+
+    id: str
+    association: StylesheetAssociation
+    resolved_uri: str
+    enabled: bool
+    supported: bool
+    content_sha256: str | None
+    unsupported_reason: str | None
+    provenance: StylesheetProvenance | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AssociationProgram:
+    """The immutable result of compiling one document's associations.
+
+    ``profile`` is the caller's authoritative profile by identity, or
+    ``None`` for a document-derived program; it is never replaced or
+    mutated.  ``validations`` are ordered additions on top of the
+    profile, not a structural overlay.  ``stylesheets`` are route
+    candidates, ``catalogs`` the document catalogs actually loaded,
+    ``report`` the discovery report, and ``provenance`` the
+    resolution-wide evidence.  Sequences supplied for the collections
+    are copied into tuples.
+    """
+
+    profile: ResolvedProfile | None
+    validations: tuple[AssociationValidation, ...]
+    stylesheets: tuple[StylesheetCandidate, ...]
+    catalogs: tuple[ResolvedCatalogAssociation, ...]
+    report: AssociationReport
+    provenance: AssociationResolutionProvenance
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "validations", tuple(self.validations))
+        object.__setattr__(self, "stylesheets", tuple(self.stylesheets))
+        object.__setattr__(self, "catalogs", tuple(self.catalogs))
