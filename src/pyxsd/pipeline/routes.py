@@ -791,13 +791,16 @@ class RoutePlanner:
         return records, matches, synthetic
 
     def _edges(self, context: _Context, wanted: frozenset[str]) -> list[_Edge]:
-        records = self._transform_records()
-        matches, _ = self._matches(context, records)
-        return [
+        # Exact resolution mirrors generic planning: wanted catalog records
+        # plus any wanted synthetic stylesheet edges from the same program,
+        # so a synthetic transform ID returned by routes() replays exactly.
+        records, matches, synthetic = self._lazy(context)
+        catalog = [
             self._catalog_edge(record, matches.get(str(record.id)))
             for record in records
             if str(record.id) in wanted
         ]
+        return [*catalog, *(edge for edge in synthetic if str(edge.transform_id) in wanted)]
 
     def _search(
         self,

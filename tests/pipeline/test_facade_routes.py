@@ -969,6 +969,41 @@ capabilities = ["transform.xslt"]
     ]
 
 
+def test_run_transforms_replays_synthetic_stylesheet_edge(tmp_path):
+    scene = make_facade(
+        tmp_path,
+        declarations="""
+[providers.xslt]
+revision = "1"
+kind = "python"
+distribution = "not-installed"
+entry_point = "demo-xslt"
+capabilities = ["transform.xslt"]
+""",
+        main_capabilities=("convert", "render.html.pdf"),
+        policy=LocalFiles(),
+        register_xslt=True,
+    )
+    (tmp_path / "view.xsl").write_bytes(XSLT_BYTES)
+    document = invoice(pis=STYLESHEET_PI, base=str(tmp_path / "invoice.xml"))
+    program = AssociationCompiler(resource_policy=LocalFiles()).compile(
+        document, settings=AssociationSettings(hints=HintMode.DOCUMENT)
+    )
+    (route,) = scene.pipeline.routes(
+        document, XML, source=UBL, association_program=program
+    ).available
+    assert route.steps[0].capability == "transform.xslt"
+    result = scene.pipeline.run_transforms(
+        document,
+        (route.steps[0].transform_id,),
+        source=UBL,
+        association_program=program,
+    )
+    assert result.provenance.route_id == route.id
+    assert result.final_document.format == XML
+    assert result.final_document.tree.root_element.local_name == "html"
+
+
 def test_profile_and_format_argument_forms(tmp_path):
     scene = make_facade(tmp_path, edge("direct"))
     document = invoice()

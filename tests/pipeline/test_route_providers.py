@@ -144,6 +144,49 @@ def test_enabled_stylesheet_edge_has_generic_xml_output_without_guessing(tmp_pat
     assert "application/xml" in specific.blocked[0].remediation[0].summary
 
 
+def test_exact_replays_synthetic_stylesheet_edge(tmp_path):
+    document = source_with_pis(base=(tmp_path / "invoice.xml").as_uri())
+    program = enabled_program(tmp_path, document)
+    planner = make_planner(tmp_path, edge("direct"))
+    generic = planner.routes(document, XML, source=UBL, association_program=program).available[0]
+    assert generic.steps[0].capability == "transform.xslt"
+    exact = planner.exact(
+        (generic.steps[0].transform_id,),
+        source=UBL,
+        document=document,
+        association_program=program,
+    )
+    assert exact.status == "available"
+    assert exact.id == generic.id
+    assert exact.steps == generic.steps
+    direct = planner.exact(
+        (transform_id("direct"),),
+        source=UBL,
+        document=document,
+        association_program=program,
+    )
+    assert names(direct) == ["direct"]
+
+
+def test_exact_replays_disabled_stylesheet_as_blocked(tmp_path):
+    document = source_with_pis(PI.replace(b"view.xsl", b"#embedded"))
+    program = AssociationCompiler().compile(
+        document, settings=AssociationSettings(hints=HintMode.INSPECT)
+    )
+    planner = make_planner(tmp_path)
+    generic = planner.routes(document, XML, source=UBL, association_program=program).blocked[0]
+    exact = planner.exact(
+        (generic.steps[0].transform_id,),
+        source=UBL,
+        document=document,
+        association_program=program,
+    )
+    assert exact.status == "blocked"
+    assert exact.id == generic.id
+    assert exact.steps == generic.steps
+    assert exact.remediation == generic.remediation
+
+
 def test_matched_stylesheet_uses_catalog_transform_output(tmp_path):
     document = source_with_pis(base=(tmp_path / "invoice.xml").as_uri())
     program = enabled_program(tmp_path, document)
