@@ -140,6 +140,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.pipeline.selectors",
         "pyxsd.pipeline.sinks",
         "pyxsd.pipeline.values",
+        "pyxsd.pipeline.weasyprint",
         "pyxsd.providers",
         "pyxsd.relaxng",
         "pyxsd.relaxng.comparison",

@@ -55,6 +55,7 @@ pyxsd-mcp = "pyxsd.mcp.__main__:main"
 path = "src/pyxsd/__init__.py"
 
 [dependency-groups]
+provider-tests = ["weasyprint"]
 dev = [
     "pytest>=8.4",
     "pytest-cov>=7",
