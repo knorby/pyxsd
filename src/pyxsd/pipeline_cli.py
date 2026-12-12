@@ -47,6 +47,7 @@ from pyxsd.catalog.records import (
     SchemaRecord,
     TransformRecord,
 )
+from pyxsd.catalog.settings import FetchMode
 from pyxsd.pipeline.errors import Remediation
 from pyxsd.pipeline.presentation import (
     ProviderProbeDTO,
@@ -121,10 +122,20 @@ class _CliCatalogPolicy(CatalogResourcePolicy):
     """
 
     def read(self, source, *, base, purpose):
+        if self.fetch_mode is FetchMode.ON_DEMAND:
+            # An on-demand miss may store verified bytes; create the cache
+            # directories only now that an actual read needs them.
+            _ensure_cache_dirs(self.store.cache.root)
         resolved = resolve_reference(source, base=base, resolve_symlinks=False) if base else source
         if isinstance(resolved, str) and resolved.startswith("file:"):
             return super().read(url2pathname(urlsplit(resolved).path), base=None, purpose=purpose)
         return super().read(source, base=base, purpose=purpose)
+
+
+def _ensure_cache_dirs(root: Path) -> None:
+    """Create the verified-cache directory layout under *root* if absent."""
+    for directory in ("objects/sha256", "members", "metadata", "locks"):
+        (root / directory).mkdir(parents=True, exist_ok=True)
 
 
 def _make_policy(allow_network: bool):
@@ -189,8 +200,18 @@ class _Context:
                 or self.settings.cache_root
                 or str(Path(gettempdir()) / "pyxsd-pipeline-cache")
             )
-            self._store = VerifiedResourceStore(ResourceCache(root))
+            # Bypass ResourceCache.__init__ so building the store creates
+            # no directories; _ensure_cache_dirs runs at the first actual
+            # fetch/store write, keeping read-only commands side-effect
+            # free (and usable against read-only cache roots).
+            cache = object.__new__(ResourceCache)
+            object.__setattr__(cache, "root", Path(root).absolute())
+            self._store = VerifiedResourceStore(cache)
         return self._store
+
+    def ensure_cache_dirs(self) -> None:
+        """Create cache directories now that a mutating operation needs them."""
+        _ensure_cache_dirs(self.store().cache.root)
 
     def underlying(self):
         if self._underlying is None:
@@ -365,12 +386,14 @@ def _probe_dict(probe: Any) -> dict[str, Any]:
     return asdict(dto)
 
 
-def _fetch_views(ctx: _Context, refs: Sequence[str]):
+def _fetch_views(ctx: _Context, refs: Sequence[str], *, mutate: bool):
     """Fetch and eagerly verify resource views, honoring the network gate.
 
     Bulk catalog fetch can retrieve remotely on a miss, so the CLI gates
     URL-backed records itself: without ``--allow-network`` only verified
     cache hits are served. Local records always read and verify their file.
+    Cache directories are created only for mutating callers (fetch and lock
+    creation/update); read-only verification never creates them.
     """
     from pyxsd.catalog.errors import ResourceUnavailable
 
@@ -390,6 +413,8 @@ def _fetch_views(ctx: _Context, refs: Sequence[str]):
                         "run 'catalog fetch --allow-network' to retrieve it deliberately"
                     )
                     raise ResourceUnavailable(summary, remediation=Remediation(summary))
+    if mutate:
+        ctx.ensure_cache_dirs()
     views = catalog.fetch(texts, ctx.store(), ctx.catalog_policy())
     for view in views:
         view.read_bytes()
@@ -439,7 +464,7 @@ def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
 
 
 def _cmd_catalog_fetch(ctx: _Context, args: argparse.Namespace) -> int:
-    views = _fetch_views(ctx, args.refs)
+    views = _fetch_views(ctx, args.refs, mutate=True)
     fetched = [
         {"id": str(view.record_id), "sha256": view.source_digest, "source": view.source}
         for view in views
@@ -459,7 +484,7 @@ def _cmd_catalog_verify(ctx: _Context, args: argparse.Namespace) -> int:
     for ref in args.refs:
         record = _resolve_record(ctx, ref)
         if isinstance(record, ResourceRecord):
-            view = _fetch_views(ctx, [str(record.id)])[0]
+            view = _fetch_views(ctx, [str(record.id)], mutate=False)[0]
             entries.append(
                 {
                     "id": str(record.id),
@@ -469,7 +494,7 @@ def _cmd_catalog_verify(ctx: _Context, args: argparse.Namespace) -> int:
                 }
             )
         elif isinstance(record, SchemaRecord):
-            view = _fetch_views(ctx, [str(record.resource.to_id())])[0]
+            view = _fetch_views(ctx, [str(record.resource.to_id())], mutate=False)[0]
             entries.append(
                 {
                     "id": str(record.id),
@@ -523,7 +548,7 @@ def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
     profile = _resolve_record(ctx, args.refs[0])
     if not isinstance(profile, ProfileRecord):
         raise _UsageError("the first REF for 'catalog lock create' must be a profile")
-    views = _fetch_views(ctx, args.refs[1:]) if len(args.refs) > 1 else ()
+    views = _fetch_views(ctx, args.refs[1:], mutate=True) if len(args.refs) > 1 else ()
     view_ids = {str(view.record_id) for view in views}
     aliases = [
         key
@@ -561,7 +586,7 @@ def _cmd_lock_verify(ctx: _Context, args: argparse.Namespace) -> int:
 
 def _cmd_lock_update(ctx: _Context, args: argparse.Namespace) -> int:
     lock = _read_lock(args.lock)
-    views = _fetch_views(ctx, args.refs)
+    views = _fetch_views(ctx, args.refs, mutate=True)
     updated = lock.update(ctx.catalog(), resources=views)
     Path(args.lock).write_text(updated.lock.to_json(), encoding="utf-8")
     changes = _lock_change_dicts(updated.changes)
@@ -836,7 +861,12 @@ def _cmd_pipeline_compile(ctx: _Context, args: argparse.Namespace) -> int:
             raise _UsageError("--hints additive|document cannot be combined with --nvdl")
         from pyxsd.nvdl import compile as nvdl_compile
 
-        program = nvdl_compile(args.nvdl, resource_policy=ctx.underlying())
+        program = nvdl_compile(
+            args.nvdl,
+            resource_policy=ctx.catalog_policy(),
+            catalog=ctx.catalog(),
+            resource_store=ctx.store(),
+        )
         plan = pipeline.compile(program, document=document)
     elif args.association:
         hints = args.hints or "document"
@@ -993,6 +1023,10 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
             document, target, source=source, profile=profile, association_settings=settings
         )
         raise _AmbiguousRoute(asdict(present_routes(routes)))
+    # Execution may store verified resources (for example a catalog
+    # stylesheet fetched during rematerialization); create cache
+    # directories only now that a transform is about to run.
+    ctx.ensure_cache_dirs()
     if args.route is not None:
         routes = pipeline.routes(
             document, target, source=source, profile=profile, association_settings=settings

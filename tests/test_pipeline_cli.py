@@ -1707,3 +1707,80 @@ def test_formats_match_media_and_representation_rules():
     other_media = FormatRef("application/xml", representation="binary")
     assert pipeline_cli._formats_match(binary, plain) is True
     assert pipeline_cli._formats_match(binary, other_media) is False
+
+
+# ---------------------------------------------------------------------------
+# fix round 1: NVDL catalog composition and deferred cache creation
+
+
+def test_compile_nvdl_resolves_schema_through_explicit_catalog(cli, workspace, capsys):
+    script = workspace.root / "catalog-program.nvdl"
+    script.write_text(
+        '<rules xmlns="http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0" startMode="m">'
+        '<mode name="m">'
+        '<anyNamespace match="elements">'
+        '<validate schema="catalog:demo/schema/invoice@1" useMode="m"/>'
+        "</anyNamespace>"
+        '<anyNamespace match="attributes"><attach/></anyNamespace>'
+        "</mode></rules>",
+        encoding="utf-8",
+    )
+    argv = compile_argv(workspace, "--nvdl", str(script))
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["nodes"]
+    # Local catalog reads bypass the cache; no cache directories appear.
+    assert not workspace.cache.exists() or not list(workspace.cache.rglob("*"))
+
+
+def test_read_only_commands_do_not_create_cache_dirs(cli, workspace, fake_providers, capsys):
+    ro_parent = workspace.root.parent / "ro-cache-parent"
+    ro_parent.mkdir()
+    ro_parent.chmod(0o500)
+    cache = ro_parent / "cache"
+    read_only = ["--catalog", str(workspace.manifest), "--cache-root", str(cache)]
+    try:
+        routes = [
+            "pipeline",
+            "routes",
+            str(workspace.invoice),
+            "--to",
+            PDF_ID,
+            *read_only,
+            "--format",
+            UBL_ID,
+            "--json",
+        ]
+        assert cli(routes) == 0
+        read_stdout_json(capsys)
+        compile_argv_ro = [
+            "pipeline",
+            "compile",
+            str(workspace.invoice),
+            *read_only,
+            "--profile",
+            PROFILE_ID,
+            "--json",
+        ]
+        assert cli(compile_argv_ro) == 0
+        read_stdout_json(capsys)
+        verify = [
+            "catalog",
+            "verify",
+            "catalog:demo/resource/schema@1",
+            *read_only,
+            "--json",
+        ]
+        assert cli(verify) == 0
+        payload = read_stdout_json(capsys)
+        assert payload["verified"][0]["sha256"] == sha256(XSD_BYTES).hexdigest()
+        assert not cache.exists()
+    finally:
+        ro_parent.chmod(0o700)
+
+
+def test_compile_allow_network_reads_through_policy(cli, workspace, capsys):
+    argv = compile_argv(workspace, "--profile", PROFILE_ID)
+    assert cli([*argv, "--allow-network", "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert "check-invoice" in [node["id"] for node in payload["nodes"]]
