@@ -115,6 +115,7 @@ from .worker_protocol import (
     ModelOperation,
     Operation,
     ParseOperation,
+    PipelineOperation,
     QueryOperation,
     RecordsOperation,
     SchematronValidateOperation,
@@ -1611,6 +1612,10 @@ def _execute(
         return _execute_schematron(operation, cache)
     if isinstance(operation, XsltPreviewOperation):
         return _execute_xslt(operation, cache, processor_version)
+    if isinstance(operation, PipelineOperation):
+        from .pipeline_worker import execute_pipeline
+
+        return execute_pipeline(operation, cache.limits)
     if isinstance(operation, RecordsOperation):
         from .services.records import execute_records
 

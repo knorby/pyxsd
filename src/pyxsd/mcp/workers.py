@@ -37,6 +37,7 @@ from .worker_protocol import (
     ModelOperation,
     Operation,
     ParseOperation,
+    PipelineOperation,
     QueryOperation,
     RecordsOperation,
     SchematronValidateOperation,
@@ -304,6 +305,7 @@ class WorkerPool:
                     DocumentJsonSchemaOperation,
                     XsltPreviewOperation,
                     SchematronValidateOperation,
+                    PipelineOperation,
                 ),
             )
             or operation.role != "clean"

@@ -160,3 +160,54 @@ def test_schematron_operation_is_clean_only_strict_and_bounded():
         path_bytes=4096,
     )
     assert protocol.reply_frame_budget(limits, operation) == (4 * 512 + 6 * 1024 + 4096)
+
+
+def test_xslt_preview_encode_bytes_are_unchanged_by_pipeline_union():
+    protocol = importlib.import_module("pyxsd.mcp.worker_protocol")
+    from pyxsd.mcp.contracts import FileRef
+    from pyxsd.mcp.transforms import XsltTransformSpec
+
+    operation = protocol.XsltPreviewOperation(
+        request_id="xslt",
+        capture=protocol.CaptureMessage(root="/private", files=()),
+        transform=XsltTransformSpec(stylesheet=FileRef(path="main.xsl")),
+    )
+    assert protocol.encode_frame(operation, max_bytes=None) == (
+        b'{"request_id":"xslt","role":"clean","capture":{"root":"/private","files":[]},'
+        b'"kind":"xslt-preview","document":null,"source_schema":null,"target_schema":null,'
+        b'"transform":{"kind":"xslt","stylesheet":{"path":"main.xsl"},"resources":[],'
+        b'"parameters":{},"static_parameters":{},"initial_template":null,"initial_mode":null,'
+        b'"output_uri":null,"method":null,"encoding":null,"indent":null,'
+        b'"omit_xml_declaration":null}}\n'
+    )
+
+
+def test_pipeline_operation_decodes_through_clean_union_only():
+    protocol = importlib.import_module("pyxsd.mcp.worker_protocol")
+    from pyxsd.mcp.contracts import FileRef
+    from pyxsd.mcp.pipeline_contracts import PipelineConfig
+
+    operation = protocol.PipelineOperation(
+        request_id="pipeline",
+        capture=protocol.CaptureMessage(root="/private", files=()),
+        config=PipelineConfig(
+            document=FileRef(path="invoice.xml"),
+            document_digest="a" * 64,
+            catalog_manifests=(FileRef(path="catalog.toml"),),
+            target_format="catalog:demo/format/xhtml@1",
+        ),
+        action="routes",
+    )
+    frame = protocol.encode_frame(operation, max_bytes=None)
+    decoded = protocol.decode_operation(frame, max_bytes=len(frame), role="clean")
+    assert isinstance(decoded, protocol.PipelineOperation)
+    assert decoded.kind == "pipeline"
+    assert decoded.role == "clean"
+    with pytest.raises(ToolError, match="ipc_protocol"):
+        protocol.decode_operation(
+            frame.replace(b'"clean"', b'"execution"'), max_bytes=None, role="execution"
+        )
+    reply_limits = importlib.import_module("pyxsd.mcp.config").Limits(
+        enforced=True, output_bytes=4096
+    )
+    assert protocol.reply_frame_budget(reply_limits, operation) == 4096

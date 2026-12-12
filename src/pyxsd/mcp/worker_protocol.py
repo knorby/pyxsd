@@ -20,6 +20,12 @@ from .contracts import (
     WireModel,
 )
 from .errors import ToolError
+from .pipeline_contracts import (
+    OutputName,
+    PipelineConfig,
+    RouteId,
+    TransformCatalogId,
+)
 from .transforms import XsltTransformSpec
 
 T = TypeVar("T", bound=WireModel)
@@ -58,6 +64,60 @@ class XsltPreviewOperation(Operation):
     source_schema: SchemaRef | None = None
     target_schema: SchemaRef | None = None
     transform: XsltTransformSpec
+
+
+class PipelineOperation(Operation):
+    """One clean pipeline action rebuilt from canonical captured inputs.
+
+    ``run`` carries exactly one execution choice: the ``route_id`` returned
+    by a prior ``routes`` action under identical canonical settings, or a
+    nonempty ordered ``transform_ids`` chain executed exactly as named.
+    Outputs are logical names written only inside ``output_directory``.
+    """
+
+    kind: Literal["pipeline"] = "pipeline"
+    role: Literal["clean"] = "clean"
+    config: PipelineConfig
+    action: Literal["inspect", "routes", "compile", "run"]
+    route_id: RouteId | None = None
+    transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
+    outputs: Annotated[tuple[OutputName, ...], Field(max_length=8)] = ()
+    output_directory: Annotated[str, Field(max_length=2048)] | None = None
+
+    @model_validator(mode="after")
+    def action_shape(self) -> "PipelineOperation":
+        if len(set(self.transform_ids)) != len(self.transform_ids):
+            raise ValueError("transform_ids must not repeat a transform")
+        if len(set(self.outputs)) != len(self.outputs):
+            raise ValueError("outputs must not repeat a name")
+        if self.action != "run":
+            if (
+                self.route_id is not None
+                or self.transform_ids
+                or self.outputs
+                or self.output_directory is not None
+            ):
+                raise ValueError("only a pipeline run carries route, transform, or output fields")
+            if self.action == "inspect" and self.config.hints not in (None, "off", "inspect"):
+                raise ValueError("pipeline inspect accepts hints off or inspect only")
+            if self.action == "routes" and self.config.target_format is None:
+                raise ValueError("pipeline routes requires a target format")
+            if (
+                self.action == "compile"
+                and self.config.profile is None
+                and self.config.hints not in ("additive", "document")
+            ):
+                raise ValueError("pipeline compile requires a profile or additive/document hints")
+            return self
+        if (self.route_id is not None) == bool(self.transform_ids):
+            raise ValueError("pipeline run requires exactly one of route_id or transform_ids")
+        if self.route_id is not None and self.config.target_format is None:
+            raise ValueError("pipeline run by route requires a target format")
+        if not self.outputs:
+            raise ValueError("pipeline run requires at least one logical output name")
+        if self.output_directory is None:
+            raise ValueError("pipeline run requires a scoped output directory")
+        return self
 
 
 with warnings.catch_warnings():
@@ -337,7 +397,8 @@ CleanOperation = Annotated[
     | ImportDataOperation
     | DocumentJsonSchemaOperation
     | XsltPreviewOperation
-    | SchematronValidateOperation,
+    | SchematronValidateOperation
+    | PipelineOperation,
     Field(discriminator="kind"),
 ]
 _OPERATION: TypeAdapter[
@@ -357,6 +418,7 @@ _OPERATION: TypeAdapter[
     | DocumentJsonSchemaOperation
     | XsltPreviewOperation
     | SchematronValidateOperation
+    | PipelineOperation
 ] = TypeAdapter(CleanOperation)
 
 
@@ -472,6 +534,7 @@ def decode_operation(
     | DocumentJsonSchemaOperation
     | XsltPreviewOperation
     | SchematronValidateOperation
+    | PipelineOperation
 ):
     """Decode the closed operation union selected by the coordinator's worker role."""
     _decode_object(frame, max_bytes=max_bytes, expected={"role": role})
