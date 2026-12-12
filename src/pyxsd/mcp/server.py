@@ -9,6 +9,7 @@ from .config import Settings
 from .errors import ToolError
 from .inputs import SessionInputs
 from .output_store import OutputStore
+from .pipeline_service import PipelineService
 from .previews import PreviewService
 from .resources import register_resources
 from .services.comparison import ComparisonService
@@ -60,6 +61,7 @@ class Services:
                 self.outputs,
                 backend=settings.execution_backend,
             )
+            self.pipeline = PipelineService(self.inputs, self.pool, outputs=self.outputs)
         except BaseException:
             self.storage.close()
             raise

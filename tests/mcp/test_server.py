@@ -95,6 +95,15 @@ def test_catalog_schema_tools_resources_and_prompts(tmp_path):
                 "pyxsd_manage_workspace",
                 "pyxsd_put_files",
                 "pyxsd_read_artifact",
+                "pyxsd_catalog_records",
+                "pyxsd_providers",
+                "pyxsd_pipeline_inspect",
+                "pyxsd_pipeline_routes",
+                "pyxsd_pipeline_compile",
+                "pyxsd_catalog_fetch",
+                "pyxsd_catalog_verify",
+                "pyxsd_catalog_lock",
+                "pyxsd_pipeline_run",
             } <= names
             for tool in tools.tools:
                 assert tool.input_schema["additionalProperties"] is False
@@ -102,6 +111,17 @@ def test_catalog_schema_tools_resources_and_prompts(tmp_path):
             validate = next(tool for tool in tools.tools if tool.name == "pyxsd_validate_document")
             assert validate.annotations.read_only_hint is True
             assert validate.annotations.open_world_hint is False
+            fetch = next(tool for tool in tools.tools if tool.name == "pyxsd_catalog_fetch")
+            assert fetch.annotations.read_only_hint is False
+            assert fetch.annotations.open_world_hint is True
+            run_tool = next(tool for tool in tools.tools if tool.name == "pyxsd_pipeline_run")
+            assert run_tool.annotations.read_only_hint is False
+            assert run_tool.annotations.open_world_hint is False
+            inspect_tool = next(
+                tool for tool in tools.tools if tool.name == "pyxsd_pipeline_inspect"
+            )
+            assert inspect_tool.annotations.read_only_hint is True
+            assert inspect_tool.annotations.open_world_hint is False
 
             unknown = await client.call_tool("pyxsd_capabilities", {"unexpected": 1})
             assert unknown.is_error is True
@@ -457,11 +477,20 @@ def test_tool_groups_are_startup_configuration(tmp_path):
             assert "pyxsd_manage_workspace" not in names
             assert "pyxsd_put_files" not in names
             assert "pyxsd_read_artifact" in names
+            assert "pyxsd_pipeline_inspect" in names
+            assert "pyxsd_catalog_records" in names
+            assert "pyxsd_pipeline_run" not in names
+            assert "pyxsd_catalog_fetch" not in names
+            assert "pyxsd_catalog_lock" not in names
 
         async with connected(tmp_path, enabled_groups={"workspaces"}) as (client, _services):
             names = {tool.name for tool in (await client.list_tools()).tools}
             assert "pyxsd_manage_workspace" in names
             assert "pyxsd_inspect_schema" not in names
+            assert "pyxsd_pipeline_run" in names
+            assert "pyxsd_catalog_fetch" in names
+            assert "pyxsd_pipeline_inspect" not in names
+            assert "pyxsd_catalog_records" not in names
 
     anyio.run(scenario)
 

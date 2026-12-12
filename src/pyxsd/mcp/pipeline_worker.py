@@ -683,8 +683,11 @@ def _compile(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue
         plan = scene.pipeline.compile(program, document=scene.document)
     else:
         assert config.profile is not None
-        resolved = _resolved_profile(scene.catalog, config.profile)
-        plan = scene.pipeline.compile(resolved, document=scene.document)
+        # Validate the profile with the typed error, then match the CLI's
+        # plain-profile compile exactly: the catalog reference itself, not
+        # an overlay-applied profile, so construction is identical.
+        _resolved_profile(scene.catalog, config.profile)
+        plan = scene.pipeline.compile(_profile_arg(config), document=scene.document)
     return {
         "action": "compile",
         "plan": _jsonable(asdict(present_plan(plan, _surface_limits(scene.limits)))),

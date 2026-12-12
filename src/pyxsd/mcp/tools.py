@@ -289,12 +289,13 @@ def _register(
     *,
     read_only: bool,
     destructive: bool = False,
+    open_world: bool = False,
 ) -> None:
     annotations = types.ToolAnnotations(
         read_only_hint=read_only,
         destructive_hint=destructive,
         idempotent_hint=not destructive,
-        open_world_hint=False,
+        open_world_hint=open_world,
     )
     server.add_tool(function, name=name, annotations=annotations, structured_output=False)
     tool = server._tool_manager._tools[name]
@@ -1116,3 +1117,7 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
     _register(server, "pyxsd_list_artifacts", list_artifacts, read_only=True)
     _register(server, "pyxsd_delete_artifact", delete_artifact, read_only=False, destructive=True)
     _register(server, "pyxsd_read_artifact", read_artifact, read_only=True)
+
+    from .pipeline_tools import register_pipeline_tools
+
+    register_pipeline_tools(server, services)
