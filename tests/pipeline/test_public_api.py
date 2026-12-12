@@ -182,10 +182,18 @@ def test_module_docstrings_publish_as_rst():
 
 def test_supported_namespaces_expose_no_future_stubs():
     forbidden = re.compile(r"catalog|nvdl|association|route|provider|cli|mcp", re.IGNORECASE)
+    # Importing the implemented seam sets a submodule attribute on its package.
+    # It is not an export from the pipeline facade.
+    provider_module = import_module("pyxsd.pipeline.providers")
+    assert pipeline.providers is provider_module
     namespaces = [*map(import_module, PUBLIC_MODULES), pipeline.Pipeline]
     for namespace in namespaces:
         assert not {
-            name for name in dir(namespace) if not name.startswith("_") and forbidden.search(name)
+            name
+            for name in dir(namespace)
+            if not name.startswith("_")
+            and forbidden.search(name)
+            and (namespace is not pipeline or name != "providers")
         }
     assert not {name for name in PUBLIC_EXPORTS if forbidden.search(name)}
     assert {

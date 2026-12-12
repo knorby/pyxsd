@@ -1,0 +1,166 @@
+"""Execute trusted provider adapters through the D2 transform contract."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
+
+from pyxsd.pipeline.errors import CapabilityUnavailable, Remediation
+from pyxsd.providers.base import ProviderAdapter
+
+if TYPE_CHECKING:
+    from pyxsd.associations.model import StylesheetCandidate
+    from pyxsd.catalog.records import TransformRecord
+    from pyxsd.catalog.resources import ResolvedResource
+    from pyxsd.pipeline.adapters import AdapterContext, TransformAdapter, TransformInput
+    from pyxsd.pipeline.documents import PipelineDocument
+    from pyxsd.pipeline.resources import ResourceBag
+    from pyxsd.pipeline.values import FormatRef
+    from pyxsd.providers.base import ProviderProbe
+    from pyxsd.providers.registry import ProviderRegistry
+    from pyxsd.resource_policy import ResourceData, ResourcePolicy, ResourcePurpose
+
+__all__ = [
+    "ExecutableProviderAdapter",
+    "PolicyResourceFetcher",
+    "ProviderExecutionContext",
+    "ProviderTransform",
+]
+
+
+@runtime_checkable
+class PolicyResourceFetcher(Protocol):
+    """The read-only portion of a resource policy used by provider fetchers."""
+
+    def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
+        """Authorize and read bytes, returning their canonical resource identity."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderExecutionContext:
+    """Explicit source identity, policy, configuration, and evidence for one provider call.
+
+    The context copies its budgets and override mappings. ``collect_probe``
+    can record an execution-time probe, including observed version diagnostics.
+    ``stylesheet`` is an explicitly selected D5 candidate, and ``output_format``
+    is the caller's resolved runtime target. Neither is inferred from paths or
+    from the provider's observed version.
+    """
+
+    resource_policy: ResourcePolicy | None = None
+    budgets: Mapping[str, int] = field(default_factory=dict)
+    source_id: str | None = None
+    base_uri: str | None = None
+    resource_bag: ResourceBag | None = None
+    paths: Mapping[str, str] = field(default_factory=dict)
+    environment: Mapping[str, str] = field(default_factory=dict)
+    collect_probe: Callable[[ProviderProbe], None] | None = None
+    output_format: FormatRef | None = None
+    stylesheet: StylesheetCandidate | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
+        object.__setattr__(self, "paths", MappingProxyType(dict(self.paths)))
+        object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
+
+
+@runtime_checkable
+class ExecutableProviderAdapter(ProviderAdapter, Protocol):
+    """A probeable provider that constructs a typed transform adapter."""
+
+    def transform(
+        self,
+        record: TransformRecord,
+        *,
+        resources: Mapping[str, ResolvedResource],
+        context: ProviderExecutionContext,
+    ) -> TransformAdapter:
+        """Construct an adapter from authorized resources and explicit run configuration."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderTransform:
+    """Run a catalog transform through the registry's current provider configuration.
+
+    ``resources`` is copied at construction. The run's policy and budgets take
+    precedence over configured defaults, and document identity comes from the
+    input's provenance. Registry paths and environment override defaults.
+    ``config_digest`` is ``None``: caller policies and provider code are not
+    catalog lock inputs. Unexpected provider errors propagate to the executor.
+
+    :raises CapabilityUnavailable: The current probe lacks the logical capability.
+    :raises ProviderRegistryError: The installed adapter is probe-only.
+    """
+
+    registry: ProviderRegistry
+    record: TransformRecord
+    resources: Mapping[str, ResolvedResource] = field(default_factory=dict, kw_only=True)
+    execution_context: ProviderExecutionContext = field(
+        default_factory=ProviderExecutionContext, kw_only=True
+    )
+    config_digest: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "resources", MappingProxyType(dict(self.resources)))
+
+    @property
+    def adapter_id(self) -> str:
+        """The canonical ID of the transform record."""
+        return str(self.record.id)
+
+    def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
+        """Recheck capability and derive a document using the selected provider."""
+        capability = self.record.capability
+        probe, configuration, adapter = self.registry._execution_snapshot(
+            self.record.provider, capability
+        )
+        if adapter is None:
+            remediation = probe.remediation
+            if remediation is None:
+                remediation = Remediation(
+                    f"Provider {probe.provider_id} does not provide {capability!r}; "
+                    "select a provider that supports this capability.",
+                    adapter_id=str(probe.provider_id),
+                    capabilities=(capability,),
+                )
+            if type(remediation) is not Remediation:
+                remediation = Remediation(
+                    remediation.summary,
+                    adapter_id=remediation.adapter_id,
+                    capabilities=remediation.capabilities,
+                    configuration_keys=remediation.configuration_keys,
+                    documentation_links=remediation.documentation_links,
+                    alternatives=remediation.alternatives,
+                )
+            raise CapabilityUnavailable(
+                "capability-unavailable",
+                remediation.summary,
+                capabilities=(capability,),
+                adapter_id=str(probe.provider_id),
+                remediation=remediation,
+            )
+        defaults = self.execution_context
+        if defaults.collect_probe is not None:
+            defaults.collect_probe(probe)
+        source = input.document.provenance.source
+        bag = input.document.resources
+        execution = replace(
+            defaults,
+            resource_policy=(
+                defaults.resource_policy
+                if context.resource_policy is None
+                else context.resource_policy
+            ),
+            budgets={**defaults.budgets, **context.budgets},
+            source_id=source.source_id,
+            base_uri=source.base_uri,
+            resource_bag=defaults.resource_bag if bag is None else bag,
+            paths={**defaults.paths, **configuration.paths},
+            environment={**defaults.environment, **configuration.environment},
+        )
+        transform = adapter.transform(self.record, resources=self.resources, context=execution)
+        return transform.transform(input, context)
