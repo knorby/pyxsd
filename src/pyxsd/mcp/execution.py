@@ -11,15 +11,25 @@ import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated, Literal
 
 import anyio
 
-from pydantic import JsonValue
+from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from .captures import InputCapture
 from .config import Limits
-from .contracts import FileRef, SchemaRef, WireModel
+from .contracts import FileRef, Nonempty, SchemaRef, WireModel
 from .errors import ToolError
+from .pipeline_contracts import (
+    OutputName,
+    PipelineConfig,
+    PipelineOutputRef,
+    RouteId,
+    TransformCatalogId,
+    validate_output_directory,
+    validate_output_name,
+)
 from .transforms import (
     PipelineTransformSpec,
     PythonTransformSpec,
@@ -32,6 +42,7 @@ from .workers import WORKER_BOOTSTRAP, capture_to_wire
 
 
 class ExecutionRequest(WireModel):
+    kind: Literal["trusted-transform"] = "trusted-transform"
     request_id: str
     capture: CaptureMessage
     schema_ref: SchemaRef
@@ -42,6 +53,39 @@ class ExecutionRequest(WireModel):
     limits: Limits
 
 
+class PipelineExecutionRequest(WireModel):
+    """One trusted pipeline run rebuilt from canonical captured inputs.
+
+    Carries no Python source, command line, or caller-chosen host
+    destination: outputs are logical names written only inside the
+    coordinator-created scoped ``output_directory``, and exactly one of
+    ``route_id`` or the ordered ``transform_ids`` chain selects the run.
+    """
+
+    kind: Literal["processing-pipeline"] = "processing-pipeline"
+    request_id: str
+    capture: CaptureMessage
+    config: PipelineConfig
+    route_id: RouteId | None = None
+    transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
+    outputs: Annotated[tuple[OutputName, ...], Field(min_length=1, max_length=8)]
+    output_directory: Annotated[Nonempty, Field(max_length=2048)]
+    limits: Limits
+
+    @model_validator(mode="after")
+    def run_shape(self) -> "PipelineExecutionRequest":
+        if len(set(self.transform_ids)) != len(self.transform_ids):
+            raise ValueError("transform_ids must not repeat a transform")
+        if len(set(self.outputs)) != len(self.outputs):
+            raise ValueError("outputs must not repeat a name")
+        validate_output_directory(self.output_directory)
+        if (self.route_id is not None) == bool(self.transform_ids):
+            raise ValueError("pipeline run requires exactly one of route_id or transform_ids")
+        if self.route_id is not None and self.config.target_format is None:
+            raise ValueError("pipeline run by route requires a target format")
+        return self
+
+
 @dataclass(frozen=True)
 class CapturedCandidate:
     content: bytes
@@ -49,6 +93,18 @@ class CapturedCandidate:
     checkpoints: JsonValue
     process_returncode: int
     checkpoint_candidates: tuple[bytes, ...] = ()
+
+
+@dataclass(frozen=True)
+class CapturedPipelineOutput:
+    ref: PipelineOutputRef
+    content: bytes
+
+
+@dataclass(frozen=True)
+class PipelineRunCapture:
+    result: dict[str, JsonValue]
+    outputs: tuple[CapturedPipelineOutput, ...] = ()
 
 
 def capture_candidate(
@@ -74,6 +130,69 @@ def capture_candidate(
         os.close(fd)
 
 
+def _output_changed(name: str) -> ToolError:
+    return ToolError(
+        "source_changed",
+        "Pipeline output changed after execution",
+        retryable=True,
+        details={"name": name},
+    )
+
+
+def capture_pipeline_output(
+    directory_fd: int, ref: PipelineOutputRef, *, limit: int | None
+) -> bytes:
+    """Read one scoped output after execution, verifying its private inode.
+
+    The reference name must be one flat segment, the opened inode must be a
+    single-link regular file whose size matches the worker-reported
+    metadata, and the bytes read must match the reported size and digest.
+    """
+    try:
+        validate_output_name(ref.name)
+    except ValueError as exc:
+        raise _output_changed(ref.name) from exc
+    if limit is not None and ref.size > limit:
+        raise ToolError(
+            "quota_exceeded",
+            "Pipeline output exceeds the output byte budget",
+            details={"name": ref.name, "configured": limit, "observed": ref.size},
+        )
+    try:
+        fd = os.open(ref.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except OSError as exc:
+        raise _output_changed(ref.name) from exc
+    try:
+        try:
+            metadata = os.fstat(fd)
+        except OSError as exc:
+            raise _output_changed(ref.name) from exc
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_size != ref.size
+        ):
+            raise _output_changed(ref.name)
+        chunks: list[bytes] = []
+        remaining = ref.size + 1
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                while remaining > 0:
+                    chunk = stream.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+        except OSError as exc:
+            raise _output_changed(ref.name) from exc
+        data = b"".join(chunks)
+        if len(data) != ref.size or hashlib.sha256(data).hexdigest() != ref.digest:
+            raise _output_changed(ref.name)
+        return data
+    finally:
+        os.close(fd)
+
+
 class TrustedLocalExecution:
     """Explicit local-only code execution with launching-user privileges.
 
@@ -84,6 +203,97 @@ class TrustedLocalExecution:
     def __init__(self, root: Path, limits: Limits) -> None:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root, self.limits = root, limits
+
+    async def _spawn(
+        self, frame: bytes, *, deadline: float | None, cwd: str
+    ) -> tuple[bytes, int | None]:
+        """Run one execution frame to completion; return stdout and return code."""
+        environment = {"PATH": os.defpath, "PYTHONIOENCODING": "utf-8", "LC_ALL": "C"}
+        for name in (
+            "COVERAGE_PROCESS_CONFIG",
+            "COVERAGE_RUN",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+        ):
+            if name in os.environ:
+                environment[name] = os.environ[name]
+        bootstrap = WORKER_BOOTSTRAP.replace("pyxsd.mcp.worker_main", "pyxsd.mcp.execution_main")
+        process = await anyio.open_process(
+            (
+                sys.executable,
+                "-I",
+                "-u",
+                "-c",
+                bootstrap,
+                "--request-bytes",
+                "unlimited"
+                if self.limits.request_bytes is None
+                else str(self.limits.request_bytes),
+            ),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=environment,
+            cwd=cwd,
+            start_new_session=True,
+        )
+        output = bytearray()
+        try:
+            timeout = (
+                nullcontext()
+                if deadline is None
+                else anyio.fail_after(max(0, deadline - time.monotonic()))
+            )
+            with timeout:
+                assert process.stdin is not None and process.stdout is not None
+                await process.stdin.send(frame)
+                await process.stdin.aclose()
+                while True:
+                    try:
+                        chunk = await process.stdout.receive(
+                            self.limits.io_chunk_bytes or 65536
+                            if self.limits.request_bytes is None
+                            else min(
+                                self.limits.io_chunk_bytes or 65536,
+                                self.limits.request_bytes + 1 - len(output),
+                            )
+                        )
+                    except anyio.EndOfStream:
+                        break
+                    output.extend(chunk)
+                    if (
+                        self.limits.request_bytes is not None
+                        and len(output) > self.limits.request_bytes
+                    ):
+                        raise ToolError("ipc_limit", "Execution stdout exceeds its budget")
+                await process.wait()
+        except TimeoutError as exc:
+            raise ToolError("deadline_exceeded", "Transform exceeded its deadline") from exc
+        finally:
+            with anyio.CancelScope(shield=True):
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.aclose()
+        return bytes(output), process.returncode
+
+    def _decode_reply(self, output: bytes) -> WorkerReply | None:
+        if not output:
+            return None
+        reply = decode_frame(
+            output,
+            WorkerReply,
+            max_bytes=self.limits.request_bytes,
+            expected={"request_id": "execution", "role": "execution"},
+        )
+        if reply.status == "error":
+            assert reply.fault is not None
+            raise ToolError(
+                reply.fault.code,
+                reply.fault.message,
+                retryable=reply.fault.retryable,
+                details=reply.fault.details,
+            )
+        return reply
 
     async def run(
         self,
@@ -115,82 +325,10 @@ class TrustedLocalExecution:
                     limits=self.limits,
                 )
                 frame = encode_frame(request, max_bytes=self.limits.request_bytes)
-                environment = {"PATH": os.defpath, "PYTHONIOENCODING": "utf-8", "LC_ALL": "C"}
-                for name in ("COVERAGE_PROCESS_CONFIG", "COVERAGE_RUN"):
-                    if name in os.environ:
-                        environment[name] = os.environ[name]
-                bootstrap = WORKER_BOOTSTRAP.replace(
-                    "pyxsd.mcp.worker_main", "pyxsd.mcp.execution_main"
-                )
-                process = await anyio.open_process(
-                    (
-                        sys.executable,
-                        "-I",
-                        "-u",
-                        "-c",
-                        bootstrap,
-                        "--request-bytes",
-                        "unlimited"
-                        if self.limits.request_bytes is None
-                        else str(self.limits.request_bytes),
-                    ),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    env=environment,
-                    cwd=directory,
-                    start_new_session=True,
-                )
-                output = bytearray()
-                try:
-                    timeout = (
-                        nullcontext()
-                        if deadline is None
-                        else anyio.fail_after(max(0, deadline - time.monotonic()))
-                    )
-                    with timeout:
-                        assert process.stdin is not None and process.stdout is not None
-                        await process.stdin.send(frame)
-                        await process.stdin.aclose()
-                        while True:
-                            try:
-                                chunk = await process.stdout.receive(
-                                    self.limits.io_chunk_bytes or 65536
-                                    if self.limits.request_bytes is None
-                                    else min(
-                                        self.limits.io_chunk_bytes or 65536,
-                                        self.limits.request_bytes + 1 - len(output),
-                                    )
-                                )
-                            except anyio.EndOfStream:
-                                break
-                            output.extend(chunk)
-                            if (
-                                self.limits.request_bytes is not None
-                                and len(output) > self.limits.request_bytes
-                            ):
-                                raise ToolError("ipc_limit", "Execution stdout exceeds its budget")
-                        await process.wait()
-                except TimeoutError as exc:
-                    raise ToolError("deadline_exceeded", "Transform exceeded its deadline") from exc
-                finally:
-                    with anyio.CancelScope(shield=True):
-                        with suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                        await process.aclose()
-                reply = None
-                if output:
-                    reply = decode_frame(
-                        bytes(output),
-                        WorkerReply,
-                        max_bytes=self.limits.request_bytes,
-                        expected={"request_id": "execution", "role": "execution"},
-                    )
-                    if reply.status == "error":
-                        assert reply.fault is not None
-                        raise ToolError(reply.fault.code, reply.fault.message)
+                output, returncode = await self._spawn(frame, deadline=deadline, cwd=directory)
+                reply = self._decode_reply(output)
                 content = capture_candidate(directory_fd, self.limits.output_bytes)
-                if reply is None or process.returncode != 0:
+                if reply is None or returncode != 0:
                     raise ToolError("ipc_protocol", "Execution ended without a complete result")
                 checkpoints = []
                 remaining = (
@@ -207,12 +345,87 @@ class TrustedLocalExecution:
                             if remaining is not None:
                                 remaining -= len(retained)
                             checkpoints.append(retained)
+                assert returncode is not None
                 return CapturedCandidate(
                     content,
                     hashlib.sha256(content).hexdigest(),
                     reply.result,
-                    process.returncode,
+                    returncode,
                     tuple(checkpoints),
                 )
+            finally:
+                os.close(directory_fd)
+
+    async def run_pipeline(
+        self,
+        capture: InputCapture,
+        config: PipelineConfig,
+        *,
+        route_id: RouteId | None = None,
+        transform_ids: tuple[TransformCatalogId, ...] = (),
+        outputs: tuple[OutputName, ...],
+        deadline: float | None,
+    ) -> PipelineRunCapture:
+        """Run one selected route or exact transform chain in a scoped worker.
+
+        Output destinations are preflighted before any process starts: each
+        name must be one flat segment. The worker returns only result data
+        and output metadata; the coordinator captures each private regular
+        output file and verifies its size and digest before returning bytes.
+        """
+        for name in outputs:
+            try:
+                validate_output_name(name)
+            except ValueError as exc:
+                raise ToolError(
+                    "invalid_argument",
+                    "pipeline output name is not a flat scoped name",
+                    details={"name": name},
+                ) from exc
+        wire = capture_to_wire(capture).model_copy(
+            update={"root": str(Path(capture.root).resolve())}
+        )
+        with tempfile.TemporaryDirectory(prefix="pipeline-execution-", dir=self.root) as directory:
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                request = PipelineExecutionRequest(
+                    request_id="execution",
+                    capture=wire,
+                    config=config,
+                    route_id=route_id,
+                    transform_ids=transform_ids,
+                    outputs=outputs,
+                    output_directory=directory,
+                    limits=self.limits,
+                )
+                frame = encode_frame(request, max_bytes=self.limits.request_bytes)
+                output, returncode = await self._spawn(frame, deadline=deadline, cwd=directory)
+                reply = self._decode_reply(output)
+                if reply is None or returncode != 0:
+                    raise ToolError("ipc_protocol", "Execution ended without a complete result")
+                result = reply.result
+                if not isinstance(result, dict):
+                    raise ToolError("ipc_protocol", "Execution returned malformed pipeline data")
+                result_data = result.get("result")
+                outputs_raw = result.get("outputs")
+                if not isinstance(result_data, dict) or not isinstance(outputs_raw, list):
+                    raise ToolError("ipc_protocol", "Execution returned malformed pipeline data")
+                try:
+                    refs = [PipelineOutputRef.model_validate(item) for item in outputs_raw]
+                except ValidationError as exc:
+                    raise ToolError(
+                        "ipc_protocol", "Execution returned malformed pipeline output metadata"
+                    ) from exc
+                expected = [] if result_data.get("validity") == "invalid" else list(outputs)
+                if [ref.name for ref in refs] != expected:
+                    raise ToolError("ipc_protocol", "Execution returned unexpected output names")
+                captured = tuple(
+                    CapturedPipelineOutput(
+                        ref,
+                        capture_pipeline_output(directory_fd, ref, limit=self.limits.output_bytes),
+                    )
+                    for ref in refs
+                )
+                return PipelineRunCapture(result_data, captured)
             finally:
                 os.close(directory_fd)

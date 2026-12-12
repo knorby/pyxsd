@@ -27,6 +27,7 @@ from pydantic import Field, JsonValue, ValidationError
 from .captures import InputCapture
 from .contracts import ArtifactRef, FileRef, Nonempty, Page, PageResult, ToolEnvelope, WireModel
 from .errors import ToolError
+from .execution import TrustedLocalExecution, capture_pipeline_output
 from .inputs import SessionInputs
 from .output_store import OutputRef, OutputStore
 from .pagination import PageTokens
@@ -232,12 +233,21 @@ class PipelineService:
         pool: WorkerPool,
         *,
         outputs: OutputStore,
+        execution_backend: str = "disabled",
     ) -> None:
         self.inputs, self.pool, self.outputs = inputs, pool, outputs
         self.limits = pool.limits
         self.tokens = PageTokens()
         self.staging = outputs.storage.scratch / "pipeline-staging"
         self.staging.mkdir(mode=0o700, exist_ok=True)
+        self.execution_backend = execution_backend
+        # Trusted-local is the only path for external providers; the clean
+        # worker alone serves built-in-only runs when this stays None.
+        self.trusted_execution = (
+            TrustedLocalExecution(self.staging / "trusted-exec", self.limits)
+            if execution_backend == "trusted-local"
+            else None
+        )
         self.cache_root = self.staging / "catalog-cache"
         # Transport/resolver seams for the explicit-fetch remote policy.
         # Tests substitute a fake transport; production uses the stdlib
@@ -743,103 +753,114 @@ class PipelineService:
             )
 
     def _read_outputs(self, root: Path, refs: list[PipelineOutputRef]) -> list[bytes]:
-        outputs: list[bytes] = []
-        for ref in refs:
-            maximum = self.pool.limits.output_bytes
-            if maximum is not None and ref.size > maximum:
-                raise ToolError(
-                    "quota_exceeded",
-                    "Pipeline output exceeds the output byte budget",
-                    details={"name": ref.name, "configured": maximum, "observed": ref.size},
-                )
-            try:
-                descriptor = os.open(root / ref.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except OSError as exc:
-                raise ToolError(
-                    "source_changed",
-                    "Pipeline output changed after execution",
-                    retryable=True,
-                    details={"name": ref.name},
-                ) from exc
-            try:
-                with os.fdopen(descriptor, "rb") as stream:
-                    chunks: list[bytes] = []
-                    remaining = ref.size + 1
-                    while remaining > 0:
-                        chunk = stream.read(min(1 << 20, remaining))
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        remaining -= len(chunk)
-                    data = b"".join(chunks)
-            except OSError as exc:
-                raise ToolError(
-                    "source_changed",
-                    "Pipeline output changed after execution",
-                    retryable=True,
-                    details={"name": ref.name},
-                ) from exc
-            if len(data) != ref.size or hashlib.sha256(data).hexdigest() != ref.digest:
-                raise ToolError(
-                    "source_changed",
-                    "Pipeline output changed after execution",
-                    retryable=True,
-                    details={"name": ref.name},
-                )
-            outputs.append(data)
-        return outputs
+        """Capture each scoped output through its private single-link inode."""
+        try:
+            directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise ToolError(
+                "source_changed",
+                "Pipeline output changed after execution",
+                retryable=True,
+                details={"name": refs[0].name if refs else None},
+            ) from exc
+        try:
+            return [
+                capture_pipeline_output(directory_fd, ref, limit=self.pool.limits.output_bytes)
+                for ref in refs
+            ]
+        finally:
+            os.close(directory_fd)
+
+    async def _run_envelope(
+        self,
+        result_data: dict[str, JsonValue],
+        refs: list[PipelineOutputRef],
+        payloads: list[bytes],
+        provenance: dict[str, JsonValue],
+    ) -> ToolEnvelope:
+        artifacts: list[ArtifactRef] = []
+        outputs_data: list[dict[str, JsonValue]] = []
+        for ref, payload in zip(refs, payloads, strict=True):
+            stored = await self.outputs.put_bytes(
+                payload,
+                name=ref.name,
+                media_type=ref.media_type,
+                kind="pipeline-output",
+            )
+            artifacts.append(_artifact(stored))
+            outputs_data.append(
+                {
+                    "name": ref.name,
+                    "media_type": ref.media_type,
+                    "size": ref.size,
+                    "digest": ref.digest,
+                    "id": stored.id,
+                }
+            )
+        return ToolEnvelope(
+            data={
+                "result": cast(JsonValue, result_data),
+                "outputs": cast(JsonValue, outputs_data),
+            },
+            provenance=provenance,
+            artifacts=artifacts,
+        )
 
     async def run(self, request: PipelineRunRequest) -> ToolEnvelope:
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
-            with tempfile.TemporaryDirectory(prefix="pipeline-run-", dir=self.staging) as directory:
-                root = Path(directory)
-                result = await self._worker(
+            try:
+                with tempfile.TemporaryDirectory(
+                    prefix="pipeline-run-", dir=self.staging
+                ) as directory:
+                    root = Path(directory)
+                    result = await self._worker(
+                        capture,
+                        config,
+                        "run",
+                        provenance,
+                        route_id=request.route_id,
+                        transform_ids=request.transform_ids,
+                        outputs=request.outputs,
+                        output_directory=str(root),
+                    )
+                    result_data = result.get("result")
+                    outputs_raw = result.get("outputs")
+                    if not isinstance(result_data, dict) or not isinstance(outputs_raw, list):
+                        raise ToolError("ipc_protocol", "Worker returned malformed pipeline data")
+                    try:
+                        refs = [PipelineOutputRef.model_validate(item) for item in outputs_raw]
+                    except ValidationError as exc:
+                        raise ToolError(
+                            "ipc_protocol", "Worker returned malformed pipeline output metadata"
+                        ) from exc
+                    payloads = await anyio.to_thread.run_sync(self._read_outputs, root, refs)
+                    return await self._run_envelope(result_data, refs, payloads, provenance)
+            except ToolError as exc:
+                # A route blocked only because it needs an external provider
+                # reruns through trusted-local execution; every other fault
+                # (and a disabled backend) keeps the clean worker's verdict,
+                # including its route ID and remediation.
+                if (
+                    exc.fault.code != "route-blocked"
+                    or self.execution_backend != "trusted-local"
+                    or self.trusted_execution is None
+                ):
+                    raise
+                seconds = self.limits.transform_seconds
+                deadline = None if seconds is None else time.monotonic() + seconds
+                captured = await self.trusted_execution.run_pipeline(
                     capture,
                     config,
-                    "run",
-                    provenance,
                     route_id=request.route_id,
                     transform_ids=request.transform_ids,
                     outputs=request.outputs,
-                    output_directory=str(root),
+                    deadline=deadline,
                 )
-                result_data = result.get("result")
-                outputs_raw = result.get("outputs")
-                if not isinstance(result_data, dict) or not isinstance(outputs_raw, list):
-                    raise ToolError("ipc_protocol", "Worker returned malformed pipeline data")
-                try:
-                    refs = [PipelineOutputRef.model_validate(item) for item in outputs_raw]
-                except ValidationError as exc:
-                    raise ToolError(
-                        "ipc_protocol", "Worker returned malformed pipeline output metadata"
-                    ) from exc
-                payloads = await anyio.to_thread.run_sync(self._read_outputs, root, refs)
-                artifacts: list[ArtifactRef] = []
-                outputs_data: list[dict[str, JsonValue]] = []
-                for ref, payload in zip(refs, payloads, strict=True):
-                    stored = await self.outputs.put_bytes(
-                        payload,
-                        name=ref.name,
-                        media_type=ref.media_type,
-                        kind="pipeline-output",
-                    )
-                    artifacts.append(_artifact(stored))
-                    outputs_data.append(
-                        {
-                            "name": ref.name,
-                            "media_type": ref.media_type,
-                            "size": ref.size,
-                            "digest": ref.digest,
-                            "id": stored.id,
-                        }
-                    )
-                return ToolEnvelope(
-                    data={
-                        "result": cast(JsonValue, result_data),
-                        "outputs": cast(JsonValue, outputs_data),
-                    },
-                    provenance=provenance,
-                    artifacts=artifacts,
+                return await self._run_envelope(
+                    captured.result,
+                    [item.ref for item in captured.outputs],
+                    [item.content for item in captured.outputs],
+                    provenance,
                 )

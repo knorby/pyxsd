@@ -6,9 +6,11 @@ coordinator's immutable capture. It never receives a serialized
 are reconstructed with ``AssociationCompiler`` (directly for ``compile`` and
 through the facade for route planning), routes are rebuilt from canonical
 inputs and verified by route ID, or the exact named transform chain runs.
-Only the built-in XSLT provider is executable in this worker; every other
-provider probes unavailable, so routes needing it stay blocked with their
-remediation. Run outputs are written only inside the coordinator-created
+Only the built-in XSLT provider is executable in this clean worker; every
+other provider probes unavailable, so routes needing it stay blocked with
+their remediation. The trusted-local entry point (``trusted=True``) also
+registers the first-party PDF renderer and installed entry-point
+providers. Run outputs are written only inside the coordinator-created
 scoped directory and returned as bounded name/media/size/digest metadata.
 """
 
@@ -255,7 +257,7 @@ def _load_document(
     return PipelineDocument((tree,), fmt, provenance=DocumentProvenance(source))
 
 
-def _build_scene(operation: PipelineOperation, limits: Limits) -> _Scene:
+def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool = False) -> _Scene:
     from pyxsd.catalog.cache import ResourceCache
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.records import ProviderRecord
@@ -317,10 +319,19 @@ def _build_scene(operation: PipelineOperation, limits: Limits) -> _Scene:
     catalog_policy = CatalogResourcePolicy(
         catalog, policy, store=store, fetch_mode=FetchMode.OFFLINE
     )
-    registry = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
+    registry = ProviderRegistry(catalog=catalog, entry_points=None if trusted else lambda: [])
     for record in catalog.records.values():
         if isinstance(record, ProviderRecord) and "transform.xslt" in record.capabilities:
             registry.register(record, XsltProvider)
+    if trusted:
+        # Trusted-local execution may load installed entry-point providers
+        # and the first-party PDF renderer; the clean worker above never
+        # registers either.
+        from pyxsd.pipeline.weasyprint import WeasyPrintProvider
+
+        for record in catalog.records.values():
+            if isinstance(record, ProviderRecord) and "render.html.pdf" in record.capabilities:
+                registry.register(record, WeasyPrintProvider)
     pipeline = Pipeline(catalog=catalog, providers=registry, resource_policy=catalog_policy)
     document = _load_document(policy, config, catalog)
     return _Scene(
@@ -694,7 +705,9 @@ def _compile(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue
     }
 
 
-def execute_pipeline(operation: PipelineOperation, limits: Limits) -> dict[str, JsonValue]:
+def execute_pipeline(
+    operation: PipelineOperation, limits: Limits, *, trusted: bool = False
+) -> dict[str, JsonValue]:
     """Execute one validated pipeline operation in this clean worker.
 
     The operation is re-validated from its serialized form so a forged
@@ -707,7 +720,7 @@ def execute_pipeline(operation: PipelineOperation, limits: Limits) -> dict[str, 
 
     operation = PipelineOperation.model_validate(operation.model_dump())
     try:
-        scene = _build_scene(operation, limits)
+        scene = _build_scene(operation, limits, trusted=trusted)
         if operation.action == "inspect":
             config = operation.config
             declared = (

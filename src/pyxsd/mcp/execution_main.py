@@ -15,9 +15,9 @@ from .captures import InputResourcePolicy
 from .config import relaxng_limits_for_mcp
 from .contracts import CompileOptions, SchemaRef, ToolFault
 from .errors import ToolError
-from .execution import ExecutionRequest
+from .execution import ExecutionRequest, PipelineExecutionRequest
 from .transforms import PythonTransformSpec, normalize_transform
-from .worker_protocol import WorkerReply, decode_frame, encode_frame
+from .worker_protocol import WorkerReply, _decode_object, decode_frame, encode_frame
 from .workers import capture_from_wire
 
 
@@ -180,6 +180,59 @@ def execute(request: ExecutionRequest) -> dict[str, Any]:
     return {"checkpoints": checkpoints}
 
 
+def decode_execution_request(
+    frame: bytes, *, max_bytes: int | None
+) -> ExecutionRequest | PipelineExecutionRequest:
+    """Select the request model by the frame's ``kind`` discriminator.
+
+    A missing (or empty) kind defaults to ``trusted-transform`` so legacy
+    frames written before the discriminator existed still decode as
+    ``ExecutionRequest``; a discriminated union cannot infer a missing
+    discriminator, so the kind is read before model validation.
+    """
+    data = _decode_object(frame, max_bytes=max_bytes, expected={"request_id": "execution"})
+    kind_value = data.get("kind")
+    kind = kind_value if isinstance(kind_value, str) and kind_value else "trusted-transform"
+    if kind == "processing-pipeline":
+        return decode_frame(
+            frame,
+            PipelineExecutionRequest,
+            max_bytes=max_bytes,
+            expected={"request_id": "execution"},
+        )
+    if kind == "trusted-transform":
+        return decode_frame(
+            frame,
+            ExecutionRequest,
+            max_bytes=max_bytes,
+            expected={"request_id": "execution"},
+        )
+    raise ToolError("ipc_protocol", "Unknown execution request kind")
+
+
+def execute_pipeline_request(request: PipelineExecutionRequest) -> dict[str, Any]:
+    """Rebuild and run one selected pipeline route or exact transform chain.
+
+    Dispatches straight to the pipeline worker's run operation: trusted
+    recipe normalization and Python transform execution never see this
+    request. The worker returns only result data and output metadata.
+    """
+    from .pipeline_worker import execute_pipeline
+    from .worker_protocol import PipelineOperation
+
+    operation = PipelineOperation(
+        request_id=request.request_id,
+        capture=request.capture,
+        config=request.config,
+        action="run",
+        route_id=request.route_id,
+        transform_ids=request.transform_ids,
+        outputs=request.outputs,
+        output_directory=request.output_directory,
+    )
+    return execute_pipeline(operation, request.limits, trusted=True)
+
+
 def _byte_budget(value: str) -> int | None:
     if value == "unlimited":
         return None
@@ -192,20 +245,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--request-bytes", type=_byte_budget, default=None)
     arguments = parser.parse_args(argv)
-    request = None
+    request: ExecutionRequest | PipelineExecutionRequest | None = None
     try:
         frame = (
             sys.stdin.buffer.readline()
             if arguments.request_bytes is None
             else sys.stdin.buffer.readline(arguments.request_bytes + 1)
         )
-        request = decode_frame(
-            frame,
-            ExecutionRequest,
-            max_bytes=arguments.request_bytes,
-            expected={"request_id": "execution"},
+        request = decode_execution_request(frame, max_bytes=arguments.request_bytes)
+        result = (
+            execute_pipeline_request(request)
+            if isinstance(request, PipelineExecutionRequest)
+            else execute(request)
         )
-        result = execute(request)
         reply = WorkerReply(request_id="execution", role="execution", status="ok", result=result)
     except ToolError as exc:
         reply = WorkerReply(

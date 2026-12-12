@@ -399,9 +399,11 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
 
             Pass exactly one of route_id (from pyxsd_pipeline_routes under
             identical settings) or a nonempty ordered transform_ids chain.
-            The built-in XSLT chain executes in the clean worker; routes
-            needing external providers stay blocked with remediation.
-            Outputs are retained artifacts, never host paths.
+            Built-in chains execute in the clean worker. Routes needing
+            external providers run only through trusted-local execution:
+            with that backend disabled they stay blocked with the same
+            route ID and remediation, never substituted. Outputs are
+            retained artifacts, never host paths.
             """
 
             async def operation() -> ToolEnvelope:

@@ -61,7 +61,12 @@ class Services:
                 self.outputs,
                 backend=settings.execution_backend,
             )
-            self.pipeline = PipelineService(self.inputs, self.pool, outputs=self.outputs)
+            self.pipeline = PipelineService(
+                self.inputs,
+                self.pool,
+                outputs=self.outputs,
+                execution_backend=settings.execution_backend,
+            )
         except BaseException:
             self.storage.close()
             raise
