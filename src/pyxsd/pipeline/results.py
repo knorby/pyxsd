@@ -11,7 +11,8 @@ from typing import TypeAlias, cast
 import pyxsd.pipeline as _pipeline
 from pyxsd.pipeline.adapters import BindingView, ValidationReport
 from pyxsd.pipeline.documents import OccurrenceSet, PipelineDocument, ValidatedXdmView
-from pyxsd.pipeline.values import Validity, _nonempty_string
+from pyxsd.pipeline.values import FormatRef, Validity, _nonempty_string
+from pyxsd.providers import base as _provider_base
 
 __all__ = [
     "ActionResult",
@@ -97,6 +98,22 @@ def _document(value: object, field: str) -> PipelineDocument:
     return value
 
 
+def _formats(value: object) -> tuple[FormatRef, ...]:
+    entries = _items(value, "intermediate_formats")
+    for entry in entries:
+        if type(entry) is not FormatRef:
+            raise TypeError("intermediate_formats must contain FormatRef values")
+    return cast("tuple[FormatRef, ...]", entries)
+
+
+def _probes(value: object) -> tuple[_provider_base.ProviderProbe, ...]:
+    entries = _items(value, "provider_probes")
+    for entry in entries:
+        if type(entry) is not _provider_base.ProviderProbe:
+            raise TypeError("provider_probes must contain ProviderProbe values")
+    return cast("tuple[_provider_base.ProviderProbe, ...]", entries)
+
+
 def _resource_hashes(value: object) -> tuple[tuple[str, str], ...]:
     pairs: list[tuple[str, str]] = []
     for entry in _items(value, "resource_hashes"):
@@ -140,18 +157,29 @@ class RunProvenance:
     ``(uri, sha256)`` pairs in resource-bag order, and ``adapter_ids`` lists
     each executed adapter once, in first-call order. ``diagnostics``
     is empty for D2 execution and is reserved for gate and sink reporting.
+    A selected-route run additionally records its route ID, the ordered
+    intermediate formats from source through target, and the provider probes
+    observed while planning and executing. Observed provider versions are
+    diagnostics only; they never enter a catalog lock.
     """
 
     plan_identity: str
     resource_hashes: tuple[tuple[str, str], ...]
     adapter_ids: tuple[str, ...]
     diagnostics: tuple[str, ...]
+    route_id: str | None = None
+    intermediate_formats: tuple[FormatRef, ...] = ()
+    provider_probes: tuple[_provider_base.ProviderProbe, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "plan_identity", _name(self.plan_identity, "plan_identity"))
         object.__setattr__(self, "resource_hashes", _resource_hashes(self.resource_hashes))
         object.__setattr__(self, "adapter_ids", _strings(self.adapter_ids, "adapter_ids"))
         object.__setattr__(self, "diagnostics", _strings(self.diagnostics, "diagnostics"))
+        if self.route_id is not None:
+            object.__setattr__(self, "route_id", _name(self.route_id, "route_id"))
+        object.__setattr__(self, "intermediate_formats", _formats(self.intermediate_formats))
+        object.__setattr__(self, "provider_probes", _probes(self.provider_probes))
 
 
 @dataclass(frozen=True, slots=True, init=False)

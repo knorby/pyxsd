@@ -3,11 +3,13 @@
 from typing import TYPE_CHECKING, Any
 
 __all__ = [
+    "ActionAdapterRegistry",
     "ActionResult",
     "ActionStatus",
     "AdapterContext",
     "AdapterExecutionError",
     "AdapterInput",
+    "AssociationPlanCompiler",
     "BinaryFileSink",
     "BindNode",
     "BindingAdapter",
@@ -17,10 +19,16 @@ __all__ = [
     "CapabilityUnavailable",
     "Destination",
     "DestinationError",
+    "DetectionEvidence",
     "DocumentProvenance",
+    "ExecutableProviderAdapter",
     "FallbackAttempt",
     "FileDestination",
+    "FormatCandidate",
+    "FormatInspection",
     "FormatRef",
+    "FormatRegistry",
+    "FormatSelection",
     "GateNode",
     "GroupMode",
     "GroupNode",
@@ -28,6 +36,7 @@ __all__ = [
     "ImportNode",
     "ImportOutcome",
     "ImportedOccurrence",
+    "Inspection",
     "JsonSchemaValidator",
     "JsonTextImporter",
     "Occurrence",
@@ -40,7 +49,9 @@ __all__ = [
     "PipelineResult",
     "PlanBuilder",
     "PlanDefinitionError",
+    "PolicyResourceFetcher",
     "ProcessingPlan",
+    "ProfileCompiler",
     "RelaxNgBinding",
     "RelaxNgValidator",
     "Remediation",
@@ -49,6 +60,12 @@ __all__ = [
     "ResourceFormatError",
     "ResourceLimitError",
     "ResourceUriError",
+    "RouteCandidate",
+    "RoutePlanner",
+    "RoutePlanningError",
+    "RoutePreferences",
+    "RouteSet",
+    "RouteStep",
     "RunProvenance",
     "SchematronValidator",
     "SectionProvenance",
@@ -69,13 +86,21 @@ __all__ = [
     "ValidationReport",
     "ValidatorAdapter",
     "Validity",
+    "WeasyPrintProvider",
+    "WeasyPrintTransform",
     "XPathSelector",
     "XmlFileSink",
     "XsdBinding",
     "XsdValidator",
+    "XsltProvider",
 ]
 
 if TYPE_CHECKING:
+    from pyxsd.pipeline.actions import (
+        ActionAdapterRegistry,
+        AssociationPlanCompiler,
+        ProfileCompiler,
+    )
     from pyxsd.pipeline.adapters import (
         AdapterContext,
         AdapterInput,
@@ -113,6 +138,14 @@ if TYPE_CHECKING:
         SelectionError,
     )
     from pyxsd.pipeline.facade import Pipeline
+    from pyxsd.pipeline.formats import (
+        DetectionEvidence,
+        FormatCandidate,
+        FormatInspection,
+        FormatRegistry,
+        FormatSelection,
+        Inspection,
+    )
     from pyxsd.pipeline.native import (
         JsonSchemaValidator,
         JsonTextImporter,
@@ -136,6 +169,7 @@ if TYPE_CHECKING:
         TransformNode,
         ValidateNode,
     )
+    from pyxsd.pipeline.providers import ExecutableProviderAdapter, PolicyResourceFetcher
     from pyxsd.pipeline.resources import PipelineResource, ResourceBag, ResourceBagLimits
     from pyxsd.pipeline.results import (
         ActionResult,
@@ -144,6 +178,14 @@ if TYPE_CHECKING:
         OutputArtifact,
         PipelineResult,
         RunProvenance,
+    )
+    from pyxsd.pipeline.routes import (
+        RouteCandidate,
+        RoutePlanner,
+        RoutePlanningError,
+        RoutePreferences,
+        RouteSet,
+        RouteStep,
     )
     from pyxsd.pipeline.selectors import XPathSelector
     from pyxsd.pipeline.sinks import (
@@ -160,9 +202,49 @@ if TYPE_CHECKING:
         SourceRef,
         Validity,
     )
+    from pyxsd.pipeline.weasyprint import WeasyPrintProvider, WeasyPrintTransform
+    from pyxsd.pipeline.xslt import XsltProvider
 
 
 def __getattr__(name: str) -> Any:
+    if name in (
+        "DetectionEvidence",
+        "FormatCandidate",
+        "FormatInspection",
+        "FormatRegistry",
+        "FormatSelection",
+        "Inspection",
+    ):
+        from pyxsd.pipeline import formats
+
+        return getattr(formats, name)
+    if name in ("ActionAdapterRegistry", "AssociationPlanCompiler", "ProfileCompiler"):
+        from pyxsd.pipeline import actions
+
+        return getattr(actions, name)
+    if name in ("ExecutableProviderAdapter", "PolicyResourceFetcher"):
+        from pyxsd.pipeline import providers
+
+        return getattr(providers, name)
+    if name in (
+        "RouteCandidate",
+        "RoutePlanner",
+        "RoutePlanningError",
+        "RoutePreferences",
+        "RouteSet",
+        "RouteStep",
+    ):
+        from pyxsd.pipeline import routes
+
+        return getattr(routes, name)
+    if name == "XsltProvider":
+        from pyxsd.pipeline import xslt
+
+        return xslt.XsltProvider
+    if name in ("WeasyPrintProvider", "WeasyPrintTransform"):
+        from pyxsd.pipeline import weasyprint
+
+        return getattr(weasyprint, name)
     if name in ("DocumentProvenance", "FormatRef", "SectionProvenance", "SourceRef", "Validity"):
         from pyxsd.pipeline import values
 

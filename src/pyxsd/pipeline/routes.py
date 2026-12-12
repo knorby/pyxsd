@@ -1100,6 +1100,49 @@ class RoutePlanner:
             capabilities=(_XSLT_CAPABILITY,),
         )
 
+    def route_identity(
+        self,
+        document: PipelineDocument,
+        *,
+        profile=None,
+        association_program: AssociationProgram | None = None,
+        steps: Sequence[RouteStep] = (),
+        gate_actions: Sequence[str] = (),
+        target,
+    ) -> str:
+        """Recompute a route ID from its claimed identity inputs.
+
+        The document supplies the source identity, digest, base URI, and
+        association processing instructions. ``profile`` is a resolved
+        profile or profile record, ``steps`` the ordered route steps, and
+        ``target`` the selected format. Provider availability and observed
+        versions never enter the identity, so a recomputation over the same
+        inputs yields the planning-time ID.
+
+        :raises RoutePlanningError: A transform record is invalid.
+        :raises TypeError: ``profile`` or ``target`` has an unsupported type.
+        """
+        resolved = self._resolve_profile(profile)
+        transforms: list[tuple[CatalogId, CatalogId, StylesheetCandidate | None]] = []
+        for step in steps:
+            synthetic = None
+            if association_program is not None:
+                try:
+                    self.catalog.get(step.transform_id)
+                except (CatalogError, KeyError):
+                    synthetic = next(
+                        (
+                            candidate
+                            for candidate in association_program.stylesheets
+                            if candidate.id == step.transform_id.name
+                        ),
+                        None,
+                    )
+            transforms.append((step.transform_id, step.provider_id, synthetic))
+        return self._identity(
+            document, resolved, association_program, transforms, list(gate_actions), target
+        )
+
     def _route_id(
         self,
         context: _Context,
@@ -1107,7 +1150,20 @@ class RoutePlanner:
         gate_actions: list[str],
         target: FormatRef,
     ) -> str:
-        document = context.document
+        transforms = [(edge.transform_id, edge.provider_id, edge.synthetic) for edge in path]
+        return self._identity(
+            context.document, context.profile, context.program, transforms, gate_actions, target
+        )
+
+    def _identity(
+        self,
+        document: PipelineDocument,
+        profile: ResolvedProfile | None,
+        program: AssociationProgram | None,
+        transforms: list[tuple[CatalogId, CatalogId, StylesheetCandidate | None]],
+        gate_actions: Sequence[str],
+        target,
+    ) -> str:
         source = document.provenance.source
         payload = {
             "source_id": source.source_id,
@@ -1115,9 +1171,7 @@ class RoutePlanner:
             "base_uri": source.base_uri,
             "pis": self._pis(document),
             "profile": (
-                [str(context.profile.base_id), context.profile.overlay_sha256]
-                if context.profile is not None
-                else None
+                [str(profile.base_id), profile.overlay_sha256] if profile is not None else None
             ),
             "validations": [
                 [
@@ -1127,7 +1181,7 @@ class RoutePlanner:
                     _evidence(item, "content_sha256"),
                     _evidence(item, "record_id"),
                 ]
-                for item in (context.program.validations if context.program is not None else ())
+                for item in (program.validations if program is not None else ())
             ],
             "stylesheets": [
                 [
@@ -1139,22 +1193,20 @@ class RoutePlanner:
                     _evidence(item, "record_id"),
                     item.enabled,
                 ]
-                for item in (context.program.stylesheets if context.program is not None else ())
+                for item in (program.stylesheets if program is not None else ())
             ],
             "transforms": [
                 [
-                    str(edge.transform_id),
-                    str(edge.provider_id),
-                    edge.synthetic.id if edge.synthetic is not None else None,
-                    edge.synthetic.resolved_uri if edge.synthetic is not None else None,
-                    _evidence(edge.synthetic, "content_sha256")
-                    if edge.synthetic is not None
-                    else None,
+                    str(transform_id),
+                    str(provider_id),
+                    synthetic.id if synthetic is not None else None,
+                    synthetic.resolved_uri if synthetic is not None else None,
+                    _evidence(synthetic, "content_sha256") if synthetic is not None else None,
                 ]
-                for edge in path
+                for transform_id, provider_id, synthetic in transforms
             ],
-            "gates": gate_actions,
-            "target": _format_key(target),
+            "gates": list(gate_actions),
+            "target": _format_key(_as_format(target)),
         }
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
