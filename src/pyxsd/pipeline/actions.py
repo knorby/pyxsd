@@ -10,15 +10,13 @@ from types import MappingProxyType
 from typing import IO, TYPE_CHECKING, ClassVar, Literal, Protocol, TypeVar, cast
 
 from pyxsd.associations.compiler import _document_and_base
-from pyxsd.associations.errors import AssociationResolutionError
 from pyxsd.associations.model import (
     AssociationProgram,
     AssociationValidation,
     StylesheetCandidate,
-    XsdAssociation,
 )
-from pyxsd.associations.resolution import ResolvedAssociations, _document_base
-from pyxsd.catalog.errors import CatalogError, ResourceVerificationError
+from pyxsd.associations.resolution import _document_base
+from pyxsd.catalog.errors import CatalogError
 from pyxsd.catalog.ids import CatalogId, CatalogRef
 from pyxsd.catalog.overlays import ResolvedProfile
 from pyxsd.catalog.policy import CatalogResourcePolicy
@@ -31,6 +29,7 @@ from pyxsd.catalog.records import (
     SchemaRecord,
     TransformRecord,
 )
+from pyxsd.pipeline._association_resources import _read_association_resource
 from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
@@ -39,7 +38,7 @@ from pyxsd.pipeline.adapters import (
     ValidationReport,
 )
 from pyxsd.pipeline.documents import OccurrenceSet, PipelineDocument
-from pyxsd.pipeline.errors import AdapterExecutionError, PlanDefinitionError, Remediation
+from pyxsd.pipeline.errors import AdapterExecutionError, PlanDefinitionError
 from pyxsd.pipeline.plans import (
     BindNode,
     GroupNode,
@@ -57,7 +56,6 @@ from pyxsd.pipeline.values import Validity
 from pyxsd.resource_policy import (
     ResourceData,
     ResourcePolicy,
-    ResourcePolicyError,
     policy_compilation,
 )
 
@@ -444,7 +442,7 @@ class _Graph(PlanBuilder):
                     transform=transform_id,
                 )
 
-    def finish(self) -> ProcessingPlan:
+    def finish(self, *, has_appended_validations: bool) -> ProcessingPlan:
         _check_ownership(self._nodes, "")
         dependencies = {
             dep
@@ -462,21 +460,30 @@ class _Graph(PlanBuilder):
             # A sink-only graph can terminate at a sink. Otherwise use an
             # authored ID so D2 diagnoses the dependency cycle.
             return self.build(next(iter(self._nodes)))
-        return self.build(self.aggregate(roots))
+        return self.build(self.aggregate(roots, has_appended_validations=has_appended_validations))
 
-    def aggregate(self, roots: list[str]) -> str:
+    def aggregate(self, roots: list[str], *, has_appended_validations: bool = False) -> str:
         if not roots:
             terminal = _unique_id(self.used, "profile.empty")
             self.select(terminal, source="input", selector=_EmptySelection())
             return terminal
         if len(roots) == 1:
             return roots[0]
+        # Completion is neutral in a transform-only plan. In a mixed plan, the
+        # synthetic members must be the identity for the enclosing all group.
+        completion_only = not has_appended_validations and all(
+            isinstance(self._nodes[root], TransformNode) for root in roots
+        )
         members = []
         for root in roots:
             node = self._nodes[root]
             if isinstance(node, TransformNode):
                 member = _unique_id(self.used, f"{root}.completion")
-                self.validate(member, using=_AfterTransform(), source=root)
+                source = root
+                if completion_only:
+                    source = _unique_id(self.used, f"{root}.completion.select")
+                    self.select(source, source=root, selector=_EmptySelection())
+                self.validate(member, using=_AfterTransform(), source=source)
             elif isinstance(node, (ValidateNode, GroupNode)):
                 member = root
             else:
@@ -530,7 +537,7 @@ class _ProfileActions:
             raise PlanDefinitionError(f"{action_id!r}: {ref!s} is not a {kind.__name__}")
         return record
 
-    def compile(self) -> ProcessingPlan:
+    def compile(self, *, has_appended_validations: bool = False) -> ProcessingPlan:
         source_format = self.record(self.profile.profile.source_format, FormatRecord, "input")
         format = self.document.format
         if (format.catalog_id is not None and format.catalog_id != str(source_format.id)) or (
@@ -585,7 +592,7 @@ class _ProfileActions:
         }
         for transform_id, source in self.auto_gates:
             self.builder.automatic_gates(transform_id, source, optional)
-        draft = self.builder.finish()
+        draft = self.builder.finish(has_appended_validations=has_appended_validations)
         nodes = dict(draft.nodes)
         for action_id, factory in self.materialize.items():
             node = cast(
@@ -850,18 +857,6 @@ class ProfileCompiler:
         ).compile()
 
 
-def _url_record(policy: CatalogResourcePolicy, uri: str) -> ResourceRecord | None:
-    return min(
-        (
-            record
-            for record in policy.catalog.records.values()
-            if isinstance(record, ResourceRecord) and record.url == uri
-        ),
-        key=lambda record: str(record.id),
-        default=None,
-    )
-
-
 class AssociationPlanCompiler:
     """Translate one D5 program without rediscovery, resolution, or hint settings.
 
@@ -882,7 +877,8 @@ class AssociationPlanCompiler:
         """Reauthorize enabled resources and append validations in program order.
 
         :raises PlanDefinitionError: An association ID collides with the profile.
-        :raises AssociationResolutionError: A resource is denied or its identity changed.
+        :raises pyxsd.associations.errors.AssociationResolutionError:
+            A resource is denied, unavailable, or its identity changed.
         """
         profile = program.profile
         profile_ids = set(_flatten(profile.actions)) if profile is not None else set()
@@ -905,12 +901,12 @@ class AssociationPlanCompiler:
                 raise PlanDefinitionError(
                     "an authoritative profile requires a CatalogResourcePolicy"
                 )
-            plan = ProfileCompiler(
-                resource_policy=self.resource_policy, actions=self.actions
-            ).compile(
-                profile,
+            plan = _ProfileActions(
+                profile=profile,
+                resource_policy=self.resource_policy,
+                actions=self.actions,
                 document=document,
-            )
+            ).compile(has_appended_validations=bool(program.validations))
             if not program.validations:
                 self._verify_stylesheets(program, document)
                 return plan
@@ -958,68 +954,10 @@ class AssociationPlanCompiler:
         item: AssociationValidation | StylesheetCandidate,
         document: PipelineDocument,
     ) -> tuple[ResourceData, CatalogId | None]:
-        policy = self.resource_policy
-        evidence = item.provenance
-        uri = item.resolved_uri.partition("#")[0]
-        occurrence = (
-            item.association
-            if isinstance(item, StylesheetCandidate)
-            else next(iter(item.provenance.occurrences), None)
-        )
-        expected_record = evidence.record_id if evidence is not None else None
-        expected_digest = evidence.content_sha256 if evidence is not None else None
-        partial = ResolvedAssociations(
-            program.report, catalogs=program.catalogs, provenance=program.provenance
-        )
-
-        def error(code: str, detail: str) -> AssociationResolutionError:
-            return AssociationResolutionError(
-                code,
-                f"{item.id}: {uri!r} {detail}",
-                report=program.report,
-                partial=partial,
-                association=occurrence,
-                remediation=Remediation(
-                    "Restore authorized access to the original resource or compile a new association program.",
-                ),
-            )
-
-        if evidence is None or evidence.final_uri != uri or expected_digest is None:
-            raise error("resource-changed", "has inconsistent resolution evidence")
-        record = None
-        if isinstance(policy, CatalogResourcePolicy):
-            if expected_record is not None:
-                try:
-                    candidate = policy.catalog.get(expected_record)
-                except (CatalogError, KeyError) as exc:
-                    raise error(
-                        "resource-changed", "no longer identifies the recorded resource"
-                    ) from exc
-                if isinstance(candidate, ResourceRecord):
-                    record = candidate
-            else:
-                record = _url_record(policy, uri)
-        if (str(record.id) if record is not None else None) != expected_record:
-            raise error("resource-changed", "has a different catalog record")
-        if isinstance(item, StylesheetCandidate) and item.content_sha256 != expected_digest:
-            raise error("resource-changed", "has inconsistent stylesheet digest evidence")
         _, document_base = _document_and_base(document)
-        base = _document_base(program.report, document_base)
-        if isinstance(occurrence, XsdAssociation) and occurrence.base_uri is not None:
-            base = occurrence.base_uri
-        try:
-            with policy_compilation(policy, root_read=False):
-                data = policy.read(
-                    uri if record is None else str(record.id),
-                    base=base,
-                    purpose="schema-hint",
-                )
-        except ResourceVerificationError as exc:
-            raise error("resource-changed", "failed resource verification") from exc
-        except CatalogError as exc:
-            raise error("association-resource-unavailable", "could not be read") from exc
-        except (ResourcePolicyError, OSError, KeyError, TypeError, ValueError) as exc:
-            raise error("association-resource-denied", "could not be authorized or read") from exc
-        if data.source_id != uri or sha256(data.content).hexdigest() != expected_digest:
-            raise error("resource-changed", "does not match the compiled association")
-        return data, None if record is None else record.id
+        return _read_association_resource(
+            item,
+            self.resource_policy,
+            base=_document_base(program.report, document_base),
+            program=program,
+        )

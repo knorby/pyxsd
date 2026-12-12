@@ -273,6 +273,26 @@ def test_final_uri_denial_preserves_operational_evidence(association_scenario):
     assert error.value.remediation is not None
 
 
+def test_missing_validation_provenance_is_a_structured_error(association_scenario):
+    invoice, _, policy, tracking = association_scenario
+    document = invoice(b'<?xml-model href="hint.xsd"?>')
+    program = AssociationCompiler(resource_policy=policy).compile(document, settings=SETTINGS)
+    (validation,) = program.validations
+    incomplete = replace(program, validations=(replace(validation, provenance=None),))
+    tracking.reads.clear()
+
+    with pytest.raises(AssociationResolutionError) as caught:
+        AssociationPlanCompiler(resource_policy=policy).compile(incomplete, document=document)
+
+    error = caught.value
+    assert error.code == "resource-changed"
+    assert error.association is None and error.location is None
+    assert error.report is program.report
+    assert error.partial.provenance is program.provenance
+    assert error.remediation is not None
+    assert not tracking.reads
+
+
 @pytest.mark.parametrize("is_limit", [False, True])
 def test_original_d5_errors_propagate_unchanged(association_scenario, is_limit):
     invoice, _, policy, tracking = association_scenario

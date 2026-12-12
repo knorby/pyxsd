@@ -21,7 +21,12 @@ from pyxsd.catalog import (
     ResourceCache,
     TransformRecord,
 )
-from pyxsd.catalog.errors import ResourceVerificationError
+from pyxsd.catalog.errors import (
+    CatalogDefinitionError,
+    CatalogIdentityError,
+    ResourceUnavailable,
+    ResourceVerificationError,
+)
 from pyxsd.catalog.resources import VerifiedResourceStore
 from pyxsd.pipeline import (
     AdapterContext,
@@ -33,6 +38,7 @@ from pyxsd.pipeline import (
     SourceRef,
     TransformInput,
 )
+from pyxsd.pipeline.actions import AssociationPlanCompiler
 from pyxsd.pipeline.providers import (
     PolicyResourceFetcher,
     ProviderExecutionContext,
@@ -90,12 +96,14 @@ def invoice_at(tmp_path, href, *, uri=None):
     )
 
 
-def selected(invoice, policy):
-    return (
-        AssociationCompiler(resource_policy=policy)
-        .compile(invoice, settings=AssociationSettings(hints=HintMode.ADDITIVE))
-        .stylesheets[0]
+def association_program(invoice, policy):
+    return AssociationCompiler(resource_policy=policy).compile(
+        invoice, settings=AssociationSettings(hints=HintMode.ADDITIVE)
     )
+
+
+def selected(invoice, policy):
+    return association_program(invoice, policy).stylesheets[0]
 
 
 @pytest.fixture
@@ -207,7 +215,9 @@ def test_xslt_transform_consumes_xdm_and_returns_fresh_document(setup_xslt, monk
     assert result.tree.root_element.string_value == "Total: 2"
 
 
-@pytest.mark.parametrize("change", ["bytes", "uri", "pin", "evidence", "digest-disagrees"])
+@pytest.mark.parametrize(
+    "change", ["bytes", "uri", "pin", "evidence", "digest-disagrees", "no-provenance"]
+)
 def test_candidate_refuses_substituted_resources_before_compilation(setup_xslt, change):
     main, policy, registry, record = setup_xslt
     _, invoice, candidate = with_candidate(setup_xslt, XHTML_RESULT)
@@ -221,6 +231,8 @@ def test_candidate_refuses_substituted_resources_before_compilation(setup_xslt, 
         policy.virtual[str(main)] = ResourceVerificationError("pin changed")
     elif change == "evidence":
         candidate = replace(candidate, content_sha256=None)
+    elif change == "no-provenance":
+        candidate = replace(candidate, provenance=None)
     else:
         candidate = replace(candidate, content_sha256="0" * 64)
     transform = ProviderTransform(
@@ -234,6 +246,79 @@ def test_candidate_refuses_substituted_resources_before_compilation(setup_xslt, 
     assert caught.value.association is candidate.association
     assert caught.value.location == candidate.association.source_location
     assert "original" in caught.value.remediation.summary
+
+
+@pytest.mark.parametrize(
+    ("source_base", "xdm_base", "document_uri", "expected_base"),
+    [
+        (
+            "https://source.test/invoice.xml",
+            "https://xdm.test/base/",
+            None,
+            "https://source.test/invoice.xml",
+        ),
+        (None, "https://xdm.test/base/", "https://xdm.test/invoice.xml", "https://xdm.test/base/"),
+        (None, "", "https://xdm.test/invoice.xml", "https://xdm.test/invoice.xml"),
+        (None, None, None, "https://default.test/invoice.xml"),
+    ],
+)
+def test_provider_transform_passes_base_precedence_to_association_read(
+    setup_xslt, source_base, xdm_base, document_uri, expected_base
+):
+    _, policy, _, _ = setup_xslt
+    transform, invoice, candidate = with_candidate(setup_xslt, XHTML_RESULT)
+    context_base = "https://default.test/invoice.xml"
+    transform = replace(
+        transform, execution_context=replace(transform.execution_context, base_uri=context_base)
+    )
+    tree = XdmDocument.parse(
+        invoice.tree.source_index.content, base_uri=xdm_base, document_uri=document_uri
+    )
+    document = PipelineDocument(
+        (tree,), invoice.format, provenance=DocumentProvenance(SourceRef("invoice", source_base))
+    )
+    policy.reads.clear()
+    assert run(transform, document, policy).tree.root_element.string_value == "invoice"
+    assert policy.reads == [(candidate.resolved_uri, expected_base, "schema-hint")]
+
+
+@pytest.mark.parametrize(
+    ("cause", "code"),
+    [
+        (KeyError("absent"), "association-resource-denied"),
+        (CatalogDefinitionError("not a resource"), "association-resource-unavailable"),
+        (CatalogIdentityError("invalid ID"), "association-resource-unavailable"),
+        (ResourceUnavailable("missing from cache"), "association-resource-unavailable"),
+        (ResourcePolicyError("access revoked"), "association-resource-denied"),
+    ],
+)
+def test_plan_and_xslt_share_association_read_error_mapping(setup_xslt, cause, code):
+    main, policy, registry, record = setup_xslt
+    main.write_bytes(sheet(XHTML_RESULT))
+    invoice = invoice_at(main.parent, "main.xsl")
+    program = association_program(invoice, policy)
+    (candidate,) = program.stylesheets
+    policy.virtual[str(main)] = cause
+    transform = ProviderTransform(
+        registry,
+        record,
+        execution_context=ProviderExecutionContext(stylesheet=candidate, output_format=XHTML),
+    )
+
+    with pytest.raises(AssociationResolutionError) as plan_error:
+        AssociationPlanCompiler(resource_policy=policy).compile(program, document=invoice)
+    with pytest.raises(AssociationResolutionError) as xslt_error:
+        run(transform, invoice, policy)
+
+    for error in (plan_error.value, xslt_error.value):
+        assert error.code == code
+        assert error.association is candidate.association
+        assert error.location == candidate.association.source_location
+        assert error.__cause__ is cause
+        assert "original resource" in error.remediation.summary
+    assert plan_error.value.report is program.report
+    assert plan_error.value.partial.report is program.report
+    assert plan_error.value.partial.provenance is program.provenance
 
 
 @pytest.mark.parametrize("href", ["#embedded", "main.xsl"])
@@ -291,9 +376,9 @@ def test_candidate_reads_canonical_resource_instead_of_authored_href(setup_xslt)
     main.write_bytes(sheet(XHTML_RESULT))
     alias = str(main.with_name("alias.xsl"))
     policy.virtual[alias] = ResourceData(str(main), main.read_bytes())
-    invoice = invoice_at(main.parent, "alias.xsl")
+    invoice = invoice_at(main.parent, "alias.xsl#fragment")
     candidate = selected(invoice, policy)
-    assert candidate.enabled and candidate.resolved_uri == str(main)
+    assert candidate.enabled and candidate.resolved_uri == f"{main}#fragment"
     assert policy.reads[-1][0] == alias
     policy.virtual[alias] = ResourcePolicyError("the original locator is no longer valid")
     policy.reads.clear()
@@ -306,8 +391,9 @@ def test_candidate_reads_canonical_resource_instead_of_authored_href(setup_xslt)
     assert [source for source, _, _ in policy.reads] == [str(main)]
 
 
-def test_candidate_can_reopen_a_pinned_catalog_redirect_offline(setup_xslt):
-    main, _, registry, record = setup_xslt
+@pytest.fixture
+def pinned_stylesheet(setup_xslt):
+    main, _, _, _ = setup_xslt
     data = sheet(XHTML_RESULT)
     declared = "https://styles.test/redirect.xsl"
     canonical = "https://styles.test/canonical.xsl"
@@ -333,6 +419,12 @@ sha256 = "{sha256(data).hexdigest()}"
     )
     policy = CatalogResourcePolicy(catalog, underlying, store=store)
     invoice = invoice_at(main.parent, declared, uri="https://styles.test/invoice.xml")
+    return policy, invoice, resource, declared, canonical
+
+
+def test_candidate_can_reopen_a_pinned_catalog_redirect_offline(setup_xslt, pinned_stylesheet):
+    _, _, registry, record = setup_xslt
+    policy, invoice, resource, _, canonical = pinned_stylesheet
     candidate = selected(invoice, policy)
     assert candidate.resolved_uri == canonical
     assert candidate.provenance.record_id == str(resource.id)
@@ -342,11 +434,48 @@ sha256 = "{sha256(data).hexdigest()}"
         execution_context=ProviderExecutionContext(stylesheet=candidate, output_format=XHTML),
     )
     assert run(transform, invoice, policy).tree.root_element.string_value == "invoice"
-    store.cache._object_path(resource.sha256).write_bytes(b"<changed/>")
+    policy.store.cache._object_path(resource.sha256).write_bytes(b"<changed/>")
     with pytest.raises(AssociationResolutionError) as caught:
         run(transform, invoice, policy)
     assert caught.value.code == "resource-changed"
     assert isinstance(caught.value.__cause__, ResourceVerificationError)
+
+
+@pytest.mark.parametrize("discovered_with_pin", [True, False])
+def test_plan_and_xslt_reject_association_pin_changes_in_both_directions(
+    setup_xslt, pinned_stylesheet, discovered_with_pin
+):
+    _, plain_policy, registry, record = setup_xslt
+    catalog_policy, invoice, resource, declared, canonical = pinned_stylesheet
+    content = sheet(XHTML_RESULT)
+    # The original locator can be fetched without a pin and need not redirect
+    # in that mode. Either read would otherwise return the expected bytes.
+    plain_policy.virtual[declared] = ResourceData(declared, content)
+    plain_policy.virtual[canonical] = ResourceData(canonical, content)
+    if not discovered_with_pin:
+        catalog_policy.store.put(
+            resource, ResourceData(declared, content), provenance=resource.provenance, refresh=True
+        )
+    discovery_policy, execution_policy = (
+        (catalog_policy, plain_policy) if discovered_with_pin else (plain_policy, catalog_policy)
+    )
+    program = association_program(invoice, discovery_policy)
+    (candidate,) = program.stylesheets
+    assert (candidate.provenance.record_id is not None) == discovered_with_pin
+    transform = ProviderTransform(
+        registry,
+        record,
+        execution_context=ProviderExecutionContext(stylesheet=candidate, output_format=XHTML),
+    )
+
+    with pytest.raises(AssociationResolutionError) as plan_error:
+        AssociationPlanCompiler(resource_policy=execution_policy).compile(program, document=invoice)
+    with pytest.raises(AssociationResolutionError) as xslt_error:
+        run(transform, invoice, execution_policy)
+
+    for error in (plan_error.value, xslt_error.value):
+        assert error.code == "resource-changed"
+        assert error.association is candidate.association
 
 
 def test_xslt_execution_limits_reach_engine(setup_xslt):

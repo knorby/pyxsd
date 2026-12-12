@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
 from pyxsd.pipeline.errors import CapabilityUnavailable, Remediation
 from pyxsd.providers.base import ProviderAdapter
+from pyxsd.xdm.nodes import XdmNode
 
 if TYPE_CHECKING:
     from pyxsd.associations.model import StylesheetCandidate
@@ -147,6 +148,11 @@ class ProviderTransform:
         if defaults.collect_probe is not None:
             defaults.collect_probe(probe)
         source = input.document.provenance.source
+        base_uri = source.base_uri
+        items = input.document.xdm
+        if base_uri is None and len(items) == 1 and isinstance(items[0], XdmNode):
+            node = items[0]
+            base_uri = node.base_uri or node.owner_document_uri
         bag = input.document.resources
         execution = replace(
             defaults,
@@ -157,7 +163,7 @@ class ProviderTransform:
             ),
             budgets={**defaults.budgets, **context.budgets},
             source_id=source.source_id,
-            base_uri=source.base_uri,
+            base_uri=base_uri or defaults.base_uri,
             resource_bag=defaults.resource_bag if bag is None else bag,
             paths={**defaults.paths, **configuration.paths},
             environment={**defaults.environment, **configuration.environment},

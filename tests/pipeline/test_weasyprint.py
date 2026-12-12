@@ -495,6 +495,44 @@ def test_file_uri_from_remote_input_is_denied_before_policy_resolution(tmp_path)
 
 
 @pytest.mark.parametrize(
+    ("source_base", "xdm_base", "expected"),
+    [
+        ("https://source.test/invoice.xhtml", "https://xdm.test/invoice.xhtml", "source"),
+        (None, "https://xdm.test/invoice.xhtml", "xdm"),
+        (None, None, "default"),
+    ],
+)
+def test_provider_transform_preserves_remote_base_for_pdf_fetch_guard(
+    tmp_path, monkeypatch, source_base, xdm_base, expected
+):
+    path = tmp_path / "style.css"
+    path.write_bytes(CSS)
+    policy = LocalCSS(path)
+    html = FakeHTML()
+    html.fetch_urls = (path.as_uri(),)
+    monkeypatch.setattr(pdf_provider, "import_module", lambda name: SimpleNamespace(HTML=html))
+    registry, record = registered_renderer()
+    context = ProviderExecutionContext(base_uri="https://default.test/invoice.xhtml")
+    document = PipelineDocument(
+        (XdmDocument.parse(b'<html xmlns="http://www.w3.org/1999/xhtml"/>', base_uri=xdm_base),),
+        FormatRef("application/xhtml+xml", representation="xdm-document"),
+        provenance=DocumentProvenance(SourceRef("invoice", source_base)),
+    )
+
+    with pytest.raises(AdapterExecutionError, match="fetch") as error:
+        run(
+            ProviderTransform(registry, record, execution_context=context),
+            document,
+            resource_policy=policy,
+        )
+
+    assert isinstance(error.value.__cause__, ResourcePolicyError)
+    assert "remote input" in str(error.value.__cause__)
+    assert html.base_url == f"https://{expected}.test/invoice.xhtml"
+    assert not policy.reads
+
+
+@pytest.mark.parametrize(
     ("budget", "limit", "fetches"),
     [
         ("max_input_bytes", 1, ()),

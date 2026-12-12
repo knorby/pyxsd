@@ -6,12 +6,13 @@ from hashlib import sha256
 
 import pytest
 
+from pyxsd.associations import AssociationCompiler, AssociationSettings, HintMode
 from pyxsd.catalog import Catalog, CatalogResourcePolicy, FileCatalogSource, ResourceCache
 from pyxsd.catalog.overlays import ProfileOverlay
 from pyxsd.catalog.records import ActionSpec, ProfileRecord
 from pyxsd.catalog.resources import VerifiedResourceStore
 from pyxsd.pipeline import BinaryFileSink, CallableTransform, JsonTextImporter, XsdBinding
-from pyxsd.pipeline.actions import ActionAdapterRegistry, ProfileCompiler
+from pyxsd.pipeline.actions import ActionAdapterRegistry, AssociationPlanCompiler, ProfileCompiler
 from pyxsd.pipeline.errors import PlanDefinitionError
 from pyxsd.pipeline.executor import execute_plan
 from pyxsd.pipeline.plans import BindNode, CapabilityFallbackNode, GateNode, GroupNode, SinkNode
@@ -543,6 +544,68 @@ def test_transform_receives_typed_binding_by_declared_name(action_policy, docume
         document=document,
     )
     assert execute_plan(plan, document).final_document.provenance.action_id == "render"
+
+
+@pytest.mark.parametrize(
+    ("checks", "xml", "count", "validity", "executed"),
+    [
+        ((), b"<root/>", 2, Validity.NOT_EVALUATED, ("preview", "publish")),
+        ((validate(),), b"<root/>", 2, Validity.VALID, ("root-check", "preview", "publish")),
+        ((validate(),), b"<wrong/>", 2, Validity.INVALID, ("root-check",)),
+        ((), b"<root/>", 1, Validity.NOT_EVALUATED, ("preview",)),
+    ],
+)
+def test_profile_transform_completion_does_not_invent_validation(
+    action_policy, document_from_xml, checks, xml, count, validity, executed
+):
+    def provider(*, action, **kwargs):
+        return CallableTransform(
+            lambda value: value.document.replace_xdm(value.document.xdm, action_id=action.id)
+        )
+
+    document = document_from_xml(xml)
+    transforms = (transform("preview", "plain"), transform("publish", "plain"))[:count]
+    plan = ProfileCompiler(
+        resource_policy=action_policy,
+        actions=ActionAdapterRegistry(transforms={"catalog:demo/provider/direct@1": provider}),
+    ).compile(profile(*checks, *transforms), document=document)
+
+    result = execute_plan(plan, document)
+    assert result.validity is validity
+    authored = {action.id for action in (*checks, *transforms)}
+    assert tuple(action for action in result.execution_order if action in authored) == executed
+    if count == 2:
+        assert result.actions[plan.terminal].validity is Validity.NOT_EVALUATED
+
+
+@pytest.mark.parametrize(
+    ("schema", "validity"), [("base.xsd", Validity.VALID), ("base.sch", Validity.INVALID)]
+)
+def test_association_validation_determines_validity_with_independent_profile_transforms(
+    action_policy, document_from_xml, tmp_path, schema, validity
+):
+    def provider(*, action, **kwargs):
+        return CallableTransform(
+            lambda value: value.document.replace_xdm(value.document.xdm, action_id=action.id)
+        )
+
+    uri = (tmp_path / schema).as_uri()
+    document = document_from_xml(f'<?xml-model href="{uri}"?><root/>'.encode())
+    program = AssociationCompiler(resource_policy=action_policy).compile(
+        document,
+        profile=profile(transform("preview", "plain"), transform("publish", "plain")),
+        settings=AssociationSettings(hints=HintMode.ADDITIVE),
+    )
+    (validation,) = program.validations
+    plan = AssociationPlanCompiler(
+        resource_policy=action_policy,
+        actions=ActionAdapterRegistry(transforms={"catalog:demo/provider/direct@1": provider}),
+    ).compile(program, document=document)
+
+    result = execute_plan(plan, document)
+    assert result.validity is validity
+    assert result.actions[validation.id].validity is validity
+    assert "preview" in result.execution_order and "publish" in result.execution_order
 
 
 def test_relaxng_binding_uses_default_adapter(action_policy, document_from_xml):
