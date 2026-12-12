@@ -185,10 +185,11 @@ def decode_execution_request(
 ) -> ExecutionRequest | PipelineExecutionRequest:
     """Select the request model by the frame's ``kind`` discriminator.
 
-    A missing (or empty) kind defaults to ``trusted-transform`` so legacy
-    frames written before the discriminator existed still decode as
+    A missing kind defaults to ``trusted-transform`` so legacy frames
+    written before the discriminator existed still decode as
     ``ExecutionRequest``; a discriminated union cannot infer a missing
-    discriminator, so the kind is read before model validation.
+    discriminator, so the kind is read before model validation. An empty
+    or non-string kind is not defaulted and fails model validation.
     """
     data = _decode_object(frame, max_bytes=max_bytes, expected={"request_id": "execution"})
     kind_value = data.get("kind")

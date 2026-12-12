@@ -814,6 +814,62 @@ def test_decode_execution_request_kind_compatibility(tmp_path):
         decode_execution_request(bogus, max_bytes=None)
     assert raised.value.fault.code == "ipc_protocol"
 
+    # Only a missing kind defaults; empty or non-string kinds fail closed.
+    for rejected_kind in ("", 7):
+        rejected = json.dumps({**json.loads(missing_frame), "kind": rejected_kind}).encode() + b"\n"
+        with pytest.raises(ToolError) as raised:
+            decode_execution_request(rejected, max_bytes=None)
+        assert raised.value.fault.code == "ipc_protocol"
+
+
+def test_spawn_environment_passes_fallback_but_not_broad_dyld(tmp_path, monkeypatch):
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.execution import TrustedLocalExecution
+
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/opt/homebrew/lib")
+    monkeypatch.setenv("DYLD_LIBRARY_PATH", "/operator/override")
+    captured: dict[str, object] = {}
+
+    class _Stdin:
+        async def send(self, _frame):
+            return None
+
+        async def aclose(self):
+            return None
+
+    class _Stdout:
+        async def receive(self, _size):
+            raise anyio.EndOfStream
+
+    class _Process:
+        stdin = _Stdin()
+        stdout = _Stdout()
+        pid = 999999
+        returncode = 0
+
+        async def wait(self):
+            return None
+
+        async def aclose(self):
+            return None
+
+    async def fake_open_process(*_args, **kwargs):
+        captured.update(kwargs)
+        return _Process()
+
+    monkeypatch.setattr("pyxsd.mcp.execution.anyio.open_process", fake_open_process)
+    monkeypatch.setattr(os, "killpg", lambda *_args: None)
+    runtime = TrustedLocalExecution(tmp_path / "trusted", Limits())
+
+    async def scenario():
+        return await runtime._spawn(b"frame\n", deadline=None, cwd=str(tmp_path))
+
+    output, returncode = anyio.run(scenario)
+    assert (output, returncode) == (b"", 0)
+    environment = captured["env"]
+    assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib"
+    assert "DYLD_LIBRARY_PATH" not in environment
+
 
 def test_pipeline_execution_request_shape_validation(tmp_path):
     from pydantic import ValidationError

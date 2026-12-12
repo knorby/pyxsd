@@ -213,7 +213,6 @@ class TrustedLocalExecution:
             "COVERAGE_PROCESS_CONFIG",
             "COVERAGE_RUN",
             "DYLD_FALLBACK_LIBRARY_PATH",
-            "DYLD_LIBRARY_PATH",
         ):
             if name in os.environ:
                 environment[name] = os.environ[name]
