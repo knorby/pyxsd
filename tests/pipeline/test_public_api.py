@@ -186,6 +186,8 @@ def test_supported_namespaces_expose_no_future_stubs():
     # It is not an export from the pipeline facade.
     provider_module = import_module("pyxsd.pipeline.providers")
     assert pipeline.providers is provider_module
+    routes_module = import_module("pyxsd.pipeline.routes")
+    assert pipeline.routes is routes_module
     namespaces = [*map(import_module, PUBLIC_MODULES), pipeline.Pipeline]
     for namespace in namespaces:
         assert not {
@@ -193,7 +195,7 @@ def test_supported_namespaces_expose_no_future_stubs():
             for name in dir(namespace)
             if not name.startswith("_")
             and forbidden.search(name)
-            and (namespace is not pipeline or name != "providers")
+            and (namespace is not pipeline or name not in ("providers", "routes"))
         }
     assert not {name for name in PUBLIC_EXPORTS if forbidden.search(name)}
     assert {

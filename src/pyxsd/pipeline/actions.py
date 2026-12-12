@@ -537,7 +537,9 @@ class _ProfileActions:
             raise PlanDefinitionError(f"{action_id!r}: {ref!s} is not a {kind.__name__}")
         return record
 
-    def compile(self, *, has_appended_validations: bool = False) -> ProcessingPlan:
+    def compile(
+        self, *, has_appended_validations: bool = False, materialize: bool = True
+    ) -> ProcessingPlan:
         source_format = self.record(self.profile.profile.source_format, FormatRecord, "input")
         format = self.document.format
         if (format.catalog_id is not None and format.catalog_id != str(source_format.id)) or (
@@ -593,6 +595,10 @@ class _ProfileActions:
         for transform_id, source in self.auto_gates:
             self.builder.automatic_gates(transform_id, source, optional)
         draft = self.builder.finish(has_appended_validations=has_appended_validations)
+        if not materialize:
+            # Planning inspects the graph without fetching schema resources or
+            # invoking adapter factories; draft adapters mark unmaterialized nodes.
+            return draft
         nodes = dict(draft.nodes)
         for action_id, factory in self.materialize.items():
             node = cast(
@@ -847,14 +853,20 @@ class ProfileCompiler:
         self.resource_policy = resource_policy
         self.actions = ActionAdapterRegistry() if actions is None else actions
 
-    def compile(self, profile: ResolvedProfile, *, document: PipelineDocument) -> ProcessingPlan:
-        """Build a checked plan. No adapter executes during compilation."""
+    def compile(
+        self, profile: ResolvedProfile, *, document: PipelineDocument, materialize: bool = True
+    ) -> ProcessingPlan:
+        """Build a checked plan. No adapter executes during compilation.
+
+        With ``materialize=False`` the returned graph keeps draft adapters and
+        no schema resource is read; route planning uses that form.
+        """
         return _ProfileActions(
             profile=profile,
             resource_policy=self.resource_policy,
             actions=self.actions,
             document=document,
-        ).compile()
+        ).compile(materialize=materialize)
 
 
 class AssociationPlanCompiler:
