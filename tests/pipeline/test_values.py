@@ -8,7 +8,7 @@ from pyxsd.pipeline import DocumentProvenance, FormatRef, SectionProvenance, Sou
 from pyxsd.xdm.nodes import NodeKind
 
 
-def test_format_normalizes_only_media_type():
+def test_format_preserves_five_positional_arguments():
     format = FormatRef(" Application/XML ", "Invoice", "V1", "Bundle", "Catalogue")
     assert format.media_type == "application/xml"
     assert (format.profile, format.version, format.packaging, format.catalog_id) == (
@@ -19,9 +19,25 @@ def test_format_normalizes_only_media_type():
     )
     assert FormatRef("application/xml").packaging == "single"
     assert FormatRef("application/xml", packaging=None).packaging is None
+    assert format.representation is None
+    assert FormatRef("application/xml").representation is None
 
 
-@pytest.mark.parametrize("field", ["media_type", "profile", "version", "packaging", "catalog_id"])
+def test_format_normalizes_representation_and_includes_it_in_equality_and_hashing():
+    normalized = FormatRef("application/xml", representation=" XDM-DOCUMENT ")
+    same = FormatRef("application/xml", representation="xdm-document")
+    other = FormatRef("application/xml", representation="custom")
+    absent = FormatRef("application/xml")
+    assert normalized.representation == "xdm-document"
+    assert normalized == same
+    assert hash(normalized) == hash(same)
+    assert hash(normalized) == hash(("application/xml", None, None, "single", None, "xdm-document"))
+    assert len({normalized, same, other, absent}) == 3
+
+
+@pytest.mark.parametrize(
+    "field", ["media_type", "profile", "version", "packaging", "catalog_id", "representation"]
+)
 @pytest.mark.parametrize(("value", "error"), [(" \t", ValueError), (17, TypeError)])
 def test_format_rejects_invalid_text_fields(field, value, error):
     with pytest.raises(error, match=field):
@@ -48,13 +64,16 @@ class MisleadingText(str):
 
 
 def test_format_stores_plain_underlying_text():
-    format = FormatRef(*(MisleadingText(text) for text in (" TEXT/XML ", "P", "V", "B", "C")))
+    format = FormatRef(
+        *(MisleadingText(text) for text in (" TEXT/XML ", "P", "V", "B", "C", " BINARY "))
+    )
     for name, text in (
         ("media_type", "text/xml"),
         ("profile", "P"),
         ("version", "V"),
         ("packaging", "B"),
         ("catalog_id", "C"),
+        ("representation", "binary"),
     ):
         assert type(getattr(format, name)) is str
         assert getattr(format, name) == text
