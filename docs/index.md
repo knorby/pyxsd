@@ -43,6 +43,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   {doc}`pipelines`.
 - Validate compound documents with coordinated NVDL validation, dispatching
   sections to their schema languages: {doc}`nvdl`.
+- Discover a document's own schema, stylesheet, and catalog associations
+  under explicit resource policy: {doc}`associations`.
 - Resolve catalog records and reuse verified offline resources: {doc}`catalog`.
 - Discover installed provider capabilities and remediation: {doc}`providers`.
 - Run XSLT stylesheets with XSD types and source/target validation: {doc}`xslt`.
@@ -86,6 +88,7 @@ relax-ng
 schematron
 pipelines
 nvdl
+associations
 catalog
 providers
 xslt

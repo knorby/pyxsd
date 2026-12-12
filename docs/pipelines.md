@@ -237,6 +237,25 @@ structure, adapter kinds, and configuration digests; it does not distinguish
 compiled schemas. Use the run's provenance to inspect its adapter IDs and
 resource hashes.
 
+## Document associations: the seam before a plan
+
+A document can name its own schemas, stylesheets, and catalogs.
+{py:func}`~pyxsd.associations.discover` inspects those associations without
+resolving anything, and
+{py:class}`~pyxsd.associations.AssociationCompiler` compiles them under an
+explicit {py:class}`~pyxsd.associations.HintMode` into an immutable program
+whose validations are ordered additions on top of an optional authoritative
+profile. The default `INSPECT` mode performs no reads; `ADDITIVE` and
+`DOCUMENT` resolve selected associations through the caller's resource
+policy, with document catalogs loaded only under the separate
+`allow_document_catalogs` opt-in. A supplied profile stays authoritative by
+identity — `program.profile is profile` and its actions are unchanged —
+while document associations never replace or overlay it. Association
+compilation executes no stylesheet and writes no output; it produces the
+inputs a plan or route can then consume. See {doc}`associations` for the
+complete discovery, resolution, deduplication, limits, and
+route-consumption matrix.
+
 ## What comes next
 
 Catalog-driven resolution ({doc}`catalog`) and NVDL dispatch ({doc}`nvdl`)
@@ -248,6 +267,8 @@ providers are planned as additional ways to build and run processing plans.
 - {doc}`validation`: XSD reports, issue codes, and source occurrences.
 - {doc}`relax-ng` and {doc}`schematron`: native grammar and rule reports.
 - {doc}`nvdl`: strict NVDL dispatch compiled into a processing plan.
+- {doc}`associations`: policy-gated document association discovery and
+  immutable association programs.
 - {doc}`data-model`: XDM and XPath.
 - {doc}`schemaless-data` and {doc}`data-workflows`: native JSON and TOML,
   JSON Schema, and application workflows.
