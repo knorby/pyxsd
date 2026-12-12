@@ -29,7 +29,12 @@ from pydantic import JsonValue
 from .captures import InputCapture, InputPolicyError, InputResourcePolicy
 from .config import Limits
 from .errors import ToolError
-from .pipeline_contracts import PipelineConfig, PipelineOutputRef, validate_output_name
+from .pipeline_contracts import (
+    PipelineConfig,
+    PipelineOutputRef,
+    validate_output_directory,
+    validate_output_name,
+)
 from .safe_io import SafeDirectory
 from .worker_protocol import PipelineOperation
 from .workers import capture_from_wire
@@ -397,6 +402,14 @@ class _ScopedDirectory:
     """Coordinator-created output directory opened without following links."""
 
     def __init__(self, path_text: str) -> None:
+        try:
+            validate_output_directory(path_text)
+        except ValueError as exc:
+            raise ToolError(
+                "invalid_argument",
+                "pipeline output directory is unavailable or unsafe",
+                details={"code": "output_directory"},
+            ) from exc
         self.path = Path(path_text)
         try:
             self._fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -421,14 +434,87 @@ class _ScopedDirectory:
         self.close()
 
 
+def _binary_output_bytes(document: PipelineDocument) -> bytes:
+    """Decode a binary document exactly as the binary file sink does."""
+    import base64
+    import binascii
+
+    from pyxsd.pipeline.errors import AdapterExecutionError
+    from pyxsd.xdm.values import XSD_NS, XdmAtomic
+
+    items = document.xdm
+    if len(items) != 1:
+        raise AdapterExecutionError(
+            "binary output requires one xs:base64Binary atomic value",
+            adapter_id="pyxsd.binary-file-sink",
+            reason="shape",
+        )
+    item = items[0]
+    if not isinstance(item, XdmAtomic) or item.type_name != f"{{{XSD_NS}}}base64Binary":
+        raise AdapterExecutionError(
+            "binary output requires one xs:base64Binary atomic value",
+            adapter_id="pyxsd.binary-file-sink",
+            reason="shape",
+        )
+    lexical = item.lexical.translate(str.maketrans("", "", "\t\n\r "))
+    try:
+        data = base64.b64decode(lexical, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise AdapterExecutionError(
+            "invalid xs:base64Binary lexical value",
+            adapter_id="pyxsd.binary-file-sink",
+            reason="shape",
+        ) from exc
+    if lexical != base64.b64encode(data).decode("ascii"):
+        raise AdapterExecutionError(
+            "non-canonical xs:base64Binary lexical value",
+            adapter_id="pyxsd.binary-file-sink",
+            reason="shape",
+        )
+    if not data:
+        raise AdapterExecutionError(
+            "binary output must not be empty",
+            adapter_id="pyxsd.binary-file-sink",
+            reason="shape",
+        )
+    return data
+
+
+def _xml_output_bytes(document: PipelineDocument) -> bytes:
+    """Serialize an XML document exactly as the XML file sink does."""
+    from pyxsd.pipeline.errors import AdapterExecutionError
+    from pyxsd.xdm.nodes import NodeKind, XdmDocument
+    from pyxsd.xslt.serialization.parameters import SerializationParameters
+    from pyxsd.xslt.serialization.serializer import Serializer
+
+    try:
+        tree = document.tree
+    except TypeError as exc:
+        raise AdapterExecutionError(
+            "XML output requires a document or element node",
+            adapter_id="pyxsd.xml-file-sink",
+            reason="shape",
+        ) from exc
+    if isinstance(tree, XdmDocument):
+        elements = sum(child.kind is NodeKind.ELEMENT for child in tree.children)
+        valid_tree = elements == 1
+    else:
+        valid_tree = tree.kind is NodeKind.ELEMENT
+    if not valid_tree:
+        raise AdapterExecutionError(
+            "XML output requires an element node or a document with exactly one element child",
+            adapter_id="pyxsd.xml-file-sink",
+            reason="shape",
+        )
+    parameters = SerializationParameters.from_attributes({})
+    buffer = BytesIO()
+    Serializer.write(document.xdm, parameters, buffer)
+    return buffer.getvalue()
+
+
 def _write_output(
     document: PipelineDocument, name: str, directory: _ScopedDirectory, limits: Limits
 ) -> PipelineOutputRef:
-    from pyxsd.pipeline.adapters import AdapterContext
-    from pyxsd.pipeline.sinks import BinaryFileSink, FileDestination, XmlFileSink
-
-    sink: BinaryFileSink | XmlFileSink
-
     try:
         validate_output_name(name)
     except ValueError as exc:
@@ -437,19 +523,29 @@ def _write_output(
             "pipeline output name is not a flat scoped name",
             details={"name": name},
         ) from exc
+    # Serialize fully before touching the scoped directory: the bytes are
+    # then written through the directory FD, so no pathname is ever reopened
+    # after creation and a swapped-in symlink cannot redirect the write.
     representation = document.format.representation
     if representation == "binary":
-        sink = BinaryFileSink()
+        data = _binary_output_bytes(document)
     elif representation == "xdm-document":
-        sink = XmlFileSink()
+        data = _xml_output_bytes(document)
     else:
         raise ToolError(
             "output-representation-unsupported",
             f"cannot write a {representation!r} document as a scoped output",
             details={"representation": str(representation)},
         )
+    maximum = limits.output_bytes
+    if maximum is not None and len(data) > maximum:
+        raise ToolError(
+            "limit_exceeded",
+            "pipeline output exceeds the output byte budget",
+            details={"name": name, "configured": maximum, "observed": len(data)},
+        )
     try:
-        created = os.open(
+        fd = os.open(
             name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             dir_fd=directory.fd,
@@ -460,24 +556,13 @@ def _write_output(
             "scoped output path already exists or is unsafe",
             details={"name": name},
         ) from exc
-    os.close(created)
-    path = directory.path / name
-    context = AdapterContext(
-        f"pipeline.output.{name}",
-        provenance=document.provenance,
-        destination_key=name,
-    )
-    sink.write(document, FileDestination(str(path)), context)
-    maximum = limits.output_bytes
-    with path.open("rb") as stream:
-        data = stream.read() if maximum is None else stream.read(maximum + 1)
-    if maximum is not None and len(data) > maximum:
-        path.unlink(missing_ok=True)
-        raise ToolError(
-            "limit_exceeded",
-            "pipeline output exceeds the output byte budget",
-            details={"name": name, "configured": maximum, "observed": len(data)},
-        )
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
     return PipelineOutputRef(
         name=name,
         media_type=document.format.media_type,

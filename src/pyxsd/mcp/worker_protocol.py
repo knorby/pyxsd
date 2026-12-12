@@ -25,6 +25,7 @@ from .pipeline_contracts import (
     PipelineConfig,
     RouteId,
     TransformCatalogId,
+    validate_output_directory,
 )
 from .transforms import XsltTransformSpec
 
@@ -82,7 +83,7 @@ class PipelineOperation(Operation):
     route_id: RouteId | None = None
     transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
     outputs: Annotated[tuple[OutputName, ...], Field(max_length=8)] = ()
-    output_directory: Annotated[str, Field(max_length=2048)] | None = None
+    output_directory: Annotated[Nonempty, Field(max_length=2048)] | None = None
 
     @model_validator(mode="after")
     def action_shape(self) -> "PipelineOperation":
@@ -90,6 +91,8 @@ class PipelineOperation(Operation):
             raise ValueError("transform_ids must not repeat a transform")
         if len(set(self.outputs)) != len(self.outputs):
             raise ValueError("outputs must not repeat a name")
+        if self.output_directory is not None:
+            validate_output_directory(self.output_directory)
         if self.action != "run":
             if (
                 self.route_id is not None

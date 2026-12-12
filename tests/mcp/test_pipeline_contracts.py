@@ -14,6 +14,7 @@ from pyxsd.mcp.pipeline_contracts import (
     PipelineConfig,
     PipelineOutputRef,
     validate_document_path,
+    validate_output_directory,
     validate_output_name,
 )
 from pyxsd.mcp.worker_protocol import (
@@ -215,6 +216,13 @@ def test_operation_role_is_clean_only():
         {"transform_ids": (TRANSFORM_ID, TRANSFORM_ID)},
         {"outputs": ("result.xml", "result.xml")},
         {"output_directory": 7},
+        {"output_directory": ""},
+        {"output_directory": "."},
+        {"output_directory": ".."},
+        {"output_directory": "relative/scoped"},
+        {"output_directory": "/tmp/../evil"},
+        {"output_directory": "/tmp/./scoped"},
+        {"output_directory": "/"},
     ],
 )
 def test_operation_rejects_malformed_fields(overrides):
@@ -434,6 +442,10 @@ def test_path_helpers_enforce_budgets_directly():
         validate_document_path("/abs.xml")
     with pytest.raises(ValueError, match="portable"):
         validate_document_path("a/../b.xml")
+    assert validate_output_directory("/tmp/scoped") == "/tmp/scoped"
+    for bad in ("", ".", "..", "relative/scoped", "/tmp/../evil", "/tmp/./scoped", "/"):
+        with pytest.raises(ValueError, match="scoped output directory"):
+            validate_output_directory(bad)
 
 
 def test_encode_frame_uses_existing_ipc_budgets():

@@ -1083,6 +1083,164 @@ def test_direct_compile_profile_only(tmp_path):
     assert {n["id"] for n in result["plan"]["nodes"]} == {"check-invoice"}
 
 
+def test_scoped_directory_rejects_empty_dot_and_relative(tmp_path):
+    for bad in ("", ".", "..", "relative/scoped", "/tmp/../evil"):
+        with pytest.raises(ToolError) as raised:
+            _ScopedDirectory(bad)
+        assert raised.value.fault.code == "invalid_argument"
+
+
+def test_forged_empty_output_directory_is_revalidated(tmp_path):
+    scene = make_scene(tmp_path)
+    out_dir = scoped(tmp_path)
+    operation = make_operation(
+        scene,
+        make_config(scene, source_format=UBL_ID),
+        "run",
+        transform_ids=(TO_XHTML_ID,),
+        outputs=("result.xml",),
+        output_directory=str(out_dir),
+    )
+    forged = operation.model_copy(update={"output_directory": ""})
+    with pytest.raises(ValidationError):
+        direct(forged)
+    assert list(out_dir.iterdir()) == []
+
+
+def test_write_output_never_delegates_to_pathname_sink(tmp_path, monkeypatch):
+    from pyxsd.pipeline.documents import PipelineDocument
+    from pyxsd.pipeline.sinks import BinaryFileSink, XmlFileSink
+    from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
+    from pyxsd.xdm import as_xdm
+    from pyxsd.xdm.nodes import XdmDocument
+
+    def forbidden(self, *args, **kwargs):
+        raise AssertionError("pathname sink reopen used")
+
+    monkeypatch.setattr(XmlFileSink, "write", forbidden)
+    monkeypatch.setattr(BinaryFileSink, "write", forbidden)
+    out_dir = scoped(tmp_path)
+    provenance = DocumentProvenance(SourceRef("in.xml", None, sha(VALID)))
+    xml_doc = PipelineDocument(
+        (XdmDocument.parse(b'<html xmlns="http://www.w3.org/1999/xhtml">ok</html>'),),
+        FormatRef("application/xhtml+xml", representation="xdm-document"),
+        provenance=provenance,
+    )
+    with _ScopedDirectory(str(out_dir)) as directory:
+        xml_ref = _write_output(xml_doc, "view.xml", directory, Limits())
+        binary_doc = PipelineDocument(
+            as_xdm(b"%PDF-bytes"),
+            FormatRef("application/pdf", representation="binary"),
+            provenance=provenance,
+        )
+        binary_ref = _write_output(binary_doc, "view.pdf", directory, Limits())
+    assert xml_ref.digest == sha((out_dir / "view.xml").read_bytes())
+    assert binary_ref.digest == sha(b"%PDF-bytes")
+    assert (out_dir / "view.pdf").read_bytes() == b"%PDF-bytes"
+
+
+def test_write_output_rejects_bad_shapes_without_creating(tmp_path):
+    from pyxsd.pipeline.documents import PipelineDocument
+    from pyxsd.pipeline.errors import AdapterExecutionError
+    from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
+    from pyxsd.xdm import as_xdm
+    from pyxsd.xdm.nodes import XdmDocument
+    from pyxsd.xdm.values import XdmAtomic
+
+    def binary(lexical):
+        return XdmAtomic(lexical, "{http://www.w3.org/2001/XMLSchema}base64Binary")
+
+    provenance = DocumentProvenance(SourceRef("in.xml", None, sha(VALID)))
+    binary_fmt = FormatRef("application/pdf", representation="binary")
+    xml_fmt = FormatRef("application/xhtml+xml", representation="xdm-document")
+    binary_cases = [
+        (),
+        (binary("AA=="), binary("AA==")),
+        (XdmDocument.parse(b"<root/>"),),
+        (XdmAtomic.string("AA=="),),
+        (binary("not base64"),),
+        (binary("AB=="),),
+        (binary(" \n\t"),),
+    ]
+    parsed = XdmDocument.parse(b"<root><child>text</child></root>")
+    xml_cases = [
+        PipelineDocument(
+            (parsed.root_element.children[0].children[0],), xml_fmt, provenance=provenance
+        ),
+        PipelineDocument(as_xdm(b"data"), xml_fmt, provenance=provenance),
+    ]
+    from pyxsd.xslt.runtime.builder import ResultBuilder
+
+    for roots in (0, 2):
+        builder = ResultBuilder.temporary()
+        for _ in range(roots):
+            builder.element("root")
+            builder.end_element()
+        xml_cases.append(PipelineDocument((builder.root,), xml_fmt, provenance=provenance))
+    out_dir = scoped(tmp_path)
+    with _ScopedDirectory(str(out_dir)) as directory:
+        for index, items in enumerate(binary_cases):
+            document = PipelineDocument(items, binary_fmt, provenance=provenance)
+            with pytest.raises(AdapterExecutionError) as caught:
+                _write_output(document, f"bad-{index}.pdf", directory, Limits())
+            assert caught.value.reason == "shape"
+            assert not (out_dir / f"bad-{index}.pdf").exists()
+        for index, document in enumerate(xml_cases):
+            with pytest.raises(AdapterExecutionError) as caught:
+                _write_output(document, f"bad-{index}.xml", directory, Limits())
+            assert caught.value.reason == "shape"
+            assert not (out_dir / f"bad-{index}.xml").exists()
+        element_doc = PipelineDocument((parsed.root_element,), xml_fmt, provenance=provenance)
+        ref = _write_output(element_doc, "element.xml", directory, Limits())
+        assert b"<root>" in (out_dir / "element.xml").read_bytes()
+        assert ref.size > 0
+
+
+def test_allow_document_catalogs_flip_mismatches_route(tmp_path):
+    document = b'<?oasis-xml-catalog catalog="doc-catalog.xml"?>' + MODEL_PI + VALID
+    catalog_file = (
+        b'<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">'
+        b'<uri name="/workspace/hint.xsd" uri="mapped.xsd"/></catalog>'
+    )
+    files = {
+        "doc-catalog.xml": catalog_file,
+        "mapped.xsd": XSD_BYTES + b"<!-- mapped -->\n",
+    }
+    scene = make_scene(tmp_path, document=document, files=files)
+    allowed = make_config(
+        scene,
+        source_format=UBL_ID,
+        target_format=XHTML_ID,
+        hints="document",
+        allow_document_catalogs=True,
+    )
+    denied = make_config(
+        scene,
+        source_format=UBL_ID,
+        target_format=XHTML_ID,
+        hints="document",
+        allow_document_catalogs=False,
+    )
+    allowed_id = direct(make_operation(scene, allowed, "routes"))["routes"]["available"][0]["id"]
+    denied_id = direct(make_operation(scene, denied, "routes"))["routes"]["available"][0]["id"]
+    assert allowed_id != denied_id
+    out_dir = scoped(tmp_path)
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                denied,
+                "run",
+                route_id=allowed_id,
+                outputs=("result.xml",),
+                output_directory=str(out_dir),
+            )
+        )
+    assert raised.value.fault.code == "route-unknown"
+    assert raised.value.fault.details["error"]["remediation"]["summary"]
+    assert list(out_dir.iterdir()) == []
+
+
 def test_direct_enforced_limits_surface_bounds(tmp_path):
     scene = make_scene(tmp_path, document=MODEL_PI + VALID)
     limits = Limits(enforced=True, message_bytes=8192, page_items=50)

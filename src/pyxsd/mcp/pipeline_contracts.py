@@ -25,6 +25,7 @@ __all__ = [
     "RouteId",
     "TransformCatalogId",
     "validate_document_path",
+    "validate_output_directory",
     "validate_output_name",
 ]
 
@@ -89,6 +90,22 @@ def validate_document_path(path: object) -> str:
     if any(segment == "" or segment.startswith(".") for segment in path.split("/")):
         raise ValueError("document path segments must be portable")
     return path
+
+
+def validate_output_directory(value: object) -> str:
+    """Return a canonical absolute scoped directory or raise ``ValueError``.
+
+    The coordinator-created scoped directory is an absolute host path (the
+    same convention as trusted execution's `output_directory`); empty,
+    relative, ``.``, and ``..`` spellings are rejected so outputs can never
+    resolve against the worker's working directory or escape the scope.
+    """
+    if not isinstance(value, str) or not value.startswith("/"):
+        raise ValueError("scoped output directory must be an absolute path")
+    segments = value.split("/")[1:]
+    if not segments or any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError("scoped output directory must be a canonical absolute path")
+    return value
 
 
 def _validate_base_uri(value: str | None) -> str | None:
