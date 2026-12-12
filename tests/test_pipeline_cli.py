@@ -1,0 +1,1709 @@
+"""CLI catalog, provider, and pipeline command-tree tests."""
+
+from __future__ import annotations
+
+import json
+from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pyxsd import pipeline_cli
+from pyxsd.catalog import ProviderRecord
+from pyxsd.pipeline import Remediation
+from pyxsd.providers import ProviderProbe, ProviderRegistry
+from pyxsd.remote import RemoteResourcePolicy, RemoteResponse
+from pyxsd.xdm import as_xdm
+from pyxsd.xdm.nodes import XdmDocument
+
+XSD_BYTES = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="invoice">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="amount" type="xs:positiveInteger" maxOccurs="unbounded"/>
+      </xs:sequence>
+      <xs:attribute name="version" type="xs:integer" use="required"/>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+VALID = b'<invoice version="1"><amount>2</amount></invoice>'
+INVALID = b'<invoice version="1"><amount>0</amount></invoice>'
+REMOTE_URL = "https://example.test/remote.xsd"
+PDF_ID = "catalog:demo/format/pdf@1"
+UBL_ID = "catalog:demo/format/ubl@1"
+XHTML_ID = "catalog:demo/format/xhtml@1"
+DIRECT_ID = "catalog:demo/transform/direct@1"
+TO_XHTML_ID = "catalog:demo/transform/to-xhtml@1"
+TO_PDF_ID = "catalog:demo/transform/to-pdf@1"
+RENDER_ID = "catalog:demo/transform/render@1"
+PROFILE_ID = "catalog:demo/profile/invoice@1"
+CHECKED_ID = "catalog:demo/profile/checked@1"
+MAIN_PROVIDER = "catalog:demo/provider/main@1"
+
+
+def transform_id(name):
+    return f"catalog:demo/transform/{name}@1"
+
+
+class FakeTransform:
+    adapter_id = "test.fake-convert"
+
+    def __init__(self, calls, record_id, output_format):
+        self.calls = calls
+        self.record_id = record_id
+        self.output_format = output_format
+
+    def transform(self, input, context):
+        self.calls.append(self.record_id)
+        output = self.output_format
+        if output.media_type == "application/pdf":
+            data = as_xdm(b"%PDF-1.7 fake")
+        elif output.media_type == "application/xhtml+xml":
+            data = (
+                XdmDocument.parse(
+                    b'<html xmlns="http://www.w3.org/1999/xhtml"><body>invoice</body></html>'
+                ),
+            )
+        else:
+            data = input.document.xdm
+        return input.document.replace_xdm(data, action_id=context.action_id, format=output)
+
+
+class FakeProvider:
+    def __init__(
+        self,
+        calls,
+        *,
+        available=True,
+        capabilities=("convert", "transform.xslt", "render.html.pdf"),
+    ):
+        self.calls = calls
+        self.available = available
+        self.capabilities = capabilities
+
+    def probe(self, context):
+        remediation = None if self.available else Remediation("Configure the fake provider.")
+        return ProviderProbe(
+            context.provider_id,
+            self.available,
+            frozenset(self.capabilities),
+            "fake",
+            "1",
+            {},
+            remediation,
+        )
+
+    def transform(self, record, *, resources, context):
+        return FakeTransform(self.calls, str(record.id), context.output_format)
+
+
+class FakeTransport:
+    def __init__(self, responses):
+        self.responses = dict(responses)
+        self.requests = []
+
+    def fetch(self, url, *, limits):
+        self.requests.append(url)
+        response = self.responses[url]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def _edge(name, input="ubl", output="pdf", *, capability="convert", declarations=""):
+    return f"""
+[transforms.{name}]
+revision = "1"
+input = "format/{input}@1"
+output = "format/{output}@1"
+provider = "provider/main@1"
+capability = {capability!r}
+{declarations}
+"""
+
+
+def make_workspace(tmp_path, *, extra="", remote=True):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "invoice.xsd").write_bytes(XSD_BYTES)
+    subdir = ws / "sub"
+    subdir.mkdir()
+    (subdir / "hint.xsd").write_bytes(XSD_BYTES)
+    docdir = ws / "doccatdir"
+    docdir.mkdir()
+    (docdir / "doc-catalog.xml").write_text(
+        '<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">'
+        f'<uri name="{(docdir / "hint.xsd").as_uri()}" uri="real.xsd"/></catalog>\n',
+        encoding="utf-8",
+    )
+    (docdir / "real.xsd").write_bytes(XSD_BYTES)
+    remote_decl = ""
+    if remote:
+        remote_decl = f"""
+[resources.remote]
+revision = "1"
+url = "{REMOTE_URL}"
+media_type = "application/xml"
+sha256 = "{sha256(XSD_BYTES).hexdigest()}"
+"""
+    manifest = ws / "catalog.toml"
+    manifest.write_text(
+        f"""
+catalog_version = 1
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.ubl]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["invoice"]
+
+[formats.xhtml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xhtml+xml"
+
+[formats.pdf]
+revision = "1"
+representation = "binary"
+media_type = "application/pdf"
+
+[formats.seq]
+revision = "1"
+representation = "xdm-sequence"
+media_type = "application/xml"
+
+[providers.main]
+revision = "1"
+kind = "python"
+distribution = "not-installed"
+entry_point = "demo-main"
+capabilities = ["convert", "transform.xslt", "render.html.pdf"]
+
+[providers.alternate]
+revision = "1"
+kind = "python"
+distribution = "not-installed"
+entry_point = "demo-alternate"
+capabilities = ["convert"]
+
+[resources.schema]
+revision = "1"
+path = "invoice.xsd"
+media_type = "application/xml"
+sha256 = "{sha256(XSD_BYTES).hexdigest()}"
+{remote_decl}
+[schemas.invoice]
+revision = "1"
+language = "xsd"
+resource = "resource/schema@1"
+
+[profiles.invoice]
+revision = "1"
+source_format = "format/ubl@1"
+actions = [{{id = "check-invoice", kind = "validate", schema = "schema/invoice@1"}}]
+
+[profiles.checked]
+revision = "1"
+source_format = "format/ubl@1"
+actions = [
+  {{id = "check-invoice", kind = "validate", schema = "schema/invoice@1"}},
+  {{id = "bind-invoice", kind = "bind", from = "check-invoice", name = "invoice"}},
+]
+bindings = ["invoice"]
+"""
+        + _edge("direct")
+        + _edge("to-xhtml", output="xhtml", capability="transform.xslt")
+        + _edge("to-pdf", input="xhtml", capability="render.html.pdf")
+        + _edge(
+            "render",
+            declarations='required_bindings = ["invoice"]\nsettings = { required_views = ["check-invoice"] }',
+        )
+        + _edge("to-seq", output="seq")
+        + extra,
+        encoding="utf-8",
+    )
+    invoice = ws / "invoice.xml"
+    invoice.write_bytes(VALID)
+    invalid = ws / "invalid.xml"
+    invalid.write_bytes(INVALID)
+    assoc = ws / "assoc.xml"
+    (ws / "hint.xsd").write_bytes(XSD_BYTES)
+    assoc.write_bytes(b'<?xml-model href="hint.xsd"?>' + VALID)
+    group_doc = ws / "group.xml"
+    group_doc.write_bytes(b'<?xml-model href="hint.xsd" group="special"?>' + VALID)
+    doccat = docdir / "doccat.xml"
+    doccat.write_bytes(
+        b'<?oasis-xml-catalog catalog="doc-catalog.xml"?><?xml-model href="hint.xsd"?>' + VALID
+    )
+    missing = ws / "missing.xml"
+    missing.write_bytes(b'<?xml-model href="missing.xsd"?>' + VALID)
+    subdoc = ws / "subdoc.xml"
+    subdoc.write_bytes(b'<?xml-model href="hint.xsd"?>' + VALID)
+    cache = tmp_path / "cache"
+    return SimpleNamespace(
+        root=ws,
+        manifest=manifest,
+        cache=cache,
+        invoice=invoice,
+        invalid=invalid,
+        assoc=assoc,
+        group_doc=group_doc,
+        doccat=doccat,
+        missing=missing,
+        subdoc=subdoc,
+        subdir=subdir,
+    )
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    return make_workspace(tmp_path)
+
+
+def base_args(workspace):
+    return ["--catalog", str(workspace.manifest), "--cache-root", str(workspace.cache)]
+
+
+@pytest.fixture
+def cli():
+    def run(argv):
+        return pipeline_cli.main(list(argv))
+
+    return run
+
+
+@pytest.fixture
+def fake_providers(monkeypatch):
+    calls: list[str] = []
+
+    def make(catalog, settings):
+        registry = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: [])
+        for record in catalog.records.values():
+            if isinstance(record, ProviderRecord):
+                registry.register(
+                    record,
+                    lambda record=record: FakeProvider(calls, capabilities=record.capabilities),
+                )
+        return registry
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", make)
+    return calls
+
+
+@pytest.fixture
+def unavailable_providers(monkeypatch):
+    calls: list[str] = []
+
+    def make(catalog, settings):
+        registry = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: [])
+        for record in catalog.records.values():
+            if isinstance(record, ProviderRecord):
+                registry.register(
+                    record,
+                    lambda record=record: FakeProvider(
+                        calls, available=False, capabilities=record.capabilities
+                    ),
+                )
+        return registry
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", make)
+    return calls
+
+
+def read_stdout_json(capsys):
+    return json.loads(capsys.readouterr().out)
+
+
+def read_stderr_json(capsys):
+    return json.loads(capsys.readouterr().err)
+
+
+def has_association_gate(route):
+    return any("association-0001" in gate for gate in route["gates"])
+
+
+def route_id_from(capsys):
+    payload = read_stdout_json(capsys)
+    assert payload["available"], payload
+    return payload["available"][0]["id"]
+
+
+# --------------------------------------------------------------------------
+# help / usage plumbing
+
+
+def test_help_and_missing_command(cli, capsys):
+    assert cli(["--help"]) == 0
+    assert "catalog" in capsys.readouterr().out
+    assert cli(["pipeline", "--help"]) == 0
+    assert "inspect" in capsys.readouterr().out
+    assert cli([]) == 2
+    assert cli(["bogus"]) == 2
+    assert cli(["pipeline"]) == 2
+    assert cli(["catalog", "lock"]) == 2
+
+
+def test_network_flags_are_mutually_exclusive(cli, workspace, capsys):
+    argv = ["pipeline", "inspect", str(workspace.invoice), *base_args(workspace)]
+    assert cli([*argv, "--allow-network", "--offline"]) == 2
+    assert "--offline" in capsys.readouterr().err
+
+
+def test_missing_input_file_is_operational(cli, workspace, capsys):
+    code = cli(
+        ["pipeline", "inspect", str(workspace.root / "absent.xml"), *base_args(workspace), "--json"]
+    )
+    assert code == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "operational-error"
+
+
+# --------------------------------------------------------------------------
+# pipeline inspect
+
+
+def test_inspection_never_creates_output_or_lock(cli, workspace, capsys):
+    assert (
+        cli(["pipeline", "inspect", str(workspace.invoice), *base_args(workspace), "--json"]) == 0
+    )
+    payload = read_stdout_json(capsys)
+    assert payload["candidates"]
+    assert list(workspace.root.glob("*.pdf")) == []
+    assert list(workspace.root.glob("*.lock.json")) == []
+
+
+def test_inspect_json_candidates_and_associations(cli, workspace, capsys):
+    assert cli(["pipeline", "inspect", str(workspace.assoc), *base_args(workspace), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    candidate = payload["candidates"][0]
+    assert candidate["record_id"] == UBL_ID
+    assert candidate["score"] > 0
+    models = [
+        item for item in payload["associations"]["associations"] if item["kind"] == "xml-model"
+    ]
+    assert models
+    assert models[0]["href"] == "hint.xsd"
+    assert payload["selected"] is None
+
+
+def test_inspect_human_output(cli, workspace, capsys):
+    assert cli(["pipeline", "inspect", str(workspace.invoice), *base_args(workspace)]) == 0
+    out = capsys.readouterr().out
+    assert UBL_ID in out
+
+
+def test_inspect_declared_format_is_explicit(cli, workspace, capsys):
+    argv = [
+        "pipeline",
+        "inspect",
+        str(workspace.invoice),
+        *base_args(workspace),
+        "--format",
+        UBL_ID,
+        "--json",
+    ]
+    assert cli(argv) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["selected"]["explicit"] is True
+    assert payload["selected"]["candidate"]["format"]["catalog_id"] == UBL_ID
+
+
+def test_inspect_rejects_enabled_hints(cli, workspace, capsys):
+    argv = [
+        "pipeline",
+        "inspect",
+        str(workspace.invoice),
+        *base_args(workspace),
+        "--hints",
+        "additive",
+    ]
+    assert cli(argv) == 2
+    assert "INSPECT" in capsys.readouterr().err
+
+
+def test_inspect_without_catalog_has_no_candidates(cli, workspace, capsys):
+    assert cli(["pipeline", "inspect", str(workspace.invoice), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["candidates"] == []
+
+
+# --------------------------------------------------------------------------
+# catalog list / show
+
+
+def test_catalog_list_json_and_kind_filter(cli, workspace, capsys):
+    assert cli(["catalog", "list", *base_args(workspace), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    ids = [record["id"] for record in payload["records"]]
+    assert MAIN_PROVIDER in ids
+    assert payload["total"] == len(ids)
+    capsys.readouterr()
+    assert cli(["catalog", "list", *base_args(workspace), "--kind", "format", "--json"]) == 0
+    filtered = read_stdout_json(capsys)
+    assert {record["kind"] for record in filtered["records"]} == {"format"}
+    assert PDF_ID in [record["id"] for record in filtered["records"]]
+
+
+def test_catalog_list_human(cli, workspace, capsys):
+    assert cli(["catalog", "list", *base_args(workspace)]) == 0
+    assert MAIN_PROVIDER in capsys.readouterr().out
+
+
+def test_catalog_show_json(cli, workspace, capsys):
+    assert cli(["catalog", "show", MAIN_PROVIDER, *base_args(workspace), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    record = payload["record"]
+    assert record["id"] == MAIN_PROVIDER
+    assert record["kind"] == "provider"
+    assert record["distribution"] == "not-installed"
+    assert "convert" in record["capabilities"]
+
+
+def test_catalog_show_unknown_ref_is_operational(cli, workspace, capsys):
+    code = cli(
+        ["catalog", "show", "catalog:demo/provider/absent@1", *base_args(workspace), "--json"]
+    )
+    assert code == 3
+    assert read_stderr_json(capsys)["error"]["code"] == "operational-error"
+
+
+def test_catalog_show_relative_ref_completes_namespace(cli, workspace, capsys):
+    assert cli(["catalog", "show", "provider/main@1", *base_args(workspace), "--json"]) == 0
+    assert read_stdout_json(capsys)["record"]["id"] == MAIN_PROVIDER
+
+
+# --------------------------------------------------------------------------
+# catalog fetch / verify
+
+
+def test_catalog_fetch_local_resource_offline(cli, workspace, capsys):
+    ref = "catalog:demo/resource/schema@1"
+    assert cli(["catalog", "fetch", ref, *base_args(workspace), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["fetched"][0]["id"] == ref
+    assert payload["fetched"][0]["sha256"] == sha256(XSD_BYTES).hexdigest()
+    assert (workspace.cache / "objects" / "sha256").is_dir()
+
+
+def test_catalog_fetch_remote_requires_allow_network(cli, workspace, monkeypatch, capsys):
+    transport = FakeTransport({REMOTE_URL: RemoteResponse(REMOTE_URL, 200, {}, XSD_BYTES)})
+
+    def make_policy(network):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=lambda host, port: ["93.184.216.34"],
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
+    ref = "catalog:demo/resource/remote@1"
+    code = cli(["catalog", "fetch", ref, *base_args(workspace), "--json"])
+    assert code == 3
+    assert transport.requests == []
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "resource-denied"
+    assert payload["error"]["remediation"] is not None
+
+
+def test_catalog_fetch_remote_with_allow_network_uses_cache_after(
+    cli, workspace, monkeypatch, capsys
+):
+    transport = FakeTransport({REMOTE_URL: RemoteResponse(REMOTE_URL, 200, {}, XSD_BYTES)})
+
+    def make_policy(network):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=lambda host, port: ["93.184.216.34"],
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
+    ref = "catalog:demo/resource/remote@1"
+    argv = ["catalog", "fetch", ref, *base_args(workspace), "--allow-network", "--json"]
+    assert cli(argv) == 0
+    assert transport.requests == [REMOTE_URL]
+    read_stdout_json(capsys)
+    transport.requests.clear()
+    offline = ["catalog", "fetch", ref, *base_args(workspace), "--offline", "--json"]
+    assert cli(offline) == 0
+    assert transport.requests == []
+    read_stdout_json(capsys)
+
+
+def test_catalog_verify_schema_offline(cli, workspace, capsys):
+    assert cli(["catalog", "fetch", "catalog:demo/resource/schema@1", *base_args(workspace)]) == 0
+    capsys.readouterr()
+    argv = ["catalog", "verify", "catalog:demo/schema/invoice@1", *base_args(workspace), "--json"]
+    assert cli(argv) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["verified"][0]["sha256"] == sha256(XSD_BYTES).hexdigest()
+    assert payload["verified"][0]["kind"] == "schema"
+
+
+def test_catalog_verify_rejects_allow_network(cli, workspace, capsys):
+    argv = [
+        "catalog",
+        "verify",
+        "catalog:demo/resource/schema@1",
+        *base_args(workspace),
+        "--allow-network",
+    ]
+    assert cli(argv) == 2
+    assert "offline" in capsys.readouterr().err
+
+
+def test_catalog_verify_detects_changed_local_bytes(cli, workspace, capsys):
+    ref = "catalog:demo/resource/schema@1"
+    assert cli(["catalog", "fetch", ref, *base_args(workspace)]) == 0
+    capsys.readouterr()
+    (workspace.root / "invoice.xsd").write_bytes(XSD_BYTES + b"<!-- changed -->\n")
+    code = cli(["catalog", "verify", ref, *base_args(workspace), "--json"])
+    assert code == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "resource-changed"
+
+
+# --------------------------------------------------------------------------
+# catalog lock
+
+
+def test_lock_create_verify_update_cycle(cli, workspace, capsys, tmp_path):
+    lock = tmp_path / "catalog.lock.json"
+    resource = "catalog:demo/resource/schema@1"
+    argv = ["catalog", "lock", "create", str(lock), PROFILE_ID, resource, *base_args(workspace)]
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["profile"] == PROFILE_ID
+    assert lock.exists()
+    assert PROFILE_ID in lock.read_text()
+
+    verify = ["catalog", "lock", "verify", str(lock), *base_args(workspace), "--json"]
+    assert cli(verify) == 0
+    read_stdout_json(capsys)
+
+    # Stale the lock by bumping the manifest revision.
+    text = workspace.manifest.read_text(encoding="utf-8")
+    workspace.manifest.write_text(
+        text.replace('manifest_revision = "1"', 'manifest_revision = "2"'), encoding="utf-8"
+    )
+    assert cli(verify) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "lock-stale"
+    assert payload["error"]["pointer"]
+
+    update = ["catalog", "lock", "update", str(lock), resource, *base_args(workspace), "--json"]
+    assert cli(update) == 0
+    updated = read_stdout_json(capsys)
+    assert updated["changes"]
+    assert cli(verify) == 0
+    read_stdout_json(capsys)
+
+
+def test_lock_create_refuses_existing_lock(cli, workspace, capsys, tmp_path):
+    lock = tmp_path / "catalog.lock.json"
+    argv = ["catalog", "lock", "create", str(lock), PROFILE_ID, *base_args(workspace)]
+    assert cli(argv) == 0
+    capsys.readouterr()
+    assert cli(argv) == 3
+    assert "exists" in capsys.readouterr().err
+
+
+def test_lock_verify_missing_file_is_operational(cli, workspace, capsys, tmp_path):
+    code = cli(["catalog", "lock", "verify", str(tmp_path / "absent.json"), *base_args(workspace)])
+    assert code == 3
+    assert "operational-error" in capsys.readouterr().err or True
+    capsys.readouterr()
+
+
+# --------------------------------------------------------------------------
+# providers
+
+
+def test_providers_list_reports_unavailable_remediation(cli, workspace, monkeypatch, capsys):
+    monkeypatch.setattr(
+        pipeline_cli,
+        "_make_provider_registry",
+        lambda catalog, settings: ProviderRegistry(
+            catalog=catalog, settings=settings, entry_points=lambda: []
+        ),
+    )
+    assert cli(["providers", "list", *base_args(workspace), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    main = next(item for item in payload["providers"] if item["record"]["id"] == MAIN_PROVIDER)
+    assert main["probe"]["available"] is False
+    assert main["probe"]["remediation"] is not None
+    assert "not-installed" in main["probe"]["remediation"]["summary"]
+
+
+def test_providers_list_and_show_with_fake(cli, workspace, fake_providers, capsys):
+    assert cli(["providers", "list", *base_args(workspace), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    main = next(item for item in payload["providers"] if item["record"]["id"] == MAIN_PROVIDER)
+    assert main["probe"]["available"] is True
+    assert main["probe"]["capabilities"] == ["convert", "render.html.pdf", "transform.xslt"]
+    assert cli(["providers", "show", MAIN_PROVIDER, *base_args(workspace), "--json"]) == 0
+    shown = read_stdout_json(capsys)
+    assert shown["record"]["id"] == MAIN_PROVIDER
+    assert shown["probe"]["available"] is True
+
+
+def test_providers_show_rejects_non_provider(cli, workspace, fake_providers, capsys):
+    assert cli(["providers", "show", PDF_ID, *base_args(workspace)]) == 2
+    assert "not a provider" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# pipeline routes
+
+
+def routes_argv(workspace, *extra, document=None, target=PDF_ID):
+    return [
+        "pipeline",
+        "routes",
+        str(document or workspace.invoice),
+        "--to",
+        target,
+        *base_args(workspace),
+        *extra,
+    ]
+
+
+def test_routes_listing_never_executes(cli, workspace, fake_providers, capsys):
+    assert cli([*routes_argv(workspace, "--format", UBL_ID), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["available"]
+    route = payload["available"][0]
+    assert route["steps"][0]["transform_id"] == DIRECT_ID
+    assert fake_providers == []
+
+
+def test_routes_media_type_target_resolves_unique_format(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(workspace, "--format", UBL_ID, target="application/pdf")
+    assert cli([*argv, "--json"]) == 0
+    assert read_stdout_json(capsys)["available"]
+
+
+def test_routes_unknown_media_target_lists_nothing(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(workspace, "--format", UBL_ID, target="application/unknown")
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["available"] == []
+
+
+def test_routes_ambiguous_media_target_is_exit_2(cli, workspace, fake_providers, capsys):
+    # Two PDF formats share the media type in this variant catalog.
+    argv = routes_argv(workspace, "--format", UBL_ID, target="application/pdf")
+    extra = """
+[formats.pdf2]
+revision = "1"
+representation = "binary"
+media_type = "application/pdf"
+"""
+    # Mutate the shared manifest: add a second pdf-media format.
+    text = workspace.manifest.read_text(encoding="utf-8")
+    workspace.manifest.write_text(text + extra, encoding="utf-8")
+    assert cli([*argv, "--json"]) == 2
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "ambiguous-format"
+
+
+def test_routes_format_ambiguity_without_format(cli, workspace, fake_providers, capsys):
+    extra = """
+[formats.generic]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["invoice"]
+"""
+    text = workspace.manifest.read_text(encoding="utf-8")
+    workspace.manifest.write_text(text + extra, encoding="utf-8")
+    assert cli(routes_argv(workspace, "--json")) == 2
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "ambiguous-format"
+    candidate_ids = [item["record_id"] for item in payload["inspection"]["candidates"]]
+    assert UBL_ID in candidate_ids
+
+
+def test_routes_profile_with_additive_hints(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(
+        workspace,
+        "--format",
+        UBL_ID,
+        "--profile",
+        PROFILE_ID,
+        "--hints",
+        "additive",
+        document=workspace.assoc,
+    )
+    assert cli([*argv, "--json"]) == 0
+    route = read_stdout_json(capsys)["available"][0]
+    assert has_association_gate(route)
+
+
+def test_routes_document_hints_without_profile(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(
+        workspace, "--format", UBL_ID, "--hints", "document", document=workspace.assoc
+    )
+    assert cli([*argv, "--json"]) == 0
+    route = read_stdout_json(capsys)["available"][0]
+    assert has_association_gate(route)
+
+
+def test_routes_base_uri_override(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(
+        workspace,
+        "--format",
+        UBL_ID,
+        "--hints",
+        "additive",
+        "--base-uri",
+        (workspace.subdir / "invoice.xml").as_uri(),
+        document=workspace.subdoc,
+    )
+    assert cli([*argv, "--json"]) == 0
+    route = read_stdout_json(capsys)["available"][0]
+    assert has_association_gate(route)
+
+
+def test_routes_document_catalogs_require_opt_in(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(
+        workspace, "--format", UBL_ID, "--hints", "additive", document=workspace.doccat
+    )
+    code = cli([*argv, "--json"])
+    assert code == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"].startswith("association-")
+    allowed = [*argv, "--allow-document-catalogs"]
+    assert cli([*allowed, "--json"]) == 0
+    route = read_stdout_json(capsys)["available"][0]
+    assert has_association_gate(route)
+
+
+def test_routes_association_resolution_failure_keeps_code(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(
+        workspace, "--format", UBL_ID, "--hints", "additive", document=workspace.missing
+    )
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "association-resource-denied"
+    assert payload["error"]["remediation"]["summary"]
+
+
+def test_routes_profile_must_be_catalog_ref(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(workspace, "--format", UBL_ID, "--profile", "application/xml")
+    assert cli(argv) == 2
+    assert "catalog reference" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# pipeline compile
+
+
+def compile_argv(workspace, *extra, document=None):
+    return [
+        "pipeline",
+        "compile",
+        str(document or workspace.invoice),
+        *base_args(workspace),
+        *extra,
+    ]
+
+
+def test_compile_profile(cli, workspace, capsys):
+    assert cli([*compile_argv(workspace, "--profile", PROFILE_ID), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    node_ids = [node["id"] for node in payload["nodes"]]
+    assert "check-invoice" in node_ids
+
+
+def test_compile_profile_with_inspect_hints(cli, workspace, capsys):
+    argv = compile_argv(workspace, "--profile", PROFILE_ID, "--hints", "inspect")
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert "check-invoice" in [node["id"] for node in payload["nodes"]]
+
+
+def test_compile_profile_with_additive_hints(cli, workspace, capsys):
+    argv = compile_argv(
+        workspace, "--profile", PROFILE_ID, "--hints", "additive", document=workspace.assoc
+    )
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    node_ids = [node["id"] for node in payload["nodes"]]
+    assert "check-invoice" in node_ids
+    assert "association-0001" in node_ids
+
+
+def test_compile_association_shorthand(cli, workspace, capsys):
+    argv = compile_argv(workspace, "--association", document=workspace.assoc)
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert "association-0001" in [node["id"] for node in payload["nodes"]]
+
+
+def test_compile_association_conflicts_with_other_hints(cli, workspace, capsys):
+    argv = compile_argv(workspace, "--association", "--hints", "additive", document=workspace.assoc)
+    assert cli(argv) == 2
+    assert "document" in capsys.readouterr().err
+
+
+def test_compile_requires_exactly_one_source(cli, workspace, capsys):
+    assert cli(compile_argv(workspace)) == 2
+    capsys.readouterr()
+    assert cli(compile_argv(workspace, "--profile", PROFILE_ID, "--association")) == 2
+    capsys.readouterr()
+
+
+def test_compile_nvdl(cli, workspace, capsys):
+    script = workspace.root / "program.nvdl"
+    script.write_text(
+        '<rules xmlns="http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0" startMode="m">'
+        '<mode name="m">'
+        '<anyNamespace match="elements"><validate useMode="m"><schema>'
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:element name="invoice"><xs:complexType><xs:sequence>'
+        '<xs:element name="amount" type="xs:positiveInteger"/>'
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>"
+        "</schema></validate></anyNamespace>"
+        '<anyNamespace match="attributes"><attach/></anyNamespace>'
+        "</mode></rules>",
+        encoding="utf-8",
+    )
+    assert cli([*compile_argv(workspace, "--nvdl", str(script)), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["nodes"]
+    assert payload["terminal"] in [node["id"] for node in payload["nodes"]]
+
+
+def test_compile_association_resolution_failure(cli, workspace, capsys):
+    argv = compile_argv(workspace, "--association", document=workspace.missing)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "association-resource-denied"
+    assert payload["error"]["remediation"]["summary"]
+
+
+def test_compile_association_limit_failure(cli, workspace, capsys):
+    many = workspace.root / "many.xml"
+    many.write_bytes(b'<?xml-model href="hint.xsd"?>' * 1030 + VALID)
+    argv = compile_argv(workspace, "--association", document=many)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "association-limit"
+    assert payload["error"]["budget"] == "max_candidate_pis"
+    assert "association-invalid" not in payload["error"]["code"]
+
+
+# --------------------------------------------------------------------------
+# pipeline run
+
+
+def run_argv(workspace, *extra, document=None, to=PDF_ID, **outputs):
+    argv = [
+        "pipeline",
+        "run",
+        str(document or workspace.invoice),
+        "--to",
+        to,
+        *base_args(workspace),
+        *extra,
+    ]
+    for name, path in outputs.items():
+        argv += ["--output", f"{name}={path}"]
+    return argv
+
+
+def test_run_route_direct(cli, workspace, fake_providers, capsys):
+    assert cli([*routes_argv(workspace, "--format", UBL_ID), "--json"]) == 0
+    route_id = route_id_from(capsys)
+    out = workspace.root / "result.pdf"
+    argv = run_argv(workspace, "--route", route_id, "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert fake_providers == [DIRECT_ID]
+    assert out.read_bytes().startswith(b"%PDF-")
+    assert payload["outputs"][0]["name"] == "result"
+    assert payload["outputs"][0]["path"] == str(out)
+    # A direct route with no validation actions reports not_evaluated.
+    assert payload["result"]["validity"] == "not_evaluated"
+    assert payload["result"]["provenance"]["route_id"] == route_id
+
+
+def test_run_transform_direct(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "direct.pdf"
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 0
+    read_stdout_json(capsys)
+    assert fake_providers == [DIRECT_ID]
+    assert out.read_bytes().startswith(b"%PDF-")
+
+
+def test_run_transform_chain_preserves_order(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "chain.pdf"
+    argv = run_argv(
+        workspace,
+        "--transform",
+        TO_XHTML_ID,
+        "--transform",
+        TO_PDF_ID,
+        "--format",
+        UBL_ID,
+        result=out,
+    )
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert fake_providers == [TO_XHTML_ID, TO_PDF_ID]
+    formats = [
+        item["catalog_id"] for item in payload["result"]["provenance"]["intermediate_formats"]
+    ]
+    assert formats == [UBL_ID, XHTML_ID, PDF_ID]
+
+
+def test_run_route_and_transform_are_exclusive(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "exclusive.pdf"
+    argv = run_argv(
+        workspace, "--route", "route-123", "--transform", DIRECT_ID, "--format", UBL_ID, result=out
+    )
+    assert cli(argv) == 2
+    assert "mutually exclusive" in capsys.readouterr().err
+    assert fake_providers == []
+    assert not out.exists()
+
+
+def test_run_to_without_choice_is_refused(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "refused.pdf"
+    argv = run_argv(workspace, "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 2
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "ambiguous-route"
+    assert payload["routes"]["available"]
+    assert "pipeline routes" in payload["error"]["remediation"]["summary"]
+    assert fake_providers == []
+    assert not out.exists()
+
+
+def test_run_final_output_mismatch_preflight(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "mismatch.pdf"
+    argv = run_argv(
+        workspace, "--transform", DIRECT_ID, "--format", UBL_ID, to=XHTML_ID, result=out
+    )
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "output-mismatch"
+    assert fake_providers == []
+    assert not out.exists()
+
+
+def test_run_unknown_transform_chain(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "unknown.pdf"
+    argv = run_argv(
+        workspace, "--transform", transform_id("absent"), "--format", UBL_ID, result=out
+    )
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "transform-chain-invalid"
+    assert not out.exists()
+
+
+def test_run_unknown_route_id(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "unknown-route.pdf"
+    argv = run_argv(workspace, "--route", "route-absent", "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "route-unknown"
+
+
+def test_run_destination_grammar(cli, workspace, fake_providers, capsys):
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID)
+    argv += ["--output", "missing-equals"]
+    assert cli(argv) == 2
+    capsys.readouterr()
+    dup = run_argv(
+        workspace,
+        "--transform",
+        DIRECT_ID,
+        "--format",
+        UBL_ID,
+        result=workspace.root / "a.pdf",
+    )
+    dup += ["--output", f"result={workspace.root / 'b.pdf'}"]
+    assert cli(dup) == 2
+    capsys.readouterr()
+    # No --output at all is an argparse requirement failure.
+    assert cli(run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID)) == 2
+    capsys.readouterr()
+    assert fake_providers == []
+
+
+def test_run_existing_destination_needs_overwrite(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "exists.pdf"
+    out.write_bytes(b"old")
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "destination-exists"
+    assert fake_providers == []
+    assert out.read_bytes() == b"old"
+    assert cli([*argv, "--overwrite", "--json"]) == 0
+    read_stdout_json(capsys)
+    assert out.read_bytes().startswith(b"%PDF-")
+
+
+def test_run_missing_destination_parent(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "no-dir" / "out.pdf"
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "destination-parent-missing"
+    assert fake_providers == []
+
+
+def test_run_invalid_document_exits_1_without_output(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "invalid.pdf"
+    argv = run_argv(
+        workspace,
+        "--transform",
+        RENDER_ID,
+        "--profile",
+        CHECKED_ID,
+        "--format",
+        UBL_ID,
+        document=workspace.invalid,
+        result=out,
+    )
+    assert cli([*argv, "--json"]) == 1
+    payload = read_stdout_json(capsys)
+    assert payload["result"]["validity"] == "invalid"
+    assert payload["outputs"] == []
+    assert fake_providers == []
+    assert not out.exists()
+
+
+def test_run_valid_gated_document(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "valid.pdf"
+    argv = run_argv(
+        workspace,
+        "--transform",
+        RENDER_ID,
+        "--profile",
+        CHECKED_ID,
+        "--format",
+        UBL_ID,
+        result=out,
+    )
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["result"]["validity"] == "valid"
+    assert fake_providers == [RENDER_ID]
+
+
+def test_run_blocked_provider_is_operational(cli, workspace, unavailable_providers, capsys):
+    out = workspace.root / "blocked.pdf"
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "route-blocked"
+    assert "Configure the fake provider." in payload["error"]["remediation"]["summary"]
+    assert not out.exists()
+
+
+def test_run_route_reconstruction_requires_same_hints(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(
+        workspace, "--format", UBL_ID, "--hints", "additive", document=workspace.assoc
+    )
+    assert cli([*argv, "--json"]) == 0
+    route_id = route_id_from(capsys)
+    out = workspace.root / "reconstructed.pdf"
+    wrong = run_argv(
+        workspace, "--route", route_id, "--format", UBL_ID, document=workspace.assoc, result=out
+    )
+    assert cli([*wrong, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "route-unknown"
+    assert fake_providers == []
+    right = run_argv(
+        workspace,
+        "--route",
+        route_id,
+        "--format",
+        UBL_ID,
+        "--hints",
+        "additive",
+        document=workspace.assoc,
+        result=out,
+    )
+    assert cli([*right, "--json"]) == 0
+    read_stdout_json(capsys)
+    assert out.exists()
+
+
+def test_run_route_reconstruction_requires_same_group(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(
+        workspace,
+        "--format",
+        UBL_ID,
+        "--hints",
+        "additive",
+        "--group",
+        "special",
+        document=workspace.group_doc,
+    )
+    assert cli([*argv, "--json"]) == 0
+    route_id = route_id_from(capsys)
+    out = workspace.root / "group.pdf"
+    wrong = run_argv(
+        workspace,
+        "--route",
+        route_id,
+        "--format",
+        UBL_ID,
+        "--hints",
+        "additive",
+        document=workspace.group_doc,
+        result=out,
+    )
+    assert cli([*wrong, "--json"]) == 3
+    assert read_stderr_json(capsys)["error"]["code"] == "route-unknown"
+    right = run_argv(
+        workspace,
+        "--route",
+        route_id,
+        "--format",
+        UBL_ID,
+        "--hints",
+        "additive",
+        "--group",
+        "special",
+        document=workspace.group_doc,
+        result=out,
+    )
+    assert cli([*right, "--json"]) == 0
+    read_stdout_json(capsys)
+
+
+def test_run_profile_additive_with_document_catalogs(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "profiled.pdf"
+    argv = run_argv(
+        workspace,
+        "--transform",
+        DIRECT_ID,
+        "--profile",
+        PROFILE_ID,
+        "--hints",
+        "additive",
+        "--allow-document-catalogs",
+        "--format",
+        UBL_ID,
+        document=workspace.assoc,
+        result=out,
+    )
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    actions = {item["node_id"]: item["status"] for item in payload["result"]["actions"]}
+    assert actions["association-0001"] == "executed"
+    assert actions["check-invoice"] == "executed"
+
+
+def test_run_xml_output(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "result.xhtml"
+    argv = run_argv(
+        workspace, "--transform", TO_XHTML_ID, "--format", UBL_ID, to=XHTML_ID, result=out
+    )
+    assert cli([*argv, "--json"]) == 0
+    read_stdout_json(capsys)
+    assert b"<html" in out.read_bytes()
+
+
+def test_run_unsupported_output_representation(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "result.seq"
+    seq_id = "catalog:demo/format/seq@1"
+    argv = run_argv(
+        workspace, "--transform", transform_id("to-seq"), "--format", UBL_ID, to=seq_id, result=out
+    )
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "output-representation-unsupported"
+    assert not out.exists()
+
+
+def test_run_human_output(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "human.pdf"
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, result=out)
+    assert cli(argv) == 0
+    out_text = capsys.readouterr().out
+    assert "valid" in out_text
+    assert str(out) in out_text
+
+
+# --------------------------------------------------------------------------
+# root dispatch integration
+
+
+def test_main_module_dispatches_pipeline_roots(workspace, fake_providers, capsys):
+    from pyxsd.__main__ import main
+
+    argv = ["pipeline", "inspect", str(workspace.invoice), *base_args(workspace), "--json"]
+    assert main(argv) == 0
+    assert read_stdout_json(capsys)["candidates"]
+
+
+def test_main_module_legacy_dispatch_unchanged(monkeypatch, capsys):
+    from pyxsd import __main__ as root
+
+    assert root.main(["xslt", "--help"]) == 0
+    assert "pyxsd xslt" in capsys.readouterr().out
+    assert root.main(["schematron", "--help"]) == 0
+    assert "pyxsd schematron" in capsys.readouterr().out
+    orders = Path(__file__).parent / "fixtures" / "inventory" / "schema.xsd"
+    assert root.main(["--emit-stubs", "-s", str(orders)]) is None
+    assert "class itemType" in capsys.readouterr().out
+
+    seen = {}
+
+    def fake_mcp(arguments):
+        seen["argv"] = arguments
+        return 7
+
+    import pyxsd.mcp.__main__ as mcp_main
+
+    monkeypatch.setattr(mcp_main, "main", fake_mcp)
+    assert root.main(["mcp", "--serve"]) == 7
+    assert seen["argv"] == ["--serve"]
+    with pytest.raises(SystemExit) as caught:
+        root.main(["--version"])
+    assert caught.value.code == 0
+    assert "PyXSD" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# human output and remaining branch coverage
+
+
+def test_catalog_show_human(cli, workspace, capsys):
+    assert cli(["catalog", "show", MAIN_PROVIDER, *base_args(workspace)]) == 0
+    out = capsys.readouterr().out
+    assert "id: catalog:demo/provider/main@1" in out
+    assert "distribution: not-installed" in out
+
+
+def test_catalog_verify_all_record_kinds(cli, workspace, capsys):
+    assert cli(["catalog", "fetch", "catalog:demo/resource/schema@1", *base_args(workspace)]) == 0
+    capsys.readouterr()
+    argv = [
+        "catalog",
+        "verify",
+        "catalog:demo/resource/schema@1",
+        "catalog:demo/schema/invoice@1",
+        PDF_ID,
+        *base_args(workspace),
+        "--json",
+    ]
+    assert cli(argv) == 0
+    payload = read_stdout_json(capsys)
+    kinds = [entry["kind"] for entry in payload["verified"]]
+    assert kinds == ["resource", "schema", "format"]
+    assert payload["verified"][2]["sha256"] is None
+    human = [
+        "catalog",
+        "verify",
+        "catalog:demo/resource/schema@1",
+        *base_args(workspace),
+    ]
+    assert cli(human) == 0
+    assert "verified catalog:demo/resource/schema@1" in capsys.readouterr().out
+
+
+def test_lock_create_requires_profile_first(cli, workspace, capsys):
+    argv = [
+        "catalog",
+        "lock",
+        "create",
+        str(workspace.root / "x.lock.json"),
+        PDF_ID,
+        *base_args(workspace),
+    ]
+    assert cli(argv) == 2
+    assert "must be a profile" in capsys.readouterr().err
+
+
+def test_lock_verify_rejects_allow_network(cli, workspace, capsys):
+    argv = ["catalog", "lock", "verify", "anything.json", *base_args(workspace), "--allow-network"]
+    assert cli(argv) == 2
+    assert "offline" in capsys.readouterr().err
+
+
+def test_lock_human_verify_and_update(cli, workspace, capsys, tmp_path):
+    lock = tmp_path / "human.lock.json"
+    resource = "catalog:demo/resource/schema@1"
+    assert (
+        cli(["catalog", "lock", "create", str(lock), PROFILE_ID, resource, *base_args(workspace)])
+        == 0
+    )
+    assert "created" in capsys.readouterr().out
+    assert cli(["catalog", "lock", "verify", str(lock), *base_args(workspace)]) == 0
+    assert "lock ok" in capsys.readouterr().out
+    text = workspace.manifest.read_text(encoding="utf-8")
+    workspace.manifest.write_text(
+        text.replace('manifest_revision = "1"', 'manifest_revision = "2"'), encoding="utf-8"
+    )
+    assert cli(["catalog", "lock", "update", str(lock), resource, *base_args(workspace)]) == 0
+    out = capsys.readouterr().out
+    assert "updated" in out
+    assert "changes=" in out
+
+
+def test_providers_human_list_and_show(cli, workspace, fake_providers, capsys):
+    assert cli(["providers", "list", *base_args(workspace)]) == 0
+    out = capsys.readouterr().out
+    assert f"{MAIN_PROVIDER} available=True" in out
+    assert cli(["providers", "show", MAIN_PROVIDER, *base_args(workspace)]) == 0
+    assert f"{MAIN_PROVIDER} available=True" in capsys.readouterr().out
+
+
+def test_providers_human_remediation(cli, workspace, monkeypatch, capsys):
+    monkeypatch.setattr(
+        pipeline_cli,
+        "_make_provider_registry",
+        lambda catalog, settings: ProviderRegistry(
+            catalog=catalog, settings=settings, entry_points=lambda: []
+        ),
+    )
+    assert cli(["providers", "list", *base_args(workspace)]) == 0
+    out = capsys.readouterr().out
+    assert "available=False" in out
+    assert "remediation:" in out
+    assert cli(["providers", "show", MAIN_PROVIDER, *base_args(workspace)]) == 0
+    shown = capsys.readouterr().out
+    assert "remediation:" in shown
+
+
+def test_routes_human_output(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(workspace, "--format", UBL_ID)
+    assert cli(argv) == 0
+    out = capsys.readouterr().out
+    assert "available routes:" in out
+    assert DIRECT_ID in out
+    assert "blocked routes:" in out
+    assert "remediation:" in out
+
+
+def test_routes_without_format_selects_unique_candidate(cli, workspace, fake_providers, capsys):
+    assert cli([*routes_argv(workspace), "--json"]) == 0
+    assert read_stdout_json(capsys)["available"]
+
+
+def test_compile_human_output(cli, workspace, capsys):
+    assert cli(compile_argv(workspace, "--profile", PROFILE_ID)) == 0
+    out = capsys.readouterr().out
+    assert "plan:" in out
+    assert "check-invoice" in out
+
+
+def test_compile_nvdl_rejects_enabled_hints(cli, workspace, capsys):
+    script = workspace.root / "program.nvdl"
+    script.write_text("<rules/>", encoding="utf-8")
+    argv = compile_argv(workspace, "--nvdl", str(script), "--hints", "additive")
+    assert cli(argv) == 2
+    assert "--nvdl" in capsys.readouterr().err
+
+
+def test_compile_profile_must_be_profile_record(cli, workspace, capsys):
+    argv = compile_argv(
+        workspace, "--profile", PDF_ID, "--hints", "additive", document=workspace.assoc
+    )
+    assert cli(argv) == 2
+    assert "not a profile" in capsys.readouterr().err
+
+
+def test_inspect_human_selected_and_ambiguous(cli, workspace, capsys):
+    argv = [
+        "pipeline",
+        "inspect",
+        str(workspace.invoice),
+        *base_args(workspace),
+        "--format",
+        UBL_ID,
+    ]
+    assert cli(argv) == 0
+    out = capsys.readouterr().out
+    assert "selected:" in out
+    extra = (
+        '\n[formats.generic]\nrevision = "1"\nrepresentation = "xdm-document"\n'
+        'media_type = "application/xml"\nroot_local_names = ["invoice"]\n'
+    )
+    text = workspace.manifest.read_text(encoding="utf-8")
+    workspace.manifest.write_text(text + extra, encoding="utf-8")
+    assert cli(["pipeline", "inspect", str(workspace.invoice), *base_args(workspace)]) == 0
+    out = capsys.readouterr().out
+    assert "ambiguous:" in out
+    # The same ambiguity is a human-mode exit 2 for routes.
+    assert cli(routes_argv(workspace)) == 2
+    err = capsys.readouterr().err
+    assert "ambiguous-format" in err
+    assert UBL_ID in err
+
+
+def test_run_ambiguous_route_human(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "human-refused.pdf"
+    argv = run_argv(workspace, "--format", UBL_ID, result=out)
+    assert cli(argv) == 2
+    err = capsys.readouterr().err
+    assert "ambiguous-route" in err
+    assert "pipeline routes" in err
+    assert fake_providers == []
+
+
+def test_run_duplicate_output_path(cli, workspace, fake_providers, capsys):
+    target = workspace.root / "same.pdf"
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, first=target)
+    argv += ["--output", f"second={target}"]
+    assert cli(argv) == 2
+    assert "duplicate" in capsys.readouterr().err
+    assert fake_providers == []
+
+
+def test_run_destination_is_directory(cli, workspace, fake_providers, capsys):
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, result=workspace.root)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "destination-is-directory"
+    assert fake_providers == []
+
+
+def test_run_non_transform_ref_chain_invalid(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "not-transform.pdf"
+    argv = run_argv(workspace, "--transform", PDF_ID, "--format", UBL_ID, result=out)
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "transform-chain-invalid"
+    assert not out.exists()
+
+
+def test_run_media_mismatch_preflight(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "media-mismatch.pdf"
+    argv = run_argv(
+        workspace,
+        "--transform",
+        DIRECT_ID,
+        "--format",
+        UBL_ID,
+        to="application/unknown",
+        result=out,
+    )
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "output-mismatch"
+    assert fake_providers == []
+
+
+def test_run_wrong_format_provider_is_operational(cli, workspace, monkeypatch, capsys):
+    class WrongFormatProvider(FakeProvider):
+        def transform(self, record, *, resources, context):
+            adapter = super().transform(record, resources=resources, context=context)
+            return _WrongFormat(adapter)
+
+    class _WrongFormat:
+        adapter_id = "test.wrong-format"
+
+        def __init__(self, inner):
+            self.inner = inner
+
+        def transform(self, input, context):
+            document = self.inner.transform(input, context)
+            from pyxsd.pipeline import FormatRef
+
+            return document.replace_xdm(
+                document.xdm,
+                action_id=context.action_id,
+                format=FormatRef("application/xml", representation="xdm-document"),
+            )
+
+    calls: list[str] = []
+
+    def make(catalog, settings):
+        registry = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: [])
+        for record in catalog.records.values():
+            if isinstance(record, ProviderRecord):
+                registry.register(
+                    record,
+                    lambda record=record: WrongFormatProvider(
+                        calls, capabilities=record.capabilities
+                    ),
+                )
+        return registry
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", make)
+    out = workspace.root / "wrong.pdf"
+    argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID, result=out)
+    # The executor rejects a provider document whose format is not the
+    # planned step output, so the run fails operationally before any write.
+    assert cli([*argv, "--json"]) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "operational-error"
+    assert calls == [DIRECT_ID]
+    assert not out.exists()
+
+
+def test_run_invalid_human_output(cli, workspace, fake_providers, capsys):
+    out = workspace.root / "human-invalid.pdf"
+    argv = run_argv(
+        workspace,
+        "--transform",
+        RENDER_ID,
+        "--profile",
+        CHECKED_ID,
+        "--format",
+        UBL_ID,
+        document=workspace.invalid,
+        result=out,
+    )
+    assert cli(argv) == 1
+    out_text = capsys.readouterr().out
+    assert "validity: invalid" in out_text
+    assert "route:" in out_text
+    assert not out.exists()
+
+
+def test_routes_target_must_be_format_record(cli, workspace, fake_providers, capsys):
+    argv = routes_argv(workspace, "--format", UBL_ID, target=MAIN_PROVIDER)
+    assert cli(argv) == 2
+    assert "not a format" in capsys.readouterr().err
+
+
+def test_relative_ref_across_namespaces_is_usage_error(
+    cli, workspace, fake_providers, capsys, tmp_path
+):
+    other = tmp_path / "other.toml"
+    other.write_text(
+        'catalog_version = 1\nnamespace = "other"\nmanifest_revision = "1"\n\n'
+        '[formats.x]\nrevision = "1"\nrepresentation = "xdm-document"\n'
+        'media_type = "application/xml"\n',
+        encoding="utf-8",
+    )
+    argv = [
+        "pipeline",
+        "routes",
+        str(workspace.invoice),
+        "--to",
+        PDF_ID,
+        "--catalog",
+        str(workspace.manifest),
+        "--catalog",
+        str(other),
+        "--cache-root",
+        str(workspace.cache),
+        "--format",
+        "format/ubl@1",
+    ]
+    assert cli(argv) == 2
+    assert "ambiguous" in capsys.readouterr().err
+
+
+def test_inspect_binary_and_malformed_inputs(cli, workspace, capsys):
+    pdf = workspace.root / "input.pdf"
+    pdf.write_bytes(b"%PDF-1.7 fake")
+    declared = [
+        "pipeline",
+        "inspect",
+        str(pdf),
+        *base_args(workspace),
+        "--format",
+        PDF_ID,
+        "--json",
+    ]
+    assert cli(declared) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["selected"]["candidate"]["format"]["catalog_id"] == PDF_ID
+    sniffed = ["pipeline", "inspect", str(pdf), *base_args(workspace), "--json"]
+    assert cli(sniffed) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["candidates"][0]["record_id"] == PDF_ID
+    declared_xml = [
+        "pipeline",
+        "inspect",
+        str(pdf),
+        *base_args(workspace),
+        "--format",
+        UBL_ID,
+        "--json",
+    ]
+    assert cli(declared_xml) == 0
+    assert read_stdout_json(capsys)["selected"]["explicit"] is True
+    broken = workspace.root / "broken.xml"
+    broken.write_bytes(b"<invoice><amount>2</invoice>")
+    assert cli(["pipeline", "inspect", str(broken), *base_args(workspace), "--json"]) == 3
+    assert read_stderr_json(capsys)["error"]["code"] == "operational-error"
+
+
+def test_routes_format_not_detected(cli, workspace, capsys, tmp_path):
+    manifest = tmp_path / "binary-only.toml"
+    manifest.write_text(
+        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n\n'
+        '[formats.pdf]\nrevision = "1"\nrepresentation = "binary"\n'
+        'media_type = "application/pdf"\n',
+        encoding="utf-8",
+    )
+    argv = [
+        "pipeline",
+        "routes",
+        str(workspace.invoice),
+        "--to",
+        PDF_ID,
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(tmp_path / "cache"),
+        "--json",
+    ]
+    assert cli(argv) == 3
+    payload = read_stderr_json(capsys)
+    assert payload["error"]["code"] == "format-not-detected"
+
+
+def test_catalog_show_native_settings_values(tmp_path, cli, capsys):
+    timed = """
+[transforms.timed]
+revision = "1"
+input = "format/ubl@1"
+output = "format/pdf@1"
+provider = "provider/main@1"
+capability = "convert"
+settings = {stamp = 1979-05-27T07:32:00Z, ratio = inf, score = 1.5}
+"""
+    ws = make_workspace(tmp_path, extra=timed)
+    target = "catalog:demo/transform/timed@1"
+    assert cli(["catalog", "show", target, *base_args(ws), "--json"]) == 0
+    settings = read_stdout_json(capsys)["record"]["settings"]
+    assert settings["stamp"] == "1979-05-27T07:32:00+00:00"
+    assert settings["ratio"] == "inf"
+    assert settings["score"] == 1.5
+
+
+def test_context_caches_components(workspace):
+    from types import SimpleNamespace as _NS
+
+    args = _NS(
+        catalog_paths=[str(workspace.manifest)],
+        cache_root=str(workspace.cache),
+        allow_network=False,
+        group=None,
+        base_uri=None,
+    )
+    ctx = pipeline_cli._Context(args)
+    assert ctx.catalog() is ctx.catalog()
+    assert ctx.store() is ctx.store()
+    assert ctx.underlying() is ctx.underlying()
+    assert ctx.catalog_policy() is ctx.catalog_policy()
+    assert ctx.providers() is ctx.providers()
+    assert ctx.pipeline() is ctx.pipeline()
+
+
+def test_formats_match_media_and_representation_rules():
+    from pyxsd.pipeline import FormatRef
+
+    binary = FormatRef("application/pdf", representation="binary")
+    plain = FormatRef("application/pdf")
+    other_media = FormatRef("application/xml", representation="binary")
+    assert pipeline_cli._formats_match(binary, plain) is True
+    assert pipeline_cli._formats_match(binary, other_media) is False

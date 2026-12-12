@@ -1,0 +1,1267 @@
+"""``pipeline``, ``catalog``, and ``providers`` command-line surfaces.
+
+This module implements the D6 CLI contract: one shared catalog/config
+parser parent feeds catalog listing and fetching, lock management, provider
+probes, and pipeline inspection, route listing, compilation, and runs.
+
+Exit codes are 0 for success or help, 1 for a completed run whose validity
+is invalid, 2 for usage errors and ambiguous selections, and 3 for
+operational, resource, provider, and I/O failures. Errors are projected
+through the same bounded presentation DTOs as the Python surface, so
+specific codes (for example D5 association resolution and limit codes)
+keep their identity and remediation instead of flattening into a generic
+failure.
+
+Only the fetch and lock commands mutate cache or lock state. Inspection,
+listing, showing, routing, compilation, verification, and provider probes
+create no document output and no lock file. A pipeline run writes only to
+explicit ``--output NAME=PATH`` destinations, requires ``--overwrite`` to
+replace an existing file, and performs no transform when destination
+preflight fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, fields, is_dataclass
+from datetime import date, datetime, time
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from tempfile import gettempdir
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+from pyxsd.catalog.ids import CatalogKind, CatalogRef
+from pyxsd.catalog.policy import CatalogResourcePolicy
+from pyxsd.catalog.records import (
+    FormatRecord,
+    ProfileRecord,
+    ProviderRecord,
+    ResourceRecord,
+    SchemaRecord,
+    TransformRecord,
+)
+from pyxsd.pipeline.errors import Remediation
+from pyxsd.pipeline.presentation import (
+    ProviderProbeDTO,
+    RemediationDTO,
+    present_error,
+    present_inspection,
+    present_plan,
+    present_result,
+    present_routes,
+)
+from pyxsd.pipeline.routes import RoutePlanningError
+from pyxsd.resource_refs import resolve_reference
+
+__all__ = ["main"]
+
+_HINTS = ("off", "inspect", "additive", "document")
+
+
+class _CliError(Exception):
+    """A CLI-native failure with a stable code and optional exit override."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str | None = None,
+        *,
+        exit_code: int | None = None,
+        remediation: str | None = None,
+    ) -> None:
+        self.code = code
+        self.exit_code = exit_code
+        self.remediation = Remediation(remediation) if remediation is not None else None
+        super().__init__(message or code)
+
+
+class _UsageError(_CliError):
+    """An argument or option-combination error (exit 2)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("usage", message, exit_code=2)
+
+
+class _AmbiguousFormat(Exception):
+    """Format inspection tied at the top score; carries the inspection DTO."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+        super().__init__("ambiguous-format")
+
+
+class _AmbiguousRoute(Exception):
+    """A ``--to`` run without an explicit route or transform choice."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+        super().__init__("ambiguous-route")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise _UsageError(message)
+
+
+class _CliCatalogPolicy(CatalogResourcePolicy):
+    """Catalog policy that also reads ``file:`` URIs through local paths.
+
+    Document associations resolve relative hrefs against the document's
+    ``file:`` base URI, producing file URIs the HTTPS-capable underlying
+    policy refuses. Converting those URIs to plain local paths here keeps
+    one authorized read path for local documents while catalog and network
+    reads keep their normal policy handling.
+    """
+
+    def read(self, source, *, base, purpose):
+        resolved = resolve_reference(source, base=base, resolve_symlinks=False) if base else source
+        if isinstance(resolved, str) and resolved.startswith("file:"):
+            return super().read(url2pathname(urlsplit(resolved).path), base=None, purpose=purpose)
+        return super().read(source, base=base, purpose=purpose)
+
+
+def _make_policy(allow_network: bool):
+    """Build the underlying resource policy for one invocation."""
+    from pyxsd.remote import RemoteResourcePolicy
+
+    return RemoteResourcePolicy(
+        allow_remote_hints=allow_network,
+        allow_local_remote=allow_network,
+    )
+
+
+def _make_provider_registry(catalog, settings):
+    """Build the provider registry for one invocation."""
+    from pyxsd.providers.registry import ProviderRegistry
+
+    return ProviderRegistry(catalog=catalog, settings=settings)
+
+
+class _Context:
+    """Lazily built catalog, store, policies, and pipeline for one command."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self._catalog: Any = None
+        self._store: Any = None
+        self._policy: Any = None
+        self._underlying: Any = None
+        self._providers: Any = None
+        self._pipeline: Any = None
+
+    @property
+    def settings(self):
+        from pyxsd.catalog.settings import CatalogSettings, FetchMode
+
+        return CatalogSettings(
+            cache_root=self.args.cache_root,
+            fetch_mode=FetchMode.ON_DEMAND if self.args.allow_network else FetchMode.OFFLINE,
+        )
+
+    def catalog(self):
+        if self._catalog is None:
+            from pyxsd.catalog.registry import Catalog
+            from pyxsd.catalog.sources import FileCatalogSource
+
+            if self.args.catalog_paths:
+                self._catalog = Catalog.load(
+                    [FileCatalogSource(path) for path in self.args.catalog_paths],
+                    settings=self.settings,
+                )
+            else:
+                self._catalog = Catalog.discover(settings=self.settings)
+        return self._catalog
+
+    def store(self):
+        if self._store is None:
+            from pyxsd.catalog.cache import ResourceCache
+            from pyxsd.catalog.resources import VerifiedResourceStore
+
+            root = (
+                self.args.cache_root
+                or self.settings.cache_root
+                or str(Path(gettempdir()) / "pyxsd-pipeline-cache")
+            )
+            self._store = VerifiedResourceStore(ResourceCache(root))
+        return self._store
+
+    def underlying(self):
+        if self._underlying is None:
+            self._underlying = _make_policy(bool(self.args.allow_network))
+        return self._underlying
+
+    def catalog_policy(self):
+        if self._policy is None:
+            self._policy = _CliCatalogPolicy(
+                self.catalog(),
+                self.underlying(),
+                store=self.store(),
+                fetch_mode=self.settings.fetch_mode,
+            )
+        return self._policy
+
+    def providers(self):
+        if self._providers is None:
+            self._providers = _make_provider_registry(self.catalog(), self.settings)
+        return self._providers
+
+    def pipeline(self):
+        if self._pipeline is None:
+            from pyxsd.pipeline.facade import Pipeline
+
+            self._pipeline = Pipeline(
+                catalog=self.catalog(),
+                providers=self.providers(),
+                resource_policy=self.catalog_policy(),
+            )
+        return self._pipeline
+
+
+def _json_text(payload: object) -> str:
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+
+def _emit(payload: object) -> None:
+    print(_json_text(payload))
+
+
+def _error_payload(exc: BaseException) -> dict[str, Any]:
+    payload = asdict(present_error(exc))
+    if isinstance(exc, _CliError) and exc.exit_code is not None:
+        payload["exit_code"] = exc.exit_code
+        payload["operational"] = exc.exit_code == 3
+    return payload
+
+
+def _render_error(
+    exc: BaseException, *, json_mode: bool, extra: Mapping[str, Any] | None = None
+) -> int:
+    payload = _error_payload(exc)
+    if json_mode:
+        body: dict[str, Any] = {"error": payload}
+        if extra is not None:
+            body.update(extra)
+        print(_json_text(body), file=sys.stderr)
+    else:
+        print(f"pyxsd: error: {payload['code']}: {payload['message']}", file=sys.stderr)
+        remediation = payload["remediation"]
+        if remediation is not None:
+            print(f"  {remediation['summary']}", file=sys.stderr)
+    return int(payload["exit_code"])
+
+
+def _render_ambiguous_format(error: _AmbiguousFormat, *, json_mode: bool) -> int:
+    exc = RoutePlanningError(
+        "ambiguous-format",
+        "the source format is ambiguous; select one explicitly with --format REF",
+        remediation=Remediation(
+            "Run 'pipeline inspect' and pass --format with the full catalog "
+            "reference of the candidate to use."
+        ),
+    )
+    if json_mode:
+        return _render_error(exc, json_mode=True, extra={"inspection": error.payload})
+    print(
+        "pyxsd: error: ambiguous-format: the source format is ambiguous; "
+        "select one explicitly with --format REF",
+        file=sys.stderr,
+    )
+    for candidate in error.payload["candidates"]:
+        label = candidate["record_id"] or candidate["format"]["media_type"]
+        print(f"  {candidate['candidate_id']} {label} score={candidate['score']}", file=sys.stderr)
+    return 2
+
+
+def _render_ambiguous_route(error: _AmbiguousRoute, *, json_mode: bool) -> int:
+    exc = RoutePlanningError(
+        "ambiguous-route",
+        "--to alone never executes; pass --route ID or --transform REF",
+        remediation=Remediation(
+            "Run 'pipeline routes' with the same options, then pass one of "
+            "the returned route IDs with --route or name the exact "
+            "transforms with --transform."
+        ),
+    )
+    if json_mode:
+        return _render_error(exc, json_mode=True, extra={"routes": error.payload})
+    print(
+        "pyxsd: error: ambiguous-route: --to alone never executes; "
+        "pass --route ID or --transform REF",
+        file=sys.stderr,
+    )
+    for route in error.payload["available"]:
+        steps = " -> ".join(step["transform_id"] for step in route["steps"])
+        print(f"  {route['id']}: {steps}", file=sys.stderr)
+    print("Run 'pipeline routes' to list routes, then rerun with --route ID.", file=sys.stderr)
+    return 2
+
+
+# ---------------------------------------------------------------------------
+# Catalog record projection
+
+
+def _json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): _json_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _json_value(getattr(value, field.name))
+            for field in fields(value)
+            if not field.name.startswith("_")
+        }
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    return str(value)
+
+
+def _record_dict(record: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for field in fields(record):
+        result[field.name] = _json_value(getattr(record, field.name))
+    result["id"] = str(record.id)
+    result["kind"] = record.id.kind.value
+    return result
+
+
+def _probe_dict(probe: Any) -> dict[str, Any]:
+    remediation = probe.remediation
+    rem_dto = (
+        RemediationDTO(
+            remediation.summary,
+            adapter_id=remediation.adapter_id,
+            capabilities=tuple(remediation.capabilities),
+            configuration_keys=tuple(remediation.configuration_keys),
+            documentation_links=tuple(remediation.documentation_links),
+            alternatives=tuple(remediation.alternatives),
+        )
+        if remediation is not None
+        else None
+    )
+    dto = ProviderProbeDTO(
+        str(probe.provider_id),
+        available=probe.available,
+        capabilities=tuple(sorted(probe.capabilities)),
+        observed_name=probe.observed_name,
+        observed_version=probe.observed_version,
+        details=tuple(sorted(probe.details.items())),
+        remediation=rem_dto,
+    )
+    return asdict(dto)
+
+
+def _fetch_views(ctx: _Context, refs: Sequence[str]):
+    """Fetch and eagerly verify resource views, honoring the network gate.
+
+    Bulk catalog fetch can retrieve remotely on a miss, so the CLI gates
+    URL-backed records itself: without ``--allow-network`` only verified
+    cache hits are served. Local records always read and verify their file.
+    """
+    from pyxsd.catalog.errors import ResourceUnavailable
+
+    catalog = ctx.catalog()
+    texts: list[str] = []
+    for ref in refs:
+        completed = _catalog_ref(ref, catalog)
+        text = str(completed) if completed is not None else ref
+        texts.append(text)
+        if not ctx.args.allow_network:
+            record = catalog.resolve(text)
+            if isinstance(record, ResourceRecord) and record.url is not None:
+                object_path = ctx.store().cache.root / "objects" / "sha256" / record.sha256
+                if not object_path.exists():
+                    summary = (
+                        f"the catalog resource {record.url} is not in the verified cache; "
+                        "run 'catalog fetch --allow-network' to retrieve it deliberately"
+                    )
+                    raise ResourceUnavailable(summary, remediation=Remediation(summary))
+    views = catalog.fetch(texts, ctx.store(), ctx.catalog_policy())
+    for view in views:
+        view.read_bytes()
+    return views
+
+
+def _resolve_record(ctx: _Context, text: str):
+    catalog = ctx.catalog()
+    completed = _catalog_ref(text, catalog)
+    return catalog.resolve(completed if completed is not None else text)
+
+
+# ---------------------------------------------------------------------------
+# catalog commands
+
+
+def _cmd_catalog_list(ctx: _Context, args: argparse.Namespace) -> int:
+    catalog = ctx.catalog()
+    records = sorted(catalog.records.values(), key=lambda record: str(record.id))
+    if args.kind is not None:
+        records = [record for record in records if record.id.kind.value == args.kind]
+    if args.json:
+        _emit(
+            {
+                "records": [_record_dict(record) for record in records],
+                "total": len(records),
+                "aliases": dict(catalog.aliases),
+                "sources": list(catalog.sources),
+            }
+        )
+    else:
+        for record in records:
+            print(f"{record.id} ({record.id.kind.value})")
+    return 0
+
+
+def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
+    record = _resolve_record(ctx, args.ref)
+    payload = {"record": _record_dict(record)}
+    if args.json:
+        _emit(payload)
+    else:
+        for key, value in payload["record"].items():
+            text = str(value)
+            print(f"{key}: {text[:200]}")
+    return 0
+
+
+def _cmd_catalog_fetch(ctx: _Context, args: argparse.Namespace) -> int:
+    views = _fetch_views(ctx, args.refs)
+    fetched = [
+        {"id": str(view.record_id), "sha256": view.source_digest, "source": view.source}
+        for view in views
+    ]
+    if args.json:
+        _emit({"fetched": fetched})
+    else:
+        for entry in fetched:
+            print(f"fetched {entry['id']} sha256={entry['sha256'][:12]}")
+    return 0
+
+
+def _cmd_catalog_verify(ctx: _Context, args: argparse.Namespace) -> int:
+    if args.allow_network:
+        raise _UsageError("catalog verify is offline-only; remove --allow-network")
+    entries: list[dict[str, Any]] = []
+    for ref in args.refs:
+        record = _resolve_record(ctx, ref)
+        if isinstance(record, ResourceRecord):
+            view = _fetch_views(ctx, [str(record.id)])[0]
+            entries.append(
+                {
+                    "id": str(record.id),
+                    "kind": "resource",
+                    "sha256": view.source_digest,
+                    "source": view.source,
+                }
+            )
+        elif isinstance(record, SchemaRecord):
+            view = _fetch_views(ctx, [str(record.resource.to_id())])[0]
+            entries.append(
+                {
+                    "id": str(record.id),
+                    "kind": "schema",
+                    "sha256": view.source_digest,
+                    "source": view.source,
+                }
+            )
+        else:
+            entries.append(
+                {"id": str(record.id), "kind": record.id.kind.value, "sha256": None, "source": None}
+            )
+    if args.json:
+        _emit({"verified": entries, "total": len(entries)})
+    else:
+        for entry in entries:
+            print(f"verified {entry['id']} sha256={entry['sha256'] or 'present'}")
+    return 0
+
+
+def _read_lock(path_text: str):
+    from pyxsd.catalog.lock import CatalogLock
+
+    return CatalogLock.from_json(Path(path_text).read_text(encoding="utf-8"))
+
+
+def _lock_change_dicts(changes) -> list[dict[str, Any]]:
+    return [
+        {
+            "pointer": change.pointer,
+            "kind": change.kind,
+            "before": change.before,
+            "after": change.after,
+        }
+        for change in changes
+    ]
+
+
+def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.lock import CatalogLock
+
+    lock_path = Path(args.lock)
+    if lock_path.exists():
+        raise _CliError(
+            "lock-exists",
+            f"lock file already exists: {lock_path}",
+            exit_code=3,
+            remediation="Remove the existing lock file or run 'catalog lock update' to refresh it.",
+        )
+    catalog = ctx.catalog()
+    profile = _resolve_record(ctx, args.refs[0])
+    if not isinstance(profile, ProfileRecord):
+        raise _UsageError("the first REF for 'catalog lock create' must be a profile")
+    views = _fetch_views(ctx, args.refs[1:]) if len(args.refs) > 1 else ()
+    view_ids = {str(view.record_id) for view in views}
+    aliases = [
+        key
+        for key, target in sorted(catalog.aliases.items())
+        if target == str(profile.id) or target in view_ids
+    ]
+    lock = CatalogLock.create(catalog, profile, aliases=aliases, resources=views)
+    lock_path.write_text(lock.to_json(), encoding="utf-8")
+    if args.json:
+        _emit(
+            {
+                "lock": str(lock_path),
+                "profile": str(profile.id),
+                "resources": sorted(view_ids),
+                "lock_json": lock.to_json(),
+            }
+        )
+    else:
+        print(f"created {lock_path} profile={profile.id} resources={len(views)}")
+    return 0
+
+
+def _cmd_lock_verify(ctx: _Context, args: argparse.Namespace) -> int:
+    if args.allow_network:
+        raise _UsageError("catalog lock verify is offline-only; remove --allow-network")
+    lock = _read_lock(args.lock)
+    changes = lock.verify(ctx.catalog())
+    lock.resolve(ctx.catalog(), policy=ctx.catalog_policy())
+    if args.json:
+        _emit({"lock": args.lock, "changes": _lock_change_dicts(changes)})
+    else:
+        print(f"lock ok: {args.lock} changes={len(changes)}")
+    return 0
+
+
+def _cmd_lock_update(ctx: _Context, args: argparse.Namespace) -> int:
+    lock = _read_lock(args.lock)
+    views = _fetch_views(ctx, args.refs)
+    updated = lock.update(ctx.catalog(), resources=views)
+    Path(args.lock).write_text(updated.lock.to_json(), encoding="utf-8")
+    changes = _lock_change_dicts(updated.changes)
+    if args.json:
+        _emit({"lock": args.lock, "changes": changes, "lock_json": updated.lock.to_json()})
+    else:
+        print(f"updated {args.lock} changes={len(changes)}")
+        for change in updated.changes:
+            print(f"  {change.pointer} {change.kind}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# providers commands
+
+
+def _cmd_providers_list(ctx: _Context, args: argparse.Namespace) -> int:
+    catalog = ctx.catalog()
+    registry = ctx.providers()
+    records = sorted(
+        (record for record in catalog.records.values() if isinstance(record, ProviderRecord)),
+        key=lambda record: str(record.id),
+    )
+    entries = []
+    for record in records:
+        probe = registry.probe(record)
+        entries.append({"record": _record_dict(record), "probe": _probe_dict(probe)})
+    if args.json:
+        _emit({"providers": entries, "total": len(entries)})
+    else:
+        for entry in entries:
+            probe = entry["probe"]
+            print(
+                f"{entry['record']['id']} available={probe['available']} "
+                f"capabilities={','.join(probe['capabilities'])}"
+            )
+            if probe["remediation"] is not None:
+                print(f"  remediation: {probe['remediation']['summary']}")
+    return 0
+
+
+def _cmd_providers_show(ctx: _Context, args: argparse.Namespace) -> int:
+    record = _resolve_record(ctx, args.ref)
+    if not isinstance(record, ProviderRecord):
+        raise _UsageError(f"{args.ref} is not a provider record")
+    probe = _probe_dict(ctx.providers().probe(record))
+    if args.json:
+        _emit({"record": _record_dict(record), "probe": probe})
+    else:
+        print(
+            f"{record.id} available={probe['available']} capabilities={','.join(probe['capabilities'])}"
+        )
+        if probe["remediation"] is not None:
+            print(f"  remediation: {probe['remediation']['summary']}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# pipeline shared helpers
+
+
+def _catalog_ref(text: str, catalog) -> CatalogRef | None:
+    if text.startswith("catalog:"):
+        return CatalogRef.parse(text)
+    if "@" in text and "/" in text:
+        namespaces = {record.namespace for record in catalog.records.values()}
+        if len(namespaces) == 1:
+            return CatalogRef.parse(text, next(iter(namespaces)))
+        raise _CliError(
+            "ambiguous-namespace",
+            f"relative reference {text!r} is ambiguous across catalog namespaces",
+            exit_code=2,
+            remediation="Pass a full catalog: reference naming one namespace.",
+        )
+    return None
+
+
+def _format_ref(record: FormatRecord):
+    from pyxsd.pipeline.values import FormatRef
+
+    return FormatRef(
+        record.media_type or "application/octet-stream",
+        catalog_id=str(record.id),
+        representation=record.representation,
+    )
+
+
+def _format_from_text(ctx: _Context, text: str):
+    catalog = ctx.catalog()
+    ref = _catalog_ref(text, catalog)
+    if ref is not None:
+        record = catalog.resolve(ref)
+        if not isinstance(record, FormatRecord):
+            raise _UsageError(f"{text} is not a format record")
+        return _format_ref(record)
+    matches = [
+        record
+        for record in catalog.records.values()
+        if isinstance(record, FormatRecord) and (record.media_type or "") == text.strip().lower()
+    ]
+    if len(matches) == 1:
+        return _format_ref(matches[0])
+    if len(matches) > 1:
+        ids = ", ".join(sorted(str(record.id) for record in matches))
+        raise _CliError(
+            "ambiguous-format",
+            f"media type {text!r} matches multiple catalog formats: {ids}",
+            exit_code=2,
+            remediation="Pass a full catalog format reference such as "
+            "catalog:<namespace>/format/<name>@<revision>.",
+        )
+    from pyxsd.pipeline.values import FormatRef
+
+    return FormatRef(text.strip().lower())
+
+
+def _profile_ref(ctx: _Context, text: str) -> CatalogRef:
+    ref = _catalog_ref(text, ctx.catalog())
+    if ref is None:
+        raise _UsageError(
+            "--profile expects a catalog reference such as catalog:<namespace>/profile/<name>@<revision>"
+        )
+    return ref
+
+
+def _settings(args: argparse.Namespace, default: str):
+    from pyxsd.associations.model import AssociationSettings, HintMode
+
+    return AssociationSettings(
+        hints=HintMode(args.hints or default),
+        group=args.group,
+        allow_document_catalogs=bool(args.allow_document_catalogs),
+    )
+
+
+def _load_document(ctx: _Context, text: str, declared):
+    from pyxsd.pipeline.documents import PipelineDocument
+    from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
+    from pyxsd.xdm import as_xdm
+    from pyxsd.xdm.nodes import XdmDocument
+
+    path = Path(text)
+    data = path.read_bytes()
+    base = ctx.args.base_uri or path.absolute().as_uri()
+    source = SourceRef(text, base, sha256(data).hexdigest())
+    if declared is not None and declared.representation == "binary":
+        return PipelineDocument(as_xdm(data), declared, provenance=DocumentProvenance(source))
+    try:
+        tree = XdmDocument.parse(BytesIO(data), document_uri=base, base_uri=base)
+    except Exception:
+        if data.lstrip()[:1] == b"<":
+            raise
+        fallback = declared or FormatRef("application/octet-stream", representation="binary")
+        return PipelineDocument(as_xdm(data), fallback, provenance=DocumentProvenance(source))
+    fmt = declared or FormatRef("application/xml", representation="xdm-document")
+    return PipelineDocument((tree,), fmt, provenance=DocumentProvenance(source))
+
+
+def _select_source(ctx: _Context, pipeline, document, declared):
+    if declared is not None:
+        return declared
+    inspection = pipeline.inspect(document)
+    candidates = inspection.formats.candidates
+    if not candidates:
+        raise _CliError(
+            "format-not-detected",
+            "no catalog format record matches the input document",
+            exit_code=3,
+            remediation="Pass --format REF with an explicit catalog format, "
+            "or declare matching format records in the catalog.",
+        )
+    if inspection.formats.ambiguous:
+        raise _AmbiguousFormat(asdict(present_inspection(inspection)))
+    return inspection.select(candidates[0].candidate_id)
+
+
+def _association_program(ctx: _Context, document, profile, settings):
+    from pyxsd.associations.compiler import AssociationCompiler
+
+    return AssociationCompiler(
+        catalog=ctx.catalog(),
+        verified_store=ctx.store(),
+        resource_policy=ctx.catalog_policy(),
+    ).compile(document, profile=profile, settings=settings)
+
+
+def _resolved_profile(ctx: _Context, text: str):
+    from pyxsd.catalog.overlays import ProfileOverlay
+
+    record = ctx.catalog().resolve(_profile_ref(ctx, text))
+    if not isinstance(record, ProfileRecord):
+        raise _UsageError(f"{text} is not a profile record")
+    return ProfileOverlay(str(record.id), (), overlay_id="pipeline").apply(record)
+
+
+# ---------------------------------------------------------------------------
+# pipeline inspect / routes / compile
+
+
+def _cmd_pipeline_inspect(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.associations.model import AssociationSettings, HintMode
+    from pyxsd.pipeline.facade import Pipeline
+
+    hints = args.hints or "inspect"
+    if hints not in ("off", "inspect"):
+        raise _UsageError(
+            "pipeline inspect accepts --hints off or --hints inspect (INSPECT mode); "
+            "enabled hints resolve resources and belong to pipeline routes, run, or compile"
+        )
+    declared = _format_from_text(ctx, args.format) if args.format is not None else None
+    document = _load_document(ctx, args.input, declared)
+    pipeline = Pipeline(catalog=ctx.catalog())
+    inspection = pipeline.inspect(
+        document,
+        source_format=declared,
+        association_settings=AssociationSettings(hints=HintMode(hints), group=args.group),
+    )
+    dto = present_inspection(inspection)
+    if args.json:
+        _emit(asdict(dto))
+    else:
+        print(f"source: {dto.source.source_id}")
+        for candidate in dto.candidates:
+            label = candidate.record_id or candidate.format.media_type
+            print(f"  {candidate.candidate_id} {label} score={candidate.score}")
+        if dto.selected is not None:
+            print(f"selected: {dto.selected.candidate.candidate_id}")
+        elif dto.ambiguous:
+            print("ambiguous: select a format explicitly with --format REF")
+        assert dto.associations is not None
+        print(f"associations: {dto.associations.total_associations}")
+    return 0
+
+
+def _routes_human(payload: dict[str, Any]) -> None:
+    for label, routes in (("available", payload["available"]), ("blocked", payload["blocked"])):
+        print(f"{label} routes: {len(routes)}")
+        for route in routes:
+            steps = " -> ".join(step["transform_id"] for step in route["steps"])
+            print(f"  {route['id']}: {steps}")
+            for item in route["remediation"]:
+                print(f"    remediation: {item['summary']}")
+
+
+def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
+    pipeline = ctx.pipeline()
+    declared = _format_from_text(ctx, args.format) if args.format is not None else None
+    document = _load_document(ctx, args.input, declared)
+    source = _select_source(ctx, pipeline, document, declared)
+    target = _format_from_text(ctx, args.to)
+    profile = _profile_ref(ctx, args.profile) if args.profile is not None else None
+    routes = pipeline.routes(
+        document,
+        target,
+        source=source,
+        profile=profile,
+        association_settings=_settings(args, "off"),
+    )
+    payload = asdict(present_routes(routes))
+    if args.json:
+        _emit(payload)
+    else:
+        _routes_human(payload)
+    return 0
+
+
+def _cmd_pipeline_compile(ctx: _Context, args: argparse.Namespace) -> int:
+    pipeline = ctx.pipeline()
+    document = _load_document(ctx, args.input, None)
+    if args.nvdl is not None:
+        if args.hints in ("additive", "document"):
+            raise _UsageError("--hints additive|document cannot be combined with --nvdl")
+        from pyxsd.nvdl import compile as nvdl_compile
+
+        program = nvdl_compile(args.nvdl, resource_policy=ctx.underlying())
+        plan = pipeline.compile(program, document=document)
+    elif args.association:
+        hints = args.hints or "document"
+        if hints != "document":
+            raise _UsageError(
+                "--association is shorthand for --hints document and cannot be "
+                "combined with a different --hints mode"
+            )
+        program = _association_program(ctx, document, None, _settings(args, "document"))
+        plan = pipeline.compile(program, document=document)
+    elif (args.hints or "off") in ("additive", "document"):
+        program = _association_program(
+            ctx, document, _resolved_profile(ctx, args.profile), _settings(args, "off")
+        )
+        plan = pipeline.compile(program, document=document)
+    else:
+        plan = pipeline.compile(_profile_ref(ctx, args.profile), document=document)
+    payload = asdict(present_plan(plan))
+    if args.json:
+        _emit(payload)
+    else:
+        print(f"plan: {payload['identity']}")
+        print(f"terminal: {payload['terminal']}")
+        print(f"nodes: {payload['total_nodes']}")
+        for node in payload["nodes"]:
+            print(f"  {node['id']} ({node['kind']})")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# pipeline run
+
+
+def _parse_destinations(values: Sequence[str], overwrite: bool) -> list[tuple[str, Path]]:
+    parsed: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+    seen_paths: set[str] = set()
+    for value in values:
+        name, separator, path_text = value.partition("=")
+        if not separator or not name or not path_text:
+            raise _UsageError(f"--output expects NAME=PATH, got {value!r}")
+        if name in seen_names:
+            raise _UsageError(f"duplicate --output name {name!r}")
+        if path_text in seen_paths:
+            raise _UsageError(f"duplicate --output path {path_text!r}")
+        seen_names.add(name)
+        seen_paths.add(path_text)
+        parsed.append((name, Path(path_text)))
+    for _name, path in parsed:
+        if path.is_dir():
+            raise _CliError(
+                "destination-is-directory",
+                f"output destination is a directory: {path}",
+                exit_code=3,
+                remediation="Choose a file path for --output, not a directory.",
+            )
+        if path.exists() and not overwrite:
+            raise _CliError(
+                "destination-exists",
+                f"output destination already exists: {path}",
+                exit_code=3,
+                remediation="Pass --overwrite to replace it or choose a different --output path.",
+            )
+        if not path.parent.exists():
+            raise _CliError(
+                "destination-parent-missing",
+                f"output destination parent directory does not exist: {path.parent}",
+                exit_code=3,
+                remediation="Create the parent directory or choose an --output path inside an existing directory.",
+            )
+    return parsed
+
+
+def _formats_match(left, right) -> bool:
+    if left.catalog_id is not None and right.catalog_id is not None:
+        return left.catalog_id == right.catalog_id
+    if left.media_type != right.media_type:
+        return False
+    return (
+        left.representation is None
+        or right.representation is None
+        or left.representation == right.representation
+    )
+
+
+def _chain_output_format(ctx: _Context, ref_text: str):
+    try:
+        record = ctx.catalog().resolve(ref_text)
+    except Exception:
+        return None
+    if not isinstance(record, TransformRecord):
+        return None
+    return _format_ref(ctx.catalog().resolve(record.output))
+
+
+def _precheck_chain_output(ctx: _Context, transforms: Sequence[str], target) -> None:
+    output = _chain_output_format(ctx, transforms[-1])
+    if output is not None and not _formats_match(output, target):
+        raise _CliError(
+            "output-mismatch",
+            f"the transform chain ends at {output.catalog_id or output.media_type}, "
+            f"not the requested --to target {target.catalog_id or target.media_type}",
+            exit_code=3,
+            remediation="Run 'pipeline routes' for the requested target or adjust "
+            "--to/--transform so the chain ends at the target format.",
+        )
+
+
+def _write_output(document, name: str, path: Path) -> dict[str, Any]:
+    from pyxsd.pipeline.adapters import AdapterContext
+    from pyxsd.pipeline.sinks import BinaryFileSink, FileDestination, XmlFileSink
+
+    representation = document.format.representation
+    if representation == "binary":
+        sink: Any = BinaryFileSink()
+    elif representation == "xdm-document":
+        sink = XmlFileSink()
+    else:
+        raise _CliError(
+            "output-representation-unsupported",
+            f"cannot write a {representation!r} document to {path}",
+            exit_code=3,
+            remediation="Transform to a binary or xdm-document format before writing output.",
+        )
+    context = AdapterContext(
+        f"pipeline.output.{name}",
+        provenance=document.provenance,
+        destination_key=name,
+    )
+    receipt = sink.write(document, FileDestination(path), context)
+    return {
+        "name": name,
+        "path": str(path),
+        "bytes": receipt.bytes_written,
+        "media_type": receipt.media_type,
+    }
+
+
+def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
+    if args.route is not None and args.transform:
+        raise _UsageError(
+            "--route and --transform are mutually exclusive execution choices; pass exactly one"
+        )
+    destinations = _parse_destinations(args.output, bool(args.overwrite))
+    pipeline = ctx.pipeline()
+    declared = _format_from_text(ctx, args.format) if args.format is not None else None
+    document = _load_document(ctx, args.input, declared)
+    source = _select_source(ctx, pipeline, document, declared)
+    target = _format_from_text(ctx, args.to)
+    profile = _profile_ref(ctx, args.profile) if args.profile is not None else None
+    settings = _settings(args, "off")
+    if args.route is None and not args.transform:
+        routes = pipeline.routes(
+            document, target, source=source, profile=profile, association_settings=settings
+        )
+        raise _AmbiguousRoute(asdict(present_routes(routes)))
+    if args.route is not None:
+        routes = pipeline.routes(
+            document, target, source=source, profile=profile, association_settings=settings
+        )
+        candidate = next(
+            (item for item in (*routes.available, *routes.blocked) if item.id == args.route),
+            None,
+        )
+        if candidate is None:
+            raise RoutePlanningError(
+                "route-unknown",
+                f"route {args.route!r} is not among the routes reconstructed for this "
+                "document with the given format/profile/hint/group/base/catalog settings",
+                remediation=Remediation(
+                    "Run 'pipeline routes' with the same options and pass one of the "
+                    "returned route IDs with --route."
+                ),
+            )
+        result = pipeline.run_route(candidate, document)
+    else:
+        _precheck_chain_output(ctx, list(args.transform), target)
+        result = pipeline.run_transforms(
+            document,
+            list(args.transform),
+            source=source,
+            profile=profile,
+            association_settings=settings,
+        )
+    dto = present_result(result)
+    payload = asdict(dto)
+    if dto.validity == "invalid":
+        if args.json:
+            _emit({"result": payload, "outputs": []})
+        else:
+            print("validity: invalid")
+            assert dto.provenance is not None
+            print(f"route: {dto.provenance.route_id}")
+        return 1
+    outputs = [_write_output(result.final_document, name, path) for name, path in destinations]
+    if args.json:
+        _emit({"result": payload, "outputs": outputs})
+    else:
+        print("validity: valid" if dto.validity == "valid" else f"validity: {dto.validity}")
+        assert dto.provenance is not None
+        print(f"route: {dto.provenance.route_id}")
+        for output in outputs:
+            print(f"{output['name']}: {output['path']} ({output['bytes']} bytes)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# parser and entry point
+
+
+def _add_pipeline_hints(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--hints",
+        choices=_HINTS,
+        default=None,
+        metavar="off|inspect|additive|document",
+        help="Association hint mode (default: off; inspect defaults to inspect)",
+    )
+    parser.add_argument(
+        "--allow-document-catalogs",
+        action="store_true",
+        help="Honor document-authored catalog hints (enabled hints only)",
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parent = _Parser(add_help=False, allow_abbrev=False)
+    parent.add_argument(
+        "--catalog",
+        dest="catalog_paths",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Catalog manifest file or directory; repeatable",
+    )
+    parent.add_argument("--cache-root", metavar="PATH", help="Verified resource cache root")
+    parent.add_argument("--group", metavar="GROUP", help="Association group selection")
+    parent.add_argument("--base-uri", metavar="URI", help="Document base URI override")
+    network = parent.add_mutually_exclusive_group()
+    network.add_argument(
+        "--allow-network", action="store_true", help="Allow remote resource retrieval"
+    )
+    network.add_argument(
+        "--offline", action="store_true", help="Serve only local and cached resources"
+    )
+    parent.add_argument("--json", action="store_true", help="Emit bounded JSON")
+
+    root = _Parser(
+        prog="pyxsd",
+        allow_abbrev=False,
+        description="Catalog, provider, and pipeline commands.",
+    )
+    commands = root.add_subparsers(dest="command", required=True, parser_class=_Parser)
+
+    catalog = commands.add_parser("catalog", help="Inspect and maintain catalogs")
+    catalog_commands = catalog.add_subparsers(
+        dest="catalog_command", required=True, parser_class=_Parser
+    )
+
+    def leaf(parser_class_parser, handler):
+        parser_class_parser.set_defaults(handler=handler)
+        return parser_class_parser
+
+    list_parser = leaf(
+        catalog_commands.add_parser("list", parents=[parent], help="List catalog records"),
+        _cmd_catalog_list,
+    )
+    list_parser.add_argument(
+        "--kind",
+        choices=[kind.value for kind in CatalogKind],
+        default=None,
+        metavar="KIND",
+        help="Only list records of this kind",
+    )
+    leaf(
+        catalog_commands.add_parser("show", parents=[parent], help="Show one record"),
+        _cmd_catalog_show,
+    ).add_argument("ref", metavar="REF")
+    leaf(
+        catalog_commands.add_parser(
+            "fetch", parents=[parent], help="Fetch resources into the cache"
+        ),
+        _cmd_catalog_fetch,
+    ).add_argument("refs", nargs="+", metavar="REF")
+    leaf(
+        catalog_commands.add_parser("verify", parents=[parent], help="Verify resources offline"),
+        _cmd_catalog_verify,
+    ).add_argument("refs", nargs="+", metavar="REF")
+
+    lock = catalog_commands.add_parser("lock", help="Create and verify catalog locks")
+    lock_commands = lock.add_subparsers(dest="lock_command", required=True, parser_class=_Parser)
+    create_parser = leaf(
+        lock_commands.add_parser("create", parents=[parent], help="Create a lock file"),
+        _cmd_lock_create,
+    )
+    create_parser.add_argument("lock", metavar="LOCK")
+    create_parser.add_argument("refs", nargs="+", metavar="REF")
+    verify_lock_parser = leaf(
+        lock_commands.add_parser("verify", parents=[parent], help="Verify a lock file"),
+        _cmd_lock_verify,
+    )
+    verify_lock_parser.add_argument("lock", metavar="LOCK")
+    update_parser = leaf(
+        lock_commands.add_parser("update", parents=[parent], help="Refresh a lock file"),
+        _cmd_lock_update,
+    )
+    update_parser.add_argument("lock", metavar="LOCK")
+    update_parser.add_argument("refs", nargs="+", metavar="REF")
+
+    providers = commands.add_parser("providers", help="Probe provider adapters")
+    provider_commands = providers.add_subparsers(
+        dest="providers_command", required=True, parser_class=_Parser
+    )
+    leaf(
+        provider_commands.add_parser("list", parents=[parent], help="List providers and probes"),
+        _cmd_providers_list,
+    )
+    leaf(
+        provider_commands.add_parser("show", parents=[parent], help="Show one provider probe"),
+        _cmd_providers_show,
+    ).add_argument("ref", metavar="REF")
+
+    pipeline = commands.add_parser("pipeline", help="Inspect, route, compile, and run documents")
+    pipeline_commands = pipeline.add_subparsers(
+        dest="pipeline_command", required=True, parser_class=_Parser
+    )
+
+    inspect_parser = leaf(
+        pipeline_commands.add_parser("inspect", parents=[parent], help="Inspect a document"),
+        _cmd_pipeline_inspect,
+    )
+    inspect_parser.add_argument("input", metavar="INPUT")
+    inspect_parser.add_argument("--format", metavar="REF", help="Explicit source format reference")
+    inspect_parser.add_argument(
+        "--hints",
+        choices=_HINTS,
+        default=None,
+        metavar="off|inspect|additive|document",
+        help="Association hint mode (default: inspect)",
+    )
+    inspect_parser.set_defaults(allow_document_catalogs=False)
+
+    routes_parser = leaf(
+        pipeline_commands.add_parser("routes", parents=[parent], help="List typed routes"),
+        _cmd_pipeline_routes,
+    )
+    routes_parser.add_argument("input", metavar="INPUT")
+    routes_parser.add_argument(
+        "--to", required=True, metavar="FORMAT", help="Target format reference"
+    )
+    routes_parser.add_argument("--format", metavar="REF", help="Explicit source format reference")
+    routes_parser.add_argument("--profile", metavar="REF", help="Profile catalog reference")
+    _add_pipeline_hints(routes_parser)
+
+    compile_parser = leaf(
+        pipeline_commands.add_parser("compile", parents=[parent], help="Compile a plan"),
+        _cmd_pipeline_compile,
+    )
+    compile_parser.add_argument("input", metavar="INPUT")
+    source_group = compile_parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--profile", metavar="REF", help="Profile catalog reference")
+    source_group.add_argument(
+        "--association",
+        action="store_true",
+        help="Compile the document-derived association program (DOCUMENT hints)",
+    )
+    source_group.add_argument("--nvdl", metavar="FILE", help="NVDL script file")
+    _add_pipeline_hints(compile_parser)
+
+    run_parser = leaf(
+        pipeline_commands.add_parser("run", parents=[parent], help="Run one selected route"),
+        _cmd_pipeline_run,
+    )
+    run_parser.add_argument("input", metavar="INPUT")
+    run_parser.add_argument("--route", metavar="ID", help="Route ID from 'pipeline routes'")
+    run_parser.add_argument(
+        "--transform",
+        action="append",
+        default=[],
+        metavar="REF",
+        help="Exact transform catalog reference; repeatable, in execution order",
+    )
+    run_parser.add_argument("--to", required=True, metavar="FORMAT", help="Target format reference")
+    run_parser.add_argument("--format", metavar="REF", help="Explicit source format reference")
+    run_parser.add_argument("--profile", metavar="REF", help="Profile catalog reference")
+    run_parser.add_argument(
+        "--output",
+        action="append",
+        required=True,
+        metavar="NAME=PATH",
+        help="Explicit output destination; repeatable",
+    )
+    run_parser.add_argument(
+        "--overwrite", action="store_true", help="Replace existing output files"
+    )
+    _add_pipeline_hints(run_parser)
+    return root
+
+
+def main(argv: Sequence[str]) -> int:
+    """Run the ``pipeline``, ``catalog``, or ``providers`` command tree.
+
+    ``argv`` includes the root command word (``pipeline``, ``catalog``, or
+    ``providers``) as its first element. Returns 0 for success or help, 1
+    for a completed invalid run, 2 for usage errors and ambiguous
+    selections, and 3 for operational, resource, provider, and I/O
+    failures.
+    """
+    arguments = list(argv)
+    json_mode = "--json" in arguments
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(arguments)
+    except SystemExit as error:
+        return int(error.code) if isinstance(error.code, int) else 0
+    except _UsageError as error:
+        return _render_error(error, json_mode=json_mode)
+    ctx = _Context(args)
+    try:
+        return int(args.handler(ctx, args))
+    except _AmbiguousFormat as error:
+        return _render_ambiguous_format(error, json_mode=bool(args.json))
+    except _AmbiguousRoute as error:
+        return _render_ambiguous_route(error, json_mode=bool(args.json))
+    except _CliError as error:
+        return _render_error(error, json_mode=bool(args.json))
+    except Exception as error:
+        return _render_error(error, json_mode=bool(args.json))
