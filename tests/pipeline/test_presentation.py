@@ -1394,6 +1394,9 @@ def test_adapter_selection_and_validation_error_mapping() -> None:
     assert adapter.code == "operational-error"
     assert adapter.reason == "shape"
     assert adapter.detail_code == "shape"
+    assert adapter.adapter_id == "test.adapter"
+    assert adapter.expected is None
+    assert adapter.actual is None
     selection = present_error(
         SelectionError("compile failed", reason="compile", expression="x" * 30, action_id="sel"),
         SurfaceLimits(max_string_bytes=4),
@@ -1402,6 +1405,26 @@ def test_adapter_selection_and_validation_error_mapping() -> None:
     assert selection.reason == "compile"
     assert selection.expression == "xxxx"
     assert selection.expression_truncated is True
+    assert selection.adapter_id is None
+    assert selection.expected is None
+    assert selection.actual is None
+    cardinality = present_error(
+        SelectionError(
+            "cardinality failed",
+            reason="cardinality",
+            expression="/root/item",
+            action_id="sel",
+            expected="one",
+            actual=2,
+        )
+    )
+    assert cardinality.code == "operational-error"
+    assert cardinality.reason == "cardinality"
+    assert cardinality.detail_code == "cardinality"
+    assert cardinality.adapter_id is None
+    assert cardinality.expected == "one"
+    assert cardinality.actual == 2
+    assert cardinality.action_id == "sel"
     invalid = present_error(ValidationError("completed invalid", LegacyValidationReport()))
     assert invalid.code == "invalid"
     assert invalid.exit_code == 1

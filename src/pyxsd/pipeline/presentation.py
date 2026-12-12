@@ -1493,6 +1493,7 @@ class ErrorDTO:
     (1 invalid, 2 ambiguous selection, 3 operational); ``operational`` is
     true exactly for exit 3. ``partial_result`` retains a partial run
     outcome, and the association fields retain resolution evidence.
+    ``expected``/``actual`` retain selection cardinality evidence.
     ``cause`` chains to the underlying failure, bounded in depth.
     """
 
@@ -1524,6 +1525,8 @@ class ErrorDTO:
     pointer: str | None = None
     path: tuple[str | int, ...] = ()
     native_handle: str | None = None
+    expected: str | None = None
+    actual: int | None = None
 
     def __post_init__(self) -> None:
         for name in ("code", "error_type"):
@@ -1539,6 +1542,7 @@ class ErrorDTO:
             "reason",
             "pointer",
             "native_handle",
+            "expected",
         ):
             object.__setattr__(
                 self,
@@ -1554,7 +1558,7 @@ class ErrorDTO:
                 ),
             )
         object.__setattr__(self, "exit_code", _require_int(self.exit_code, "exit_code"))
-        for name in ("configured", "observed", "ordinal"):
+        for name in ("configured", "observed", "ordinal", "actual"):
             object.__setattr__(self, name, _optional_int(getattr(self, name), name))
         for name in ("message_truncated", "operational", "expression_truncated"):
             object.__setattr__(self, name, _require_bool(getattr(self, name), name))
@@ -2357,6 +2361,8 @@ def _error_dto(
     ordinal: int | None = None
     adapter_id: str | None = None
     capabilities: tuple[str, ...] = ()
+    expected_value: str | None = None
+    actual_value: int | None = None
     if isinstance(exc, AssociationResolutionError):
         code = exc.code
         detail_code = exc.code
@@ -2395,8 +2401,13 @@ def _error_dto(
     elif isinstance(exc, ResourceLimitError):
         code = "output-limit"
         detail_code = "resource-limit"
-    elif isinstance(exc, (AdapterExecutionError, SelectionError)):
+    elif isinstance(exc, AdapterExecutionError):
         detail_code = exc.reason
+        adapter_id = exc.adapter_id
+    elif isinstance(exc, SelectionError):
+        detail_code = exc.reason
+        expected_value = exc.expected
+        actual_value = exc.actual
     elif isinstance(exc, ValidationError):
         code = "invalid"
         exit_code = 1
@@ -2476,6 +2487,8 @@ def _error_dto(
         pointer=_pointer_of(exc),
         path=_path_of(exc),
         native_handle=native_handle,
+        expected=expected_value,
+        actual=actual_value,
     )
 
 
