@@ -645,6 +645,20 @@ def test_duplicate_required_ports_are_inserted_once(tmp_path, source_document):
     assert terminal.views == ("check-invoice",)
 
 
+def test_unreachable_malformed_transform_does_not_block_planning(tmp_path, source_document):
+    planner = make_planner(
+        tmp_path,
+        edge("direct"),
+        edge("bad-cost", input="xhtml", declarations="cost = 1.25"),
+        edge("bad-fidelity", input="xhtml", declarations='fidelity = "indeterminate"'),
+    )
+    routes = planner.routes(source_document, PDF, source=UBL)
+    assert names(routes.available[0]) == ["direct"]
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.routes(source_document, PDF, source=XHTML)
+    assert caught.value.code == "route-definition-invalid"
+
+
 def test_repeated_provider_remediation_is_reported_once(tmp_path, source_document):
     planner = make_planner(tmp_path, edge("to-html", output="xhtml"), edge("to-pdf", input="xhtml"))
     provider = planner.catalog.get("catalog:demo/provider/main@1")

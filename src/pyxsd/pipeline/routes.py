@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import gettempdir
@@ -428,8 +428,8 @@ class RoutePlanner:
         self._require_program(association_program, association_settings)
         context = self._context(document, _as_format(source), profile, association_program)
         target_format = _as_format(target)
-        edges = self._edges(context, None)
-        found = self._search(context, edges, target_format, prefs)
+        records, matches, synthetic = self._lazy(context)
+        found = self._search(context, records, matches, synthetic, target_format, prefs)
         candidates = [
             self._candidate(
                 context, path, target_format, prefs, "route-definition-invalid", mismatch
@@ -756,8 +756,9 @@ class RoutePlanner:
             provider_record=provider,
         )
 
-    def _edges(self, context: _Context, wanted: frozenset[str] | None) -> list[_Edge]:
-        records = self._transform_records()
+    def _matches(
+        self, context: _Context, records: list[TransformRecord]
+    ) -> tuple[dict[str, StylesheetCandidate], set[str]]:
         matches: dict[str, StylesheetCandidate] = {}
         matched_candidates: set[str] = set()
         if context.program is not None:
@@ -768,28 +769,69 @@ class RoutePlanner:
                 if record is not None:
                     matches[str(record.id)] = candidate
                     matched_candidates.add(candidate.id)
-        edges = [
-            self._catalog_edge(record, matches.get(str(record.id)))
-            for record in records
-            if wanted is None or str(record.id) in wanted
-        ]
-        if wanted is None and context.program is not None:
+        return matches, matched_candidates
+
+    def _lazy(
+        self, context: _Context
+    ) -> tuple[list[TransformRecord], dict[str, StylesheetCandidate], list[_Edge]]:
+        """Records plus matches and synthetic edges, without validating records.
+
+        Catalog edges are built only when search reaches a compatible state,
+        so a malformed record this source cannot reach does not fail planning.
+        """
+        records = self._transform_records()
+        matches, matched_candidates = self._matches(context, records)
+        synthetic: list[_Edge] = []
+        if context.program is not None:
             provider = self._xslt_provider_record()
             for candidate in context.program.stylesheets:
                 if candidate.enabled and candidate.id in matched_candidates:
                     continue
-                edges.append(self._synthetic_edge(candidate, provider, context.source))
-        return edges
+                synthetic.append(self._synthetic_edge(candidate, provider, context.source))
+        return records, matches, synthetic
+
+    def _edges(self, context: _Context, wanted: frozenset[str]) -> list[_Edge]:
+        records = self._transform_records()
+        matches, _ = self._matches(context, records)
+        return [
+            self._catalog_edge(record, matches.get(str(record.id)))
+            for record in records
+            if str(record.id) in wanted
+        ]
 
     def _search(
         self,
         context: _Context,
-        edges: list[_Edge],
+        records: list[TransformRecord],
+        matches: dict[str, StylesheetCandidate],
+        synthetic: list[_Edge],
         target: FormatRef,
         preferences: RoutePreferences,
     ) -> list[tuple[tuple[_Edge, ...], bool]]:
         def state_of(format: FormatRef, ports: tuple) -> tuple:
             return (_format_key(format), format, ports[0], ports[1])
+
+        items: list[TransformRecord | _Edge] = [*records, *synthetic]
+        inputs: dict[str, FormatRef] = {}
+        built: dict[str, _Edge] = {}
+
+        def materialize(item: TransformRecord | _Edge, state_format: FormatRef) -> _Edge | None:
+            # Only a compatible item is built and validated; an unreachable
+            # malformed record never reaches _catalog_edge.
+            if isinstance(item, _Edge):
+                return item if _compatible(state_format, item.input_format) else None
+            key = str(item.id)
+            input_format = inputs.get(key)
+            if input_format is None:
+                input_format = _record_format(cast(FormatRecord, self.catalog.resolve(item.input)))
+                inputs[key] = input_format
+            if not _compatible(state_format, input_format):
+                return None
+            edge = built.get(key)
+            if edge is None:
+                edge = self._catalog_edge(item, matches.get(key))
+                built[key] = edge
+            return edge
 
         initial_ports = (frozenset(context.bindings), frozenset(context.views))
         initial = state_of(context.source, initial_ports)
@@ -799,15 +841,16 @@ class RoutePlanner:
         # FormatRef and the record-derived format for the same catalog format
         # suppress each other as repeats.
         path_states = [(initial[0], initial[2], initial[3])]
-        stack: list[tuple[tuple, tuple[_Edge, ...], Iterator[_Edge]]] = [(initial, (), iter(edges))]
+        stack: list[tuple[tuple, tuple[_Edge, ...], int]] = [(initial, (), 0)]
         while stack:
-            state, path, iterator = stack[-1]
-            edge = next(iterator, None)
-            if edge is None:
+            state, path, index = stack[-1]
+            if index >= len(items):
                 stack.pop()
                 path_states.pop()
                 continue
-            if not _compatible(state[1], edge.input_format):
+            stack[-1] = (state, path, index + 1)
+            edge = materialize(items[index], state[1])
+            if edge is None:
                 continue
             expansions += 1
             if expansions > preferences.max_expansions:
@@ -833,7 +876,7 @@ class RoutePlanner:
                 continue
             if edge.synthetic is not None:
                 found.append((new_path, True))
-            stack.append((next_state, new_path, iter(edges)))
+            stack.append((next_state, new_path, 0))
             path_states.append(key)
         return found
 
