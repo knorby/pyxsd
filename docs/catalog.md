@@ -203,6 +203,18 @@ library on Python 3.14+ and from the optional `pyxsd[bundles]` extra
 (`backports.zstd`) on Python 3.11–3.13; setup checks report it as a
 `bundle` data requirement.
 
+An installed catalog package can also name one exact release asset per
+formula in its shipped `release.json` index — one exact tag, one HTTPS
+origin, and a pinned digest and size. `install_bundle` downloads only that
+asset through the caller's authorized resource policy, verifies its digest,
+size, and same-origin final URL, and imports it through the same offline
+verification; it never resolves a floating `latest` reference and never
+runs an installer. `catalog install` is the explicit CLI form and requires
+`--allow-network`; a catalog without a release index reports the local
+import and fetch commands instead. The tag selects the asset for the
+installed catalog release and does not replace catalog resource locks or
+the bundle's own digest checks.
+
 ## Lock manifest and resource identity
 
 `CatalogLock` is deterministic, sorted, UTF-8 JSON with lock format `1`. For
@@ -236,6 +248,7 @@ pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cach
 pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 pyxsd catalog bundle build catalog:example/formula/invoice-pdf@1 --output invoice.tar.zst --catalog catalog.toml --cache-root .cache
 pyxsd catalog import invoice.tar.zst --catalog catalog.toml --cache-root .cache
+pyxsd catalog install catalog:example/formula/invoice-pdf@1 --catalog catalog.toml --cache-root .cache --allow-network
 ```
 
 A digest proves integrity, not publisher trust: it identifies the bytes the

@@ -16,14 +16,17 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import IO, Any, cast
+from urllib.parse import urlsplit
 
-from pyxsd.catalog.errors import CatalogError, CatalogIdentityError
+from pyxsd.catalog.errors import CatalogError, CatalogIdentityError, ResourceUnavailable
 from pyxsd.catalog.formulas import ResolvedFormula, formula_closure
 from pyxsd.catalog.ids import CatalogId, CatalogKind
 from pyxsd.catalog.lock import CatalogLock
+from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import FormulaRecord, ResourceRecord
 from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore
+from pyxsd.catalog.settings import FetchMode
 from pyxsd.resource_policy import ResourceData
 
 __all__ = [
@@ -35,6 +38,7 @@ __all__ = [
     "BundleResource",
     "build_bundle",
     "import_bundle",
+    "install_bundle",
 ]
 
 _CHUNK = 65_536
@@ -944,3 +948,104 @@ def import_bundle(
             index_digest=sha256(index_raw).hexdigest(),
             notice=notice,
         )
+
+
+# ---------------------------------------------------------------------------
+# installing a release bundle
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    """Return the scheme, host, and effective port of one URL, if it has them."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.hostname is None:
+        return None
+    scheme = parts.scheme.lower()
+    effective = port
+    if effective is None:
+        if scheme == "https":
+            effective = 443
+        elif scheme == "http":
+            effective = 80
+        else:
+            return None
+    return (scheme, parts.hostname.lower(), effective)
+
+
+def install_bundle(
+    formula: ResolvedFormula,
+    *,
+    catalog: Catalog,
+    store: VerifiedResourceStore,
+    policy: CatalogResourcePolicy,
+) -> BundleReport:
+    """Download one formula's exact release asset and import it as a bundle.
+
+    The asset is selected by the installed catalog's release index: one
+    exact tag and one pinned asset per formula, never a floating ``latest``
+    reference. The download goes through *policy*, which must permit
+    network access; the returned bytes are accepted only when their size
+    and SHA-256 match the pinned asset and their final URL stays on the
+    release origin. Verified bytes are then staged and imported through
+    :func:`import_bundle`, the only cache-writing step. No installer,
+    provider, converter, or shell command is ever invoked.
+
+    :raises TypeError: An argument has an unsupported type.
+    :raises BundleError: The formula has no release index or asset, the
+        policy does not permit network access, the download redirects
+        cross-origin, or the asset size or digest mismatches.
+    """
+    from pyxsd.catalog.release import load_release_index, release_url
+
+    if not isinstance(formula, ResolvedFormula):
+        raise TypeError("formula must be a ResolvedFormula")
+    if type(store) is not VerifiedResourceStore:
+        raise TypeError("store must be a VerifiedResourceStore")
+    if not isinstance(catalog, Catalog):
+        raise TypeError("catalog must be a Catalog")
+    if not isinstance(policy, CatalogResourcePolicy):
+        raise TypeError("policy must be a CatalogResourcePolicy")
+    formula_id = str(formula.formula.id)
+    index = load_release_index(formula.formula)
+    if index is None:
+        raise BundleError(
+            f"formula {formula_id} has no release index to install from; "
+            "install its content with: pyxsd catalog import <bundle.tar.zst>"
+            " or pyxsd catalog fetch <resource-id>"
+        )
+    asset = index.assets.get(formula_id)
+    if asset is None:
+        raise BundleError(f"release {index.tag!r} has no asset for formula {formula_id}")
+    url = release_url(index, formula.formula.id)
+    if policy.fetch_mode is not FetchMode.ON_DEMAND:
+        raise BundleError("catalog install requires --allow-network to download a release bundle")
+    try:
+        data = policy.read(url, base=None, purpose="collection")
+    except ResourceUnavailable as exc:
+        raise BundleError(
+            "catalog install requires --allow-network to download a release bundle"
+        ) from exc
+    origin_key = _origin_key(index.origin)
+    if _origin_key(data.source_id) != origin_key:
+        raise BundleError(
+            f"release download for {formula_id} redirected cross-origin from"
+            f" {index.origin!r} to {data.source_id!r}; refusing its bytes"
+        )
+    if len(data.content) != asset.size:
+        raise BundleError(
+            f"release asset {asset.name} for {formula_id} is {len(data.content)} bytes,"
+            f" expected {asset.size} from the release index"
+        )
+    digest = sha256(data.content).hexdigest()
+    if digest != asset.sha256:
+        raise BundleError(
+            f"release asset {asset.name} for {formula_id} has SHA-256 {digest},"
+            f" expected {asset.sha256} from the release index"
+        )
+    with TemporaryDirectory(prefix="pyxsd-bundle-install-") as stage_dir:
+        staged = Path(stage_dir) / asset.name
+        staged.write_bytes(data.content)
+        return import_bundle(staged, catalog=catalog, store=store)

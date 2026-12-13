@@ -15,7 +15,9 @@ records the selected manifest, record, overlay, and resource identity for a
 later run. :func:`build_bundle` writes one formula's declared content
 closure as a verified ``.tar.zst`` bundle, and :func:`import_bundle`
 verifies the whole bundle against trusted catalog records before importing
-it offline.
+it offline. :func:`install_bundle` downloads the one release asset pinned
+for the installed catalog release and imports it through the same
+verification.
 :class:`XmlCatalogResolver` maps identifiers through the supported OASIS XML
 Catalogs 1.1 URI subset without fetching anything.
 
@@ -88,6 +90,8 @@ __all__ = [
     "ProviderProbeError",
     "ProviderRecord",
     "ProviderRegistryError",
+    "ReleaseAsset",
+    "ReleaseIndex",
     "RemoveAction",
     "ReplaceAction",
     "RequirementRecord",
@@ -117,6 +121,9 @@ __all__ = [
     "XmlCatalogResolver",
     "build_bundle",
     "import_bundle",
+    "install_bundle",
+    "load_release_index",
+    "release_url",
     "resolve_formula",
     "validate_archive_entry",
 ]
@@ -131,6 +138,7 @@ if TYPE_CHECKING:
         BundleResource,
         build_bundle,
         import_bundle,
+        install_bundle,
     )
     from pyxsd.catalog.cache import ResourceCache, ResourceLimits
     from pyxsd.catalog.errors import (
@@ -194,6 +202,7 @@ if TYPE_CHECKING:
         validate_archive_entry,
     )
     from pyxsd.catalog.registry import Catalog
+    from pyxsd.catalog.release import ReleaseAsset, ReleaseIndex, load_release_index, release_url
     from pyxsd.catalog.resources import (
         ArchiveEntry,
         ResolvedArchive,
@@ -227,10 +236,15 @@ def __getattr__(name: str) -> Any:
         "BundleResource",
         "build_bundle",
         "import_bundle",
+        "install_bundle",
     ):
         from pyxsd.catalog import bundles
 
         return getattr(bundles, name)
+    if name in ("ReleaseAsset", "ReleaseIndex", "load_release_index", "release_url"):
+        from pyxsd.catalog import release
+
+        return getattr(release, name)
     if name == "CatalogResourcePolicy":
         from pyxsd.catalog import policy
 

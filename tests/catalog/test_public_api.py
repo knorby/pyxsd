@@ -103,6 +103,8 @@ PUBLIC_EXPORTS = frozenset(
         "ProviderProbeError",
         "ProviderRecord",
         "ProviderRegistryError",
+        "ReleaseAsset",
+        "ReleaseIndex",
         "RemoveAction",
         "ReplaceAction",
         "RequirementRecord",
@@ -132,6 +134,9 @@ PUBLIC_EXPORTS = frozenset(
         "XmlCatalogResolver",
         "build_bundle",
         "import_bundle",
+        "install_bundle",
+        "load_release_index",
+        "release_url",
         "resolve_formula",
         "validate_archive_entry",
     }

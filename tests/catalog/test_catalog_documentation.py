@@ -286,7 +286,7 @@ def test_public_api_modules_include_both_facades_and_preflight():
         name
         for name in names
         if name.startswith("pyxsd.catalog.") or name.startswith("pyxsd.providers.")
-    } == {"pyxsd.catalog.bundles", "pyxsd.catalog.preflight"}
+    } == {"pyxsd.catalog.bundles", "pyxsd.catalog.preflight", "pyxsd.catalog.release"}
 
 
 def test_catalog_guide_documents_the_type_aliases():

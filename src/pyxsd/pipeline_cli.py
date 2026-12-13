@@ -640,6 +640,34 @@ def _cmd_catalog_import(ctx: _Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_catalog_install(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.bundles import install_bundle
+    from pyxsd.catalog.formulas import resolve_formula
+
+    if not args.allow_network:
+        raise _UsageError("catalog install requires --allow-network to download a release bundle")
+    record = _resolve_record(ctx, args.formula)
+    if not isinstance(record, FormulaRecord):
+        raise _UsageError(f"{args.formula} is not a formula record")
+    resolved = resolve_formula(ctx.catalog(), record)
+    policy = ctx.catalog_policy()
+    ctx.ensure_cache_dirs()
+    report = install_bundle(resolved, catalog=ctx.catalog(), store=ctx.store(), policy=policy)
+    if args.json:
+        _emit(asdict(report))
+    else:
+        print(f"installed bundle: {report.formula}")
+        print(
+            f"resources: {len(report.resources)} imported={len(report.imported)} "
+            f"existing={len(report.existing)}"
+        )
+        for resource_id in report.imported:
+            print(f"imported {resource_id}")
+        for resource_id in report.existing:
+            print(f"existing {resource_id}")
+    return 0
+
+
 def _read_lock(path_text: str):
     from pyxsd.catalog.lock import CatalogLock
 
@@ -1355,6 +1383,14 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         _cmd_catalog_import,
     ).add_argument("path", metavar="PATH")
+    leaf(
+        catalog_commands.add_parser(
+            "install",
+            parents=[parent],
+            help="Install a version-matched release bundle for one formula",
+        ),
+        _cmd_catalog_install,
+    ).add_argument("formula", metavar="REF")
 
     lock = catalog_commands.add_parser("lock", help="Create and verify catalog locks")
     lock_commands = lock.add_subparsers(dest="lock_command", required=True, parser_class=_Parser)

@@ -11,11 +11,14 @@ from collections.abc import Mapping
 from typing import Literal, assert_type
 
 from pyxsd.catalog import (
-    ActionSpec, ActionValue, Catalog, CatalogRef, FileCatalogSource, FormatRecord,
+    ActionSpec, ActionValue, BundleReport, Catalog, CatalogId, CatalogRef,
+    CatalogResourcePolicy, FileCatalogSource, FormatRecord,
     FormulaPreflight, FormulaRecord,
     ImplementationMode, ImplementationRecord, NativeScalar, NativeValue, ProfileRecord,
-    ProviderRecord, RequirementRecord, ResourceRecord, SchemaRecord, SetupCandidate,
-    SetupInstruction, SetupMode, SetupProvider, SetupReport, TransformRecord, VerifiedResourceStore,
+    ProviderRecord, ReleaseAsset, ReleaseIndex, RequirementRecord, ResolvedFormula,
+    ResourceRecord, SchemaRecord, SetupCandidate,
+    SetupInstruction, SetupMode, SetupProvider, SetupReport, TransformRecord,
+    VerifiedResourceStore, install_bundle, load_release_index, release_url,
 )
 
 resource = ResourceRecord("demo", "file", "1", path="file.xml", sha256="a" * 64,
@@ -69,6 +72,17 @@ requirement = RequirementRecord("demo", "engine", "1", layer="python", kind="ext
                                 setup={"summary": "Install", "channels": {"apt": "apt install"}})
 assert_type(requirement.requires, Mapping[str, NativeValue])
 assert_type(requirement.setup, Mapping[str, NativeValue])
+asset = ReleaseAsset("demo.tar.zst", "a" * 64, 42)
+assert_type(asset.name, str)
+assert_type(asset.sha256, str)
+assert_type(asset.size, int)
+index = ReleaseIndex(1, "v1", "https://example.invalid/releases",
+                     {"catalog:demo/formula/to-foo@1": asset})
+assert_type(index.version, int)
+assert_type(index.assets, Mapping[str, ReleaseAsset])
+assert_type(load_release_index(formula), ReleaseIndex | None)
+assert_type(release_url(index, "catalog:demo/formula/to-foo@1"), str)
+assert_type(release_url(index, CatalogId.parse("catalog:demo/formula/to-foo@1")), str)
 
 def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
     preflight = FormulaPreflight(catalog, store, platform="linux", search_paths=("/tools",))
@@ -82,6 +96,12 @@ def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
                 Literal["declared", "available", "missing", "incompatible", "unverified"])
     assert_type(report.modes[0].state, Literal["declared", "available", "blocked"])
     assert_type(preflight.check(formula, implementation=implementation, transport="cli"), SetupReport)
+
+def install(catalog: Catalog, store: VerifiedResourceStore,
+            policy: CatalogResourcePolicy, resolved: ResolvedFormula) -> None:
+    assert_type(
+        install_bundle(resolved, catalog=catalog, store=store, policy=policy), BundleReport
+    )
 """
 
 INVALID = """\
