@@ -11,6 +11,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 import pyxsd.pipeline as pipeline
 from pyxsd.catalog.records import FormatRecord
 from pyxsd.pipeline import weasyprint as weasyprint_module
@@ -513,20 +515,23 @@ def _substituted(argv: list[str], tmp_path: Path) -> list[str]:
                 str(tmp_path / "catalog.toml" if token == "--catalog" else tmp_path / ".cache")
             )
             skip_next = True
-        elif index == 3 and argv[:3] in (
-            ["catalog", "lock", "create"],
-            ["catalog", "lock", "update"],
-        ):
+        elif index == 3 and argv[:2] == ["catalog", "lock"]:
             result.append(str(lock))
         else:
             result.append(token)
     return result
 
 
-def test_documented_lock_examples_execute_with_typed_refs(tmp_path, capsys):
-    documented = _documented_commands("docs/pipelines.md", "docs/catalog.md")
-    create = next(argv for argv in documented if argv[:3] == ["catalog", "lock", "create"])
-    update = next(argv for argv in documented if argv[:3] == ["catalog", "lock", "update"])
+@pytest.mark.parametrize("doc", ["docs/pipelines.md", "docs/catalog.md"])
+def test_documented_lock_examples_execute_with_typed_refs(tmp_path, capsys, doc):
+    # Each document's lock examples are asserted and executed separately,
+    # so a ref-kind regression in either copy fails this test.
+    documented = _documented_commands(doc)
+    creates = [argv for argv in documented if argv[:3] == ["catalog", "lock", "create"]]
+    updates = [argv for argv in documented if argv[:3] == ["catalog", "lock", "update"]]
+    verifies = [argv for argv in documented if argv[:3] == ["catalog", "lock", "verify"]]
+    assert len(creates) == len(updates) == len(verifies) == 1, doc
+    create, update, verify_command = creates[0], updates[0], verifies[0]
     # Ref kinds are part of the documented syntax, not just parser tokens:
     # lock create takes a profile first, lock update takes resources.
     create_refs = [token for token in create[4:] if token.startswith("catalog:")]
@@ -558,16 +563,7 @@ def test_documented_lock_examples_execute_with_typed_refs(tmp_path, capsys):
     lock = tmp_path / "example.lock"
     assert pipeline_cli_main(_substituted(create, tmp_path)) == 0, capsys.readouterr().err
     assert lock.is_file()
-    verify = [
-        "catalog",
-        "lock",
-        "verify",
-        str(lock),
-        "--catalog",
-        str(tmp_path / "catalog.toml"),
-        "--cache-root",
-        str(tmp_path / ".cache"),
-    ]
+    verify = _substituted(verify_command, tmp_path)
     assert pipeline_cli_main(verify) == 0, capsys.readouterr().err
     capsys.readouterr()
     assert pipeline_cli_main(_substituted(update, tmp_path)) == 0, capsys.readouterr().err
