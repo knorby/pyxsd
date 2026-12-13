@@ -75,6 +75,9 @@ PUBLIC_EXPORTS = frozenset(
         "FetchMode",
         "FileCatalogSource",
         "FormatRecord",
+        "FormulaRecord",
+        "ImplementationMode",
+        "ImplementationRecord",
         "LayeredSettings",
         "LockChange",
         "LockUpdate",
@@ -95,7 +98,9 @@ PUBLIC_EXPORTS = frozenset(
         "ProviderRegistryError",
         "RemoveAction",
         "ReplaceAction",
+        "RequirementRecord",
         "ResolvedArchive",
+        "ResolvedFormula",
         "ResolvedProfile",
         "ResolvedResource",
         "ResourceCache",
@@ -113,6 +118,7 @@ PUBLIC_EXPORTS = frozenset(
         "XmlCatalog",
         "XmlCatalogLimits",
         "XmlCatalogResolver",
+        "resolve_formula",
         "validate_archive_entry",
     }
 )

@@ -51,6 +51,8 @@ __all__ = [
     "CatalogRecordsRequest",
     "CatalogRefId",
     "CatalogVerifyRequest",
+    "FormulaCatalogId",
+    "ImplementationCatalogId",
     "PipelineCompileRequest",
     "PipelineInspectRequest",
     "PipelineRoutesRequest",
@@ -80,6 +82,20 @@ ProviderCatalogId = Annotated[
 ]
 HintModeValue = Literal["off", "inspect", "additive", "document"]
 CatalogKindValue = Literal["resource", "schema", "format", "profile", "transform", "provider"]
+FormulaCatalogId = Annotated[
+    str,
+    Field(
+        pattern=rf"^catalog:{_TOKEN}/formula/{_TOKEN}@{_TOKEN}$",
+        max_length=256,
+    ),
+]
+ImplementationCatalogId = Annotated[
+    str,
+    Field(
+        pattern=rf"^catalog:{_TOKEN}/implementation/{_TOKEN}@{_TOKEN}$",
+        max_length=256,
+    ),
+]
 
 
 class _CatalogRequest(WireModel):
@@ -122,6 +138,10 @@ class CatalogLockRequest(_CatalogRequest):
 
     action: Literal["create", "verify", "update"]
     profile: ProfileCatalogId | None = None
+    # A formula selection; ``implementation`` narrows it to one implementation
+    # and is invalid together with ``profile``.
+    formula: FormulaCatalogId | None = None
+    implementation: ImplementationCatalogId | None = None
     refs: Annotated[tuple[CatalogRefId, ...], Field(max_length=_MAX_REFS)] = ()
     # The MCP SDK JSON-parses object-looking string arguments before tool
     # validation, so a lock document may arrive as text or as the parsed
@@ -535,13 +555,25 @@ class PipelineService:
         self, capture: InputCapture, request: CatalogLockRequest
     ) -> tuple[dict[str, JsonValue], str | None]:
         try:
-            from pyxsd.catalog.lock import CatalogLock
+            from pyxsd.catalog.lock import CatalogLock, select_lock
 
             catalog = self._build_catalog(capture, request.catalog_manifests)
             if request.action == "create":
-                if request.profile is None:
-                    raise ToolError("invalid_argument", "Creating a lock requires a profile")
-                profile = catalog.resolve(request.profile)
+                formula = request.formula
+                if request.profile is not None and formula is not None:
+                    raise ToolError(
+                        "invalid_argument",
+                        "Creating a lock accepts a profile or a formula, not both",
+                    )
+                if request.profile is None and formula is None:
+                    raise ToolError(
+                        "invalid_argument", "Creating a lock requires a profile or a formula"
+                    )
+                record = catalog.resolve(formula if formula is not None else request.profile)
+                try:
+                    target = select_lock(catalog, record, request.implementation)
+                except ValueError as error:
+                    raise ToolError("invalid_argument", str(error)) from error
                 views = (
                     self._fetch_views(catalog, list(request.refs), allow_network=False)
                     if request.refs
@@ -551,13 +583,21 @@ class PipelineService:
                 aliases = [
                     key
                     for key, target in sorted(catalog.aliases.items())
-                    if target == str(profile.id) or target in view_ids
+                    if target == str(record.id) or target in view_ids
                 ]
-                lock = CatalogLock.create(catalog, profile, aliases=aliases, resources=views)
-                data: dict[str, JsonValue] = {
+                lock = CatalogLock._record_selection(catalog, target, aliases, None, views)
+                locked = sorted(json.loads(lock.to_json())["resources"])
+                if formula is None:
+                    selection: dict[str, JsonValue] = {"profile": str(record.id)}
+                else:
+                    selection = {
+                        "formula": str(record.id),
+                        "implementation": request.implementation,
+                    }
+                data = {
                     "action": "create",
-                    "profile": str(profile.id),
-                    "resources": cast(JsonValue, sorted(view_ids)),
+                    **selection,
+                    "resources": cast(JsonValue, locked),
                 }
                 return data, lock.to_json()
             if request.lock_json is None:
@@ -573,8 +613,9 @@ class PipelineService:
             lock = CatalogLock.from_json(lock_text)
             if request.action == "verify":
                 changes = lock.verify(catalog)
-                policy = self._catalog_policy(catalog, self._store(), allow_network=False)
-                lock.resolve(catalog, policy=policy)
+                if lock.version == 1:
+                    policy = self._catalog_policy(catalog, self._store(), allow_network=False)
+                    lock.resolve(catalog, policy=policy)
                 return (
                     {
                         "action": "verify",
@@ -582,11 +623,15 @@ class PipelineService:
                     },
                     None,
                 )
-            if not request.refs:
+            if lock.version == 1 and not request.refs:
                 raise ToolError(
                     "invalid_argument", "Updating a lock requires at least one resource ref"
                 )
-            views = self._fetch_views(catalog, list(request.refs), allow_network=False)
+            views = (
+                self._fetch_views(catalog, list(request.refs), allow_network=False)
+                if request.refs
+                else ()
+            )
             updated = lock.update(catalog, resources=views)
             return (
                 {

@@ -160,7 +160,7 @@ def test_shipped_core_manifest_rejects_unknown_keys_and_other_versions():
     assert caught.value.pointer == "/unexpected"
     with pytest.raises(CatalogCompatibilityError) as caught:
         ManifestReader.read(
-            CORE.read_bytes().replace(b"catalog_version = 1", b"catalog_version = 2", 1),
+            CORE.read_bytes().replace(b"catalog_version = 1", b"catalog_version = 3", 1),
             source_id=MANIFEST_SOURCE,
         )
     assert str(caught.value).endswith("at /catalog_version")

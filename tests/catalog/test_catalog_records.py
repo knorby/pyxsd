@@ -16,10 +16,14 @@ from pyxsd.catalog import (
     CatalogRecord,
     CatalogRef,
     FormatRecord,
+    FormulaRecord,
+    ImplementationMode,
+    ImplementationRecord,
     ManifestProvenance,
     PackageLocator,
     ProfileRecord,
     ProviderRecord,
+    RequirementRecord,
     ResourceRecord,
     SchemaRecord,
     TransformRecord,
@@ -28,7 +32,17 @@ from pyxsd.catalog import (
 from pyxsd.pipeline.errors import Remediation
 
 DIGEST = "0" * 64
-KINDS = ("resource", "schema", "format", "profile", "transform", "provider")
+KINDS = (
+    "resource",
+    "schema",
+    "format",
+    "profile",
+    "transform",
+    "provider",
+    "formula",
+    "implementation",
+    "requirement",
+)
 IDENTITY = ("example.local", "record", "1")
 
 
@@ -109,6 +123,24 @@ IDENTITY = ("example.local", "record", "1")
                 "remediation",
             ],
         ),
+        (
+            FormulaRecord,
+            [
+                "description",
+                "input",
+                "output",
+                "profile",
+                "resources",
+                "required_bindings",
+                "guarantees",
+                "requirements",
+            ],
+        ),
+        (
+            ImplementationRecord,
+            ["description", "formula", "steps", "guarantees", "modes"],
+        ),
+        (RequirementRecord, ["description", "layer", "kind", "requires", "setup"]),
     ],
 )
 def test_manifest_record_keys_include_only_record_constructor_fields(record_type, allowed):
@@ -149,6 +181,41 @@ def test_manifest_record_keys_include_only_record_constructor_fields(record_type
             {"requirements": [{"kind": "python"}]},
             CatalogDefinitionError,
             ("requirements", 0, "distribution"),
+        ),
+        ("formula", {"profile": "format/doc"}, CatalogDefinitionError, ("profile",)),
+        (
+            "formula",
+            {"resources": {"css": "format/doc"}},
+            CatalogDefinitionError,
+            ("resources", "css"),
+        ),
+        ("formula", {"requirements": ["format/doc"]}, CatalogDefinitionError, ("requirements", 0)),
+        ("implementation", {"formula": "format/doc"}, CatalogDefinitionError, ("formula",)),
+        ("implementation", {"steps": ["profile/doc"]}, CatalogDefinitionError, ("steps", 0)),
+        ("implementation", {"steps": []}, CatalogDefinitionError, ("steps",)),
+        (
+            "requirement",
+            {"layer": "runtime"},
+            CatalogDefinitionError,
+            ("layer",),
+        ),
+        (
+            "requirement",
+            {"kind": "executable"},
+            CatalogDefinitionError,
+            ("kind",),
+        ),
+        (
+            "requirement",
+            {"requires": {"distribution": "example", "command": "run"}},
+            CatalogDefinitionError,
+            ("requires", "command"),
+        ),
+        (
+            "requirement",
+            {"setup": {"install": "example"}},
+            CatalogDefinitionError,
+            ("setup", "install"),
         ),
     ],
 )
@@ -258,6 +325,30 @@ def baselines():
             ],
             remediation=Remediation("Install example"),
             settings={"backend": "example"},
+        ),
+        "formula": FormulaRecord(
+            *IDENTITY,
+            input="format/doc",
+            output="format/html",
+            profile="profile/doc",
+            resources={"stylesheet": "resource/css"},
+            required_bindings=["model"],
+            guarantees=["lossless"],
+            requirements=["requirement/engine"],
+        ),
+        "implementation": ImplementationRecord(
+            *IDENTITY,
+            formula="formula/convert",
+            steps=["transform/a"],
+            guarantees=["lossless"],
+            modes=[ImplementationMode("cli", ["catalog:example.local/requirement/engine@1"])],
+        ),
+        "requirement": RequirementRecord(
+            *IDENTITY,
+            layer="python",
+            kind="extra",
+            requires={"distribution": "example", "extra": "render"},
+            setup={"summary": "Install example", "channels": {"homebrew": "brew install example"}},
         ),
     }
 
@@ -696,6 +787,13 @@ def test_provider_checks_settings_type_before_requirement_combinations(baselines
         ("schema", "namespace", 42, CatalogIdentityError, "namespace"),
         ("schema", "name", ".", CatalogIdentityError, "name"),
         ("schema", "revision", 1, CatalogIdentityError, "revision"),
+        ("formula", "profile", 1, CatalogDefinitionError, "profile"),
+        ("formula", "guarantees", [1], CatalogDefinitionError, "guarantees"),
+        ("formula", "resources", {"css": 1}, CatalogDefinitionError, "resources"),
+        ("implementation", "modes", "cli", CatalogDefinitionError, "modes"),
+        ("implementation", "modes", [object()], TypeError, "modes"),
+        ("requirement", "requires", [], CatalogDefinitionError, "requires"),
+        ("requirement", "setup", None, TypeError, "setup"),
         ("schema", "description", 1, CatalogDefinitionError, "description"),
         ("schema", "provenance", {"source_id": "reader"}, CatalogDefinitionError, "provenance"),
         (

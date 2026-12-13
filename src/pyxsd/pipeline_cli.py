@@ -534,7 +534,8 @@ def _lock_change_dicts(changes) -> list[dict[str, Any]]:
 
 
 def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
-    from pyxsd.catalog.lock import CatalogLock
+    from pyxsd.catalog.lock import CatalogLock, select_lock
+    from pyxsd.catalog.records import FormulaRecord, ImplementationRecord
 
     lock_path = Path(args.lock)
     if lock_path.exists():
@@ -545,29 +546,45 @@ def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
             remediation="Remove the existing lock file or run 'catalog lock update' to refresh it.",
         )
     catalog = ctx.catalog()
-    profile = _resolve_record(ctx, args.refs[0])
-    if not isinstance(profile, ProfileRecord):
-        raise _UsageError("the first REF for 'catalog lock create' must be a profile")
+    record = _resolve_record(ctx, args.refs[0])
+    if not isinstance(record, (ProfileRecord, FormulaRecord)):
+        raise _UsageError("the first REF for 'catalog lock create' must be a profile or a formula")
+    implementation = None
+    if args.implementation is not None:
+        implementation = _resolve_record(ctx, args.implementation)
+        if not isinstance(implementation, ImplementationRecord):
+            raise _UsageError("--implementation must name an implementation record")
+    # Selection problems are argument errors in every surface; a formula that
+    # does not resolve is a catalog problem and keeps its own diagnostic.
+    try:
+        target = select_lock(catalog, record, implementation)
+    except ValueError as error:
+        raise _UsageError(str(error)) from error
     views = _fetch_views(ctx, args.refs[1:], mutate=True) if len(args.refs) > 1 else ()
     view_ids = {str(view.record_id) for view in views}
     aliases = [
         key
         for key, target in sorted(catalog.aliases.items())
-        if target == str(profile.id) or target in view_ids
+        if target == str(record.id) or target in view_ids
     ]
-    lock = CatalogLock.create(catalog, profile, aliases=aliases, resources=views)
+    lock = CatalogLock._record_selection(catalog, target, aliases, None, views)
     lock_path.write_text(lock.to_json(), encoding="utf-8")
+    locked = sorted(json.loads(lock.to_json())["resources"])
+    if isinstance(record, FormulaRecord):
+        selection = {
+            "formula": str(record.id),
+            "implementation": None if implementation is None else str(implementation.id),
+        }
+        summary = f"formula={record.id} implementation={selection['implementation']}"
+    else:
+        selection = {"profile": str(record.id)}
+        summary = f"profile={record.id}"
     if args.json:
         _emit(
-            {
-                "lock": str(lock_path),
-                "profile": str(profile.id),
-                "resources": sorted(view_ids),
-                "lock_json": lock.to_json(),
-            }
+            {"lock": str(lock_path), **selection, "resources": locked, "lock_json": lock.to_json()}
         )
     else:
-        print(f"created {lock_path} profile={profile.id} resources={len(views)}")
+        print(f"created {lock_path} {summary} resources={len(locked)}")
     return 0
 
 
@@ -576,7 +593,8 @@ def _cmd_lock_verify(ctx: _Context, args: argparse.Namespace) -> int:
         raise _UsageError("catalog lock verify is offline-only; remove --allow-network")
     lock = _read_lock(args.lock)
     changes = lock.verify(ctx.catalog())
-    lock.resolve(ctx.catalog(), policy=ctx.catalog_policy())
+    if lock.version == 1:
+        lock.resolve(ctx.catalog(), policy=ctx.catalog_policy())
     if args.json:
         _emit({"lock": args.lock, "changes": _lock_change_dicts(changes)})
     else:
@@ -586,7 +604,9 @@ def _cmd_lock_verify(ctx: _Context, args: argparse.Namespace) -> int:
 
 def _cmd_lock_update(ctx: _Context, args: argparse.Namespace) -> int:
     lock = _read_lock(args.lock)
-    views = _fetch_views(ctx, args.refs, mutate=True)
+    if lock.version == 1 and not args.refs:
+        raise _UsageError("the following arguments are required: REF")
+    views = _fetch_views(ctx, args.refs, mutate=True) if args.refs else ()
     updated = lock.update(ctx.catalog(), resources=views)
     Path(args.lock).write_text(updated.lock.to_json(), encoding="utf-8")
     changes = _lock_change_dicts(updated.changes)
@@ -1168,6 +1188,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     create_parser.add_argument("lock", metavar="LOCK")
     create_parser.add_argument("refs", nargs="+", metavar="REF")
+    create_parser.add_argument(
+        "--implementation",
+        metavar="REF",
+        help="Implementation catalog reference; requires a formula as the first REF",
+    )
     verify_lock_parser = leaf(
         lock_commands.add_parser("verify", parents=[parent], help="Verify a lock file"),
         _cmd_lock_verify,
@@ -1178,7 +1203,7 @@ def _build_parser() -> argparse.ArgumentParser:
         _cmd_lock_update,
     )
     update_parser.add_argument("lock", metavar="LOCK")
-    update_parser.add_argument("refs", nargs="+", metavar="REF")
+    update_parser.add_argument("refs", nargs="*", metavar="REF")
 
     providers = commands.add_parser("providers", help="Probe provider adapters")
     provider_commands = providers.add_subparsers(

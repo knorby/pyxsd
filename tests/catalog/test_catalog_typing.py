@@ -8,11 +8,12 @@ ROOT = Path(__file__).resolve().parents[2]
 VALID = """\
 from collections import UserList
 from collections.abc import Mapping
-from typing import assert_type
+from typing import Literal, assert_type
 
 from pyxsd.catalog import (
-    ActionSpec, ActionValue, CatalogRef, FileCatalogSource, FormatRecord, NativeScalar,
-    NativeValue, ProfileRecord, ProviderRecord, ResourceRecord, SchemaRecord, TransformRecord,
+    ActionSpec, ActionValue, CatalogRef, FileCatalogSource, FormatRecord, FormulaRecord,
+    ImplementationMode, ImplementationRecord, NativeScalar, NativeValue, ProfileRecord,
+    ProviderRecord, RequirementRecord, ResourceRecord, SchemaRecord, TransformRecord,
 )
 
 resource = ResourceRecord("demo", "file", "1", path="file.xml", sha256="a" * 64,
@@ -47,6 +48,25 @@ provider = ProviderRecord("demo", "renderer", "1", kind="python", distribution="
                           requirements=[{"kind": "python", "distribution": "renderer"}],
                           settings={"flags": [True]})
 assert_type(provider.requirements, tuple[Mapping[str, NativeScalar], ...])
+formula = FormulaRecord("demo", "to-foo", "1", input="format/doc", output="format/html",
+                        profile="profile/doc", resources={"stylesheet": "resource/css"},
+                        required_bindings=["model"], guarantees=["lossless"],
+                        requirements=["requirement/engine"])
+assert_type(formula.profile, CatalogRef | None)
+assert_type(formula.resources, Mapping[str, CatalogRef])
+assert_type(formula.requirements, tuple[CatalogRef, ...])
+mode = ImplementationMode("cli", ["catalog:demo/requirement/engine@1"])
+assert_type(mode.transport, Literal["in-process", "cli", "runner", "http"])
+assert_type(mode.requirements, tuple[CatalogRef, ...])
+implementation = ImplementationRecord("demo", "impl", "1", formula="formula/to-foo",
+                                      steps=["transform/a"], modes=[mode])
+assert_type(implementation.steps, tuple[CatalogRef, ...])
+assert_type(implementation.modes, tuple[ImplementationMode, ...])
+requirement = RequirementRecord("demo", "engine", "1", layer="python", kind="extra",
+                                requires={"distribution": "demo", "extra": "render"},
+                                setup={"summary": "Install", "channels": {"apt": "apt install"}})
+assert_type(requirement.requires, Mapping[str, NativeValue])
+assert_type(requirement.setup, Mapping[str, NativeValue])
 """
 
 INVALID = """\

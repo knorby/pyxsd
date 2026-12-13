@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from pyxsd import pipeline_cli
-from pyxsd.catalog import ProviderRecord
+from pyxsd.catalog import Catalog, CatalogLock, FileCatalogSource, ProviderRecord
 from pyxsd.pipeline import Remediation
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy, RemoteResponse
@@ -1327,10 +1328,254 @@ def test_lock_create_requires_profile_first(cli, workspace, capsys):
     assert "must be a profile" in capsys.readouterr().err
 
 
+# --------------------------------------------------------------------------
+# catalog lock with formulas
+
+FORMULA_FIXTURES = Path(__file__).parent / "catalog" / "fixtures" / "formulas"
+FORMULA_ID = "catalog:demo/formula/bar-to-foo@1"
+LOCK_DIRECT_ID = "catalog:demo/implementation/bar-to-foo-direct@1"
+LOCK_STYLED_ID = "catalog:demo/implementation/bar-to-foo-styled@1"
+LOCK_BAR_PROFILE_ID = "catalog:demo/profile/bar-profile@1"
+LOCK_BAR_XML_ID = "catalog:demo/format/bar-xml@1"
+LOCK_BAR_XSD_ID = "catalog:demo/resource/bar-xsd@1"
+LOCK_B_CONFIG_ID = "catalog:demo/resource/b-config@1"
+LOCK_FULL_RESOURCES = [
+    "catalog:demo/resource/a-template@1",
+    "catalog:demo/resource/b-config@1",
+    "catalog:demo/resource/bar-xsd@1",
+    "catalog:demo/resource/stylesheet@1",
+]
+LOCK_DIRECT_RESOURCES = ["catalog:demo/resource/bar-xsd@1", "catalog:demo/resource/stylesheet@1"]
+OTHER_IMPLEMENTATION_ID = "catalog:demo/implementation/bar-to-bar-copy@1"
+# A second formula whose implementation does not implement bar-to-foo.
+OTHER_FORMULA = """
+catalog_version = 2
+namespace = "demo"
+manifest_revision = "1"
+
+[transforms.bar-to-bar]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[formulas.bar-to-bar]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+
+[implementations.bar-to-bar-copy]
+revision = "1"
+formula = "formula/bar-to-bar@1"
+steps = ["transform/bar-to-bar@1"]
+"""
+
+
+def formula_workspace(tmp_path):
+    """A catalog directory holding the three version-2 formula fixtures."""
+    directory = tmp_path / "catalogs"
+    shutil.copytree(FORMULA_FIXTURES, directory)
+    return SimpleNamespace(root=directory, cache=tmp_path / "cache")
+
+
+def formula_args(workspace):
+    return ["--catalog", str(workspace.root), "--cache-root", str(workspace.cache)]
+
+
+def create_lock(tmp_path, workspace, selection, *options):
+    """Build a ``catalog lock create`` command in JSON mode."""
+    return [
+        "catalog",
+        "lock",
+        "create",
+        str(tmp_path / f"{selection.rsplit('/', 1)[-1]}.lock.json"),
+        selection,
+        *options,
+        *formula_args(workspace),
+        "--json",
+    ]
+
+
+def test_lock_create_formula_records_the_full_closure(cli, tmp_path, capsys):
+    workspace = formula_workspace(tmp_path)
+    argv = create_lock(tmp_path, workspace, FORMULA_ID)
+    lock = tmp_path / "bar-to-foo@1.lock.json"
+    assert cli(argv) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["lock"] == str(lock)
+    assert payload["formula"] == FORMULA_ID
+    assert payload["implementation"] is None
+    assert "profile" not in payload
+    assert payload["resources"] == LOCK_FULL_RESOURCES
+    document = json.loads(payload["lock_json"])
+    assert (document["lock_version"], document["formula"]) == (2, FORMULA_ID)
+    # The CLI records exactly what the library records for the same selection.
+    catalog = Catalog.load([FileCatalogSource(workspace.root)])
+    assert lock.read_text(encoding="utf-8") == CatalogLock.create(catalog, FORMULA_ID).to_json()
+    verify = ["catalog", "lock", "verify", str(lock), *formula_args(workspace), "--json"]
+    assert cli(verify) == 0
+    assert read_stdout_json(capsys)["changes"] == []
+    human = [
+        "catalog",
+        "lock",
+        "create",
+        str(tmp_path / "human.lock"),
+        FORMULA_ID,
+        *formula_args(workspace),
+    ]
+    assert cli(human) == 0
+    assert f"formula={FORMULA_ID} implementation=None" in capsys.readouterr().out
+    # An unrelated contribution does not stale the lock.
+    (workspace.root / "extra.toml").write_text(OTHER_FORMULA, encoding="utf-8")
+    assert cli(verify) == 0
+    assert read_stdout_json(capsys)["changes"] == []
+
+
+def test_lock_create_implementation_locks_only_reachable_content(cli, tmp_path, capsys):
+    workspace = formula_workspace(tmp_path)
+    lock = tmp_path / "bar-to-foo@1.lock.json"
+    argv = create_lock(tmp_path, workspace, FORMULA_ID, "--implementation", LOCK_DIRECT_ID)
+    assert cli(argv) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["implementation"] == LOCK_DIRECT_ID
+    assert payload["resources"] == LOCK_DIRECT_RESOURCES
+    catalog = Catalog.load([FileCatalogSource(workspace.root)])
+    assert (
+        lock.read_text(encoding="utf-8")
+        == CatalogLock.create(catalog, FORMULA_ID, implementation=LOCK_DIRECT_ID).to_json()
+    )
+    lock.unlink()
+    # A resource only another implementation reaches is not part of this lock.
+    rejected = create_lock(
+        tmp_path, workspace, FORMULA_ID, LOCK_B_CONFIG_ID, "--implementation", LOCK_DIRECT_ID
+    )
+    assert cli(rejected) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["code"] == "operational-error"
+    assert LOCK_B_CONFIG_ID in error["message"] and "is not part of" in error["message"]
+    styled = create_lock(tmp_path, workspace, FORMULA_ID, "--implementation", LOCK_STYLED_ID)
+    assert cli(styled) == 0
+    assert read_stdout_json(capsys)["resources"] == [
+        "catalog:demo/resource/a-template@1",
+        *LOCK_DIRECT_RESOURCES,
+    ]
+
+
+def test_lock_create_rejects_a_misplaced_implementation_selector(cli, tmp_path, capsys):
+    workspace = formula_workspace(tmp_path)
+    (workspace.root / "extra.toml").write_text(OTHER_FORMULA, encoding="utf-8")
+    with_profile = create_lock(
+        tmp_path, workspace, LOCK_BAR_PROFILE_ID, "--implementation", LOCK_DIRECT_ID
+    )
+    assert cli(with_profile) == 2
+    error = read_stderr_json(capsys)["error"]
+    assert error["code"] == "usage"
+    assert error["message"] == (
+        f"an implementation selector requires a formula selection; "
+        f"{LOCK_BAR_PROFILE_ID} is a profile"
+    )
+    foreign = create_lock(
+        tmp_path, workspace, FORMULA_ID, "--implementation", OTHER_IMPLEMENTATION_ID
+    )
+    assert cli(foreign) == 2
+    assert read_stderr_json(capsys)["error"]["message"] == (
+        f"the implementation {OTHER_IMPLEMENTATION_ID} does not implement the formula {FORMULA_ID}"
+    )
+    wrong_kind = create_lock(tmp_path, workspace, FORMULA_ID, "--implementation", LOCK_BAR_XML_ID)
+    assert cli(wrong_kind) == 2
+    assert "must name an implementation record" in capsys.readouterr().err
+    not_a_selection = create_lock(tmp_path, workspace, LOCK_DIRECT_ID)
+    assert cli(not_a_selection) == 2
+    assert "must be a profile or a formula" in capsys.readouterr().err
+    assert not list(tmp_path.glob("*.lock.json"))
+
+
+def test_lock_update_preserves_a_formula_selection(cli, tmp_path, capsys):
+    workspace = formula_workspace(tmp_path)
+    args = formula_args(workspace)
+    assert (
+        cli(create_lock(tmp_path, workspace, FORMULA_ID, "--implementation", LOCK_STYLED_ID)) == 0
+    )
+    before = read_stdout_json(capsys)["lock_json"]
+    lock = tmp_path / "bar-to-foo@1.lock.json"
+    # A contributor edit is unrelated to the direct implementation but stales
+    # a lock that depends on the styled one.
+    contributor = workspace.root / "contributor-a.toml"
+    contributor.write_text(contributor.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+    verify = ["catalog", "lock", "verify", str(lock), *args, "--json"]
+    assert cli(verify) == 3
+    assert read_stderr_json(capsys)["error"]["code"] == "lock-stale"
+    update = [
+        "catalog",
+        "lock",
+        "update",
+        str(lock),
+        "catalog:demo/resource/a-template@1",
+        "catalog:demo/resource/stylesheet@1",
+        LOCK_BAR_XSD_ID,
+        *args,
+        "--json",
+    ]
+    assert cli(update) == 0
+    payload = read_stdout_json(capsys)
+    assert [change["pointer"].rsplit("/", 1)[-1] for change in payload["changes"]] == ["sha256"]
+    after = json.loads(payload["lock_json"])
+    assert (after["lock_version"], after["formula"], after["implementation"]) == (
+        2,
+        FORMULA_ID,
+        LOCK_STYLED_ID,
+    )
+    assert cli(verify) == 0
+    assert read_stdout_json(capsys)["changes"] == []
+    assert json.loads(before)["implementation"] == LOCK_STYLED_ID
+
+
 def test_lock_verify_rejects_allow_network(cli, workspace, capsys):
     argv = ["catalog", "lock", "verify", "anything.json", *base_args(workspace), "--allow-network"]
     assert cli(argv) == 2
     assert "offline" in capsys.readouterr().err
+
+
+def test_lock_review_verify_reads_resources_only_for_v1(cli, tmp_path, capsys, monkeypatch):
+    workspace = formula_workspace(tmp_path)
+    v2 = tmp_path / "bar-to-foo@1.lock.json"
+    v1 = tmp_path / "bar-profile@1.lock.json"
+    assert cli(create_lock(tmp_path, workspace, FORMULA_ID)) == 0
+    assert cli(create_lock(tmp_path, workspace, LOCK_BAR_PROFILE_ID, LOCK_BAR_XSD_ID)) == 0
+    capsys.readouterr()
+    reads = []
+    read_resources = CatalogLock._read_resources
+
+    def track_reads(lock, policy):
+        reads.append(json.loads(lock.to_json())["lock_version"])
+        return read_resources(lock, policy)
+
+    monkeypatch.setattr(CatalogLock, "_read_resources", track_reads)
+    for path in (v2, v1):
+        assert (
+            cli(["catalog", "lock", "verify", str(path), *formula_args(workspace), "--json"]) == 0
+        )
+    assert reads == [1]
+
+
+def test_lock_review_updates_a_zero_resource_v2_lock(cli, tmp_path, capsys):
+    workspace = formula_workspace(tmp_path)
+    (workspace.root / "extra.toml").write_text(OTHER_FORMULA, encoding="utf-8")
+    formula = "catalog:demo/formula/bar-to-bar@1"
+    lock = tmp_path / "bar-to-bar@1.lock.json"
+    assert cli(create_lock(tmp_path, workspace, formula)) == 0
+    before = read_stdout_json(capsys)
+    assert before["resources"] == []
+    assert cli(["catalog", "lock", "update", str(lock), *formula_args(workspace), "--json"]) == 0
+    assert read_stdout_json(capsys)["lock_json"] == before["lock_json"]
+    assert cli(create_lock(tmp_path, workspace, LOCK_BAR_PROFILE_ID)) == 0
+    read_stdout_json(capsys)
+    profile = tmp_path / "bar-profile@1.lock.json"
+    assert cli(["catalog", "lock", "update", str(profile), *formula_args(workspace), "--json"]) == 2
+    assert (
+        read_stderr_json(capsys)["error"]["message"] == "the following arguments are required: REF"
+    )
 
 
 def test_lock_human_verify_and_update(cli, workspace, capsys, tmp_path):

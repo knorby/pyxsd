@@ -27,7 +27,9 @@ from .pipeline_service import (
     CatalogRecordsRequest,
     CatalogRefId,
     CatalogVerifyRequest,
+    FormulaCatalogId,
     HintModeValue,
+    ImplementationCatalogId,
     PipelineCompileRequest,
     PipelineInspectRequest,
     PipelineRoutesRequest,
@@ -325,6 +327,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             action: Literal["create", "verify", "update"],
             catalog_manifests: tuple[FileRef, ...] = (),
             profile: ProfileCatalogId | None = None,
+            formula: FormulaCatalogId | None = None,
+            implementation: ImplementationCatalogId | None = None,
             refs: tuple[CatalogRefId, ...] = (),
             lock_json: Annotated[
                 JsonValue,
@@ -338,10 +342,14 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
         ) -> types.CallToolResult:
             """Create, verify, or update a catalog lock as an artifact.
 
-            Create locks a profile plus the named resources; verify is
-            offline and reports leaf changes or a lock-stale fault; update
-            re-records the same selection. Locks are returned as retained
-            artifacts and inline lock_json, never as host file paths.
+            Create locks a profile plus the named resources, or a formula
+            with its full declared content closure; pass implementation with
+            formula to lock only that implementation. An implementation
+            selector cannot accompany profile. Verify is offline, never
+            probes an installed tool, and reports leaf changes or a
+            lock-stale fault; update re-records the same selection. Locks are
+            returned as retained artifacts and inline lock_json, never as
+            host file paths.
             """
 
             async def operation() -> ToolEnvelope:
@@ -352,6 +360,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         catalog_manifests=catalog_manifests,
                         action=action,
                         profile=profile,
+                        formula=formula,
+                        implementation=implementation,
                         refs=refs,
                         lock_json=lock_json,
                     )

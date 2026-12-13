@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ pytest.importorskip("defusedxml")
 import anyio
 from tests.mcp.test_server import connected, create_workspace, structured
 
+from pyxsd import pipeline_cli
 from pyxsd.mcp.config import Limits
 from pyxsd.mcp.contracts import FileRef
 from pyxsd.mcp.errors import ToolError
@@ -605,6 +607,256 @@ def test_catalog_lock_lifecycle(tmp_path):
                 },
             )
             assert profile_verified["data"]["changes"] == []
+
+    anyio.run(scenario)
+
+
+FORMULA_FIXTURES = Path(__file__).parent.parent / "catalog" / "fixtures" / "formulas"
+FORMULA_MANIFESTS = ("base.toml", "contributor-a.toml", "contributor-b.toml")
+FORMULA_MEMBERS = (
+    *FORMULA_MANIFESTS,
+    "bar.xsd",
+    "bar-to-foo.xsl",
+    "a-template.xsl",
+    "b-config.json",
+)
+FORMULA_ID = "catalog:demo/formula/bar-to-foo@1"
+DIRECT_ID = "catalog:demo/implementation/bar-to-foo-direct@1"
+BAR_PROFILE_ID = "catalog:demo/profile/bar-profile@1"
+OTHER_IMPLEMENTATION_ID = "catalog:demo/implementation/bar-to-bar-copy@1"
+FULL_RESOURCES = [
+    "catalog:demo/resource/a-template@1",
+    "catalog:demo/resource/b-config@1",
+    "catalog:demo/resource/bar-xsd@1",
+    "catalog:demo/resource/stylesheet@1",
+]
+DIRECT_RESOURCES = ["catalog:demo/resource/bar-xsd@1", "catalog:demo/resource/stylesheet@1"]
+OTHER_FORMULA = """catalog_version = 2
+namespace = "demo"
+manifest_revision = "1"
+
+[transforms.bar-to-bar]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[formulas.bar-to-bar]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+
+[implementations.bar-to-bar-copy]
+revision = "1"
+formula = "formula/bar-to-bar@1"
+steps = ["transform/bar-to-bar@1"]
+"""
+WITH_PROFILE = (
+    f"an implementation selector requires a formula selection; {BAR_PROFILE_ID} is a profile"
+)
+NOT_OF_FORMULA = (
+    f"the implementation {OTHER_IMPLEMENTATION_ID} does not implement the formula {FORMULA_ID}"
+)
+
+
+def reply_data(envelope):
+    """Return a lock reply without its inline lock document."""
+    return {key: value for key, value in envelope["data"].items() if key != "lock_json"}
+
+
+def test_catalog_lock_formula_selection_agrees_with_the_cli(tmp_path, monkeypatch, capsys):
+    locks = {}
+
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            files = {
+                f"catalogs/{name}": (FORMULA_FIXTURES / name).read_text(encoding="utf-8")
+                for name in FORMULA_MEMBERS
+            }
+            files["catalogs/extra.toml"] = OTHER_FORMULA
+            await upload_files(client, workspace, files)
+            args = {
+                "workspace_id": workspace,
+                "catalog_manifests": [
+                    {"path": f"catalogs/{name}"} for name in (*FORMULA_MANIFESTS, "extra.toml")
+                ],
+            }
+
+            def call_lock(**arguments):
+                return call(client, "pyxsd_catalog_lock", {**args, **arguments})
+
+            result, created = await call_lock(action="create", formula=FORMULA_ID)
+            assert result.is_error is False
+            assert created["data"]["action"] == "create"
+            assert created["data"]["formula"] == FORMULA_ID
+            assert created["data"]["implementation"] is None
+            assert "profile" not in created["data"]
+            assert created["data"]["resources"] == FULL_RESOURCES
+            assert [a["kind"] for a in created["artifacts"]] == ["catalog-lock"]
+            locks["full.lock.json"] = created["data"]["lock_json"]
+            assert json.loads(locks["full.lock.json"])["lock_version"] == 2
+            _, selected = await call_lock(
+                action="create", formula=FORMULA_ID, implementation=DIRECT_ID
+            )
+            assert reply_data(selected) == {
+                "action": "create",
+                "formula": FORMULA_ID,
+                "implementation": DIRECT_ID,
+                "resources": DIRECT_RESOURCES,
+            }
+            locks["direct.lock.json"] = selected["data"]["lock_json"]
+            for lock_json in locks.values():
+                # Formula lock verification checks catalog metadata.
+                _, verified = await call_lock(action="verify", lock_json=lock_json)
+                assert verified["data"]["changes"] == []
+            _, updated = await call_lock(
+                action="update", lock_json=locks["direct.lock.json"], refs=DIRECT_RESOURCES
+            )
+            assert updated["data"]["changes"] == []
+            assert updated["data"]["lock_json"] == locks["direct.lock.json"]
+            # The selection rules are argument errors with one shared message.
+            for name, arguments, message in (
+                (
+                    "with_profile",
+                    {"profile": BAR_PROFILE_ID, "implementation": DIRECT_ID},
+                    WITH_PROFILE,
+                ),
+                (
+                    "not_of_formula",
+                    {"formula": FORMULA_ID, "implementation": OTHER_IMPLEMENTATION_ID},
+                    NOT_OF_FORMULA,
+                ),
+            ):
+                result, rejected = await call_lock(action="create", **arguments)
+                fault = rejected["data"]["fault"]
+                assert fault["code"] == "invalid_argument", name
+                assert fault["message"] == message, name
+            _, neither = await call_lock(action="create", implementation=DIRECT_ID)
+            assert neither["data"]["fault"]["code"] == "invalid_argument"
+            assert "profile or a formula" in neither["data"]["fault"]["message"]
+            # A create request chooses exactly one of profile and formula.
+            _, both = await call_lock(action="create", profile=BAR_PROFILE_ID, formula=FORMULA_ID)
+            assert both["data"]["fault"]["code"] == "invalid_argument"
+            assert (
+                both["data"]["fault"]["message"]
+                == "Creating a lock accepts a profile or a formula, not both"
+            )
+            # A reference of the wrong kind is refused at the argument boundary.
+            for arguments in (
+                {"formula": BAR_PROFILE_ID},
+                {"formula": FORMULA_ID, "implementation": BAR_PROFILE_ID},
+            ):
+                result = await client.call_tool(
+                    "pyxsd_catalog_lock", {**args, "action": "create", **arguments}
+                )
+                assert result.is_error is True
+            # Existing profile requests are unchanged.
+            _, profile = await call_lock(action="create", profile=BAR_PROFILE_ID)
+            assert reply_data(profile) == {
+                "action": "create",
+                "profile": BAR_PROFILE_ID,
+                "resources": [],
+            }
+            assert json.loads(profile["data"]["lock_json"])["lock_version"] == 1
+            _, missing_refs = await call_lock(
+                action="update", lock_json=profile["data"]["lock_json"]
+            )
+            assert missing_refs["data"]["fault"]["code"] == "invalid_argument"
+            assert "at least one resource ref" in missing_refs["data"]["fault"]["message"]
+
+    anyio.run(scenario)
+    # The CLI resolves the same selection to the same lock text and messages.
+    monkeypatch.chdir(tmp_path)
+    shutil.copytree(FORMULA_FIXTURES, "catalogs")
+    Path("catalogs/extra.toml").write_text(OTHER_FORMULA, encoding="utf-8")
+    options = ["--catalog", "catalogs", "--cache-root", "cli-cache", "--json"]
+
+    def cli(*arguments):
+        return pipeline_cli.main(["catalog", "lock", *arguments, *options])
+
+    def read(stream):
+        return json.loads(getattr(capsys.readouterr(), stream))
+
+    assert cli("create", "full.lock.json", FORMULA_ID) == 0
+    assert read("out")["lock_json"] == locks["full.lock.json"]
+    assert cli("create", "direct.lock.json", FORMULA_ID, "--implementation", DIRECT_ID) == 0
+    assert read("out")["lock_json"] == locks["direct.lock.json"]
+    for name in locks:
+        assert cli("verify", name) == 0
+        assert read("out")["changes"] == []
+    for arguments, message in (
+        (("profile.lock.json", BAR_PROFILE_ID, "--implementation", DIRECT_ID), WITH_PROFILE),
+        (
+            ("foreign.lock.json", FORMULA_ID, "--implementation", OTHER_IMPLEMENTATION_ID),
+            NOT_OF_FORMULA,
+        ),
+    ):
+        assert cli("create", *arguments) == 2
+        error = read("err")["error"]
+        assert (error["code"], error["message"]) == ("usage", message)
+
+
+@pytest.mark.parametrize("case", ["verify", "update", "selector"])
+def test_catalog_lock_review_metadata_only_update_and_selector_precedence(
+    tmp_path, case, monkeypatch
+):
+    from pyxsd.catalog import CatalogLock
+
+    def refuse_reads(*args):
+        pytest.fail("v2 public verify must not read locked resources")
+
+    if case == "verify":
+        monkeypatch.setattr(CatalogLock, "_read_resources", refuse_reads)
+
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            await upload_files(
+                client,
+                workspace,
+                {
+                    "base.toml": (FORMULA_FIXTURES / "base.toml").read_text(encoding="utf-8"),
+                    "extra.toml": OTHER_FORMULA,
+                },
+            )
+
+            async def lock(**arguments):
+                _, reply = await call(
+                    client,
+                    "pyxsd_catalog_lock",
+                    {
+                        "workspace_id": workspace,
+                        "catalog_manifests": [{"path": "base.toml"}, {"path": "extra.toml"}],
+                        **arguments,
+                    },
+                )
+                return reply["data"]
+
+            if case == "selector":
+                rejected = await lock(
+                    action="create",
+                    profile=BAR_PROFILE_ID,
+                    implementation=DIRECT_ID,
+                    refs=["catalog:demo/resource/bar-xsd@1"],
+                )
+                assert rejected["fault"]["code"] == "invalid_argument"
+                assert rejected["fault"]["message"] == WITH_PROFILE
+            elif case == "verify":
+                created = await lock(action="create", formula=FORMULA_ID)
+                assert created["resources"] == DIRECT_RESOURCES
+                assert await lock(action="verify", lock_json=created["lock_json"]) == {
+                    "action": "verify",
+                    "changes": [],
+                }
+            else:
+                created = await lock(action="create", formula="catalog:demo/formula/bar-to-bar@1")
+                assert created["resources"] == []
+                updated = await lock(action="update", lock_json=created["lock_json"])
+                assert "fault" not in updated, updated
+                assert updated["changes"] == []
+                assert updated["lock_json"] == created["lock_json"]
 
     anyio.run(scenario)
 
