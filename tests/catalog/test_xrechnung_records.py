@@ -170,10 +170,10 @@ EXPECTED_RECORDS = {
     cid("schema", "en16931-ubl-1.3.16"),
     cid("schema", "xrechnung-ubl-3.0.2"),
     cid("profile", "xrechnung-invoice"),
-    cid("provider", "xslt"),
-    cid("provider", "xhtml-resources"),
-    cid("provider", "weasyprint"),
-    cid("provider", "xrechnung-reportlab"),
+    cid("provider", "xslt", "builtin-1"),
+    cid("provider", "xhtml-resources", "formula-1"),
+    cid("provider", "weasyprint", "adapter-1"),
+    cid("provider", "xrechnung-reportlab", "adapter-1"),
     cid("transform", "xrechnung-reportlab-pdf"),
     cid("transform", "ubl-invoice-xhtml"),
     cid("transform", "xhtml-resources"),
@@ -185,7 +185,7 @@ EXPECTED_RECORDS = {
     cid("requirement", "weasyprint-python"),
     cid("formula", "xhtml-pdf"),
     cid("formula", "xrechnung-invoice-pdf"),
-    cid("implementation", "xhtml-pdf-weasyprint"),
+    cid("implementation", "xhtml-pdf-weasyprint", "adapter-1"),
     cid("implementation", "xrechnung-reportlab"),
     cid("implementation", "xrechnung-xhtml-weasyprint"),
 }
@@ -194,7 +194,7 @@ XRECHNUNG_FORMULA = cid("formula", "xrechnung-invoice-pdf")
 XHTML_PDF_FORMULA = cid("formula", "xhtml-pdf")
 DIRECT_IMPLEMENTATION = cid("implementation", "xrechnung-reportlab")
 CHAINED_IMPLEMENTATION = cid("implementation", "xrechnung-xhtml-weasyprint")
-NESTED_IMPLEMENTATION = cid("implementation", "xhtml-pdf-weasyprint")
+NESTED_IMPLEMENTATION = cid("implementation", "xhtml-pdf-weasyprint", "adapter-1")
 PACKAGE_RESOURCE_IDS = tuple(PACKAGE_RESOURCES)
 UPSTREAM_RESOURCE_IDS = tuple(UPSTREAM_RESOURCES)
 
@@ -334,27 +334,30 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert profile.bindings == ("ubl",)
 
     providers = {
-        "xslt": ("pyxsd", "pyxsd.pipeline.xslt:XsltProvider", ["transform.xslt"]),
+        "xslt": ("builtin-1", "pyxsd", "pyxsd.pipeline.xslt:XsltProvider", ["transform.xslt"]),
         "xhtml-resources": (
+            "formula-1",
             "pyxsd-catalog",
             "pyxsd_catalog.adapters.xhtml:provider",
             ["compose.xhtml.resources"],
         ),
         "weasyprint": (
+            "adapter-1",
             "pyxsd-catalog",
             "pyxsd_catalog.adapters.weasyprint:provider",
             ["render.xhtml.pdf"],
         ),
         "xrechnung-reportlab": (
+            "adapter-1",
             "pyxsd-catalog",
             "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
             ["render.xrechnung.pdf"],
         ),
     }
-    for name, (distribution, entry_point_name, capabilities) in providers.items():
-        provider = get(catalog, cid("provider", name))
+    for name, (revision, distribution, entry_point_name, capabilities) in providers.items():
+        provider = get(catalog, cid("provider", name, revision))
         assert isinstance(provider, ProviderRecord)
-        assert provider.revision == "1"
+        assert provider.revision == revision
         assert provider.kind == "python"
         assert provider.distribution == distribution
         assert provider.entry_point == entry_point_name
@@ -364,7 +367,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         "xrechnung-reportlab-pdf": (
             cid("format", "ubl-invoice"),
             cid("format", "pdf"),
-            cid("provider", "xrechnung-reportlab"),
+            cid("provider", "xrechnung-reportlab", "adapter-1"),
             "render.xrechnung.pdf",
             ("ubl",),
             {},
@@ -372,7 +375,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         "ubl-invoice-xhtml": (
             cid("format", "ubl-invoice"),
             cid("format", "xhtml"),
-            cid("provider", "xslt"),
+            cid("provider", "xslt", "builtin-1"),
             "transform.xslt",
             (),
             {"stylesheet": "resource/ubl-invoice-xhtml-xsl@1"},
@@ -380,7 +383,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         "xhtml-resources": (
             cid("format", "xhtml"),
             cid("format", "xhtml-package"),
-            cid("provider", "xhtml-resources"),
+            cid("provider", "xhtml-resources", "formula-1"),
             "compose.xhtml.resources",
             (),
             {"stylesheet": "resource/xrechnung-invoice-css@1"},
@@ -388,7 +391,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         "xhtml-pdf": (
             cid("format", "xhtml-package"),
             cid("format", "pdf"),
-            cid("provider", "weasyprint"),
+            cid("provider", "weasyprint", "adapter-1"),
             "render.xhtml.pdf",
             (),
             {},
@@ -492,6 +495,7 @@ def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(of
 
     nested = get(catalog, NESTED_IMPLEMENTATION)
     assert isinstance(nested, ImplementationRecord)
+    assert nested.revision == "adapter-1"
     assert ref_id(nested.formula) == XHTML_PDF_FORMULA
     assert [ref_id(step) for step in nested.steps] == [cid("transform", "xhtml-pdf")]
     assert nested.guarantees == ("preserves-resources",)
@@ -552,7 +556,7 @@ def test_catalog_lock_covers_both_formulas_and_every_implementation(official_cat
     _, renderer = lock_document(catalog, XHTML_PDF_FORMULA, NESTED_IMPLEMENTATION)
     assert renderer["steps"] == {NESTED_IMPLEMENTATION: [cid("transform", "xhtml-pdf")]}
     assert renderer["resources"] == {}
-    assert cid("provider", "weasyprint") in renderer["records"]
+    assert cid("provider", "weasyprint", "adapter-1") in renderer["records"]
     assert cid("requirement", "weasyprint-python") in renderer["records"]
 
 

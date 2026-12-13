@@ -46,7 +46,7 @@ guarantees = ["preserves-resources"]
 requirements = ["requirement/weasyprint-python@1"]
 
 [implementations.xhtml-pdf-weasyprint]
-revision = "1"
+revision = "adapter-1"
 description = "WeasyPrint implementation of the XHTML package to PDF formula."
 formula = "formula/xhtml-pdf@1"
 steps = ["transform/xhtml-pdf@1"]
@@ -91,6 +91,6 @@ formula = "formula/xrechnung-invoice-pdf@1"
 steps = [
   "transform/ubl-invoice-xhtml@1",
   "transform/xhtml-resources@1",
-  "implementation/xhtml-pdf-weasyprint@1",
+  "implementation/xhtml-pdf-weasyprint@adapter-1",
 ]
 guarantees = ["valid-invoice", "preserves-lexical-values"]

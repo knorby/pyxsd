@@ -6,7 +6,7 @@ manifest_revision = "2026-12-13"
 revision = "1"
 input = "format/ubl-invoice@1"
 output = "format/pdf@1"
-provider = "provider/xrechnung-reportlab@1"
+provider = "provider/xrechnung-reportlab@adapter-1"
 capability = "render.xrechnung.pdf"
 required_bindings = ["ubl"]
 
@@ -14,7 +14,7 @@ required_bindings = ["ubl"]
 revision = "1"
 input = "format/ubl-invoice@1"
 output = "format/xhtml@1"
-provider = "provider/xslt@1"
+provider = "provider/xslt@builtin-1"
 capability = "transform.xslt"
 settings = { stylesheet = "resource/ubl-invoice-xhtml-xsl@1" }
 
@@ -22,7 +22,7 @@ settings = { stylesheet = "resource/ubl-invoice-xhtml-xsl@1" }
 revision = "1"
 input = "format/xhtml@1"
 output = "format/xhtml-package@1"
-provider = "provider/xhtml-resources@1"
+provider = "provider/xhtml-resources@formula-1"
 capability = "compose.xhtml.resources"
 settings = { stylesheet = "resource/xrechnung-invoice-css@1" }
 
@@ -30,5 +30,5 @@ settings = { stylesheet = "resource/xrechnung-invoice-css@1" }
 revision = "1"
 input = "format/xhtml-package@1"
 output = "format/pdf@1"
-provider = "provider/weasyprint@1"
+provider = "provider/weasyprint@adapter-1"
 capability = "render.xhtml.pdf"
