@@ -237,6 +237,55 @@ def test_default_weasyprint_fetcher_is_unreachable():
     assert b"<p>Invoice</p>" in html.xhtml
 
 
+def test_modern_renderer_response_type_is_wrapped_without_file_paths(monkeypatch):
+    class URLFetcherResponse:
+        path = "/tmp/renderer-source"
+
+        def __init__(self, url, body, headers, /):
+            self.url = url
+            self.body = body
+            self.headers = headers
+
+    class HTML:
+        pass
+
+    module = SimpleNamespace(HTML=HTML, urls=SimpleNamespace(URLFetcherResponse=URLFetcherResponse))
+    monkeypatch.setattr(pdf_provider, "import_module", lambda name: module)
+    html, response_factory = pdf_provider._load_renderer()
+    assert html is HTML
+    assert response_factory is not None
+    response = response_factory(
+        "https://invoice.test/invoices/assets/main.css",
+        b"body",
+        {"Content-Type": "text/css"},
+    )
+    assert isinstance(response, URLFetcherResponse)
+    assert response.path is None
+    assert response.url == "https://invoice.test/invoices/assets/main.css"
+    assert response.body == b"body"
+    assert response.headers == {"Content-Type": "text/css"}
+
+
+def test_fetch_url_builds_renderer_native_response_from_policy_bytes():
+    html = FakeHTML()
+    url = "https://invoice.test/invoices/assets/main.css"
+    html.fetch_urls = (url,)
+    calls = []
+
+    def factory(fetched_url, body, headers, /):
+        calls.append((fetched_url, body, headers))
+        return "native-response"
+
+    transform = WeasyPrintTransform(
+        html_factory=html,
+        fetcher=PolicyUrlFetcher(resource_bag=css_bag(), base_uri=BASE_URI),
+        _response_factory=factory,
+    )
+    result = run(transform, xhtml_document())
+    assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
+    assert calls == [(url, CSS, {"Content-Type": "text/css"})]
+
+
 def test_serialization_delivers_prefixed_xhtml_as_html_readable_utf8():
     document = xhtml_document(
         xml='<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:p>€125</h:p></h:html>'
