@@ -73,7 +73,7 @@ revision = "1"
 layer = "python"
 kind = "extra"
 requires = { distribution = "demo-tools", extra = "direct" }
-setup = { summary = "Add the demo-tools direct extra to the environment that runs pyxsd.", extra = "demo-tools[direct]", project = "uv add 'demo-tools[direct]'", uvx = "uvx --with 'pyxsd[mcp]' --with 'demo-tools[direct]' pyxsd-mcp" }
+setup = { summary = "Add the demo-tools direct extra to the environment that runs pyxsd.", extra = "direct", uvx = "uvx --with 'pyxsd[mcp]' --with 'demo-tools[direct]' pyxsd-mcp" }
 
 [requirements.direct-cli]
 revision = "1"

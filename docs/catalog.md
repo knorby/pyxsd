@@ -72,13 +72,14 @@ capabilities = ["render-invoice"]
 "schema/legacy" = "schema/invoice@1"
 ```
 
-The six record types are `ResourceRecord`, `SchemaRecord`, `FormatRecord`,
+The six version-1 record types are `ResourceRecord`, `SchemaRecord`, `FormatRecord`,
 `ProfileRecord`, `TransformRecord`, and `ProviderRecord`. Each concrete record
 carries its namespace, name, and revision, and `CatalogRecord` exposes its
 `id`, `description`, `provenance`, and immutable extension data.
 
-`catalog_version` must be `1`. Unknown ordinary keys fail with the exact RFC
-6901 pointer and the expected keys. Optional extension data lives under
+Catalog version `2` also supports formulas, implementations, and setup
+requirements. Unknown ordinary keys fail with the exact RFC 6901 pointer and
+the expected keys. Optional extension data lives under
 `[extensions.<namespace>]`; `required_extensions` may name extensions the reader
 must support, and unsupported optional extension data is preserved without
 affecting core semantics.
@@ -86,6 +87,35 @@ affecting core semantics.
 Canonical IDs use the form
 `catalog:<namespace>/<kind>/<name>@<record-revision>`. Record revisions version
 the catalog contract, not an installed provider release.
+
+## Inspect formula setup
+
+`catalog info` shows a version-2 formula's declared setup without probing the
+environment. Run `catalog check` in the environment that will execute the
+formula to check local data, installed Python distributions, and system tools.
+Use `--implementation REF` and `--transport` to narrow the report.
+
+```bash
+pyxsd catalog info catalog:demo/formula/bar-to-foo@1 --catalog tests/catalog/fixtures/formulas
+pyxsd catalog check catalog:demo/formula/bar-to-foo@1 --catalog tests/catalog/fixtures/formulas --transport cli --json
+```
+
+Both commands exit successfully when setup is missing. Read each mode's state
+to see which implementations are usable. The check is offline and performs no
+installation or conversion.
+
+The same report is available in Python:
+
+```python
+from pyxsd.catalog import Catalog, FileCatalogSource, FormulaPreflight
+from pyxsd.catalog import ResourceCache, VerifiedResourceStore
+from pyxsd.providers import ProviderRegistry
+
+catalog = Catalog.load([FileCatalogSource("tests/catalog/fixtures/formulas")])
+store = VerifiedResourceStore(ResourceCache(".pyxsd-cache"))
+preflight = FormulaPreflight(catalog, store, providers=ProviderRegistry(catalog=catalog))
+report = preflight.check("catalog:demo/formula/bar-to-foo@1", transport="cli")
+```
 
 ## Load explicit and installed sources
 

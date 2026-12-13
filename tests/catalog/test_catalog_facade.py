@@ -15,6 +15,7 @@ from pyxsd.catalog import (
     oasis,
     overlays,
     policy,
+    preflight,
     records,
     registry,
     resources,
@@ -28,6 +29,14 @@ EXPORTS = {
     cache: ("ResourceCache", "ResourceLimits"),
     fetch: ("ResourceFetcher",),
     policy: ("CatalogResourcePolicy",),
+    preflight: (
+        "FormulaPreflight",
+        "SetupCandidate",
+        "SetupInstruction",
+        "SetupMode",
+        "SetupProvider",
+        "SetupReport",
+    ),
     errors: (
         "CatalogCompatibilityError",
         "CatalogConflict",

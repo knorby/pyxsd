@@ -15,7 +15,7 @@ requires-python = ">=3.11"
 # Minimal, pure-Python base dependencies; optional extras may contain compiled packages. elementpath
 # supplies the XSD regular-expression translator used to enforce the
 # xs:pattern facet.
-dependencies = ["defusedxml>=0.7.1,<1", "elementpath>=4.7,<6"]
+dependencies = ["defusedxml>=0.7.1,<1", "elementpath>=4.7,<6", "packaging>=24,<27"]
 keywords = ["xml", "xsd", "relaxng", "schematron", "xslt", "schema", "validation"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",

@@ -2448,6 +2448,7 @@ source = { editable = "." }
 dependencies = [
     { name = "defusedxml" },
     { name = "elementpath" },
+    { name = "packaging" },
 ]
 
 [package.optional-dependencies]
@@ -2523,6 +2524,7 @@ requires-dist = [
     { name = "jsonschema", marker = "extra == 'mcp-all'", specifier = ">=4.25,<5" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<3" },
     { name = "mcp", marker = "extra == 'mcp-all'", specifier = ">=2.3,<3" },
+    { name = "packaging", specifier = ">=24,<27" },
     { name = "pyarrow", marker = "extra == 'arrow'", specifier = ">=22" },
     { name = "pyarrow", marker = "extra == 'mcp-all'", specifier = ">=22" },
     { name = "pydantic", marker = "extra == 'mcp'", specifier = ">=2.12.5,<3" },

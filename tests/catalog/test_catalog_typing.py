@@ -11,9 +11,11 @@ from collections.abc import Mapping
 from typing import Literal, assert_type
 
 from pyxsd.catalog import (
-    ActionSpec, ActionValue, CatalogRef, FileCatalogSource, FormatRecord, FormulaRecord,
+    ActionSpec, ActionValue, Catalog, CatalogRef, FileCatalogSource, FormatRecord,
+    FormulaPreflight, FormulaRecord,
     ImplementationMode, ImplementationRecord, NativeScalar, NativeValue, ProfileRecord,
-    ProviderRecord, RequirementRecord, ResourceRecord, SchemaRecord, TransformRecord,
+    ProviderRecord, RequirementRecord, ResourceRecord, SchemaRecord, SetupCandidate,
+    SetupInstruction, SetupMode, SetupProvider, SetupReport, TransformRecord, VerifiedResourceStore,
 )
 
 resource = ResourceRecord("demo", "file", "1", path="file.xml", sha256="a" * 64,
@@ -67,6 +69,19 @@ requirement = RequirementRecord("demo", "engine", "1", layer="python", kind="ext
                                 setup={"summary": "Install", "channels": {"apt": "apt install"}})
 assert_type(requirement.requires, Mapping[str, NativeValue])
 assert_type(requirement.setup, Mapping[str, NativeValue])
+
+def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
+    preflight = FormulaPreflight(catalog, store, platform="linux", search_paths=("/tools",))
+    report = preflight.describe(formula)
+    assert_type(report, SetupReport)
+    assert_type(report.candidates, tuple[SetupCandidate, ...])
+    assert_type(report.providers, tuple[SetupProvider, ...])
+    assert_type(report.modes, tuple[SetupMode, ...])
+    assert_type(report.candidates[0].instructions, tuple[SetupInstruction, ...])
+    assert_type(report.providers[0].state,
+                Literal["declared", "available", "missing", "incompatible", "unverified"])
+    assert_type(report.modes[0].state, Literal["declared", "available", "blocked"])
+    assert_type(preflight.check(formula, implementation=implementation, transport="cli"), SetupReport)
 """
 
 INVALID = """\

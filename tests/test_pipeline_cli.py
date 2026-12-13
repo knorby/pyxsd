@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,13 @@ from types import SimpleNamespace
 import pytest
 
 from pyxsd import pipeline_cli
-from pyxsd.catalog import Catalog, CatalogLock, FileCatalogSource, ProviderRecord
+from pyxsd.catalog import (
+    Catalog,
+    CatalogLock,
+    FileCatalogSource,
+    ProviderRecord,
+    VerifiedResourceStore,
+)
 from pyxsd.pipeline import Remediation
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy, RemoteResponse
@@ -1381,6 +1388,134 @@ def formula_workspace(tmp_path):
 
 def formula_args(workspace):
     return ["--catalog", str(workspace.root), "--cache-root", str(workspace.cache)]
+
+
+def test_catalog_info_declares_setup_without_probing(cli, tmp_path, capsys, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("catalog info performed a check")
+
+    monkeypatch.setattr(pipeline_cli._Context, "providers", forbidden)
+    monkeypatch.setattr(pipeline_cli._Context, "catalog_policy", forbidden)
+    monkeypatch.setattr(VerifiedResourceStore, "read_local", forbidden)
+    monkeypatch.setattr(shutil, "which", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    workspace = formula_workspace(tmp_path)
+    argv = ["catalog", "info", FORMULA_ID, *formula_args(workspace)]
+    assert cli([*argv, "--json"]) == 0
+    report = read_stdout_json(capsys)
+    assert (report["formula"], report["profile"]) == (FORMULA_ID, LOCK_BAR_PROFILE_ID)
+    for field in ("candidates", "providers", "modes"):
+        assert {item["state"] for item in report[field]} == {"declared"}
+    assert cli(argv) == 0
+    output = capsys.readouterr().out
+    assert f"formula: {FORMULA_ID}" in output
+    assert (
+        "platform:" in output
+        and "data/resource catalog:demo/requirement/bar-data@1 declared" in output
+    )
+    assert "providers:" in output and "modes:" in output
+    assert not workspace.cache.exists()
+
+
+def test_catalog_check_reports_missing_and_outdated_setup(cli, tmp_path, capsys, monkeypatch):
+    workspace = formula_workspace(tmp_path)
+    (workspace.root / "bar.xsd").unlink()
+    executable = str(workspace.root / "demo-direct")
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: executable)
+
+    def version(args, **kwargs):
+        assert args == [executable, "--version"]
+        assert kwargs["shell"] is False
+        return subprocess.CompletedProcess(args, 0, "Demo version 1.0", "")
+
+    monkeypatch.setattr(subprocess, "run", version)
+    monkeypatch.setattr(
+        ProviderRegistry,
+        "probe",
+        lambda self, record: ProviderProbe(
+            record.id, True, frozenset({"convert", "render"}), "Demo", "1.0", {}, None
+        ),
+    )
+    argv = [
+        "catalog",
+        "check",
+        FORMULA_ID,
+        *formula_args(workspace),
+        "--implementation",
+        LOCK_DIRECT_ID,
+        "--transport",
+        "cli",
+    ]
+    assert cli([*argv, "--json"]) == 0
+    report = read_stdout_json(capsys)
+    assert [(item["kind"], item["state"]) for item in report["candidates"]] == [
+        ("resource", "missing"),
+        ("executable", "incompatible"),
+    ]
+    assert [item["state"] for item in report["modes"]] == ["blocked"]
+    assert cli(argv) == 0
+    output = capsys.readouterr().out
+    assert "missing" in output and "incompatible" in output and "blocked" in output
+    assert cli([*argv, "--allow-network"]) == 2
+    assert "catalog check is offline-only; remove --allow-network" in capsys.readouterr().err
+    assert cli([*argv, "--transport", "runner"]) == 2
+    assert "no mode in scope declares transport" in capsys.readouterr().err
+    assert cli([*argv, "--implementation", "unknown"]) == 2
+    assert "unknown implementation" in capsys.readouterr().err
+    assert cli(["catalog", "info", LOCK_BAR_PROFILE_ID, *formula_args(workspace)]) == 2
+    assert "not a formula record" in capsys.readouterr().err
+
+
+def test_catalog_check_text_reports_provider_guidance_and_all_available(
+    cli, tmp_path, capsys, monkeypatch
+):
+    workspace = formula_workspace(tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: "/worker/demo-direct")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, "Demo version 2.0", ""),
+    )
+    monkeypatch.setattr(
+        pipeline_cli,
+        "_make_provider_registry",
+        lambda catalog, settings: ProviderRegistry(
+            catalog=catalog, settings=settings, entry_points=lambda: ()
+        ),
+    )
+    argv = [
+        "catalog",
+        "check",
+        FORMULA_ID,
+        *formula_args(workspace),
+        "--implementation",
+        "implementation/bar-to-foo-direct@1",
+        "--transport",
+        "cli",
+    ]
+    assert cli(argv) == 0
+    output = capsys.readouterr().out
+    assert "install the distribution" in output
+    assert "all requirements available" not in output
+    monkeypatch.setattr(
+        ProviderRegistry,
+        "probe",
+        lambda self, record: ProviderProbe(
+            record.id, True, frozenset({"convert", "render"}), None, None, {}, None
+        ),
+    )
+    assert cli(argv) == 0
+    assert "all requirements available" in capsys.readouterr().out
+    (workspace.root / "other.toml").write_text(OTHER_FORMULA, encoding="utf-8")
+    assert (
+        cli(["catalog", "info", "catalog:demo/formula/bar-to-bar@1", *formula_args(workspace)]) == 0
+    )
+    assert "profile:" not in capsys.readouterr().out
+    assert (
+        cli(["catalog", "check", "catalog:demo/formula/bar-to-bar@1", *formula_args(workspace)])
+        == 0
+    )
+    assert "all requirements available" in capsys.readouterr().out
 
 
 def create_lock(tmp_path, workspace, selection, *options):

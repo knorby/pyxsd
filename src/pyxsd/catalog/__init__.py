@@ -17,8 +17,9 @@ later run.
 Catalogs 1.1 URI subset without fetching anything.
 
 Importing this package performs no provider enumeration, network access, or
-installation. Implementation modules remain importable for the library but are
-not supported deep import paths; use only the names exported here.
+installation. Use the names exported here or the setup API in
+:mod:`pyxsd.catalog.preflight`. Other implementation modules are not supported
+deep import paths.
 
 A :class:`Catalog` is immutable and read-only after :meth:`Catalog.load` or
 :meth:`Catalog.discover`, and it is safe to share for lookups. One catalog
@@ -56,6 +57,7 @@ __all__ = [
     "FetchMode",
     "FileCatalogSource",
     "FormatRecord",
+    "FormulaPreflight",
     "FormulaRecord",
     "ImplementationMode",
     "ImplementationRecord",
@@ -93,6 +95,11 @@ __all__ = [
     "ResourceVerificationError",
     "SchemaRecord",
     "SettingsOverride",
+    "SetupCandidate",
+    "SetupInstruction",
+    "SetupMode",
+    "SetupProvider",
+    "SetupReport",
     "TransformRecord",
     "UnsupportedCatalogEntry",
     "VerifiedResourceStore",
@@ -137,6 +144,14 @@ if TYPE_CHECKING:
         ResolvedProfile,
     )
     from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.preflight import (
+        FormulaPreflight,
+        SetupCandidate,
+        SetupInstruction,
+        SetupMode,
+        SetupProvider,
+        SetupReport,
+    )
     from pyxsd.catalog.records import (
         ActionSpec,
         ActionValue,
@@ -194,6 +209,17 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import formulas
 
         return getattr(formulas, name)
+    if name in (
+        "FormulaPreflight",
+        "SetupCandidate",
+        "SetupInstruction",
+        "SetupMode",
+        "SetupProvider",
+        "SetupReport",
+    ):
+        from pyxsd.catalog import preflight
+
+        return getattr(preflight, name)
     if name in ("CatalogResolution", "XmlCatalog", "XmlCatalogLimits", "XmlCatalogResolver"):
         from pyxsd.catalog import oasis
 

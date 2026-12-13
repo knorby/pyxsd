@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, fields, is_dataclass
@@ -33,7 +34,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import gettempdir
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -41,6 +42,7 @@ from pyxsd.catalog.ids import CatalogKind, CatalogRef
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import (
     FormatRecord,
+    FormulaRecord,
     ProfileRecord,
     ProviderRecord,
     ResourceRecord,
@@ -60,6 +62,9 @@ from pyxsd.pipeline.presentation import (
 )
 from pyxsd.pipeline.routes import RoutePlanningError
 from pyxsd.resource_refs import resolve_reference
+
+if TYPE_CHECKING:
+    from pyxsd.catalog.preflight import SetupReport
 
 __all__ = ["main"]
 
@@ -460,6 +465,81 @@ def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
         for key, value in payload["record"].items():
             text = str(value)
             print(f"{key}: {text[:200]}")
+    return 0
+
+
+def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None:
+    if json_mode:
+        _emit(asdict(report))
+        return
+    print(f"formula: {report.formula}")
+    if report.profile is not None:
+        print(f"profile: {report.profile}")
+    print(f"platform: {report.platform}")
+    if checked and all(
+        item.state == "available" for item in (*report.candidates, *report.providers, *report.modes)
+    ):
+        print("all requirements available")
+    for candidate in report.candidates:
+        print(f"{candidate.layer}/{candidate.kind} {candidate.requirement_id} {candidate.state}")
+        if candidate.implementation_id is not None:
+            print(f"  {candidate.implementation_id} ({candidate.transport})")
+        if candidate.evidence is not None:
+            print(f"  {candidate.evidence}")
+        for item in candidate.instructions:
+            channel = "" if item.channel is None else f"{item.channel}: "
+            print(f"    {channel}{item.command}")
+    print("providers:")
+    for provider in report.providers:
+        print(f"  {provider.provider_id} {provider.state}")
+        if provider.evidence is not None:
+            print(f"    {provider.evidence}")
+        for item in provider.instructions:
+            print(f"    {item.command}")
+    print("modes:")
+    for mode in report.modes:
+        print(f"  {mode.implementation_id} ({mode.transport}) {mode.state}")
+
+
+def _cmd_catalog_setup(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.preflight import FormulaPreflight
+
+    checked = args.catalog_command == "check"
+    if checked and args.allow_network:
+        raise _UsageError("catalog check is offline-only; remove --allow-network")
+    record = _resolve_record(ctx, args.formula)
+    if not isinstance(record, FormulaRecord):
+        raise _UsageError(f"{args.formula} is not a formula record")
+    if checked:
+        settings = ctx.settings
+        search_paths = tuple(
+            entry
+            for entry in (*settings.provider_paths, *os.environ.get("PATH", "").split(os.pathsep))
+            if entry
+        )
+        preflight = FormulaPreflight(
+            ctx.catalog(),
+            ctx.store(),
+            providers=ctx.providers(),
+            policy=ctx.catalog_policy(),
+            settings=settings,
+            environment=os.environ,
+            search_paths=search_paths,
+        )
+        try:
+            implementation = args.implementation
+            if implementation is not None:
+                implementation = _catalog_ref(implementation, ctx.catalog()) or implementation
+            report = preflight.check(
+                record, implementation=implementation, transport=args.transport
+            )
+        except ValueError as error:
+            raise _UsageError(str(error)) from error
+    else:
+        report = FormulaPreflight(ctx.catalog(), ctx.store(), providers=None, policy=None).describe(
+            record
+        )
+    _print_setup(report, json_mode=args.json, checked=checked)
     return 0
 
 
@@ -1169,6 +1249,19 @@ def _build_parser() -> argparse.ArgumentParser:
         catalog_commands.add_parser("show", parents=[parent], help="Show one record"),
         _cmd_catalog_show,
     ).add_argument("ref", metavar="REF")
+    leaf(
+        catalog_commands.add_parser(
+            "info", parents=[parent], help="Describe declared formula setup"
+        ),
+        _cmd_catalog_setup,
+    ).add_argument("formula", metavar="REF")
+    check_parser = leaf(
+        catalog_commands.add_parser("check", parents=[parent], help="Check formula setup offline"),
+        _cmd_catalog_setup,
+    )
+    check_parser.add_argument("formula", metavar="REF")
+    check_parser.add_argument("--implementation", metavar="REF")
+    check_parser.add_argument("--transport", choices=("in-process", "cli", "runner", "http"))
     leaf(
         catalog_commands.add_parser(
             "fetch", parents=[parent], help="Fetch resources into the cache"
