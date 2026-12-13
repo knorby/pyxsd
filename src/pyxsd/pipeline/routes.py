@@ -39,6 +39,7 @@ from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.pipeline.errors import PlanDefinitionError, Remediation
 from pyxsd.pipeline.formats import _ASSOCIATION_TARGETS, FormatCandidate, FormatSelection
 from pyxsd.pipeline.plans import (
+    BindNode,
     GateNode,
     GroupNode,
     PlanNode,
@@ -680,6 +681,21 @@ class RoutePlanner:
                     resource_policy=self.resource_policy, actions=self.actions
                 ).compile(resolved, document=document, materialize=False)
                 base_nodes.update(plan.nodes)
+                # The synthetic aggregate terminal only exists to give a
+                # standalone profile plan one root. When it groups a bind
+                # with independent validations, keeping it would own the
+                # bind (and the validations) against the external transform
+                # that consumes them; route transforms gate on the
+                # validations and bind directly instead.
+                terminal = plan.nodes.get(plan.terminal)
+                if (
+                    plan.terminal not in _flatten(resolved.actions)
+                    and isinstance(terminal, GroupNode)
+                    and any(
+                        isinstance(plan.nodes.get(child), BindNode) for child in terminal.children
+                    )
+                ):
+                    base_nodes.pop(plan.terminal, None)
             except PlanDefinitionError as exc:
                 if base_error is None:
                     base_error = Remediation(str(exc))

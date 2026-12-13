@@ -740,6 +740,31 @@ def test_concurrent_sessions_of_one_host_keep_independent_state() -> None:
         assert (early, late, code) == (index % 2 == 0, index % 2 == 1, str(index % 2 + 1))
 
 
+def test_library_extra_namespaces_skip_default_and_xml_prefixes() -> None:
+    host = XsltExpressionHost.compile(
+        version="3.0",
+        namespaces={
+            "": "urn:default",
+            "xml": "http://www.w3.org/XML/1998/namespace",
+            "xr": "xrechnung",
+        },
+    )
+    assert host.version == "3.0"
+
+
+def test_pattern_quantified_variables_are_not_free_references() -> None:
+    host = XsltExpressionHost.compile(version="3.0")
+    pattern = host.pattern(
+        "item[some $code in ('1', '3') satisfies @code = $code]", scope=HostScope()
+    )
+    document = _document()
+    first, second = _items(document)
+    session = host.session(document)
+
+    assert session.matches(pattern, candidate=first) is True
+    assert session.matches(pattern, candidate=second) is False
+
+
 # ---------------------------------------------------------------------------
 # Library declarations: functions, keys, globals, decimal formats
 

@@ -503,6 +503,7 @@ def test_render_html_is_deterministic(synthetic_document):
 
 
 def test_render_pdf_writes_a_pdf(synthetic_document, tmp_path):
+    pytest.importorskip("pyxsd_catalog.adapters.xrechnung_reportlab")
     pytest.importorskip("reportlab")
     from examples.xrechnung.render_pdf import render_pdf
 
@@ -566,6 +567,7 @@ def test_pinned_xrechnung_corpus_parses_cleanly():
 
 @requires_corpus
 def test_render_pdf_writes_the_primary_invoice(tmp_path):
+    pytest.importorskip("pyxsd_catalog.adapters.xrechnung_reportlab")
     pytest.importorskip("reportlab")
     from examples.xrechnung.render_pdf import render_pdf
 

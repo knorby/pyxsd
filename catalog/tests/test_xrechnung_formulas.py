@@ -1,0 +1,580 @@
+"""Real XRechnung proof: native validation, both PDF routes, failure modes.
+
+All runs use the installed catalog, the verified upstream archives, and
+the real WeasyPrint/ReportLab renderers. This module never skips: missing
+native libraries or assets fail the session fixtures outright. Each full
+route execution re-runs the XRechnung Schematron ruleset and takes on the
+order of a minute; module fixtures share each execution across tests.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+from types import SimpleNamespace
+from xml.etree import ElementTree as ET
+
+import pytest
+from pypdf import PdfReader
+
+from conftest import (
+    CHAINED_IMPLEMENTATION,
+    DIRECT_IMPLEMENTATION,
+    FORMULA,
+    NS,
+    PDF_FORMAT,
+    SAMPLE_ENTRY_SHA256,
+    UBL_FORMAT,
+    UPSTREAM_IDS,
+    invoice_document,
+    make_pipeline,
+    pdf_bytes,
+    pdf_text,
+)
+from pyxsd.catalog import (
+    CatalogResourcePolicy,
+    FetchMode,
+    ResourceCache,
+    ResourceLimits,
+    VerifiedResourceStore,
+    build_bundle,
+    import_bundle,
+    resolve_formula,
+)
+from pyxsd.pipeline import (
+    AdapterContext,
+    BindingView,
+    DocumentProvenance,
+    PipelineDocument,
+    SourceRef,
+    TransformInput,
+    Validity,
+)
+from pyxsd.pipeline.providers import ProviderExecutionContext
+from pyxsd.pipeline.routes import RoutePlanningError
+from pyxsd.remote import RemoteResourcePolicy
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.schema import Schema
+from pyxsd.xdm import as_xdm
+from pyxsd.xdm.nodes import XdmDocument
+
+UBL_XSD_RESOURCE = UPSTREAM_IDS[0]
+EN16931_RESOURCE = UPSTREAM_IDS[1]
+XRECHNUNG_RESOURCE = UPSTREAM_IDS[2]
+SAMPLE_RESOURCE = UPSTREAM_IDS[3]
+VALIDATION_RESOURCES = {UBL_XSD_RESOURCE, EN16931_RESOURCE, XRECHNUNG_RESOURCE}
+PACKAGE_RESOURCES = (
+    f"{NS}/resource/ubl-oasis-catalog@1",
+    f"{NS}/resource/ubl-invoice-xhtml-xsl@1",
+    f"{NS}/resource/xrechnung-invoice-css@1",
+)
+DIRECT_TRANSFORM = f"{NS}/transform/xrechnung-reportlab-pdf@1"
+XHTML_TRANSFORM = f"{NS}/transform/ubl-invoice-xhtml@1"
+RESOURCES_TRANSFORM = f"{NS}/transform/xhtml-resources@1"
+WEASYPRINT_TRANSFORM = f"{NS}/transform/xhtml-pdf@1"
+VALIDATION_ACTIONS = ("ubl-xsd", "en16931", "xrechnung-rules")
+
+
+def run_formula(pipeline, document, implementation):
+    """List routes for one implementation and execute the available one."""
+    listed = pipeline.routes(
+        document, PDF_FORMAT, source=UBL_FORMAT, formula=FORMULA, implementation=implementation
+    )
+    assert listed.available, [item.remediation for item in listed.blocked]
+    (candidate,) = listed.available
+    return candidate, pipeline.run_route(candidate, document)
+
+
+def _invalid_xml(sample_xml: bytes) -> bytes:
+    mutated = sample_xml.replace(b">336.9<", b">999.9<")
+    assert mutated != sample_xml and mutated.count(b"999.9") == 2
+    return mutated
+
+
+@pytest.fixture(scope="module")
+def direct_run(catalog, assets):
+    pipeline = make_pipeline(catalog, assets.store)
+    document = invoice_document(assets.sample_xml)
+    candidate, result = run_formula(pipeline, document, DIRECT_IMPLEMENTATION)
+    return SimpleNamespace(candidate=candidate, result=result, document=document, pipeline=pipeline)
+
+
+@pytest.fixture(scope="module")
+def chained_run(catalog, assets):
+    pipeline = make_pipeline(catalog, assets.store)
+    document = invoice_document(assets.sample_xml)
+    candidate, result = run_formula(pipeline, document, CHAINED_IMPLEMENTATION)
+    return SimpleNamespace(candidate=candidate, result=result, document=document, pipeline=pipeline)
+
+
+@pytest.fixture(scope="module")
+def direct_invalid(catalog, assets):
+    pipeline = make_pipeline(catalog, assets.store)
+    document = invoice_document(_invalid_xml(assets.sample_xml))
+    candidate, result = run_formula(pipeline, document, DIRECT_IMPLEMENTATION)
+    return SimpleNamespace(candidate=candidate, result=result, document=document)
+
+
+@pytest.fixture(scope="module")
+def chained_invalid(catalog, assets):
+    pipeline = make_pipeline(catalog, assets.store)
+    document = invoice_document(_invalid_xml(assets.sample_xml))
+    candidate, result = run_formula(pipeline, document, CHAINED_IMPLEMENTATION)
+    return SimpleNamespace(candidate=candidate, result=result, document=document)
+
+
+@pytest.fixture(scope="module")
+def composition(catalog, assets):
+    """The XHTML composition chain with no renderer entry points installed."""
+    from pyxsd_catalog.adapters.xhtml import XhtmlResourcesProvider
+
+    from pyxsd.pipeline.xslt import XsltProvider
+    from pyxsd.providers import ProviderRegistry
+
+    providers = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
+    providers.register(catalog.get(f"{NS}/provider/xslt@builtin-1"), XsltProvider)
+    providers.register(
+        catalog.get(f"{NS}/provider/xhtml-resources@formula-1"), XhtmlResourcesProvider
+    )
+    pipeline = make_pipeline(catalog, assets.store, providers=providers)
+    document = invoice_document(assets.sample_xml)
+    result = pipeline.run_transforms(
+        document, [XHTML_TRANSFORM, RESOURCES_TRANSFORM], source=UBL_FORMAT
+    )
+    return SimpleNamespace(result=result, providers=providers, document=document)
+
+
+# ---------------------------------------------------------------------------
+# 1. Native validation
+# ---------------------------------------------------------------------------
+
+
+def test_native_validation_runs_all_three_schemas_and_preserves_original(
+    direct_run, assets, catalog
+):
+    candidate, result, document = direct_run.candidate, direct_run.result, direct_run.document
+    for action_id in VALIDATION_ACTIONS:
+        action = result.actions[action_id]
+        assert action.status.value == "executed", action_id
+        assert action.validity is Validity.VALID, action_id
+        assert result.native_reports[action_id], action_id
+    assert result.actions["ubl"].status.value == "executed"
+    gate_actions = {candidate.plan.nodes[gate].action for gate in candidate.gates}
+    assert gate_actions == set(VALIDATION_ACTIONS)
+    assert result.provenance.adapter_ids.count("pyxsd.schematron") >= 1
+
+    assert result.original_document.xdm is document.xdm
+    assert result.final_document.format.catalog_id == f"{NS}/format/pdf@1"
+
+    # The payable lexical value stays exactly "336.9" in the source document.
+    root = ET.fromstring(assets.sample_xml)
+    payable = root.find(
+        ".//{urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2}"
+        "LegalMonetaryTotal/{urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2}"
+        "PayableAmount"
+    )
+    assert payable is not None and payable.text == "336.9"
+    record = catalog.get(SAMPLE_RESOURCE)
+    assert record.entry_sha256 == SAMPLE_ENTRY_SHA256
+
+
+# ---------------------------------------------------------------------------
+# 2. Invalid invoice blocks both sinks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fixture_name", ["direct_invalid", "chained_invalid"])
+def test_invalid_invoice_blocks_both_sinks(request, fixture_name):
+    run = request.getfixturevalue(fixture_name)
+    result = run.result
+    assert result.validity is Validity.INVALID
+    assert result.actions["en16931"].validity is Validity.INVALID
+    assert result.actions["ubl-xsd"].validity is Validity.VALID
+    transform_actions = [
+        action_id for action_id in result.actions if action_id.startswith("route.transform")
+    ]
+    assert transform_actions
+    for action_id in transform_actions:
+        assert result.actions[action_id].status.value == "blocked", action_id
+    # No PDF: the final document is still the original UBL invoice.
+    assert result.final_document.format.catalog_id == f"{NS}/format/ubl-invoice@1"
+    assert result.final_document.format.representation == "xdm-document"
+
+
+# ---------------------------------------------------------------------------
+# 3. Direct ReportLab route
+# ---------------------------------------------------------------------------
+
+
+def test_direct_reportlab_route(direct_run, catalog):
+    result = direct_run.result
+    pdf = pdf_bytes(result)
+    assert pdf.startswith(b"%PDF") and len(pdf) > 1000
+    text = pdf_text(pdf)
+    # ReportLab formats the exact lexical "336.9" to two decimals at render time.
+    assert "336.90" in text
+    assert "[Seller trading name]" in text
+    assert "[Buyer name]" in text
+
+    provenance = result.provenance
+    assert provenance.formula_id == FORMULA
+    assert provenance.implementation_id == DIRECT_IMPLEMENTATION
+    assert provenance.transform_ids == (DIRECT_TRANSFORM,)
+    assert provenance.transport == "in-process"
+    assert provenance.step_transports == ("in-process",)
+    assert DIRECT_TRANSFORM in provenance.adapter_ids
+    resources = {
+        (name, resource_id): digest for name, resource_id, digest in provenance.formula_resources
+    }
+    for name, resource_id in [
+        ("ubl-catalog", PACKAGE_RESOURCES[0]),
+        ("invoice-xhtml-xsl", PACKAGE_RESOURCES[1]),
+        ("invoice-css", PACKAGE_RESOURCES[2]),
+    ]:
+        record = catalog.get(resource_id)
+        assert resources[(name, resource_id)] == record.sha256
+    binding = result.bindings["ubl"]
+    assert binding.name == "ubl" and binding.source_action == "ubl-xsd"
+
+
+# ---------------------------------------------------------------------------
+# 4. Chained WeasyPrint route
+# ---------------------------------------------------------------------------
+
+
+def test_chained_weasyprint_route(chained_run, catalog):
+    result = chained_run.result
+    pdf = pdf_bytes(result)
+    assert pdf.startswith(b"%PDF") and len(pdf) > 1000
+    text = pdf_text(pdf)
+    # The XHTML route emits the document's exact lexical values.
+    assert "336.9" in text
+    assert "[Seller trading name]" in text
+    assert "[Buyer name]" in text
+    assert "123456XX" in text
+
+    provenance = result.provenance
+    assert provenance.formula_id == FORMULA
+    assert provenance.implementation_id == CHAINED_IMPLEMENTATION
+    assert provenance.transform_ids == (XHTML_TRANSFORM, RESOURCES_TRANSFORM, WEASYPRINT_TRANSFORM)
+    assert provenance.step_transports == ("in-process", "in-process", "in-process")
+    assert WEASYPRINT_TRANSFORM in provenance.adapter_ids
+    resources = {(name, resource_id) for name, resource_id, _ in provenance.formula_resources}
+    assert ("stylesheet", PACKAGE_RESOURCES[2]) in resources
+    assert ("ubl-catalog", PACKAGE_RESOURCES[0]) in resources
+
+
+# ---------------------------------------------------------------------------
+# 5. Composition with neither renderer
+# ---------------------------------------------------------------------------
+
+
+def test_composition_without_renderers(composition, catalog):
+    for provider_id in (
+        f"{NS}/provider/weasyprint@adapter-1",
+        f"{NS}/provider/xrechnung-reportlab@adapter-1",
+    ):
+        probe = composition.providers.probe(provider_id)
+        assert probe.available is False, provider_id
+
+    result = composition.result
+    final = result.final_document
+    assert final.format.catalog_id == f"{NS}/format/xhtml-package@1"
+    assert final.format.representation == "resource-package"
+    assert final.provenance.source.base_uri == "https://pyxsd.invalid/invoice.xhtml"
+    assert final.provenance.source.source_id == "https://pyxsd.invalid/invoice.xhtml"
+
+    bag = final.resources
+    assert bag is not None
+    members = {resource.uri: resource for resource in bag.resources}
+    assert set(members) == {"invoice.xhtml", "styles/invoice.css"}
+    css_record = catalog.get(PACKAGE_RESOURCES[2])
+    assert hashlib.sha256(members["styles/invoice.css"].read_bytes()).hexdigest() == (
+        css_record.sha256
+    )
+    assert members["styles/invoice.css"].media_type == "text/css"
+    xhtml = members["invoice.xhtml"].read_bytes()
+    assert b"336.9" in xhtml
+    assert b"styles/invoice.css" in xhtml
+    assert b"123456XX" in xhtml
+
+
+# ---------------------------------------------------------------------------
+# 6. Independent renderer input
+# ---------------------------------------------------------------------------
+
+
+def test_independent_renderer_input(composition, catalog):
+    from pyxsd_catalog.adapters.weasyprint import WeasyPrintProvider
+
+    package = composition.result.final_document
+    record = catalog.get(WEASYPRINT_TRANSFORM)
+    provider = WeasyPrintProvider()
+    # A plain remote policy (no catalog resolver) plus only the package bag.
+    transform = provider.transform(
+        record,
+        resources={},
+        context=ProviderExecutionContext(
+            resource_policy=RemoteResourcePolicy(),
+            resource_bag=package.resources,
+            base_uri=package.provenance.source.base_uri,
+            output_format=PDF_FORMAT,
+        ),
+    )
+    result = transform.transform(
+        TransformInput(package, {}, {}), AdapterContext("independent-render")
+    )
+    pdf = pdf_bytes(SimpleNamespace(final_document=result))
+    assert pdf.startswith(b"%PDF") and len(pdf) > 1000
+    assert "123456XX" in pdf_text(pdf)
+
+
+# ---------------------------------------------------------------------------
+# 7. CSS reaches the PDF
+# ---------------------------------------------------------------------------
+
+
+def test_css_reaches_pdf(chained_run):
+    pdf = pdf_bytes(chained_run.result)
+    reader = PdfReader(io.BytesIO(pdf))
+    assert len(reader.pages) == 1
+    page = reader.pages[0]
+    # A4 at 72dpi: 595.28 x 841.89 pt (CSS @page size: A4).
+    assert abs(float(page.mediabox.width) - 595.28) < 2
+    assert abs(float(page.mediabox.height) - 841.89) < 2
+    text = page.extract_text() or ""
+    assert "123456XX" in text
+    content = page.get_contents().get_data()
+    # h1 { color: #b00020 } -> (0.690196, 0, 0.12549) rg in WeasyPrint 69.
+    assert re.search(rb"0\.69\d* 0 0\.12\d* rg", content), (
+        "packaged CSS accent color operator not found in PDF content stream"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Missing, denied, changed, and over-budget resources
+# ---------------------------------------------------------------------------
+
+
+class _DenyCss(CatalogResourcePolicy):
+    def read(self, source, *, base, purpose):
+        if source == PACKAGE_RESOURCES[2]:
+            raise ResourcePolicyError("fixture policy denied invoice CSS")
+        return super().read(source, base=base, purpose=purpose)
+
+
+def _assert_blocked(pipeline, document):
+    listed = pipeline.routes(
+        document,
+        PDF_FORMAT,
+        source=UBL_FORMAT,
+        formula=FORMULA,
+        implementation=CHAINED_IMPLEMENTATION,
+    )
+    assert listed.available == ()
+    assert listed.blocked and listed.blocked[0].remediation
+    with pytest.raises(RoutePlanningError) as caught:
+        pipeline.run_route(listed.blocked[0], document)
+    assert caught.value.code == "route-blocked"
+    return listed.blocked[0]
+
+
+def test_missing_resource_blocks_chained_route(catalog, assets, tmp_path):
+    fresh = VerifiedResourceStore(
+        ResourceCache(tmp_path / "empty-cache"),
+        ResourceLimits(source_bytes=256 * 1024 * 1024),
+    )
+    pipeline = make_pipeline(catalog, fresh)
+    blocked = _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+    assert any(
+        "en16931" in item.summary or "ubl-invoice-2.3" in item.summary
+        for item in blocked.remediation
+    )
+
+
+def test_denied_resource_blocks_chained_route(catalog, assets):
+    policy = _DenyCss(
+        catalog,
+        RemoteResourcePolicy(),
+        store=assets.store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    pipeline = make_pipeline(catalog, assets.store, policy=policy)
+    blocked = _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+    assert any("denied invoice CSS" in item.summary for item in blocked.remediation)
+
+
+def test_changed_cached_bytes_block_chained_route(catalog, assets):
+    record = catalog.get(EN16931_RESOURCE)
+    object_path = assets.store.cache.root / "objects" / "sha256" / record.sha256
+    original = object_path.read_bytes()
+    tampered = bytearray(original)
+    tampered[len(tampered) // 2] ^= 0xFF
+    object_path.write_bytes(bytes(tampered))
+    try:
+        pipeline = make_pipeline(catalog, assets.store)
+        _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+    finally:
+        assets.store.put(
+            record,
+            ResourceData(record.url, assets.contents[EN16931_RESOURCE]),
+            provenance=record.provenance,
+            refresh=True,
+        )
+    assert object_path.read_bytes() == original
+
+
+def test_over_budget_resource_blocks_chained_route(catalog, assets):
+    limited = VerifiedResourceStore(
+        assets.store.cache,
+        ResourceLimits(source_bytes=256 * 1024 * 1024, member_bytes=1024, total_bytes=2048),
+    )
+    pipeline = make_pipeline(catalog, limited)
+    _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+
+
+# ---------------------------------------------------------------------------
+# 9. Repeat verified offline run
+# ---------------------------------------------------------------------------
+
+
+class _NoNetworkTransport:
+    def fetch(self, url, *, limits):
+        raise AssertionError(f"network fetch attempted: {url}")
+
+
+class _NoNetworkResolver:
+    def __call__(self, host, port):
+        raise AssertionError(f"network resolution attempted: {host}")
+
+
+def test_repeat_verified_offline_run(catalog, assets, chained_run):
+    underlying = RemoteResourcePolicy(
+        transport=_NoNetworkTransport(), resolver=_NoNetworkResolver()
+    )
+    policy = CatalogResourcePolicy(
+        catalog, underlying, store=assets.store, fetch_mode=FetchMode.OFFLINE
+    )
+    pipeline = make_pipeline(catalog, assets.store, policy=policy)
+    _candidate, result = run_formula(
+        pipeline, invoice_document(assets.sample_xml), CHAINED_IMPLEMENTATION
+    )
+    assert result.validity is Validity.VALID
+    first_pdf = pdf_bytes(chained_run.result)
+    second_pdf = pdf_bytes(result)
+    first_reader = PdfReader(io.BytesIO(first_pdf))
+    second_reader = PdfReader(io.BytesIO(second_pdf))
+    assert len(second_reader.pages) == len(first_reader.pages)
+    assert pdf_text(second_pdf) == pdf_text(first_pdf)
+
+
+# ---------------------------------------------------------------------------
+# 10. Release bundle and local import
+# ---------------------------------------------------------------------------
+
+
+def test_release_bundle_and_local_import(catalog, assets, tmp_path):
+    resolved = resolve_formula(catalog, FORMULA)
+    destination = tmp_path / "xrechnung-invoice-pdf.bundle.tar.zst"
+    index = build_bundle(resolved, assets.store, destination, catalog=catalog)
+    bundled_ids = {item.resource_id for item in index.resources}
+    # Bundles carry fetched upstream content; package-backed XSLT/CSS/catalog
+    # resources ship inside the catalog wheel and are excluded by design.
+    assert bundled_ids == VALIDATION_RESOURCES
+    assert destination.is_file()
+
+    fresh = VerifiedResourceStore(
+        ResourceCache(tmp_path / "fresh-cache"),
+        ResourceLimits(source_bytes=256 * 1024 * 1024, member_bytes=256 * 1024 * 1024),
+    )
+    report = import_bundle(destination, catalog=catalog, store=fresh)
+    assert set(report.resources) == VALIDATION_RESOURCES
+    assert set(report.imported) == VALIDATION_RESOURCES
+    for resource_id in VALIDATION_RESOURCES:
+        record = catalog.get(resource_id)
+        assert fresh.contains(record)
+        view = fresh.cached(record, provenance=record.provenance, authorize=lambda _r, _o: None)
+        assert view is not None
+        if record.archive_entry is not None:
+            assert view.archive is not None
+            assert view.archive.read_bytes() is not None
+            assert len(view.archive.read_bytes()) > 0
+
+    # All package resources verify from the installed wheel in the fresh store.
+    for resource_id in PACKAGE_RESOURCES:
+        record = catalog.get(resource_id)
+        view = fresh.read_local(record, provenance=record.provenance)
+        assert view.digest == record.sha256
+        assert hashlib.sha256(view.read_bytes()).hexdigest() == record.sha256
+
+    # The KoSIT sample is the input document, cached and verified separately.
+    sample_record = catalog.get(SAMPLE_RESOURCE)
+    sample_view = assets.store.cached(
+        sample_record,
+        provenance=sample_record.provenance,
+        authorize=lambda _r, _o: None,
+    )
+    assert sample_view is not None
+    assert sample_view.digest == SAMPLE_ENTRY_SHA256
+    assert b">336.9<" in sample_view.read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# Public ReportLab helper (also exercised through the example delegation)
+# ---------------------------------------------------------------------------
+
+
+def _ubl_schema(catalog, assets):
+    record = catalog.get(UBL_XSD_RESOURCE)
+    view = assets.store.cached(record, provenance=record.provenance, authorize=lambda _r, _o: None)
+    assert view is not None and view.archive is not None
+    with view.archive.materialize() as root:
+        return Schema.compile(root / "xsd" / "maindoc" / "UBL-Invoice-2.3.xsd")
+
+
+def test_render_pdf_bytes_helper(catalog, assets):
+    from pyxsd_catalog.adapters.xrechnung_reportlab import render_pdf_bytes
+
+    schema = _ubl_schema(catalog, assets)
+    document = schema.parse(io.BytesIO(assets.sample_xml))
+    pdf = render_pdf_bytes(document)
+    assert pdf.startswith(b"%PDF") and len(pdf) > 1000
+    assert "336.90" in pdf_text(pdf)
+
+
+def test_bind_document_failures(catalog, assets):
+    from pyxsd_catalog.adapters.xrechnung_reportlab import ReportLabTransform, _load_reportlab
+
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    transform = ReportLabTransform(renderer=_load_reportlab(), output_format=PDF_FORMAT)
+    document = invoice_document(assets.sample_xml)
+    # Missing binding: the view-error path.
+    with pytest.raises(AdapterExecutionError) as caught:
+        transform.transform(TransformInput(document, {}, {}), AdapterContext("bind-missing"))
+    assert caught.value.reason == "view"
+
+    # A binding whose validated view carries a schema, over a binary input
+    # document, fails conversion while reconstructing the bound Document.
+    from pyxsd.pipeline.documents import ValidatedXdmView
+
+    schema = _ubl_schema(catalog, assets)
+    view = ValidatedXdmView(
+        "ubl-xsd",
+        XdmDocument.parse(assets.sample_xml),
+        DocumentProvenance(SourceRef("01.01a-INVOICE_ubl.xml")),
+        schema_pool=schema,
+    )
+    binding = BindingView("ubl", object(), Validity.VALID, "ubl-xsd", validated_view=view)
+    binary_document = PipelineDocument(
+        as_xdm(b"%PDF"),
+        PDF_FORMAT,
+        provenance=DocumentProvenance(SourceRef("rendered.pdf")),
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        transform.transform(
+            TransformInput(binary_document, {"ubl": binding}, {}),
+            AdapterContext("bind-conversion"),
+        )
+    assert caught.value.reason == "conversion"

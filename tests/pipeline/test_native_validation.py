@@ -195,6 +195,68 @@ def test_schematron_successful_report_does_not_change_validity(source_document):
     assert issue.location.node_id == str(source_document.tree.node_id)
 
 
+@pytest.mark.parametrize(
+    ("flag", "validity"),
+    [
+        (None, Validity.INVALID),
+        ("fatal", Validity.INVALID),
+        ("warning fatal", Validity.INVALID),
+        ("warning", Validity.VALID),
+        ("information", Validity.VALID),
+        ("warning information", Validity.VALID),
+    ],
+)
+def test_schematron_advisory_flags_do_not_invalidate_the_outcome(source_document, flag, validity):
+    from pyxsd.schematron import SchematronSchema
+
+    flag_attribute = f' flag="{flag}"' if flag is not None else ""
+    schema = SchematronSchema.compile(
+        f"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <pattern><rule context="/">
+            <assert test="false()"{flag_attribute}>Advisory or fatal</assert>
+          </rule></pattern>
+        </schema>""".encode()
+    )
+    result = SchematronValidator(schema).validate(
+        AdapterInput(source_document), AdapterContext("rules")
+    )
+    assert result.validity is validity
+    # The native report keeps its strict flag-independent verdict.
+    assert result.native_report.is_valid is False
+    assert [issue.message for issue in result.report] == ["Advisory or fatal"]
+
+
+def test_schematron_validator_limits_budget_is_enforced(document_from_xml):
+    from pyxsd.schematron import SchematronSchema
+    from pyxsd.schematron.errors import SchematronLimitError
+    from pyxsd.schematron.limits import SchematronValidationLimits
+    from pyxsd.xslt.runtime.frames import ExecutionLimits
+
+    schema = SchematronSchema.compile(
+        b"""<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+          <pattern><rule context="/">
+            <assert test="xs:integer(/invoice/amount[1]) + xs:integer(/invoice/amount[2]) + xs:integer(/invoice/amount[3]) = 6">ok</assert>
+          </rule></pattern>
+        </schema>"""
+    )
+    document = document_from_xml(
+        b'<invoice version="1"><amount>1</amount><amount>2</amount><amount>3</amount></invoice>'
+    )
+    limited = SchematronValidator(
+        schema,
+        limits=SchematronValidationLimits(execution=ExecutionLimits(max_steps=1)),
+    )
+    with pytest.raises(SchematronLimitError, match="max_steps"):
+        limited.validate(AdapterInput(document), AdapterContext("rules"))
+
+    default = SchematronValidator(schema)
+    result = default.validate(AdapterInput(document), AdapterContext("rules"))
+    assert result.validity is Validity.VALID
+    assert limited.config_digest != default.config_digest
+    with pytest.raises(TypeError, match="SchematronValidationLimits"):
+        SchematronValidator(schema, limits="unlimited")
+
+
 def test_schematron_retains_a_finding_with_a_parentless_text_subject(source_document):
     from pyxsd.schematron import SchematronSchema
 

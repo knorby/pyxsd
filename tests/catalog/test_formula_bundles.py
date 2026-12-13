@@ -25,6 +25,8 @@ from pyxsd.catalog import (
     CatalogRef,
     FileCatalogSource,
     ImplementationRecord,
+    ManifestOffer,
+    PackageLocator,
     ResourceCache,
     ResourceLimits,
     ResourceRecord,
@@ -562,6 +564,35 @@ def test_build_bundle_requires_cached_url_content(tmp_path, catalog, store):
             resolved_formula(catalog), store, tmp_path / "absent" / "b.tar.zst", catalog=catalog
         )
     assert not (tmp_path / "absent").exists()
+
+
+def test_build_bundle_excludes_package_backed_resources(tmp_path, store):
+    offer = ManifestOffer(
+        manifest_text().encode("utf-8"),
+        "package:demo_pkg:bundles.toml",
+        package=PackageLocator("demo_pkg"),
+    )
+
+    class _Source:
+        overrides = ()
+
+        def manifests(self):
+            return iter((offer,))
+
+    catalog = Catalog.load([_Source()])
+    destination = tmp_path / "pkg.tar.zst"
+    index = build_bundle(
+        resolved_formula(catalog, LOCAL_FORMULA), store, destination, catalog=catalog
+    )
+    # The path-backed schema ships inside the catalog package, so the
+    # bundle carries no fetched content for this formula.
+    assert index.resources == ()
+    assert destination.is_file()
+
+    fresh = VerifiedResourceStore(ResourceCache(tmp_path / "fresh"))
+    report = import_bundle(destination, catalog=catalog, store=fresh)
+    assert report.resources == ()
+    assert report.imported == ()
 
 
 def test_build_bundle_rejects_wrong_types_and_write_failures(tmp_path, catalog, store, monkeypatch):

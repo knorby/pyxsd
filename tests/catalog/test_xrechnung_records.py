@@ -10,7 +10,6 @@ import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
-from typing import cast
 
 import pytest
 from tests.catalog.test_sources import entry_point
@@ -95,8 +94,8 @@ UPSTREAM_RESOURCES: dict[str, dict[str, str | None]] = {
             "download/validation-1.3.16/en16931-ubl-1.3.16.zip"
         ),
         "sha256": "bafada015efbc5248bf5e05ad2191e1d9833ef96e9dd5f4bce420a747342da85",
-        "archive_entry": "schematron/EN16931-UBL-validation.sch",
-        "entry_sha256": None,
+        "archive_entry": "schematron/preprocessed/EN16931-UBL-validation-preprocessed.sch",
+        "entry_sha256": "268d4f7a2688676695e6c69cba6fba69a6802604fee12cb544a6b30ff09555a3",
         "media_type": "application/zip",
         "license": "Apache-2.0",
         "role": "EN 16931 UBL Schematron rules",
@@ -311,12 +310,14 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert isinstance(profile, ProfileRecord)
     assert profile.revision == "1"
     assert ref_id(profile.source_format) == cid("format", "ubl-invoice")
+    # No gate action: a trailing gate has no following profile transform, so
+    # route planning gates the first formula transform on all three required
+    # validations directly (see the real-route proof in catalog/tests).
     assert [(action.id, action.kind) for action in profile.actions] == [
         ("ubl-xsd", "validate"),
         ("en16931", "validate"),
         ("xrechnung-rules", "validate"),
         ("ubl", "bind"),
-        ("invoice-valid", "gate"),
     ]
     assert [action.values["schema"] for action in profile.actions[:3]] == [
         "schema/ubl-invoice-2.3@1",
@@ -326,11 +327,6 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     bind = profile.actions[3]
     assert bind.values["from"] == "ubl-xsd"
     assert bind.values["name"] == "ubl"
-    assert list(cast(tuple[str, ...], profile.actions[4].values["require"])) == [
-        "ubl-xsd",
-        "en16931",
-        "xrechnung-rules",
-    ]
     assert profile.bindings == ("ubl",)
 
     providers = {

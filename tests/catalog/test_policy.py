@@ -878,3 +878,64 @@ def archive_bytes():
     with zipfile.ZipFile(stream, "w") as archive:
         archive.writestr("schema.xsd", XSD)
     return stream.getvalue()
+
+
+def _archive_with_include():
+    stream = BytesIO()
+    main = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:include schemaLocation="b.xsd"/></xs:schema>'
+    )
+    included = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:element name="root" type="xs:string"/></xs:schema>'
+    )
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("dir/main.xsd", main)
+        archive.writestr("dir/b.xsd", included)
+    return stream.getvalue(), main, included
+
+
+def test_archive_member_relative_include_resolves_through_policy(tmp_path, store):
+    from urllib.parse import urljoin
+
+    content, main, included = _archive_with_include()
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=ROOT, content=content, extra='archive_entry = "dir/main.xsd"'),
+    )
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=Transport({}), resolver=Resolver()),
+        store=store,
+    )
+    selected_url = urljoin(ROOT, "dir/main.xsd")
+    # Before the archive is cached, neither its selected member nor an
+    # unrelated remote reference resolves through the archive.
+    with pytest.raises(ResourceUnavailable):
+        policy.read(selected_url, base=None, purpose="schema")
+    with pytest.raises(ResourceUnavailable):
+        policy.read("https://a.example/elsewhere.xsd", base=None, purpose="schema")
+
+    cached(store, catalog, content=content)
+    # An object without origin metadata cannot be indexed, so sibling
+    # member lookup falls through to the offline refusal.
+    record = catalog.resolve(REF)
+    metadata_path = store.cache._metadata_path(record.sha256)
+    saved_metadata = metadata_path.read_bytes()
+    metadata_path.unlink()
+    with pytest.raises(ResourceUnavailable):
+        policy.read("b.xsd", base=selected_url, purpose="schema")
+    metadata_path.write_bytes(saved_metadata)
+
+    selected = policy.read(REF, base=None, purpose="schema")
+    assert selected.content == main
+    assert selected.source_id == selected_url
+    sibling = policy.read("b.xsd", base=selected_url, purpose="schema")
+    assert sibling.content == included
+    assert sibling.source_id == urljoin(ROOT, "dir/b.xsd")
+    with pytest.raises(ResourceUnavailable):
+        policy.read("https://a.example/elsewhere.xsd", base=None, purpose="schema")
+
+    schema = pyxsd.compile(REF, resource_policy=policy)
+    assert schema is not None

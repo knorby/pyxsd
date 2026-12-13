@@ -620,6 +620,111 @@ def test_relaxng_binding_uses_default_adapter(action_policy, document_from_xml):
     assert execute_plan(plan, document).bindings["bound"].source_action == "root-check"
 
 
+def test_profile_with_independent_validations_and_bind_compiles_and_runs(
+    action_policy, document_from_xml
+):
+    document = document_from_xml(b"<root/>")
+    plan = ProfileCompiler(resource_policy=action_policy).compile(
+        profile(
+            validate(),
+            validate("second-check"),
+            ActionSpec("bound", "bind", {"from": "root-check", "name": "typed"}),
+            bindings=("typed",),
+        ),
+        document=document,
+    )
+    assert plan.terminal == "profile.actions"
+    assert isinstance(plan.nodes[plan.terminal], GroupNode)
+    assert plan.nodes[plan.terminal].children == ("second-check", "bound")
+
+    result = execute_plan(plan, document)
+    assert result.validity is Validity.VALID
+    assert result.actions["root-check"].validity is Validity.VALID
+    assert result.actions["second-check"].validity is Validity.VALID
+    assert result.bindings["bound"].source_action == "root-check"
+
+    invalid_plan = ProfileCompiler(resource_policy=action_policy).compile(
+        profile(
+            validate(),
+            validate("second-check", language="schematron"),
+            ActionSpec("bound", "bind", {"from": "root-check", "name": "typed"}),
+            bindings=("typed",),
+        ),
+        document=document,
+    )
+    invalid = execute_plan(invalid_plan, document)
+    assert invalid.validity is Validity.INVALID
+    assert invalid.actions["second-check"].validity is Validity.INVALID
+    assert invalid.bindings["bound"].source_action == "root-check"
+
+
+def test_group_with_only_a_bind_child_keeps_overall_validity(action_policy, document_from_xml):
+    document = document_from_xml(b"<root/>")
+    plan = ProfileCompiler(resource_policy=action_policy).compile(
+        profile(
+            validate(),
+            ActionSpec(
+                "grouped",
+                "group",
+                {
+                    "mode": "all",
+                    "actions": (
+                        ActionSpec("bound", "bind", {"from": "root-check", "name": "typed"}),
+                    ),
+                },
+            ),
+            bindings=("typed",),
+        ),
+        document=document,
+    )
+    result = execute_plan(plan, document)
+    assert result.validity is Validity.VALID
+    assert result.bindings["bound"].source_action == "root-check"
+
+
+def test_schematron_factory_forwards_phase_option(action_policy, document_from_xml):
+    from pyxsd.pipeline.actions import _schematron
+    from pyxsd.resource_policy import ResourceData
+
+    document = document_from_xml(b"<root/>")
+    validator = _schematron(
+        resource=ResourceData("base.sch", SCH),
+        options={"phase": "chosen", "limits": {"execution": {"max_annotations": 5}}},
+        resource_policy=action_policy,
+        document=document,
+    )
+    assert validator._options == (("phase", "chosen"),)
+    assert validator._limits.execution.max_annotations == 5
+
+
+def test_schematron_limits_table_parsing():
+    from pyxsd.pipeline.actions import _schematron_limits
+    from pyxsd.schematron.limits import SchematronValidationLimits
+    from pyxsd.xslt.runtime.frames import ExecutionLimits
+
+    assert _schematron_limits(None) is None
+    empty = _schematron_limits({})
+    assert isinstance(empty, SchematronValidationLimits)
+    assert empty.max_outcomes is None and empty.execution == ExecutionLimits()
+    parsed = _schematron_limits(
+        {"max_outcomes": 3, "execution": {"max_annotations": 5, "max_steps": 7}}
+    )
+    assert parsed.max_outcomes == 3
+    assert parsed.execution.max_annotations == 5
+    assert parsed.execution.max_steps == 7
+    for value, message in [
+        ("nope", "must be a table"),
+        ({"bogus": 1}, "unknown budget"),
+        ({"execution": "nope"}, "execution must be a table"),
+        ({"execution": {"bogus": 1}}, "unknown budget"),
+        ({"max_outcomes": -1}, "non-negative integer"),
+        ({"execution": {"max_annotations": True}}, "non-negative integer"),
+        ({"execution": {"max_annotations": 0}}, "limits.execution"),
+    ]:
+        with pytest.raises(PlanDefinitionError, match=message.replace("(", r"\(")):
+            _schematron_limits(value)
+
+
 def test_validate_selector_and_generated_ids_do_not_replace_actions(
     action_policy, document_from_xml
 ):

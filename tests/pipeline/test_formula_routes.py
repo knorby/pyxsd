@@ -850,3 +850,39 @@ modes = [{transport = "cli"}]
     assert result.provenance.step_transports == ("cli", "in-process")
     assert scene.calls[0][2]["nested"] == ASSET
     assert "nested" not in scene.calls[1][2]
+
+
+DELEGATED_DIRECT = (
+    CATALOG.replace(
+        'steps = ["transform/alternate@1"]',
+        'steps = ["transform/prepare@1", "implementation/finish@1"]',
+    ).replace(
+        'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
+        "",
+    )
+    + """
+[transforms.prepare]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = { require_valid = false }
+
+"""
+    + DELEGATED[DELEGATED.index("[formulas.finish]") :].replace(
+        'modes = [{transport = "cli"}]', 'modes = [{transport = "in-process"}]'
+    )
+)
+
+
+def test_delegating_parent_direct_steps_use_the_nested_transport(scene, tmp_path):
+    load_manifest(scene, tmp_path, DELEGATED_DIRECT)
+    listed = routes(scene, formula=FORMULA, implementation=ALTERNATE)
+    assert listed.available, [item.remediation for item in listed.blocked]
+    (candidate,) = listed.available
+    result = scene.pipeline.run_route(candidate, scene.document)
+    assert result.provenance.transform_ids == (ref("transform", "prepare"), ALT_STEP)
+    assert result.provenance.step_transports == ("in-process", "in-process")
+    assert [call[0] for call in scene.calls] == [ref("transform", "prepare"), ALT_STEP]
+    assert [call[1] for call in scene.calls] == ["in-process", "in-process"]

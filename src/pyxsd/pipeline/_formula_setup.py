@@ -257,6 +257,19 @@ class _RoutePreflight(FormulaPreflight):
         return blocked, bool(blocked) and only_trusted
 
 
+def _delegated_transports(nodes: Mapping[CatalogId, _Node], node: _Node) -> tuple[str, ...]:
+    """Declared transports of nested implementations, in declaration order."""
+    transports: list[str] = []
+    pending = [child for _, child in reversed(tuple(node.nested()))]
+    while pending:
+        child = pending.pop()
+        transports.extend(mode.transport for mode in child.modes)
+        pending.extend(
+            implementation for _, implementation in reversed(tuple(nodes[child.id].nested()))
+        )
+    return tuple(dict.fromkeys(transports))
+
+
 def _mode(
     check: _RoutePreflight,
     node: _Node,
@@ -264,25 +277,31 @@ def _mode(
     *,
     has_steps: bool,
     trusted: bool,
+    delegated: tuple[str, ...] = (),
 ) -> tuple[str | None, list[Remediation], bool]:
     failures: list[Remediation] = []
     needs_trusted = False
-    # Compositions with no direct transforms can delegate to their children.
+    # Compositions declare no modes of their own: parent records may not
+    # restate a nested transport. Their direct transforms therefore use a
+    # delegated nested transport their providers support (checked below),
+    # while compositions without direct transforms delegate entirely.
     modes = tuple(zip(node.implementation.modes, node.mode_requirements, strict=True))
     choices: list[tuple[str, tuple[RequirementRecord, ...]]] = [
         (mode.transport, requirements) for mode, requirements in modes
     ]
     if not choices and has_steps:
-        return (
-            None,
-            [
-                Remediation(
-                    f"{node.implementation.id} has no declared transport for its transforms. "
-                    "Declare a mode supported by the provider."
-                )
-            ],
-            False,
-        )
+        choices = [(transport, ()) for transport in delegated]
+        if not choices:
+            return (
+                None,
+                [
+                    Remediation(
+                        f"{node.implementation.id} has no declared transport for its transforms. "
+                        "Declare a mode supported by the provider."
+                    )
+                ],
+                False,
+            )
     for transport, requirements in choices:
         blocked, requirements_need_trusted = check.requirements(
             requirements, node.formula.id, trusted=trusted
@@ -401,7 +420,12 @@ def _prepare_formula(
     owners_with_steps = {step.owner for step in chain.steps}
     for identity, group in grouped.items():
         mode, failures, mode_needs_trusted = _mode(
-            check, nodes[identity], group, has_steps=identity in owners_with_steps, trusted=trusted
+            check,
+            nodes[identity],
+            group,
+            has_steps=identity in owners_with_steps,
+            trusted=trusted,
+            delegated=_delegated_transports(nodes, nodes[identity]),
         )
         modes[identity] = mode
         if failures:

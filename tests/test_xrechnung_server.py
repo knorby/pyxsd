@@ -107,7 +107,7 @@ def test_file_renderer_failure_cleans_up(isolated):
     assert not destinations[0].parent.exists()
 
 
-def test_missing_reportlab_is_503(isolated):
+def test_missing_pdf_renderer_is_503(isolated):
     application, _ = isolated
 
     def missing(document, destination):
@@ -119,7 +119,7 @@ def test_missing_reportlab_is_503(isolated):
     with TestClient(application) as client:
         response = client.get("/render/one?format=pdf")
     assert response.status_code == 503
-    assert "examples-reportlab" in response.text
+    assert "examples-xrechnung" in response.text
 
 
 def test_validate_valid_and_invalid(isolated):

@@ -48,12 +48,14 @@ transform writes `document.md` in the working directory. Follow its README
 for setup and output paths.
 
 ```sh
-uv sync --group examples-matplotlib --group examples-fastapi --group examples-reportlab
+uv sync --group examples-matplotlib --group examples-fastapi --group examples-xrechnung
 ```
 
 These groups do not add dependencies to the published library; each
 `uv sync` matches the groups named in that command, so omit one and it is
-removed from the environment.
+removed from the environment. The XRechnung PDF renderer is provided by
+the `pyxsd-catalog[xrechnung]` extra (installed through the
+`examples-xrechnung` group), not by a pyxsd core dependency.
 
 ## The families
 

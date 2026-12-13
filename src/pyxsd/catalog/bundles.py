@@ -25,7 +25,7 @@ from pyxsd.catalog.lock import CatalogLock
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import FormulaRecord, ResourceRecord
 from pyxsd.catalog.registry import Catalog
-from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore
+from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore, _package_path
 from pyxsd.catalog.settings import FetchMode
 from pyxsd.resource_policy import ResourceData
 
@@ -356,14 +356,16 @@ def build_bundle(
     Only verified cache bytes are read; nothing is fetched, installed, or
     executed. Archive-backed resources are bundled as their complete
     verified source archives, and identical bytes are stored once by
-    digest. The destination is replaced atomically only after the whole
+    digest. Package-backed resources ship inside the catalog distribution
+    and are excluded: a bundle carries only fetched upstream content.
+    The destination is replaced atomically only after the whole
     bundle is written.
 
     :raises TypeError: An argument has an unsupported type.
     :raises BundleCodecUnavailable: The Zstandard codec is not installed.
-    :raises BundleError: A closure resource is not URL-backed or not in the
-        verified cache, the formula lacks manifest provenance, or the
-        bundle cannot be written.
+    :raises BundleError: A closure resource is neither URL-backed nor
+        package-backed, or is not in the verified cache, the formula lacks
+        manifest provenance, or the bundle cannot be written.
     """
     if not isinstance(formula, ResolvedFormula):
         raise TypeError("formula must be a ResolvedFormula")
@@ -389,6 +391,14 @@ def build_bundle(
         resources: list[BundleResource] = []
         for record in closure.resources:
             if record.url is None:
+                if (
+                    record.path is not None
+                    and _package_path(record.path, record.provenance) is not None
+                ):
+                    # Package-backed content ships inside the catalog
+                    # distribution itself; a bundle carries only the
+                    # fetched upstream content it exists to transport.
+                    continue
                 raise BundleError(
                     f"resource {record.id} is not URL-backed; "
                     "release bundles require HTTPS-pinned content"

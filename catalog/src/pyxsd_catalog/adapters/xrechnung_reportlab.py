@@ -33,13 +33,18 @@ if TYPE_CHECKING:
 
     from pyxsd.catalog.records import TransformRecord
     from pyxsd.catalog.resources import ResolvedResource
-    from pyxsd.pipeline.adapters import AdapterContext, TransformAdapter, TransformInput
+    from pyxsd.pipeline.adapters import (
+        AdapterContext,
+        BindingView,
+        TransformAdapter,
+        TransformInput,
+    )
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.providers import ProviderExecutionContext
     from pyxsd.providers.base import ProviderContext
     from pyxsd.resource_policy import ResourcePolicy
 
-__all__ = ["ReportLabProvider", "ReportLabTransform", "provider"]
+__all__ = ["ReportLabProvider", "ReportLabTransform", "provider", "render_pdf_bytes"]
 
 _CAPABILITY = "render.xrechnung.pdf"
 _ADAPTER_ID = "pyxsd-catalog-xrechnung-reportlab"
@@ -595,6 +600,51 @@ def _render_pdf_bytes(document: Document, renderer: _Renderer) -> bytes:
     return buffer.getvalue()
 
 
+def render_pdf_bytes(document: Document) -> bytes:
+    """Render a bound UBL invoice to PDF bytes with ReportLab."""
+    return _render_pdf_bytes(document, _load_reportlab())
+
+
+def _bind_document(
+    binding: BindingView | None, pipeline_document: PipelineDocument, adapter_id: str
+) -> Document:
+    """Reconstruct the bound ``Document`` a pipeline ``ubl`` binding carries.
+
+    A pipeline XSD binding exposes the typed root element, not the
+    ``Document`` the example renderer consumes. The binding's validated
+    view retains the compiled schema that produced it, so the input tree
+    is bound again through the public ``Schema.parse`` seam and its
+    ``to_dict(typed=False)`` export keeps exact lexical values.
+    """
+    from pyxsd.schema import Schema
+
+    view = binding.validated_view if binding is not None else None
+    schema = view.schema_pool if view is not None else None
+    if not isinstance(schema, Schema):
+        raise AdapterExecutionError(
+            "ReportLab rendering requires the 'ubl' binding to be a Document",
+            adapter_id=adapter_id,
+            reason="view",
+        )
+    try:
+        from io import StringIO
+
+        from pyxsd.xslt.serialization.parameters import SerializationParameters
+        from pyxsd.xslt.serialization.serializer import Serializer
+
+        parameters = SerializationParameters(method="xml", encoding="UTF-8")
+        serialized = Serializer.encode(
+            Serializer.serialize(pipeline_document.xdm, parameters), parameters
+        )
+        return schema.parse(StringIO(serialized.decode("utf-8")))
+    except Exception as exc:
+        raise AdapterExecutionError(
+            f"ReportLab could not bind the invoice document: {exc}",
+            adapter_id=adapter_id,
+            reason="conversion",
+        ) from exc
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ReportLabTransform:
     """Derive a binary PDF document from the bound ``ubl`` invoice."""
@@ -608,14 +658,13 @@ class ReportLabTransform:
         """Return a fresh PDF document or raise an operational adapter error."""
         binding = input.bindings.get("ubl")
         value = binding.value if binding is not None else None
-        if not isinstance(value, Document):
-            raise AdapterExecutionError(
-                "ReportLab rendering requires the 'ubl' binding to be a Document",
-                adapter_id=self.adapter_id,
-                reason="view",
-            )
+        document = (
+            value
+            if isinstance(value, Document)
+            else _bind_document(binding, input.document, self.adapter_id)
+        )
         try:
-            pdf = _render_pdf_bytes(value, self.renderer)
+            pdf = _render_pdf_bytes(document, self.renderer)
         except Exception as exc:
             raise AdapterExecutionError(
                 f"ReportLab could not render PDF: {exc}",

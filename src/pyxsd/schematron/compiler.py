@@ -132,6 +132,14 @@ _KNOWN_UNSUPPORTED_BINDINGS = frozenset(
 #: Prefixes the expression host supplies itself or that XML reserves.
 _RESERVED_PREFIXES = frozenset({"xml", "xmlns", "xsl", "xs", "fn"})
 
+#: Host-supplied prefixes a schema may redeclare only for the host's own URI:
+#: the declaration then names the same namespace the host would supply, as
+#: upstream EN 16931 rules do for ``xs``. Any other URI would shadow the host.
+_HOST_PREFIX_URIS = {
+    "xs": "http://www.w3.org/2001/XMLSchema",
+    "fn": "http://www.w3.org/2005/xpath-functions",
+}
+
 
 def compile_expanded(
     schema: SourceSchema,
@@ -235,6 +243,8 @@ class _Compiler:
         self._parameter_wrappers: dict[str, SourceElement] = {}
         self._all_let_names: set[str] = set()
         self._host: XsltExpressionHost | None = None
+        self._global_variables: dict[str, str] = {}
+        self._conflicted_variables: set[str] = set()
 
     def compile(self) -> CompiledSchema:
         """Validate the source, build the host, and compile every definition."""
@@ -311,6 +321,8 @@ class _Compiler:
                 self._validate_phase(child)
             elif name in (PATTERN_NAME, GROUP_NAME):
                 self._validate_pattern(child)
+                if name == PATTERN_NAME:
+                    self._collect_global_variables(child)
             elif name == DIAGNOSTICS_NAME:
                 if diagnostics_seen:
                     _fail(
@@ -424,19 +436,44 @@ class _Compiler:
                     continue
                 stack.extend(wrapper.children)
 
+    def _collect_global_variables(self, pattern: SourceElement) -> None:
+        """Hoist ``let`` variables of a rule-less pattern to host globals.
+
+        A pattern without rules exists only to declare variables (the
+        KoSIT ``variable-pattern`` idiom). Embedded top-level XSLT
+        functions reference those lets as globals, so the host library
+        receives them as ``xsl:variable`` declarations. A name declared
+        with conflicting values is not hoisted: it remains usable only
+        lexically, exactly as without hoisting.
+        """
+        if any(_name(child) == RULE_NAME for child in pattern.children):
+            return
+        for child in pattern.children:
+            if _name(child) != LET_NAME:
+                continue
+            name = child.attribute("name")
+            value = child.attribute("value")
+            if name is None or value is None or name in self._conflicted_variables:
+                continue
+            if name in self._global_variables and self._global_variables[name] != value:
+                del self._global_variables[name]
+                self._conflicted_variables.add(name)
+                continue
+            self._global_variables[name] = value
+
     def _validate_namespace(self, wrapper: SourceElement) -> None:
         """Validate one ``sch:ns`` declaration and add its binding."""
         prefix = wrapper.attribute("prefix")
         if prefix is None:
             _fail("a namespace declaration requires a prefix", wrapper)
         _require_ncname(prefix, wrapper, "namespace prefix")
-        if prefix in _RESERVED_PREFIXES:
-            _fail(f"the namespace prefix {prefix!r} is reserved", wrapper)
-        if prefix in self._namespaces:
-            _fail(f"duplicate namespace prefix {prefix!r}", wrapper)
         uri = wrapper.attribute("uri")
         if uri is None:
             _fail("a namespace declaration requires a uri", wrapper)
+        if prefix in _RESERVED_PREFIXES and _HOST_PREFIX_URIS.get(prefix) != uri:
+            _fail(f"the namespace prefix {prefix!r} is reserved", wrapper)
+        if prefix in self._namespaces:
+            _fail(f"duplicate namespace prefix {prefix!r}", wrapper)
         self._namespaces[prefix] = uri
 
     def _validate_id(self, wrapper: SourceElement, *, definition: bool = False) -> None:
@@ -861,6 +898,8 @@ class _Compiler:
                 version=self._version,
                 base_uri=self._root.base_uri,
                 resource_policy=None if policy is None else cast(ResourcePolicy, policy),
+                namespaces=self._namespaces,
+                variables=self._global_variables or None,
             )
         except XsltStaticError as error:
             denial = _refusal(policy, error.cause)

@@ -409,6 +409,8 @@ class XsltExpressionHost:
         base_uri: str | None = None,
         resource_policy: ResourcePolicy | None = None,
         resolver: PackageResolver | None = None,
+        namespaces: Mapping[str, str] | None = None,
+        variables: Mapping[str, str] | None = None,
     ) -> XsltExpressionHost:
         """Compile the XSLT library of a host and return its expression host.
 
@@ -453,6 +455,19 @@ class XsltExpressionHost:
         include and, in a session that supplies no policy of its own, the
         documents that session loads. The in-memory library module is never
         read through it.
+
+        *namespaces* supplies additional prefix bindings (for example a
+        Schematron schema's ``sch:ns`` declarations) for prefixes the
+        declarations did not already have in scope. They bind on the
+        library root only; a declaration's own in-scope binding for the
+        same prefix still wins inside that declaration.
+
+        *variables* supplies additional global variables as XPath
+        ``select`` expressions keyed by unqualified name (for example a
+        Schematron schema's global ``sch:let`` declarations). Each becomes
+        an ``xsl:variable`` of the library module, visible to declarations
+        and hosted expressions alike; a scope variable of the same name
+        still shadows it in a hosted expression.
         """
         if version not in _PROCESSOR_LANGUAGES:
             raise ValueError(f"unsupported XSLT version {version!r}")
@@ -462,7 +477,9 @@ class XsltExpressionHost:
             resource_policy=resource_policy,
             resolver=resolver,
         )
-        stylesheet, library = _compile_library(processor, declarations, version)
+        stylesheet, library = _compile_library(
+            processor, declarations, version, namespaces, variables
+        )
         return cls(
             version=version,
             base_uri=base_uri,
@@ -750,7 +767,13 @@ class XsltExpressionHost:
 class _Library:
     """Builds the in-memory ``xsl:transform`` that carries a host's library."""
 
-    def __init__(self, declarations: Sequence[XdmNode], version: str) -> None:
+    def __init__(
+        self,
+        declarations: Sequence[XdmNode],
+        version: str,
+        namespaces: Mapping[str, str] | None = None,
+        variables: Mapping[str, str] | None = None,
+    ) -> None:
         self.document = XdmDocument(
             source_name=_LIBRARY_SOURCE,
             source_index=SourceIndex(_LIBRARY_SOURCE, b"<library/>"),
@@ -758,12 +781,19 @@ class _Library:
             base_uri=None,
         )
         self._ids = count(1)
-        root = self._root(version, declarations)
+        root = self._root(version, declarations, namespaces)
+        for name, select in (variables or {}).items():
+            root._append_child(self._variable(name, select, root))
         for declaration in declarations:
             root._append_child(self._copy(declaration, root))
         self.document._finalize_document_order()
 
-    def _root(self, version: str, declarations: Sequence[XdmNode]) -> XdmNode:
+    def _root(
+        self,
+        version: str,
+        declarations: Sequence[XdmNode],
+        extra_namespaces: Mapping[str, str] | None = None,
+    ) -> XdmNode:
         """The library root, declaring every prefix the declarations had in scope.
 
         A hosted expression resolves a ``key()`` name with its own scope
@@ -777,6 +807,9 @@ class _Library:
             for prefix, uri in declaration.in_scope_namespaces.items():
                 if prefix and prefix != "xml":
                     namespaces.setdefault(prefix, uri)
+        for prefix, uri in (extra_namespaces or {}).items():
+            if prefix and prefix != "xml":
+                namespaces.setdefault(prefix, uri)
         in_scope = MappingProxyType({"xml": XML_NS, **namespaces})
         root = XdmNode(
             NodeKind.ELEMENT,
@@ -824,6 +857,37 @@ class _Library:
             )
         return root
 
+    def _variable(self, name: str, select: str, root: XdmNode) -> XdmNode:
+        """Build one library ``xsl:variable`` element with name/select attributes."""
+        variable = XdmNode(
+            NodeKind.ELEMENT,
+            document=self.document,
+            node_id=next(self._ids),
+            source_name=_LIBRARY_SOURCE,
+            source_index=self.document.source_index,
+            parent=root,
+            name=f"{{{XSLT_NS}}}variable",
+            in_scope_namespaces=root.in_scope_namespaces,
+            prefix="xsl",
+            namespace_uri=XSLT_NS,
+        )
+        for attribute_name, attribute_value in (("name", name), ("select", select)):
+            variable._append_attribute(
+                XdmNode(
+                    NodeKind.ATTRIBUTE,
+                    document=self.document,
+                    node_id=next(self._ids),
+                    source_name=_LIBRARY_SOURCE,
+                    source_index=self.document.source_index,
+                    parent=variable,
+                    name=attribute_name,
+                    value=attribute_value,
+                    in_scope_namespaces=root.in_scope_namespaces,
+                    annotations=_ATTRIBUTE_ANNOTATION,
+                )
+            )
+        return variable
+
     def _copy(self, source: XdmNode, parent: XdmNode) -> XdmNode:
         """Copy one node into the library, keeping its provenance and bindings.
 
@@ -831,8 +895,13 @@ class _Library:
         position it has in its own document, as the whitespace filter's clone
         does for a source document. Only the tree it belongs to changes, and
         node identifiers are issued afresh because the library may gather
-        declarations from several documents.
+        declarations from several documents. Bindings the library root
+        supplies for prefixes the source node did not have in scope (the
+        collected declaration scopes and any caller-supplied namespaces)
+        are merged in, so a gathered declaration resolves its QNames
+        against the library root's bindings; the node's own bindings win.
         """
+        in_scope = MappingProxyType({**parent.in_scope_namespaces, **source.in_scope_namespaces})
         copy = XdmNode(
             source.kind,
             document=self.document,
@@ -845,7 +914,7 @@ class _Library:
             target=source.target,
             annotations=source.annotation,
             base_uri=source.base_uri,
-            in_scope_namespaces=source.in_scope_namespaces,
+            in_scope_namespaces=in_scope,
             namespace_declarations=source.namespace_declarations,
             path=source._path,
             prefix=source.prefix,
@@ -927,7 +996,11 @@ def _permitted(declarations: Sequence[object], version: str) -> tuple[XdmNode, .
 
 
 def _compile_library(
-    processor: XsltProcessor, declarations: Sequence[object], version: str
+    processor: XsltProcessor,
+    declarations: Sequence[object],
+    version: str,
+    namespaces: Mapping[str, str] | None = None,
+    variables: Mapping[str, str] | None = None,
 ) -> tuple[CompiledStylesheet, StaticContext]:
     """Compile *declarations* as the processor's principal library module.
 
@@ -941,7 +1014,9 @@ def _compile_library(
     checked = _permitted(declarations, version)
     loader = ModuleLoader(processor.resource_policy)
     module = loader._build_module(
-        source_id=_LIBRARY_SOURCE, identity=None, document=_Library(checked, version).document
+        source_id=_LIBRARY_SOURCE,
+        identity=None,
+        document=_Library(checked, version, namespaces, variables).document,
     )
     effective = StaticPreprocessor().apply(module)
     stylesheet = processor.compile(effective)

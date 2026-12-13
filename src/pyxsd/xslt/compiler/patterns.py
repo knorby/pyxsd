@@ -217,17 +217,20 @@ class CompiledPattern:
 
     @property
     def variable_names(self) -> frozenset[str]:
-        """Every variable an alternative's predicate or rooted base references.
+        """Every free variable an alternative's predicate or rooted base references.
 
-        A grouping pattern is evaluated in the caller's local scope, so a
-        reference such as ``*[@cont = $p]`` needs the invocation's variables;
-        a pattern without one keeps the shared cached environment.
+        Only references from an outer scope count: a name bound inside the
+        predicate itself (``some $code in ... satisfies $code = ...``) is
+        supplied by the predicate, not by the caller. A grouping pattern is
+        evaluated in the caller's local scope, so a reference such as
+        ``*[@cont = $p]`` needs the invocation's variables; a pattern
+        without one keeps the shared cached environment.
         """
         names: set[str] = set()
 
         def visit(value: object) -> None:
             if isinstance(value, CompiledExpression):
-                names.update(value.variable_names)
+                names.update(value.free_variable_names)
                 return
             if isinstance(value, FunctionArgument) and value.kind == "variable":
                 if value.name is not None:  # pragma: no branch - variable arguments are named

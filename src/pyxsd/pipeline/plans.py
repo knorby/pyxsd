@@ -275,7 +275,7 @@ _PORTS: dict[type[_Node], dict[str, tuple[type, ...]]] = {
         "source": (NoneType, TransformNode),
     },
     GateNode: {"action": (ValidateNode, GroupNode)},
-    GroupNode: {"children": (ValidateNode, GroupNode)},
+    GroupNode: {"children": (ValidateNode, GroupNode, BindNode)},
     CapabilityFallbackNode: {"alternatives": (ValidateNode, GroupNode)},
     SinkNode: {"source": (NoneType, TransformNode, BindNode)},
 }
@@ -535,6 +535,8 @@ def _group_matches_source(group: GroupNode, source: str, nodes: Mapping[str, Pla
         child = nodes.get(child_id)
         if isinstance(child, GroupNode):
             pending.extend(child.children)
+        elif isinstance(child, BindNode):
+            pending.append(child.source)
         elif isinstance(child, ValidateNode) and child.source == source:
             found_validation = True
         else:

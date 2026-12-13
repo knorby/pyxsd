@@ -835,7 +835,15 @@ class _Run:
         )
 
     def _group_result(self, node: GroupNode, results: list[ActionResult]) -> ActionResult:
-        validities = [result.validity for result in results]
+        # Bind children contribute no validity of their own (their source
+        # validation already spoke); excluding them keeps a group that
+        # aggregates validations plus their bind from diluting to
+        # NOT_EVALUATED.
+        validities = [
+            result.validity
+            for result, child in zip(results, node.children, strict=False)
+            if not isinstance(self.plan.nodes[child], BindNode)
+        ] or [result.validity for result in results]
         validity = (
             _combine_all(validities) if node.mode is GroupMode.ALL else _combine_any(validities)
         )

@@ -21,20 +21,24 @@ uv run python examples/xrechnung/download_sources.py --only ubl-schema --only ub
 uv run python examples/xrechnung/render_html.py
 
 # 3. PDF invoice (optional extra) -> examples/xrechnung/out/invoice.pdf
-uv run --group examples-reportlab python examples/xrechnung/render_pdf.py
+uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py
 ```
 
 Both scripts accept any UBL invoice and an explicit destination:
 
 ```sh
 uv run python examples/xrechnung/render_html.py path/to/invoice.xml --out out/custom.html
-uv run --group examples-reportlab python examples/xrechnung/render_pdf.py path/to/invoice.xml --out out/custom.pdf
+uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py path/to/invoice.xml --out out/custom.pdf
 ```
 
 Without an input argument the HTML renderer picks the first file of the
 pinned KoSIT XRechnung suite
 (`.cache/ubl-data/.../01.01a-INVOICE_ubl.xml`). HTML rendering needs only
-pyxsd; the PDF path needs the `examples-reportlab` group. Compiling UBL 2.3
+pyxsd; the PDF path needs the `examples-xrechnung` group, which installs
+`pyxsd-catalog[xrechnung]` — the PDF renderer is provided by that catalog
+extra, not by a core dependency. The example's `render_pdf` delegates to
+the catalog adapter's `render_pdf_bytes` and only writes the returned
+bytes to disk. Compiling UBL 2.3
 prints a handful of harmless descriptor-collision notices
 (`element descriptor for 'Condition' was bound as 'Condition|2'`): they come
 from the xmldsig/XAdES schemas that the UBL extension wildcard pulls in.
@@ -46,7 +50,7 @@ submitted invoice validation. It reuses this family's pinned UBL schema,
 sample corpus, and HTML/PDF renderers:
 
 ```sh
-uv run --group examples-fastapi --group examples-reportlab \
+uv run --group examples-fastapi --group examples-xrechnung \
     uvicorn examples.xrechnung.server:app --port 8000
 ```
 
@@ -68,7 +72,7 @@ Tests:
 
 ```sh
 uv run pytest tests/test_xrechnung_examples.py tests/test_xrechnung_server.py -q
-uv run --group examples-reportlab pytest tests/test_xrechnung_examples.py \
+uv run --group examples-xrechnung pytest tests/test_xrechnung_examples.py \
     tests/test_xrechnung_server.py -q
 ```
 
