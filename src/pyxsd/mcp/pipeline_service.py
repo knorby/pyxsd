@@ -25,6 +25,7 @@ import anyio
 from pydantic import Field, JsonValue, ValidationError
 
 from .captures import InputCapture
+from .catalog_guard import check_workspace_catalog
 from .contracts import ArtifactRef, FileRef, Nonempty, Page, PageResult, ToolEnvelope, WireModel
 from .errors import ToolError
 from .execution import TrustedLocalExecution, capture_pipeline_output
@@ -317,7 +318,9 @@ class PipelineService:
                         base_directory=str((capture.root / ref.path).parent),
                     )
                 )
-        return Catalog.load([_BytesSource(offers)])
+        catalog = Catalog.load([_BytesSource(offers)])
+        check_workspace_catalog(catalog)
+        return catalog
 
     def _store(self) -> Any:
         from pyxsd.catalog.cache import ResourceCache

@@ -383,7 +383,9 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 The D6 tools read catalog manifests and documents from the session
 workspace and refer to records by canonical catalog ID. Upload the
 manifests with `pyxsd_put_files` first; record refs are validated against
-those uploaded manifests, never against the server's working directory. A
+those uploaded manifests, never against the server's working directory.
+Attached workspace manifests must use relative resource paths; absolute
+record paths are rejected. A
 source format must be selected explicitly (`--format`-equivalent refs are
 catalog IDs or explicit format values in the request), and a run selects
 exactly one of `route_id` or the ordered `transform_ids` list — the same

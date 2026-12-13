@@ -2,6 +2,7 @@
 
 import hashlib
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1075,6 +1076,40 @@ def test_direct_missing_format_and_digest_mismatch(tmp_path):
     with pytest.raises(ToolError) as raised:
         direct(make_operation(scene, make_config(scene, digest=sha(b"other")), "inspect"))
     assert raised.value.fault.code == "source_changed"
+
+
+def test_direct_compile_rejects_absolute_catalog_resource_path(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.xsd"
+    outside.write_bytes(XSD_BYTES)
+    evil = manifest().replace(b'path = "invoice.xsd"', f'path = "{outside}"'.encode())
+    assert evil != manifest()
+    scene = make_scene(tmp_path / "scene", files={"catalog.toml": evil})
+    opened = []
+    real_open = Path.open
+
+    def spy(self, *args, **kwargs):
+        if str(self) == str(outside):
+            opened.append(str(self))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    config = make_config(scene, profile=PROFILE_ID)
+    with pytest.raises(ToolError) as raised:
+        direct(make_operation(scene, config, "compile"))
+    fault = raised.value.fault
+    assert fault.code == "invalid_argument"
+    assert "relative to the manifest" in fault.message
+    assert fault.details == {
+        "code": "catalog-path-absolute",
+        "record": "catalog:demo/resource/schema@1",
+    }
+    assert opened == []
+
+    # The relative-path control compiles normally.
+    monkeypatch.undo()
+    good = make_scene(tmp_path / "good")
+    result = direct(make_operation(good, make_config(good, profile=PROFILE_ID), "compile"))
+    assert {n["id"] for n in result["plan"]["nodes"]} == {"check-invoice"}
 
 
 def test_direct_compile_profile_only(tmp_path):

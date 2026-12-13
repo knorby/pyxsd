@@ -442,6 +442,50 @@ def test_catalog_fetch_verify_and_network_gate(tmp_path):
     anyio.run(scenario)
 
 
+def test_catalog_absolute_resource_path_rejected(tmp_path, monkeypatch):
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            outside = tmp_path / "outside.xsd"
+            outside.write_text(XSD, encoding="utf-8")
+            evil = manifest_text().replace('path = "invoice.xsd"', f'path = "{outside}"')
+            assert evil != manifest_text()
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = evil
+            await upload_files(client, workspace, files)
+            opened = []
+            real_open = Path.open
+
+            def spy(self, *args, **kwargs):
+                if str(self) == str(outside):
+                    opened.append(str(self))
+                return real_open(self, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "open", spy)
+            for name in ("pyxsd_catalog_fetch", "pyxsd_catalog_verify"):
+                result = await client.call_tool(
+                    name, {**catalog_args(workspace), "refs": [SCHEMA_RES]}
+                )
+                assert result.is_error is True, name
+                fault = structured(result)["data"]["fault"]
+                assert fault["code"] == "invalid_argument"
+                assert "relative to the manifest" in fault["message"]
+                assert fault["details"]["code"] == "catalog-path-absolute"
+                assert fault["details"]["record"] == SCHEMA_RES
+            assert opened == []
+
+            await upload_files(client, workspace, {"catalog.toml": manifest_text()})
+            result, verified = await call(
+                client,
+                "pyxsd_catalog_verify",
+                {**catalog_args(workspace), "refs": [SCHEMA_RES]},
+            )
+            assert result.is_error is False
+            assert verified["data"]["verified"][0]["sha256"] == sha(XSD)
+
+    anyio.run(scenario)
+
+
 def test_catalog_verify_remote_denied_before_fetch(tmp_path):
     async def scenario():
         async with connected(tmp_path) as (client, services):

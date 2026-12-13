@@ -29,6 +29,7 @@ from urllib.request import url2pathname
 from pydantic import JsonValue
 
 from .captures import InputCapture, InputPolicyError, InputResourcePolicy
+from .catalog_guard import check_workspace_catalog
 from .config import Limits
 from .errors import ToolError
 from .pipeline_contracts import (
@@ -312,6 +313,7 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
                 )
             )
     catalog = Catalog.load([_BytesSource(offers)])
+    check_workspace_catalog(catalog)
     cache = object.__new__(ResourceCache)
     object.__setattr__(cache, "root", capture.root / ".pyxsd-cache")
     store = VerifiedResourceStore(cache)
