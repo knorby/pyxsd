@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import re
 import subprocess
 import sys
@@ -495,6 +496,105 @@ def test_inspection_surface_is_lazy_in_a_fresh_interpreter():
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def _substituted(argv: list[str], tmp_path: Path) -> list[str]:
+    """Point a documented command at temporary files, keeping its refs exact."""
+    lock = tmp_path / "example.lock"
+    result: list[str] = []
+    skip_next = False
+    for index, token in enumerate(argv):
+        if skip_next:
+            skip_next = False
+            continue
+        if token in {"--catalog", "--cache-root"}:
+            result.append(token)
+            result.append(
+                str(tmp_path / "catalog.toml" if token == "--catalog" else tmp_path / ".cache")
+            )
+            skip_next = True
+        elif index == 3 and argv[:3] in (
+            ["catalog", "lock", "create"],
+            ["catalog", "lock", "update"],
+        ):
+            result.append(str(lock))
+        else:
+            result.append(token)
+    return result
+
+
+def test_documented_lock_examples_execute_with_typed_refs(tmp_path, capsys):
+    documented = _documented_commands("docs/pipelines.md", "docs/catalog.md")
+    create = next(argv for argv in documented if argv[:3] == ["catalog", "lock", "create"])
+    update = next(argv for argv in documented if argv[:3] == ["catalog", "lock", "update"])
+    # Ref kinds are part of the documented syntax, not just parser tokens:
+    # lock create takes a profile first, lock update takes resources.
+    create_refs = [token for token in create[4:] if token.startswith("catalog:")]
+    assert create_refs and "/profile/" in create_refs[0], create
+    update_refs = [token for token in update[4:] if token.startswith("catalog:")]
+    assert update_refs and all("/resource/" in ref for ref in update_refs), update
+
+    xsd = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:element name="invoice" type="xs:integer"/></xs:schema>'
+    )
+    (tmp_path / "invoice.xsd").write_bytes(xsd)
+    digest = hashlib.sha256(xsd).hexdigest()
+    (tmp_path / "catalog.toml").write_text(
+        'catalog_version = 1\nnamespace = "example"\nmanifest_revision = "1"\n\n'
+        "[formats.invoice]\n"
+        'revision = "1"\nrepresentation = "xdm-document"\n'
+        'media_type = "application/xml"\nroot_local_names = ["invoice"]\n\n'
+        "[resources.invoice-xsd]\n"
+        'revision = "1"\npath = "invoice.xsd"\nmedia_type = "application/xml"\n'
+        f'sha256 = "{digest}"\n\n'
+        "[schemas.invoice]\n"
+        'revision = "1"\nlanguage = "xsd"\nresource = "resource/invoice-xsd@1"\n\n'
+        "[profiles.invoice]\n"
+        'revision = "1"\nsource_format = "format/invoice@1"\n'
+        'actions = [{ id = "check", kind = "validate", schema = "schema/invoice@1" }]\n',
+        encoding="utf-8",
+    )
+    lock = tmp_path / "example.lock"
+    assert pipeline_cli_main(_substituted(create, tmp_path)) == 0, capsys.readouterr().err
+    assert lock.is_file()
+    verify = [
+        "catalog",
+        "lock",
+        "verify",
+        str(lock),
+        "--catalog",
+        str(tmp_path / "catalog.toml"),
+        "--cache-root",
+        str(tmp_path / ".cache"),
+    ]
+    assert pipeline_cli_main(verify) == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert pipeline_cli_main(_substituted(update, tmp_path)) == 0, capsys.readouterr().err
+    assert pipeline_cli_main(verify) == 0, capsys.readouterr().err
+
+
+def test_mcp_compile_row_matches_request_shape_without_nvdl():
+    mcp_doc = _read("docs/mcp.md")
+    row = next(
+        line for line in mcp_doc.splitlines() if line.startswith("| `pyxsd_pipeline_compile`")
+    )
+    assert "NVDL" not in row, row
+    assert "catalog profile" in row
+    assert "association program" in row
+    tree = ast.parse(_read("src/pyxsd/mcp/pipeline_service.py"))
+    request = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "PipelineCompileRequest"
+    )
+    fields = {
+        target.id
+        for statement in request.body
+        if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name)
+        for target in [statement.target]
+    }
+    assert not any("nvdl" in field.lower() for field in fields), fields
 
 
 def test_d6_test_basenames_are_unique_across_the_repository():

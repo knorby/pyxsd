@@ -183,9 +183,9 @@ pyxsd catalog list --catalog catalog.toml --kind format
 pyxsd catalog show catalog:example/format/invoice@1 --catalog catalog.toml
 pyxsd catalog fetch catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 pyxsd catalog verify catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
-pyxsd catalog lock create example.lock catalog:example/format/invoice@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock create example.lock catalog:example/profile/invoice@1 catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cache
-pyxsd catalog lock update example.lock catalog:example/format/invoice@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 ```
 
 A digest proves integrity, not publisher trust: it identifies the bytes the

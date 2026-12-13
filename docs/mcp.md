@@ -372,7 +372,7 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 | `pyxsd_providers` | Lists provider records with lazy probes, or shows one provider probe and its remediation. |
 | `pyxsd_pipeline_inspect` | Inspects a workspace document's format candidates and associations without executing it. |
 | `pyxsd_pipeline_routes` | Enumerates ranked available and blocked typed routes to an explicit target format. |
-| `pyxsd_pipeline_compile` | Compiles a catalog profile, association program, or NVDL script from workspace inputs into a described plan. |
+| `pyxsd_pipeline_compile` | Compiles a catalog profile or association program from workspace inputs into a described plan. |
 | `pyxsd_pipeline_run` | Runs one selected route or one exact ordered transform chain and retains each output as an artifact. |
 | `pyxsd_list_artifacts` | Lists retained outputs in stable creation order with an opaque cursor. |
 | `pyxsd_read_artifact` | Returns bytes from an offset as base64 with digest, media type, and local path; omitted `length` uses the configured read default when limits are enabled and reads through EOF otherwise. |
