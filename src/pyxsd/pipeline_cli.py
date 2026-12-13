@@ -477,7 +477,9 @@ def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None
         print(f"profile: {report.profile}")
     print(f"platform: {report.platform}")
     if checked and all(
-        item.state == "available" for item in (*report.candidates, *report.providers, *report.modes)
+        item.state == "available"
+        for group in (report.candidates, report.providers, report.modes)
+        for item in group
     ):
         print("all requirements available")
     for candidate in report.candidates:
