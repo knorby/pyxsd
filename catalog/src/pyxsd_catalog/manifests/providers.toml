@@ -13,19 +13,19 @@ capabilities = ["transform.xslt"]
 revision = "formula-1"
 kind = "python"
 distribution = "pyxsd-catalog"
-entry_point = "pyxsd_catalog.adapters.xhtml:provider"
+entry_point = "xhtml-resources"
 capabilities = ["compose.xhtml.resources"]
 
 [providers.weasyprint]
 revision = "adapter-1"
 kind = "python"
 distribution = "pyxsd-catalog"
-entry_point = "pyxsd_catalog.adapters.weasyprint:provider"
+entry_point = "weasyprint"
 capabilities = ["render.xhtml.pdf"]
 
 [providers.xrechnung-reportlab]
 revision = "adapter-1"
 kind = "python"
 distribution = "pyxsd-catalog"
-entry_point = "pyxsd_catalog.adapters.xrechnung_reportlab:provider"
+entry_point = "xrechnung-reportlab"
 capabilities = ["render.xrechnung.pdf"]

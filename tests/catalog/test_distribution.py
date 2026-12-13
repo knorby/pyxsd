@@ -123,11 +123,20 @@ def test_project_declares_a_dependency_free_catalog_distribution():
     assert project["version"] == "0.1.0"
     assert project["requires-python"] == ">=3.11"
     assert project["dependencies"] == []
-    assert project.get("optional-dependencies") is None
+    assert project["optional-dependencies"] == {
+        "reportlab": ["reportlab>=4,<5"],
+        "weasyprint": ["weasyprint>=62,<70"],
+        "xrechnung": ["reportlab>=4,<5", "weasyprint>=62,<70"],
+    }
     assert project["license"] == "BSD-3-Clause"
     assert project["license-files"] == ["LICENSE"]
     assert project["readme"] == "README.md"
     assert project["entry-points"]["pyxsd.catalog"] == {"official": "pyxsd_catalog.manifests"}
+    assert project["entry-points"]["pyxsd.providers"] == {
+        "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
+        "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
+        "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
+    }
     assert document["build-system"] == {
         "requires": ["hatchling"],
         "build-backend": "hatchling.build",
@@ -249,6 +258,10 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         info = f"pyxsd_catalog-{version}.dist-info"
         for member in (
             "pyxsd_catalog/__init__.py",
+            "pyxsd_catalog/adapters/__init__.py",
+            "pyxsd_catalog/adapters/xhtml.py",
+            "pyxsd_catalog/adapters/weasyprint.py",
+            "pyxsd_catalog/adapters/xrechnung_reportlab.py",
             "pyxsd_catalog/manifests/__init__.py",
             "pyxsd_catalog/manifests/core.toml",
             "pyxsd_catalog/manifests/formats.toml",
@@ -278,13 +291,24 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         entry_points = configparser.ConfigParser()
         entry_points.read_string(wheel.read(f"{info}/entry_points.txt").decode("utf-8"))
         assert entry_points["pyxsd.catalog"]["official"] == "pyxsd_catalog.manifests"
+        assert dict(entry_points["pyxsd.providers"]) == {
+            "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
+            "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
+            "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
+        }
         metadata = message_from_string(wheel.read(f"{info}/METADATA").decode("utf-8"))
         assert metadata["Name"] == "pyxsd-catalog"
         assert metadata["Version"] == version
         assert metadata["Requires-Python"] == ">=3.11"
         assert metadata["License-Expression"] == "BSD-3-Clause"
         assert metadata.get_all("License-File") == ["LICENSE"]
-        assert metadata.get_all("Requires-Dist") in (None, [])
+        assert metadata.get_all("Requires-Dist") == [
+            "reportlab<5,>=4; extra == 'reportlab'",
+            "weasyprint<70,>=62; extra == 'weasyprint'",
+            "reportlab<5,>=4; extra == 'xrechnung'",
+            "weasyprint<70,>=62; extra == 'xrechnung'",
+        ]
+        assert metadata.get_all("Provides-Extra") == ["reportlab", "weasyprint", "xrechnung"]
 
     with tarfile.open(sdists[0]) as archive:
         names = [member.name.removeprefix("./") for member in archive.getmembers()]
@@ -296,6 +320,10 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "README.md",
             "LICENSE",
             "src/pyxsd_catalog/__init__.py",
+            "src/pyxsd_catalog/adapters/__init__.py",
+            "src/pyxsd_catalog/adapters/xhtml.py",
+            "src/pyxsd_catalog/adapters/weasyprint.py",
+            "src/pyxsd_catalog/adapters/xrechnung_reportlab.py",
             "src/pyxsd_catalog/manifests/__init__.py",
             "src/pyxsd_catalog/manifests/core.toml",
             "src/pyxsd_catalog/manifests/formats.toml",

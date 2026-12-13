@@ -338,19 +338,19 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         "xhtml-resources": (
             "formula-1",
             "pyxsd-catalog",
-            "pyxsd_catalog.adapters.xhtml:provider",
+            "xhtml-resources",
             ["compose.xhtml.resources"],
         ),
         "weasyprint": (
             "adapter-1",
             "pyxsd-catalog",
-            "pyxsd_catalog.adapters.weasyprint:provider",
+            "weasyprint",
             ["render.xhtml.pdf"],
         ),
         "xrechnung-reportlab": (
             "adapter-1",
             "pyxsd-catalog",
-            "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
+            "xrechnung-reportlab",
             ["render.xrechnung.pdf"],
         ),
     }
