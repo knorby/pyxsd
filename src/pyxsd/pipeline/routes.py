@@ -1,7 +1,7 @@
 """Typed route graph, availability, and ranking over catalog transforms.
 
-Planning is inspection-only: provider probes may run, but no provider,
-transform, XSLT, or WeasyPrint execution happens and no resource is fetched.
+Planning is inspection-only: provider probes may run, but planning executes
+no transforms and fetches no resources.
 Profile and association graphs are compiled in draft form (no schema reads)
 so a candidate plan can be built for every route, including blocked ones.
 """

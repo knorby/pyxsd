@@ -23,15 +23,12 @@ from pyxsd.pipeline import (
     RoutePreferences,
     RouteSet,
     RouteStep,
-    WeasyPrintProvider,
-    WeasyPrintTransform,
     XsltProvider,
 )
 from pyxsd.pipeline import actions as actions_module
 from pyxsd.pipeline import formats as formats_module
 from pyxsd.pipeline import providers as providers_module
 from pyxsd.pipeline import routes as routes_module
-from pyxsd.pipeline import weasyprint as weasyprint_module
 from pyxsd.pipeline import xslt as xslt_module
 
 D6_EXPORTS = {
@@ -52,8 +49,6 @@ D6_EXPORTS = {
     "RoutePreferences",
     "RouteSet",
     "RouteStep",
-    "WeasyPrintProvider",
-    "WeasyPrintTransform",
     "XsltProvider",
 }
 
@@ -78,13 +73,12 @@ def test_d6_exports_are_the_submodule_objects():
         (RouteSet, routes_module.RouteSet),
         (RouteStep, routes_module.RouteStep),
         (XsltProvider, xslt_module.XsltProvider),
-        (WeasyPrintProvider, weasyprint_module.WeasyPrintProvider),
-        (WeasyPrintTransform, weasyprint_module.WeasyPrintTransform),
     )
     for exported, origin in pairs:
         assert exported is origin
     assert set(pipeline.__all__) >= D6_EXPORTS
     assert len(pipeline.__all__) == len(set(pipeline.__all__))
+    assert not [name for name in pipeline.__all__ if "weasyprint" in name.lower()]
 
 
 def test_pipeline_facade_operations_are_callable():
@@ -105,9 +99,7 @@ def test_root_import_loads_no_execution_engines():
                 assert "pyxsd.pipeline.facade" not in sys.modules
                 facade = pipeline.Pipeline
                 provider = pipeline.XsltProvider
-                renderer = pipeline.WeasyPrintProvider
-                assert facade is not None and provider is not None and renderer is not None
-                assert "weasyprint" not in sys.modules
+                assert facade is not None and provider is not None
                 assert "pyxsd.xslt" not in sys.modules
                 """
             ),

@@ -341,27 +341,22 @@ the authoritative profile; see {doc}`associations` for discovery and
 ## Providers on a route
 
 A catalog transform edge names a provider record and one declared
-capability. Planning only probes descriptors; execution loads the matching
-adapter. Built-in capabilities are:
+capability. Planning probes availability without running transforms, and
+execution uses the matching adapter.
 
 | Capability | Provider | Route | Boundary |
 | --- | --- | --- | --- |
 | `transform.xslt` | {py:class}`~pyxsd.pipeline.XsltProvider` | XML (`xdm-document`) to XML (`xdm-document`) | Runs in Python, CLI, and the clean MCP worker; the stylesheet resource is verified before compilation |
-| `render.html.pdf` | {py:class}`~pyxsd.pipeline.WeasyPrintProvider` | XHTML `xdm-document` to `application/pdf` (`binary`) | Optional installed provider; in MCP it runs only through trusted-local execution |
+| `render.html.pdf` | WeasyPrint, the external provider selected by `pyxsd-catalog` | XHTML `xdm-document` to `application/pdf` (`binary`) | Requires an installed provider; in MCP it runs only through trusted-local execution |
 
 An enabled stylesheet association becomes a built-in XSLT candidate edge
 keyed by its resolved URI and content digest, or maps to a matching catalog
-transform that names the same resource. WeasyPrint rendering never uses the
-renderer's default URL fetching: its policy URL fetcher resolves renderer
-URLs against the document's resource bag first, then through the caller's
-resource policy. Local file reads need an explicit policy, and remote
-`http`/`https`/`catalog` reads need a matching pinned resource record in a
-catalog policy, under the configured fetch budgets.
+transform that names the same resource. The XHTML-to-PDF formula belongs to
+the official `pyxsd-catalog`; pyxsd core supplies the typed route and provider
+interfaces. See {doc}`providers` for provisioning and resource policy.
 
-The real XRechnung/UBL family under `examples/xrechnung` renders the same
-validated invoice to HTML and PDF with family-owned code; a typed
-XHTML-to-PDF route reaches the PDF step through the provider above instead
-of through a renderer-specific script.
+The XRechnung/UBL examples under `examples/xrechnung` render the same
+validated invoice to HTML and PDF with family-owned code.
 
 ## CLI: inspect, route, compile, and run
 

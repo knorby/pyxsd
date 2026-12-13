@@ -96,8 +96,6 @@ PUBLIC_EXPORTS = {
     "ValidationReport",
     "ValidatorAdapter",
     "Validity",
-    "WeasyPrintProvider",
-    "WeasyPrintTransform",
     "XPathSelector",
     "XmlFileSink",
     "XsdBinding",
@@ -224,7 +222,6 @@ def test_supported_namespaces_expose_no_future_stubs():
             "RoutePreferences",
             "RouteSet",
             "RouteStep",
-            "WeasyPrintProvider",
             "XsltProvider",
         }
     }

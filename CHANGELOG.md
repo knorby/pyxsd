@@ -18,10 +18,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   enumerate ranked available and blocked routes to a typed target, and run
   one selected route or an exact ordered transform chain — through Python,
   the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
-  identities and remediation. Built-in XSLT routes and the optional
-  WeasyPrint XHTML-to-PDF provider (`render.html.pdf`, through a policy
-  URL fetcher) ship as provider capabilities; external providers run in
-  MCP only under trusted-local execution. Fidelity outranks directness, a
+  identities and remediation. Core includes the XSLT provider. The official
+  `pyxsd-catalog` selects WeasyPrint as the external provider for its planned
+  XHTML-to-PDF formula (`render.html.pdf`). External providers run in MCP
+  only under trusted-local execution. Fidelity outranks directness, a
   generic target never runs without an explicit choice, association
   programs compose with profiles under digest-checked re-reads, and locks
   stay resource-only.

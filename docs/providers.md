@@ -44,15 +44,15 @@ version constraint is legal only beside a concrete incompatibility note.
 ## Register an adapter
 
 `ProviderAdapter` is a protocol with one method: `probe(context)` returns a
-`ProviderProbe`. The adapter is a zero-argument factory result; the registry
-calls the factory only when that provider is probed. Tests may register a local
-factory with `register(record, factory)` to replace the entry-point factory for
-that exact record ID.
+`ProviderProbe`. An {py:class}`~pyxsd.pipeline.ExecutableProviderAdapter`
+also implements `transform()` for typed pipeline execution. The adapter is a
+zero-argument factory result. Call `register(record, factory)` to supply an
+explicit factory for that exact record ID.
 
-Only the `pyxsd.providers` entry-point group is read. A provider entry point
-loads to a callable factory, and the adapter reports capabilities for that one
-provider. The registry does not import optional provider stacks at import time
-or during discovery.
+The registry discovers factories in the installed `pyxsd.providers` entry-point
+group. Discovery lists metadata without loading the adapters. In MCP, only the
+enabled trusted-local worker can load external entry points; the clean worker
+uses built-in XSLT. Declaring a capability alone cannot make a provider available.
 
 ## Probe and cache
 
@@ -95,18 +95,16 @@ A probe never installs a distribution, never runs a package manager to install
 or remove one, and does not execute a document transform. Capability detection
 is separate from execution: the catalog layer reports capabilities only.
 
-## Built-in provider capabilities
+## Built-in XSLT and external PDF rendering
 
 A catalog transform edge names a provider record and the one capability it
-needs. These capabilities ship with pyxsd; other records declare their own
-capability names, and those names are a record's contract, not a dependency
-pin. A provider record never pins a provider release: observed names and
-versions are diagnostics, and a lock never records them.
+needs. The capability name is part of the record's contract. Provider release
+versions are diagnostics and are never recorded in a catalog lock.
 
 | Capability | Provider | Input to output | Execution boundary |
 | --- | --- | --- | --- |
 | `transform.xslt` | {py:class}`~pyxsd.pipeline.XsltProvider` | XML `xdm-document` to XML `xdm-document` | Python, CLI, and the clean MCP worker; a verified stylesheet resource is compiled under the caller's policy |
-| `render.html.pdf` | {py:class}`~pyxsd.pipeline.WeasyPrintProvider` | XHTML `xdm-document` to `application/pdf` (`binary`) | Optional installed provider; trusted-local execution in MCP |
+| `render.html.pdf` | WeasyPrint, the external provider selected by `pyxsd-catalog` | XHTML `xdm-document` to `application/pdf` (`binary`) | Installed in the execution environment; trusted-local execution in MCP |
 
 The XSLT provider advertises `transform.xslt` without importing the XSLT
 engine. It executes no Python extensions, writes no files itself, and
@@ -115,26 +113,19 @@ dropping them silently. An enabled document stylesheet association maps to
 this same capability as a route edge; a disabled or fragment-only candidate
 stays blocked with remediation (see {doc}`pipelines`).
 
-## WeasyPrint: XHTML to PDF through the policy fetcher
+### Provision the external PDF provider
 
-`WeasyPrintProvider` advertises `render.html.pdf` only when the optional
-WeasyPrint distribution and its native libraries load; a failed probe
-returns display-only remediation. Rendering serializes the XHTML input in
-memory and returns one binary PDF document; no provider filename is used
-and no file is overwritten. Renderer subresource URLs never use the
-renderer's default fetching: the policy URL fetcher serves matching
-resource-bag members first, then reads through the caller's resource
-policy — local files only with an explicit policy, and remote reads only
-for a pinned catalog resource record — under the configured fetch budgets.
+The official `pyxsd-catalog` owns the planned XHTML-to-PDF formula and selects
+WeasyPrint as its implementation. Provision WeasyPrint in the execution
+environment through the catalog or an explicit provider environment. pyxsd
+core ships no renderer adapter, dependency, or extra, and never installs a
+provider. Operators supply native prerequisites using the provider's
+installation documentation.
 
-On a macOS machine provisioned through Homebrew, the native libraries may
-sit outside dyld's default search path. The operator provisions that
-environment before launching, for example with
-`DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` in the launching
-environment. pyxsd does not set that variable, never sets it on the
-operator's behalf, and does not hardcode the path into shipped code; the
-trusted MCP subprocess passes through an operator-set fallback variable so
-the same provisioning reaches it.
+The provider resolves renderer subresources under the caller's resource policy.
+Matching resource-bag members are used first; local file reads need an explicit
+policy, and remote reads need a pinned catalog resource record. Denied, missing,
+changed, or over-budget resources are operational failures.
 
 Probe providers from the CLI with:
 
@@ -170,6 +161,6 @@ entries = registry.discover()
 
 - {doc}`catalog`: provider records, catalog sources, and locks.
 - {doc}`pipelines`: typed routes and transforms that consume provider
-  capabilities, including the built-in XSLT and WeasyPrint edges.
+  capabilities, including built-in XSLT and external PDF rendering.
 - {doc}`pyxsd.providers API <autoapi/pyxsd/providers/index>`: every supported
   import and its reference.

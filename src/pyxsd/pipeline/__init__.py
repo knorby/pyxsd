@@ -86,8 +86,6 @@ __all__ = [
     "ValidationReport",
     "ValidatorAdapter",
     "Validity",
-    "WeasyPrintProvider",
-    "WeasyPrintTransform",
     "XPathSelector",
     "XmlFileSink",
     "XsdBinding",
@@ -202,7 +200,6 @@ if TYPE_CHECKING:
         SourceRef,
         Validity,
     )
-    from pyxsd.pipeline.weasyprint import WeasyPrintProvider, WeasyPrintTransform
     from pyxsd.pipeline.xslt import XsltProvider
 
 
@@ -241,10 +238,6 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import xslt
 
         return xslt.XsltProvider
-    if name in ("WeasyPrintProvider", "WeasyPrintTransform"):
-        from pyxsd.pipeline import weasyprint
-
-        return getattr(weasyprint, name)
     if name in ("DocumentProvenance", "FormatRef", "SectionProvenance", "SourceRef", "Validity"):
         from pyxsd.pipeline import values
 

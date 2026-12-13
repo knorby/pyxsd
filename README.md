@@ -133,9 +133,9 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
   provider entry points lazily, inspect declared and observed capabilities, and
   read remediation for absent or broken adapters. Built-in XSLT routes run in
-  the clean worker; the optional WeasyPrint provider renders XHTML to PDF
-  through a policy-mediated URL fetcher. No provider is installed and no
-  document is executed by a probe.
+  the clean MCP worker. The official `pyxsd-catalog` selects WeasyPrint as the
+  external provider for its planned XHTML-to-PDF formula. Probes never
+  install providers or execute documents.
 - [Run schema-aware XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
   1.0/2.0/3.0 stylesheets, use XSD types and `xsl:import-schema`, validate
   XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or

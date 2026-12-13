@@ -9,9 +9,9 @@ inputs and verified by route ID, or the exact named transform chain runs.
 Only the built-in XSLT provider is executable in this clean worker; every
 other provider probes unavailable, so routes needing it stay blocked with
 their remediation. The trusted-local entry point (``trusted=True``) also
-registers the first-party PDF renderer and installed entry-point
-providers. Run outputs are written only inside the coordinator-created
-scoped directory and returned as bounded name/media/size/digest metadata.
+loads installed ``pyxsd.providers`` entry points. Run outputs are written only
+inside the coordinator-created scoped directory and returned as bounded
+name/media/size/digest metadata.
 """
 
 from __future__ import annotations
@@ -325,15 +325,6 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
     for record in catalog.records.values():
         if isinstance(record, ProviderRecord) and "transform.xslt" in record.capabilities:
             registry.register(record, XsltProvider)
-    if trusted:
-        # Trusted-local execution may load installed entry-point providers
-        # and the first-party PDF renderer; the clean worker above never
-        # registers either.
-        from pyxsd.pipeline.weasyprint import WeasyPrintProvider
-
-        for record in catalog.records.values():
-            if isinstance(record, ProviderRecord) and "render.html.pdf" in record.capabilities:
-                registry.register(record, WeasyPrintProvider)
     pipeline = Pipeline(catalog=catalog, providers=registry, resource_policy=catalog_policy)
     document = _load_document(policy, config, catalog)
     return _Scene(
