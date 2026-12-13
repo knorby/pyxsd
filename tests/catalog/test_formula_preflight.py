@@ -335,6 +335,58 @@ setup = { summary = "Self-bundle." }
     assert "bar-xsd" in failed.evidence and "stylesheet" in failed.evidence
 
 
+def test_bundle_candidate_reports_codec_state(tmp_path, store, catalog_text, monkeypatch):
+    from types import SimpleNamespace
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    bundle = """
+
+[formulas.bundle-input]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/bar-profile@1"
+resources = { template = "resource/stylesheet@1" }
+
+[requirements.bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = { formula = "formula/bundle-input@1" }
+setup = { summary = "Prepare the formula data." }
+"""
+    text = catalog_text.replace(
+        'requirements = ["requirement/bar-data@1"]',
+        'requirements = ["requirement/bundle@1"]',
+    )
+    catalog = _write_catalog(tmp_path, text + bundle)
+    preflight = api.FormulaPreflight(catalog, store)
+
+    monkeypatch.setattr(
+        bundle_module,
+        "_load_codec",
+        lambda: SimpleNamespace(zstd_version="1.6.0"),
+    )
+    available = _candidate(preflight.check(FORMULA, transport="cli"), "bundle")
+    assert available.state == "available"
+    assert "bundle codec 1.6.0" in available.evidence
+
+    def unavailable():
+        raise api.BundleCodecUnavailable(
+            "Zstandard codec is not installed for Python 3.11.\n"
+            'Install it with: python -m pip install "pyxsd[bundles]"\n'
+            "For an offline environment, provision the wheel for backports.zstd and install:\n"
+            '  python -m pip install --no-index --find-links <wheel-dir> "pyxsd[bundles]"'
+        )
+
+    monkeypatch.setattr(bundle_module, "_load_codec", unavailable)
+    missing = _candidate(preflight.check(FORMULA, transport="cli"), "bundle")
+    assert missing.state == "missing"
+    assert 'python -m pip install "pyxsd[bundles]"' in missing.evidence
+    assert "--no-index --find-links <wheel-dir>" in missing.evidence
+
+
 @pytest.mark.parametrize(
     ("version", "state"),
     [

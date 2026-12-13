@@ -252,10 +252,10 @@ def test_documented_cli_commands_match_parser_and_cover_every_leaf():
         # proves every documented command and option exists.
         parser.parse_args(argv)
     # Normalize: pipeline/providers/catalog leaves are (root, leaf) except
-    # catalog lock leaves are (catalog, lock, leaf).
+    # catalog lock and bundle leaves are (catalog, group, leaf).
     normalized = set()
     for argv in documented:
-        if argv[:2] == ["catalog", "lock"]:
+        if argv[:2] in (["catalog", "lock"], ["catalog", "bundle"]):
             normalized.add(tuple(argv[:3]))
         else:
             normalized.add(tuple(argv[:2]))

@@ -196,6 +196,17 @@ class ResolvedArchive:
         with _open_zip(self._source) as (archive, _):
             return _resolve_member(self, archive, entry.name, None, None)
 
+    def read_bytes(self) -> bytes:
+        """Read the complete verified source archive bytes.
+
+        The bytes are checked again against the source record's digest,
+        declared size, and source-size limit before they are returned.
+
+        :raises OSError: The source or cache cannot be read.
+        :raises ResourceVerificationError: The source fails verification.
+        """
+        return self._source._read_verified()
+
     def materialize(self) -> AbstractContextManager[Path]:
         """Yield a temporary extraction root preserving relative file paths.
 
@@ -290,6 +301,17 @@ class VerifiedResourceStore:
                 else self._provided_reader(record, content)
             )
         return _resolve(_Source(record, name, provenance, self.limits, reader))
+
+    def contains(self, record: ResourceRecord) -> bool:
+        """Return whether verified object bytes for ``record`` are in the cache.
+
+        Presence alone does not prove the bytes verify or carry usable
+        origin evidence; a later read or publish still checks them.
+
+        :raises TypeError: ``record`` is not a :class:`ResourceRecord`.
+        """
+        _check_record(record, None)
+        return self.cache.contains(record.sha256)
 
     def _file_view(
         self,

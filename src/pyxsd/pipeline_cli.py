@@ -597,6 +597,49 @@ def _cmd_catalog_verify(ctx: _Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_catalog_bundle_build(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.bundles import build_bundle
+    from pyxsd.catalog.formulas import resolve_formula
+
+    if args.allow_network:
+        raise _UsageError("catalog bundle build is offline-only; remove --allow-network")
+    record = _resolve_record(ctx, args.formula)
+    if not isinstance(record, FormulaRecord):
+        raise _UsageError(f"{args.formula} is not a formula record")
+    resolved = resolve_formula(ctx.catalog(), record)
+    index = build_bundle(resolved, ctx.store(), Path(args.output), catalog=ctx.catalog())
+    if args.json:
+        _emit(asdict(index))
+    else:
+        print(f"bundle: {index.formula}")
+        print(f"output: {args.output}")
+        print(f"records: {len(index.records)}")
+        print(f"resources: {len(index.resources)}")
+    return 0
+
+
+def _cmd_catalog_import(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.bundles import import_bundle
+
+    if args.allow_network:
+        raise _UsageError("catalog import is offline-only; remove --allow-network")
+    ctx.ensure_cache_dirs()
+    report = import_bundle(Path(args.path), catalog=ctx.catalog(), store=ctx.store())
+    if args.json:
+        _emit(asdict(report))
+    else:
+        print(f"imported bundle: {report.formula}")
+        print(
+            f"resources: {len(report.resources)} imported={len(report.imported)} "
+            f"existing={len(report.existing)}"
+        )
+        for resource_id in report.imported:
+            print(f"imported {resource_id}")
+        for resource_id in report.existing:
+            print(f"existing {resource_id}")
+    return 0
+
+
 def _read_lock(path_text: str):
     from pyxsd.catalog.lock import CatalogLock
 
@@ -1293,6 +1336,25 @@ def _build_parser() -> argparse.ArgumentParser:
         catalog_commands.add_parser("verify", parents=[parent], help="Verify resources offline"),
         _cmd_catalog_verify,
     ).add_argument("refs", nargs="+", metavar="REF")
+
+    bundle = catalog_commands.add_parser("bundle", help="Build verified content bundles")
+    bundle_commands = bundle.add_subparsers(
+        dest="bundle_command", required=True, parser_class=_Parser
+    )
+    build_bundle_parser = leaf(
+        bundle_commands.add_parser(
+            "build", parents=[parent], help="Build a formula content bundle offline"
+        ),
+        _cmd_catalog_bundle_build,
+    )
+    build_bundle_parser.add_argument("formula", metavar="REF")
+    build_bundle_parser.add_argument("--output", required=True, metavar="PATH")
+    leaf(
+        catalog_commands.add_parser(
+            "import", parents=[parent], help="Import a verified content bundle offline"
+        ),
+        _cmd_catalog_import,
+    ).add_argument("path", metavar="PATH")
 
     lock = catalog_commands.add_parser("lock", help="Create and verify catalog locks")
     lock_commands = lock.add_subparsers(dest="lock_command", required=True, parser_class=_Parser)

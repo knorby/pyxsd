@@ -120,6 +120,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.associations",
         "pyxsd.batch",
         "pyxsd.catalog",
+        "pyxsd.catalog.bundles",
         "pyxsd.catalog.preflight",
         "pyxsd.integrations",
         "pyxsd.integrations.arrow",

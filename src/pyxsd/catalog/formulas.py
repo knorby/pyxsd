@@ -22,7 +22,7 @@ from pyxsd.catalog.records import (
 )
 from pyxsd.catalog.registry import Catalog
 
-__all__ = ["ResolvedFormula", "resolve_formula"]
+__all__ = ["FormulaClosure", "ResolvedFormula", "formula_closure", "resolve_formula"]
 
 _FormulaSelection = str | CatalogRef | CatalogId | FormulaRecord
 # The one ``requires`` key that names a record, by requirement kind.
@@ -50,6 +50,7 @@ class ResolvedFormula:
     requirements: Mapping[str, RequirementRecord]
     implementations: tuple[ImplementationRecord, ...]
     _nodes: Mapping[CatalogId, _Node] = field(repr=False, compare=False)
+    _catalog: Catalog = field(repr=False, compare=False)
 
     def __init__(self) -> None:
         raise TypeError("obtain a ResolvedFormula through resolve_formula()")
@@ -372,6 +373,7 @@ def resolve_formula(catalog: Catalog, formula: _FormulaSelection) -> ResolvedFor
     object.__setattr__(result, "requirements", MappingProxyType(dict(sorted(requirements.items()))))
     object.__setattr__(result, "implementations", implementations)
     object.__setattr__(result, "_nodes", MappingProxyType(nodes))
+    object.__setattr__(result, "_catalog", catalog)
     return result
 
 
@@ -468,3 +470,79 @@ def _closure(
         MappingProxyType(steps),
         selections,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class FormulaClosure:
+    """The records and content resources one formula selection depends on.
+
+    ``records`` excludes the formula itself and a selected implementation;
+    ``resources`` holds every content resource record the selection reaches,
+    each sorted by canonical ID. Nothing is read or probed.
+    """
+
+    records: tuple[CatalogRecord, ...]
+    resources: tuple[ResourceRecord, ...]
+
+
+def _selected_implementation(
+    catalog: Catalog,
+    resolved: ResolvedFormula,
+    implementation: str | CatalogRef | CatalogId | ImplementationRecord | None,
+) -> ImplementationRecord | None:
+    """Resolve an implementation selection inside one resolved formula."""
+    if implementation is None:
+        return None
+    if isinstance(implementation, ImplementationRecord):
+        record = catalog.get(implementation.id)
+        if record is not implementation:
+            raise ValueError(f"implementation {implementation.id} is not the catalog's record")
+        chosen = implementation
+    elif isinstance(implementation, (str, CatalogRef, CatalogId)):
+        resolved_record = catalog.resolve(implementation)
+        if not isinstance(resolved_record, ImplementationRecord):
+            raise ValueError(
+                f"implementation selection {implementation} is not an implementation record"
+            )
+        chosen = resolved_record
+    else:
+        raise TypeError(
+            "implementation must be a string, CatalogRef, CatalogId, ImplementationRecord or None"
+        )
+    if chosen.id not in resolved._nodes:
+        raise ValueError(f"implementation {chosen.id} is outside formula {resolved.formula.id}")
+    return chosen
+
+
+def formula_closure(
+    formula: ResolvedFormula,
+    implementation: str | CatalogRef | CatalogId | ImplementationRecord | None = None,
+    *,
+    catalog: Catalog | None = None,
+) -> FormulaClosure:
+    """Return the declared records and content resources of a formula selection.
+
+    Without an implementation, the closure spans every implementation of the
+    formula. With one, only that implementation and what it nests are in
+    scope. The optional ``catalog`` must be a :class:`Catalog`; by default
+    the catalog that resolved ``formula`` is used.
+
+    :raises TypeError: ``formula`` is not a :class:`ResolvedFormula`,
+        ``implementation`` has an unsupported type, or no catalog is
+        available.
+    :raises CatalogIdentityError: ``implementation`` is relative or malformed.
+    :raises KeyError: ``implementation`` names no catalog record.
+    :raises ValueError: ``implementation`` is a copy of a catalog record, is
+        not an implementation record, or lies outside the formula.
+    """
+    if not isinstance(formula, ResolvedFormula):
+        raise TypeError("formula must be a ResolvedFormula")
+    if catalog is None:
+        catalog = getattr(formula, "_catalog", None)
+    if catalog is None:
+        raise TypeError("formula_closure requires a catalog; pass one or resolve the formula first")
+    if not isinstance(catalog, Catalog):
+        raise TypeError("catalog must be a Catalog")
+    chosen = _selected_implementation(catalog, formula, implementation)
+    closure = _closure(catalog, formula, chosen)
+    return FormulaClosure(closure.records, closure.resources)

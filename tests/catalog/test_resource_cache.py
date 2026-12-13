@@ -62,6 +62,20 @@ def metadata_path(store):
     return store.cache.root / "metadata" / f"{DIGEST}.json"
 
 
+def test_cache_and_store_contains_report_object_presence(store):
+    assert store.cache.contains(DIGEST) is False
+    assert store.contains(record()) is False
+    store.put(record(), DATA)
+    assert store.cache.contains(DIGEST) is True
+    assert store.contains(record()) is True
+    with pytest.raises(CatalogDefinitionError, match="digest"):
+        store.cache.contains("not-a-digest")
+    with pytest.raises(TypeError):
+        store.cache.contains(1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="record"):
+        store.contains(None)  # type: ignore[arg-type]
+
+
 def test_local_path_resolves_inside_anchor_without_opening_file(tmp_path, store):
     path = tmp_path / "actual.xsd"
     (tmp_path / "link.xsd").symlink_to(path)

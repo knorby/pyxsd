@@ -12,7 +12,10 @@ are indexed before named overrides and aliases, so source enumeration order
 never selects a duplicate. :class:`VerifiedResourceStore` reuses verified
 bytes offline from a content-addressed cache, and :class:`CatalogLock`
 records the selected manifest, record, overlay, and resource identity for a
-later run.
+later run. :func:`build_bundle` writes one formula's declared content
+closure as a verified ``.tar.zst`` bundle, and :func:`import_bundle`
+verifies the whole bundle against trusted catalog records before importing
+it offline.
 :class:`XmlCatalogResolver` maps identifiers through the supported OASIS XML
 Catalogs 1.1 URI subset without fetching anything.
 
@@ -37,6 +40,12 @@ __all__ = [
     "ActionValue",
     "AddAction",
     "ArchiveEntry",
+    "BundleCodecUnavailable",
+    "BundleError",
+    "BundleIndex",
+    "BundleLicense",
+    "BundleReport",
+    "BundleResource",
     "Catalog",
     "CatalogCompatibilityError",
     "CatalogConflict",
@@ -106,11 +115,23 @@ __all__ = [
     "XmlCatalog",
     "XmlCatalogLimits",
     "XmlCatalogResolver",
+    "build_bundle",
+    "import_bundle",
     "resolve_formula",
     "validate_archive_entry",
 ]
 
 if TYPE_CHECKING:
+    from pyxsd.catalog.bundles import (
+        BundleCodecUnavailable,
+        BundleError,
+        BundleIndex,
+        BundleLicense,
+        BundleReport,
+        BundleResource,
+        build_bundle,
+        import_bundle,
+    )
     from pyxsd.catalog.cache import ResourceCache, ResourceLimits
     from pyxsd.catalog.errors import (
         CatalogCompatibilityError,
@@ -197,6 +218,19 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> Any:
+    if name in (
+        "BundleCodecUnavailable",
+        "BundleError",
+        "BundleIndex",
+        "BundleLicense",
+        "BundleReport",
+        "BundleResource",
+        "build_bundle",
+        "import_bundle",
+    ):
+        from pyxsd.catalog import bundles
+
+        return getattr(bundles, name)
     if name == "CatalogResourcePolicy":
         from pyxsd.catalog import policy
 

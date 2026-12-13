@@ -1713,6 +1713,94 @@ def test_lock_review_updates_a_zero_resource_v2_lock(cli, tmp_path, capsys):
     )
 
 
+def bundle_workspace(tmp_path, *, seeded=True):
+    from tests.catalog.test_formula_bundles import FORMULA, manifest_text, seed
+
+    root = tmp_path / "bundle-catalogs"
+    root.mkdir()
+    manifest = root / "bundles.toml"
+    manifest.write_text(manifest_text(), encoding="utf-8")
+    cache = tmp_path / "bundle-cache"
+    if seeded:
+        catalog = Catalog.load([FileCatalogSource(manifest)])
+        from pyxsd.catalog import ResourceCache
+
+        seed(catalog, VerifiedResourceStore(ResourceCache(cache)))
+    return SimpleNamespace(root=root, manifest=manifest, cache=cache, formula=FORMULA)
+
+
+def bundle_args(workspace, cache=None):
+    return ["--catalog", str(workspace.manifest), "--cache-root", str(cache or workspace.cache)]
+
+
+def test_catalog_bundle_build_and_import_json_and_text(cli, tmp_path, capsys):
+    workspace = bundle_workspace(tmp_path)
+    destination = tmp_path / "content.tar.zst"
+    build = ["catalog", "bundle", "build", workspace.formula, "--output", str(destination)]
+    assert cli([*build, *bundle_args(workspace), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["formula"] == workspace.formula
+    assert payload["namespace"] == "demo"
+    assert len(payload["resources"]) == 4
+    second = tmp_path / "second.tar.zst"
+    assert cli([*build[:-1], str(second), *bundle_args(workspace)]) == 0
+    assert f"bundle: {workspace.formula}" in capsys.readouterr().out
+    assert destination.read_bytes() == second.read_bytes()
+
+    fresh_cache = tmp_path / "import-cache"
+    argv = ["catalog", "import", str(destination), *bundle_args(workspace, fresh_cache)]
+    assert cli([*argv, "--json"]) == 0
+    report = read_stdout_json(capsys)
+    assert report["formula"] == workspace.formula
+    assert len(report["resources"]) == 4
+    assert "catalog:demo/resource/zip-schema@1" in report["imported"]
+    text_cache = tmp_path / "text-cache"
+    assert cli(["catalog", "import", str(destination), *bundle_args(workspace, text_cache)]) == 0
+    text_out = capsys.readouterr().out
+    assert "imported catalog:demo/resource/zip-schema@1" in text_out
+    assert cli(argv) == 0
+    output = capsys.readouterr().out
+    assert "imported bundle:" in output and "existing catalog:demo/resource/zip-schema@1" in output
+
+    assert cli([*build, *bundle_args(workspace), "--allow-network"]) == 2
+    assert "catalog bundle build is offline-only" in capsys.readouterr().err
+    assert cli([*argv, "--allow-network"]) == 2
+    assert "catalog import is offline-only" in capsys.readouterr().err
+
+
+def test_catalog_bundle_build_missing_resource_and_nonformula(cli, tmp_path, capsys):
+    workspace = bundle_workspace(tmp_path, seeded=False)
+    destination = tmp_path / "missing.tar.zst"
+    argv = [
+        "catalog",
+        "bundle",
+        "build",
+        workspace.formula,
+        "--output",
+        str(destination),
+        *bundle_args(workspace),
+    ]
+    assert cli(argv) == 3
+    assert "pyxsd catalog fetch" in capsys.readouterr().err
+    assert not destination.exists()
+    profile = "catalog:demo/profile/bundle-profile@1"
+    assert (
+        cli(
+            [
+                "catalog",
+                "bundle",
+                "build",
+                profile,
+                "--output",
+                str(destination),
+                *bundle_args(workspace),
+            ]
+        )
+        == 2
+    )
+    assert "is not a formula record" in capsys.readouterr().err
+
+
 def test_lock_human_verify_and_update(cli, workspace, capsys, tmp_path):
     lock = tmp_path / "human.lock.json"
     resource = "catalog:demo/resource/schema@1"

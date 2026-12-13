@@ -20,6 +20,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
+from pyxsd.catalog.bundles import _bundle_codec_status
 from pyxsd.catalog.errors import (
     CatalogIdentityError,
     ProviderProbeError,
@@ -755,6 +756,9 @@ class FormulaPreflight:
         formula = cast(FormulaRecord, target)
         if formula.id == owner:
             return "unverified", f"bundle cycle: {formula.id} -> {formula.id}"
+        codec_available, codec_evidence = _bundle_codec_status()
+        if not codec_available:
+            return "missing", codec_evidence
         resources = {record.id: record for record in _named_resources(catalog, formula).values()}
         profile = _profile(catalog, formula)
         if profile is not None:
@@ -763,12 +767,12 @@ class FormulaPreflight:
                     resource = cast(ResourceRecord, _target(catalog, record.resource))
                     resources[resource.id] = resource
         state: SetupState = "available"
-        evidence = []
+        evidence = [f"bundle codec {codec_evidence}"]
         for identity in sorted(resources, key=str):
             item_state, detail = self._resource(resources[identity])
             state = max(state, item_state, key=_SEVERITY.__getitem__)
             evidence.append(f"{identity}: {item_state} ({detail})")
-        return state, "; ".join(evidence) or f"{formula.id} names no data resources"
+        return state, "; ".join(evidence)
 
     def _resource(self, record: ResourceRecord) -> _Outcome:
         if record.url is None:

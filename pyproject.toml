@@ -32,6 +32,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+bundles = ["backports.zstd>=1.9,<2; python_version < '3.14'"]
 jsonschema = ["jsonschema>=4.25,<5"]
 pydantic = ["pydantic>=2.12.5,<3"]
 arrow = ["pyarrow>=22"]
@@ -72,6 +73,9 @@ dev = [
     # declared here rather than inherited through pre-commit.
     "pyyaml>=6",
     "pytest-xdist>=3.8",
+    # Test provisioning for the optional bundle codec on Python versions
+    # without stdlib Zstandard; end users install pyxsd[bundles] instead.
+    "backports.zstd>=1.9,<2; python_version < '3.14'",
 ]
 docs = [
     "sphinx>=8.2",

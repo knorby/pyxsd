@@ -107,6 +107,17 @@ class ResourceCache:
             (absolute / directory).mkdir(parents=True, exist_ok=True)
         object.__setattr__(self, "root", absolute)
 
+    def contains(self, digest: str) -> bool:
+        """Return whether an object file for ``digest`` is present in the cache.
+
+        Presence alone does not prove the bytes verify or carry usable
+        origin evidence; use :class:`VerifiedResourceStore` reads for that.
+
+        :raises CatalogDefinitionError: ``digest`` is not 64 lowercase hex digits.
+        """
+        _sha256(digest, "digest")
+        return self._object_path(digest).is_file()
+
     def _object_path(self, digest: str) -> Path:
         return self.root / "objects" / "sha256" / digest
 

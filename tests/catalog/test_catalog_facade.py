@@ -5,6 +5,7 @@ import pytest
 
 import pyxsd.catalog as catalog
 from pyxsd.catalog import (
+    bundles,
     cache,
     errors,
     fetch,
@@ -26,6 +27,16 @@ from pyxsd.exceptions import PyXSDError
 from pyxsd.pipeline.errors import Remediation
 
 EXPORTS = {
+    bundles: (
+        "BundleCodecUnavailable",
+        "BundleError",
+        "BundleIndex",
+        "BundleLicense",
+        "BundleReport",
+        "BundleResource",
+        "build_bundle",
+        "import_bundle",
+    ),
     cache: ("ResourceCache", "ResourceLimits"),
     fetch: ("ResourceFetcher",),
     policy: ("CatalogResourcePolicy",),

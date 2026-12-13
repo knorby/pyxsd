@@ -185,6 +185,24 @@ a resource container with POSIX entry names, duplicate and traversal rejection,
 and scoped extraction. ZIP support is not DOCX, EPUB, or TAR semantics, and
 executable permission bits are stripped.
 
+## Bundle verified content offline
+
+`build_bundle` writes one resolved formula's declared content closure —
+every resource its implementations reach — as a deterministic
+`.tar.zst` bundle containing only verified cache bytes: complete upstream
+archives (so relative includes still resolve offline), shared bytes stored
+once by digest, a canonical `bundle.json` index, a deterministic `NOTICE`,
+and upstream license members. `import_bundle` streams the bundle through
+bounded Zstandard decoding, verifies the whole input against the trusted
+catalog records (and an optional `CatalogLock`), and only then publishes
+each object through the verified store, so a bad bundle publishes nothing
+new and a repeat import reports what was already present. Bundles carry
+content only — never code, installers, or runtime environments — and both
+operations are offline. The Zstandard codec comes from the standard
+library on Python 3.14+ and from the optional `pyxsd[bundles]` extra
+(`backports.zstd`) on Python 3.11–3.13; setup checks report it as a
+`bundle` data requirement.
+
 ## Lock manifest and resource identity
 
 `CatalogLock` is deterministic, sorted, UTF-8 JSON with lock format `1`. For
@@ -216,6 +234,8 @@ pyxsd catalog verify catalog:example/resource/invoice-xsd@1 --catalog catalog.to
 pyxsd catalog lock create example.lock catalog:example/profile/invoice@1 catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cache
 pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog bundle build catalog:example/formula/invoice-pdf@1 --output invoice.tar.zst --catalog catalog.toml --cache-root .cache
+pyxsd catalog import invoice.tar.zst --catalog catalog.toml --cache-root .cache
 ```
 
 A digest proves integrity, not publisher trust: it identifies the bytes the
