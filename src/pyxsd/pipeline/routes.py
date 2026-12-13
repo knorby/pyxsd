@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import gettempdir
 from typing import Literal, cast
@@ -20,6 +20,7 @@ from pyxsd.associations import HintMode
 from pyxsd.associations.model import AssociationProgram, AssociationValidation, StylesheetCandidate
 from pyxsd.catalog.cache import ResourceCache
 from pyxsd.catalog.errors import CatalogError, CatalogIdentityError
+from pyxsd.catalog.formulas import _target
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
 from pyxsd.catalog.overlays import ProfileOverlay, ResolvedProfile
 from pyxsd.catalog.policy import CatalogResourcePolicy
@@ -32,6 +33,7 @@ from pyxsd.catalog.records import (
 )
 from pyxsd.catalog.resources import VerifiedResourceStore
 from pyxsd.exceptions import PyXSDError
+from pyxsd.pipeline._formula_setup import _formula_route_key, _FormulaChain
 from pyxsd.pipeline.actions import ActionAdapterRegistry, ProfileCompiler, _DraftAdapter, _flatten
 from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.pipeline.errors import PlanDefinitionError, Remediation
@@ -194,6 +196,8 @@ class RouteCandidate:
     ``fidelity_rank`` is the minimum step rank (lossless 4 through lossy 1;
     unspecified fidelity ranks 0). ``loss`` is the sorted union of declared
     step loss tags and ``total_cost`` the summed step costs.
+    A formula candidate records its formula and implementation IDs and
+    the transport selected by preflight, if one represents the chain.
     """
 
     id: str
@@ -206,6 +210,9 @@ class RouteCandidate:
     fidelity_rank: int = 0
     loss: tuple[str, ...] = ()
     total_cost: int = 0
+    formula_id: str | None = None
+    implementation_id: str | None = None
+    transport: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "steps", tuple(self.steps))
@@ -238,9 +245,11 @@ class RoutePlanningError(PyXSDError):
         message: str | None = None,
         *,
         remediation: Remediation | None = None,
+        _requires_trusted: bool = False,
     ) -> None:
         self.code = code
         self.remediation = remediation
+        self._requires_trusted = _requires_trusted
         super().__init__(code if message is None else message)
 
 
@@ -351,6 +360,25 @@ def _rank(candidate: RouteCandidate, preferences: RoutePreferences) -> tuple:
     )
 
 
+def _ranked_routes(candidates: Sequence[RouteCandidate], prefs: RoutePreferences) -> RouteSet:
+    available = sorted(
+        (candidate for candidate in candidates if candidate.status == "available"),
+        key=lambda candidate: _rank(candidate, prefs),
+    )
+    blocked = sorted(
+        (candidate for candidate in candidates if candidate.status == "blocked"),
+        key=lambda candidate: _rank(candidate, prefs),
+    )
+    kept_available = available[: prefs.max_routes]
+    kept_blocked = blocked[: prefs.max_routes - len(kept_available)]
+    return RouteSet(
+        tuple(kept_available),
+        tuple(kept_blocked),
+        len(available) - len(kept_available),
+        len(blocked) - len(kept_blocked),
+    )
+
+
 def _prune(nodes: dict[str, PlanNode], terminal: str) -> dict[str, PlanNode]:
     seen: set[str] = set()
     pending = [terminal]
@@ -436,21 +464,62 @@ class RoutePlanner:
             )
             for path, mismatch in found
         ]
-        available = sorted(
-            (candidate for candidate in candidates if candidate.status == "available"),
-            key=lambda candidate: _rank(candidate, prefs),
+        return _ranked_routes(candidates, prefs)
+
+    def _formula_candidate(
+        self,
+        document: PipelineDocument,
+        target: FormatRef,
+        source: FormatRef,
+        profile: ResolvedProfile | None,
+        program: AssociationProgram | None,
+        chain: _FormulaChain,
+        preferences: RoutePreferences,
+    ) -> RouteCandidate:
+        context = self._context(document, source, profile, program)
+        # Reuse associated stylesheets only to annotate steps in the authored
+        # chain; document hints cannot introduce another transform here.
+        matches, _ = self._matches(context, self._transform_records())
+        edges = tuple(
+            self._catalog_edge(step.record, matches.get(str(step.record.id)))
+            for step in chain.steps
         )
-        blocked = sorted(
-            (candidate for candidate in candidates if candidate.status == "blocked"),
-            key=lambda candidate: _rank(candidate, prefs),
+        required = {
+            binding
+            for owner in chain.owners
+            for binding in chain.resolved._nodes[owner].formula.required_bindings
+        }
+        candidate = self._candidate(
+            context,
+            edges,
+            target,
+            preferences,
+            "route-definition-invalid",
+            False,
+            formula=chain,
+            required_bindings=tuple(sorted(required)),
         )
-        kept_available = available[: prefs.max_routes]
-        kept_blocked = blocked[: prefs.max_routes - len(kept_available)]
-        return RouteSet(
-            tuple(kept_available),
-            tuple(kept_blocked),
-            len(available) - len(kept_available),
-            len(blocked) - len(kept_blocked),
+        issues = list(candidate.remediation)
+        for identity in chain.owners:
+            node = chain.resolved._nodes[identity]
+            declared = node.formula.profile
+            if declared is None:
+                continue
+            required_profile = _target(self.catalog, declared).id
+            if (
+                context.profile is None
+                or context.profile.base_id != required_profile
+                or identity in chain.after_input
+            ):
+                issues.append(
+                    Remediation(
+                        f"{node.formula.id} requires profile {required_profile} on its input. "
+                        "Use the formula's profile or run the nested formula separately "
+                        "with its own profile."
+                    )
+                )
+        return replace(
+            candidate, status="blocked" if issues else "available", remediation=tuple(issues)
         )
 
     def exact(
@@ -892,25 +961,29 @@ class RoutePlanner:
         used: set[str],
         context: _Context,
         invalid_code: str,
+        *,
+        formula_input: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         policy = edge.require_valid
-        if policy is False:
+        if policy is False and not formula_input:
             return (), ()
         owned = {member for member, _ in _members_and_owners(nodes)}
-        if policy is True:
-            actions = [
+        actions: list[str] = []
+        if policy is True or formula_input:
+            actions.extend(
                 action
                 for action in _auto_actions(source_node, nodes, owned)
                 if action not in context.optional_views
-            ]
-        else:
+            )
+        if isinstance(policy, str):
             if policy in owned or not isinstance(nodes.get(policy), (ValidateNode, GroupNode)):
                 raise RoutePlanningError(
                     invalid_code,
                     f"transform {edge.transform_id} require_valid action {policy!r} is not an "
                     "available validation or group",
                 )
-            actions = [policy]
+            if policy not in actions:
+                actions.append(policy)
         gate_ids = []
         for action in actions:
             gate_id = _unique(used, f"{step_id}.gate.{action}")
@@ -935,6 +1008,9 @@ class RoutePlanner:
         preferences: RoutePreferences,
         invalid_code: str,
         target_mismatch: bool,
+        *,
+        formula: _FormulaChain | None = None,
+        required_bindings: tuple[str, ...] = (),
     ) -> RouteCandidate:
         nodes: dict[str, PlanNode] = dict(context.base_nodes)
         used = set(nodes)
@@ -951,7 +1027,12 @@ class RoutePlanner:
         for index, edge in enumerate(path):
             step_id = _unique(used, f"route.transform.{index}")
             binding_nodes: list[str] = []
-            for name in edge.required_bindings:
+            bindings = (
+                (*required_bindings, *edge.required_bindings)
+                if index == 0
+                else edge.required_bindings
+            )
+            for name in bindings:
                 node_id = context.bindings.get(name)
                 if node_id is None or node_id not in nodes:
                     missing_bindings.append(name)
@@ -965,11 +1046,20 @@ class RoutePlanner:
                 elif node_id not in view_nodes:
                     view_nodes.append(node_id)
             gates, actions = self._gates(
-                edge, source_node, step_id, nodes, used, context, invalid_code
+                edge,
+                source_node,
+                step_id,
+                nodes,
+                used,
+                context,
+                invalid_code,
+                formula_input=(
+                    index == 0 and formula is not None and formula.resolved.profile is not None
+                ),
             )
             gate_nodes.extend(gates)
             gate_actions.extend(actions)
-            probe = self._probe(context, edge)
+            probe = self._probe(context, edge) if formula is None else None
             step_probes.append(probe)
             if probe is not None and edge.provider_id not in seen_providers:
                 seen_providers.add(edge.provider_id)
@@ -1033,7 +1123,8 @@ class RoutePlanner:
             if missing_views:
                 parts.append("missing required views: " + ", ".join(sorted(set(missing_views))))
             remediations.append(Remediation("; ".join(parts)))
-        for edge, probe in zip(path, step_probes, strict=True):
+        probed_edges = () if formula is not None else zip(path, step_probes, strict=True)
+        for edge, probe in probed_edges:
             if edge.provider_record is None:
                 candidate = cast(StylesheetCandidate, edge.synthetic)
                 remediations.append(
@@ -1079,7 +1170,7 @@ class RoutePlanner:
                 )
             )
         remediation = _dedupe(remediations)
-        candidate_id = self._route_id(context, path, gate_actions, target)
+        candidate_id = self._route_id(context, path, gate_actions, target, formula=formula)
         return RouteCandidate(
             candidate_id,
             "blocked" if remediation else "available",
@@ -1091,6 +1182,8 @@ class RoutePlanner:
             min(edge.fidelity_rank for edge in path),
             loss,
             sum(step.cost for step in steps),
+            formula_id=None if formula is None else formula.selection[0],
+            implementation_id=None if formula is None else formula.selection[1],
         )
 
     @staticmethod
@@ -1112,6 +1205,7 @@ class RoutePlanner:
         steps: Sequence[RouteStep] = (),
         gate_actions: Sequence[str] = (),
         target,
+        _formula: _FormulaChain | None = None,
     ) -> str:
         """Recompute a route ID from its claimed identity inputs.
 
@@ -1143,7 +1237,13 @@ class RoutePlanner:
                     )
             transforms.append((step.transform_id, step.provider_id, synthetic))
         return self._identity(
-            document, resolved, association_program, transforms, list(gate_actions), target
+            document,
+            resolved,
+            association_program,
+            transforms,
+            list(gate_actions),
+            target,
+            formula=_formula,
         )
 
     def _route_id(
@@ -1152,10 +1252,18 @@ class RoutePlanner:
         path: tuple[_Edge, ...],
         gate_actions: list[str],
         target: FormatRef,
+        *,
+        formula: _FormulaChain | None = None,
     ) -> str:
         transforms = [(edge.transform_id, edge.provider_id, edge.synthetic) for edge in path]
         return self._identity(
-            context.document, context.profile, context.program, transforms, gate_actions, target
+            context.document,
+            context.profile,
+            context.program,
+            transforms,
+            gate_actions,
+            target,
+            formula=formula,
         )
 
     def _identity(
@@ -1166,9 +1274,11 @@ class RoutePlanner:
         transforms: list[tuple[CatalogId, CatalogId, StylesheetCandidate | None]],
         gate_actions: Sequence[str],
         target,
+        *,
+        formula: _FormulaChain | None = None,
     ) -> str:
         source = document.provenance.source
-        payload = {
+        payload: dict[str, object] = {
             "source_id": source.source_id,
             "source_sha256": source.sha256,
             "base_uri": source.base_uri,
@@ -1211,10 +1321,13 @@ class RoutePlanner:
             "gates": list(gate_actions),
             "target": _format_key(_as_format(target)),
         }
+        if formula is not None:
+            payload["formula"] = formula.identity()
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8", errors="surrogatepass")
-        return f"route-{hashlib.sha256(encoded).hexdigest()}"
+        prefix = "route-" if formula is None else _formula_route_key(formula.root.id)
+        return f"{prefix}{hashlib.sha256(encoded).hexdigest()}"
 
     @staticmethod
     def _pis(document: PipelineDocument) -> list[list[str]]:

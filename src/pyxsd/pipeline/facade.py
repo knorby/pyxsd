@@ -14,8 +14,11 @@ import pyxsd.pipeline as _pipeline
 if TYPE_CHECKING:
     from pyxsd.associations.compiler import AssociationCompiler
     from pyxsd.associations.model import AssociationProgram, AssociationSettings
+    from pyxsd.catalog.ids import CatalogId, CatalogRef
     from pyxsd.catalog.overlays import ResolvedProfile
     from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.records import FormulaRecord, ImplementationRecord
+    from pyxsd.pipeline._formula_setup import _FormulaChain, _FormulaSetup
     from pyxsd.pipeline.formats import FormatCandidate, FormatRegistry, FormatSelection
     from pyxsd.pipeline.routes import RoutePlanner, RouteStep
     from pyxsd.pipeline.values import FormatRef
@@ -30,6 +33,8 @@ class _RouteContext:
     profile: ResolvedProfile | None
     program: AssociationProgram | None
     steps: tuple[RouteStep, ...]
+    formula: _FormulaChain | None = None
+    draft: _pipeline.RouteCandidate | None = None
 
 
 @final
@@ -54,6 +59,7 @@ class Pipeline:
         "_planner",
         "_policy",
         "_providers",
+        "_trusted_formula_probes",
     )
 
     def __init__(
@@ -64,6 +70,7 @@ class Pipeline:
         providers=None,
         formats=None,
         actions=None,
+        _trusted_formula_probes: bool = True,
     ) -> None:
         if resource_policy is not None:
             from pyxsd.pipeline.adapters import AdapterContext
@@ -92,6 +99,7 @@ class Pipeline:
         self._policy = resource_policy
         self._catalog = catalog
         self._providers = providers
+        self._trusted_formula_probes = _trusted_formula_probes
         self._formats: FormatRegistry | None = formats
         self._actions = actions
         self._planner: RoutePlanner | None = None
@@ -227,6 +235,8 @@ class Pipeline:
         association_settings: AssociationSettings | None = None,
         association_program: AssociationProgram | None = None,
         preferences: _pipeline.RoutePreferences | None = None,
+        formula: str | CatalogId | CatalogRef | FormulaRecord | None = None,
+        implementation: str | CatalogId | CatalogRef | ImplementationRecord | None = None,
     ) -> _pipeline.RouteSet:
         """Enumerate ranked available and blocked routes to ``target``.
 
@@ -237,6 +247,11 @@ class Pipeline:
         consumed as-is and cannot be combined with enabled settings.
         Planning never executes a transform or fetches a resource.
 
+        When ``formula`` is supplied, only its authored implementation
+        chains are considered, with the formula's profile as the default.
+        Pass ``implementation`` with ``formula`` to select one such chain.
+        The selected eligible transport is advisory until a run rechecks it.
+
         :raises ~pyxsd.pipeline.routes.RoutePlanningError: No catalog is
             configured, the search budget was exhausted, or a transform
             record is invalid.
@@ -244,6 +259,18 @@ class Pipeline:
             unsupported type.
         """
         planner = self._planner_required()
+        if formula is not None or implementation is not None:
+            return self._formula_routes(
+                document,
+                target,
+                source=source,
+                profile=profile,
+                association_settings=association_settings,
+                association_program=association_program,
+                preferences=preferences,
+                formula=formula,
+                implementation=implementation,
+            )
         resolved = self._resolve_profile(profile)
         settings = self._settings_or_off(association_settings)
         program = self._association_program(document, resolved, settings, association_program)
@@ -268,6 +295,200 @@ class Pipeline:
                 steps=candidate.steps,
             )
         return result
+
+    def _formula_routes(
+        self,
+        document,
+        target,
+        *,
+        source,
+        profile,
+        association_settings,
+        association_program=None,
+        preferences=None,
+        formula=None,
+        implementation=None,
+        route_id=None,
+    ) -> _pipeline.RouteSet:
+        from pyxsd.catalog.errors import CatalogError
+        from pyxsd.catalog.formulas import _target, resolve_formula
+        from pyxsd.catalog.records import FormatRecord, ImplementationRecord
+        from pyxsd.pipeline._formula_setup import _expand_formula, _formula_route_key
+        from pyxsd.pipeline.errors import Remediation
+        from pyxsd.pipeline.routes import (
+            RoutePlanningError,
+            RoutePreferences,
+            _compatible,
+            _ranked_routes,
+            _record_format,
+        )
+
+        catalog = self._require_catalog()
+        planner = self._planner_required()
+        if formula is None and implementation is not None:
+            raise RoutePlanningError(
+                "formula-selection-invalid", "implementation requires a formula selection"
+            )
+        selected = implementation
+        if formula is None:
+            assert route_id is not None
+            selected = next(
+                (
+                    record
+                    for record in catalog.records.values()
+                    if isinstance(record, ImplementationRecord)
+                    and route_id.startswith(_formula_route_key(record.id))
+                ),
+                None,
+            )
+            if selected is None:
+                return _pipeline.RouteSet()
+            formula = _target(catalog, selected.formula).id
+        try:
+            resolved = resolve_formula(catalog, formula)
+            if selected is not None and not isinstance(selected, ImplementationRecord):
+                selected = catalog.resolve(selected)
+        except (CatalogError, KeyError) as error:
+            raise RoutePlanningError("formula-selection-invalid", str(error)) from error
+        if selected is not None and not any(item is selected for item in resolved.implementations):
+            raise RoutePlanningError(
+                "formula-selection-invalid",
+                f"{implementation} does not implement {resolved.formula.id}",
+            )
+
+        record = resolved.formula
+        prefs = RoutePreferences() if preferences is None else preferences
+        remaining = prefs.max_expansions
+        settings = self._settings_or_off(association_settings)
+        target_format = self._as_format(target)
+        source_format = self._as_format(source)
+        ports_match = _compatible(
+            source_format, _record_format(cast(FormatRecord, _target(catalog, record.input)))
+        ) and _compatible(
+            target_format, _record_format(cast(FormatRecord, _target(catalog, record.output)))
+        )
+        if not ports_match:
+            if route_id is not None:
+                return _pipeline.RouteSet()
+            raise RoutePlanningError(
+                "formula-selection-invalid",
+                f"{record.id} does not connect the selected source and target formats",
+            )
+        base_profile = self._resolve_profile(resolved.profile if profile is None else profile)
+        program = self._association_program(document, base_profile, settings, association_program)
+        effective = (
+            program.profile if program is not None and program.profile is not None else base_profile
+        )
+        candidates = []
+        contexts = {}
+        for item in resolved.implementations:
+            if selected is not None and item is not selected:
+                continue
+            if route_id is not None and not route_id.startswith(_formula_route_key(item.id)):
+                continue
+            chain, remaining = _expand_formula(catalog, resolved, item, remaining)
+            if chain is None:
+                raise RoutePlanningError(
+                    "route-search-limit",
+                    f"expanding {item.id} exceeded max_expansions={prefs.max_expansions}",
+                    remediation=Remediation(
+                        "Increase max_expansions or shorten the implementation."
+                    ),
+                )
+            draft = planner._formula_candidate(
+                document, target_format, source_format, effective, program, chain, prefs
+            )
+            if route_id is not None and draft.id != route_id:
+                continue
+            context = _RouteContext(target_format, effective, program, draft.steps, chain, draft)
+            contexts[draft.id] = context
+            candidates.append(
+                self._check_formula_route(draft, context) if route_id is None else draft
+            )
+        result = _ranked_routes(candidates, prefs)
+        for candidate in (*result.available, *result.blocked):
+            self._contexts[candidate.id] = contexts[candidate.id]
+        return result
+
+    def _select_route(
+        self,
+        route_id,
+        document,
+        target,
+        *,
+        source,
+        profile,
+        association_settings,
+        formula,
+        implementation,
+    ) -> _pipeline.RouteCandidate:
+        from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
+        from pyxsd.pipeline.errors import Remediation
+        from pyxsd.pipeline.routes import RoutePlanningError
+
+        if (
+            formula is not None
+            or implementation is not None
+            or route_id.startswith(_FORMULA_ROUTE_PREFIX)
+        ):
+            found = self._formula_routes(
+                document,
+                target,
+                source=source,
+                profile=profile,
+                association_settings=association_settings,
+                formula=formula,
+                implementation=implementation,
+                route_id=route_id,
+            )
+        else:
+            found = self.routes(
+                document,
+                target,
+                source=source,
+                profile=profile,
+                association_settings=association_settings,
+            )
+        for candidate in (*found.available, *found.blocked):
+            if candidate.id == route_id:
+                return candidate
+        raise RoutePlanningError(
+            "route-unknown",
+            f"route {route_id!r} is not among the routes reconstructed for this document",
+            remediation=Remediation(
+                "Run pipeline routes with the same format, profile, hint, group, base "
+                "and catalog settings and pass one of the returned route IDs."
+            ),
+        )
+
+    def _prepare_formula_route(self, chain: _FormulaChain, *, refresh: bool) -> _FormulaSetup:
+        from pyxsd.pipeline._formula_setup import _FormulaSetup, _prepare_formula
+        from pyxsd.pipeline.errors import Remediation
+
+        planner = self._planner_required()
+        policy = planner.resource_policy
+        if policy.catalog is not self._catalog:
+            return _FormulaSetup(
+                (), (), (Remediation("Use a resource policy belonging to the selected catalog."),)
+            )
+        return _prepare_formula(
+            chain, planner.providers, policy, trusted=self._trusted_formula_probes, refresh=refresh
+        )
+
+    def _check_formula_route(
+        self, draft: _pipeline.RouteCandidate, context: _RouteContext
+    ) -> _pipeline.RouteCandidate:
+        if draft.status == "blocked":
+            return draft
+        assert context.formula is not None
+        setup = self._prepare_formula_route(context.formula, refresh=False)
+        return replace(
+            draft,
+            status="blocked" if setup.remediation else "available",
+            probes=setup.probes,
+            remediation=setup.remediation,
+            transport=setup.transport,
+        )
 
     def run_route(
         self,
@@ -376,13 +597,17 @@ class Pipeline:
         return execute_plan(plan, document, resource_policy=self._policy, destinations=destinations)
 
     def _execute_candidate(self, candidate, document, *, destinations, context):
-        from pyxsd.pipeline.errors import Remediation
-        from pyxsd.pipeline.executor import _Run
+        from pyxsd.pipeline.errors import DestinationError, PipelineExecutionError, Remediation
+        from pyxsd.pipeline.executor import _Run, execute_plan
         from pyxsd.pipeline.routes import RoutePlanningError
 
-        if candidate.status != "available":
+        formula = context.formula
+        if formula is None and candidate.status != "available":
             raise self._blocked_error(candidate)
-        if candidate.steps != context.steps:
+        if candidate.steps != context.steps or (
+            formula is not None
+            and (candidate.formula_id, candidate.implementation_id) != formula.selection
+        ):
             raise RoutePlanningError(
                 "route-identity-mismatch",
                 f"route {candidate.id} steps do not match the selected route",
@@ -391,6 +616,8 @@ class Pipeline:
                     "selection, profile, and target, then run the selected route."
                 ),
             )
+        if context.draft is not None:
+            candidate = context.draft
         gate_actions = tuple(candidate.plan.nodes[gate].action for gate in candidate.gates)
         actual = self._planner_required().route_identity(
             document,
@@ -399,6 +626,7 @@ class Pipeline:
             steps=candidate.steps,
             gate_actions=gate_actions,
             target=context.target,
+            _formula=formula,
         )
         if actual != candidate.id:
             raise RoutePlanningError(
@@ -409,9 +637,36 @@ class Pipeline:
                     "selection, profile, and target, then run the selected route."
                 ),
             )
+        setup = None
+        if formula is not None:
+            if candidate.status != "available":
+                raise self._blocked_error(candidate)
+            setup = self._prepare_formula_route(formula, refresh=True)
+            if setup.remediation:
+                raise self._blocked_error(
+                    replace(candidate, remediation=setup.remediation),
+                    requires_trusted=setup.requires_trusted,
+                )
         _Run(candidate.plan, document, self._policy).preflight(destinations)
-        plan, collector = self._rematerialize(candidate, document, context)
-        result = self.run(plan, document, destinations=destinations)
+        plan, collector = self._rematerialize(candidate, document, context, setup=setup)
+        if setup is not None:
+            try:
+                result = execute_plan(
+                    plan, document, resource_policy=setup.policy, destinations=destinations
+                )
+            except DestinationError:
+                raise
+            except PipelineExecutionError as error:
+                error.partial_result = self._route_result(
+                    error.partial_result, candidate, collector, setup
+                )
+                raise
+        else:
+            result = self.run(plan, document, destinations=destinations)
+        return self._route_result(result, candidate, collector, setup)
+
+    @staticmethod
+    def _route_result(result, candidate, collector, setup):
         probes = list(candidate.probes)
         for probe in collector:
             if probe not in probes:
@@ -426,10 +681,20 @@ class Pipeline:
             intermediate_formats=intermediates,
             provider_probes=tuple(probes),
         )
+        if setup is not None:
+            provenance = replace(
+                provenance,
+                formula_id=candidate.formula_id,
+                implementation_id=candidate.implementation_id,
+                transform_ids=tuple(str(step.transform_id) for step in candidate.steps),
+                formula_resources=setup.resources,
+                transport=setup.transport,
+                step_transports=tuple(step.transport for step in setup.steps),
+            )
         return replace(result, provenance=provenance)
 
     @staticmethod
-    def _blocked_error(candidate):
+    def _blocked_error(candidate, *, requires_trusted: bool = False):
         from pyxsd.pipeline.errors import Remediation
         from pyxsd.pipeline.routes import RoutePlanningError
 
@@ -438,21 +703,23 @@ class Pipeline:
             "route-blocked",
             f"route {candidate.id} is blocked: {detail}",
             remediation=Remediation(detail),
+            _requires_trusted=requires_trusted,
         )
 
-    def _rematerialize(self, candidate, document, context):
+    def _rematerialize(self, candidate, document, context, *, setup: _FormulaSetup | None = None):
         from pyxsd.pipeline.plans import ProcessingPlan, SinkNode, TransformNode
         from pyxsd.pipeline.providers import ProviderTransform
         from pyxsd.pipeline.routes import _prune
 
         base_plan = None
+        policy = None if setup is None else setup.policy
         if context.program is not None:
             program = context.program
             if program.profile is None and context.profile is not None:
                 program = replace(program, profile=context.profile)
-            base_plan = self._compile_program(program, document)
+            base_plan = self._compile_program(program, document, policy=policy)
         elif context.profile is not None:
-            base_plan = self._compile_profile(context.profile, document)
+            base_plan = self._compile_profile(context.profile, document, policy=policy)
         nodes = {}
         if base_plan is not None:
             nodes = {
@@ -463,13 +730,21 @@ class Pipeline:
         for gate_id in candidate.gates:
             nodes[gate_id] = candidate.plan.nodes[gate_id]
         collector: list[ProviderProbe] = []
+        prepared = iter(reversed(setup.steps)) if setup is not None else None
         node = candidate.plan.nodes[candidate.plan.terminal]
         while True:
             transform = cast(TransformNode, node)
             adapter = cast(ProviderTransform, transform.adapter)
             resources = adapter.resources
+            execution = replace(adapter.execution_context, collect_probe=collector.append)
+            snapshot = None
             stylesheet = adapter.record.settings.get("stylesheet")
-            if isinstance(stylesheet, str):
+            if prepared is not None:
+                step = next(prepared)
+                resources = step.resources
+                snapshot = step.snapshot
+                execution = replace(execution, transport=step.transport)
+            elif isinstance(stylesheet, str):
                 # Planning never fetches; a catalog stylesheet resource is
                 # resolved and verified only now, under the caller's policy.
                 from pyxsd.catalog.ids import CatalogRef
@@ -485,9 +760,8 @@ class Pipeline:
                 adapter.registry,
                 adapter.record,
                 resources=resources,
-                execution_context=replace(
-                    adapter.execution_context, collect_probe=collector.append
-                ),
+                execution_context=execution,
+                _snapshot=snapshot,
             )
             nodes[transform.id] = replace(transform, adapter=rebuilt)
             if transform.source == "input":
@@ -496,19 +770,21 @@ class Pipeline:
         plan = ProcessingPlan(_prune(nodes, candidate.plan.terminal), candidate.plan.terminal)
         return plan, collector
 
-    def _compile_profile(self, profile, document):
+    def _compile_profile(self, profile, document, *, policy: CatalogResourcePolicy | None = None):
         from pyxsd.pipeline.actions import ProfileCompiler
 
         return ProfileCompiler(
-            resource_policy=self._catalog_policy_required(), actions=self._actions_registry()
+            resource_policy=self._catalog_policy_required() if policy is None else policy,
+            actions=self._actions_registry(),
         ).compile(profile, document=document)
 
-    def _compile_program(self, program, document):
+    def _compile_program(self, program, document, *, policy: CatalogResourcePolicy | None = None):
         from pyxsd.pipeline.actions import AssociationPlanCompiler
 
         self._check_program_terminal(program, document)
         return AssociationPlanCompiler(
-            resource_policy=self._program_policy(program), actions=self._actions_registry()
+            resource_policy=self._program_policy(program) if policy is None else policy,
+            actions=self._actions_registry(),
         ).compile(program, document=document)
 
     def _check_program_terminal(self, program, document) -> None:

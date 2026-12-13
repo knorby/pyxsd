@@ -161,6 +161,10 @@ class RunProvenance:
     intermediate formats from source through target, and the provider probes
     observed while planning and executing. Observed provider versions are
     diagnostics only; they never enter a catalog lock.
+    Formula routes also record the formula and implementation IDs, the
+    concrete transform IDs, verified ``(name, resource ID, digest)`` entries,
+    the selected transport when there is a single representative mode,
+    and the transport of each step in chain order.
     """
 
     plan_identity: str
@@ -170,6 +174,12 @@ class RunProvenance:
     route_id: str | None = None
     intermediate_formats: tuple[FormatRef, ...] = ()
     provider_probes: tuple[_provider_base.ProviderProbe, ...] = ()
+    formula_id: str | None = None
+    implementation_id: str | None = None
+    transform_ids: tuple[str, ...] = ()
+    formula_resources: tuple[tuple[str, str, str], ...] = ()
+    transport: str | None = None
+    step_transports: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "plan_identity", _name(self.plan_identity, "plan_identity"))
@@ -180,6 +190,23 @@ class RunProvenance:
             object.__setattr__(self, "route_id", _name(self.route_id, "route_id"))
         object.__setattr__(self, "intermediate_formats", _formats(self.intermediate_formats))
         object.__setattr__(self, "provider_probes", _probes(self.provider_probes))
+        for name in ("formula_id", "implementation_id", "transport"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, _name(value, name))
+        object.__setattr__(self, "transform_ids", _strings(self.transform_ids, "transform_ids"))
+        object.__setattr__(
+            self, "step_transports", _strings(self.step_transports, "step_transports")
+        )
+        resources = []
+        for entry in _items(self.formula_resources, "formula_resources"):
+            parts = _strings(entry, "formula_resources entry")
+            if len(parts) != 3:
+                raise TypeError(
+                    "formula_resources must contain (name, resource ID, digest) entries"
+                )
+            resources.append(parts)
+        object.__setattr__(self, "formula_resources", tuple(resources))
 
 
 @dataclass(frozen=True, slots=True, init=False)

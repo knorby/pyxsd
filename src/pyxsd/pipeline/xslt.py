@@ -133,6 +133,10 @@ class XsltProvider:
             context.provider_id, True, frozenset({_CAPABILITY}), "pyxsd XSLT", None, {}, None
         )
 
+    def supports_transport(self, transport: str, policy: ResourcePolicy) -> bool:
+        """XSLT runs in-process with reads mediated by the supplied policy."""
+        return transport == "in-process"
+
     def transform(
         self,
         record: TransformRecord,

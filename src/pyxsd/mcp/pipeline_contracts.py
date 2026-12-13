@@ -18,6 +18,8 @@ __all__ = [
     "MAX_CANONICAL_ID_LENGTH",
     "MAX_OUTPUT_NAME_LENGTH",
     "FormatCatalogId",
+    "FormulaCatalogId",
+    "ImplementationCatalogId",
     "OutputName",
     "PipelineConfig",
     "PipelineOutputRef",
@@ -33,7 +35,7 @@ MAX_CANONICAL_ID_LENGTH = 256
 MAX_OUTPUT_NAME_LENGTH = 128
 
 _TOKEN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
-_ROUTE_ID_PATTERN = r"^route-[0-9a-f]{64}$"
+_ROUTE_ID_PATTERN = r"^(?:route-|formula-route-[0-9a-f]{16}-)[0-9a-f]{64}$"
 _DIGEST_PATTERN = r"^[0-9a-f]{64}$"
 _OUTPUT_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*$"
 _DOCUMENT_BASE_URI_MAX = 2048
@@ -59,11 +61,19 @@ ProfileCatalogId = Annotated[
     str,
     Field(pattern=_catalog_id_pattern("profile"), max_length=MAX_CANONICAL_ID_LENGTH),
 ]
+FormulaCatalogId = Annotated[
+    str,
+    Field(pattern=_catalog_id_pattern("formula"), max_length=MAX_CANONICAL_ID_LENGTH),
+]
+ImplementationCatalogId = Annotated[
+    str,
+    Field(pattern=_catalog_id_pattern("implementation"), max_length=MAX_CANONICAL_ID_LENGTH),
+]
 TransformCatalogId = Annotated[
     str,
     Field(pattern=_catalog_id_pattern("transform"), max_length=MAX_CANONICAL_ID_LENGTH),
 ]
-RouteId = Annotated[str, Field(pattern=_ROUTE_ID_PATTERN, max_length=70)]
+RouteId = Annotated[str, Field(pattern=_ROUTE_ID_PATTERN, max_length=95)]
 Digest = Annotated[str, Field(pattern=_DIGEST_PATTERN)]
 OutputName = Annotated[str, Field(pattern=_OUTPUT_NAME_PATTERN, max_length=MAX_OUTPUT_NAME_LENGTH)]
 
@@ -126,6 +136,8 @@ class PipelineConfig(WireModel):
     source_format: FormatCatalogId | None = None
     target_format: FormatCatalogId | None = None
     profile: ProfileCatalogId | None = None
+    formula: FormulaCatalogId | None = None
+    implementation: ImplementationCatalogId | None = None
     hints: Annotated[
         str | None,
         Field(pattern=r"^(off|inspect|additive|document)$"),
@@ -143,6 +155,8 @@ class PipelineConfig(WireModel):
         validate_document_path(self.document.path)
         for ref in self.catalog_manifests:
             validate_document_path(ref.path)
+        if self.implementation is not None and self.formula is None:
+            raise ValueError("implementation requires a formula selection")
         return self
 
 

@@ -34,6 +34,8 @@ from .output_store import OutputRef, OutputStore
 from .pagination import PageTokens
 from .pipeline_contracts import (
     FormatCatalogId,
+    FormulaCatalogId,
+    ImplementationCatalogId,
     OutputName,
     PipelineConfig,
     PipelineOutputRef,
@@ -82,20 +84,6 @@ ProviderCatalogId = Annotated[
 ]
 HintModeValue = Literal["off", "inspect", "additive", "document"]
 CatalogKindValue = Literal["resource", "schema", "format", "profile", "transform", "provider"]
-FormulaCatalogId = Annotated[
-    str,
-    Field(
-        pattern=rf"^catalog:{_TOKEN}/formula/{_TOKEN}@{_TOKEN}$",
-        max_length=256,
-    ),
-]
-ImplementationCatalogId = Annotated[
-    str,
-    Field(
-        pattern=rf"^catalog:{_TOKEN}/implementation/{_TOKEN}@{_TOKEN}$",
-        max_length=256,
-    ),
-]
 
 
 class _CatalogRequest(WireModel):
@@ -169,6 +157,8 @@ class PipelineRoutesRequest(_PipelineRequest):
 
     target_format: FormatCatalogId
     profile: ProfileCatalogId | None = None
+    formula: FormulaCatalogId | None = None
+    implementation: ImplementationCatalogId | None = None
 
 
 class PipelineCompileRequest(_PipelineRequest):
@@ -182,6 +172,8 @@ class PipelineRunRequest(_PipelineRequest):
 
     target_format: FormatCatalogId | None = None
     profile: ProfileCatalogId | None = None
+    formula: FormulaCatalogId | None = None
+    implementation: ImplementationCatalogId | None = None
     route_id: RouteId | None = None
     transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
     outputs: Annotated[tuple[OutputName, ...], Field(min_length=1, max_length=8)]
@@ -704,6 +696,8 @@ class PipelineService:
                 source_format=request.source_format,
                 target_format=getattr(request, "target_format", None),
                 profile=getattr(request, "profile", None),
+                formula=getattr(request, "formula", None),
+                implementation=getattr(request, "implementation", None),
                 hints=request.hints,
                 group=request.group,
                 allow_document_catalogs=request.allow_document_catalogs,
@@ -886,6 +880,8 @@ class PipelineService:
                     payloads = await anyio.to_thread.run_sync(self._read_outputs, root, refs)
                     return await self._run_envelope(result_data, refs, payloads, provenance)
             except ToolError as exc:
+                from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
+
                 # A route blocked only because it needs an external provider
                 # reruns through trusted-local execution; every other fault
                 # (and a disabled backend) keeps the clean worker's verdict,
@@ -894,6 +890,11 @@ class PipelineService:
                     exc.fault.code != "route-blocked"
                     or self.execution_backend != "trusted-local"
                     or self.trusted_execution is None
+                    or (
+                        request.route_id is not None
+                        and request.route_id.startswith(_FORMULA_ROUTE_PREFIX)
+                        and not (exc.fault.details or {}).get("requires_trusted")
+                    )
                 ):
                     raise
                 seconds = self.limits.transform_seconds

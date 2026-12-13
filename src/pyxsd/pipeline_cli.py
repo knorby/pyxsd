@@ -929,6 +929,11 @@ def _routes_human(payload: dict[str, Any]) -> None:
         for route in routes:
             steps = " -> ".join(step["transform_id"] for step in route["steps"])
             print(f"  {route['id']}: {steps}")
+            if route["formula_id"] is not None:
+                print(f"    formula: {route['formula_id']}")
+                print(f"    implementation: {route['implementation_id']}")
+                if route["transport"] is not None:
+                    print(f"    transport: {route['transport']}")
             for item in route["remediation"]:
                 print(f"    remediation: {item['summary']}")
 
@@ -946,6 +951,7 @@ def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
         source=source,
         profile=profile,
         association_settings=_settings(args, "off"),
+        **_formula_filters(ctx, args),
     )
     payload = asdict(present_routes(routes))
     if args.json:
@@ -953,6 +959,13 @@ def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
     else:
         _routes_human(payload)
     return 0
+
+
+def _formula_filters(ctx: _Context, args: argparse.Namespace) -> dict[str, CatalogRef | str | None]:
+    return {
+        key: None if text is None else _catalog_ref(text, ctx.catalog()) or text
+        for key, text in (("formula", args.formula), ("implementation", args.implementation))
+    }
 
 
 def _cmd_pipeline_compile(ctx: _Context, args: argparse.Namespace) -> int:
@@ -1112,6 +1125,10 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
         raise _UsageError(
             "--route and --transform are mutually exclusive execution choices; pass exactly one"
         )
+    if args.transform and (args.formula is not None or args.implementation is not None):
+        raise _UsageError(
+            "--formula and --implementation are route filters, not --transform options"
+        )
     destinations = _parse_destinations(args.output, bool(args.overwrite))
     pipeline = ctx.pipeline()
     declared = _format_from_text(ctx, args.format) if args.format is not None else None
@@ -1120,35 +1137,32 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
     target = _format_from_text(ctx, args.to)
     profile = _profile_ref(ctx, args.profile) if args.profile is not None else None
     settings = _settings(args, "off")
+    filters = _formula_filters(ctx, args)
     if args.route is None and not args.transform:
         routes = pipeline.routes(
-            document, target, source=source, profile=profile, association_settings=settings
+            document,
+            target,
+            source=source,
+            profile=profile,
+            association_settings=settings,
+            **filters,
         )
         raise _AmbiguousRoute(asdict(present_routes(routes)))
-    # Execution may store verified resources (for example a catalog
-    # stylesheet fetched during rematerialization); create cache
-    # directories only now that a transform is about to run.
-    ctx.ensure_cache_dirs()
     if args.route is not None:
-        routes = pipeline.routes(
-            document, target, source=source, profile=profile, association_settings=settings
+        candidate = pipeline._select_route(
+            args.route,
+            document,
+            target,
+            source=source,
+            profile=profile,
+            association_settings=settings,
+            **filters,
         )
-        candidate = next(
-            (item for item in (*routes.available, *routes.blocked) if item.id == args.route),
-            None,
-        )
-        if candidate is None:
-            raise RoutePlanningError(
-                "route-unknown",
-                f"route {args.route!r} is not among the routes reconstructed for this "
-                "document with the given format/profile/hint/group/base/catalog settings",
-                remediation=Remediation(
-                    "Run 'pipeline routes' with the same options and pass one of the "
-                    "returned route IDs with --route."
-                ),
-            )
+        if candidate.formula_id is None:
+            ctx.ensure_cache_dirs()
         result = pipeline.run_route(candidate, document)
     else:
+        ctx.ensure_cache_dirs()
         _precheck_chain_output(ctx, list(args.transform), target)
         result = pipeline.run_transforms(
             document,
@@ -1174,6 +1188,11 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
         print("validity: valid" if dto.validity == "valid" else f"validity: {dto.validity}")
         assert dto.provenance is not None
         print(f"route: {dto.provenance.route_id}")
+        if dto.provenance.formula_id is not None:
+            print(f"formula: {dto.provenance.formula_id}")
+            print(f"implementation: {dto.provenance.implementation_id}")
+            if dto.provenance.transport is not None:
+                print(f"transport: {dto.provenance.transport}")
         for output in outputs:
             print(f"{output['name']}: {output['path']} ({output['bytes']} bytes)")
     return 0
@@ -1376,6 +1395,11 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--to", required=True, metavar="FORMAT", help="Target format reference")
     run_parser.add_argument("--format", metavar="REF", help="Explicit source format reference")
     run_parser.add_argument("--profile", metavar="REF", help="Profile catalog reference")
+    for route_parser in (routes_parser, run_parser):
+        route_parser.add_argument("--formula", metavar="REF", help="Filter by formula reference")
+        route_parser.add_argument(
+            "--implementation", metavar="REF", help="Filter a formula by implementation reference"
+        )
     run_parser.add_argument(
         "--output",
         action="append",

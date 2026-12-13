@@ -825,10 +825,17 @@ class RouteDTO:
     fidelity_rank: int = 0
     loss: tuple[str, ...] = ()
     total_cost: int = 0
+    formula_id: str | None = None
+    implementation_id: str | None = None
+    transport: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("id", "status", "plan_identity", "plan_terminal"):
             object.__setattr__(self, name, _identity_text(getattr(self, name), name))
+        for name in ("formula_id", "implementation_id", "transport"):
+            object.__setattr__(
+                self, name, _identity_text(getattr(self, name), name, allow_none=True)
+            )
         object.__setattr__(self, "steps", _nested_tuple(self.steps, "steps", RouteStepDTO))
         object.__setattr__(self, "gates", _str_tuple(self.gates, "gates"))
         object.__setattr__(self, "probes", _nested_tuple(self.probes, "probes", ProviderProbeDTO))
@@ -1170,6 +1177,14 @@ class RunProvenanceDTO:
     route_id: str | None = None
     intermediate_formats: tuple[FormatDTO, ...] = ()
     provider_probes: tuple[ProviderProbeDTO, ...] = ()
+    formula_id: str | None = None
+    implementation_id: str | None = None
+    transform_ids: tuple[str, ...] = ()
+    formula_resources: tuple[tuple[str, str, str], ...] = ()
+    total_formula_resources: int = 0
+    formula_resources_truncated: bool = False
+    transport: str | None = None
+    step_transports: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -1195,10 +1210,28 @@ class RunProvenanceDTO:
             "provider_probes",
             _nested_tuple(self.provider_probes, "provider_probes", ProviderProbeDTO),
         )
+        for name in ("formula_id", "implementation_id", "transport"):
+            object.__setattr__(
+                self, name, _identity_text(getattr(self, name), name, allow_none=True)
+            )
+        object.__setattr__(self, "transform_ids", _str_tuple(self.transform_ids, "transform_ids"))
+        object.__setattr__(
+            self, "step_transports", _str_tuple(self.step_transports, "step_transports")
+        )
+        resources = []
+        for entry in self.formula_resources:
+            parts = _str_tuple(entry, "formula_resources entry")
+            if len(parts) != 3:
+                raise TypeError(
+                    "formula_resources must contain (name, resource ID, digest) entries"
+                )
+            resources.append(parts)
+        object.__setattr__(self, "formula_resources", tuple(resources))
         for name in (
             "total_resource_hashes",
             "total_adapter_ids",
             "total_diagnostics",
+            "total_formula_resources",
         ):
             object.__setattr__(self, name, _require_int(getattr(self, name), name))
         for name in (
@@ -1206,6 +1239,7 @@ class RunProvenanceDTO:
             "adapter_ids_truncated",
             "diagnostics_truncated",
             "diagnostic_text_truncated",
+            "formula_resources_truncated",
         ):
             object.__setattr__(self, name, _require_bool(getattr(self, name), name))
 
@@ -1858,6 +1892,9 @@ def _route_dto(route: RouteCandidate) -> RouteDTO:
         fidelity_rank=route.fidelity_rank,
         loss=tuple(route.loss),
         total_cost=route.total_cost,
+        formula_id=route.formula_id,
+        implementation_id=route.implementation_id,
+        transport=route.transport,
     )
 
 
@@ -2098,6 +2135,9 @@ def _output_dto(
 
 
 def _provenance_dto(provenance: RunProvenance, limits: SurfaceLimits) -> RunProvenanceDTO:
+    resources, total_resources, resources_truncated = _truncate(
+        provenance.formula_resources, limits.max_list_items
+    )
     hashes_inline, total_hashes, hashes_truncated_flag = _truncate(
         tuple(provenance.resource_hashes), limits.max_list_items
     )
@@ -2129,6 +2169,14 @@ def _provenance_dto(provenance: RunProvenance, limits: SurfaceLimits) -> RunProv
         route_id=provenance.route_id,
         intermediate_formats=tuple(_format_dto(item) for item in provenance.intermediate_formats),
         provider_probes=tuple(_probe_dto(item) for item in provenance.provider_probes),
+        formula_id=provenance.formula_id,
+        implementation_id=provenance.implementation_id,
+        transform_ids=provenance.transform_ids,
+        formula_resources=resources,
+        total_formula_resources=total_resources,
+        formula_resources_truncated=resources_truncated,
+        transport=provenance.transport,
+        step_transports=provenance.step_transports,
     )
 
 

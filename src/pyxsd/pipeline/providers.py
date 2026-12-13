@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.resources import ResourceBag
     from pyxsd.pipeline.values import FormatRef
-    from pyxsd.providers.base import ProviderProbe
+    from pyxsd.providers.base import ProviderContext, ProviderProbe
     from pyxsd.providers.registry import ProviderRegistry
     from pyxsd.resource_policy import ResourceData, ResourcePolicy, ResourcePurpose
 
@@ -48,7 +48,8 @@ class ProviderExecutionContext:
     can record an execution-time probe, including observed version diagnostics.
     ``stylesheet`` is an explicitly selected D5 candidate, and ``output_format``
     is the caller's resolved runtime target. Neither is inferred from paths or
-    from the provider's observed version.
+    from the provider's observed version. ``transport`` is set for a formula
+    step and is the mode the adapter must use for that invocation.
     """
 
     resource_policy: ResourcePolicy | None = None
@@ -61,6 +62,7 @@ class ProviderExecutionContext:
     collect_probe: Callable[[ProviderProbe], None] | None = None
     output_format: FormatRef | None = None
     stylesheet: StylesheetCandidate | None = None
+    transport: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
@@ -70,7 +72,17 @@ class ProviderExecutionContext:
 
 @runtime_checkable
 class ExecutableProviderAdapter(ProviderAdapter, Protocol):
-    """A probeable provider that constructs a typed transform adapter."""
+    """A probeable provider that constructs a typed transform adapter.
+
+    A provider can additionally implement
+    ``supports_transport(transport, policy) -> bool``. Return ``True`` only
+    when the mode is available and can enforce the supplied resource policy.
+    The check must not start a conversion. Without that method, the
+    adapter can run through D6 directly but has no eligible formula modes.
+    A formula invocation passes the selected
+    mode in :attr:`ProviderExecutionContext.transport`; an adapter must
+    honor it without falling back to another mode.
+    """
 
     def transform(
         self,
@@ -81,6 +93,16 @@ class ExecutableProviderAdapter(ProviderAdapter, Protocol):
     ) -> TransformAdapter:
         """Construct an adapter from authorized resources and explicit run configuration."""
         ...
+
+
+def _supports_transport(
+    adapter: ExecutableProviderAdapter, transport: str, policy: ResourcePolicy
+) -> bool:
+    supports = getattr(adapter, "supports_transport", None)
+    return callable(supports) and supports(transport, policy) is True
+
+
+_ProviderSnapshot = tuple["ProviderProbe", "ProviderContext", ExecutableProviderAdapter]
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +125,7 @@ class ProviderTransform:
     execution_context: ProviderExecutionContext = field(
         default_factory=ProviderExecutionContext, kw_only=True
     )
+    _snapshot: _ProviderSnapshot | None = field(default=None, kw_only=True, repr=False)
     config_digest: ClassVar[None] = None
 
     def __post_init__(self) -> None:
@@ -116,9 +139,12 @@ class ProviderTransform:
     def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
         """Recheck capability and derive a document using the selected provider."""
         capability = self.record.capability
-        probe, configuration, adapter = self.registry._execution_snapshot(
-            self.record.provider, capability
-        )
+        if self._snapshot is None:
+            probe, configuration, adapter = self.registry._execution_snapshot(
+                self.record.provider, capability
+            )
+        else:
+            probe, configuration, adapter = self._snapshot
         if adapter is None:
             remediation = probe.remediation
             if remediation is None:

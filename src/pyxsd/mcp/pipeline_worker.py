@@ -193,6 +193,7 @@ def _to_fault(error: BaseException, limits: Limits) -> ToolError:
             _bounded_message(str(error) or "resource not found", limits),
             details={"code": "not_found"},
         )
+    from pyxsd.pipeline.routes import RoutePlanningError
     from pyxsd.resource_policy import ResourcePolicyError
 
     if isinstance(error, ResourcePolicyError):
@@ -204,7 +205,10 @@ def _to_fault(error: BaseException, limits: Limits) -> ToolError:
     payload = _error_payload(error, limits)
     code = str(payload.get("code") or "operational-error")
     message = str(payload.get("message") or code)
-    return ToolError(code, _bounded_message(message, limits), details={"error": payload})
+    details: dict[str, JsonValue] = {"error": payload}
+    if isinstance(error, RoutePlanningError) and error._requires_trusted:
+        details["requires_trusted"] = True
+    return ToolError(code, _bounded_message(message, limits), details=details)
 
 
 def _format_ref(catalog: Catalog, value: str | CatalogRef) -> FormatRef:
@@ -266,6 +270,7 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.settings import FetchMode
     from pyxsd.catalog.sources import ManifestOffer
+    from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
     from pyxsd.pipeline.facade import Pipeline
     from pyxsd.pipeline.xslt import XsltProvider
     from pyxsd.providers.registry import ProviderRegistry
@@ -322,10 +327,22 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
         catalog, policy, store=store, fetch_mode=FetchMode.OFFLINE
     )
     registry = ProviderRegistry(catalog=catalog, entry_points=None if trusted else lambda: [])
+    formula_route = config.formula is not None or (
+        operation.route_id is not None and operation.route_id.startswith(_FORMULA_ROUTE_PREFIX)
+    )
     for record in catalog.records.values():
-        if isinstance(record, ProviderRecord) and "transform.xslt" in record.capabilities:
+        if (
+            isinstance(record, ProviderRecord)
+            and "transform.xslt" in record.capabilities
+            and (not formula_route or record.entry_point == "pyxsd.pipeline.xslt:XsltProvider")
+        ):
             registry.register(record, XsltProvider)
-    pipeline = Pipeline(catalog=catalog, providers=registry, resource_policy=catalog_policy)
+    pipeline = Pipeline(
+        catalog=catalog,
+        providers=registry,
+        resource_policy=catalog_policy,
+        _trusted_formula_probes=trusted,
+    )
     document = _load_document(policy, config, catalog)
     return _Scene(
         operation=operation,
@@ -604,7 +621,6 @@ def _precheck_chain_output(scene: _Scene, operation: PipelineOperation) -> None:
 
 
 def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
-    from pyxsd.pipeline.errors import Remediation
     from pyxsd.pipeline.presentation import present_result
     from pyxsd.pipeline.routes import RoutePlanningError
 
@@ -617,35 +633,22 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
         if operation.route_id is not None:
             assert config.target_format is not None
             target = _format_ref(scene.catalog, config.target_format)
-            routes = scene.pipeline.routes(
+            candidate = scene.pipeline._select_route(
+                operation.route_id,
                 scene.document,
                 target,
                 source=source,
                 profile=profile,
                 association_settings=settings,
+                formula=config.formula,
+                implementation=config.implementation,
             )
-            candidate = next(
-                (
-                    item
-                    for item in (*routes.available, *routes.blocked)
-                    if item.id == operation.route_id
-                ),
-                None,
-            )
-            if candidate is None:
-                raise RoutePlanningError(
-                    "route-unknown",
-                    f"route {operation.route_id!r} is not among the routes "
-                    "reconstructed for this document with the given "
-                    "format/profile/hint/group/base/catalog settings",
-                    remediation=Remediation(
-                        "Run pipeline routes with the same source format, "
-                        "target, profile, hint/group/base/catalog settings "
-                        "and pass one of the returned route IDs."
-                    ),
-                )
             result = scene.pipeline.run_route(candidate, scene.document)
         else:
+            if config.formula is not None:
+                raise RoutePlanningError(
+                    "formula-selection-invalid", "formula filters require a route ID"
+                )
             _precheck_chain_output(scene, operation)
             result = scene.pipeline.run_transforms(
                 scene.document,
@@ -741,6 +744,8 @@ def execute_pipeline(
                 source=_select_source(scene),
                 profile=_profile_arg(config),
                 association_settings=_settings(config, "off"),
+                formula=config.formula,
+                implementation=config.implementation,
             )
             return {
                 "action": "routes",

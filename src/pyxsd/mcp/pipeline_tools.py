@@ -171,6 +171,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             catalog_manifests: tuple[FileRef, ...] = (),
             source_format: FormatCatalogId | None = None,
             profile: ProfileCatalogId | None = None,
+            formula: FormulaCatalogId | None = None,
+            implementation: ImplementationCatalogId | None = None,
             hints: HintModeValue | None = None,
             group: Annotated[
                 str | None,
@@ -187,6 +189,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             Read-only: no transform executes and no document output is
             written. Disabled and fragment-only stylesheet candidates stay
             visible as blocked routes with their remediation.
+            Use formula to list authored implementations, and implementation
+            with formula to narrow the listing to one authored chain.
             """
 
             async def operation() -> ToolEnvelope:
@@ -199,6 +203,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         source_format=source_format,
                         target_format=target_format,
                         profile=profile,
+                        formula=formula,
+                        implementation=implementation,
                         hints=hints,
                         group=group,
                         allow_document_catalogs=allow_document_catalogs,
@@ -387,6 +393,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             source_format: FormatCatalogId | None = None,
             target_format: FormatCatalogId | None = None,
             profile: ProfileCatalogId | None = None,
+            formula: FormulaCatalogId | None = None,
+            implementation: ImplementationCatalogId | None = None,
             route_id: RouteId | None = None,
             transform_ids: Annotated[
                 tuple[TransformCatalogId, ...],
@@ -409,6 +417,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
 
             Pass exactly one of route_id (from pyxsd_pipeline_routes under
             identical settings) or a nonempty ordered transform_ids chain.
+            Formula and implementation can constrain a route ID lookup;
+            they need not be repeated when a formula route ID is supplied.
             Built-in chains execute in the clean worker. Routes needing
             external providers run only through trusted-local execution:
             with that backend disabled they stay blocked with the same
@@ -428,6 +438,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         profile=profile,
                         route_id=route_id,
                         transform_ids=transform_ids,
+                        formula=formula,
+                        implementation=implementation,
                         outputs=outputs,
                         hints=hints,
                         group=group,
