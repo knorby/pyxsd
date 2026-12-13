@@ -79,9 +79,8 @@ class ExecutableProviderAdapter(ProviderAdapter, Protocol):
     when the mode is available and can enforce the supplied resource policy.
     The check must not start a conversion. Without that method, the
     adapter can run through D6 directly but has no eligible formula modes.
-    A formula invocation passes the selected
-    mode in :attr:`ProviderExecutionContext.transport`; an adapter must
-    honor it without falling back to another mode.
+    A formula invocation passes the selected mode in ``context.transport``.
+    The adapter must honor it without falling back to another mode.
     """
 
     def transform(
