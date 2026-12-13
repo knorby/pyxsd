@@ -1,0 +1,31 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[providers.xslt]
+revision = "1"
+kind = "python"
+distribution = "pyxsd"
+entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+capabilities = ["transform.xslt"]
+
+[providers.xhtml-resources]
+revision = "1"
+kind = "python"
+distribution = "pyxsd-catalog"
+entry_point = "pyxsd_catalog.adapters.xhtml:provider"
+capabilities = ["compose.xhtml.resources"]
+
+[providers.weasyprint]
+revision = "1"
+kind = "python"
+distribution = "pyxsd-catalog"
+entry_point = "pyxsd_catalog.adapters.weasyprint:provider"
+capabilities = ["render.xhtml.pdf"]
+
+[providers.xrechnung-reportlab]
+revision = "1"
+kind = "python"
+distribution = "pyxsd-catalog"
+entry_point = "pyxsd_catalog.adapters.xrechnung_reportlab:provider"
+capabilities = ["render.xrechnung.pdf"]

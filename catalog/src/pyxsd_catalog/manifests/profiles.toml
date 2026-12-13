@@ -1,0 +1,16 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[profiles.xrechnung-invoice]
+revision = "1"
+description = "Validate an XRechnung UBL invoice and bind its typed model."
+source_format = "format/ubl-invoice@1"
+actions = [
+  { id = "ubl-xsd", kind = "validate", schema = "schema/ubl-invoice-2.3@1" },
+  { id = "en16931", kind = "validate", schema = "schema/en16931-ubl-1.3.16@1" },
+  { id = "xrechnung-rules", kind = "validate", schema = "schema/xrechnung-ubl-3.0.2@1" },
+  { id = "ubl", kind = "bind", from = "ubl-xsd", name = "ubl" },
+  { id = "invoice-valid", kind = "gate", require = ["ubl-xsd", "en16931", "xrechnung-rules"] },
+]
+bindings = ["ubl"]

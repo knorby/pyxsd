@@ -1,0 +1,34 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[transforms.xrechnung-reportlab-pdf]
+revision = "1"
+input = "format/ubl-invoice@1"
+output = "format/pdf@1"
+provider = "provider/xrechnung-reportlab@1"
+capability = "render.xrechnung.pdf"
+required_bindings = ["ubl"]
+
+[transforms.ubl-invoice-xhtml]
+revision = "1"
+input = "format/ubl-invoice@1"
+output = "format/xhtml@1"
+provider = "provider/xslt@1"
+capability = "transform.xslt"
+settings = { stylesheet = "resource/ubl-invoice-xhtml-xsl@1" }
+
+[transforms.xhtml-resources]
+revision = "1"
+input = "format/xhtml@1"
+output = "format/xhtml-package@1"
+provider = "provider/xhtml-resources@1"
+capability = "compose.xhtml.resources"
+settings = { stylesheet = "resource/xrechnung-invoice-css@1" }
+
+[transforms.xhtml-pdf]
+revision = "1"
+input = "format/xhtml-package@1"
+output = "format/pdf@1"
+provider = "provider/weasyprint@1"
+capability = "render.xhtml.pdf"

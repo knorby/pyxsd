@@ -166,7 +166,7 @@ def test_shipped_core_manifest_rejects_unknown_keys_and_other_versions():
     assert str(caught.value).endswith("at /catalog_version")
 
 
-def test_source_tree_discovery_reads_the_core_manifest(monkeypatch):
+def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
     require_catalog_project()
     point = entry_point("official", "pyxsd_catalog.manifests", dist=("pyxsd-catalog", "0.1.0"))
     monkeypatch.syspath_prepend(str(PROJECT / "src"))
@@ -177,8 +177,22 @@ def test_source_tree_discovery_reads_the_core_manifest(monkeypatch):
     finally:
         sys.modules.pop("pyxsd_catalog.manifests", None)
         sys.modules.pop("pyxsd_catalog", None)
-    assert catalog.sources == (SOURCE_ID,)
-    assert catalog.records == {}
+    manifest_names = (
+        "core.toml",
+        "formats.toml",
+        "formulas.toml",
+        "profiles.toml",
+        "providers.toml",
+        "transforms.toml",
+        "ubl.toml",
+        "xrechnung.toml",
+    )
+    assert catalog.sources == tuple(
+        f"installed:pyxsd-catalog:official:{name}" for name in manifest_names
+    )
+    assert "catalog:pyxsd.official/formula/xrechnung-invoice-pdf@1" in {
+        str(record_id) for record_id in catalog.records
+    }
     assert catalog.aliases == {}
     assert [name for name in added if name.startswith("pyxsd.providers")] == []
 
@@ -237,6 +251,16 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "pyxsd_catalog/__init__.py",
             "pyxsd_catalog/manifests/__init__.py",
             "pyxsd_catalog/manifests/core.toml",
+            "pyxsd_catalog/manifests/formats.toml",
+            "pyxsd_catalog/manifests/formulas.toml",
+            "pyxsd_catalog/manifests/profiles.toml",
+            "pyxsd_catalog/manifests/providers.toml",
+            "pyxsd_catalog/manifests/transforms.toml",
+            "pyxsd_catalog/manifests/ubl.toml",
+            "pyxsd_catalog/manifests/xrechnung.toml",
+            "pyxsd_catalog/manifests/resources/ubl/catalog.xml",
+            "pyxsd_catalog/manifests/resources/xrechnung/invoice-xhtml.xsl",
+            "pyxsd_catalog/manifests/resources/xrechnung/invoice.css",
             f"{info}/entry_points.txt",
             f"{info}/METADATA",
             f"{info}/WHEEL",
@@ -244,6 +268,12 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         ):
             assert member in names
         assert wheel.read("pyxsd_catalog/manifests/core.toml") == CORE.read_bytes()
+        assert (
+            wheel.read("pyxsd_catalog/manifests/resources/xrechnung/invoice.css")
+            == (
+                PROJECT / "src/pyxsd_catalog/manifests/resources/xrechnung/invoice.css"
+            ).read_bytes()
+        )
         assert wheel.read(f"{info}/licenses/LICENSE") == (PROJECT / "LICENSE").read_bytes()
         entry_points = configparser.ConfigParser()
         entry_points.read_string(wheel.read(f"{info}/entry_points.txt").decode("utf-8"))
@@ -268,6 +298,16 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "src/pyxsd_catalog/__init__.py",
             "src/pyxsd_catalog/manifests/__init__.py",
             "src/pyxsd_catalog/manifests/core.toml",
+            "src/pyxsd_catalog/manifests/formats.toml",
+            "src/pyxsd_catalog/manifests/formulas.toml",
+            "src/pyxsd_catalog/manifests/profiles.toml",
+            "src/pyxsd_catalog/manifests/providers.toml",
+            "src/pyxsd_catalog/manifests/transforms.toml",
+            "src/pyxsd_catalog/manifests/ubl.toml",
+            "src/pyxsd_catalog/manifests/xrechnung.toml",
+            "src/pyxsd_catalog/manifests/resources/ubl/catalog.xml",
+            "src/pyxsd_catalog/manifests/resources/xrechnung/invoice-xhtml.xsl",
+            "src/pyxsd_catalog/manifests/resources/xrechnung/invoice.css",
         ):
             assert f"{root}/{member}" in names
         manifest = archive.extractfile(f"{root}/src/pyxsd_catalog/manifests/core.toml")
