@@ -313,7 +313,11 @@ class Pipeline:
         from pyxsd.catalog.errors import CatalogError
         from pyxsd.catalog.formulas import _target, resolve_formula
         from pyxsd.catalog.records import FormatRecord, ImplementationRecord
-        from pyxsd.pipeline._formula_setup import _expand_formula, _formula_route_key
+        from pyxsd.pipeline._formula_setup import (
+            _expand_formula,
+            _formula_route_key,
+            _offline_policy,
+        )
         from pyxsd.pipeline.errors import Remediation
         from pyxsd.pipeline.routes import (
             RoutePlanningError,
@@ -374,11 +378,7 @@ class Pipeline:
                 "formula-selection-invalid",
                 f"{record.id} does not connect the selected source and target formats",
             )
-        base_profile = self._resolve_profile(resolved.profile if profile is None else profile)
-        program = self._association_program(document, base_profile, settings, association_program)
-        effective = (
-            program.profile if program is not None and program.profile is not None else base_profile
-        )
+        offline = _offline_policy(planner.resource_policy)
         candidates = []
         contexts = {}
         for item in resolved.implementations:
@@ -395,6 +395,17 @@ class Pipeline:
                         "Increase max_expansions or shorten the implementation."
                     ),
                 )
+            base_profile = self._resolve_profile(
+                chain.input_profile(catalog) if profile is None else profile
+            )
+            program = self._association_program(
+                document, base_profile, settings, association_program, policy=offline
+            )
+            effective = (
+                program.profile
+                if program is not None and program.profile is not None
+                else base_profile
+            )
             draft = planner._formula_candidate(
                 document, target_format, source_format, effective, program, chain, prefs
             )
@@ -597,7 +608,7 @@ class Pipeline:
         return execute_plan(plan, document, resource_policy=self._policy, destinations=destinations)
 
     def _execute_candidate(self, candidate, document, *, destinations, context):
-        from pyxsd.pipeline.errors import DestinationError, PipelineExecutionError, Remediation
+        from pyxsd.pipeline.errors import PipelineExecutionError, Remediation
         from pyxsd.pipeline.executor import _Run, execute_plan
         from pyxsd.pipeline.routes import RoutePlanningError
 
@@ -654,8 +665,6 @@ class Pipeline:
                 result = execute_plan(
                     plan, document, resource_policy=setup.policy, destinations=destinations
                 )
-            except DestinationError:
-                raise
             except PipelineExecutionError as error:
                 error.partial_result = self._route_result(
                     error.partial_result, candidate, collector, setup
@@ -901,7 +910,13 @@ class Pipeline:
         self._formats = FormatRegistry(records)
         return self._formats
 
-    def _association_compiler(self):
+    def _association_compiler(self, policy: CatalogResourcePolicy | None = None):
+        if policy is not None:
+            from pyxsd.associations.compiler import AssociationCompiler
+
+            return AssociationCompiler(
+                catalog=self._require_catalog(), verified_store=policy.store, resource_policy=policy
+            )
         if self._association_compiler_cache is not None:
             return self._association_compiler_cache
         from pyxsd.associations.compiler import AssociationCompiler
@@ -914,7 +929,7 @@ class Pipeline:
         )
         return self._association_compiler_cache
 
-    def _association_program(self, document, profile, settings, supplied):
+    def _association_program(self, document, profile, settings, supplied, *, policy=None):
         from pyxsd.associations.model import HintMode
 
         if supplied is not None:
@@ -925,7 +940,9 @@ class Pipeline:
             return supplied
         if settings.hints is HintMode.OFF:
             return None
-        return self._association_compiler().compile(document, profile=profile, settings=settings)
+        return self._association_compiler(policy).compile(
+            document, profile=profile, settings=settings
+        )
 
     def _resolve_profile(self, value):
         if value is None:

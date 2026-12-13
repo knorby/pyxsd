@@ -26,6 +26,7 @@ from pyxsd.catalog.preflight import FormulaPreflight, _Outcome
 from pyxsd.catalog.records import (
     CatalogRecord,
     ImplementationRecord,
+    ProfileRecord,
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
@@ -71,6 +72,15 @@ class _FormulaChain:
     def selection(self) -> tuple[str, str]:
         return str(self.resolved.formula.id), str(self.root.id)
 
+    def input_profile(self, catalog: Catalog) -> ProfileRecord | None:
+        """Use the first declared profile that applies to the original input."""
+        for identity in self.owners:
+            if identity not in self.after_input:
+                profile = _profile(catalog, self.resolved._nodes[identity].formula)
+                if profile is not None:
+                    return profile
+        return None
+
     def identity(self) -> tuple:
         """Bind the declared owners and resolved resource pins, not probe state."""
         return (
@@ -111,6 +121,11 @@ def _step_resources(
         target = _target(catalog, ref)
         if not isinstance(target, ResourceRecord):
             raise CatalogDefinitionError(f"{record.id} setting {name!r} must name a resource")
+        if name in named and named[name].id != target.id:
+            raise CatalogDefinitionError(
+                f"{record.id} setting {target.id} conflicts with formula input "
+                f"{name!r} pinned to {named[name].id}"
+            )
         resources[name] = target
     return resources
 
@@ -162,16 +177,20 @@ class _FormulaSetup:
     requires_trusted: bool = False
 
 
+def _offline_policy(policy: CatalogResourcePolicy) -> CatalogResourcePolicy:
+    if policy.fetch_mode is FetchMode.OFFLINE:
+        return policy
+    # Keep application overrides such as file URI handling.
+    offline = copy(policy)
+    object.__setattr__(offline, "fetch_mode", FetchMode.OFFLINE)
+    return offline
+
+
 class _RoutePreflight(FormulaPreflight):
     """Reuse requirement checks with authorized, offline resource reads."""
 
     def __init__(self, policy: CatalogResourcePolicy) -> None:
-        offline = policy
-        if policy.fetch_mode is not FetchMode.OFFLINE:
-            # Keep application policy overrides (for example file URI handling)
-            # while preventing preflight from fetching uncached catalog bytes.
-            offline = copy(policy)
-            object.__setattr__(offline, "fetch_mode", FetchMode.OFFLINE)
+        offline = _offline_policy(policy)
         super().__init__(policy.catalog, policy.store, policy=offline)
         self.policy = offline
         self.views: dict[CatalogId, ResolvedResource] = {}
@@ -243,6 +262,7 @@ def _mode(
     node: _Node,
     snapshots: list[_ProviderSnapshot],
     *,
+    has_steps: bool,
     trusted: bool,
 ) -> tuple[str | None, list[Remediation], bool]:
     failures: list[Remediation] = []
@@ -252,7 +272,7 @@ def _mode(
     choices: list[tuple[str, tuple[RequirementRecord, ...]]] = [
         (mode.transport, requirements) for mode, requirements in modes
     ]
-    if not choices and snapshots:
+    if not choices and has_steps:
         return (
             None,
             [
@@ -264,9 +284,11 @@ def _mode(
             False,
         )
     for transport, requirements in choices:
-        if not trusted and transport != "in-process":
-            failures.append(Remediation(f"{transport} requires trusted-local execution."))
-            needs_trusted = True
+        blocked, requirements_need_trusted = check.requirements(
+            requirements, node.formula.id, trusted=trusted
+        )
+        failures.extend(blocked)
+        if blocked and not requirements_need_trusted:
             continue
         unsupported = []
         for probe, _, adapter in snapshots:
@@ -288,13 +310,13 @@ def _mode(
                 )
             )
             continue
-        blocked, requirements_need_trusted = check.requirements(
-            requirements, node.formula.id, trusted=trusted
-        )
-        if not blocked:
+        if not trusted and transport != "in-process":
+            failures.append(Remediation(f"{transport} requires trusted-local execution."))
+            needs_trusted = True
+        elif requirements_need_trusted:
+            needs_trusted = True
+        else:
             return transport, [], False
-        needs_trusted |= requirements_need_trusted
-        failures.extend(blocked)
     return None, failures, needs_trusted
 
 
@@ -344,13 +366,12 @@ def _prepare_formula(
         named.update((name, record.id) for name, record in step.resources.items())
     # A denied or corrupt input also blocks a trusted executor. Return it
     # without requesting another process or running an adapter probe.
-    if remediate:
-        return _FormulaSetup((), (), tuple(dict.fromkeys(remediate)), requires_trusted=only_trusted)
+    if remediate and not only_trusted:
+        return _FormulaSetup((), (), tuple(dict.fromkeys(remediate)))
 
     probes: dict[CatalogId, ProviderProbe] = {}
     snapshots: list[_ProviderSnapshot] = []
     grouped: dict[CatalogId, list[_ProviderSnapshot]] = {identity: [] for identity in chain.owners}
-    requires_trusted = False
     for step in chain.steps:
         record = step.record
         provider = cast(ProviderRecord, _target(catalog, record.provider))
@@ -360,11 +381,13 @@ def _prepare_formula(
             )
         except CatalogError as error:
             remediate.append(Remediation(f"{provider.id}: {error}"))
+            only_trusted = False
             continue
         probes[provider.id] = probe
         if adapter is None:
-            if not trusted and probe.details.get("reason") == "entry-point-not-installed":
-                requires_trusted = True
+            only_trusted &= (
+                not trusted and probe.details.get("reason") == "entry-point-not-installed"
+            )
             remediate.append(
                 probe.remediation
                 or Remediation(f"Provider {provider.id} does not provide {record.capability!r}.")
@@ -375,20 +398,21 @@ def _prepare_formula(
         grouped[step.owner].append(snapshot)
 
     modes: dict[CatalogId, str | None] = {}
-    if len(snapshots) == len(chain.steps):
-        for identity, group in grouped.items():
-            mode, failures, mode_needs_trusted = _mode(
-                check, nodes[identity], group, trusted=trusted
-            )
-            modes[identity] = mode
+    owners_with_steps = {step.owner for step in chain.steps}
+    for identity, group in grouped.items():
+        mode, failures, mode_needs_trusted = _mode(
+            check, nodes[identity], group, has_steps=identity in owners_with_steps, trusted=trusted
+        )
+        modes[identity] = mode
+        if failures:
             remediate.extend(failures)
-            requires_trusted |= mode_needs_trusted
+            only_trusted &= mode_needs_trusted
     if remediate:
         return _FormulaSetup(
             (),
             tuple(probes.values()),
             tuple(dict.fromkeys(remediate)),
-            requires_trusted=requires_trusted,
+            requires_trusted=only_trusted,
         )
     steps: list[_PreparedStep] = []
     for step, snapshot in zip(chain.steps, snapshots, strict=True):

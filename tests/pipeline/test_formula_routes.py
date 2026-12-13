@@ -6,12 +6,14 @@ import json
 from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from tests.catalog.test_formula_records import BASE, DIRECT, FIXTURES, FORMULA, ref
 
 from pyxsd import pipeline_cli
-from pyxsd.catalog import Catalog, CatalogResourcePolicy, FileCatalogSource
+from pyxsd.associations import AssociationSettings, HintMode
+from pyxsd.catalog import Catalog, CatalogDefinitionError, CatalogResourcePolicy, FileCatalogSource
 from pyxsd.pipeline import (
     DocumentProvenance,
     FileDestination,
@@ -21,12 +23,14 @@ from pyxsd.pipeline import (
     PipelineExecutionError,
     Remediation,
     RoutePreferences,
+    RunProvenance,
     SourceRef,
 )
+from pyxsd.pipeline.presentation import RunProvenanceDTO
 from pyxsd.pipeline.routes import RoutePlanningError
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy
-from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.xdm.nodes import XdmDocument
 
 BAR = ref("format", "bar-xml")
@@ -182,6 +186,322 @@ def scene(tmp_path, monkeypatch):
 
 def routes(scene, **kwargs):
     return scene.pipeline.routes(scene.document, scene.target, source=scene.source, **kwargs)
+
+
+def load_manifest(scene, tmp_path, text):
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(text, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    scene.pipeline = Pipeline(catalog=catalog, providers=registry(catalog, scene.converter))
+    return catalog
+
+
+@pytest.mark.parametrize("reconstruct", [False, True])
+def test_cli_formula_association_hints_never_fetch(tmp_path, monkeypatch, capsys, reconstruct):
+    for name, text in formula_files().items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    calls: Calls = []
+    monkeypatch.setattr(
+        pipeline_cli,
+        "_make_provider_registry",
+        lambda catalog, _: registry(catalog, Converter(calls)),
+    )
+    fetched = []
+
+    def reject_fetch(self, source, **kwargs):
+        fetched.append(source)
+        raise ResourcePolicyError("fixture transport was reached")
+
+    monkeypatch.setattr(RemoteResourcePolicy, "_fetch", reject_fetch)
+    document = tmp_path / "input.xml"
+    common = [
+        str(document),
+        "--catalog",
+        str(tmp_path / "catalog.toml"),
+        "--format",
+        BAR,
+        "--to",
+        FOO,
+        "--base-uri",
+        "https://example.invalid/input.xml",
+        "--allow-network",
+        "--json",
+    ]
+    filtered = ["pipeline", "routes", *common, "--formula", FORMULA, "--implementation", DIRECT]
+    command = filtered
+    if reconstruct:
+        assert pipeline_cli.main(filtered) == 0
+        (candidate,) = json.loads(capsys.readouterr().out)["available"]
+        command = [
+            "pipeline",
+            "run",
+            *common,
+            "--route",
+            candidate["id"],
+            "--output",
+            f"out={tmp_path / 'foo.xml'}",
+        ]
+    document.write_text(
+        '<?xml-model href="https://example.invalid/bar.xsd" '
+        'schematypens="http://www.w3.org/2001/XMLSchema"?>' + XML,
+        encoding="utf-8",
+    )
+    assert pipeline_cli.main([*command, "--hints", "additive"]) == 3
+    assert fetched == [] and calls == []
+    assert "not a catalog resource" in json.loads(capsys.readouterr().err)["error"]["message"]
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_formula_named_resource_cannot_be_rebound_by_transform(scene, tmp_path, conflict):
+    settings = 'settings = { require_valid = true, fidelity = "lossless", stylesheet = '
+    target = "bar-xsd" if conflict else "stylesheet"
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            settings + f'"resource/{target}@1" }}',
+        ),
+    )
+    if conflict:
+        with pytest.raises(
+            CatalogDefinitionError, match="conflicts with formula input 'stylesheet'"
+        ):
+            routes(scene, formula=FORMULA, implementation=DIRECT)
+        assert not scene.calls
+    else:
+        (selected,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+        result = scene.pipeline.run_route(selected, scene.document)
+        assert scene.calls[0][2]["stylesheet"] == (FIXTURES / "bar-to-foo.xsl").read_bytes()
+        evidence = [item for item in result.provenance.formula_resources if item[0] == "stylesheet"]
+        assert len(evidence) == 1 and evidence[0][1] == STYLE
+
+
+LEADING_PROFILE = (
+    CATALOG.replace('profile = "profile/bar-profile@1"\n', "").replace(
+        'steps = ["transform/alternate@1"]',
+        'steps = ["implementation/prepare@1", "transform/alternate@1"]',
+    )
+    + """
+[transforms.prepare]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = { require_valid = false }
+
+[formulas.prepare]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+profile = "profile/bar-profile@1"
+
+[implementations.prepare]
+revision = "1"
+formula = "formula/prepare@1"
+steps = ["transform/prepare@1"]
+modes = [{transport = "cli"}]
+"""
+)
+
+
+@pytest.mark.parametrize("with_profile", [False, True])
+def test_leading_nested_profile_gates_the_first_transform(
+    scene, tmp_path, monkeypatch, with_profile
+):
+    catalog = load_manifest(scene, tmp_path, LEADING_PROFILE)
+    monkeypatch.setenv(ENABLE_ALT, "yes")
+    scene.document = PipelineDocument(
+        (XdmDocument.parse(XML.replace(">2<", ">invalid<").encode()),),
+        SOURCE,
+        provenance=scene.document.provenance,
+    )
+    profile = catalog.get(ref("profile", "bar-profile")) if with_profile else None
+    (selected,) = routes(
+        scene, formula=FORMULA, implementation=ALTERNATE, profile=profile
+    ).available
+    assert scene.pipeline.run_route(selected, scene.document).validity.value == "invalid"
+    assert not scene.calls
+
+
+def test_intermediate_profile_cannot_validate_the_original_document(scene, tmp_path):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        LEADING_PROFILE.replace(
+            'steps = ["implementation/prepare@1", "transform/alternate@1"]',
+            'steps = ["transform/prepare@1", "implementation/prepare@1", "transform/alternate@1"]',
+        ),
+    )
+    (blocked,) = routes(
+        scene,
+        formula=FORMULA,
+        implementation=ALTERNATE,
+        profile=catalog.get(ref("profile", "bar-profile")),
+    ).blocked
+    assert any("run the nested formula separately" in item.summary for item in blocked.remediation)
+    with pytest.raises(RoutePlanningError, match="requires profile"):
+        scene.pipeline.run_route(blocked, scene.document)
+    assert not scene.calls
+
+
+def test_named_validation_already_selected_by_input_gates_runs_once(scene, tmp_path):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "check-bar" }',
+        ),
+    )
+    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+    assert len(candidate.gates) == 1
+    assert scene.pipeline.run_route(candidate, scene.document).validity.value == "valid"
+    assert len(scene.calls) == 1
+
+
+def test_formula_route_accepts_an_inspection_program_with_the_input_profile(scene):
+    (selected,) = routes(
+        scene,
+        formula=FORMULA,
+        implementation=DIRECT,
+        association_settings=AssociationSettings(hints=HintMode.INSPECT),
+    ).available
+    assert scene.pipeline.run_route(selected, scene.document).validity.value == "valid"
+    assert len(scene.calls) == 1
+
+
+def test_stylesheet_setting_must_resolve_to_a_resource(scene, tmp_path):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "format/foo@1" }',
+        ),
+    )
+    with pytest.raises(CatalogDefinitionError, match="setting 'stylesheet' must name a resource"):
+        routes(scene, formula=FORMULA, implementation=DIRECT)
+    assert not scene.calls
+
+
+def test_formula_listing_refuses_incompatible_ports(scene):
+    with pytest.raises(RoutePlanningError, match="does not connect the selected source and target"):
+        scene.pipeline.routes(scene.document, SOURCE, source=SOURCE, formula=FORMULA)
+
+
+def test_formula_rejects_policy_for_another_catalog(scene, tmp_path):
+    other = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
+    store = scene.pipeline._catalog_policy().store
+    scene.pipeline = Pipeline(
+        catalog=scene.catalog,
+        providers=scene.providers,
+        resource_policy=CatalogResourcePolicy(other, RemoteResourcePolicy(), store=store),
+    )
+    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
+    assert "belonging to the selected catalog" in blocked.remediation[0].summary
+    assert not scene.calls
+
+
+def test_formula_rejects_policy_bytes_that_disagree_with_pin(scene):
+    class DifferentCatalogBytes(CatalogResourcePolicy):
+        def read(self, source, *, base, purpose):
+            if source == ref("resource", "asset"):
+                return ResourceData(source, b"replacement bytes")
+            return super().read(source, base=base, purpose=purpose)
+
+    store = scene.pipeline._catalog_policy().store
+    scene.pipeline = Pipeline(
+        catalog=scene.catalog,
+        providers=scene.providers,
+        resource_policy=DifferentCatalogBytes(scene.catalog, RemoteResourcePolicy(), store=store),
+    )
+    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
+    assert "policy bytes differ from the verified resource" in blocked.remediation[0].summary
+    assert not scene.calls
+
+
+def test_formula_checks_profile_schema_without_a_shared_requirement(scene, tmp_path):
+    load_manifest(scene, tmp_path, CATALOG.replace('requirements = ["requirement/bar-data@1"]', ""))
+    (tmp_path / "bar.xsd").unlink()
+    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
+    assert ref("resource", "bar-xsd") in blocked.remediation[0].summary
+    assert not scene.calls
+
+
+@pytest.mark.parametrize("method", ["probe", "supports_transport"])
+def test_formula_surfaces_provider_probe_errors_as_blocked(scene, monkeypatch, method):
+    def fail(*args):
+        raise ValueError("broken fixture probe")
+
+    monkeypatch.setattr(scene.converter, method, fail)
+    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
+    assert any("broken fixture probe" in item.summary for item in blocked.remediation)
+    assert not scene.calls
+
+
+@pytest.mark.parametrize("name", ["bin/demo-direct", "demo-direct"])
+def test_clean_formula_never_probes_declared_executables(scene, tmp_path, name):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace('executable = "demo-direct"', f'executable = "{name}"').replace(
+            'requirements = ["requirement/bar-data@1"]',
+            'requirements = ["requirement/bar-data@1", "requirement/direct-cli@1"]',
+        ),
+    )
+    scene.pipeline = Pipeline(
+        catalog=catalog, providers=registry(catalog, scene.converter), _trusted_formula_probes=False
+    )
+    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
+    reason = "not a path" if "/" in name else "requires trusted-local execution"
+    assert any(reason in item.summary for item in blocked.remediation)
+    assert not scene.calls
+
+
+def test_clean_formula_reports_an_external_mode_that_can_be_checked_after_handoff(
+    scene, monkeypatch
+):
+    scene.pipeline = Pipeline(
+        catalog=scene.catalog, providers=scene.providers, _trusted_formula_probes=False
+    )
+    scene.converter.in_process = False
+    monkeypatch.setenv(ENABLE_CLI, "yes")
+    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
+    with pytest.raises(RoutePlanningError, match="cli requires trusted-local") as error:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert error.value._requires_trusted
+    assert not scene.calls
+
+
+def test_clean_formula_defers_a_trusted_requirement_on_an_in_process_mode(scene, tmp_path):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            '{ transport = "in-process", requirements = [] }',
+            '{ transport = "in-process", requirements = ["requirement/direct-cli@1"] }',
+        ),
+    )
+    scene.pipeline = Pipeline(
+        catalog=catalog, providers=registry(catalog, scene.converter), _trusted_formula_probes=False
+    )
+    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
+    with pytest.raises(
+        RoutePlanningError, match=r"requirement/direct-cli@1.*requires trusted-local"
+    ) as error:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert error.value._requires_trusted
+    assert not scene.calls
+
+
+def test_formula_result_boundaries_refuse_resource_entries_without_a_digest():
+    evidence = cast(Any, (("asset", ref("resource", "asset")),))
+    with pytest.raises(TypeError, match="resource ID, digest"):
+        RunProvenance("plan", (), (), (), formula_resources=evidence)
+    with pytest.raises(TypeError, match="resource ID, digest"):
+        RunProvenanceDTO("plan", formula_resources=evidence)
 
 
 def test_two_formula_implementations_are_explicit_choices(scene, monkeypatch):
@@ -368,6 +688,11 @@ def test_cli_formula_id_reconstructs_without_repeating_filters(tmp_path, monkeyp
     provenance = json.loads(capsys.readouterr().out)["result"]["provenance"]
     assert provenance["transform_ids"] == [DIRECT_STEP]
     assert output.is_file()
+    bad_key = "formula-route-" + "0" * 16 + "-" + candidate["id"].rsplit("-", 1)[-1]
+    assert pipeline_cli.main([*run, "--overwrite", "--route", bad_key]) == 3
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == "route-unknown"
+    assert pipeline_cli.main([*run, "--overwrite", "--to", BAR]) == 3
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == "route-unknown"
     assert (
         pipeline_cli.main(
             [*run, "--overwrite", "--formula", FORMULA, "--implementation", ALTERNATE]
@@ -379,6 +704,110 @@ def test_cli_formula_id_reconstructs_without_repeating_filters(tmp_path, monkeyp
     assert pipeline_cli.main([*run, "--overwrite"]) == 3
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "route-unknown"
     assert len(calls) == 1
+
+
+DELEGATED = (
+    CATALOG.replace(
+        'formula = "formula/bar-to-foo@1"\nsteps = ["transform/alternate@1"]',
+        'formula = "formula/bar-to-foo@1"\nsteps = ["implementation/finish@1"]',
+    ).replace(
+        'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
+        "",
+    )
+    + """
+[formulas.finish]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+
+[implementations.finish]
+revision = "1"
+formula = "formula/finish@1"
+steps = ["transform/alternate@1"]
+modes = [{transport = "cli"}]
+"""
+)
+
+
+MIXED = LEADING_PROFILE.replace(
+    'steps = ["implementation/prepare@1", "transform/alternate@1"]',
+    'steps = ["implementation/prepare@1", "implementation/finish@1"]',
+).replace(
+    'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
+    "",
+) + DELEGATED[DELEGATED.index("[formulas.finish]") :].replace(
+    'modes = [{transport = "cli"}]', 'modes = [{transport = "in-process"}]'
+)
+
+
+@pytest.mark.parametrize(
+    ("manifest", "expected_transport", "expected_steps"),
+    [
+        (CATALOG, "in-process", [(ALT_STEP, "in-process")]),
+        (DELEGATED, "cli", [(ALT_STEP, "cli")]),
+        (MIXED, None, [(ref("transform", "prepare"), "cli"), (ALT_STEP, "in-process")]),
+    ],
+    ids=["alternate", "delegated", "mixed"],
+)
+def test_cli_selects_alternate_and_reports_actual_transport(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    manifest,
+    expected_transport,
+    expected_steps,
+):
+    monkeypatch.setenv(ENABLE_ALT, "yes")
+    files = formula_files()
+    files["catalog.toml"] = manifest
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    calls: Calls = []
+    monkeypatch.setattr(
+        pipeline_cli,
+        "_make_provider_registry",
+        lambda catalog, _: registry(catalog, Converter(calls)),
+    )
+    common = [
+        str(tmp_path / "input.xml"),
+        "--catalog",
+        str(tmp_path / "catalog.toml"),
+        "--format",
+        BAR,
+        "--to",
+        FOO,
+    ]
+    selection = ["--formula", FORMULA, "--implementation", ALTERNATE]
+    status = pipeline_cli.main(["pipeline", "routes", *common, *selection])
+    assert status == 0
+    listing = capsys.readouterr().out
+    route_id = next(
+        line.strip().split(":", 1)[0]
+        for line in listing.splitlines()
+        if line.lstrip().startswith("formula-route-")
+    )
+    assert f"implementation: {ALTERNATE}" in listing
+    output = ["--output", f"out={tmp_path / 'foo.xml'}"]
+    assert (
+        pipeline_cli.main(
+            ["pipeline", "run", *common, *selection, "--transform", ALT_STEP, *output]
+        )
+        == 2
+    )
+    assert "route filters" in capsys.readouterr().err
+    assert (
+        pipeline_cli.main(["pipeline", "run", *common, *selection, "--route", route_id, *output])
+        == 0
+    )
+    result = capsys.readouterr().out
+    assert f"implementation: {ALTERNATE}" in result
+    for text in (listing, result):
+        if expected_transport is None:
+            assert "transport:" not in text
+        else:
+            assert f"transport: {expected_transport}" in text
+    assert [call[:2] for call in calls] == expected_steps
+    assert (tmp_path / "foo.xml").is_file()
 
 
 def test_nested_formula_uses_the_authored_chain_and_each_steps_transport(

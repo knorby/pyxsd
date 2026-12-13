@@ -15,6 +15,7 @@ from tests.mcp.test_pipeline_tools import call, upload_files
 from tests.mcp.test_pipeline_worker import direct, make_config, make_operation, make_scene
 from tests.mcp.test_server import connected, create_workspace, structured
 from tests.pipeline.test_formula_routes import (
+    ALT_STEP,
     ALTERNATE,
     BAR,
     DIRECT,
@@ -22,6 +23,7 @@ from tests.pipeline.test_formula_routes import (
     ENABLE_CLI,
     FOO,
     FORMULA,
+    LEADING_PROFILE,
     Calls,
     Converter,
     formula_files,
@@ -140,7 +142,11 @@ def test_formula_route_artifact_through_trusted_worker(tmp_path, monkeypatch):
             trusted = _InProcessTrusted(services.pipeline.limits)
             services.pipeline.trusted_execution = trusted
             workspace = await create_workspace(client)
-            await upload_files(client, workspace, formula_files())
+            files = formula_files()
+            files["catalog.toml"] = files["catalog.toml"].replace(
+                ', requirements = ["requirement/alternate-enabled@1"]', ""
+            )
+            await upload_files(client, workspace, files)
             common = {
                 "workspace_id": workspace,
                 "document": {"path": "input.xml"},
@@ -178,14 +184,137 @@ def test_formula_route_artifact_through_trusted_worker(tmp_path, monkeypatch):
             assert provenance["transport"] == "in-process"
             assert calls[0][2]["asset"] == b"formula asset"
 
+            alternate_id = by_implementation[ALTERNATE]["id"]
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                {**run, "route_id": alternate_id, "formula": FORMULA, "implementation": ALTERNATE},
+            )
+            assert not result.is_error, payload
+            assert payload["data"]["result"]["provenance"]["transform_ids"] == [ALT_STEP]
+            assert calls[-1][0] == ALT_STEP
+
             converter.fail = True
             before = await services.outputs.list()
             result, payload = await call(client, "pyxsd_pipeline_run", run)
             assert result.is_error
             assert "conversion failed" in payload["data"]["fault"]["message"]
-            assert [call[1] for call in calls] == ["in-process", "in-process"]
-            assert len(trusted.calls) == 2
+            assert [call[1] for call in calls] == ["in-process"] * 3
+            assert len(trusted.calls) == 3
             assert await services.outputs.list() == before
+
+    anyio.run(scenario)
+
+
+def test_known_mode_resource_block_prevents_trusted_handoff(tmp_path):
+    files = formula_files()
+    files["catalog.toml"] = (
+        LEADING_PROFILE.replace(
+            'modes = [{transport = "cli"}]',
+            'modes = [{transport = "cli", requirements = ["requirement/missing-file@1"]}]',
+        )
+        .replace(
+            ', requirements = ["requirement/alternate-enabled@1"]',
+            "",
+        )
+        .replace(
+            '[transforms.alternate]\nrevision = "1"\ninput = "format/bar-xml@1"\n'
+            'output = "format/foo@1"\nprovider = "provider/demo@1"\ncapability = "convert"',
+            '[transforms.alternate]\nrevision = "1"\ninput = "format/bar-xml@1"\n'
+            'output = "format/foo@1"\nprovider = "provider/builtin@1"\ncapability = "transform.xslt"',
+        )
+        + """
+[providers.builtin]
+revision = "1"
+kind = "python"
+distribution = "pyxsd"
+entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+capabilities = ["transform.xslt"]
+
+[resources.missing]
+revision = "1"
+path = "missing.txt"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+media_type = "text/plain"
+
+[requirements.missing-file]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = {resource = "resource/missing@1"}
+setup = {summary = "Supply the missing mode input."}
+"""
+    )
+    # Supply the input profile explicitly to isolate the handoff condition.
+    profile = "catalog:demo/profile/bar-profile@1"
+
+    async def scenario():
+        async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
+            trusted = _InProcessTrusted(services.pipeline.limits)
+            services.pipeline.trusted_execution = trusted
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, files)
+            common = {
+                "workspace_id": workspace,
+                "document": {"path": "input.xml"},
+                "catalog_manifests": [{"path": "catalog.toml"}],
+                "source_format": BAR,
+                "target_format": FOO,
+                "profile": profile,
+            }
+            _, listed = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                {**common, "formula": FORMULA, "implementation": ALTERNATE},
+            )
+            (candidate,) = listed["data"]["routes"]["blocked"]
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                {**common, "route_id": candidate["id"], "outputs": ["foo.xml"]},
+            )
+            assert result.is_error
+            assert not trusted.calls
+            assert "Supply the missing mode input." in payload["data"]["fault"]["message"]
+
+    anyio.run(scenario)
+
+
+def test_mcp_rejects_formula_filters_without_a_formula_route(tmp_path):
+    async def scenario():
+        async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
+            trusted = _InProcessTrusted(services.pipeline.limits)
+            services.pipeline.trusted_execution = trusted
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, formula_files())
+            common = {
+                "workspace_id": workspace,
+                "document": {"path": "input.xml"},
+                "catalog_manifests": [{"path": "catalog.toml"}],
+                "source_format": BAR,
+                "target_format": FOO,
+            }
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                {**common, "implementation": DIRECT},
+            )
+            assert result.is_error
+            assert payload["data"]["fault"]["code"] == "invalid_argument"
+            assert "implementation requires a formula" in payload["data"]["fault"]["message"]
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                {
+                    **common,
+                    "formula": FORMULA,
+                    "transform_ids": [DIRECT_STEP],
+                    "outputs": ["foo.xml"],
+                },
+            )
+            assert result.is_error
+            assert payload["data"]["fault"]["code"] == "formula-selection-invalid"
+            assert not trusted.calls
 
     anyio.run(scenario)
 

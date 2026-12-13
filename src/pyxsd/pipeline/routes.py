@@ -1054,7 +1054,9 @@ class RoutePlanner:
                 context,
                 invalid_code,
                 formula_input=(
-                    index == 0 and formula is not None and formula.resolved.profile is not None
+                    index == 0
+                    and formula is not None
+                    and formula.input_profile(self.catalog) is not None
                 ),
             )
             gate_nodes.extend(gates)
