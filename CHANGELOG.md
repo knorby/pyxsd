@@ -13,6 +13,18 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Added
 
+- [Typed processing routes and providers](https://pyxsd.knorby.com/pipelines.html):
+  inspect a source without executing it, select its format explicitly,
+  enumerate ranked available and blocked routes to a typed target, and run
+  one selected route or an exact ordered transform chain — through Python,
+  the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
+  identities and remediation. Built-in XSLT routes and the optional
+  WeasyPrint XHTML-to-PDF provider (`render.html.pdf`, through a policy
+  URL fetcher) ship as provider capabilities; external providers run in
+  MCP only under trusted-local execution. Fidelity outranks directness, a
+  generic target never runs without an explicit choice, association
+  programs compose with profiles under digest-checked re-reads, and locks
+  stay resource-only.
 - [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and

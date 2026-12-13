@@ -165,11 +165,28 @@ distribution version is informational provenance and never makes a lock stale
 by itself.
 
 The lock stores no provider release pin; observed provider versions are
-diagnostics and are never inputs to a lock. `CatalogLock.verify` checks the
+diagnostics and are never inputs to a lock. A lock is resource-only: it pins
+manifest identities and digests, resolved record and resource identities,
+and resource content digests, plus alias and overlay identity — nothing
+else. It never contains a provider release, an executable path, or
+environment data, so changing an installed provider version never makes a
+lock stale by itself. `CatalogLock.verify` checks the
 normative manifest, alias, record, overlay, and resource identity and stops at
 the first mismatch. `CatalogLock.resolve` never falls back to a new alias or
 manifest after a mismatch. `CatalogLock.update` is a separate deliberate
 operation with before and after provenance.
+
+The CLI forms of these operations are:
+
+```sh
+pyxsd catalog list --catalog catalog.toml --kind format
+pyxsd catalog show catalog:example/format/invoice@1 --catalog catalog.toml
+pyxsd catalog fetch catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog verify catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock create example.lock catalog:example/format/invoice@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock update example.lock catalog:example/format/invoice@1 --catalog catalog.toml --cache-root .cache
+```
 
 A digest proves integrity, not publisher trust: it identifies the bytes the
 catalog expects, and the caller remains responsible for deciding whether that
