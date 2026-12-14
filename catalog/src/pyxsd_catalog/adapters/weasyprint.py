@@ -51,6 +51,7 @@ from pyxsd.providers.local import (
 from pyxsd.resource_policy import ResourcePolicyError, policy_compilation
 from pyxsd.resource_refs import MEMORY_SOURCE, classify_resource
 from pyxsd.xslt.serialization.serializer import Serializer
+from pyxsd_catalog.adapters import _cli as _cli_transport
 from pyxsd_catalog.runners._protocol import (
     MAX_REPLY_BYTES,
     ProtocolError,
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PolicyUrlFetcher",
+    "WeasyPrintCliTransform",
     "WeasyPrintProvider",
     "WeasyPrintRunnerTransform",
     "WeasyPrintTransform",
@@ -646,6 +648,66 @@ class WeasyPrintRunnerTransform:
         )
 
 
+@dataclass(frozen=True, kw_only=True, slots=True)
+class WeasyPrintCliTransform:
+    """Derive a binary PDF by running the confined WeasyPrint CLI once.
+
+    ``cli`` is the resolved executable the workspace wrapper execs.
+    ``profile_file`` is the operator-supplied confinement profile, when
+    configured; otherwise the platform default profile is built for the
+    staged workspace. ``path_env`` is the configured ``PATH`` used to
+    locate ``bwrap`` on linux. ``denied_roots`` names absolute roots the
+    profile must deny reads from (used to prove denied asset reads).
+    """
+
+    cli: str
+    profile_file: str | None
+    path_env: str | None
+    budgets: Mapping[str, object] = field(default_factory=dict)
+    denied_roots: tuple[str, ...] = ()
+    output_format: FormatRef = _PDF_FORMAT
+    adapter_id: ClassVar[str] = _ADAPTER_ID
+    config_digest: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
+        object.__setattr__(self, "denied_roots", tuple(self.denied_roots))
+
+    def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
+        """Stage the package and run the confined CLI once; no fallback occurs."""
+        from pyxsd.xdm import as_xdm
+        from pyxsd.xslt.serialization.parameters import SerializationParameters
+
+        document = input.document
+        _xhtml_root(document, self.adapter_id)
+        budgets: dict[str, object] = {**self.budgets, **context.budgets}
+        parameters = SerializationParameters(
+            method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
+        )
+        try:
+            xhtml = Serializer.encode(Serializer.serialize(document.xdm, parameters), parameters)
+        except Exception as exc:
+            raise AdapterExecutionError(
+                f"WeasyPrint CLI could not serialize the XHTML document: {exc}",
+                adapter_id=self.adapter_id,
+                reason="conversion",
+            ) from exc
+        _check_budget(budgets, "max_input_bytes", len(xhtml))  # type: ignore[arg-type]
+        resources = document.resources.resources if document.resources is not None else ()
+        pdf = _cli_transport.run_cli_conversion(
+            cli=self.cli,
+            profile_file=self.profile_file,
+            denied_roots=self.denied_roots,
+            path_env=self.path_env,
+            xhtml=xhtml,
+            resources=resources,
+            budgets=budgets,
+        )
+        return document.replace_xdm(
+            as_xdm(pdf), action_id=context.action_id, format=self.output_format
+        )
+
+
 class WeasyPrintProvider:
     """Probe an installed WeasyPrint and prepare a policy-mediated PDF transform.
 
@@ -653,6 +715,9 @@ class WeasyPrintProvider:
     tree, the package resource bag, and the package base URI all come from
     the input document through the execution context.
     """
+
+    def __init__(self) -> None:
+        self._cli_probe_cache: dict[tuple[str, str | None, str, str | None], bool] = {}
 
     def probe(self, context: ProviderContext) -> ProviderProbe:
         """Report rendering capability and optional distribution diagnostics."""
@@ -687,13 +752,14 @@ class WeasyPrintProvider:
     def supports_transport(
         self, transport: str, policy: ResourcePolicy | None = None, context: object = None
     ) -> bool:
-        """Report in-process and prepared-runner availability without converting.
+        """Report in-process, runner, and CLI availability without converting.
 
         ``context`` (a provider or execution context, when supplied)
-        carries the configured prepared interpreter; without one the
-        runner transport is unavailable rather than guessing the parent
-        interpreter. The CLI transport has no confinement profile in
-        this slice and is unavailable.
+        carries the configured prepared interpreter and CLI/profile
+        paths; without one the runner and CLI transports are unavailable
+        rather than guessing the parent interpreter or PATH. The CLI
+        check may run a bounded confined ``--version`` probe (cached per
+        adapter instance); it never starts a conversion.
         """
         if transport == "in-process":
             try:
@@ -703,7 +769,30 @@ class WeasyPrintProvider:
         if transport == "runner":
             python = _runner_python(context)
             return python is not None and _probe_runner(python)
+        if transport == "cli":
+            return self._supports_cli(context)
         return False
+
+    def _supports_cli(self, context: object) -> bool:
+        """Report confined CLI availability from *context* configuration."""
+        paths, environment = _context_tables(context)
+        cli = _cli_transport.resolve_cli(paths, environment)
+        if cli is None:
+            return False
+        path_env = _cli_transport.environment_path(environment)
+        try:
+            profile_file = _cli_transport.resolve_profile_file(paths, environment)
+            _cli_transport.check_confinement(profile_file, path_env)
+            if profile_file is not None:
+                _cli_transport.check_supplied_profile(profile_file)
+        except CapabilityUnavailable:
+            return False
+        key = (cli, profile_file, _cli_transport.platform_name(), path_env)
+        if key in self._cli_probe_cache:
+            return self._cli_probe_cache[key]
+        result = _cli_transport.probe_cli(cli=cli, profile_file=profile_file, path_env=path_env)
+        self._cli_probe_cache[key] = result
+        return result
 
     def transform(
         self,
@@ -742,6 +831,37 @@ class WeasyPrintProvider:
                 )
             return WeasyPrintRunnerTransform(
                 python=python, budgets=context.budgets, output_format=target
+            )
+        if context.transport == "cli":
+            target = context.output_format or _PDF_FORMAT
+            if target.media_type != "application/pdf" or target.representation != "binary":
+                raise AdapterExecutionError(
+                    "WeasyPrint requires a binary PDF output format",
+                    adapter_id=_ADAPTER_ID,
+                    reason="shape",
+                )
+            paths, environment = _context_tables(context)
+            cli = _cli_transport.resolve_cli(paths, environment)
+            if cli is None:
+                remediation = _cli_transport.cli_remediation()
+                raise CapabilityUnavailable(
+                    "capability-unavailable",
+                    remediation.summary,
+                    adapter_id=str(record.provider),
+                    capabilities=(_CAPABILITY,),
+                    remediation=remediation,
+                )
+            profile_file = _cli_transport.resolve_profile_file(paths, environment)
+            path_env = _cli_transport.environment_path(environment)
+            _cli_transport.check_confinement(profile_file, path_env)
+            if profile_file is not None:
+                _cli_transport.check_supplied_profile(profile_file)
+            return WeasyPrintCliTransform(
+                cli=cli,
+                profile_file=profile_file,
+                path_env=path_env,
+                budgets=context.budgets,
+                output_format=target,
             )
         if context.transport is not None and context.transport != "in-process":
             remediation = _remediation()

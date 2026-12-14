@@ -18,6 +18,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+import pyxsd_catalog.adapters._cli as cli_adapter
 import pyxsd_catalog.adapters.weasyprint as weasy_adapter
 import pyxsd_catalog.adapters.xrechnung_reportlab as reportlab_adapter
 
@@ -57,6 +59,14 @@ from pyxsd.pipeline import (
 )
 from pyxsd.pipeline.providers import ProviderExecutionContext, _supports_transport
 from pyxsd.providers.base import ProviderContext
+from pyxsd.providers.local import (
+    LocalProcessError,
+    ProcessCancelledError,
+    ProcessLimitError,
+    ProcessResult,
+    ProcessSpawnError,
+    ProcessTimeoutError,
+)
 from pyxsd.validation import ValidationReport as DocumentReport
 from pyxsd.xdm.nodes import XdmDocument
 
@@ -1700,3 +1710,1056 @@ def test_real_weasyprint_prepared_runner_route(catalog, assets, runner_python, m
     # prepared runner step.
     assert result.provenance.step_transports == ("in-process", "in-process", "runner")
     assert result.provenance.implementation_id == CHAINED_IMPLEMENTATION
+
+
+# ---------------------------------------------------------------------------
+# 7. Raw CLI transport: resolution, profiles, staging, errors (fake run_local)
+# ---------------------------------------------------------------------------
+
+FAKE_CLI_PDF = b"%PDF-1.7 fake cli"
+INSIDE_CSS = b"@page { size: 10cm 10cm; margin: 0; } body { color: #111111; }"
+
+
+def _write_executable(path: Path, *, executable: bool = True) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755 if executable else 0o644)
+    return path
+
+
+def _record_cli_run(calls, *, returncode=0, stderr=b"", output=FAKE_CLI_PDF, error=None):
+    """A fake ``run_local`` recording each confined invocation it receives."""
+
+    def fake(spec, *, input, limits):
+        workspace = spec.workspace
+        if spec.input_mode == "file":
+            # Emulate run_local's own file staging so staged paths are visible.
+            (workspace / spec.input_name).write_bytes(input)
+        files = {}
+        modes = {}
+        for path in sorted(workspace.rglob("*")):
+            if path.is_file():
+                relative = str(path.relative_to(workspace))
+                files[relative] = path.read_bytes()
+                modes[relative] = stat.S_IMODE(path.stat().st_mode)
+        calls.append(
+            {
+                "spec": spec,
+                "input": input,
+                "limits": limits,
+                "files": files,
+                "modes": modes,
+            }
+        )
+        if error is not None:
+            raise error
+        if "--version" in spec.argv:
+            return ProcessResult(returncode, b"WeasyPrint version 0-fake\n", stderr)
+        if output is not None:
+            Path(spec.argv[-1]).write_bytes(output)
+        return ProcessResult(returncode, b"", stderr)
+
+    return fake
+
+
+def _install_fake_cli(monkeypatch, tmp_path, **fake_kwargs):
+    calls: list = []
+    monkeypatch.setattr(cli_adapter, "run_local", _record_cli_run(calls, **fake_kwargs))
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: "/usr/bin/sandbox-exec")
+    cli = _write_executable(tmp_path / "tools" / "weasyprint")
+    return calls, cli
+
+
+def _cli_provider_transform(
+    cli, *, profile_file=None, budgets=None, extra_paths=None, environment=None
+):
+    paths = {"weasyprint-cli": str(cli)}
+    if profile_file is not None:
+        paths["weasyprint-sandbox-profile"] = str(profile_file)
+    if extra_paths:
+        paths.update(extra_paths)
+    context = ProviderExecutionContext(
+        transport="cli",
+        paths=paths,
+        environment=environment if environment is not None else {},
+        budgets=budgets or {},
+    )
+    return weasy_adapter.WeasyPrintProvider().transform(
+        provider_stub(WEASY_PROVIDER_ID), resources={}, context=context
+    )
+
+
+def _direct_cli_transform(cli, *, denied_roots=(), budgets=None, profile_file=None, path_env=None):
+    return weasy_adapter.WeasyPrintCliTransform(
+        cli=str(cli),
+        profile_file=str(profile_file) if profile_file is not None else None,
+        path_env=path_env,
+        denied_roots=denied_roots,
+        budgets=budgets or {},
+    )
+
+
+def _package_document_with_css(css: bytes):
+    source = SourceRef("invoice", PACKAGE_BASE_URI)
+    bag = ResourceBag(
+        (
+            PipelineResource.from_bytes(
+                "invoice.xhtml", XHTML_BYTES, media_type="application/xhtml+xml", origin=source
+            ),
+            PipelineResource.from_bytes(
+                "styles/invoice.css", css, media_type="text/css", origin=source
+            ),
+        )
+    )
+    return PipelineDocument(
+        (XdmDocument.parse(XHTML_BYTES),),
+        FormatRef(
+            "application/vnd.pyxsd.xhtml-package",
+            catalog_id=f"{NS}/format/xhtml-package@1",
+            representation="resource-package",
+        ),
+        provenance=DocumentProvenance(source),
+        resources=bag,
+    )
+
+
+def _bare_package_document(xhtml: bytes):
+    return PipelineDocument(
+        (XdmDocument.parse(xhtml),),
+        FormatRef(
+            "application/vnd.pyxsd.xhtml-package",
+            catalog_id=f"{NS}/format/xhtml-package@1",
+            representation="resource-package",
+        ),
+        provenance=DocumentProvenance(SourceRef("invoice", PACKAGE_BASE_URI)),
+    )
+
+
+def test_cli_resolution_paths_beat_environment_and_path(tmp_path):
+    configured = _write_executable(tmp_path / "configured" / "weasyprint")
+    via_env = _write_executable(tmp_path / "env" / "weasyprint")
+    on_path = _write_executable(tmp_path / "path" / "weasyprint")
+    assert cli_adapter.resolve_cli(
+        {"weasyprint-cli": str(configured)},
+        {"PYXSD_WEASYPRINT_CLI": str(via_env), "PATH": str(on_path.parent)},
+    ) == str(configured)
+
+
+def test_cli_resolution_environment_beats_path(tmp_path):
+    via_env = _write_executable(tmp_path / "env" / "weasyprint")
+    on_path = _write_executable(tmp_path / "path" / "weasyprint")
+    assert cli_adapter.resolve_cli(
+        {}, {"PYXSD_WEASYPRINT_CLI": str(via_env), "PATH": str(on_path.parent)}
+    ) == str(via_env)
+
+
+def test_cli_resolution_path_search(tmp_path):
+    on_path = _write_executable(tmp_path / "path" / "weasyprint")
+    assert cli_adapter.resolve_cli({}, {"PATH": str(on_path.parent)}) == str(on_path)
+
+
+def test_cli_resolution_configured_invalid_blocks_fallback(tmp_path):
+    via_env = _write_executable(tmp_path / "env" / "weasyprint")
+    assert (
+        cli_adapter.resolve_cli(
+            {"weasyprint-cli": "relative/weasyprint"},
+            {"PYXSD_WEASYPRINT_CLI": str(via_env)},
+        )
+        is None
+    )
+
+
+def test_cli_resolution_non_executable_and_missing(tmp_path):
+    plain = _write_executable(tmp_path / "plain" / "weasyprint", executable=False)
+    assert cli_adapter.resolve_cli({"weasyprint-cli": str(plain)}, {}) is None
+    assert cli_adapter.resolve_cli({"weasyprint-cli": str(tmp_path / "missing")}, {}) is None
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    assert cli_adapter.resolve_cli({}, {"PATH": str(empty_bin)}) is None
+    assert cli_adapter.resolve_cli({}, {"PATH": ""}) is None
+
+
+def test_cli_resolution_non_string_values(tmp_path):
+    assert cli_adapter.resolve_cli({"weasyprint-cli": 7}, {}) is None  # type: ignore[arg-type]
+    assert cli_adapter.resolve_cli({}, {"PYXSD_WEASYPRINT_CLI": 7}) is None  # type: ignore[arg-type]
+    assert cli_adapter.resolve_cli({}, {"PATH": 7}) is None  # type: ignore[arg-type]
+
+
+def test_cli_resolution_never_uses_parent_path(tmp_path, monkeypatch):
+    on_path = _write_executable(tmp_path / "path" / "weasyprint")
+    monkeypatch.setenv("PATH", str(on_path.parent))
+    assert cli_adapter.resolve_cli({}, {}) is None
+
+
+def test_profile_file_resolution_and_missing(tmp_path):
+    configured = tmp_path / "configured.sb"
+    configured.write_text("(version 1)\n", encoding="utf-8")
+    via_env = tmp_path / "env.sb"
+    via_env.write_text("(version 1)\n", encoding="utf-8")
+    assert cli_adapter.resolve_profile_file(
+        {"weasyprint-sandbox-profile": str(configured)},
+        {"PYXSD_WEASYPRINT_SANDBOX_PROFILE": str(via_env)},
+    ) == str(configured)
+    assert cli_adapter.resolve_profile_file(
+        {}, {"PYXSD_WEASYPRINT_SANDBOX_PROFILE": str(via_env)}
+    ) == str(via_env)
+    assert cli_adapter.resolve_profile_file({}, {}) is None
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.resolve_profile_file(
+            {"weasyprint-sandbox-profile": str(tmp_path / "missing.sb")}, {}
+        )
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.resolve_profile_file({"weasyprint-sandbox-profile": 7}, {})  # type: ignore[arg-type]
+
+
+def test_sandbox_exec_probe_variants(tmp_path, monkeypatch):
+    executable = _write_executable(tmp_path / "sandbox-exec")
+    monkeypatch.setattr(cli_adapter, "_SANDBOX_EXEC_PATH", str(executable))
+    assert cli_adapter._sandbox_exec() == str(executable)
+    executable.chmod(0o644)
+    assert cli_adapter._sandbox_exec() is None
+    monkeypatch.setattr(cli_adapter, "_SANDBOX_EXEC_PATH", str(tmp_path / "missing"))
+    assert cli_adapter._sandbox_exec() is None
+
+
+def test_check_confinement_darwin(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: "/usr/bin/sandbox-exec")
+    assert cli_adapter.check_confinement(None, None) == ("sandbox-exec", "/usr/bin/sandbox-exec")
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: None)
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_confinement(None, None)
+
+
+def test_check_confinement_linux(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "linux")
+    bwrap = _write_executable(tmp_path / "bin" / "bwrap")
+    assert cli_adapter.check_confinement(None, str(bwrap.parent)) == ("bwrap", str(bwrap))
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_confinement(str(tmp_path / "profile.sb"), str(bwrap.parent))
+    empty_bin = tmp_path / "empty"
+    empty_bin.mkdir()
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_confinement(None, str(empty_bin))
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_confinement(None, None)
+
+
+def test_check_confinement_unsupported_platform(monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "win32")
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_confinement(None, None)
+
+
+def test_darwin_profile_text_exact():
+    text = cli_adapter.darwin_profile_text(Path("/tmp/ws"), "/tmp/denied")
+    assert text == (
+        "(version 1)\n"
+        "(deny default)\n"
+        "(allow process*)\n"
+        "(allow sysctl-read)\n"
+        '(deny file-read* (subpath "/tmp/denied"))\n'
+        "(allow file-read*)\n"
+        '(allow file-write* (subpath "/tmp/ws"))\n'
+        "(deny network*)\n"
+    )
+    without = cli_adapter.darwin_profile_text(Path("/tmp/ws"), None)
+    assert "deny file-read" not in without
+    escaped = cli_adapter.darwin_profile_text(Path("/tmp/ws"), '/tmp/a"b')
+    assert '\\"' in escaped
+
+
+def _darwin_profile(monkeypatch, *, denied_roots=(), profile_file=None):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: "/usr/bin/sandbox-exec")
+    return cli_adapter.build_profile(
+        workspace=Path("/tmp/ws"),
+        denied_roots=denied_roots,
+        profile_file=str(profile_file) if profile_file is not None else None,
+        path_env=None,
+    )
+
+
+def test_build_profile_darwin_default(tmp_path, monkeypatch):
+    profile = _darwin_profile(monkeypatch)
+    assert profile.kind == "sandbox-exec"
+    assert profile.argv_prefix[0] == "/usr/bin/sandbox-exec"
+    assert profile.argv_prefix[1] == "-p"
+    assert profile.argv_prefix[3] == "--"
+    text = profile.argv_prefix[2]
+    assert "(deny network*)" in text
+    assert '(allow file-write* (subpath "/tmp/ws"))' in text
+    assert "deny file-read" not in text
+    assert profile.network is False
+    assert profile.write_roots == ("/tmp/ws",)
+    assert profile.denied_roots == ()
+    denied = _darwin_profile(monkeypatch, denied_roots=("/tmp/denied",))
+    assert '(deny file-read* (subpath "/tmp/denied"))' in denied.argv_prefix[2]
+    assert denied.denied_roots == ("/tmp/denied",)
+
+
+def test_build_profile_darwin_supplied_substitutions(tmp_path, monkeypatch):
+    profile_file = tmp_path / "custom.sb"
+    profile_file.write_text(
+        '(version 1)\n(allow file-write* (subpath "{workspace}"))\n'
+        '(deny file-read* (subpath "{denied_root}"))\n(deny network*)\n',
+        encoding="utf-8",
+    )
+    profile = _darwin_profile(monkeypatch, denied_roots=("/tmp/denied",), profile_file=profile_file)
+    text = profile.argv_prefix[2]
+    assert "/tmp/ws" in text and "{workspace}" not in text
+    assert "/tmp/denied" in text and "{denied_root}" not in text
+    without = _darwin_profile(monkeypatch, profile_file=profile_file)
+    assert "{denied_root}" not in without.argv_prefix[2]
+    assert '(subpath "")' in without.argv_prefix[2]
+
+
+@pytest.mark.parametrize("content", [b"(version 1)\n(allow network*)\n", b"\xff\xfe garbage"])
+def test_build_profile_darwin_supplied_rejected(tmp_path, monkeypatch, content):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    profile_file = tmp_path / "custom.sb"
+    profile_file.write_bytes(content)
+    with pytest.raises(AdapterExecutionError):
+        _darwin_profile(monkeypatch, profile_file=profile_file)
+
+
+def test_build_profile_darwin_supplied_missing_file(tmp_path, monkeypatch):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    with pytest.raises(AdapterExecutionError):
+        _darwin_profile(monkeypatch, profile_file=tmp_path)  # a directory, not a file
+
+
+def test_build_profile_linux(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "linux")
+    bwrap = _write_executable(tmp_path / "bin" / "bwrap")
+    profile = cli_adapter.build_profile(
+        workspace=Path("/tmp/ws"),
+        denied_roots=("/tmp/denied",),
+        profile_file=None,
+        path_env=str(bwrap.parent),
+    )
+    assert profile.kind == "bwrap"
+    assert profile.argv_prefix[0] == str(bwrap)
+    assert "--unshare-network" in profile.argv_prefix
+    assert "--tmpfs" in profile.argv_prefix
+    assert "/tmp/denied" in profile.argv_prefix
+    assert "--bind" in profile.argv_prefix
+    assert profile.network is False
+
+
+def test_check_supplied_profile(tmp_path):
+    ok = tmp_path / "ok.sb"
+    ok.write_text("(version 1)\n(deny network*)\n", encoding="utf-8")
+    assert cli_adapter.check_supplied_profile(str(ok)) is None
+    bad = tmp_path / "bad.sb"
+    bad.write_text("(allow network*)\n", encoding="utf-8")
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_supplied_profile(str(bad))
+    binary = tmp_path / "binary.sb"
+    binary.write_bytes(b"\xff\xfe")
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_supplied_profile(str(binary))
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.check_supplied_profile(str(tmp_path / "missing.sb"))
+
+
+def test_environment_path_helper():
+    assert cli_adapter.environment_path({"PATH": "/bin"}) == "/bin"
+    assert cli_adapter.environment_path({}) is None
+    assert cli_adapter.environment_path({"PATH": 7}) is None  # type: ignore[arg-type]
+
+
+def _probe(monkeypatch, tmp_path, **fake_kwargs):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, **fake_kwargs)
+    result = cli_adapter.probe_cli(cli=str(cli), profile_file=None, path_env=None)
+    return result, calls
+
+
+def test_probe_cli_success(monkeypatch, tmp_path):
+    result, calls = _probe(monkeypatch, tmp_path)
+    assert result is True
+    (call,) = calls
+    spec = call["spec"]
+    assert spec.executable == "/usr/bin/sandbox-exec"
+    assert "--version" in spec.argv
+    assert spec.argv[-1] == "--version"
+    assert spec.enforcement == "sandbox-exec"
+    assert call["input"] == b""
+    assert set(spec.environment) == {
+        "TMPDIR",
+        "HOME",
+        "XDG_CACHE_HOME",
+        "LANG",
+        "LC_ALL",
+        "PYTHONIOENCODING",
+    }
+
+
+def test_probe_cli_nonzero_is_false(monkeypatch, tmp_path):
+    result, calls = _probe(monkeypatch, tmp_path, returncode=2)
+    assert result is False
+    assert len(calls) == 1
+
+
+def test_probe_cli_spawn_error_is_false(monkeypatch, tmp_path):
+    result, calls = _probe(monkeypatch, tmp_path, error=ProcessSpawnError("cannot start"))
+    assert result is False
+    assert len(calls) == 1
+
+
+def test_probe_cli_network_profile_is_false(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    profile_file = tmp_path / "network.sb"
+    profile_file.write_text("(allow network*)\n", encoding="utf-8")
+    assert (
+        cli_adapter.probe_cli(cli=str(cli), profile_file=str(profile_file), path_env=None) is False
+    )
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "/abs.css",
+        "../escape.css",
+        "a/../../escape.css",
+        "a/../b.css",
+        "a\\b.css",
+        "a\0b.css",
+        "",
+        "a//b.css",
+        "a/./b.css",
+        "https://example.invalid/a.css",
+        ".pyxsd-weasyprint-cli",
+        "input.html",
+        "output.pdf",
+        7,
+    ],
+)
+def test_stage_resources_rejects_unsafe_uri(tmp_path, uri):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    resource = SimpleNamespace(uri=uri, read_bytes=lambda: b"x")
+    with pytest.raises(AdapterExecutionError, match="unsafe"):
+        cli_adapter._stage_resources(tmp_path, [resource])
+
+
+def test_stage_resources_writes_relative_paths(tmp_path):
+    resources = [
+        SimpleNamespace(uri="a/b/c.css", read_bytes=lambda: b"nested"),
+        SimpleNamespace(uri="top.css", read_bytes=lambda: b"top"),
+    ]
+    cli_adapter._stage_resources(tmp_path, resources)
+    assert (tmp_path / "a" / "b" / "c.css").read_bytes() == b"nested"
+    assert (tmp_path / "top.css").read_bytes() == b"top"
+
+
+def test_write_wrapper_contents_and_mode(tmp_path):
+    cli = _write_executable(tmp_path / "tools" / "weasyprint")
+    wrapper = cli_adapter._write_wrapper(tmp_path, str(cli))
+    assert wrapper.read_text(encoding="utf-8") == (
+        "#!/bin/sh\n"
+        "export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib\n"
+        f'exec "{cli}" "$@"\n'
+    )
+    assert stat.S_IMODE(wrapper.stat().st_mode) == 0o700
+    weird = cli_adapter._write_wrapper(tmp_path, '/tmp/a"b$c`d\\e')
+    assert 'exec "/tmp/a\\"b\\$c\\`d\\\\e" "$@"' in weird.read_text(encoding="utf-8")
+
+
+def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
+    from pyxsd.xslt.serialization.parameters import SerializationParameters
+    from pyxsd.xslt.serialization.serializer import Serializer
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _cli_provider_transform(cli)
+    result = run_adapter_transform(transform, package_document())
+    assert result.format == PDF_FORMAT_REF
+    assert base64.b64decode(result.xdm[0].lexical) == FAKE_CLI_PDF
+    assert result.provenance.action_id == "runner-action"
+
+    (call,) = calls
+    spec = call["spec"]
+    workspace = spec.workspace
+    assert spec.executable == "/usr/bin/sandbox-exec"
+    assert spec.argv[0] == "-p"
+    profile_text = spec.argv[1]
+    assert "(deny network*)" in profile_text
+    assert f'(allow file-write* (subpath "{workspace.resolve()}"))' in profile_text
+    assert spec.argv[2] == "--"
+    assert spec.argv[3].endswith(".pyxsd-weasyprint-cli")
+    assert spec.argv[4:] == (
+        "--base-url",
+        f"{workspace}/",
+        "{input}",
+        f"{workspace}/output.pdf",
+    )
+    assert spec.input_mode == "file"
+    assert spec.input_name == "input.html"
+    assert spec.enforcement == "sandbox-exec"
+    assert dict(spec.environment) == {
+        "TMPDIR": str(workspace / "tmp"),
+        "HOME": str(workspace / "home"),
+        "XDG_CACHE_HOME": str(workspace / "cache"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    assert call["limits"].timeout_seconds == 60.0
+    assert call["limits"].max_stdout_bytes == 1 << 20
+    assert call["limits"].max_stderr_bytes == 1 << 20
+
+    parameters = SerializationParameters(
+        method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
+    )
+    expected_xhtml = Serializer.encode(
+        Serializer.serialize(package_document().xdm, parameters), parameters
+    )
+    assert call["input"] == expected_xhtml
+    assert call["files"]["input.html"] == expected_xhtml
+    assert call["files"]["styles/invoice.css"] == CSS_BYTES
+    assert call["modes"][".pyxsd-weasyprint-cli"] == 0o700
+    assert call["files"][".pyxsd-weasyprint-cli"].decode("utf-8") == (
+        "#!/bin/sh\n"
+        "export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib\n"
+        f'exec "{cli}" "$@"\n'
+    )
+
+
+def test_cli_conversion_denied_root_in_profile(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    transform = _direct_cli_transform(cli, denied_roots=(str(outside),))
+    run_adapter_transform(transform, package_document())
+    (call,) = calls
+    text = call["spec"].argv[1]
+    assert f'(deny file-read* (subpath "{outside}"))' in text
+    assert "(deny network*)" in text
+    assert call["spec"].enforcement == "sandbox-exec"
+
+
+def test_cli_conversion_without_resource_bag(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _direct_cli_transform(cli)
+    document = _bare_package_document(XHTML_BYTES)
+    result = run_adapter_transform(transform, document)
+    assert base64.b64decode(result.xdm[0].lexical) == FAKE_CLI_PDF
+    (call,) = calls
+    # The fake snapshots staged files before writing the output itself.
+    assert set(call["files"]) == {".pyxsd-weasyprint-cli", "input.html"}
+
+
+def test_cli_conversion_nonzero_exit(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(
+        monkeypatch, tmp_path, returncode=3, stderr=b"cli boom\n", output=None
+    )
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    message = str(caught.value)
+    assert "status 3" in message and "cli boom" in message
+    assert "weasyprint-cli" in message
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProcessSpawnError("cannot start"),
+        ProcessTimeoutError("too slow"),
+        ProcessLimitError("too big"),
+        ProcessCancelledError("stop"),
+        LocalProcessError("generic failure"),
+    ],
+)
+def test_cli_conversion_process_errors_no_retry(monkeypatch, tmp_path, error):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, error=error)
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    assert str(error) in str(caught.value)
+    assert len(calls) == 1
+
+
+def test_cli_conversion_failed_load_stderr_fails(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(
+        monkeypatch,
+        tmp_path,
+        stderr=b"ERROR: Failed to load stylesheet at file:///x.css: denied\n",
+    )
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    assert "Failed to load" in str(caught.value)
+    assert len(calls) == 1
+
+
+def test_cli_conversion_benign_stderr_succeeds(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, stderr=b"WARNING: benign font notice\n")
+    transform = _direct_cli_transform(cli)
+    result = run_adapter_transform(transform, package_document())
+    assert base64.b64decode(result.xdm[0].lexical) == FAKE_CLI_PDF
+    assert len(calls) == 1
+
+
+def test_cli_conversion_missing_output(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, output=None)
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError, match="no output"):
+        run_adapter_transform(transform, package_document())
+    assert len(calls) == 1
+
+
+def test_cli_conversion_oversized_output(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, output=b"%PDF-123456789")
+    transform = _direct_cli_transform(cli, budgets={"max_output_bytes": 4})
+    with pytest.raises(AdapterExecutionError, match="exceeds"):
+        run_adapter_transform(transform, package_document())
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("output", [b"not-a-pdf", b""])
+def test_cli_conversion_bad_magic(monkeypatch, tmp_path, output):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, output=output)
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError, match="%PDF"):
+        run_adapter_transform(transform, package_document())
+    assert len(calls) == 1
+
+
+def test_cli_conversion_invalid_output_budget(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _direct_cli_transform(cli, budgets={"max_output_bytes": "many"})
+    with pytest.raises(AdapterExecutionError, match="max_output_bytes"):
+        run_adapter_transform(transform, package_document())
+    assert len(calls) == 1
+
+
+def test_cli_conversion_invalid_timeout_budget(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _direct_cli_transform(cli, budgets={"cli_timeout_seconds": "soon"})
+    with pytest.raises(AdapterExecutionError, match="could not be prepared"):
+        run_adapter_transform(transform, package_document())
+    assert calls == []
+
+
+def test_cli_conversion_timeout_budget_override(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _direct_cli_transform(cli, budgets={"cli_timeout_seconds": 7})
+    run_adapter_transform(transform, package_document())
+    (call,) = calls
+    assert call["limits"].timeout_seconds == 7.0
+
+
+def test_cli_conversion_relative_denied_root_rejected(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _direct_cli_transform(cli, denied_roots=("relative/outside",))
+    with pytest.raises(AdapterExecutionError, match="could not be prepared"):
+        run_adapter_transform(transform, package_document())
+    assert calls == []
+
+
+def test_cli_conversion_unsafe_resource_rejected_before_run(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    resource = SimpleNamespace(uri="../escape.css", read_bytes=lambda: b"x")
+    with pytest.raises(AdapterExecutionError, match="unsafe"):
+        cli_adapter.run_cli_conversion(
+            cli=str(cli),
+            profile_file=None,
+            denied_roots=(),
+            path_env=None,
+            xhtml=b"<html/>",
+            resources=[resource],
+            budgets={},
+        )
+    assert calls == []
+
+
+def test_cli_conversion_staging_oserror_wrapped(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+
+    def explode() -> bytes:
+        raise OSError("disk gone")
+
+    resource = SimpleNamespace(uri="a.css", read_bytes=explode)
+    with pytest.raises(AdapterExecutionError, match="could not be prepared"):
+        cli_adapter.run_cli_conversion(
+            cli=str(cli),
+            profile_file=None,
+            denied_roots=(),
+            path_env=None,
+            xhtml=b"<html/>",
+            resources=[resource],
+            budgets={},
+        )
+    assert calls == []
+
+
+def test_cli_transform_rejects_non_xhtml_before_run(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _direct_cli_transform(cli)
+    document = _bare_package_document(b"<root/>")
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, document)
+    assert caught.value.reason == "shape"
+    assert calls == []
+
+
+def test_cli_transform_serialization_failure_before_run(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+
+    class BoomSerializer:
+        @staticmethod
+        def serialize(sequence, parameters):
+            raise RuntimeError("cannot serialize")
+
+        @staticmethod
+        def encode(value, parameters):
+            return b""
+
+    monkeypatch.setattr(weasy_adapter, "Serializer", BoomSerializer)
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    assert caught.value.reason == "conversion"
+    assert calls == []
+
+
+def test_cli_transform_respects_input_budget(monkeypatch, tmp_path):
+    from pyxsd.pipeline import ResourceLimitError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _direct_cli_transform(cli, budgets={"max_input_bytes": 8})
+    with pytest.raises(ResourceLimitError):
+        run_adapter_transform(transform, package_document())
+    assert calls == []
+
+
+def _cli_context(
+    *, cli=None, profile_file=None, environment=None, budgets=None, output_format=None
+):
+    paths = {}
+    if cli is not None:
+        paths["weasyprint-cli"] = str(cli)
+    if profile_file is not None:
+        paths["weasyprint-sandbox-profile"] = str(profile_file)
+    return ProviderExecutionContext(
+        transport="cli",
+        paths=paths,
+        environment=environment or {},
+        budgets=budgets or {},
+        output_format=output_format,
+    )
+
+
+def test_cli_provider_rejects_non_pdf_target(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    _calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    context = _cli_context(
+        cli=cli, output_format=FormatRef("text/plain", representation="xdm-document")
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID), resources={}, context=context
+        )
+    assert caught.value.reason == "shape"
+
+
+def test_cli_provider_missing_cli_remediation(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    empty_bin = tmp_path / "empty"
+    empty_bin.mkdir()
+    context = _cli_context(environment={"PATH": str(empty_bin)})
+    with pytest.raises(CapabilityUnavailable) as caught:
+        weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID), resources={}, context=context
+        )
+    summary = caught.value.remediation.summary if caught.value.remediation else ""
+    assert "weasyprint-cli" in summary
+    assert "PYXSD_WEASYPRINT_CLI" in summary
+    assert "PATH" in summary
+
+
+def test_cli_provider_relative_cli_path_blocks_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    via_env = _write_executable(tmp_path / "env" / "weasyprint")
+    context = ProviderExecutionContext(
+        transport="cli",
+        paths={"weasyprint-cli": "relative/weasyprint"},
+        environment={"PYXSD_WEASYPRINT_CLI": str(via_env)},
+    )
+    with pytest.raises(CapabilityUnavailable):
+        weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID), resources={}, context=context
+        )
+
+
+def test_cli_provider_missing_profile_file(tmp_path, monkeypatch):
+    cli = _write_executable(tmp_path / "tools" / "weasyprint")
+    context = _cli_context(cli=cli, profile_file=tmp_path / "missing.sb")
+    with pytest.raises(CapabilityUnavailable) as caught:
+        weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID), resources={}, context=context
+        )
+    summary = caught.value.remediation.summary if caught.value.remediation else ""
+    assert "sandbox-profile" in summary or "PYXSD_WEASYPRINT_SANDBOX_PROFILE" in summary
+
+
+def test_cli_provider_missing_sandbox(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: None)
+    cli = _write_executable(tmp_path / "tools" / "weasyprint")
+    with pytest.raises(CapabilityUnavailable):
+        weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID), resources={}, context=_cli_context(cli=cli)
+        )
+
+
+def test_cli_provider_network_profile_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: "/usr/bin/sandbox-exec")
+    profile_file = tmp_path / "network.sb"
+    profile_file.write_text("(version 1)\n(allow network*)\n", encoding="utf-8")
+    cli = _write_executable(tmp_path / "tools" / "weasyprint")
+    with pytest.raises(CapabilityUnavailable):
+        weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID),
+            resources={},
+            context=_cli_context(cli=cli, profile_file=profile_file),
+        )
+
+
+def test_cli_provider_unsupported_platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "win32")
+    cli = _write_executable(tmp_path / "tools" / "weasyprint")
+    with pytest.raises(CapabilityUnavailable):
+        weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID), resources={}, context=_cli_context(cli=cli)
+        )
+
+
+def test_cli_supports_happy_path_and_cache(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = _cli_context(cli=cli)
+    assert provider.supports_transport("cli", None, context) is True
+    assert provider.supports_transport("cli", None, context) is True
+    assert len(calls) == 1
+    # A probe never converts: only --version runs reach the fake.
+    assert all(call["spec"].argv[-1] == "--version" for call in calls)
+    assert all(call["input"] == b"" for call in calls)
+    # A different CLI is a different cache entry and probes again.
+    other = _write_executable(tmp_path / "other" / "weasyprint")
+    assert provider.supports_transport("cli", None, _cli_context(cli=other)) is True
+    assert len(calls) == 2
+    # Mapping and attribute contexts resolve the same configuration.
+    assert (
+        provider.supports_transport(
+            "cli", None, {"paths": {"weasyprint-cli": str(cli)}, "environment": {}}
+        )
+        is True
+    )
+    assert (
+        provider.supports_transport(
+            "cli",
+            None,
+            SimpleNamespace(paths={"weasyprint-cli": str(cli)}, environment={}),
+        )
+        is True
+    )
+    assert len(calls) == 2
+
+
+def test_cli_supports_missing_cli(monkeypatch, tmp_path):
+    calls, _cli_path = _install_fake_cli(monkeypatch, tmp_path)
+    provider = weasy_adapter.WeasyPrintProvider()
+    assert provider.supports_transport("cli", None, _cli_context()) is False
+    assert provider.supports_transport("cli", None) is False
+    assert provider.supports_transport("cli", None, None) is False
+    assert calls == []
+
+
+def test_cli_supports_missing_profile(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = _cli_context(cli=cli, profile_file=tmp_path / "missing.sb")
+    assert provider.supports_transport("cli", None, context) is False
+    assert calls == []
+
+
+def test_cli_supports_missing_sandbox(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: None)
+    provider = weasy_adapter.WeasyPrintProvider()
+    assert provider.supports_transport("cli", None, _cli_context(cli=cli)) is False
+    assert calls == []
+
+
+def test_cli_supports_network_profile(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    profile_file = tmp_path / "network.sb"
+    profile_file.write_text("(allow network*)\n", encoding="utf-8")
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = _cli_context(cli=cli, profile_file=profile_file)
+    assert provider.supports_transport("cli", None, context) is False
+    assert calls == []
+
+
+def test_cli_supports_failed_probe_cached(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, returncode=2)
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = _cli_context(cli=cli)
+    assert provider.supports_transport("cli", None, context) is False
+    assert provider.supports_transport("cli", None, context) is False
+    assert len(calls) == 1
+
+
+def test_cli_supports_probe_spawn_error(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, error=ProcessSpawnError("cannot start"))
+    provider = weasy_adapter.WeasyPrintProvider()
+    assert provider.supports_transport("cli", None, _cli_context(cli=cli)) is False
+    assert len(calls) == 1
+
+
+def test_cli_supports_linux_bwrap(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "linux")
+    bwrap = _write_executable(tmp_path / "bin" / "bwrap")
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = _cli_context(cli=cli, environment={"PATH": str(bwrap.parent)})
+    assert provider.supports_transport("cli", None, context) is True
+    (call,) = calls
+    assert call["spec"].executable == str(bwrap)
+    assert call["spec"].enforcement == "bwrap"
+
+
+# ---------------------------------------------------------------------------
+# 8. Real darwin confinement proof (skipped only without sandbox-exec)
+# ---------------------------------------------------------------------------
+
+_REAL_CLI_SKIP = pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists(),
+    reason="real confinement proof needs darwin sandbox-exec",
+)
+
+
+def _real_weasyprint_cli() -> str:
+    found = shutil.which("weasyprint")
+    assert found is not None, (
+        "real CLI confinement proof needs the weasyprint executable on PATH; "
+        "rerun the catalog suite in the provisioned environment"
+        " (`uv run --extra xrechnung --with pytest --with <pyxsd-wheel> pytest ...`)"
+    )
+    return found
+
+
+@_REAL_CLI_SKIP
+def test_real_weasyprint_cli_allowed_asset():
+    from pypdf import PdfReader
+
+    transform = weasy_adapter.WeasyPrintCliTransform(
+        cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
+    )
+    result = run_adapter_transform(transform, _package_document_with_css(INSIDE_CSS))
+    pdf = base64.b64decode(result.xdm[0].lexical)
+    assert pdf.startswith(b"%PDF")
+    page = PdfReader(io.BytesIO(pdf)).pages[0]
+    # @page size 10cm x 10cm from the workspace CSS was applied.
+    assert abs(float(page.mediabox.width) - 283.4646) < 1.0
+    assert abs(float(page.mediabox.height) - 283.4646) < 1.0
+    assert "Invoice INV-42" in pdf_text(pdf)
+
+
+@_REAL_CLI_SKIP
+def test_real_weasyprint_cli_provider_route():
+    cli = _real_weasyprint_cli()
+    context = ProviderExecutionContext(transport="cli", paths={"weasyprint-cli": cli})
+    transform = weasy_adapter.WeasyPrintProvider().transform(
+        provider_stub(WEASY_PROVIDER_ID), resources={}, context=context
+    )
+    result = run_adapter_transform(transform, _package_document_with_css(INSIDE_CSS))
+    pdf = base64.b64decode(result.xdm[0].lexical)
+    assert pdf.startswith(b"%PDF")
+    assert "Invoice INV-42" in pdf_text(pdf)
+
+
+@_REAL_CLI_SKIP
+def test_real_weasyprint_cli_supports_probe():
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = ProviderExecutionContext(
+        transport="cli", paths={"weasyprint-cli": _real_weasyprint_cli()}
+    )
+    assert provider.supports_transport("cli", None, context) is True
+
+
+@_REAL_CLI_SKIP
+def test_real_weasyprint_cli_denied_asset(tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.css"
+    secret.write_text("@page { size: 20cm 20cm; margin: 0; }", encoding="utf-8")
+    xhtml = (
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+        b'<link rel="stylesheet" type="text/css" href="'
+        + secret.as_uri().encode("ascii")
+        + b'"/></head><body><p>Denied asset</p></body></html>'
+    )
+    transform = weasy_adapter.WeasyPrintCliTransform(
+        cli=_real_weasyprint_cli(),
+        profile_file=None,
+        path_env=os.environ.get("PATH"),
+        denied_roots=(str(outside.resolve()),),
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, _bare_package_document(xhtml))
+    assert "Failed to load" in str(caught.value)
+
+
+@_REAL_CLI_SKIP
+def test_real_weasyprint_cli_network_denied():
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    xhtml = (
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+        b'<link rel="stylesheet" type="text/css" '
+        b'href="https://pyxsd.invalid/remote.css"/></head>'
+        b"<body><p>Network asset</p></body></html>"
+    )
+    transform = weasy_adapter.WeasyPrintCliTransform(
+        cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, _bare_package_document(xhtml))
+    assert "Failed to load" in str(caught.value)
