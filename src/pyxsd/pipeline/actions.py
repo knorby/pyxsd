@@ -207,6 +207,72 @@ def _relaxng(syntax: str) -> SchemaFactory:
     return compile_schema
 
 
+def _schematron_limits(value: object) -> object | None:
+    """Parse a TOML ``limits`` table into SchematronValidationLimits.
+
+    Only integer budgets are expressible in TOML; ``None`` (unlimited)
+    therefore cannot be written: omitted budgets keep engine defaults,
+    while an explicit ``None`` is rejected instead of silently disabling
+    a cap. Anything malformed is a plan definition error, never a
+    silently ignored budget.
+    """
+    from pyxsd.schematron.limits import SchematronValidationLimits
+    from pyxsd.xslt.runtime.frames import ExecutionLimits
+
+    if not isinstance(value, Mapping):
+        raise PlanDefinitionError("schematron limits must be a table")
+    unknown = set(value) - {"max_outcomes", "max_sequence_items", "execution"}
+    if unknown:
+        raise PlanDefinitionError(
+            f"schematron limits: unknown budget(s) {', '.join(sorted(map(str, unknown)))}"
+        )
+
+    def budget(table: Mapping[str, object], name: str) -> int | None:
+        if name not in table:
+            return None
+        raw = table[name]
+        if type(raw) is not int or raw < 0:
+            raise PlanDefinitionError(f"schematron limits.{name} must be a non-negative integer")
+        return raw
+
+    if "execution" not in value:
+        execution = ExecutionLimits()
+    else:
+        execution_value = value["execution"]
+        if not isinstance(execution_value, Mapping):
+            raise PlanDefinitionError("schematron limits.execution must be a table")
+        execution_fields = {
+            "max_frames",
+            "max_steps",
+            "max_documents",
+            "max_output_nodes",
+            "max_output_bytes",
+            "max_resource_bytes",
+            "max_annotations",
+        }
+        unknown_execution = set(execution_value) - execution_fields
+        if unknown_execution:
+            raise PlanDefinitionError(
+                "schematron limits.execution: unknown budget(s) "
+                + ", ".join(sorted(map(str, unknown_execution)))
+            )
+        try:
+            execution = ExecutionLimits(
+                **{
+                    name: budget(execution_value, name)
+                    for name in execution_fields
+                    if name in execution_value
+                }
+            )
+        except (TypeError, ValueError) as error:
+            raise PlanDefinitionError(f"schematron limits.execution: {error}") from error
+    return SchematronValidationLimits(
+        max_outcomes=budget(value, "max_outcomes"),
+        max_sequence_items=budget(value, "max_sequence_items"),
+        execution=execution,
+    )
+
+
 def _schematron(
     *,
     resource: ResourceData,
@@ -217,15 +283,27 @@ def _schematron(
     from pyxsd.pipeline.native import SchematronValidator
     from pyxsd.schematron import SchematronSchema
 
-    _options(options, {"phase": str, "query_binding": str}, "schematron")
+    remaining = dict(options)
+    limits = _schematron_limits(remaining.pop("limits")) if "limits" in remaining else None
+    _options(
+        remaining,
+        {"phase": str, "query_binding": str, "advisory_flags": bool},
+        "schematron",
+    )
     with _SchemaStream(resource) as stream:
         schema = SchematronSchema.compile(
             stream,
-            query_binding=cast("str | None", options.get("query_binding")),
+            query_binding=cast("str | None", remaining.get("query_binding")),
             resource_policy=resource_policy,
         )
-    phase = options.get("phase")
-    return SchematronValidator(schema, **({"phase": phase} if phase is not None else {}))
+    phase = remaining.get("phase")
+    phase_options: dict[str, object] = {"phase": phase} if phase is not None else {}
+    return SchematronValidator(
+        schema,
+        limits=limits,
+        advisory_flags=bool(remaining.get("advisory_flags")),
+        **phase_options,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,7 +562,7 @@ class _Graph(PlanBuilder):
                     source = _unique_id(self.used, f"{root}.completion.select")
                     self.select(source, source=root, selector=_EmptySelection())
                 self.validate(member, using=_AfterTransform(), source=source)
-            elif isinstance(node, (ValidateNode, GroupNode)):
+            elif isinstance(node, (ValidateNode, GroupNode, BindNode)):
                 member = root
             else:
                 raise PlanDefinitionError(

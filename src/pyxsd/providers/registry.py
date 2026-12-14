@@ -549,12 +549,14 @@ class ProviderRegistry:
         return cast("ExecutableProviderAdapter", adapter)
 
     def _execution_snapshot(
-        self, provider: CatalogRef, capability: str
+        self, provider: _ProviderLookup, capability: str, *, refresh: bool = False
     ) -> tuple[ProviderProbe, _ProviderContext, ExecutableProviderAdapter | None]:
         """Use a single configuration for the probe, adapter, and explicit overrides."""
         with self._lock:
             record = self._record(provider)
             context = self._context(record)
+            if refresh:
+                self._cache.pop((str(record.id), context.token), None)
             probe = self._probe(record, context)
             if not probe.available or capability not in probe.capabilities:
                 return probe, context, None

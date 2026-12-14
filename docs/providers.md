@@ -28,12 +28,12 @@ A `ProviderRecord` names one provider entry point and the capabilities callers
 may request:
 
 ```toml
-[providers.render]
+[providers.normalize]
 revision = "1"
 kind = "python"
-distribution = "example-renderer"
-entry_point = "render"
-capabilities = ["render-pdf"]
+distribution = "example-normalizer"
+entry_point = "normalize"
+capabilities = ["normalize-xml"]
 ```
 
 The record may also carry `requirements`, `remediation`, and `settings`.
@@ -44,15 +44,15 @@ version constraint is legal only beside a concrete incompatibility note.
 ## Register an adapter
 
 `ProviderAdapter` is a protocol with one method: `probe(context)` returns a
-`ProviderProbe`. The adapter is a zero-argument factory result; the registry
-calls the factory only when that provider is probed. Tests may register a local
-factory with `register(record, factory)` to replace the entry-point factory for
-that exact record ID.
+`ProviderProbe`. An {py:class}`~pyxsd.pipeline.ExecutableProviderAdapter`
+also implements `transform()` for typed pipeline execution. The adapter is a
+zero-argument factory result. Call `register(record, factory)` to supply an
+explicit factory for that exact record ID.
 
-Only the `pyxsd.providers` entry-point group is read. A provider entry point
-loads to a callable factory, and the adapter reports capabilities for that one
-provider. The registry does not import optional provider stacks at import time
-or during discovery.
+The registry discovers factories in the installed `pyxsd.providers` entry-point
+group. Discovery lists metadata without loading the adapters. In MCP, only the
+enabled trusted-local worker can load external entry points; the clean worker
+uses built-in XSLT. Declaring a capability alone cannot make a provider available.
 
 ## Probe and cache
 
@@ -95,46 +95,62 @@ A probe never installs a distribution, never runs a package manager to install
 or remove one, and does not execute a document transform. Capability detection
 is separate from execution: the catalog layer reports capabilities only.
 
-## Built-in provider capabilities
+## Run a bounded local process
+
+Trusted adapters that must invoke an installed executable use
+{py:func}`~pyxsd.providers.local.run_local` from `pyxsd.providers.local`
+instead of starting processes themselves. The caller supplies a
+{py:class}`~pyxsd.providers.local.LocalInvocation` naming one absolute
+executable, its argument tuple, a scoped workspace directory, the exact
+environment mapping the child receives, and an `enforcement` token naming
+the confinement profile the caller has already applied. The environment is
+never merged with the parent process environment, no shell is used, and
+`run_local` records the enforcement token in its errors without itself
+sandboxing the child.
+
+Input reaches the child on stdin by default. In file mode the input is
+staged as `<workspace>/<input_name>` with mode `0o644`, and the exact argv
+token `"{input}"` is replaced with that absolute path.
+
+A trusted adapter that holds a confinement profile for its host wraps its
+invocation with {py:func}`~pyxsd.providers.local.confine_local` and a
+{py:class}`~pyxsd.providers.local.ConfinementProfile` instead of launching
+the tool directly. The profile carries the complete confinement argv
+prefix (for example a `sandbox-exec` profile or a `bwrap` invocation), an
+environment merged over the invocation's curated environment, the
+display-only read, write, and denied roots, and whether the profile
+permits network access. `confine_local` only constructs the wrapped
+invocation; adapters supply the host-specific profile text themselves, and
+`run_local` still never merges the parent environment or uses a shell.
+
+{py:class}`~pyxsd.providers.local.ProcessLimits` bounds the elapsed time and
+each output stream independently. A nonzero exit is returned as a
+{py:class}`~pyxsd.providers.local.ProcessResult` with the captured streams;
+spawn failures, limit excesses, timeouts, and cancellation raise subclasses
+of {py:class}`~pyxsd.providers.local.LocalProcessError` only after the whole
+process group has been killed, the child reaped, and every pipe closed.
+
+## Built-in XSLT
 
 A catalog transform edge names a provider record and the one capability it
-needs. These capabilities ship with pyxsd; other records declare their own
-capability names, and those names are a record's contract, not a dependency
-pin. A provider record never pins a provider release: observed names and
-versions are diagnostics, and a lock never records them.
+needs. The capability name is part of the record's contract. Provider release
+versions are diagnostics and are never recorded in a catalog lock.
 
-| Capability | Provider | Input to output | Execution boundary |
-| --- | --- | --- | --- |
-| `transform.xslt` | {py:class}`~pyxsd.pipeline.XsltProvider` | XML `xdm-document` to XML `xdm-document` | Python, CLI, and the clean MCP worker; a verified stylesheet resource is compiled under the caller's policy |
-| `render.html.pdf` | {py:class}`~pyxsd.pipeline.WeasyPrintProvider` | XHTML `xdm-document` to `application/pdf` (`binary`) | Optional installed provider; trusted-local execution in MCP |
-
-The XSLT provider advertises `transform.xslt` without importing the XSLT
+{py:class}`~pyxsd.pipeline.XsltProvider` advertises `transform.xslt`
+for XML `xdm-document` input and output without importing the XSLT
 engine. It executes no Python extensions, writes no files itself, and
 refuses stylesheet messages, warnings, and secondary output rather than
 dropping them silently. An enabled document stylesheet association maps to
 this same capability as a route edge; a disabled or fragment-only candidate
 stays blocked with remediation (see {doc}`pipelines`).
 
-## WeasyPrint: XHTML to PDF through the policy fetcher
+## Configure external providers
 
-`WeasyPrintProvider` advertises `render.html.pdf` only when the optional
-WeasyPrint distribution and its native libraries load; a failed probe
-returns display-only remediation. Rendering serializes the XHTML input in
-memory and returns one binary PDF document; no provider filename is used
-and no file is overwritten. Renderer subresource URLs never use the
-renderer's default fetching: the policy URL fetcher serves matching
-resource-bag members first, then reads through the caller's resource
-policy — local files only with an explicit policy, and remote reads only
-for a pinned catalog resource record — under the configured fetch budgets.
-
-On a macOS machine provisioned through Homebrew, the native libraries may
-sit outside dyld's default search path. The operator provisions that
-environment before launching, for example with
-`DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` in the launching
-environment. pyxsd does not set that variable, never sets it on the
-operator's behalf, and does not hardcode the path into shipped code; the
-trusted MCP subprocess passes through an operator-set fallback variable so
-the same provisioning reaches it.
+Install the adapter and provision the mode you intend to use in the execution
+environment. Operators supply native prerequisites using the provider's
+installation documentation. Catalog records declare requirements; executable
+paths and environment values go in the provider's `paths` and `environment`
+configuration (see {doc}`mcp` for trusted-local execution).
 
 Probe providers from the CLI with:
 
@@ -170,6 +186,6 @@ entries = registry.discover()
 
 - {doc}`catalog`: provider records, catalog sources, and locks.
 - {doc}`pipelines`: typed routes and transforms that consume provider
-  capabilities, including the built-in XSLT and WeasyPrint edges.
+  capabilities.
 - {doc}`pyxsd.providers API <autoapi/pyxsd/providers/index>`: every supported
   import and its reference.

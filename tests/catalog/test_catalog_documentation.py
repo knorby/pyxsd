@@ -268,7 +268,7 @@ def test_readme_index_changelog_capability_lists():
     assert "catalog.html" in added and "providers.html" in added
 
 
-def test_public_api_modules_include_both_facades():
+def test_public_api_modules_include_both_facades_and_preflight():
     conf = DOCS / "conf.py"
     module = ast.parse(conf.read_text(encoding="utf-8"))
     (registered,) = (
@@ -282,10 +282,15 @@ def test_public_api_modules_include_both_facades():
     )
     names = set(ast.literal_eval(registered.args[0]))
     assert {"pyxsd.catalog", "pyxsd.providers"} <= names
-    assert not {
+    assert {
         name
         for name in names
         if name.startswith("pyxsd.catalog.") or name.startswith("pyxsd.providers.")
+    } == {
+        "pyxsd.catalog.bundles",
+        "pyxsd.catalog.preflight",
+        "pyxsd.catalog.release",
+        "pyxsd.providers.local",
     }
 
 

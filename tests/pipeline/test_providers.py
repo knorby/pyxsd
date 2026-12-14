@@ -28,6 +28,7 @@ from pyxsd.pipeline.providers import (
     ExecutableProviderAdapter,
     ProviderExecutionContext,
     ProviderTransform,
+    _supports_transport,
 )
 from pyxsd.providers import ProviderProbeError, ProviderRegistry, ProviderRegistryError
 
@@ -46,6 +47,54 @@ class Executable(Available):
             return source.replace_xdm(source.xdm, action_id="render")
 
         return CallableTransform(derive)
+
+
+def test_supports_transport_context_threading():
+    """Context reaches only adapters whose signature accepts it."""
+    from types import SimpleNamespace
+
+    class TwoArg:
+        def supports_transport(self, transport, policy):
+            return transport == "in-process"
+
+    class ThreeArg:
+        def supports_transport(self, transport, policy, context=None):
+            return context is not None and getattr(context, "marker", None) == "ctx"
+
+    class VarArgs:
+        def supports_transport(self, transport, policy, *args):
+            return bool(args) and getattr(args[0], "marker", None) == "ctx"
+
+    class NonBool:
+        def supports_transport(self, transport, policy, context=None):
+            return 1
+
+    class RaisingSignature:
+        @property
+        def __signature__(self):
+            raise ValueError("no signature")
+
+        def __call__(self, transport, policy):
+            return transport == "in-process"
+
+    class RaisingCallable:
+        supports_transport = RaisingSignature()
+
+    context = SimpleNamespace(marker="ctx")
+
+    def check(adapter, transport, ctx=context):  # type: ignore[no-untyped-def]
+        return _supports_transport(adapter, transport, None, ctx)  # type: ignore[arg-type]
+
+    assert check(TwoArg(), "in-process") is True
+    assert check(TwoArg(), "runner") is False
+    assert check(TwoArg(), "in-process", ctx=None) is True
+    assert check(ThreeArg(), "runner") is True
+    assert check(ThreeArg(), "runner", ctx=None) is False
+    assert check(VarArgs(), "runner") is True
+    assert check(NonBool(), "runner") is False
+    assert check(RaisingCallable(), "in-process") is True
+    assert check(object(), "in-process") is False
+    assert check(SimpleNamespace(supports_transport=True), "in-process") is False
 
 
 @pytest.fixture

@@ -1,0 +1,107 @@
+# Version-2 base catalog for the synthetic bar -> foo formula.
+catalog_version = 2
+namespace = "demo"
+manifest_revision = "1"
+
+[resources.bar-xsd]
+revision = "1"
+description = "Pinned schema for bar documents."
+path = "bar.xsd"
+sha256 = "aab7275f5c79e6b9fae2f6b186077d1f39d0f34f2b59fba0d104b19138651b78"
+media_type = "application/xml"
+
+[resources.stylesheet]
+revision = "1"
+description = "Stylesheet of the direct implementation."
+path = "bar-to-foo.xsl"
+sha256 = "f290c47ed5df712e712d83ba61ff9f15ca90b49a376ed020ea560b4baeba3128"
+media_type = "application/xslt+xml"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["bar"]
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+root_local_names = ["foo"]
+
+[schemas.bar-schema]
+revision = "1"
+language = "xsd"
+resource = "resource/bar-xsd@1"
+namespaces = ["urn:demo:bar"]
+
+[profiles.bar-profile]
+revision = "1"
+description = "Validates a bar document and binds its typed model."
+source_format = "format/bar-xml@1"
+actions = [
+  { id = "check-bar", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "bind-bar", kind = "bind", from = "check-bar", name = "bar" },
+]
+bindings = ["bar"]
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[transforms.bar-to-foo-direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+required_bindings = ["bar"]
+settings = { stylesheet = "resource/stylesheet@1" }
+
+[requirements.bar-data]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = { resource = "resource/bar-xsd@1" }
+setup = { summary = "Import the release bundle or fetch the pinned bar schema." }
+
+[requirements.direct-python]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = { distribution = "demo-tools", extra = "direct" }
+setup = { summary = "Add the demo-tools direct extra to the environment that runs pyxsd.", extra = "direct", uvx = "uvx --with 'pyxsd[mcp]' --with 'demo-tools[direct]' pyxsd-mcp" }
+
+[requirements.direct-cli]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "demo-direct", version = ">=2" }
+setup = { summary = "Install the demo-direct executable where the worker can find it.", package = "demo-direct", channels = { homebrew = "brew install demo-direct", apt = "apt-get install demo-direct", manual = "https://example.invalid/demo-direct" } }
+
+[formulas.bar-to-foo]
+revision = "1"
+description = "Turns a validated bar document into a foo document."
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/bar-profile@1"
+required_bindings = ["bar"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+requirements = ["requirement/bar-data@1"]
+
+[formulas.bar-to-foo.resources]
+stylesheet = "resource/stylesheet@1"
+
+[implementations.bar-to-foo-direct]
+revision = "1"
+description = "One direct conversion through the demo provider."
+formula = "formula/bar-to-foo@1"
+steps = ["transform/bar-to-foo-direct@1"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  { transport = "in-process", requirements = ["requirement/direct-python@1"] },
+  { transport = "cli", requirements = ["requirement/direct-cli@1"] },
+]

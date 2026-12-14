@@ -123,11 +123,20 @@ def test_project_declares_a_dependency_free_catalog_distribution():
     assert project["version"] == "0.1.0"
     assert project["requires-python"] == ">=3.11"
     assert project["dependencies"] == []
-    assert project.get("optional-dependencies") is None
+    assert project["optional-dependencies"] == {
+        "reportlab": ["reportlab>=4,<5"],
+        "weasyprint": ["weasyprint>=62,<70"],
+        "xrechnung": ["reportlab>=4,<5", "weasyprint>=62,<70"],
+    }
     assert project["license"] == "BSD-3-Clause"
     assert project["license-files"] == ["LICENSE"]
     assert project["readme"] == "README.md"
     assert project["entry-points"]["pyxsd.catalog"] == {"official": "pyxsd_catalog.manifests"}
+    assert project["entry-points"]["pyxsd.providers"] == {
+        "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
+        "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
+        "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
+    }
     assert document["build-system"] == {
         "requires": ["hatchling"],
         "build-backend": "hatchling.build",
@@ -160,13 +169,13 @@ def test_shipped_core_manifest_rejects_unknown_keys_and_other_versions():
     assert caught.value.pointer == "/unexpected"
     with pytest.raises(CatalogCompatibilityError) as caught:
         ManifestReader.read(
-            CORE.read_bytes().replace(b"catalog_version = 1", b"catalog_version = 2", 1),
+            CORE.read_bytes().replace(b"catalog_version = 1", b"catalog_version = 3", 1),
             source_id=MANIFEST_SOURCE,
         )
     assert str(caught.value).endswith("at /catalog_version")
 
 
-def test_source_tree_discovery_reads_the_core_manifest(monkeypatch):
+def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
     require_catalog_project()
     point = entry_point("official", "pyxsd_catalog.manifests", dist=("pyxsd-catalog", "0.1.0"))
     monkeypatch.syspath_prepend(str(PROJECT / "src"))
@@ -177,8 +186,22 @@ def test_source_tree_discovery_reads_the_core_manifest(monkeypatch):
     finally:
         sys.modules.pop("pyxsd_catalog.manifests", None)
         sys.modules.pop("pyxsd_catalog", None)
-    assert catalog.sources == (SOURCE_ID,)
-    assert catalog.records == {}
+    manifest_names = (
+        "core.toml",
+        "formats.toml",
+        "formulas.toml",
+        "profiles.toml",
+        "providers.toml",
+        "transforms.toml",
+        "ubl.toml",
+        "xrechnung.toml",
+    )
+    assert catalog.sources == tuple(
+        f"installed:pyxsd-catalog:official:{name}" for name in manifest_names
+    )
+    assert "catalog:pyxsd.official/formula/xrechnung-invoice-pdf@1" in {
+        str(record_id) for record_id in catalog.records
+    }
     assert catalog.aliases == {}
     assert [name for name in added if name.startswith("pyxsd.providers")] == []
 
@@ -235,8 +258,22 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         info = f"pyxsd_catalog-{version}.dist-info"
         for member in (
             "pyxsd_catalog/__init__.py",
+            "pyxsd_catalog/adapters/__init__.py",
+            "pyxsd_catalog/adapters/xhtml.py",
+            "pyxsd_catalog/adapters/weasyprint.py",
+            "pyxsd_catalog/adapters/xrechnung_reportlab.py",
             "pyxsd_catalog/manifests/__init__.py",
             "pyxsd_catalog/manifests/core.toml",
+            "pyxsd_catalog/manifests/formats.toml",
+            "pyxsd_catalog/manifests/formulas.toml",
+            "pyxsd_catalog/manifests/profiles.toml",
+            "pyxsd_catalog/manifests/providers.toml",
+            "pyxsd_catalog/manifests/transforms.toml",
+            "pyxsd_catalog/manifests/ubl.toml",
+            "pyxsd_catalog/manifests/xrechnung.toml",
+            "pyxsd_catalog/manifests/resources/ubl/catalog.xml",
+            "pyxsd_catalog/manifests/resources/xrechnung/invoice-xhtml.xsl",
+            "pyxsd_catalog/manifests/resources/xrechnung/invoice.css",
             f"{info}/entry_points.txt",
             f"{info}/METADATA",
             f"{info}/WHEEL",
@@ -244,17 +281,34 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         ):
             assert member in names
         assert wheel.read("pyxsd_catalog/manifests/core.toml") == CORE.read_bytes()
+        assert (
+            wheel.read("pyxsd_catalog/manifests/resources/xrechnung/invoice.css")
+            == (
+                PROJECT / "src/pyxsd_catalog/manifests/resources/xrechnung/invoice.css"
+            ).read_bytes()
+        )
         assert wheel.read(f"{info}/licenses/LICENSE") == (PROJECT / "LICENSE").read_bytes()
         entry_points = configparser.ConfigParser()
         entry_points.read_string(wheel.read(f"{info}/entry_points.txt").decode("utf-8"))
         assert entry_points["pyxsd.catalog"]["official"] == "pyxsd_catalog.manifests"
+        assert dict(entry_points["pyxsd.providers"]) == {
+            "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
+            "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
+            "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
+        }
         metadata = message_from_string(wheel.read(f"{info}/METADATA").decode("utf-8"))
         assert metadata["Name"] == "pyxsd-catalog"
         assert metadata["Version"] == version
         assert metadata["Requires-Python"] == ">=3.11"
         assert metadata["License-Expression"] == "BSD-3-Clause"
         assert metadata.get_all("License-File") == ["LICENSE"]
-        assert metadata.get_all("Requires-Dist") in (None, [])
+        assert metadata.get_all("Requires-Dist") == [
+            "reportlab<5,>=4; extra == 'reportlab'",
+            "weasyprint<70,>=62; extra == 'weasyprint'",
+            "reportlab<5,>=4; extra == 'xrechnung'",
+            "weasyprint<70,>=62; extra == 'xrechnung'",
+        ]
+        assert metadata.get_all("Provides-Extra") == ["reportlab", "weasyprint", "xrechnung"]
 
     with tarfile.open(sdists[0]) as archive:
         names = [member.name.removeprefix("./") for member in archive.getmembers()]
@@ -266,8 +320,22 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "README.md",
             "LICENSE",
             "src/pyxsd_catalog/__init__.py",
+            "src/pyxsd_catalog/adapters/__init__.py",
+            "src/pyxsd_catalog/adapters/xhtml.py",
+            "src/pyxsd_catalog/adapters/weasyprint.py",
+            "src/pyxsd_catalog/adapters/xrechnung_reportlab.py",
             "src/pyxsd_catalog/manifests/__init__.py",
             "src/pyxsd_catalog/manifests/core.toml",
+            "src/pyxsd_catalog/manifests/formats.toml",
+            "src/pyxsd_catalog/manifests/formulas.toml",
+            "src/pyxsd_catalog/manifests/profiles.toml",
+            "src/pyxsd_catalog/manifests/providers.toml",
+            "src/pyxsd_catalog/manifests/transforms.toml",
+            "src/pyxsd_catalog/manifests/ubl.toml",
+            "src/pyxsd_catalog/manifests/xrechnung.toml",
+            "src/pyxsd_catalog/manifests/resources/ubl/catalog.xml",
+            "src/pyxsd_catalog/manifests/resources/xrechnung/invoice-xhtml.xsl",
+            "src/pyxsd_catalog/manifests/resources/xrechnung/invoice.css",
         ):
             assert f"{root}/{member}" in names
         manifest = archive.extractfile(f"{root}/src/pyxsd_catalog/manifests/core.toml")

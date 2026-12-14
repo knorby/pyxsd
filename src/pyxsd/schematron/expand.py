@@ -651,8 +651,15 @@ def _supplied_parameters(
 
 
 def _parameter_name(wrapper: SourceElement) -> str:
-    """Return a valid unqualified parameter name or raise at the declaration."""
+    """Return a valid unqualified parameter name or raise at the declaration.
+
+    Surrounding whitespace is not part of the name: parameter references
+    tokenize as NCNames, so padded declarations (as in the upstream
+    EN 16931 rules) name the same parameter as their trimmed form.
+    """
     name = wrapper.attribute("name")
+    if name is not None:
+        name = name.strip()
     if not name or _PARAMETER_NAME.fullmatch(name) is None:
         raise SchematronCompileError(
             "a parameter name must be an unqualified non-empty name",

@@ -213,9 +213,25 @@ class TrustedLocalExecution:
             "COVERAGE_PROCESS_CONFIG",
             "COVERAGE_RUN",
             "DYLD_FALLBACK_LIBRARY_PATH",
+            # Operator-configured executor environment for trusted provider
+            # transports (prepared runner interpreter, confined CLI path and
+            # profile, and the PATH preflight searches). These keys are the
+            # documented server configuration surface; nothing else from the
+            # coordinator environment crosses into the worker.
+            "PATH",
+            "PYXSD_RUNNER_PYTHON",
+            "PYXSD_WEASYPRINT_CLI",
+            "PYXSD_WEASYPRINT_SANDBOX_PROFILE",
         ):
             if name in os.environ:
                 environment[name] = os.environ[name]
+        if sys.platform == "darwin" and "DYLD_FALLBACK_LIBRARY_PATH" not in environment:
+            # uvx launch removes the dyld fallback path before the server
+            # starts, but native renderer libraries on darwin are found
+            # through the standard Homebrew prefixes. Name them directly
+            # (as the prepared-runner environment already does) so trusted
+            # provider code can load them; an operator value always wins.
+            environment["DYLD_FALLBACK_LIBRARY_PATH"] = "/opt/homebrew/lib:/usr/local/lib"
         bootstrap = WORKER_BOOTSTRAP.replace("pyxsd.mcp.worker_main", "pyxsd.mcp.execution_main")
         process = await anyio.open_process(
             (

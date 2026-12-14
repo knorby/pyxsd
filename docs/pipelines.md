@@ -21,10 +21,7 @@ without executing it, choose its format explicitly, enumerate ranked
 available and blocked typed routes to a target, then run one selected route
 or one exact ordered transform chain. The same selection, route identity,
 diagnostics, and remediation apply from Python, the `pyxsd pipeline` CLI,
-and the MCP pipeline tools. The UBL invoice family in
-`examples/xrechnung` shows the same pattern on real data: it binds a UBL
-2.3 invoice once and renders HTML or PDF from that one validated document;
-follow that family's README for its pinned sources and commands.
+and the MCP pipeline tools.
 
 Two plans with the same structure, adapter kinds, and configuration digests
 have the same {py:attr}`~pyxsd.pipeline.ProcessingPlan.identity`.
@@ -336,32 +333,25 @@ Schema languages validate natively through the same plan contract: **XSD**,
 to a plan), and **JSON Schema** for imported JSON occurrences. Catalog
 profiles and association programs compose these checks without replacing
 the authoritative profile; see {doc}`associations` for discovery and
-{doc}`catalog` for records, verified resources, and resource-only locks.
+{doc}`catalog` for records, verified resources, and formula locks.
 
 ## Providers on a route
 
 A catalog transform edge names a provider record and one declared
-capability. Planning only probes descriptors; execution loads the matching
-adapter. Built-in capabilities are:
+capability. Planning probes availability without running transforms, and
+execution uses the matching adapter.
 
-| Capability | Provider | Route | Boundary |
-| --- | --- | --- | --- |
-| `transform.xslt` | {py:class}`~pyxsd.pipeline.XsltProvider` | XML (`xdm-document`) to XML (`xdm-document`) | Runs in Python, CLI, and the clean MCP worker; the stylesheet resource is verified before compilation |
-| `render.html.pdf` | {py:class}`~pyxsd.pipeline.WeasyPrintProvider` | XHTML `xdm-document` to `application/pdf` (`binary`) | Optional installed provider; in MCP it runs only through trusted-local execution |
+The built-in {py:class}`~pyxsd.pipeline.XsltProvider` supplies
+`transform.xslt`. An enabled stylesheet association becomes an XSLT candidate
+edge keyed by resolved URI and content digest, or maps to a matching catalog
+transform that names the same resource. See {doc}`providers` for capability
+probes and execution boundaries.
 
-An enabled stylesheet association becomes a built-in XSLT candidate edge
-keyed by its resolved URI and content digest, or maps to a matching catalog
-transform that names the same resource. WeasyPrint rendering never uses the
-renderer's default URL fetching: its policy URL fetcher resolves renderer
-URLs against the document's resource bag first, then through the caller's
-resource policy. Local file reads need an explicit policy, and remote
-`http`/`https`/`catalog` reads need a matching pinned resource record in a
-catalog policy, under the configured fetch budgets.
-
-The real XRechnung/UBL family under `examples/xrechnung` renders the same
-validated invoice to HTML and PDF with family-owned code; a typed
-XHTML-to-PDF route reaches the PDF step through the provider above instead
-of through a renderer-specific script.
+Pass `formula=` to `Pipeline.routes` (CLI: `--formula`) to restrict planning
+to the formula's authored implementation chains. Add `implementation=`
+(`--implementation`) to consider only one chain. The planner reports
+available and blocked routes with setup details. The run rechecks eligibility
+in its execution environment before using the selected route.
 
 ## CLI: inspect, route, compile, and run
 

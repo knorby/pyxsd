@@ -1,0 +1,119 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[requirements.ubl-invoice-xsd]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = { resource = "resource/ubl-invoice-2.3-xsd@2021-06-15" }
+setup = { summary = "Install or fetch the pinned UBL 2.3 schema closure." }
+
+[requirements.en16931-validation]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = { resource = "resource/en16931-ubl-validation@validation-1.3.16" }
+setup = { summary = "Install or fetch the pinned EN 16931 UBL validation archive." }
+
+[requirements.xrechnung-validation]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = { resource = "resource/xrechnung-ubl-validation@2.6.0" }
+setup = { summary = "Install or fetch the pinned XRechnung UBL validation archive." }
+
+[requirements.reportlab-python]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = { distribution = "pyxsd-catalog", extra = "reportlab" }
+setup = { summary = "Add the ReportLab extra to the environment that runs pyxsd.", extra = "reportlab", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[reportlab]' pyxsd-mcp" }
+
+[requirements.weasyprint-python]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = { distribution = "pyxsd-catalog", extra = "weasyprint" }
+setup = { summary = "Add the WeasyPrint extra to the environment that runs pyxsd.", extra = "weasyprint", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[weasyprint]' pyxsd-mcp" }
+
+[requirements.reportlab-runner]
+revision = "1"
+layer = "python"
+kind = "runner"
+requires = { distribution = "pyxsd-catalog", extra = "reportlab", module = "pyxsd_catalog.runners.reportlab", protocol = "1" }
+setup = { summary = "Prepare a Python environment with the ReportLab extra for the isolated runner.", extra = "reportlab", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[reportlab]' pyxsd-mcp" }
+
+[requirements.weasyprint-runner]
+revision = "1"
+layer = "python"
+kind = "runner"
+requires = { distribution = "pyxsd-catalog", extra = "weasyprint", module = "pyxsd_catalog.runners.weasyprint", protocol = "1" }
+setup = { summary = "Prepare a Python environment with the WeasyPrint extra for the isolated runner.", extra = "weasyprint", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[weasyprint]' pyxsd-mcp" }
+
+[requirements.weasyprint-cli]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "weasyprint", version = ">=62" }
+setup = { summary = "Install the WeasyPrint CLI where the executor can find it; a confinement profile is required before it can be used.", package = "weasyprint", channels = { homebrew = "brew install weasyprint", apt = "apt-get install weasyprint", manual = "https://doc.courtbouillon.org/weasyprint/stable/first_steps.html" } }
+
+[formulas.xhtml-pdf]
+revision = "1"
+description = "Render a self-contained XHTML resource package to PDF."
+input = "format/xhtml-package@1"
+output = "format/pdf@1"
+guarantees = ["preserves-resources"]
+
+[implementations.xhtml-pdf-weasyprint]
+revision = "adapter-1"
+description = "WeasyPrint implementation of the XHTML package to PDF formula."
+formula = "formula/xhtml-pdf@1"
+steps = ["transform/xhtml-pdf@1"]
+guarantees = ["preserves-resources"]
+modes = [
+  { transport = "in-process", requirements = ["requirement/weasyprint-python@1"] },
+  { transport = "cli", requirements = ["requirement/weasyprint-cli@1"] },
+  { transport = "runner", requirements = ["requirement/weasyprint-runner@1"] },
+]
+
+[formulas.xrechnung-invoice-pdf]
+revision = "1"
+description = "Render a validated XRechnung invoice to PDF."
+input = "format/ubl-invoice@1"
+output = "format/pdf@1"
+profile = "profile/xrechnung-invoice@1"
+required_bindings = ["ubl"]
+guarantees = ["valid-invoice", "preserves-lexical-values"]
+requirements = [
+  "requirement/ubl-invoice-xsd@1",
+  "requirement/en16931-validation@1",
+  "requirement/xrechnung-validation@1",
+]
+
+[formulas.xrechnung-invoice-pdf.resources]
+ubl-catalog = "resource/ubl-oasis-catalog@1"
+invoice-xhtml-xsl = "resource/ubl-invoice-xhtml-xsl@1"
+invoice-css = "resource/xrechnung-invoice-css@1"
+
+[implementations.xrechnung-reportlab]
+revision = "1"
+description = "Direct ReportLab implementation of the XRechnung invoice PDF formula."
+formula = "formula/xrechnung-invoice-pdf@1"
+steps = ["transform/xrechnung-reportlab-pdf@1"]
+guarantees = ["valid-invoice", "preserves-lexical-values"]
+modes = [
+  { transport = "in-process", requirements = ["requirement/reportlab-python@1"] },
+  { transport = "runner", requirements = ["requirement/reportlab-runner@1"] },
+]
+
+[implementations.xrechnung-xhtml-weasyprint]
+revision = "1"
+description = "XHTML composition and WeasyPrint implementation of the XRechnung invoice PDF formula."
+formula = "formula/xrechnung-invoice-pdf@1"
+steps = [
+  "transform/ubl-invoice-xhtml@1",
+  "transform/xhtml-resources@1",
+  "implementation/xhtml-pdf-weasyprint@adapter-1",
+]
+guarantees = ["valid-invoice", "preserves-lexical-values"]

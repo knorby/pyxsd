@@ -8,12 +8,13 @@ import pytest
 
 import pyxsd.providers as providers
 from pyxsd.catalog import errors
-from pyxsd.providers import base, registry
+from pyxsd.providers import base, local, registry
 
 EXPORTS = {
     base: ("ProviderAdapter", "ProviderContext", "ProviderProbe"),
     registry: ("ProviderEntry", "ProviderRegistry"),
     errors: ("ProviderProbeError", "ProviderRegistryError"),
+    local: ("ConfinementProfile", "confine_local"),
 }
 
 
@@ -63,5 +64,6 @@ def test_facade_exports_and_unknown_attribute():
             assert getattr(providers, name) is getattr(module, name)
     assert base.__all__ == sorted(EXPORTS[base])
     assert registry.__all__ == sorted(EXPORTS[registry])
+    assert local.__all__ == sorted(local.__all__)
     with pytest.raises(AttributeError, match=r"pyxsd\.providers.*unknown_export"):
         _ = providers.unknown_export

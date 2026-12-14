@@ -18,13 +18,9 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   enumerate ranked available and blocked routes to a typed target, and run
   one selected route or an exact ordered transform chain — through Python,
   the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
-  identities and remediation. Built-in XSLT routes and the optional
-  WeasyPrint XHTML-to-PDF provider (`render.html.pdf`, through a policy
-  URL fetcher) ship as provider capabilities; external providers run in
-  MCP only under trusted-local execution. Fidelity outranks directness, a
-  generic target never runs without an explicit choice, association
-  programs compose with profiles under digest-checked re-reads, and locks
-  stay resource-only.
+  identities and remediation. Select a catalog formula to restrict planning
+  to implementations of its declared contract. MCP runs built-in XSLT in
+  clean workers and external providers under trusted-local execution.
 - [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and
@@ -34,10 +30,12 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   XSD, RELAX NG, Schematron, predefined, or nested NVDL adapters, and keep
   native reports mapped to the original document.
 - [Catalog records and verified resources](https://pyxsd.knorby.com/catalog.html):
-  declare schemas, formats, profiles, transforms, providers, and resources in
-  native TOML, apply exact overrides and structural overlays, and reuse verified
-  offline resources behind portable locks. The separate `pyxsd-catalog`
-  distribution ships declarative manifests and entry-point metadata only.
+  declare schemas, formats, and profiles in TOML. Formulas specify typed
+  conversions and guarantees; independent implementations declare their
+  transform chains and setup requirements. Portable locks pin record
+  selections and verified resources, and bundles let you move that content
+  offline. The separate [official catalog](catalog/README.md) ships manifests
+  and provider adapters.
 - [Provider capability probes](https://pyxsd.knorby.com/providers.html): discover
   installed provider entry points lazily, inspect declared and observed
   capabilities, and read remediation for absent or broken adapters without

@@ -1,8 +1,10 @@
 """Trustedlocal pipeline execution, backend gating, and artifact capture safety."""
 
 import hashlib
+import importlib.util
 import json
 import os
+import sys
 import tempfile
 import time
 from io import BytesIO
@@ -29,6 +31,7 @@ from tests.mcp.test_pipeline_tools import (
     upload_files,
 )
 from tests.mcp.test_server import connected, create_workspace
+from tests.providers.provider_fakes import Point, entry_point
 
 from pyxsd.mcp.contracts import FileRef
 from pyxsd.mcp.errors import ToolError
@@ -40,7 +43,7 @@ UBL_ID = "catalog:demo/format/ubl@1"
 PDF_ID = "catalog:demo/format/pdf@1"
 TO_XHTML_ID = "catalog:demo/transform/to-xhtml@1"
 TO_PDF_ID = "catalog:demo/transform/to-pdf@1"
-WEASY_PROVIDER = "catalog:demo/provider/weasyprint@1"
+PDF_PROVIDER = "catalog:demo/provider/demo-pdf@1"
 
 FAKE_CALLS: list[str] = []
 FAKE_STATE: dict[str, object] = {"error": None}
@@ -75,11 +78,11 @@ distribution = "not-installed"
 entry_point = "demo-xslt"
 capabilities = ["transform.xslt"]
 
-[providers.weasyprint]
+[providers.demo-pdf]
 revision = "1"
 kind = "python"
-distribution = "weasyprint"
-entry_point = "pyxsd-weasyprint"
+distribution = "demo-pdf"
+entry_point = "demo-pdf"
 capabilities = ["render.html.pdf"]
 
 [resources.schema]
@@ -111,7 +114,7 @@ settings = { stylesheet = "resource/view@1" }
 revision = "1"
 input = "format/ubl@1"
 output = "format/pdf@1"
-provider = "provider/weasyprint@1"
+provider = "provider/demo-pdf@1"
 capability = "render.html.pdf"
 """
     return template.replace("__XSD_SHA__", sha(XSD)).replace("__XSLT_SHA__", sha(XSLT))
@@ -221,10 +224,20 @@ def _limits():
     return Limits(enforced=True)
 
 
-def _install_fake_provider(monkeypatch):
+@pytest.fixture
+def fake_pdf_entry_point(monkeypatch):
     FAKE_CALLS.clear()
     FAKE_STATE["error"] = None
-    monkeypatch.setattr("pyxsd.pipeline.weasyprint.WeasyPrintProvider", FakePdfProvider)
+    point = Point(entry_point("demo-pdf", f"{__name__}:FakePdfProvider"), FakePdfProvider)
+
+    def installed_entry_points(*, group):
+        assert group == "pyxsd.providers"
+        return (point,)
+
+    monkeypatch.setattr(
+        "pyxsd.providers.registry.importlib.metadata.entry_points", installed_entry_points
+    )
+    return point
 
 
 async def _pdf_route(client, workspace):
@@ -309,9 +322,7 @@ def test_builtin_only_run_needs_no_trusted_backend(tmp_path):
     anyio.run(scenario)
 
 
-def test_trusted_local_fake_provider_route_and_chain_identity(tmp_path, monkeypatch):
-    _install_fake_provider(monkeypatch)
-
+def test_trusted_local_installed_provider_route_and_chain_identity(tmp_path, fake_pdf_entry_point):
     async def scenario():
         async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
             fake = _InProcessTrusted(services.pipeline.limits)
@@ -335,7 +346,7 @@ def test_trusted_local_fake_provider_route_and_chain_identity(tmp_path, monkeypa
             provenance = ran["data"]["result"]["provenance"]
             assert provenance["route_id"] == route_id
             probe_ids = [p["provider_id"] for p in provenance["provider_probes"]]
-            assert WEASY_PROVIDER in probe_ids
+            assert PDF_PROVIDER in probe_ids
             assert [a["kind"] for a in ran["artifacts"]] == ["pipeline-output"]
             assert ran["artifacts"][0]["media_type"] == "application/pdf"
             data = await services.outputs.read(
@@ -369,13 +380,72 @@ def test_trusted_local_fake_provider_route_and_chain_identity(tmp_path, monkeypa
                 length=chained["artifacts"][0]["size"],
             )
             assert chain_data == b"%PDF-fake"
+            assert len(fake_pdf_entry_point.load.arguments) == 2
 
     anyio.run(scenario)
 
 
-def test_trusted_dispatch_gated_on_backend_not_executor_presence(tmp_path, monkeypatch):
-    _install_fake_provider(monkeypatch)
+def test_trusted_local_capability_without_installed_entry_point_is_blocked(tmp_path, monkeypatch):
+    monkeypatch.setattr("pyxsd.providers.registry.importlib.metadata.entry_points", lambda **_: ())
 
+    async def scenario():
+        async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
+            trusted = _InProcessTrusted(services.pipeline.limits)
+            services.pipeline.trusted_execution = trusted
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, pdf_files())
+            route_id = await _pdf_route(client, workspace)
+            before = await services.outputs.list()
+
+            result = await client.call_tool(
+                "pyxsd_pipeline_run",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=PDF_ID,
+                    route_id=route_id,
+                    outputs=["result.pdf"],
+                ),
+            )
+            assert trusted.calls[-1]["route_id"] == route_id
+            assert result.is_error is True
+            envelope = structured(result)
+            fault = envelope["data"]["fault"]
+            assert fault["code"] == "route-blocked", fault
+            summary = fault["details"]["error"]["remediation"]["summary"]
+            assert "install the distribution 'demo-pdf'" in summary
+            assert "entry point 'demo-pdf'" in summary
+            assert envelope["artifacts"] == []
+            assert await services.outputs.list() == before
+            assert importlib.util.find_spec("pyxsd.pipeline.weasyprint") is None
+
+    anyio.run(scenario)
+
+
+def test_clean_worker_does_not_load_installed_provider(tmp_path, fake_pdf_entry_point):
+    from tests.mcp.test_pipeline_worker import direct, make_config, make_operation, make_scene
+
+    scene = make_scene(tmp_path, files={path: text.encode() for path, text in pdf_files().items()})
+    config = make_config(scene, source_format=UBL_ID, target_format=PDF_ID)
+    output = tmp_path / "output"
+    output.mkdir()
+    operation = make_operation(
+        scene,
+        config,
+        "run",
+        transform_ids=(TO_PDF_ID,),
+        outputs=("result.pdf",),
+        output_directory=str(output),
+    )
+
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    assert raised.value.fault.code == "route-blocked"
+    assert fake_pdf_entry_point.load.arguments == []
+    assert list(output.iterdir()) == []
+
+
+def test_trusted_dispatch_gated_on_backend_not_executor_presence(tmp_path, fake_pdf_entry_point):
     async def scenario():
         async with connected(tmp_path, execution_backend="disabled") as (client, services):
             fake = _InProcessTrusted(services.pipeline.limits)
@@ -392,12 +462,12 @@ def test_trusted_dispatch_gated_on_backend_not_executor_presence(tmp_path, monke
             assert structured(result)["data"]["fault"]["code"] == "route-blocked"
             assert fake.calls == []
             assert FAKE_CALLS == []
+            assert fake_pdf_entry_point.load.arguments == []
 
     anyio.run(scenario)
 
 
-def test_trusted_provider_exception_stores_no_artifact(tmp_path, monkeypatch):
-    _install_fake_provider(monkeypatch)
+def test_trusted_provider_exception_stores_no_artifact(tmp_path, fake_pdf_entry_point):
     FAKE_STATE["error"] = RuntimeError("provider exploded")
 
     async def scenario():
@@ -421,9 +491,7 @@ def test_trusted_provider_exception_stores_no_artifact(tmp_path, monkeypatch):
     anyio.run(scenario)
 
 
-def test_destination_preflight_and_no_arbitrary_host_destination(tmp_path, monkeypatch):
-    _install_fake_provider(monkeypatch)
-
+def test_destination_preflight_and_no_arbitrary_host_destination(tmp_path, fake_pdf_entry_point):
     async def scenario():
         async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
             fake = _InProcessTrusted(services.pipeline.limits)
@@ -826,6 +894,7 @@ def test_spawn_environment_passes_fallback_but_not_broad_dyld(tmp_path, monkeypa
     from pyxsd.mcp.config import Limits
     from pyxsd.mcp.execution import TrustedLocalExecution
 
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/opt/homebrew/lib")
     monkeypatch.setenv("DYLD_LIBRARY_PATH", "/operator/override")
     captured: dict[str, object] = {}
@@ -869,6 +938,65 @@ def test_spawn_environment_passes_fallback_but_not_broad_dyld(tmp_path, monkeypa
     environment = captured["env"]
     assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib"
     assert "DYLD_LIBRARY_PATH" not in environment
+
+
+def test_spawn_environment_forwards_executor_keys_and_defaults_dyld(tmp_path, monkeypatch):
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.execution import TrustedLocalExecution
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv("DYLD_FALLBACK_LIBRARY_PATH", raising=False)
+    monkeypatch.setenv("PATH", "/prepared/bin")
+    monkeypatch.setenv("PYXSD_RUNNER_PYTHON", "/prepared/python")
+    monkeypatch.setenv("PYXSD_WEASYPRINT_CLI", "/prepared/weasyprint")
+    monkeypatch.setenv("PYXSD_WEASYPRINT_SANDBOX_PROFILE", "/prepared/profile.sb")
+    monkeypatch.setenv("PYXSD_UNRELATED_SECRET", "do-not-forward")
+    captured: dict[str, object] = {}
+
+    class _Stdin:
+        async def send(self, _frame):
+            return None
+
+        async def aclose(self):
+            return None
+
+    class _Stdout:
+        async def receive(self, _size):
+            raise anyio.EndOfStream
+
+    class _Process:
+        stdin = _Stdin()
+        stdout = _Stdout()
+        pid = 999999
+        returncode = 0
+
+        async def wait(self):
+            return None
+
+        async def aclose(self):
+            return None
+
+    async def fake_open_process(*_args, **kwargs):
+        captured.update(kwargs)
+        return _Process()
+
+    monkeypatch.setattr("pyxsd.mcp.execution.anyio.open_process", fake_open_process)
+    monkeypatch.setattr(os, "killpg", lambda *_args: None)
+    runtime = TrustedLocalExecution(tmp_path / "trusted", Limits())
+
+    async def scenario():
+        return await runtime._spawn(b"frame\n", deadline=None, cwd=str(tmp_path))
+
+    anyio.run(scenario)
+    environment = captured["env"]
+    assert environment["PATH"] == "/prepared/bin"
+    assert environment["PYXSD_RUNNER_PYTHON"] == "/prepared/python"
+    assert environment["PYXSD_WEASYPRINT_CLI"] == "/prepared/weasyprint"
+    assert environment["PYXSD_WEASYPRINT_SANDBOX_PROFILE"] == "/prepared/profile.sb"
+    assert "PYXSD_UNRELATED_SECRET" not in environment
+    # uvx launch drops the operator dyld path before the server starts; the
+    # spawn defaults the standard Homebrew prefixes instead.
+    assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib:/usr/local/lib"
 
 
 def test_pipeline_execution_request_shape_validation(tmp_path):

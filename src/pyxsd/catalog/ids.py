@@ -22,7 +22,10 @@ _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 class CatalogKind(Enum):
-    """Record kinds and their singular identity spellings."""
+    """Record kinds and their singular identity spellings.
+
+    The last three kinds are declared by manifest version 2 only.
+    """
 
     RESOURCE = "resource"
     SCHEMA = "schema"
@@ -30,11 +33,17 @@ class CatalogKind(Enum):
     PROFILE = "profile"
     TRANSFORM = "transform"
     PROVIDER = "provider"
+    FORMULA = "formula"
+    IMPLEMENTATION = "implementation"
+    REQUIREMENT = "requirement"
 
     @property
     def plural(self) -> str:
         """Return the corresponding manifest table name."""
         return f"{self.value}s"
+
+
+_V2_KINDS = frozenset({CatalogKind.FORMULA, CatalogKind.IMPLEMENTATION, CatalogKind.REQUIREMENT})
 
 
 def _token(
@@ -82,10 +91,12 @@ def _parse_text(value: str) -> str:
     return str.__str__(value)
 
 
-def _read_name(value: str, offset: int) -> tuple[CatalogKind, str, str, str, int]:
+def _read_name(value: str, offset: int, *, legacy: bool) -> tuple[CatalogKind, str, str, str, int]:
     kind_text, slash, tail = value.partition("/")
     try:
         kind = CatalogKind(kind_text)
+        if legacy and kind in _V2_KINDS:
+            raise ValueError
     except ValueError:
         raise CatalogIdentityError(f"invalid kind at position {offset}: {kind_text!r}") from None
     offset += len(kind_text) + len(slash)
@@ -131,11 +142,15 @@ class CatalogId:
         Malformed text raises :exc:`CatalogIdentityError` with the part name
         and a zero-based character position. Non-text raises :exc:`TypeError`.
         """
+        return cls._parse(value, legacy=False)
+
+    @classmethod
+    def _parse(cls, value: str, *, legacy: bool) -> Self:
         text = _parse_text(value)
         if not text.startswith(_PREFIX):
             raise CatalogIdentityError("expected 'catalog:' prefix at position 0")
         namespace, tail, offset = _read_namespace(text)
-        kind, name, _, revision_text, position = _read_name(tail, offset)
+        kind, name, _, revision_text, position = _read_name(tail, offset, legacy=legacy)
         return cls(namespace, kind, name, _token(revision_text, "revision", position))
 
     def __str__(self) -> str:
@@ -185,16 +200,20 @@ class CatalogRef:
         and a zero-based character position that counts the text as given; a
         non-string ``value`` raises :exc:`TypeError`.
         """
+        return cls._parse(value, default_namespace, legacy=False)
+
+    @classmethod
+    def _parse(cls, value: str, default_namespace: str | None = None, *, legacy: bool) -> Self:
         text = _parse_text(value)
         if text.startswith(_PREFIX):
             namespace, tail, offset = _read_namespace(text)
-            kind, name, at, revision_text, position = _read_name(tail, offset)
+            kind, name, at, revision_text, position = _read_name(tail, offset, legacy=legacy)
             revision = _token(revision_text, "revision", position) if at else None
             return cls(namespace, kind, name, revision)
         if default_namespace is None:
             raise CatalogIdentityError("relative reference requires a default_namespace")
         namespace = _token(default_namespace, "default_namespace")
-        kind, name, at, revision_text, position = _read_name(text, 0)
+        kind, name, at, revision_text, position = _read_name(text, 0, legacy=legacy)
         revision = _token(revision_text, "revision", position) if at else None
         return cls(namespace, kind, name, revision, relative=True)
 

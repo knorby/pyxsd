@@ -5,13 +5,19 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, cast
+from urllib.parse import unquote, urljoin, urlsplit
 from xml.etree.ElementTree import Element
 
-from pyxsd.catalog.errors import CatalogDefinitionError, ResourceUnavailable
+from pyxsd.catalog.errors import (
+    CatalogDefinitionError,
+    CatalogIdentityError,
+    ResourceUnavailable,
+)
+from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.records import ResourceRecord
 from pyxsd.catalog.registry import Catalog
-from pyxsd.catalog.resources import VerifiedResourceStore
+from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore
 from pyxsd.catalog.settings import FetchMode
 from pyxsd.namespaces import NamespaceContext
 from pyxsd.pipeline.errors import Remediation
@@ -91,6 +97,69 @@ class CatalogResourcePolicy:
         with policy_compilation(self.policy, root_read=root_read):
             yield
 
+    def _archive_binding(self, base: str | None) -> ResourceRecord | None:
+        """Return the archive record an including member's identity names.
+
+        A member source identity is its archive-relative URL plus the
+        archive record's canonical ID as fragment. Only that identity
+        binds a relative sibling lookup to its archive; a bare candidate
+        URL (which two archives can collide on) binds nothing.
+        """
+        if base is None:
+            return None
+        fragment = unquote(urlsplit(base).fragment)
+        if not fragment.startswith("catalog:"):
+            return None
+        try:
+            identity = CatalogId.parse(fragment)
+        except CatalogIdentityError:
+            return None
+        record = self.catalog.records.get(identity)
+        if (
+            not isinstance(record, ResourceRecord)
+            or record.url is None
+            or record.archive_entry is None
+        ):
+            return None
+        return record
+
+    def _archive_member(
+        self, location: str, *, base: str | None, purpose: ResourcePurpose, allow_network: bool
+    ) -> ResourceData | None:
+        """Return verified bytes for a sibling member in the bound archive.
+
+        Resolution is bound exclusively to the archive named by the
+        including member's identity (*base*): no other cached archive is
+        opened, indexed, or authorized for this lookup. Authorization and
+        accounting run through the bound record with the including member
+        as base, preserving the real parent/member relationship.
+        """
+        from pyxsd.catalog.fetch import _resolve_record
+
+        record = self._archive_binding(base)
+        if record is None:
+            return None
+        assert record.url is not None and record.archive_entry is not None
+        prefix = urljoin(record.url, ".")
+        if not location.startswith(prefix):
+            return None
+        entry_name = location[len(prefix) :]
+        try:
+            view = _resolve_record(
+                self,
+                record,
+                base=base,
+                purpose=purpose,
+                refresh=False,
+                allow_network=allow_network,
+            )
+        except ResourceUnavailable:
+            return None
+        archive = cast(ResolvedArchive, view.archive)
+        if entry_name not in archive.entries:
+            return None
+        return ResourceData(f"{location}#{record.id}", archive.read_member(entry_name).read_bytes())
+
     def _candidate(self, location: str) -> str | None:
         resolver = self.location_resolver
         if resolver is None:
@@ -106,6 +175,10 @@ class CatalogResourcePolicy:
         """Read a catalog ID, declared URL, or reference handled by the underlying policy.
 
         A verified remote record reports its final URL as its source identity.
+        An archive member reports its archive-relative member URL plus the
+        archive record's ID as fragment; a reference resolved against that
+        identity returns the named sibling member's verified bytes from
+        the same archive, and nothing else is opened for the lookup.
         Authorization and delegated read errors propagate.
 
         :raises ValueError: The purpose is unknown.
@@ -143,8 +216,16 @@ class CatalogResourcePolicy:
                 self, record, base=base, purpose=purpose, refresh=False, allow_network=allow_network
             )
             if record.url is not None:
-                source_id = view.final_url
-                assert source_id is not None
+                if view.archive is not None and record.archive_entry is not None:
+                    # Name the selected member by its archive-relative URL
+                    # plus the archive record identity as fragment, so a
+                    # relative include resolves against this member and
+                    # _archive_member binds the lookup to this archive.
+                    source_id = f"{urljoin(record.url, record.archive_entry)}#{record.id}"
+                else:
+                    final_url = view.final_url
+                    assert final_url is not None
+                    source_id = final_url
             else:
                 source_id = view.source
             return ResourceData(source_id, view.read_bytes())
@@ -154,6 +235,11 @@ class CatalogResourcePolicy:
             location = resolve_reference(source, base=base, resolve_symlinks=False)
         if classify_resource(location).kind != "remote":
             return self.policy.read(source, base=base, purpose=purpose)
+        member = self._archive_member(
+            location, base=base, purpose=purpose, allow_network=allow_network
+        )
+        if member is not None:
+            return member
         candidate = self._candidate(location)
         if not allow_network:
             summary = f"{location} is not a catalog resource; declare it in a manifest and run Catalog.fetch"

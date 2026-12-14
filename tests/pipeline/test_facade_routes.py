@@ -25,6 +25,7 @@ from pyxsd.catalog.overlays import ProfileOverlay
 from pyxsd.catalog.records import ActionSpec, ProfileRecord
 from pyxsd.catalog.resources import VerifiedResourceStore
 from pyxsd.pipeline import (
+    ActionStatus,
     CapabilityUnavailable,
     DestinationError,
     DocumentProvenance,
@@ -405,6 +406,75 @@ def test_compile_resolved_profile_and_catalog_references(tmp_path):
     # A catalog-only pipeline composes its default catalog policy.
     bare = Pipeline(catalog=scene.catalog, providers=scene.registry)
     assert bare.compile(resolved, document=document).terminal == "bind-invoice"
+
+
+def test_route_profile_with_independent_validations_and_bind(tmp_path):
+    scene = make_facade(tmp_path, edge("direct", declarations=PORTS))
+    document = invoice()
+    resolved = make_profile(
+        INVOICE_CHECK,
+        ActionSpec("check-second", "validate", {"schema": "schema/invoice@1"}),
+        INVOICE_BINDING,
+        bindings=("invoice",),
+    )
+    routes = scene.pipeline.routes(document, PDF, source=UBL, profile=resolved)
+    (candidate,) = routes.available
+    assert {candidate.plan.nodes[gate].action for gate in candidate.gates} == {
+        "check-invoice",
+        "check-second",
+    }
+    result = scene.pipeline.run_route(candidate, document)
+    assert result.validity is Validity.VALID
+    assert scene.calls == [transform_id("direct")]
+
+    invalid = invoice(INVALID)
+    (blocked_candidate,) = scene.pipeline.routes(
+        invalid, PDF, source=UBL, profile=resolved
+    ).available
+    invalid_result = scene.pipeline.run_route(blocked_candidate, invalid)
+    assert invalid_result.validity is Validity.INVALID
+    assert invalid_result.actions["route.transform.0"].status is ActionStatus.BLOCKED
+    assert scene.calls == [transform_id("direct")]
+
+
+def test_route_profile_with_two_validations_without_bind(tmp_path):
+    scene = make_facade(tmp_path, edge("direct"))
+    document = invoice()
+    resolved = make_profile(
+        INVOICE_CHECK,
+        ActionSpec("check-second", "validate", {"schema": "schema/invoice@1"}),
+    )
+    (candidate,) = scene.pipeline.routes(document, PDF, source=UBL, profile=resolved).available
+    assert {candidate.plan.nodes[gate].action for gate in candidate.gates} == {"profile.actions"}
+    result = scene.pipeline.run_route(candidate, document)
+    assert result.validity is Validity.VALID
+    assert scene.calls == [transform_id("direct")]
+
+
+def test_route_profile_authored_group_with_bind_gates_transform(tmp_path):
+    scene = make_facade(tmp_path, edge("direct"))
+    document = invoice()
+    resolved = make_profile(
+        ActionSpec(
+            "checks",
+            "group",
+            {
+                "mode": "all",
+                "actions": (
+                    INVOICE_CHECK,
+                    ActionSpec("check-second", "validate", {"schema": "schema/invoice@1"}),
+                    INVOICE_BINDING,
+                ),
+            },
+        ),
+        bindings=("invoice",),
+    )
+    (candidate,) = scene.pipeline.routes(document, PDF, source=UBL, profile=resolved).available
+    assert {candidate.plan.nodes[gate].action for gate in candidate.gates} == {"checks"}
+    result = scene.pipeline.run_route(candidate, document)
+    assert result.validity is Validity.VALID
+    assert result.actions["check-second"].validity is Validity.VALID
+    assert scene.calls == [transform_id("direct")]
 
 
 def test_compile_profile_argument_errors(tmp_path):

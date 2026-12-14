@@ -127,15 +127,13 @@ makes validation errors fail the command; a bare run does not write XML.
   validate every candidate with XSD, RELAX NG, Schematron, predefined, or
   nested NVDL schemas while the original document stays authoritative.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
-  schemas, formats, profiles, transforms, providers, and resources in native
-  TOML, apply exact overrides and structural overlays, and reuse verified
-  offline resources behind portable locks.
+  formats, validation profiles, and conversion formulas in TOML. Compare
+  implementations of the same formula and reuse verified resources offline
+  with portable locks. See the [official catalog README](catalog/README.md)
+  for the records and adapters that distribution ships.
 - [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
   provider entry points lazily, inspect declared and observed capabilities, and
-  read remediation for absent or broken adapters. Built-in XSLT routes run in
-  the clean worker; the optional WeasyPrint provider renders XHTML to PDF
-  through a policy-mediated URL fetcher. No provider is installed and no
-  document is executed by a probe.
+  read remediation for absent or broken adapters.
 - [Run schema-aware XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
   1.0/2.0/3.0 stylesheets, use XSD types and `xsl:import-schema`, validate
   XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or

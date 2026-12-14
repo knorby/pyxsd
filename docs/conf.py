@@ -120,6 +120,9 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.associations",
         "pyxsd.batch",
         "pyxsd.catalog",
+        "pyxsd.catalog.bundles",
+        "pyxsd.catalog.preflight",
+        "pyxsd.catalog.release",
         "pyxsd.integrations",
         "pyxsd.integrations.arrow",
         "pyxsd.integrations.dataset",
@@ -144,9 +147,9 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.pipeline.selectors",
         "pyxsd.pipeline.sinks",
         "pyxsd.pipeline.values",
-        "pyxsd.pipeline.weasyprint",
         "pyxsd.pipeline.xslt",
         "pyxsd.providers",
+        "pyxsd.providers.local",
         "pyxsd.relaxng",
         "pyxsd.relaxng.comparison",
         "pyxsd.relaxng.datatypes",
@@ -217,6 +220,7 @@ def replace_autodoc_annotations(app, what, name, obj, options, lines):
 
 
 PREFERRED_AMBIGUOUS_TARGETS = {
+    "BundleError": "pyxsd.catalog.bundles",
     "CapabilityUnavailable": "pyxsd.pipeline.errors",
     "ExecutableProviderAdapter": "pyxsd.pipeline.providers",
     "PlanDefinitionError": "pyxsd.pipeline.errors",

@@ -381,6 +381,22 @@ def test_parameter_names_follow_ncname_grammar_and_prefixes() -> None:
     assert rule.attribute("context") == "A = B and C and short long"
 
 
+def test_padded_parameter_names_are_trimmed_before_substitution() -> None:
+    body = """
+      <s:pattern abstract="true" id="abs">
+        <s:rule context="$p"/>
+      </s:pattern>
+      <s:pattern is-a="abs">
+        <s:param name=" p " value="item"/>
+      </s:pattern>
+    """
+
+    result = _expand(body)
+
+    rule = _one(_one(result.root, PATTERN_NAME), RULE_NAME)
+    assert rule.attribute("context") == "item"
+
+
 def test_unsupplied_prefixes_and_qualified_references_are_untouched() -> None:
     body = """
       <s:pattern abstract="true" id="abs">

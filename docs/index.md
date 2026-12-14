@@ -46,9 +46,9 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   sections to their schema languages: {doc}`nvdl`.
 - Discover a document's own schema, stylesheet, and catalog associations
   under explicit resource policy: {doc}`associations`.
-- Resolve catalog records and reuse verified offline resources: {doc}`catalog`.
-- Discover installed provider capabilities, run built-in XSLT or the
-  optional WeasyPrint XHTML-to-PDF route, and read remediation:
+- Resolve catalog formats, profiles, and conversion formulas, and reuse
+  verified resources offline: {doc}`catalog`.
+- Discover installed provider capabilities and diagnose missing setup:
   {doc}`providers`.
 - Run XSLT stylesheets with XSD types and source/target validation: {doc}`xslt`.
 - Process several files: {doc}`batch`.

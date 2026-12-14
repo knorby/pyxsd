@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog" prefer="public">
+  <uri name="http://docs.oasis-open.org/ubl/os-UBL-2.3/xsd/maindoc/UBL-Invoice-2.3.xsd"
+       uri="catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15"/>
+  <uri name="https://docs.oasis-open.org/ubl/os-UBL-2.3/xsd/maindoc/UBL-Invoice-2.3.xsd"
+       uri="catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15"/>
+  <system systemId="http://docs.oasis-open.org/ubl/os-UBL-2.3/xsd/maindoc/UBL-Invoice-2.3.xsd"
+          uri="catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15"/>
+  <system systemId="https://docs.oasis-open.org/ubl/os-UBL-2.3/xsd/maindoc/UBL-Invoice-2.3.xsd"
+          uri="catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15"/>
+</catalog>

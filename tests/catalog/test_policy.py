@@ -878,3 +878,174 @@ def archive_bytes():
     with zipfile.ZipFile(stream, "w") as archive:
         archive.writestr("schema.xsd", XSD)
     return stream.getvalue()
+
+
+def _archive_with_include():
+    stream = BytesIO()
+    main = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:include schemaLocation="b.xsd"/></xs:schema>'
+    )
+    included = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:element name="root" type="xs:string"/></xs:schema>'
+    )
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("dir/main.xsd", main)
+        archive.writestr("dir/b.xsd", included)
+    return stream.getvalue(), main, included
+
+
+def test_archive_member_relative_include_resolves_through_policy(tmp_path, store):
+    from urllib.parse import urljoin
+
+    content, main, included = _archive_with_include()
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=ROOT, content=content, extra='archive_entry = "dir/main.xsd"'),
+    )
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=Transport({}), resolver=Resolver()),
+        store=store,
+    )
+    selected_url = urljoin(ROOT, "dir/main.xsd")
+    # Before the archive is cached, neither its selected member nor an
+    # unrelated remote reference resolves through the archive.
+    with pytest.raises(ResourceUnavailable):
+        policy.read(selected_url, base=None, purpose="schema")
+    with pytest.raises(ResourceUnavailable):
+        policy.read("https://a.example/elsewhere.xsd", base=None, purpose="schema")
+
+    cached(store, catalog, content=content)
+    selected = policy.read(REF, base=None, purpose="schema")
+    assert selected.content == main
+    assert selected.source_id == f"{selected_url}#{REF}"
+
+    # An object without origin metadata cannot be authorized offline, so
+    # the bound sibling lookup falls through to the offline refusal.
+    record = catalog.resolve(REF)
+    metadata_path = store.cache._metadata_path(record.sha256)
+    saved_metadata = metadata_path.read_bytes()
+    metadata_path.unlink()
+    with pytest.raises(ResourceUnavailable):
+        policy.read("b.xsd", base=selected.source_id, purpose="schema")
+    metadata_path.write_bytes(saved_metadata)
+
+    sibling = policy.read("b.xsd", base=selected.source_id, purpose="schema")
+    assert sibling.content == included
+    assert sibling.source_id == f"{urljoin(ROOT, 'dir/b.xsd')}#{REF}"
+    with pytest.raises(ResourceUnavailable):
+        policy.read("https://a.example/elsewhere.xsd", base=None, purpose="schema")
+
+    schema = pyxsd.compile(REF, resource_policy=policy)
+    assert schema is not None
+
+
+def _zip_bytes(members: dict[str, bytes]) -> bytes:
+    stream = BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return stream.getvalue()
+
+
+def test_archive_member_resolution_is_bound_to_the_including_archive(tmp_path, store):
+    from urllib.parse import urljoin
+
+    url_a = "https://a.example/zips/a.zip"
+    url_b = "https://a.example/zips/dir/b.zip"
+    main_a = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:include schemaLocation="x.xsd"/></xs:schema>'
+    )
+    content_a = b"archive-a-sibling"
+    content_b = b"archive-b-sibling"
+    zip_a = _zip_bytes({"dir/main.xsd": main_a, "dir/x.xsd": content_a})
+    zip_b = _zip_bytes({"x.xsd": content_b})
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=url_a, content=zip_a, extra='archive_entry = "dir/main.xsd"'),
+        entry("second", url=url_b, content=zip_b, extra='archive_entry = "x.xsd"'),
+    )
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=Transport({}), resolver=Resolver()),
+        store=store,
+    )
+    cached(store, catalog, content=zip_a)
+    cached(store, catalog, ref=SECOND, final=url_b, content=zip_b)
+
+    selected_a = policy.read(REF, base=None, purpose="schema")
+    selected_b = policy.read(SECOND, base=None, purpose="schema")
+    # The two archives collide on one candidate URL; fragments keep each
+    # member bound to its own archive.
+    assert selected_a.source_id == f"{urljoin(url_a, 'dir/main.xsd')}#{REF}"
+    assert selected_b.source_id == f"{urljoin(url_b, 'x.xsd')}#{SECOND}"
+    assert urljoin(url_a, "dir/x.xsd") == urljoin(url_b, "x.xsd")
+
+    sibling = policy.read("x.xsd", base=selected_a.source_id, purpose="schema")
+    assert sibling.content == content_a
+    assert sibling.source_id == f"{urljoin(url_a, 'dir/x.xsd')}#{REF}"
+
+    # A bare candidate URL (no including identity) binds nothing.
+    with pytest.raises(ResourceUnavailable):
+        policy.read(urljoin(url_a, "dir/x.xsd"), base=None, purpose="schema")
+    with pytest.raises(ResourcePolicyError, match="pivot"):
+        policy.read("x.xsd", base="catalog:demo/resource/missing@1#dir/main.xsd", purpose="schema")
+    with pytest.raises(ResourceUnavailable):
+        policy.read("x.xsd", base="https://a.example/zips/dir/main.xsd#garbage", purpose="schema")
+    with pytest.raises(ResourceUnavailable):
+        policy.read(
+            "x.xsd", base=urljoin(url_a, "dir/main.xsd") + "#catalog:garbage", purpose="schema"
+        )
+    with pytest.raises(ResourceUnavailable):
+        policy.read(
+            "x.xsd",
+            base=urljoin(url_a, "dir/main.xsd") + "#catalog:demo/format/root@1",
+            purpose="schema",
+        )
+
+    # Missing sibling and archive-escaping references stay refused.
+    with pytest.raises(ResourceUnavailable):
+        policy.read("missing.xsd", base=selected_a.source_id, purpose="schema")
+    with pytest.raises(ResourceUnavailable):
+        policy.read("../../outside.xsd", base=selected_a.source_id, purpose="schema")
+
+    # Corrupting the unrelated archive cannot break this archive's lookup:
+    # it is never opened while resolving archive A's sibling.
+    record_b = catalog.resolve(SECOND)
+    object_path = store.cache.root / "objects" / "sha256" / record_b.sha256
+    original_b = object_path.read_bytes()
+    tampered = bytearray(original_b)
+    tampered[len(tampered) // 2] ^= 0xFF
+    object_path.write_bytes(bytes(tampered))
+    try:
+        again = policy.read("x.xsd", base=selected_a.source_id, purpose="schema")
+        assert again.content == content_a
+    finally:
+        store.put(
+            record_b,
+            ResourceData(record_b.url, zip_b),
+            provenance=record_b.provenance,
+            refresh=True,
+        )
+    assert object_path.read_bytes() == original_b
+
+    # Authorization runs through the bound archive with the including
+    # member as parent: a policy whose authorize() denies refuses the
+    # sibling even though the archive is cached and verified.
+    class _DenyAuthorize(RemoteResourcePolicy):
+        def authorize(self, source, *, base, purpose):
+            raise ResourcePolicyError("fixture denied archive origin")
+
+        def read(self, source, *, base, purpose):
+            return super().read(source, base=base, purpose=purpose)
+
+    denied = CatalogResourcePolicy(
+        catalog,
+        _DenyAuthorize(transport=Transport({}), resolver=Resolver()),
+        store=store,
+    )
+    with pytest.raises(ResourcePolicyError, match="denied archive origin"):
+        denied.read("x.xsd", base=selected_a.source_id, purpose="schema")

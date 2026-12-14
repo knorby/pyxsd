@@ -63,6 +63,7 @@ pyxsd-mcp
 The equivalent isolated launch is `uvx --from 'pyxsd[mcp-all]' pyxsd-mcp`.
 Arrow preview and export still run in clean workers; installing `mcp-all`
 does not enable trusted-local transforms.
+
 Native XML and JSON processing needs no integration extra. The Python
 {doc}`schemaless-data` API documents schema-free loading and JSON projection;
 it is not a separate set of native JSON MCP tools.
@@ -389,7 +390,13 @@ record paths are rejected. A
 source format must be selected explicitly (`--format`-equivalent refs are
 catalog IDs or explicit format values in the request), and a run selects
 exactly one of `route_id` or the ordered `transform_ids` list — the same
-explicit choices as the CLI in {doc}`pipelines`.
+explicit choices as the CLI in {doc}`pipelines`. Set `formula` to list routes
+for one catalog contract, or add `implementation` to consider only that chain.
+
+Make the catalog and any required adapters available to the server. For an
+isolated `uvx` launch, add the catalog distribution with `--with`, including
+the extras required by the chosen mode. A blocked route reports missing
+setup in the execution environment.
 
 Inspection, record listing, provider probes, route enumeration, compile,
 and verification are read-only. `pyxsd_catalog_fetch` is the explicit
@@ -408,10 +415,10 @@ inspectable, but with the backend disabled it returns `route-blocked` with
 remediation and retains no artifact; with `--execution-backend
 trusted-local` the same route ID runs in the trusted subprocess and its
 output is captured with the same digest and confinement checks. Launch
-trusted-local only for providers you trust (see {doc}`providers`); an
-operator-set `DYLD_FALLBACK_LIBRARY_PATH` is passed through to that
-subprocess so provisioned native libraries load, and pyxsd never sets it
-itself.
+trusted-local only for providers you trust (see {doc}`providers`). The server
+passes selected adapter configuration from its own environment to the
+trusted worker. Set executable or runner paths in the server's launch
+environment as directed by the provider's setup instructions.
 
 ## Artifacts
 

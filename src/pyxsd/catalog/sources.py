@@ -211,6 +211,34 @@ def _open_resource(resource: Traversable) -> BinaryIO:
     return cast(BinaryIO, resource.open("rb"))
 
 
+def _package_resource_bytes(anchor: str, name: str, maximum: int) -> bytes | None:
+    """Return the bounded bytes of one package-root resource, or ``None`` if absent.
+
+    The resource is read through ``importlib.resources.files(anchor)`` so
+    zip-imported packages work as well as directories. Import failures from
+    the anchor propagate unchanged, a member that is not a regular file
+    yields ``None``, and data beyond ``maximum`` bytes raises
+    :exc:`ValueError` naming the resource and the limit.
+    """
+    member = importlib.resources.files(anchor).joinpath(name)
+    if not member.is_file():
+        return None
+    parts: list[bytes] = []
+    total = 0
+    with member.open("rb") as stream:
+        while total <= maximum:
+            chunk = stream.read(maximum + 1 - total)
+            if not chunk:
+                break
+            parts.append(chunk)
+            total += len(chunk)
+    if total > maximum:
+        raise ValueError(
+            f"package resource {anchor}:{name} exceeds the {maximum}-byte release index limit"
+        )
+    return b"".join(parts)
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class PackageCatalogSource:
     """A sorted directory of TOML resources inside an installed package.

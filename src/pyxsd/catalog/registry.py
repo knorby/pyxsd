@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from operator import attrgetter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from pyxsd.catalog.errors import (
     CatalogConflict,
@@ -22,7 +22,13 @@ from pyxsd.catalog.manifest import (
     _read_manifest_stream,
     _supported_names,
 )
-from pyxsd.catalog.records import _REFERENCE_FIELDS, CatalogRecord, ManifestProvenance
+from pyxsd.catalog.records import (
+    _REFERENCE_FIELDS,
+    CatalogRecord,
+    ManifestProvenance,
+    _Record,
+    _reference_label,
+)
 from pyxsd.catalog.settings import CatalogSettings, FetchMode
 from pyxsd.catalog.sources import (
     CatalogSource,
@@ -530,20 +536,25 @@ def _check_references(
         record = selected[identity]
         source_id = provenance[identity].source_id
         for reference_field in _REFERENCE_FIELDS.get(record.id.kind, ()):
-            name = reference_field.name
-            value = getattr(record, name)
-            if reference_field.array:
-                for index, reference in enumerate(value):
-                    _check_reference(record, source_id, name, index, reference, selected, aliases)
-            elif value is not None:
-                _check_reference(record, source_id, name, None, value, selected, aliases)
+            for value, path in reference_field.values(record):
+                # Requirement tables keep their reference text as written.
+                reference = (
+                    value
+                    if isinstance(value, CatalogRef)
+                    else CatalogRef.parse(
+                        cast(str, value), default_namespace=cast("_Record", record).namespace
+                    )
+                )
+                _check_reference(
+                    record, source_id, reference_field.name, path, reference, selected, aliases
+                )
 
 
 def _check_reference(
     record: CatalogRecord,
     source_id: str,
     field_name: str,
-    index: int | None,
+    path: tuple[str | int, ...],
     reference: CatalogRef,
     selected: Mapping[str, CatalogRecord],
     aliases: Mapping[str, str],
@@ -556,11 +567,10 @@ def _check_reference(
         target = str(reference.to_id())
         if target in selected:
             return
-    label = field_name if index is None else f"{field_name}[{index}]"
     raise CatalogDefinitionError(
-        f"{record.id} from {source_id} field {label} refers to {str(reference)!r}, "
-        f"whose target {target} is not defined",
-        path=(field_name,) if index is None else (field_name, index),
+        f"{record.id} from {source_id} field {_reference_label(path)} refers to "
+        f"{str(reference)!r}, whose target {target} is not defined",
+        path=path,
     )
 
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, fields, is_dataclass
@@ -33,7 +34,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import gettempdir
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -41,6 +42,7 @@ from pyxsd.catalog.ids import CatalogKind, CatalogRef
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import (
     FormatRecord,
+    FormulaRecord,
     ProfileRecord,
     ProviderRecord,
     ResourceRecord,
@@ -60,6 +62,9 @@ from pyxsd.pipeline.presentation import (
 )
 from pyxsd.pipeline.routes import RoutePlanningError
 from pyxsd.resource_refs import resolve_reference
+
+if TYPE_CHECKING:
+    from pyxsd.catalog.preflight import SetupReport
 
 __all__ = ["main"]
 
@@ -463,6 +468,83 @@ def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None:
+    if json_mode:
+        _emit(asdict(report))
+        return
+    print(f"formula: {report.formula}")
+    if report.profile is not None:
+        print(f"profile: {report.profile}")
+    print(f"platform: {report.platform}")
+    if checked and all(
+        item.state == "available"
+        for group in (report.candidates, report.providers, report.modes)
+        for item in group
+    ):
+        print("all requirements available")
+    for candidate in report.candidates:
+        print(f"{candidate.layer}/{candidate.kind} {candidate.requirement_id} {candidate.state}")
+        if candidate.implementation_id is not None:
+            print(f"  {candidate.implementation_id} ({candidate.transport})")
+        if candidate.evidence is not None:
+            print(f"  {candidate.evidence}")
+        for item in candidate.instructions:
+            channel = "" if item.channel is None else f"{item.channel}: "
+            print(f"    {channel}{item.command}")
+    print("providers:")
+    for provider in report.providers:
+        print(f"  {provider.provider_id} {provider.state}")
+        if provider.evidence is not None:
+            print(f"    {provider.evidence}")
+        for item in provider.instructions:
+            print(f"    {item.command}")
+    print("modes:")
+    for mode in report.modes:
+        print(f"  {mode.implementation_id} ({mode.transport}) {mode.state}")
+
+
+def _cmd_catalog_setup(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.preflight import FormulaPreflight
+
+    checked = args.catalog_command == "check"
+    if checked and args.allow_network:
+        raise _UsageError("catalog check is offline-only; remove --allow-network")
+    record = _resolve_record(ctx, args.formula)
+    if not isinstance(record, FormulaRecord):
+        raise _UsageError(f"{args.formula} is not a formula record")
+    if checked:
+        settings = ctx.settings
+        search_paths = tuple(
+            entry
+            for entry in (*settings.provider_paths, *os.environ.get("PATH", "").split(os.pathsep))
+            if entry
+        )
+        preflight = FormulaPreflight(
+            ctx.catalog(),
+            ctx.store(),
+            providers=ctx.providers(),
+            policy=ctx.catalog_policy(),
+            settings=settings,
+            environment=os.environ,
+            search_paths=search_paths,
+        )
+        try:
+            implementation = args.implementation
+            if implementation is not None:
+                implementation = _catalog_ref(implementation, ctx.catalog()) or implementation
+            report = preflight.check(
+                record, implementation=implementation, transport=args.transport
+            )
+        except ValueError as error:
+            raise _UsageError(str(error)) from error
+    else:
+        report = FormulaPreflight(ctx.catalog(), ctx.store(), providers=None, policy=None).describe(
+            record
+        )
+    _print_setup(report, json_mode=args.json, checked=checked)
+    return 0
+
+
 def _cmd_catalog_fetch(ctx: _Context, args: argparse.Namespace) -> int:
     views = _fetch_views(ctx, args.refs, mutate=True)
     fetched = [
@@ -515,6 +597,77 @@ def _cmd_catalog_verify(ctx: _Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_catalog_bundle_build(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.bundles import build_bundle
+    from pyxsd.catalog.formulas import resolve_formula
+
+    if args.allow_network:
+        raise _UsageError("catalog bundle build is offline-only; remove --allow-network")
+    record = _resolve_record(ctx, args.formula)
+    if not isinstance(record, FormulaRecord):
+        raise _UsageError(f"{args.formula} is not a formula record")
+    resolved = resolve_formula(ctx.catalog(), record)
+    index = build_bundle(resolved, ctx.store(), Path(args.output), catalog=ctx.catalog())
+    if args.json:
+        _emit(asdict(index))
+    else:
+        print(f"bundle: {index.formula}")
+        print(f"output: {args.output}")
+        print(f"records: {len(index.records)}")
+        print(f"resources: {len(index.resources)}")
+    return 0
+
+
+def _cmd_catalog_import(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.bundles import import_bundle
+
+    if args.allow_network:
+        raise _UsageError("catalog import is offline-only; remove --allow-network")
+    ctx.ensure_cache_dirs()
+    report = import_bundle(Path(args.path), catalog=ctx.catalog(), store=ctx.store())
+    if args.json:
+        _emit(asdict(report))
+    else:
+        print(f"imported bundle: {report.formula}")
+        print(
+            f"resources: {len(report.resources)} imported={len(report.imported)} "
+            f"existing={len(report.existing)}"
+        )
+        for resource_id in report.imported:
+            print(f"imported {resource_id}")
+        for resource_id in report.existing:
+            print(f"existing {resource_id}")
+    return 0
+
+
+def _cmd_catalog_install(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.catalog.bundles import install_bundle
+    from pyxsd.catalog.formulas import resolve_formula
+
+    if not args.allow_network:
+        raise _UsageError("catalog install requires --allow-network to download a release bundle")
+    record = _resolve_record(ctx, args.formula)
+    if not isinstance(record, FormulaRecord):
+        raise _UsageError(f"{args.formula} is not a formula record")
+    resolved = resolve_formula(ctx.catalog(), record)
+    policy = ctx.catalog_policy()
+    ctx.ensure_cache_dirs()
+    report = install_bundle(resolved, catalog=ctx.catalog(), store=ctx.store(), policy=policy)
+    if args.json:
+        _emit(asdict(report))
+    else:
+        print(f"installed bundle: {report.formula}")
+        print(
+            f"resources: {len(report.resources)} imported={len(report.imported)} "
+            f"existing={len(report.existing)}"
+        )
+        for resource_id in report.imported:
+            print(f"imported {resource_id}")
+        for resource_id in report.existing:
+            print(f"existing {resource_id}")
+    return 0
+
+
 def _read_lock(path_text: str):
     from pyxsd.catalog.lock import CatalogLock
 
@@ -534,7 +687,8 @@ def _lock_change_dicts(changes) -> list[dict[str, Any]]:
 
 
 def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
-    from pyxsd.catalog.lock import CatalogLock
+    from pyxsd.catalog.lock import CatalogLock, select_lock
+    from pyxsd.catalog.records import FormulaRecord, ImplementationRecord
 
     lock_path = Path(args.lock)
     if lock_path.exists():
@@ -545,29 +699,45 @@ def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
             remediation="Remove the existing lock file or run 'catalog lock update' to refresh it.",
         )
     catalog = ctx.catalog()
-    profile = _resolve_record(ctx, args.refs[0])
-    if not isinstance(profile, ProfileRecord):
-        raise _UsageError("the first REF for 'catalog lock create' must be a profile")
+    record = _resolve_record(ctx, args.refs[0])
+    if not isinstance(record, (ProfileRecord, FormulaRecord)):
+        raise _UsageError("the first REF for 'catalog lock create' must be a profile or a formula")
+    implementation = None
+    if args.implementation is not None:
+        implementation = _resolve_record(ctx, args.implementation)
+        if not isinstance(implementation, ImplementationRecord):
+            raise _UsageError("--implementation must name an implementation record")
+    # Selection problems are argument errors in every surface; a formula that
+    # does not resolve is a catalog problem and keeps its own diagnostic.
+    try:
+        target = select_lock(catalog, record, implementation)
+    except ValueError as error:
+        raise _UsageError(str(error)) from error
     views = _fetch_views(ctx, args.refs[1:], mutate=True) if len(args.refs) > 1 else ()
     view_ids = {str(view.record_id) for view in views}
     aliases = [
         key
         for key, target in sorted(catalog.aliases.items())
-        if target == str(profile.id) or target in view_ids
+        if target == str(record.id) or target in view_ids
     ]
-    lock = CatalogLock.create(catalog, profile, aliases=aliases, resources=views)
+    lock = CatalogLock._record_selection(catalog, target, aliases, None, views)
     lock_path.write_text(lock.to_json(), encoding="utf-8")
+    locked = sorted(json.loads(lock.to_json())["resources"])
+    if isinstance(record, FormulaRecord):
+        selection = {
+            "formula": str(record.id),
+            "implementation": None if implementation is None else str(implementation.id),
+        }
+        summary = f"formula={record.id} implementation={selection['implementation']}"
+    else:
+        selection = {"profile": str(record.id)}
+        summary = f"profile={record.id}"
     if args.json:
         _emit(
-            {
-                "lock": str(lock_path),
-                "profile": str(profile.id),
-                "resources": sorted(view_ids),
-                "lock_json": lock.to_json(),
-            }
+            {"lock": str(lock_path), **selection, "resources": locked, "lock_json": lock.to_json()}
         )
     else:
-        print(f"created {lock_path} profile={profile.id} resources={len(views)}")
+        print(f"created {lock_path} {summary} resources={len(locked)}")
     return 0
 
 
@@ -576,7 +746,8 @@ def _cmd_lock_verify(ctx: _Context, args: argparse.Namespace) -> int:
         raise _UsageError("catalog lock verify is offline-only; remove --allow-network")
     lock = _read_lock(args.lock)
     changes = lock.verify(ctx.catalog())
-    lock.resolve(ctx.catalog(), policy=ctx.catalog_policy())
+    if lock.version == 1:
+        lock.resolve(ctx.catalog(), policy=ctx.catalog_policy())
     if args.json:
         _emit({"lock": args.lock, "changes": _lock_change_dicts(changes)})
     else:
@@ -586,7 +757,9 @@ def _cmd_lock_verify(ctx: _Context, args: argparse.Namespace) -> int:
 
 def _cmd_lock_update(ctx: _Context, args: argparse.Namespace) -> int:
     lock = _read_lock(args.lock)
-    views = _fetch_views(ctx, args.refs, mutate=True)
+    if lock.version == 1 and not args.refs:
+        raise _UsageError("the following arguments are required: REF")
+    views = _fetch_views(ctx, args.refs, mutate=True) if args.refs else ()
     updated = lock.update(ctx.catalog(), resources=views)
     Path(args.lock).write_text(updated.lock.to_json(), encoding="utf-8")
     changes = _lock_change_dicts(updated.changes)
@@ -827,6 +1000,11 @@ def _routes_human(payload: dict[str, Any]) -> None:
         for route in routes:
             steps = " -> ".join(step["transform_id"] for step in route["steps"])
             print(f"  {route['id']}: {steps}")
+            if route["formula_id"] is not None:
+                print(f"    formula: {route['formula_id']}")
+                print(f"    implementation: {route['implementation_id']}")
+                if route["transport"] is not None:
+                    print(f"    transport: {route['transport']}")
             for item in route["remediation"]:
                 print(f"    remediation: {item['summary']}")
 
@@ -844,6 +1022,7 @@ def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
         source=source,
         profile=profile,
         association_settings=_settings(args, "off"),
+        **_formula_filters(ctx, args),
     )
     payload = asdict(present_routes(routes))
     if args.json:
@@ -851,6 +1030,13 @@ def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
     else:
         _routes_human(payload)
     return 0
+
+
+def _formula_filters(ctx: _Context, args: argparse.Namespace) -> dict[str, CatalogRef | str | None]:
+    return {
+        key: None if text is None else _catalog_ref(text, ctx.catalog()) or text
+        for key, text in (("formula", args.formula), ("implementation", args.implementation))
+    }
 
 
 def _cmd_pipeline_compile(ctx: _Context, args: argparse.Namespace) -> int:
@@ -1010,6 +1196,10 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
         raise _UsageError(
             "--route and --transform are mutually exclusive execution choices; pass exactly one"
         )
+    if args.transform and (args.formula is not None or args.implementation is not None):
+        raise _UsageError(
+            "--formula and --implementation are route filters, not --transform options"
+        )
     destinations = _parse_destinations(args.output, bool(args.overwrite))
     pipeline = ctx.pipeline()
     declared = _format_from_text(ctx, args.format) if args.format is not None else None
@@ -1018,35 +1208,32 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
     target = _format_from_text(ctx, args.to)
     profile = _profile_ref(ctx, args.profile) if args.profile is not None else None
     settings = _settings(args, "off")
+    filters = _formula_filters(ctx, args)
     if args.route is None and not args.transform:
         routes = pipeline.routes(
-            document, target, source=source, profile=profile, association_settings=settings
+            document,
+            target,
+            source=source,
+            profile=profile,
+            association_settings=settings,
+            **filters,
         )
         raise _AmbiguousRoute(asdict(present_routes(routes)))
-    # Execution may store verified resources (for example a catalog
-    # stylesheet fetched during rematerialization); create cache
-    # directories only now that a transform is about to run.
-    ctx.ensure_cache_dirs()
     if args.route is not None:
-        routes = pipeline.routes(
-            document, target, source=source, profile=profile, association_settings=settings
+        candidate = pipeline._select_route(
+            args.route,
+            document,
+            target,
+            source=source,
+            profile=profile,
+            association_settings=settings,
+            **filters,
         )
-        candidate = next(
-            (item for item in (*routes.available, *routes.blocked) if item.id == args.route),
-            None,
-        )
-        if candidate is None:
-            raise RoutePlanningError(
-                "route-unknown",
-                f"route {args.route!r} is not among the routes reconstructed for this "
-                "document with the given format/profile/hint/group/base/catalog settings",
-                remediation=Remediation(
-                    "Run 'pipeline routes' with the same options and pass one of the "
-                    "returned route IDs with --route."
-                ),
-            )
+        if candidate.formula_id is None:
+            ctx.ensure_cache_dirs()
         result = pipeline.run_route(candidate, document)
     else:
+        ctx.ensure_cache_dirs()
         _precheck_chain_output(ctx, list(args.transform), target)
         result = pipeline.run_transforms(
             document,
@@ -1072,6 +1259,11 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
         print("validity: valid" if dto.validity == "valid" else f"validity: {dto.validity}")
         assert dto.provenance is not None
         print(f"route: {dto.provenance.route_id}")
+        if dto.provenance.formula_id is not None:
+            print(f"formula: {dto.provenance.formula_id}")
+            print(f"implementation: {dto.provenance.implementation_id}")
+            if dto.provenance.transport is not None:
+                print(f"transport: {dto.provenance.transport}")
         for output in outputs:
             print(f"{output['name']}: {output['path']} ({output['bytes']} bytes)")
     return 0
@@ -1151,6 +1343,19 @@ def _build_parser() -> argparse.ArgumentParser:
     ).add_argument("ref", metavar="REF")
     leaf(
         catalog_commands.add_parser(
+            "info", parents=[parent], help="Describe declared formula setup"
+        ),
+        _cmd_catalog_setup,
+    ).add_argument("formula", metavar="REF")
+    check_parser = leaf(
+        catalog_commands.add_parser("check", parents=[parent], help="Check formula setup offline"),
+        _cmd_catalog_setup,
+    )
+    check_parser.add_argument("formula", metavar="REF")
+    check_parser.add_argument("--implementation", metavar="REF")
+    check_parser.add_argument("--transport", choices=("in-process", "cli", "runner", "http"))
+    leaf(
+        catalog_commands.add_parser(
             "fetch", parents=[parent], help="Fetch resources into the cache"
         ),
         _cmd_catalog_fetch,
@@ -1160,6 +1365,33 @@ def _build_parser() -> argparse.ArgumentParser:
         _cmd_catalog_verify,
     ).add_argument("refs", nargs="+", metavar="REF")
 
+    bundle = catalog_commands.add_parser("bundle", help="Build verified content bundles")
+    bundle_commands = bundle.add_subparsers(
+        dest="bundle_command", required=True, parser_class=_Parser
+    )
+    build_bundle_parser = leaf(
+        bundle_commands.add_parser(
+            "build", parents=[parent], help="Build a formula content bundle offline"
+        ),
+        _cmd_catalog_bundle_build,
+    )
+    build_bundle_parser.add_argument("formula", metavar="REF")
+    build_bundle_parser.add_argument("--output", required=True, metavar="PATH")
+    leaf(
+        catalog_commands.add_parser(
+            "import", parents=[parent], help="Import a verified content bundle offline"
+        ),
+        _cmd_catalog_import,
+    ).add_argument("path", metavar="PATH")
+    leaf(
+        catalog_commands.add_parser(
+            "install",
+            parents=[parent],
+            help="Install a version-matched release bundle for one formula",
+        ),
+        _cmd_catalog_install,
+    ).add_argument("formula", metavar="REF")
+
     lock = catalog_commands.add_parser("lock", help="Create and verify catalog locks")
     lock_commands = lock.add_subparsers(dest="lock_command", required=True, parser_class=_Parser)
     create_parser = leaf(
@@ -1168,6 +1400,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     create_parser.add_argument("lock", metavar="LOCK")
     create_parser.add_argument("refs", nargs="+", metavar="REF")
+    create_parser.add_argument(
+        "--implementation",
+        metavar="REF",
+        help="Implementation catalog reference; requires a formula as the first REF",
+    )
     verify_lock_parser = leaf(
         lock_commands.add_parser("verify", parents=[parent], help="Verify a lock file"),
         _cmd_lock_verify,
@@ -1178,7 +1415,7 @@ def _build_parser() -> argparse.ArgumentParser:
         _cmd_lock_update,
     )
     update_parser.add_argument("lock", metavar="LOCK")
-    update_parser.add_argument("refs", nargs="+", metavar="REF")
+    update_parser.add_argument("refs", nargs="*", metavar="REF")
 
     providers = commands.add_parser("providers", help="Probe provider adapters")
     provider_commands = providers.add_subparsers(
@@ -1256,6 +1493,11 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--to", required=True, metavar="FORMAT", help="Target format reference")
     run_parser.add_argument("--format", metavar="REF", help="Explicit source format reference")
     run_parser.add_argument("--profile", metavar="REF", help="Profile catalog reference")
+    for route_parser in (routes_parser, run_parser):
+        route_parser.add_argument("--formula", metavar="REF", help="Filter by formula reference")
+        route_parser.add_argument(
+            "--implementation", metavar="REF", help="Filter a formula by implementation reference"
+        )
     run_parser.add_argument(
         "--output",
         action="append",

@@ -8,7 +8,7 @@ from dataclasses import MISSING, Field, dataclass, fields
 from hashlib import sha256
 from io import BytesIO
 from types import MappingProxyType
-from typing import BinaryIO, NamedTuple, TypeAlias
+from typing import BinaryIO, Literal, NamedTuple, TypeAlias, cast
 
 from pyxsd.catalog.errors import (
     CatalogCompatibilityError,
@@ -21,16 +21,21 @@ from pyxsd.catalog.records import (
     ActionSpec,
     CatalogRecord,
     FormatRecord,
+    FormulaRecord,
+    ImplementationMode,
+    ImplementationRecord,
     ManifestProvenance,
     NativeValue,
     PackageLocator,
     ProfileRecord,
     ProviderRecord,
+    RequirementRecord,
     ResourceRecord,
     SchemaRecord,
     TransformRecord,
     _freeze_extensions,
     _nonblank_text,
+    _ref,
 )
 from pyxsd.pipeline.errors import Remediation
 from pyxsd.schemaless.toml_document import from_toml
@@ -41,7 +46,15 @@ __all__ = ["Manifest", "ManifestReader"]
 _Table: TypeAlias = dict[str, NativeTomlValue]
 _Extensions: TypeAlias = Mapping[str, Mapping[str, NativeValue]]
 _RecordType: TypeAlias = type[
-    ResourceRecord | SchemaRecord | FormatRecord | ProfileRecord | TransformRecord | ProviderRecord
+    ResourceRecord
+    | SchemaRecord
+    | FormatRecord
+    | ProfileRecord
+    | TransformRecord
+    | ProviderRecord
+    | FormulaRecord
+    | ImplementationRecord
+    | RequirementRecord
 ]
 _RECORDS: dict[str, _RecordType] = {
     CatalogKind.RESOURCE.plural: ResourceRecord,
@@ -50,19 +63,42 @@ _RECORDS: dict[str, _RecordType] = {
     CatalogKind.PROFILE.plural: ProfileRecord,
     CatalogKind.TRANSFORM.plural: TransformRecord,
     CatalogKind.PROVIDER.plural: ProviderRecord,
+    CatalogKind.FORMULA.plural: FormulaRecord,
+    CatalogKind.IMPLEMENTATION.plural: ImplementationRecord,
+    CatalogKind.REQUIREMENT.plural: RequirementRecord,
 }
-_ROOT_KEYS = (
+_ENVELOPE_KEYS = (
     "catalog_version",
     "namespace",
     "manifest_revision",
     "aliases",
     "required_extensions",
     "extensions",
-    *_RECORDS,
 )
+_V1_TABLES = (
+    CatalogKind.RESOURCE.plural,
+    CatalogKind.SCHEMA.plural,
+    CatalogKind.FORMAT.plural,
+    CatalogKind.PROFILE.plural,
+    CatalogKind.TRANSFORM.plural,
+    CatalogKind.PROVIDER.plural,
+)
+# Version 1 stays strict: its root keys are exactly the original set, and the
+# formula, implementation, and requirement tables need version 2.
+_ROOT_KEYS_BY_VERSION: Mapping[int, tuple[str, ...]] = {
+    1: (*_ENVELOPE_KEYS, *_V1_TABLES),
+    2: (
+        *_ENVELOPE_KEYS,
+        *_V1_TABLES,
+        CatalogKind.FORMULA.plural,
+        CatalogKind.IMPLEMENTATION.plural,
+        CatalogKind.REQUIREMENT.plural,
+    ),
+}
 _RECORD_CONTEXT = frozenset(("namespace", "name", "revision", "provenance", "extension_data"))
 _REMEDIATION_ARRAYS = ("capabilities", "configuration_keys", "documentation_links", "alternatives")
 _REMEDIATION_KEYS = ("summary", "adapter_id", *_REMEDIATION_ARRAYS)
+_MODE_KEYS = ("transport", "requirements")
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -124,7 +160,13 @@ class ManifestReader:
         entry_point: str | None = None,
         manifest_path: str | None = None,
     ) -> Manifest:
-        """Decode *source* and validate the version-1 catalog contract.
+        """Decode *source* and validate the versioned catalog contract.
+
+        Version 1 accepts the resource, schema, format, profile, transform,
+        and provider tables and rejects every other root key. Version 2 keeps
+        those tables and adds formulas, implementations, and requirements;
+        it is rejected by readers that support version 1 only. Either way the
+        records of one table are read in document order.
 
         ``source_id`` names the input in TOML diagnostics. Records share the
         SHA-256 of the exact input bytes and the optional location and
@@ -212,11 +254,11 @@ def _read_manifest_bytes(
         digest = sha256(stream.getbuffer()).hexdigest()
 
     version = _required(root, "catalog_version", "")
-    if type(version) is not int or version != 1:
+    if type(version) is not int or version not in _ROOT_KEYS_BY_VERSION:
         raise CatalogCompatibilityError(
-            f"found catalog_version {version!r}; supported version is 1 at /catalog_version"
+            f"found catalog_version {version!r}; supported versions are 1 and 2 at /catalog_version"
         )
-    _reject_unknown(root, _ROOT_KEYS, "")
+    _reject_unknown(root, _ROOT_KEYS_BY_VERSION[version], "")
     namespace_value = _required(root, "namespace", "")
     revision_value = _required(root, "manifest_revision", "")
     namespace = _identity_token(namespace_value, "namespace", "/namespace")
@@ -225,7 +267,7 @@ def _read_manifest_bytes(
         root.get("required_extensions", []), _supported_names(supported_extensions)
     )
     extension_data = _extensions(root.get("extensions", {}))
-    aliases = _aliases(root.get("aliases", {}), namespace)
+    aliases = _aliases(root.get("aliases", {}), namespace, legacy=version == 1)
     provenance = ManifestProvenance(
         source_id,
         sha256=digest,
@@ -385,14 +427,14 @@ def _extensions(value: NativeTomlValue) -> _Extensions:
     return _freeze_extensions(extensions)
 
 
-def _aliases(value: NativeTomlValue, namespace: str) -> Mapping[str, CatalogRef]:
+def _aliases(value: NativeTomlValue, namespace: str, *, legacy: bool) -> Mapping[str, CatalogRef]:
     aliases = {}
     for key, target in _table(value, "/aliases").items():
         pointer = _pointer("/aliases", key)
         target_text = _text(target, "alias target", pointer)
         try:
-            alias = CatalogRef.parse(key, default_namespace=namespace)
-            ref = CatalogRef.parse(target_text, default_namespace=namespace)
+            alias = CatalogRef._parse(key, default_namespace=namespace, legacy=legacy)
+            ref = CatalogRef._parse(target_text, default_namespace=namespace, legacy=legacy)
         except CatalogIdentityError as error:
             raise CatalogDefinitionError(
                 f"invalid alias {key!r}: {error}", pointer=pointer
@@ -473,11 +515,47 @@ def _record(
         values["actions"] = _actions(table["actions"], _pointer(pointer, "actions"))
     if record_type is ProviderRecord and "remediation" in table:
         values["remediation"] = _remediation(table["remediation"], _pointer(pointer, "remediation"))
+    if record_type is ImplementationRecord and "modes" in table:
+        values["modes"] = _modes(table["modes"], _pointer(pointer, "modes"), namespace)
     # Dynamic keys and required arguments were checked against the selected
     # dataclass; its constructor still validates every supplied value.
     construct: Callable[..., CatalogRecord] = record_type
     with _at(pointer):
         return construct(namespace, name, revision, provenance=provenance, **values)
+
+
+def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[ImplementationMode, ...]:
+    result = []
+    for index, member in enumerate(_array(value, pointer)):
+        mode_pointer = _pointer(pointer, index)
+        table = _table(member, mode_pointer)
+        _reject_unknown(table, _MODE_KEYS, mode_pointer)
+        transport = _text(
+            _required(table, "transport", mode_pointer),
+            "transport",
+            _pointer(mode_pointer, "transport"),
+        )
+        requirements = _array(table.get("requirements", []), _pointer(mode_pointer, "requirements"))
+        # Mode errors carry a path relative to their mode, like action errors.
+        with _at(mode_pointer):
+            result.append(
+                ImplementationMode(
+                    cast(Literal["in-process", "cli", "runner", "http"], transport),
+                    _mode_requirements(requirements, namespace),
+                )
+            )
+    return tuple(result)
+
+
+def _mode_requirements(values: list[NativeTomlValue], namespace: str) -> tuple[CatalogRef, ...]:
+    refs = []
+    for offset, item in enumerate(values):
+        if not isinstance(item, str):
+            raise CatalogDefinitionError(
+                f"requirements[{offset}] must be a string", path=("requirements", offset)
+            )
+        refs.append(_ref(item, namespace, CatalogKind.REQUIREMENT, "requirements", offset))
+    return tuple(refs)
 
 
 def _actions(value: NativeTomlValue, pointer: str) -> tuple[ActionSpec, ...]:

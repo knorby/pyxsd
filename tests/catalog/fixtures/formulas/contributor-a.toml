@@ -1,0 +1,55 @@
+# Version-2 contributor catalog: a styled two-step implementation of the
+# base catalog's bar-to-foo formula, with its own template and requirements.
+catalog_version = 2
+namespace = "demo"
+manifest_revision = "3"
+
+[formats.foo-html]
+revision = "1"
+representation = "xdm-document"
+media_type = "text/html"
+
+[resources.a-template]
+revision = "1"
+path = "a-template.xsl"
+sha256 = "6295d99118fb818ca14245c4f22c8004d26f1b915e6110d3e01b43323b4e2c0b"
+media_type = "application/xslt+xml"
+
+[requirements.a-data]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = { resource = "resource/a-template@1" }
+setup = { summary = "Fetch the contributor template." }
+
+[requirements.a-runner]
+revision = "1"
+layer = "python"
+kind = "runner"
+requires = { distribution = "demo-tools", extra = "styled", module = "demo_tools.styled", protocol = "1" }
+setup = { summary = "Prepare the isolated runner environment.", project = "uv run --no-project --with 'demo-tools[styled]' -- python -m demo_tools.styled" }
+
+[transforms.a-bar-to-html]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "render"
+required_bindings = ["bar"]
+settings = { stylesheet = "resource/a-template@1" }
+
+[transforms.a-html-to-foo]
+revision = "1"
+input = "format/foo-html@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[implementations.bar-to-foo-styled]
+revision = "1"
+formula = "formula/bar-to-foo@1"
+steps = ["transform/a-bar-to-html@1", "transform/a-html-to-foo@1"]
+guarantees = ["keeps-bar-ids", "keeps-values", "keeps-layout"]
+modes = [
+  { transport = "runner", requirements = ["requirement/a-runner@1", "requirement/a-data@1"] },
+]

@@ -15,7 +15,6 @@ import pytest
 
 import pyxsd.pipeline as pipeline
 from pyxsd.catalog.records import FormatRecord
-from pyxsd.pipeline import weasyprint as weasyprint_module
 from pyxsd.pipeline import xslt as xslt_module
 from pyxsd.pipeline_cli import _build_parser
 from pyxsd.pipeline_cli import main as pipeline_cli_main
@@ -106,8 +105,6 @@ EXPECTED_PIPELINE_ALL = (
     "ValidationReport",
     "ValidatorAdapter",
     "Validity",
-    "WeasyPrintProvider",
-    "WeasyPrintTransform",
     "XPathSelector",
     "XmlFileSink",
     "XsdBinding",
@@ -128,8 +125,6 @@ D6_TEST_FILES = {
     "test_actions.py",
     "test_association_compilation.py",
     "test_xslt_provider.py",
-    "test_weasyprint.py",
-    "test_weasyprint_integration.py",
     "test_routes.py",
     "test_facade_routes.py",
     "test_presentation.py",
@@ -138,7 +133,6 @@ D6_TEST_FILES = {
     "test_pipeline_execution.py",
     "test_pipeline_tools.py",
     "test_pipeline_worker.py",
-    "test_pipeline_provider_integration.py",
     "test_public_pipeline.py",
     "test_pipeline_documentation.py",
 }
@@ -238,7 +232,6 @@ def test_public_api_modules_pin_only_supported_pipeline_roots():
         "pyxsd.pipeline.selectors",
         "pyxsd.pipeline.sinks",
         "pyxsd.pipeline.values",
-        "pyxsd.pipeline.weasyprint",
         "pyxsd.pipeline.xslt",
     } <= modules
     # Internal seams and unrelated entry points are not supported roots.
@@ -259,10 +252,10 @@ def test_documented_cli_commands_match_parser_and_cover_every_leaf():
         # proves every documented command and option exists.
         parser.parse_args(argv)
     # Normalize: pipeline/providers/catalog leaves are (root, leaf) except
-    # catalog lock leaves are (catalog, lock, leaf).
+    # catalog lock and bundle leaves are (catalog, group, leaf).
     normalized = set()
     for argv in documented:
-        if argv[:2] == ["catalog", "lock"]:
+        if argv[:2] in (["catalog", "lock"], ["catalog", "bundle"]):
             normalized.add(tuple(argv[:3]))
         else:
             normalized.add(tuple(argv[:2]))
@@ -348,8 +341,8 @@ def test_format_and_provider_support_matrices_are_complete():
     # Built-in provider capabilities come from the provider modules.
     assert xslt_module._CAPABILITY in providers
     assert xslt_module._CAPABILITY in pipelines
-    assert weasyprint_module._CAPABILITY in providers
-    assert weasyprint_module._CAPABILITY in pipelines
+    assert "render.html.pdf" not in providers
+    assert "render.html.pdf" not in pipelines
     # Supported schema languages are named explicitly, not implied.
     for language in ("XSD", "RELAX NG", "Schematron", "NVDL", "JSON Schema"):
         assert language in pipelines
@@ -447,24 +440,26 @@ def test_provider_guidance_has_no_automatic_install_or_version_lock_example():
     assert not re.search(
         r"automatically installs (?:a |the )?(?:provider|weasyprint)", combined, re.I
     )
-    # The provisioned native-library requirement is operator-supplied.
-    assert "DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib" in providers
-    assert "does not set" in _normalized(providers) or "never sets" in _normalized(providers)
+    normalized = _normalized(providers)
+    assert "operators supply" in normalized and "native prerequisites" in normalized
+    assert "provider's installation documentation" in normalized
 
 
-def test_catalog_lock_is_resource_only():
+def test_catalog_lock_records_formula_selection_without_provider_releases():
     normalized = _normalized(_read("docs/catalog.md"))
-    assert "resource-only" in normalized
+    assert "resource-only" not in normalized
+    assert "lock version `2`" in normalized
+    assert "lock version `1`" in normalized
+    assert "resource_refs" in normalized and "steps" in normalized
+    assert "implementation" in normalized and "formula" in normalized
     assert "provider release" in normalized
     assert "never" in normalized and "lock" in normalized
 
 
-def test_relevant_example_family_is_linked_by_data_source():
-    pipelines = _read("docs/pipelines.md")
-    assert "examples/xrechnung" in pipelines
-    assert "UBL" in pipelines
-    # Organized by data source family, not an umbrella example registry.
-    assert "examples/healthcare" not in pipelines
+def test_rendering_examples_link_the_invoice_family_by_data_source():
+    rendering_examples = _read("docs/rendering-examples.md")
+    assert "examples/xrechnung" in rendering_examples
+    assert "UBL" in rendering_examples
 
 
 def test_index_readme_and_changelog_register_routes():
@@ -473,10 +468,10 @@ def test_index_readme_and_changelog_register_routes():
     )
     readme = _normalized(_read("README.md"))
     assert "route" in readme
-    assert "weasyprint" in readme
+    assert "formula" in readme and "catalog/readme.md" in readme
     changelog = _normalized(_read("CHANGELOG.md"))
     assert "typed" in changelog and "route" in changelog
-    assert "weasyprint" in changelog
+    assert "formula" in changelog and "implementation" in changelog
 
 
 def test_inspection_surface_is_lazy_in_a_fresh_interpreter():

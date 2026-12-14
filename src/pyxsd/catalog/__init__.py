@@ -1,19 +1,30 @@
 """Declare catalog records in native TOML and resolve verified resources offline.
 
-A catalog manifest declares six record kinds in declarative TOML:
-resources, schemas, formats, profiles, transforms, and providers. Explicit
-sources are the default; installed entry points are enumerated only by
-:meth:`Catalog.discover`. Resolution is deterministic: canonical records are
-indexed before named overrides and aliases, so source enumeration order never
-selects a duplicate. :class:`VerifiedResourceStore` reuses verified bytes
-offline from a content-addressed cache, and :class:`CatalogLock` records the
-selected manifest, record, overlay, and resource identity for a later run.
+A version-1 catalog manifest declares six record kinds in declarative TOML:
+resources, schemas, formats, profiles, transforms, and providers. A
+version-2 manifest keeps those tables and adds three: formulas state a typed
+conversion contract, implementations are authored ways to satisfy one, and
+requirements name what an execution environment needs. :func:`resolve_formula`
+checks every implementation chain of one formula without probing any tool.
+Explicit sources are the default; installed entry points are enumerated only
+by :meth:`Catalog.discover`. Resolution is deterministic: canonical records
+are indexed before named overrides and aliases, so source enumeration order
+never selects a duplicate. :class:`VerifiedResourceStore` reuses verified
+bytes offline from a content-addressed cache, and :class:`CatalogLock`
+records the selected manifest, record, overlay, and resource identity for a
+later run. :func:`build_bundle` writes one formula's declared content
+closure as a verified ``.tar.zst`` bundle, and :func:`import_bundle`
+verifies the whole bundle against trusted catalog records before importing
+it offline. :func:`install_bundle` downloads the one release asset pinned
+for the installed catalog release and imports it through the same
+verification.
 :class:`XmlCatalogResolver` maps identifiers through the supported OASIS XML
 Catalogs 1.1 URI subset without fetching anything.
 
 Importing this package performs no provider enumeration, network access, or
-installation. Implementation modules remain importable for the library but are
-not supported deep import paths; use only the names exported here.
+installation. Use the names exported here or the setup API in
+:mod:`pyxsd.catalog.preflight`. Other implementation modules are not supported
+deep import paths.
 
 A :class:`Catalog` is immutable and read-only after :meth:`Catalog.load` or
 :meth:`Catalog.discover`, and it is safe to share for lookups. One catalog
@@ -31,6 +42,12 @@ __all__ = [
     "ActionValue",
     "AddAction",
     "ArchiveEntry",
+    "BundleCodecUnavailable",
+    "BundleError",
+    "BundleIndex",
+    "BundleLicense",
+    "BundleReport",
+    "BundleResource",
     "Catalog",
     "CatalogCompatibilityError",
     "CatalogConflict",
@@ -51,6 +68,10 @@ __all__ = [
     "FetchMode",
     "FileCatalogSource",
     "FormatRecord",
+    "FormulaPreflight",
+    "FormulaRecord",
+    "ImplementationMode",
+    "ImplementationRecord",
     "LayeredSettings",
     "LockChange",
     "LockUpdate",
@@ -69,9 +90,13 @@ __all__ = [
     "ProviderProbeError",
     "ProviderRecord",
     "ProviderRegistryError",
+    "ReleaseAsset",
+    "ReleaseIndex",
     "RemoveAction",
     "ReplaceAction",
+    "RequirementRecord",
     "ResolvedArchive",
+    "ResolvedFormula",
     "ResolvedProfile",
     "ResolvedResource",
     "ResourceCache",
@@ -83,16 +108,38 @@ __all__ = [
     "ResourceVerificationError",
     "SchemaRecord",
     "SettingsOverride",
+    "SetupCandidate",
+    "SetupInstruction",
+    "SetupMode",
+    "SetupProvider",
+    "SetupReport",
     "TransformRecord",
     "UnsupportedCatalogEntry",
     "VerifiedResourceStore",
     "XmlCatalog",
     "XmlCatalogLimits",
     "XmlCatalogResolver",
+    "build_bundle",
+    "import_bundle",
+    "install_bundle",
+    "load_release_index",
+    "release_url",
+    "resolve_formula",
     "validate_archive_entry",
 ]
 
 if TYPE_CHECKING:
+    from pyxsd.catalog.bundles import (
+        BundleCodecUnavailable,
+        BundleError,
+        BundleIndex,
+        BundleLicense,
+        BundleReport,
+        BundleResource,
+        build_bundle,
+        import_bundle,
+        install_bundle,
+    )
     from pyxsd.catalog.cache import ResourceCache, ResourceLimits
     from pyxsd.catalog.errors import (
         CatalogCompatibilityError,
@@ -108,6 +155,7 @@ if TYPE_CHECKING:
         UnsupportedCatalogEntry,
     )
     from pyxsd.catalog.fetch import ResourceFetcher
+    from pyxsd.catalog.formulas import ResolvedFormula, resolve_formula
     from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
     from pyxsd.catalog.lock import CatalogLock, LockChange, LockedResolution, LockUpdate
     from pyxsd.catalog.manifest import Manifest, ManifestReader
@@ -125,23 +173,36 @@ if TYPE_CHECKING:
         ResolvedProfile,
     )
     from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.preflight import (
+        FormulaPreflight,
+        SetupCandidate,
+        SetupInstruction,
+        SetupMode,
+        SetupProvider,
+        SetupReport,
+    )
     from pyxsd.catalog.records import (
         ActionSpec,
         ActionValue,
         CatalogRecord,
         FormatRecord,
+        FormulaRecord,
+        ImplementationMode,
+        ImplementationRecord,
         ManifestProvenance,
         NativeScalar,
         NativeValue,
         PackageLocator,
         ProfileRecord,
         ProviderRecord,
+        RequirementRecord,
         ResourceRecord,
         SchemaRecord,
         TransformRecord,
         validate_archive_entry,
     )
     from pyxsd.catalog.registry import Catalog
+    from pyxsd.catalog.release import ReleaseAsset, ReleaseIndex, load_release_index, release_url
     from pyxsd.catalog.resources import (
         ArchiveEntry,
         ResolvedArchive,
@@ -166,6 +227,24 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name: str) -> Any:
+    if name in (
+        "BundleCodecUnavailable",
+        "BundleError",
+        "BundleIndex",
+        "BundleLicense",
+        "BundleReport",
+        "BundleResource",
+        "build_bundle",
+        "import_bundle",
+        "install_bundle",
+    ):
+        from pyxsd.catalog import bundles
+
+        return getattr(bundles, name)
+    if name in ("ReleaseAsset", "ReleaseIndex", "load_release_index", "release_url"):
+        from pyxsd.catalog import release
+
+        return getattr(release, name)
     if name == "CatalogResourcePolicy":
         from pyxsd.catalog import policy
 
@@ -174,6 +253,21 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import fetch
 
         return fetch.ResourceFetcher
+    if name in ("ResolvedFormula", "resolve_formula"):
+        from pyxsd.catalog import formulas
+
+        return getattr(formulas, name)
+    if name in (
+        "FormulaPreflight",
+        "SetupCandidate",
+        "SetupInstruction",
+        "SetupMode",
+        "SetupProvider",
+        "SetupReport",
+    ):
+        from pyxsd.catalog import preflight
+
+        return getattr(preflight, name)
     if name in ("CatalogResolution", "XmlCatalog", "XmlCatalogLimits", "XmlCatalogResolver"):
         from pyxsd.catalog import oasis
 
@@ -229,12 +323,16 @@ def __getattr__(name: str) -> Any:
         "ActionValue",
         "CatalogRecord",
         "FormatRecord",
+        "FormulaRecord",
+        "ImplementationMode",
+        "ImplementationRecord",
         "ManifestProvenance",
         "NativeScalar",
         "NativeValue",
         "PackageLocator",
         "ProfileRecord",
         "ProviderRecord",
+        "RequirementRecord",
         "ResourceRecord",
         "SchemaRecord",
         "TransformRecord",

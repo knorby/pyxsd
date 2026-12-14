@@ -9,9 +9,9 @@ inputs and verified by route ID, or the exact named transform chain runs.
 Only the built-in XSLT provider is executable in this clean worker; every
 other provider probes unavailable, so routes needing it stay blocked with
 their remediation. The trusted-local entry point (``trusted=True``) also
-registers the first-party PDF renderer and installed entry-point
-providers. Run outputs are written only inside the coordinator-created
-scoped directory and returned as bounded name/media/size/digest metadata.
+loads installed ``pyxsd.providers`` entry points. Run outputs are written only
+inside the coordinator-created scoped directory and returned as bounded
+name/media/size/digest metadata.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import os
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin, urlsplit
 from urllib.request import url2pathname
@@ -58,6 +58,24 @@ if TYPE_CHECKING:
     from pyxsd.resource_policy import ResourceData
 
 __all__ = ["execute_pipeline"]
+
+# Operator-configured executor environment forwarded into the trusted
+# worker by the coordinator spawn. The clean worker receives none of it:
+# its registry never loads an external adapter, and its preflight searches
+# only the curated spawn PATH.
+_EXECUTOR_ENV_KEYS = (
+    "PATH",
+    "PYXSD_RUNNER_PYTHON",
+    "PYXSD_WEASYPRINT_CLI",
+    "PYXSD_WEASYPRINT_SANDBOX_PROFILE",
+)
+
+_PACKAGE_MEDIA_TYPES = {
+    ".xhtml": "application/xhtml+xml",
+    ".html": "text/html",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+}
 
 _POLICY_CODES = {
     "schema_limit": "limit_exceeded",
@@ -193,6 +211,7 @@ def _to_fault(error: BaseException, limits: Limits) -> ToolError:
             _bounded_message(str(error) or "resource not found", limits),
             details={"code": "not_found"},
         )
+    from pyxsd.pipeline.routes import RoutePlanningError
     from pyxsd.resource_policy import ResourcePolicyError
 
     if isinstance(error, ResourcePolicyError):
@@ -204,7 +223,10 @@ def _to_fault(error: BaseException, limits: Limits) -> ToolError:
     payload = _error_payload(error, limits)
     code = str(payload.get("code") or "operational-error")
     message = str(payload.get("message") or code)
-    return ToolError(code, _bounded_message(message, limits), details={"error": payload})
+    details: dict[str, JsonValue] = {"error": payload}
+    if isinstance(error, RoutePlanningError) and error._requires_trusted:
+        details["requires_trusted"] = True
+    return ToolError(code, _bounded_message(message, limits), details=details)
 
 
 def _format_ref(catalog: Catalog, value: str | CatalogRef) -> FormatRef:
@@ -234,9 +256,14 @@ def _load_document(
     from pyxsd.xdm.nodes import XdmDocument
 
     data = policy.read(config.document.path, base=None, purpose="instance")
-    declared = (
-        _format_ref(catalog, config.source_format) if config.source_format is not None else None
-    )
+    source_format = config.source_format
+    declared = _format_ref(catalog, source_format) if source_format is not None else None
+    package_members: tuple[str, ...] = ()
+    if source_format is not None:
+        # _format_ref already resolved this ref as a format record.
+        from pyxsd.catalog.records import FormatRecord
+
+        package_members = cast(FormatRecord, catalog.resolve(source_format)).package_members
     base = config.document_base_uri or f"/workspace/{config.document.path}"
     source = SourceRef(config.document.path, base, config.document_digest)
     if declared is not None and declared.representation == "binary":
@@ -255,7 +282,38 @@ def _load_document(
         return PipelineDocument(
             as_xdm(data.content), fallback, provenance=DocumentProvenance(source)
         )
-    return PipelineDocument((tree,), fmt, provenance=DocumentProvenance(source))
+    resources = None
+    if package_members:
+        # A declared resource package carries its members beside the
+        # document in the capture. Attach them as the document bag so
+        # every transport (in-process fetcher, prepared runner request,
+        # confined CLI staging) resolves assets from the same verified
+        # captured bytes. Members the capture does not hold stay absent;
+        # adapters then fail that fetch closed instead of reading the
+        # host filesystem.
+        from pyxsd.pipeline.resources import PipelineResource, ResourceBag
+
+        directory = PurePosixPath(config.document.path).parent
+        members = []
+        for member in package_members:
+            try:
+                captured = policy.read(str(directory / member), base=None, purpose="instance")
+            except (FileNotFoundError, InputPolicyError):
+                continue
+            members.append(
+                PipelineResource.from_bytes(
+                    member,
+                    captured.content,
+                    media_type=_PACKAGE_MEDIA_TYPES.get(
+                        Path(member).suffix.lower(), "application/octet-stream"
+                    ),
+                    origin=source,
+                )
+            )
+        resources = ResourceBag(members)
+    return PipelineDocument(
+        (tree,), fmt, provenance=DocumentProvenance(source), resources=resources
+    )
 
 
 def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool = False) -> _Scene:
@@ -266,6 +324,7 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.settings import FetchMode
     from pyxsd.catalog.sources import ManifestOffer
+    from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
     from pyxsd.pipeline.facade import Pipeline
     from pyxsd.pipeline.xslt import XsltProvider
     from pyxsd.providers.registry import ProviderRegistry
@@ -321,20 +380,39 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
     catalog_policy = CatalogResourcePolicy(
         catalog, policy, store=store, fetch_mode=FetchMode.OFFLINE
     )
-    registry = ProviderRegistry(catalog=catalog, entry_points=None if trusted else lambda: [])
-    for record in catalog.records.values():
-        if isinstance(record, ProviderRecord) and "transform.xslt" in record.capabilities:
-            registry.register(record, XsltProvider)
+    environment_slices = None
     if trusted:
-        # Trusted-local execution may load installed entry-point providers
-        # and the first-party PDF renderer; the clean worker above never
-        # registers either.
-        from pyxsd.pipeline.weasyprint import WeasyPrintProvider
-
-        for record in catalog.records.values():
-            if isinstance(record, ProviderRecord) and "render.html.pdf" in record.capabilities:
-                registry.register(record, WeasyPrintProvider)
-    pipeline = Pipeline(catalog=catalog, providers=registry, resource_policy=catalog_policy)
+        # The coordinator spawn forwards only the documented executor
+        # configuration keys; hand each catalog provider the same slice so
+        # transport selection and execution assess PATH/configuration
+        # inside this executor, never the caller's terminal.
+        configured = {name: os.environ[name] for name in _EXECUTOR_ENV_KEYS if name in os.environ}
+        environment_slices = {
+            str(record.id): dict(configured)
+            for record in catalog.records.values()
+            if isinstance(record, ProviderRecord)
+        }
+    registry = ProviderRegistry(
+        catalog=catalog,
+        entry_points=None if trusted else lambda: [],
+        environment=environment_slices,
+    )
+    formula_route = config.formula is not None or (
+        operation.route_id is not None and operation.route_id.startswith(_FORMULA_ROUTE_PREFIX)
+    )
+    for record in catalog.records.values():
+        if (
+            isinstance(record, ProviderRecord)
+            and "transform.xslt" in record.capabilities
+            and (not formula_route or record.entry_point == "pyxsd.pipeline.xslt:XsltProvider")
+        ):
+            registry.register(record, XsltProvider)
+    pipeline = Pipeline(
+        catalog=catalog,
+        providers=registry,
+        resource_policy=catalog_policy,
+        _trusted_formula_probes=trusted,
+    )
     document = _load_document(policy, config, catalog)
     return _Scene(
         operation=operation,
@@ -613,7 +691,6 @@ def _precheck_chain_output(scene: _Scene, operation: PipelineOperation) -> None:
 
 
 def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
-    from pyxsd.pipeline.errors import Remediation
     from pyxsd.pipeline.presentation import present_result
     from pyxsd.pipeline.routes import RoutePlanningError
 
@@ -626,35 +703,22 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
         if operation.route_id is not None:
             assert config.target_format is not None
             target = _format_ref(scene.catalog, config.target_format)
-            routes = scene.pipeline.routes(
+            candidate = scene.pipeline._select_route(
+                operation.route_id,
                 scene.document,
                 target,
                 source=source,
                 profile=profile,
                 association_settings=settings,
+                formula=config.formula,
+                implementation=config.implementation,
             )
-            candidate = next(
-                (
-                    item
-                    for item in (*routes.available, *routes.blocked)
-                    if item.id == operation.route_id
-                ),
-                None,
-            )
-            if candidate is None:
-                raise RoutePlanningError(
-                    "route-unknown",
-                    f"route {operation.route_id!r} is not among the routes "
-                    "reconstructed for this document with the given "
-                    "format/profile/hint/group/base/catalog settings",
-                    remediation=Remediation(
-                        "Run pipeline routes with the same source format, "
-                        "target, profile, hint/group/base/catalog settings "
-                        "and pass one of the returned route IDs."
-                    ),
-                )
             result = scene.pipeline.run_route(candidate, scene.document)
         else:
+            if config.formula is not None:
+                raise RoutePlanningError(
+                    "formula-selection-invalid", "formula filters require a route ID"
+                )
             _precheck_chain_output(scene, operation)
             result = scene.pipeline.run_transforms(
                 scene.document,
@@ -750,6 +814,8 @@ def execute_pipeline(
                 source=_select_source(scene),
                 profile=_profile_arg(config),
                 association_settings=_settings(config, "off"),
+                formula=config.formula,
+                implementation=config.implementation,
             )
             return {
                 "action": "routes",
