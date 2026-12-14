@@ -1,0 +1,495 @@
+"""Pin the bounded local process interface in ``pyxsd.providers.local``."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import get_type_hints
+
+import pytest
+
+import pyxsd.providers.local as local
+from pyxsd.providers import _process
+from pyxsd.providers.local import (
+    LocalInvocation,
+    LocalProcessError,
+    ProcessCancelledError,
+    ProcessLimitError,
+    ProcessLimits,
+    ProcessResult,
+    ProcessSpawnError,
+    ProcessTimeoutError,
+    run_local,
+)
+
+EXPECTED_ALL = [
+    "LocalInvocation",
+    "LocalProcessError",
+    "ProcessCancelledError",
+    "ProcessLimitError",
+    "ProcessLimits",
+    "ProcessResult",
+    "ProcessSpawnError",
+    "ProcessTimeoutError",
+    "run_local",
+]
+
+ECHO_ENV_SCRIPT = (
+    "import json, os, sys\n"
+    "print(json.dumps({'marker': os.environ.get('PYXSD_MARKER'), "
+    "'secret': os.environ.get('PYXSD_TEST_SECRET'), 'keys': sorted(os.environ)}))\n"
+    "sys.stdout.write(sys.stdin.read())\n"
+)
+
+
+def _kwargs(tmp_path: Path, script: str, **overrides) -> dict:
+    values = {
+        "executable": sys.executable,
+        "argv": ("-c", script),
+        "workspace": tmp_path,
+        "environment": {"PYXSD_MARKER": "curated"},
+        "enforcement": "test-profile",
+    }
+    values.update(overrides)
+    return values
+
+
+def _spec(tmp_path: Path, script: str, **overrides) -> LocalInvocation:
+    return LocalInvocation(**_kwargs(tmp_path, script, **overrides))
+
+
+RUNTIME_ENV_KEYS = frozenset({"LC_CTYPE", "__CF_USER_TEXT_ENCODING"})
+
+
+def _curated_keys(seen: dict) -> set[str]:
+    return set(seen["keys"]) - RUNTIME_ENV_KEYS
+
+
+def _pid(tmp_path: Path) -> int:
+    return int((tmp_path / "child.pid").read_text(encoding="utf-8"))
+
+
+def _assert_dead(pid: int) -> None:
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pytest.fail(f"child pid {pid} is still alive for another user")
+        time.sleep(0.02)
+    pytest.fail(f"child pid {pid} is still alive")
+
+
+def test_stdin_run_returns_output_and_curated_environment_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYXSD_TEST_SECRET", "inherited-secret")
+    result = run_local(
+        _spec(tmp_path, ECHO_ENV_SCRIPT),
+        input=b"payload",
+        limits=ProcessLimits(),
+    )
+    assert result.returncode == 0
+    assert result.stderr == b""
+    assert result.timed_out is False
+    assert result.cancelled is False
+    seen = json.loads(result.stdout.decode().splitlines()[0])
+    assert seen["marker"] == "curated"
+    assert seen["secret"] is None
+    assert _curated_keys(seen) == {"PYXSD_MARKER"}
+    # The echoed stdin follows the JSON line on stdout.
+    assert result.stdout.decode().endswith("payload")
+
+
+def test_environment_is_snapshotted_at_construction(tmp_path):
+    environment = {"PYXSD_MARKER": "first"}
+    spec = _spec(tmp_path, ECHO_ENV_SCRIPT, environment=environment)
+    environment["PYXSD_MARKER"] = "changed"
+    environment["PYXSD_EXTRA"] = "late"
+    result = run_local(spec, input=b"", limits=ProcessLimits())
+    seen = json.loads(result.stdout.decode().splitlines()[0])
+    assert seen["marker"] == "first"
+    assert _curated_keys(seen) == {"PYXSD_MARKER"}
+
+
+def test_file_run_stages_input_and_substitutes_exact_token(tmp_path):
+    staged = tmp_path / "document.xml"
+    staged.write_bytes(b"stale")
+    staged.chmod(0o600)
+    script = (
+        "import json, sys\n"
+        "data = open(sys.argv[1], 'rb').read()\n"
+        "print(json.dumps({'argv': sys.argv[1], 'data': data.decode()}))\n"
+    )
+    spec = _spec(
+        tmp_path,
+        script,
+        argv=("-c", script, "{input}"),
+        input_mode="file",
+        input_name="document.xml",
+    )
+    result = run_local(spec, input=b"<doc/>", limits=ProcessLimits())
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout.decode())
+    assert seen["argv"] == str(tmp_path.resolve() / "document.xml")
+    assert seen["data"] == "<doc/>"
+    assert staged.read_bytes() == b"<doc/>"
+    assert stat.S_IMODE(staged.stat().st_mode) == 0o644
+
+
+def test_nonzero_exit_returns_result_without_raising(tmp_path):
+    script = "import sys\nsys.stderr.write('boom\\n')\nraise SystemExit(3)\n"
+    result = run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits())
+    assert result.returncode == 3
+    assert result.stdout == b""
+    assert result.stderr == b"boom\n"
+
+
+def test_shell_metacharacters_are_literal_argv(tmp_path):
+    script = "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+    tokens = (";", "&&", "$(touch pwned)", "`touch pwned2`")
+    spec = _spec(tmp_path, script, argv=("-c", script, *tokens))
+    result = run_local(spec, input=b"", limits=ProcessLimits())
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.decode()) == list(tokens)
+    assert not (tmp_path / "pwned").exists()
+    assert not (tmp_path / "pwned2").exists()
+
+
+def test_early_child_exit_does_not_deadlock_stdin_writer(tmp_path):
+    script = "raise SystemExit(3)\n"
+    result = run_local(
+        _spec(tmp_path, script),
+        input=b"x" * (2 * 1024 * 1024),
+        limits=ProcessLimits(),
+    )
+    assert result.returncode == 3
+
+
+def test_cancel_returning_false_allows_success(tmp_path):
+    script = "import sys\nsys.stdout.write('ok')\n"
+    result = run_local(
+        _spec(tmp_path, script),
+        input=b"",
+        limits=ProcessLimits(),
+        cancel=lambda: False,
+    )
+    assert result.returncode == 0
+    assert result.stdout == b"ok"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+@pytest.mark.parametrize(
+    ("stream", "writer"),
+    [
+        ("stdout", "sys.stdout.buffer.write(b'x' * 4096); sys.stdout.buffer.flush()"),
+        ("stderr", "sys.stderr.buffer.write(b'x' * 4096); sys.stderr.buffer.flush()"),
+    ],
+)
+def test_stream_limit_kills_child(tmp_path, stream, writer):
+    script = (
+        "import os, sys, time\n"
+        "open('child.pid', 'w').write(str(os.getpid()))\n"
+        f"{writer}\n"
+        "time.sleep(30)\n"
+    )
+    limits = ProcessLimits(max_stdout_bytes=1234, max_stderr_bytes=1234)
+    with pytest.raises(ProcessLimitError) as caught:
+        run_local(_spec(tmp_path, script), input=b"", limits=limits)
+    message = str(caught.value)
+    assert stream in message
+    assert "1234" in message
+    assert "test-profile" in message
+    _assert_dead(_pid(tmp_path))
+
+
+def test_limit_detected_when_child_exits_after_flooding_stdout(tmp_path):
+    script = "import sys\nsys.stdout.buffer.write(b'x' * 4096)\nsys.stdout.buffer.flush()\n"
+    with pytest.raises(ProcessLimitError, match="stdout"):
+        run_local(
+            _spec(tmp_path, script),
+            input=b"",
+            limits=ProcessLimits(max_stdout_bytes=1234),
+        )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+def test_timeout_kills_sigterm_ignoring_child(tmp_path):
+    script = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open('child.pid', 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n"
+    )
+    with pytest.raises(ProcessTimeoutError) as caught:
+        run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits(timeout_seconds=0.3))
+    assert "test-profile" in str(caught.value)
+    _assert_dead(_pid(tmp_path))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+def test_timeout_without_killpg_falls_back_to_proc_kill(tmp_path, monkeypatch):
+    if not hasattr(os, "killpg"):
+        pytest.skip("os.killpg is unavailable on this platform")
+    monkeypatch.delattr(os, "killpg")
+    script = "import os, time\nopen('child.pid', 'w').write(str(os.getpid()))\ntime.sleep(30)\n"
+    with pytest.raises(ProcessTimeoutError):
+        run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits(timeout_seconds=0.3))
+    _assert_dead(_pid(tmp_path))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+def test_timeout_when_killpg_fails_falls_back_to_proc_kill(tmp_path, monkeypatch):
+    if not hasattr(os, "killpg"):
+        pytest.skip("os.killpg is unavailable on this platform")
+
+    def deny_group(*args, **kwargs):
+        raise OSError("no such process group")
+
+    monkeypatch.setattr(os, "killpg", deny_group)
+    script = "import os, time\nopen('child.pid', 'w').write(str(os.getpid()))\ntime.sleep(30)\n"
+    with pytest.raises(ProcessTimeoutError):
+        run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits(timeout_seconds=0.3))
+    _assert_dead(_pid(tmp_path))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+def test_cancellation_kills_child(tmp_path):
+    script = "import os, time\nopen('child.pid', 'w').write(str(os.getpid()))\ntime.sleep(30)\n"
+
+    def cancel() -> bool:
+        return (tmp_path / "child.pid").exists()
+
+    with pytest.raises(ProcessCancelledError) as caught:
+        run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits(), cancel=cancel)
+    assert "test-profile" in str(caught.value)
+    _assert_dead(_pid(tmp_path))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup")
+def test_cancel_exception_still_cleans_up_child(tmp_path):
+    script = "import os, time\nopen('child.pid', 'w').write(str(os.getpid()))\ntime.sleep(30)\n"
+
+    def cancel() -> bool:
+        if (tmp_path / "child.pid").exists():
+            raise RuntimeError("caller stop")
+        return False
+
+    with pytest.raises(RuntimeError, match="caller stop"):
+        run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits(), cancel=cancel)
+    _assert_dead(_pid(tmp_path))
+
+
+def test_missing_executable_raises_spawn_error(tmp_path):
+    missing = tmp_path / "missing-python"
+    with pytest.raises(ProcessSpawnError) as caught:
+        run_local(
+            _spec(tmp_path, "pass\n", executable=str(missing)), input=b"", limits=ProcessLimits()
+        )
+    assert str(missing) in str(caught.value)
+    assert "test-profile" in str(caught.value)
+
+
+def test_non_executable_file_raises_spawn_error(tmp_path):
+    tool = tmp_path / "tool"
+    tool.write_text("not runnable\n", encoding="utf-8")
+    tool.chmod(0o644)
+    with pytest.raises(ProcessSpawnError, match="tool"):
+        run_local(
+            _spec(tmp_path, "pass\n", executable=str(tool)), input=b"", limits=ProcessLimits()
+        )
+
+
+def test_directory_executable_raises_spawn_error(tmp_path):
+    with pytest.raises(ProcessSpawnError, match="test-profile"):
+        run_local(
+            _spec(tmp_path, "pass\n", executable=str(tmp_path)), input=b"", limits=ProcessLimits()
+        )
+
+
+def test_missing_workspace_raises_spawn_error(tmp_path):
+    missing = tmp_path / "missing-workspace"
+    with pytest.raises(ProcessSpawnError) as caught:
+        run_local(
+            _spec(tmp_path, "pass\n", workspace=missing),
+            input=b"",
+            limits=ProcessLimits(),
+        )
+    assert str(missing) in str(caught.value)
+    assert "test-profile" in str(caught.value)
+
+
+def test_file_workspace_raises_spawn_error(tmp_path):
+    workspace = tmp_path / "a-file"
+    workspace.write_text("not a directory\n", encoding="utf-8")
+    with pytest.raises(ProcessSpawnError, match="test-profile"):
+        run_local(
+            _spec(tmp_path, "pass\n", workspace=workspace),
+            input=b"",
+            limits=ProcessLimits(),
+        )
+
+
+def test_popen_oserror_raises_spawn_error(tmp_path, monkeypatch):
+    def deny_spawn(*args, **kwargs):
+        raise OSError("cannot spawn")
+
+    monkeypatch.setattr(subprocess, "Popen", deny_spawn)
+    with pytest.raises(ProcessSpawnError, match="cannot spawn"):
+        run_local(_spec(tmp_path, "pass\n"), input=b"", limits=ProcessLimits())
+
+
+def test_unstageable_input_file_raises_spawn_error(tmp_path):
+    (tmp_path / "input").mkdir()
+    spec = _spec(
+        tmp_path,
+        "pass\n",
+        argv=("-c", "pass\n", "{input}"),
+        input_mode="file",
+        input_name="input",
+    )
+    with pytest.raises(ProcessSpawnError) as caught:
+        run_local(spec, input=b"data", limits=ProcessLimits())
+    assert "input" in str(caught.value)
+    assert "test-profile" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "field"),
+    [
+        ({"timeout_seconds": True}, TypeError, "timeout_seconds"),
+        ({"timeout_seconds": "30"}, TypeError, "timeout_seconds"),
+        ({"timeout_seconds": 10**400}, TypeError, "timeout_seconds"),
+        ({"timeout_seconds": 0}, ValueError, "timeout_seconds"),
+        ({"timeout_seconds": -1.0}, ValueError, "timeout_seconds"),
+        ({"timeout_seconds": float("inf")}, ValueError, "timeout_seconds"),
+        ({"timeout_seconds": float("nan")}, ValueError, "timeout_seconds"),
+        ({"max_stdout_bytes": True}, TypeError, "max_stdout_bytes"),
+        ({"max_stdout_bytes": 1.5}, TypeError, "max_stdout_bytes"),
+        ({"max_stdout_bytes": "16"}, TypeError, "max_stdout_bytes"),
+        ({"max_stdout_bytes": 0}, ValueError, "max_stdout_bytes"),
+        ({"max_stderr_bytes": True}, TypeError, "max_stderr_bytes"),
+        ({"max_stderr_bytes": 2.5}, TypeError, "max_stderr_bytes"),
+        ({"max_stderr_bytes": -1}, ValueError, "max_stderr_bytes"),
+    ],
+)
+def test_invalid_process_limits(overrides, error, field):
+    with pytest.raises(error, match=field):
+        ProcessLimits(**overrides)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "field"),
+    [
+        ({"executable": 123}, TypeError, "executable"),
+        ({"executable": ""}, ValueError, "executable"),
+        ({"executable": "relative/python"}, ValueError, "executable"),
+        ({"executable": "/tmp/py\x00thon"}, ValueError, "executable"),
+        ({"argv": ["-c", "pass"]}, TypeError, "argv"),
+        ({"argv": (123,)}, TypeError, "argv"),
+        ({"argv": ("",)}, ValueError, "argv"),
+        ({"argv": (" ",)}, ValueError, "argv"),
+        ({"argv": ("a\x00b",)}, ValueError, "argv"),
+        ({"workspace": "relative"}, TypeError, "workspace"),
+        ({"environment": [("A", "1")]}, TypeError, "environment"),
+        ({"environment": {1: "v"}}, TypeError, "environment"),
+        ({"environment": {"": "v"}}, ValueError, "environment"),
+        ({"environment": {"A=B": "v"}}, ValueError, "environment"),
+        ({"environment": {"A\x00": "v"}}, ValueError, "environment"),
+        ({"environment": {"A": 1}}, TypeError, "environment"),
+        ({"environment": {"A": "v\x00"}}, ValueError, "environment"),
+        ({"enforcement": 123}, TypeError, "enforcement"),
+        ({"enforcement": ""}, ValueError, "enforcement"),
+        ({"input_mode": 123}, TypeError, "input_mode"),
+        ({"input_mode": "pipe"}, ValueError, "input_mode"),
+        ({"input_mode": "file", "input_name": 123}, TypeError, "input_name"),
+        ({"input_mode": "file", "input_name": ""}, ValueError, "input_name"),
+        ({"input_mode": "file", "input_name": "../escape"}, ValueError, "input_name"),
+        ({"input_mode": "file", "input_name": "nested/name"}, ValueError, "input_name"),
+        ({"input_mode": "file", "input_name": "nested\\name"}, ValueError, "input_name"),
+        ({"input_mode": "file", "input_name": ".."}, ValueError, "input_name"),
+        ({"input_mode": "file", "input_name": "a\x00b"}, ValueError, "input_name"),
+    ],
+)
+def test_invalid_local_invocation_fields(tmp_path, overrides, error, field):
+    kwargs = _kwargs(tmp_path, "pass\n")
+    kwargs.update(overrides)
+    with pytest.raises(error, match=field):
+        LocalInvocation(**kwargs)
+
+
+def test_workspace_with_nul_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="workspace"):
+        _spec(tmp_path, "pass\n", workspace=Path("bad\x00name"))
+
+
+def test_stdin_mode_tolerates_unused_input_name(tmp_path):
+    spec = _spec(tmp_path, "pass\n", input_name="../unused")
+    assert spec.input_mode == "stdin"
+
+
+def test_run_local_argument_types(tmp_path):
+    spec = _spec(tmp_path, "pass\n")
+    with pytest.raises(TypeError, match="spec"):
+        run_local("not-a-spec", input=b"", limits=ProcessLimits())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="limits"):
+        run_local(spec, input=b"", limits="not-limits")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="input"):
+        run_local(spec, input="text", limits=ProcessLimits())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="cancel"):
+        run_local(spec, input=b"", limits=ProcessLimits(), cancel=42)  # type: ignore[arg-type]
+
+
+def test_public_exports_are_exact_and_resolve():
+    assert local.__all__ == EXPECTED_ALL
+    for name in EXPECTED_ALL:
+        member = getattr(local, name)
+        assert member is getattr(_process, name)
+        assert inspect.isclass(member) or inspect.isfunction(member)
+        docstring = inspect.cleandoc(member.__doc__ or "")
+        assert docstring, name
+        summary = docstring.splitlines()[0]
+        assert summary.endswith(".")
+        get_type_hints(member)
+
+
+def test_public_defaults_and_result_flags():
+    limits = ProcessLimits()
+    assert limits.timeout_seconds == 30.0
+    assert limits.max_stdout_bytes == 16 * 1024 * 1024
+    assert limits.max_stderr_bytes == 1024 * 1024
+    invocation_signature = inspect.signature(LocalInvocation)
+    assert invocation_signature.parameters["input_mode"].default == "stdin"
+    assert invocation_signature.parameters["input_name"].default == "input"
+    result = ProcessResult(returncode=0, stdout=b"", stderr=b"")
+    assert result.timed_out is False
+    assert result.cancelled is False
+    assert issubclass(ProcessSpawnError, LocalProcessError)
+    assert issubclass(ProcessLimitError, LocalProcessError)
+    assert issubclass(ProcessTimeoutError, LocalProcessError)
+    assert issubclass(ProcessCancelledError, LocalProcessError)
+
+
+def test_docs_register_local_module_and_section():
+    root = Path(__file__).resolve().parents[2]
+    conf = ast.parse((root / "docs" / "conf.py").read_text(encoding="utf-8"))
+    (registered,) = (
+        statement.value
+        for statement in conf.body
+        if isinstance(statement, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "PUBLIC_API_MODULES"
+            for target in statement.targets
+        )
+    )
+    assert "pyxsd.providers.local" in ast.literal_eval(registered.args[0])
+    providers_doc = (root / "docs" / "providers.md").read_text(encoding="utf-8")
+    assert "pyxsd.providers.local" in providers_doc
+    assert "run_local" in providers_doc

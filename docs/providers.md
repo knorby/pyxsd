@@ -95,6 +95,29 @@ A probe never installs a distribution, never runs a package manager to install
 or remove one, and does not execute a document transform. Capability detection
 is separate from execution: the catalog layer reports capabilities only.
 
+## Run a bounded local process
+
+Trusted adapters that must invoke an installed executable use
+{py:func}`~pyxsd.providers.local.run_local` from `pyxsd.providers.local`
+instead of starting processes themselves. The caller supplies a
+{py:class}`~pyxsd.providers.local.LocalInvocation` naming one absolute
+executable, its argument tuple, a scoped workspace directory, the exact
+environment mapping the child receives, and an `enforcement` token naming
+the confinement profile the caller has already applied. The environment is
+never merged with the parent process environment, no shell is used, and
+`run_local` records the enforcement token in its errors without itself
+sandboxing the child.
+
+Input reaches the child on stdin by default. In file mode the input is
+staged as `<workspace>/<input_name>` with mode `0o644`, and the exact argv
+token `"{input}"` is replaced with that absolute path.
+{py:class}`~pyxsd.providers.local.ProcessLimits` bounds the elapsed time and
+each output stream independently. A nonzero exit is returned as a
+{py:class}`~pyxsd.providers.local.ProcessResult` with the captured streams;
+spawn failures, limit excesses, timeouts, and cancellation raise subclasses
+of {py:class}`~pyxsd.providers.local.LocalProcessError` only after the whole
+process group has been killed, the child reaped, and every pipe closed.
+
 ## Built-in XSLT and external PDF rendering
 
 A catalog transform edge names a provider record and the one capability it
