@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import inspect
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import get_type_hints
 
 import pytest
@@ -445,6 +449,202 @@ def test_run_local_argument_types(tmp_path):
         run_local(spec, input="text", limits=ProcessLimits())  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="cancel"):
         run_local(spec, input=b"", limits=ProcessLimits(), cancel=42)  # type: ignore[arg-type]
+
+
+def _kill_quietly(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink staging")
+def test_staged_symlink_outside_workspace_is_rejected(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep\n")
+    outside.chmod(0o600)
+    (workspace / "input").symlink_to(outside)
+    spec = _spec(
+        tmp_path,
+        "pass\n",
+        workspace=workspace,
+        argv=("-c", "pass\n", "{input}"),
+        input_mode="file",
+        input_name="input",
+    )
+    with pytest.raises(ProcessSpawnError, match="input"):
+        run_local(spec, input=b"escaped", limits=ProcessLimits())
+    assert outside.read_bytes() == b"keep\n"
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFO staging")
+def test_staged_fifo_is_rejected_without_blocking(tmp_path):
+    os.mkfifo(tmp_path / "input")
+    spec = _spec(
+        tmp_path,
+        "pass\n",
+        argv=("-c", "pass\n", "{input}"),
+        input_mode="file",
+        input_name="input",
+    )
+    # POSIX may refuse the FIFO at open (ENXIO) or accept it for the fstat
+    # check; either way staging fails immediately instead of blocking.
+    with pytest.raises(ProcessSpawnError, match=r"input cannot be staged|not a regular file"):
+        run_local(spec, input=b"data", limits=ProcessLimits())
+
+
+def test_staged_non_regular_file_is_rejected_by_fstat(tmp_path, monkeypatch):
+    (tmp_path / "input").write_bytes(b"stale")
+    real_fstat = os.fstat
+
+    def lying_fstat(descriptor):
+        real_fstat(descriptor)
+        return SimpleNamespace(st_mode=stat.S_IFIFO)
+
+    monkeypatch.setattr(os, "fstat", lying_fstat)
+    spec = _spec(
+        tmp_path,
+        "pass\n",
+        argv=("-c", "pass\n", "{input}"),
+        input_mode="file",
+        input_name="input",
+    )
+    with pytest.raises(ProcessSpawnError, match="not a regular file"):
+        run_local(spec, input=b"data", limits=ProcessLimits())
+
+
+def test_writer_waits_when_child_is_slow_to_read_stdin(tmp_path):
+    script = "import time\ntime.sleep(0.6)\n"
+    result = run_local(
+        _spec(tmp_path, script),
+        input=b"x" * (1024 * 1024),
+        limits=ProcessLimits(timeout_seconds=10.0),
+    )
+    assert result.returncode == 0
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(os, "fork") or not hasattr(os, "killpg"),
+    reason="POSIX fork/killpg process-group cleanup",
+)
+def test_leader_exit_kills_grandchild_holding_pipes(tmp_path):
+    script = (
+        "import os, sys, time\n"
+        "grandchild = os.fork()\n"
+        "if grandchild == 0:\n"
+        "    time.sleep(10)\n"
+        "    os._exit(0)\n"
+        "open('grandchild.pid', 'w').write(str(grandchild))\n"
+        "sys.stdout.write('leader-done\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    grandchild_pid = None
+    started = time.monotonic()
+    try:
+        result = run_local(
+            _spec(tmp_path, script),
+            input=b"",
+            limits=ProcessLimits(timeout_seconds=5.0),
+        )
+        elapsed = time.monotonic() - started
+        grandchild_pid = int((tmp_path / "grandchild.pid").read_text(encoding="utf-8"))
+    finally:
+        if (tmp_path / "grandchild.pid").exists():
+            _kill_quietly(int((tmp_path / "grandchild.pid").read_text(encoding="utf-8")))
+    assert result.returncode == 0
+    assert result.stdout.startswith(b"leader-done")
+    assert elapsed < 5.0
+    assert grandchild_pid is not None
+    _assert_dead(grandchild_pid)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(os, "fork") or not hasattr(os, "killpg"),
+    reason="POSIX fork/killpg process-group cleanup",
+)
+def test_escaped_grandchild_pipes_raise_limit_without_hanging(tmp_path):
+    script = (
+        "import os, sys, time\n"
+        "grandchild = os.fork()\n"
+        "if grandchild == 0:\n"
+        "    os.setsid()\n"
+        "    open('grandchild.pid', 'w').write(str(os.getpid()))\n"
+        "    time.sleep(10)\n"
+        "    os._exit(0)\n"
+        "sys.stdout.write('leader-done\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(ProcessLimitError, match="not released"):
+            run_local(
+                _spec(tmp_path, script),
+                input=b"",
+                limits=ProcessLimits(timeout_seconds=30.0),
+            )
+    finally:
+        if (tmp_path / "grandchild.pid").exists():
+            _kill_quietly(int((tmp_path / "grandchild.pid").read_text(encoding="utf-8")))
+    assert time.monotonic() - started < 5.0
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not hasattr(os, "fork") or not hasattr(os, "killpg"),
+    reason="POSIX fork/killpg process-group cleanup",
+)
+def test_timeout_kills_grandchild_in_same_group(tmp_path):
+    script = (
+        "import os, time\n"
+        "grandchild = os.fork()\n"
+        "if grandchild == 0:\n"
+        "    open('grandchild.pid', 'w').write(str(os.getpid()))\n"
+        "    time.sleep(30)\n"
+        "    os._exit(0)\n"
+        "open('child.pid', 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n"
+    )
+    try:
+        with pytest.raises(ProcessTimeoutError):
+            run_local(
+                _spec(tmp_path, script),
+                input=b"",
+                limits=ProcessLimits(timeout_seconds=1.0),
+            )
+    finally:
+        for name in ("child.pid", "grandchild.pid"):
+            if (tmp_path / name).exists():
+                _kill_quietly(int((tmp_path / name).read_text(encoding="utf-8")))
+    _assert_dead(_pid(tmp_path))
+    _assert_dead(int((tmp_path / "grandchild.pid").read_text(encoding="utf-8")))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process cleanup")
+def test_thread_start_failure_kills_and_reaps_child(tmp_path, monkeypatch):
+    script = "import os, time\nopen('child.pid', 'w').write(str(os.getpid()))\ntime.sleep(30)\n"
+    real_start = threading.Thread.start
+    starts = 0
+
+    def flaky_start(thread):
+        nonlocal starts
+        starts += 1
+        if starts == 2:
+            deadline = time.monotonic() + 5.0
+            while not (tmp_path / "child.pid").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise RuntimeError("thread budget exhausted")
+        return real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    try:
+        with pytest.raises(ProcessSpawnError) as caught:
+            run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits())
+    finally:
+        if (tmp_path / "child.pid").exists():
+            _kill_quietly(_pid(tmp_path))
+    assert "thread budget exhausted" in str(caught.value)
+    assert "test-profile" in str(caught.value)
+    _assert_dead(_pid(tmp_path))
 
 
 def test_public_exports_are_exact_and_resolve():

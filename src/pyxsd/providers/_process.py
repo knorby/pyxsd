@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import selectors
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -29,6 +31,7 @@ __all__ = [
 
 _POLL_SECONDS = 0.05
 _READ_CHUNK_BYTES = 65_536
+_JOIN_GRACE_SECONDS = 1.0
 
 
 class LocalProcessError(Exception):
@@ -215,10 +218,21 @@ def _resolve_workspace(spec: LocalInvocation) -> Path:
 
 def _stage_input(spec: LocalInvocation, workspace: Path, data: bytes) -> Path:
     path = workspace / spec.input_name
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "wb") as stream:
+        with os.fdopen(os.open(path, flags, 0o644), "wb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ProcessSpawnError(f"input path {path} is not a regular file{_suffix(spec)}")
+            os.fchmod(stream.fileno(), 0o644)
             stream.write(data)
-        os.chmod(path, 0o644)
+    except ProcessSpawnError:
+        raise
     except OSError as error:
         raise ProcessSpawnError(
             f"input cannot be staged at {path}{_suffix(spec)}: {error}"
@@ -242,26 +256,39 @@ def _read_stream(
     limit: int,
     chunks: list[bytes],
     limit_hit: list[tuple[str, int]],
+    stopped: threading.Event,
 ) -> None:
-    total = 0
-    while True:
-        chunk = stream.read1(_READ_CHUNK_BYTES)
-        if not chunk:
-            return
-        total += len(chunk)
-        if total > limit:
-            limit_hit.append((name, limit))
-            chunks.clear()
-            return
-        chunks.append(chunk)
+    selector = selectors.DefaultSelector()
+    selector.register(stream.fileno(), selectors.EVENT_READ)
+    try:
+        total = 0
+        while not stopped.is_set():
+            if not selector.select(timeout=_POLL_SECONDS):
+                continue
+            chunk = os.read(stream.fileno(), _READ_CHUNK_BYTES)
+            if not chunk:
+                return
+            total += len(chunk)
+            if total > limit:
+                limit_hit.append((name, limit))
+                chunks.clear()
+                return
+            chunks.append(chunk)
+    finally:
+        selector.close()
 
 
-def _write_stdin(stream: BufferedIOBase, data: bytes, feed: bool) -> None:
+def _write_stdin(stream: BufferedIOBase, data: bytes, feed: bool, stopped: threading.Event) -> None:
     try:
         if feed:
             remaining = memoryview(data)
-            while remaining:
-                written = os.write(stream.fileno(), remaining)
+            descriptor = stream.fileno()
+            while remaining and not stopped.is_set():
+                try:
+                    written = os.write(descriptor, remaining)
+                except BlockingIOError:
+                    time.sleep(_POLL_SECONDS)
+                    continue
                 remaining = remaining[written:]
     except BrokenPipeError:
         pass
@@ -269,21 +296,31 @@ def _write_stdin(stream: BufferedIOBase, data: bytes, feed: bool) -> None:
         stream.close()
 
 
+def _join_threads(threads: tuple[threading.Thread, ...], stopped: threading.Event) -> bool:
+    deadline = time.monotonic() + _JOIN_GRACE_SECONDS
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    if any(thread.is_alive() for thread in threads):
+        stopped.set()
+        deadline = time.monotonic() + _JOIN_GRACE_SECONDS
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        return False
+    return True
+
+
 def _finish(
     proc: subprocess.Popen[bytes],
     streams: tuple[BufferedIOBase, BufferedIOBase, BufferedIOBase],
     threads: tuple[threading.Thread, ...],
-    *,
-    kill: bool,
-) -> int:
-    if kill:
-        _kill_process_group(proc)
+    stopped: threading.Event,
+) -> tuple[int, bool]:
+    _kill_process_group(proc)
     returncode = proc.wait()
-    for thread in threads:
-        thread.join()
+    released = _join_threads(threads, stopped)
     for stream in streams:
         stream.close()
-    return returncode
+    return returncode, released
 
 
 def run_local(
@@ -301,7 +338,9 @@ def run_local(
     independently; exceeding a limit, exceeding ``timeout_seconds``, or a
     true return from ``cancel`` kills the child's process group, reaps the
     child, and joins every helper thread before raising. Polling happens
-    every 50 ms. A nonzero exit returns normally with its captured stderr.
+    every 50 ms, and joining is bounded: any process group remaining after
+    the leader exits is killed first. A nonzero exit returns normally with
+    its captured stderr.
 
     :param spec: The validated invocation to run.
     :param input: Bytes fed to stdin, or staged as a workspace file.
@@ -350,25 +389,35 @@ def run_local(
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
     limit_hit: list[tuple[str, int]] = []
+    stopped = threading.Event()
     threads = (
         threading.Thread(
             target=_read_stream,
-            args=(stdout, "stdout", limits.max_stdout_bytes, stdout_chunks, limit_hit),
+            args=(stdout, "stdout", limits.max_stdout_bytes, stdout_chunks, limit_hit, stopped),
             daemon=True,
         ),
         threading.Thread(
             target=_read_stream,
-            args=(stderr, "stderr", limits.max_stderr_bytes, stderr_chunks, limit_hit),
+            args=(stderr, "stderr", limits.max_stderr_bytes, stderr_chunks, limit_hit, stopped),
             daemon=True,
         ),
         threading.Thread(
             target=_write_stdin,
-            args=(stdin, input, spec.input_mode == "stdin"),
+            args=(stdin, input, spec.input_mode == "stdin", stopped),
             daemon=True,
         ),
     )
-    for thread in threads:
-        thread.start()
+    os.set_blocking(stdin.fileno(), False)
+    started: list[threading.Thread] = []
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+    except Exception as error:
+        _finish(proc, (stdin, stdout, stderr), threads[: len(started)], stopped)
+        raise ProcessSpawnError(
+            f"process helper threads could not be started{_suffix(spec)}: {error}"
+        ) from error
     failure: str | None = None
     try:
         deadline = time.monotonic() + limits.timeout_seconds
@@ -386,19 +435,16 @@ def run_local(
                 break
             time.sleep(_POLL_SECONDS)
     except BaseException:
-        _finish(proc, (stdin, stdout, stderr), threads, kill=True)
+        _finish(proc, (stdin, stdout, stderr), threads, stopped)
         raise
-    returncode = _finish(
-        proc,
-        (stdin, stdout, stderr),
-        threads,
-        kill=failure is not None or bool(limit_hit),
-    )
+    returncode, released = _finish(proc, (stdin, stdout, stderr), threads, stopped)
     if limit_hit:
         stream_name, stream_limit = limit_hit[0]
         raise ProcessLimitError(
             f"{stream_name} exceeded its {stream_limit}-byte limit{_suffix(spec)}"
         )
+    if not released:
+        raise ProcessLimitError(f"output pipes were not released{_suffix(spec)}")
     if failure == "timeout":
         raise ProcessTimeoutError(
             f"process exceeded its {limits.timeout_seconds:g}-second timeout{_suffix(spec)}"
