@@ -433,9 +433,31 @@ def test_inspect_rejects_enabled_hints(cli, workspace, capsys):
 
 
 def test_inspect_without_catalog_has_no_candidates(cli, workspace, capsys):
-    assert cli(["pipeline", "inspect", str(workspace.invoice), "--json"]) == 0
+    empty = workspace.root / "empty.toml"
+    empty.write_text(
+        'catalog_version = 1\nnamespace = "empty"\nmanifest_revision = "1"\n',
+        encoding="utf-8",
+    )
+    argv = [
+        "pipeline",
+        "inspect",
+        str(workspace.invoice),
+        "--catalog",
+        str(empty),
+        "--cache-root",
+        str(workspace.cache),
+        "--json",
+    ]
+    assert cli(argv) == 0
     payload = read_stdout_json(capsys)
     assert payload["candidates"] == []
+
+
+def test_inspect_discovers_official_catalog(cli, workspace, capsys):
+    assert cli(["pipeline", "inspect", str(workspace.invoice), "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    format_ids = [candidate["format"]["catalog_id"] for candidate in payload["candidates"]]
+    assert "catalog:pyxsd.official/format/ubl-invoice@1" in format_ids
 
 
 # --------------------------------------------------------------------------
