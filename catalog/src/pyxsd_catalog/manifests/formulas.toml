@@ -64,7 +64,6 @@ description = "Render a self-contained XHTML resource package to PDF."
 input = "format/xhtml-package@1"
 output = "format/pdf@1"
 guarantees = ["preserves-resources"]
-requirements = ["requirement/weasyprint-python@1"]
 
 [implementations.xhtml-pdf-weasyprint]
 revision = "adapter-1"
