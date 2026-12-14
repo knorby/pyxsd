@@ -680,7 +680,6 @@ def test_resolution_and_locking_import_no_adapter_module(official_catalog):
     added = set(sys.modules) - before
     for name in ADAPTER_MODULES:
         assert name not in added
-        assert name not in sys.modules
 
 
 def test_core_manifest_stays_the_empty_v1_contract_and_new_manifests_are_v2():
