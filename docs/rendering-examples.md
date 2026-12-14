@@ -41,7 +41,7 @@ licenses, and SHA-256 digests; the downloader installs verified files
 under the family's gitignored `.cache/`, and repeating the command
 verifies the cache without network access. Rendered artifacts go under
 the family's gitignored `out/`. Output is byte-deterministic except where
-a library stamps metadata (reportlab PDFs carry a creation date).
+an output format includes metadata such as a creation date.
 
 DOCX uses `download_schemas.py` to populate `schemas/`; its documented
 transform writes `document.md` in the working directory. Follow its README
@@ -53,9 +53,7 @@ uv sync --group examples-matplotlib --group examples-fastapi --group examples-xr
 
 These groups do not add dependencies to the published library; each
 `uv sync` matches the groups named in that command, so omit one and it is
-removed from the environment. The XRechnung PDF renderer is provided by
-the `pyxsd-catalog[xrechnung]` extra (installed through the
-`examples-xrechnung` group), not by a pyxsd core dependency.
+removed from the environment.
 
 ## The families
 

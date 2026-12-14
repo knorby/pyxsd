@@ -34,11 +34,7 @@ uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py path/t
 Without an input argument the HTML renderer picks the first file of the
 pinned KoSIT XRechnung suite
 (`.cache/ubl-data/.../01.01a-INVOICE_ubl.xml`). HTML rendering needs only
-pyxsd; the PDF path needs the `examples-xrechnung` group, which installs
-`pyxsd-catalog[xrechnung]` — the PDF renderer is provided by that catalog
-extra, not by a core dependency. The example's `render_pdf` delegates to
-the catalog adapter's `render_pdf_bytes` and only writes the returned
-bytes to disk. Compiling UBL 2.3
+pyxsd; the PDF path needs the `examples-xrechnung` group. Compiling UBL 2.3
 prints a handful of harmless descriptor-collision notices
 (`element descriptor for 'Condition' was bound as 'Condition|2'`): they come
 from the xmldsig/XAdES schemas that the UBL extension wildcard pulls in.
@@ -99,10 +95,8 @@ HTML or PDF. Quantities keep their UN/ECE `unitCode` (`XPP`, `C62`, `H87`)
 so renderings cannot silently lose what the number means.
 
 **Escaped, deterministic HTML.** Every interpolated value goes through
-`common.render.esc`; HTML output is byte-identical across runs (no
-timestamps, no dictionary-order leaks). PDF content is stable, but reportlab
-writes a creation-date metadata field, so PDF bytes are not expected to
-match across runs.
+`common.render.esc`; HTML output is byte-identical across runs. The PDF
+creation timestamp can change its bytes even when the content is the same.
 
 ## Interfaces
 
@@ -148,8 +142,8 @@ pyxsd does not implement Schematron.
 - `ext:UBLExtensions` and signature fragments are not rendered.
 - CII (`rsm:CrossIndustryInvoice`, ZUGFeRD/Factur-X) is a different document
   model and does not validate against any UBL schema.
-- The PDF uses reportlab's built-in Type 1 fonts: Latin-1 text (including
-  German umlauts and ß) renders; other scripts need a TTF font.
+- The PDF example supports Latin-1 text, including German umlauts and ß.
+  Other scripts need a font with the required glyphs.
 - Amounts are displayed with two decimals and no thousands separator;
   currency comes from `cbc:DocumentCurrencyCode`.
 

@@ -1,20 +1,27 @@
 # pyxsd-catalog
 
-Declarative TOML catalog manifests for [pyxsd](https://github.com/knorby/pyxsd).
+`pyxsd-catalog` ships the official [TOML manifests](src/pyxsd_catalog/manifests/),
+content resources, and provider adapters for [pyxsd](https://github.com/knorby/pyxsd).
+The collection includes UBL schemas, an XRechnung validation profile, and
+PDF conversion formulas for XHTML and XRechnung invoices. The base
+distribution has no dependencies of its own.
 
-This distribution ships catalog manifest data and the provider adapters that
-implement its transforms. It contains no processing engine, executable domain
-code, or upstream resource archives. Importing the base package loads only
-the manifests; adapters and their optional renderer dependencies are loaded
-lazily through provider discovery.
+## Inspect the collection
 
-The `reportlab` and `weasyprint` extras (combined as `xrechnung`) provide
-the optional PDF renderers used by the XRechnung adapters.
+From the pyxsd repository root, list the official formulas:
+
+```sh
+pyxsd catalog list --catalog catalog/src/pyxsd_catalog/manifests --kind formula
+```
+
+Pass a listed formula ID to `pyxsd catalog info` with the same `--catalog`
+option to read its declared setup. Use `pyxsd catalog check` to see which
+modes are ready where the formula will run. The check reports missing
+prerequisites and setup instructions for the operator.
 
 ## Entry points
 
-A consumer discovers these manifests through the `pyxsd.catalog` entry point
-group:
+pyxsd discovers the installed manifests through this entry point:
 
 - group: `pyxsd.catalog`
 - name: `official`
@@ -23,13 +30,17 @@ group:
 The value names the package that holds the manifests; every immediate `*.toml`
 resource in that package is one manifest.
 
-The provider adapters are discovered through the `pyxsd.providers` group
-under the short names `xhtml-resources`, `weasyprint`, and
-`xrechnung-reportlab`, matching the `entry_point` names recorded in
-`providers.toml`.
+The `pyxsd.providers` group registers adapter factories separately. pyxsd
+loads the relevant factory when it probes that provider. See the
+[package metadata](pyproject.toml) for available extras and the formula's
+setup report for the requirements of the selected implementation.
 
 ## Compatibility contract
 
 `catalog_version`, `namespace`, and `manifest_revision` in each manifest are
-the compatibility contract. The distribution version is informational
-provenance only and does not version the manifest contract.
+the compatibility contract. References can pin individual record revisions
+using `catalog:<namespace>/<kind>/<name>@<revision>`. The distribution
+version is informational provenance.
+
+See the [catalog reference](https://pyxsd.knorby.com/catalog.html) for the
+catalog model, source loading, verified resources, locks, and bundles.

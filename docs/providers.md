@@ -28,12 +28,12 @@ A `ProviderRecord` names one provider entry point and the capabilities callers
 may request:
 
 ```toml
-[providers.render]
+[providers.normalize]
 revision = "1"
 kind = "python"
-distribution = "example-renderer"
-entry_point = "render"
-capabilities = ["render-pdf"]
+distribution = "example-normalizer"
+entry_point = "normalize"
+capabilities = ["normalize-xml"]
 ```
 
 The record may also carry `requirements`, `remediation`, and `settings`.
@@ -123,22 +123,6 @@ permits network access. `confine_local` only constructs the wrapped
 invocation; adapters supply the host-specific profile text themselves, and
 `run_local` still never merges the parent environment or uses a shell.
 
-Default profiles keep a residual global read allow: system libraries,
-interpreters, and fonts must remain readable, so reads are broad and
-writes, network, and operator-configured denied roots are the
-restrictions that carry the confinement guarantee. Denied roots are
-exceptions carved out of that global read, canonicalized (resolved)
-before they reach the profile — they are not a read allowlist. Operators
-who need stricter read confinement supply their own profile file instead
-of relying on the default: list only the read subpaths the tool actually
-needs, keep writes scoped to the workspace, and always include an
-explicit network deny (a supplied profile with no explicit network deny,
-or one that allows network directly or by default, is rejected). Where
-the adapter substitutes workspace or denied-root placeholders into a
-supplied profile, the values are canonicalized and escaped for the
-profile's quoted strings; a plural denied-roots placeholder expands to
-one complete deny clause per root, and using a singular placeholder
-with several denied roots is rejected rather than denying only one.
 {py:class}`~pyxsd.providers.local.ProcessLimits` bounds the elapsed time and
 each output stream independently. A nonzero exit is returned as a
 {py:class}`~pyxsd.providers.local.ProcessResult` with the captured streams;
@@ -146,48 +130,27 @@ spawn failures, limit excesses, timeouts, and cancellation raise subclasses
 of {py:class}`~pyxsd.providers.local.LocalProcessError` only after the whole
 process group has been killed, the child reaped, and every pipe closed.
 
-## Built-in XSLT and external PDF rendering
+## Built-in XSLT
 
 A catalog transform edge names a provider record and the one capability it
 needs. The capability name is part of the record's contract. Provider release
 versions are diagnostics and are never recorded in a catalog lock.
 
-| Capability | Provider | Input to output | Execution boundary |
-| --- | --- | --- | --- |
-| `transform.xslt` | {py:class}`~pyxsd.pipeline.XsltProvider` | XML `xdm-document` to XML `xdm-document` | Python, CLI, and the clean MCP worker; a verified stylesheet resource is compiled under the caller's policy |
-| `render.xhtml.pdf` | WeasyPrint, the external provider selected by `pyxsd-catalog` | XHTML `xdm-document` to `application/pdf` (`binary`) | Installed in the execution environment; trusted-local execution in MCP |
-
-The XSLT provider advertises `transform.xslt` without importing the XSLT
+{py:class}`~pyxsd.pipeline.XsltProvider` advertises `transform.xslt`
+for XML `xdm-document` input and output without importing the XSLT
 engine. It executes no Python extensions, writes no files itself, and
 refuses stylesheet messages, warnings, and secondary output rather than
 dropping them silently. An enabled document stylesheet association maps to
 this same capability as a route edge; a disabled or fragment-only candidate
 stays blocked with remediation (see {doc}`pipelines`).
 
-### Provision the external PDF provider
+## Configure external providers
 
-The official `pyxsd-catalog` owns the planned XHTML-to-PDF formula and selects
-WeasyPrint as its implementation. Provision WeasyPrint in the execution
-environment through the catalog or an explicit provider environment. pyxsd
-core ships no renderer adapter, dependency, or extra, and never installs a
-provider. Operators supply native prerequisites using the provider's
-installation documentation.
-
-The provider resolves renderer subresources under the caller's resource policy.
-Matching resource-bag members are used first; local file reads need an explicit
-policy, and remote reads need a pinned catalog resource record. Denied, missing,
-changed, or over-budget resources are operational failures.
-
-Transport configuration travels in the provider context `paths` and
-`environment` slices (keyed by provider record), never in catalog data.
-In MCP, the trusted-local worker builds those slices from the server
-process environment: only `PATH`, `PYXSD_RUNNER_PYTHON`,
-`PYXSD_WEASYPRINT_CLI`, and `PYXSD_WEASYPRINT_SANDBOX_PROFILE` are
-forwarded, and only into the trusted execution worker. Availability is
-therefore assessed inside the executor: a CLI or interpreter visible in
-the caller's terminal or project environment counts only when the server
-environment explicitly configures it. The clean worker receives no such
-configuration and never loads the external adapter.
+Install the adapter and provision the mode you intend to use in the execution
+environment. Operators supply native prerequisites using the provider's
+installation documentation. Catalog records declare requirements; executable
+paths and environment values go in the provider's `paths` and `environment`
+configuration (see {doc}`mcp` for trusted-local execution).
 
 Probe providers from the CLI with:
 
@@ -223,6 +186,6 @@ entries = registry.discover()
 
 - {doc}`catalog`: provider records, catalog sources, and locks.
 - {doc}`pipelines`: typed routes and transforms that consume provider
-  capabilities, including built-in XSLT and external PDF rendering.
+  capabilities.
 - {doc}`pyxsd.providers API <autoapi/pyxsd/providers/index>`: every supported
   import and its reference.

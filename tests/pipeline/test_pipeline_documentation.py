@@ -341,8 +341,6 @@ def test_format_and_provider_support_matrices_are_complete():
     # Built-in provider capabilities come from the provider modules.
     assert xslt_module._CAPABILITY in providers
     assert xslt_module._CAPABILITY in pipelines
-    assert "render.xhtml.pdf" in providers
-    assert "render.xhtml.pdf" in pipelines
     assert "render.html.pdf" not in providers
     assert "render.html.pdf" not in pipelines
     # Supported schema languages are named explicitly, not implied.
@@ -458,12 +456,10 @@ def test_catalog_lock_records_formula_selection_without_provider_releases():
     assert "never" in normalized and "lock" in normalized
 
 
-def test_relevant_example_family_is_linked_by_data_source():
-    pipelines = _read("docs/pipelines.md")
-    assert "examples/xrechnung" in pipelines
-    assert "UBL" in pipelines
-    # Organized by data source family, not an umbrella example registry.
-    assert "examples/healthcare" not in pipelines
+def test_rendering_examples_link_the_invoice_family_by_data_source():
+    rendering_examples = _read("docs/rendering-examples.md")
+    assert "examples/xrechnung" in rendering_examples
+    assert "UBL" in rendering_examples
 
 
 def test_index_readme_and_changelog_register_routes():
@@ -472,10 +468,10 @@ def test_index_readme_and_changelog_register_routes():
     )
     readme = _normalized(_read("README.md"))
     assert "route" in readme
-    assert "weasyprint" in readme
+    assert "formula" in readme and "catalog/readme.md" in readme
     changelog = _normalized(_read("CHANGELOG.md"))
     assert "typed" in changelog and "route" in changelog
-    assert "weasyprint" in changelog
+    assert "formula" in changelog and "implementation" in changelog
 
 
 def test_inspection_surface_is_lazy_in_a_fresh_interpreter():

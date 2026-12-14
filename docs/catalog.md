@@ -4,22 +4,43 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Declare catalog records in native TOML, resolve exact overrides and structural overlays, and reuse verified offline resources through portable locks.
+   :description: Load versioned formats, profiles, and formulas, and reuse verified offline resources with locks and bundles.
 ```
 
-## What catalogs enable
+A pyxsd catalog describes how to recognize and validate a document format,
+what a conversion promises, and which implementations can deliver that result.
+Share these definitions across projects, lock the records and resources you
+select, and reuse verified content offline.
 
-A catalog declares resources, schemas, formats, profiles, transforms, and
-providers once, then resolves them deterministically for validation, binding,
-and processing workflows. Verified bytes are reused offline from a
-content-addressed cache, and a portable lock records the selected manifest and
-resource identity so a later run can prove it read the same inputs without
-contacting the network. The lock also lets a caller browse the verified members
-of an archive without a second cache implementation.
+## How catalog records fit together
 
-Catalogs are declarative. A manifest supplies records and integrity pins; it
-does not contain executable content, does not fetch automatically, and does not
-install software.
+A **format** describes a document or artifact: its representation, how to
+recognize it (for example, by media type or XML root name), and any
+associated schemas or profiles. A **schema** identifies validation rules and
+their language. A **profile** can combine schema checks and produce named
+bindings for later steps.
+
+A **formula** names the input and output formats and declares what the
+conversion must guarantee. It can also name a profile, require bindings, and
+give names to resources such as stylesheets or templates. Two conversions
+that produce the same file type can have different contracts.
+
+An **implementation** names the formula it implements and supplies an
+ordered chain. Each step is a transform or a reference to another formula's
+implementation. A **transform** names a **provider** and the capability it
+needs. An independent catalog can add an implementation under its own
+versioned ID without editing the formula.
+
+Resolving a formula checks that each chain connects its formats and declares
+its guarantees. This step needs no installed provider. When planning a
+route for a formula, pyxsd uses the declared chains and checks which
+execution modes are available.
+
+A **requirement** describes a prerequisite, such as a verified resource,
+an installed Python distribution, or a system executable. A formula can
+declare prerequisites shared by all its implementations. An implementation
+can declare different prerequisites for each of its execution modes. The
+setup report tells the operator what is missing and how to provision it.
 
 ## Declare records in native TOML
 
@@ -54,19 +75,19 @@ actions = [
   { id = "check", kind = "validate", schema = "schema/invoice@1" },
 ]
 
-[transforms.render]
+[transforms.normalize]
 revision = "1"
 input = "format/invoice@1"
 output = "format/invoice@1"
-provider = "provider/render@1"
-capability = "render-invoice"
+provider = "provider/normalize@1"
+capability = "normalize-xml"
 
-[providers.render]
+[providers.normalize]
 revision = "1"
 kind = "python"
-distribution = "example-renderer"
-entry_point = "render"
-capabilities = ["render-invoice"]
+distribution = "example-normalizer"
+entry_point = "normalize"
+capabilities = ["normalize-xml"]
 
 [aliases]
 "schema/legacy" = "schema/invoice@1"
@@ -255,9 +276,9 @@ pyxsd catalog verify catalog:example/resource/invoice-xsd@1 --catalog catalog.to
 pyxsd catalog lock create example.lock catalog:example/profile/invoice@1 catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cache
 pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
-pyxsd catalog bundle build catalog:example/formula/invoice-pdf@1 --output invoice.tar.zst --catalog catalog.toml --cache-root .cache
-pyxsd catalog import invoice.tar.zst --catalog catalog.toml --cache-root .cache
-pyxsd catalog install catalog:example/formula/invoice-pdf@1 --catalog catalog.toml --cache-root .cache --allow-network
+pyxsd catalog bundle build catalog:example/formula/normalize@1 --output normalize.tar.zst --catalog catalog.toml --cache-root .cache
+pyxsd catalog import normalize.tar.zst --catalog catalog.toml --cache-root .cache
+pyxsd catalog install catalog:example/formula/normalize@1 --catalog catalog.toml --cache-root .cache --allow-network
 ```
 
 A digest proves integrity, not publisher trust: it identifies the bytes the
@@ -300,28 +321,19 @@ a package anchor and a nonblank package-relative path, and rejects a leading
 encrypted archive members are also rejected. Installed code that supplies a
 source is trusted machine code; the manifests it offers remain declarative.
 
-## The `pyxsd-catalog` distribution
+## Build the official catalog
 
-`pyxsd-catalog` is a separate declarative distribution. It contains no engine,
-provider, or domain code and no upstream archives. Its `official` entry point
-loads the `pyxsd_catalog.manifests` package, and every immediate `*.toml`
-resource of that package is a manifest. The manifest `catalog_version` and
-`manifest_revision` are the contract; the distribution version is informational
-provenance and never makes a lock stale.
+The separate `pyxsd-catalog` distribution registers the
+`pyxsd_catalog.manifests` package under the `official` catalog entry point.
+Its package also registers provider factories independently of the manifests.
+See the [official catalog README](https://github.com/knorby/pyxsd/tree/develop/catalog#readme)
+for the collection's contents.
 
 Build it locally from the repository without reaching the network:
 
 ```sh
 uv build catalog --offline --out-dir "$(mktemp -d)"
 ```
-
-The base distribution declares no dependencies. Renderer extras are
-opt-in: `reportlab` provides the direct XRechnung ReportLab renderer,
-`weasyprint` provides the XHTML-to-PDF renderer, and `xrechnung`
-provides both. Under `uvx` MCP, select one with the published shape
-`uvx --from "pyxsd[mcp]" --with "pyxsd-catalog[<extra>]" pyxsd-mcp`
-(see {doc}`mcp`); without an extra, the affected formula routes report
-blocked with setup remediation naming the extra.
 
 ## Type aliases
 
