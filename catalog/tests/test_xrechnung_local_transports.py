@@ -2783,6 +2783,11 @@ SUPPLIED_NETWORK_BYPASSES = [
     "(version 1)\n(deny network-outbound)\n(deny network-inbound)\n",
     "(version 1)\n(allow network-bind)\n(deny network*)\n",
     "(version 1)\n(allow network*)\n(deny network*)\n",
+    # SBPL comments are token separators: a comment between the keyword
+    # and the operation (or before a rule) must not hide an allow rule.
+    "(deny network*)(allow ; note\n network*)",
+    "(allow default)(deny network*)(; note\nallow network*)",
+    '(deny network*)\n; "quoted ; note\n(allow network*)\n',
 ]
 
 
@@ -2971,3 +2976,82 @@ def test_cli_conversion_canonical_workspace(monkeypatch, tmp_path):
     assert f'(allow file-write* (subpath "{spec.workspace}"))' in spec.argv[1]
     assert spec.argv[4] == "--base-url"
     assert spec.argv[5] == f"{spec.workspace}/"
+
+
+def test_supplied_profile_semicolon_in_quoted_root(tmp_path, monkeypatch):
+    profile_file = tmp_path / "semi.sb"
+    profile_file.write_text(
+        '(deny file-read* (subpath "{denied_root}"))\n(deny network*)\n',
+        encoding="utf-8",
+    )
+    # A semicolon inside a quoted string is data, not a comment starter.
+    profile = _darwin_profile(monkeypatch, denied_roots=("/tmp/a;b",), profile_file=profile_file)
+    assert str(Path("/tmp/a;b").resolve()) in profile.argv_prefix[2]
+
+
+def test_supplied_profile_trailing_comment_accepted(tmp_path):
+    profile_file = tmp_path / "trailing.sb"
+    profile_file.write_text(
+        "(version 1)\n(deny network*)\n; trailing note without newline",
+        encoding="utf-8",
+    )
+    assert cli_adapter.check_supplied_profile(str(profile_file)) is None
+
+
+def test_supplied_profile_denied_roots_expansion(tmp_path, monkeypatch):
+    profile_file = tmp_path / "multi.sb"
+    profile_file.write_text("(version 1)\n{denied_roots}\n(deny network*)\n", encoding="utf-8")
+    first = str(Path("/tmp/first-denied").resolve())
+    second = str(Path("/tmp/second-denied").resolve())
+    profile = _darwin_profile(
+        monkeypatch,
+        denied_roots=("/tmp/first-denied", "/tmp/second-denied"),
+        profile_file=profile_file,
+    )
+    text = profile.argv_prefix[2]
+    assert f'(deny file-read* (subpath "{first}"))' in text
+    assert f'(deny file-read* (subpath "{second}"))' in text
+    assert "{denied_roots}" not in text
+    assert profile.denied_roots == (first, second)
+
+
+def test_supplied_profile_combined_placeholders_single_root(tmp_path, monkeypatch):
+    profile_file = tmp_path / "combined.sb"
+    profile_file.write_text(
+        '(version 1)\n{denied_roots}\n(deny file-read* (subpath "{denied_root}"))\n'
+        "(deny network*)\n",
+        encoding="utf-8",
+    )
+    root = str(Path("/tmp/only-denied").resolve())
+    profile = _darwin_profile(
+        monkeypatch, denied_roots=("/tmp/only-denied",), profile_file=profile_file
+    )
+    text = profile.argv_prefix[2]
+    # Both placeholders expand for the single-root case.
+    assert text.count(f'(deny file-read* (subpath "{root}"))') == 2
+    assert "{denied_root}" not in text
+    assert "{denied_roots}" not in text
+
+
+def test_supplied_profile_denied_roots_empty_expansion(tmp_path, monkeypatch):
+    profile_file = tmp_path / "empty.sb"
+    profile_file.write_text("(version 1)\n{denied_roots}\n(deny network*)\n", encoding="utf-8")
+    profile = _darwin_profile(monkeypatch, profile_file=profile_file)
+    assert "deny file-read" not in profile.argv_prefix[2]
+    assert "{denied_roots}" not in profile.argv_prefix[2]
+
+
+def test_supplied_profile_singular_placeholder_multiple_roots_rejected(tmp_path, monkeypatch):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    profile_file = tmp_path / "singular.sb"
+    profile_file.write_text(
+        '(version 1)\n(deny file-read* (subpath "{denied_root}"))\n(deny network*)\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AdapterExecutionError, match="denied_roots"):
+        _darwin_profile(
+            monkeypatch,
+            denied_roots=("/tmp/first-denied", "/tmp/second-denied"),
+            profile_file=profile_file,
+        )

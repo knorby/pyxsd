@@ -284,17 +284,58 @@ def check_confinement(profile_file: str | None, path_env: str | None) -> tuple[s
     )
 
 
+def _strip_sbpl_comments(text: str) -> str:
+    """Replace SBPL ``;`` comments (outside quoted strings) with whitespace.
+
+    SBPL treats a semicolon comment as a token separator, so
+    ``(allow ; note`` + newline + ``network*)`` is one allow rule.
+    Normalizing comments to whitespace before matching closes that
+    split-token bypass. Semicolons and quotes inside quoted strings, and
+    anything inside a comment, keep their SBPL meaning.
+    """
+    stripped: list[str] = []
+    in_string = False
+    escaped = False
+    commenting = False
+    for char in text:
+        if commenting:
+            if char == "\n":
+                commenting = False
+                stripped.append(char)
+            continue
+        if in_string:
+            stripped.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+            stripped.append(char)
+        elif char == ";":
+            commenting = True
+            stripped.append(" ")
+        else:
+            stripped.append(char)
+    return "".join(stripped)
+
+
 def _supplied_profile_network_denied(text: str) -> bool:
     """Report whether *text* explicitly denies network and never allows it.
 
-    Fail closed: the text must contain a ``(deny network*)`` rule and no
-    allow rule for ``default``, ``network*``, or a network sub-operation,
-    regardless of whitespace or rule order. Patterns inside quoted
-    strings also match, which can only reject (never accept) a profile.
+    Fail closed: after SBPL comments are normalized to whitespace, the
+    text must contain a ``(deny network*)`` rule and no allow rule for
+    ``default``, ``network*``, or a network sub-operation, regardless of
+    whitespace, comments, or rule order. Patterns inside quoted strings
+    also match, which can only reject (never accept) a profile.
     """
-    if _NETWORK_ALLOW_RE.search(text):
+    normalized = _strip_sbpl_comments(text)
+    if _NETWORK_ALLOW_RE.search(normalized):
         return False
-    return _NETWORK_DENY_RE.search(text) is not None
+    return _NETWORK_DENY_RE.search(normalized) is not None
 
 
 def check_supplied_profile(profile_file: str) -> None:
@@ -356,11 +397,15 @@ def build_profile(
 ) -> ConfinementProfile:
     """Build the confinement profile for one staged workspace.
 
-    A supplied profile file (darwin only) has its ``{workspace}`` and
-    ``{denied_root}`` placeholders substituted with canonicalized,
-    SBPL-escaped values (inside the operator's quoted subpaths), then
+    A supplied profile file (darwin only) has its ``{workspace}``,
+    ``{denied_root}``, and ``{denied_roots}`` placeholders substituted
+    with canonicalized, SBPL-escaped values (inside the operator's
+    quoted subpaths; ``{denied_roots}`` expands to one complete
+    ``(deny file-read* (subpath ...))`` clause per denied root), then
     must explicitly deny network and never allow it (checked after
-    substitution, fail closed). Without one, the platform default
+    substitution, fail closed). Using the singular ``{denied_root}``
+    with more than one denied root is rejected rather than silently
+    denying only the first root. Without one, the platform default
     applies: the SBPL text from :func:`darwin_profile_text` on darwin,
     or a ``bwrap`` invocation with the host read-only, the workspace
     writable, denied roots masked with ``--tmpfs``, and network
@@ -388,8 +433,21 @@ def build_profile(
                     adapter_id=_ADAPTER_ID,
                     reason="conversion",
                 ) from exc
-            text = text.replace("{workspace}", _sbpl_escape(str(workspace))).replace(
-                "{denied_root}", _sbpl_escape(denied[0] if denied else "")
+            if "{denied_root}" in text and len(denied) > 1:
+                raise AdapterExecutionError(
+                    "WeasyPrint CLI sandbox profile uses the singular "
+                    "{denied_root} placeholder with multiple denied roots; "
+                    "use {denied_roots} so every root is denied",
+                    adapter_id=_ADAPTER_ID,
+                    reason="conversion",
+                )
+            denied_clauses = "\n".join(
+                f'(deny file-read* (subpath "{_sbpl_escape(root)}"))' for root in denied
+            )
+            text = (
+                text.replace("{workspace}", _sbpl_escape(str(workspace)))
+                .replace("{denied_roots}", denied_clauses)
+                .replace("{denied_root}", _sbpl_escape(denied[0] if denied else ""))
             )
             if not _supplied_profile_network_denied(text):
                 raise AdapterExecutionError(

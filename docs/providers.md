@@ -136,7 +136,9 @@ explicit network deny (a supplied profile with no explicit network deny,
 or one that allows network directly or by default, is rejected). Where
 the adapter substitutes workspace or denied-root placeholders into a
 supplied profile, the values are canonicalized and escaped for the
-profile's quoted strings.
+profile's quoted strings; a plural denied-roots placeholder expands to
+one complete deny clause per root, and using a singular placeholder
+with several denied roots is rejected rather than denying only one.
 {py:class}`~pyxsd.providers.local.ProcessLimits` bounds the elapsed time and
 each output stream independently. A nonzero exit is returned as a
 {py:class}`~pyxsd.providers.local.ProcessResult` with the captured streams;
