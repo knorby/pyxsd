@@ -894,6 +894,7 @@ def test_spawn_environment_passes_fallback_but_not_broad_dyld(tmp_path, monkeypa
     from pyxsd.mcp.config import Limits
     from pyxsd.mcp.execution import TrustedLocalExecution
 
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/opt/homebrew/lib")
     monkeypatch.setenv("DYLD_LIBRARY_PATH", "/operator/override")
     captured: dict[str, object] = {}
@@ -943,6 +944,7 @@ def test_spawn_environment_forwards_executor_keys_and_defaults_dyld(tmp_path, mo
     from pyxsd.mcp.config import Limits
     from pyxsd.mcp.execution import TrustedLocalExecution
 
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.delenv("DYLD_FALLBACK_LIBRARY_PATH", raising=False)
     monkeypatch.setenv("PATH", "/prepared/bin")
     monkeypatch.setenv("PYXSD_RUNNER_PYTHON", "/prepared/python")
@@ -992,12 +994,9 @@ def test_spawn_environment_forwards_executor_keys_and_defaults_dyld(tmp_path, mo
     assert environment["PYXSD_WEASYPRINT_CLI"] == "/prepared/weasyprint"
     assert environment["PYXSD_WEASYPRINT_SANDBOX_PROFILE"] == "/prepared/profile.sb"
     assert "PYXSD_UNRELATED_SECRET" not in environment
-    if sys.platform == "darwin":
-        # uvx launch drops the operator dyld path before the server starts;
-        # the spawn defaults the standard Homebrew prefixes instead.
-        assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib:/usr/local/lib"
-    else:
-        assert "DYLD_FALLBACK_LIBRARY_PATH" not in environment
+    # uvx launch drops the operator dyld path before the server starts; the
+    # spawn defaults the standard Homebrew prefixes instead.
+    assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib:/usr/local/lib"
 
 
 def test_pipeline_execution_request_shape_validation(tmp_path):

@@ -165,6 +165,13 @@ assert not any(name == "pyxsd.xslt" or name.startswith("pyxsd.xslt.") for name i
     assert result.returncode == 0, result.stderr
 
 
+def test_xslt_transport_is_in_process_only(setup_xslt):
+    policy = setup_xslt[1]
+    provider = XsltProvider()
+    assert provider.supports_transport("in-process", policy) is True
+    assert provider.supports_transport("runner", policy) is False
+
+
 def test_xslt_transform_consumes_xdm_and_returns_fresh_document(setup_xslt, monkeypatch):
     main, policy, _, _ = setup_xslt
     imports = (
