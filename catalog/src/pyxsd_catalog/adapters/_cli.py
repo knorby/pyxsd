@@ -13,9 +13,11 @@ parent ``PATH`` is never consulted for resolution.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from collections.abc import Iterable, Mapping
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
@@ -37,12 +39,14 @@ __all__ = [
     "build_profile",
     "check_confinement",
     "check_supplied_profile",
+    "cli_identity",
     "cli_remediation",
     "confinement_remediation",
     "darwin_profile_text",
     "environment_path",
     "platform_name",
     "probe_cli",
+    "profile_digest",
     "profile_remediation",
     "resolve_cli",
     "resolve_profile_file",
@@ -62,6 +66,14 @@ _PROBE_TIMEOUT_SECONDS = 5.0
 _MAX_STREAM_BYTES = 1 << 20
 _MAX_PDF_BYTES = 64 * 1024 * 1024
 _DYLD_FALLBACK = "/opt/homebrew/lib:/usr/local/lib"
+_UNSET = object()
+# A supplied profile is only accepted when it explicitly denies network
+# and never allows it (directly, through a sub-operation, or by default).
+# Matching is whitespace-insensitive so line-split rules cannot hide.
+_NETWORK_ALLOW_RE = re.compile(
+    r"\(\s*allow\s+(?:default|network(?:\*|-inbound|-outbound|-bind)?)(?=[\s)])"
+)
+_NETWORK_DENY_RE = re.compile(r"\(\s*deny\s+network\*(?=[\s)])")
 
 
 def cli_remediation() -> Remediation:
@@ -126,6 +138,45 @@ def environment_path(environment: Mapping[str, object]) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _configured_value(
+    paths: Mapping[str, object],
+    environment: Mapping[str, object],
+    path_key: str,
+    env_key: str,
+) -> object:
+    """Return the first configured value for a paths/environment key pair.
+
+    Presence (not truthiness) decides: an explicitly configured empty or
+    falsy value still wins over the next source and is then rejected by
+    the caller, never silently replaced by a fallback.
+    """
+    if path_key in paths:
+        return paths[path_key]
+    if env_key in environment:
+        return environment[env_key]
+    return _UNSET
+
+
+def cli_identity(path: str) -> tuple[int, int, int, int] | None:
+    """Return the stat identity ``(dev, ino, size, mtime_ns)`` of *path*."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def profile_digest(profile_file: str | None) -> str | None:
+    """Return the SHA-256 hex digest of a profile file's bytes, if readable."""
+    if profile_file is None:
+        return None
+    try:
+        data = Path(profile_file).read_bytes()
+    except OSError:
+        return None
+    return sha256(data).hexdigest()
+
+
 def _executable_candidate(value: object) -> str | None:
     """Return *value* when it names an executable regular file."""
     if not isinstance(value, str) or not Path(value).is_absolute():
@@ -146,8 +197,8 @@ def resolve_cli(paths: Mapping[str, object], environment: Mapping[str, object]) 
     different tool), and the parent process ``PATH`` is never consulted.
     Only an absolute path to an executable regular file resolves.
     """
-    configured = paths.get("weasyprint-cli") or environment.get("PYXSD_WEASYPRINT_CLI")
-    if configured is not None:
+    configured = _configured_value(paths, environment, "weasyprint-cli", "PYXSD_WEASYPRINT_CLI")
+    if configured is not _UNSET:
         return _executable_candidate(configured)
     path_env = environment.get("PATH")
     if not isinstance(path_env, str) or not path_env:
@@ -166,10 +217,13 @@ def resolve_profile_file(
 
     :raises CapabilityUnavailable: A configured profile is not a file.
     """
-    configured = paths.get("weasyprint-sandbox-profile") or environment.get(
-        "PYXSD_WEASYPRINT_SANDBOX_PROFILE"
+    configured = _configured_value(
+        paths,
+        environment,
+        "weasyprint-sandbox-profile",
+        "PYXSD_WEASYPRINT_SANDBOX_PROFILE",
     )
-    if configured is None:
+    if configured is _UNSET:
         return None
     if not isinstance(configured, str) or not Path(configured).is_file():
         raise _unavailable(
@@ -230,15 +284,24 @@ def check_confinement(profile_file: str | None, path_env: str | None) -> tuple[s
     )
 
 
-def _profile_allows_network(text: str) -> bool:
-    return "(allow network" in text
+def _supplied_profile_network_denied(text: str) -> bool:
+    """Report whether *text* explicitly denies network and never allows it.
+
+    Fail closed: the text must contain a ``(deny network*)`` rule and no
+    allow rule for ``default``, ``network*``, or a network sub-operation,
+    regardless of whitespace or rule order. Patterns inside quoted
+    strings also match, which can only reject (never accept) a profile.
+    """
+    if _NETWORK_ALLOW_RE.search(text):
+        return False
+    return _NETWORK_DENY_RE.search(text) is not None
 
 
 def check_supplied_profile(profile_file: str) -> None:
-    """Reject a supplied profile that cannot be read or allows network.
+    """Reject a supplied profile that cannot be read or does not deny network.
 
-    :raises CapabilityUnavailable: The profile allows network access or
-        cannot be read as UTF-8 text.
+    :raises CapabilityUnavailable: The profile does not explicitly deny
+        network access (or allows it), or cannot be read as UTF-8 text.
     """
     try:
         text = Path(profile_file).read_text(encoding="utf-8")
@@ -247,30 +310,39 @@ def check_supplied_profile(profile_file: str) -> None:
             f"configured WeasyPrint sandbox profile could not be read: {exc}",
             profile_remediation(),
         ) from exc
-    if _profile_allows_network(text):
+    if not _supplied_profile_network_denied(text):
         raise _unavailable(
-            "configured WeasyPrint sandbox profile allows network access",
+            "configured WeasyPrint sandbox profile does not explicitly deny "
+            "network access (or allows network access)",
             confinement_remediation(),
         )
 
 
 def _sbpl_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
 
 
-def darwin_profile_text(workspace: Path, denied_root: str | None) -> str:
+def darwin_profile_text(workspace: Path, denied_roots: Iterable[str]) -> str:
     """Render the default darwin ``sandbox-exec`` (SBPL) profile.
 
     Global reads stay available for system libraries, writes are limited
-    to *workspace*, network is denied, and *denied_root* (when given) is
-    denied for reads. The specific denied subpath wins over the general
+    to *workspace*, network is denied, and every denied root is denied
+    for reads. Workspace and denied roots are canonicalized (resolved)
+    and SBPL-escaped. The specific denied subpaths win over the general
     read allow on darwin, independent of rule order.
     """
     lines = ["(version 1)", "(deny default)", "(allow process*)", "(allow sysctl-read)"]
-    if denied_root is not None:
-        lines.append(f'(deny file-read* (subpath "{_sbpl_escape(denied_root)}"))')
+    for denied_root in denied_roots:
+        canonical = _sbpl_escape(str(Path(denied_root).resolve()))
+        lines.append(f'(deny file-read* (subpath "{canonical}"))')
     lines.append("(allow file-read*)")
-    lines.append(f'(allow file-write* (subpath "{_sbpl_escape(str(workspace))}"))')
+    lines.append(f'(allow file-write* (subpath "{_sbpl_escape(str(workspace.resolve()))}"))')
     lines.append("(deny network*)")
     return "\n".join(lines) + "\n"
 
@@ -285,17 +357,26 @@ def build_profile(
     """Build the confinement profile for one staged workspace.
 
     A supplied profile file (darwin only) has its ``{workspace}`` and
-    ``{denied_root}`` placeholders substituted and must not allow
-    network. Without one, the platform default applies: the SBPL text
-    from :func:`darwin_profile_text` on darwin, or a ``bwrap`` invocation
-    with the host read-only, the workspace writable, denied roots masked
-    with ``--tmpfs``, and network unshared on linux.
+    ``{denied_root}`` placeholders substituted with canonicalized,
+    SBPL-escaped values (inside the operator's quoted subpaths), then
+    must explicitly deny network and never allow it (checked after
+    substitution, fail closed). Without one, the platform default
+    applies: the SBPL text from :func:`darwin_profile_text` on darwin,
+    or a ``bwrap`` invocation with the host read-only, the workspace
+    writable, denied roots masked with ``--tmpfs``, and network
+    unshared on linux. Workspace and denied roots are canonicalized
+    (resolved) so every consumer sees one path identity.
 
     :raises CapabilityUnavailable: No supported confinement is available.
     :raises AdapterExecutionError: A supplied profile cannot be read or
-        allows network access.
+        does not explicitly deny network access.
     """
-    denied = tuple(denied_roots)
+    workspace = workspace.resolve()
+    denied_input = tuple(denied_roots)
+    for root in denied_input:
+        if not Path(root).is_absolute():
+            raise ValueError("denied roots must be absolute paths")
+    denied = tuple(str(Path(root).resolve()) for root in denied_input)
     kind, executable = check_confinement(profile_file, path_env)
     if kind == "sandbox-exec":
         if profile_file is not None:
@@ -307,18 +388,19 @@ def build_profile(
                     adapter_id=_ADAPTER_ID,
                     reason="conversion",
                 ) from exc
-            if _profile_allows_network(text):
+            text = text.replace("{workspace}", _sbpl_escape(str(workspace))).replace(
+                "{denied_root}", _sbpl_escape(denied[0] if denied else "")
+            )
+            if not _supplied_profile_network_denied(text):
                 raise AdapterExecutionError(
-                    "WeasyPrint CLI sandbox profile allows network access; "
+                    "WeasyPrint CLI sandbox profile does not explicitly deny "
+                    "network access (or allows network access); "
                     f"{confinement_remediation().summary}",
                     adapter_id=_ADAPTER_ID,
                     reason="conversion",
                 )
-            text = text.replace("{workspace}", str(workspace)).replace(
-                "{denied_root}", denied[0] if denied else ""
-            )
         else:
-            text = darwin_profile_text(workspace, denied[0] if denied else None)
+            text = darwin_profile_text(workspace, denied)
         return ConfinementProfile(
             kind=kind,
             argv_prefix=(executable, "-p", text, "--"),
@@ -405,8 +487,8 @@ def _stage_resources(workspace: Path, resources: Iterable[PipelineResource]) -> 
         target.write_bytes(resource.read_bytes())
 
 
-def _read_output(workspace: Path, budgets: Mapping[str, object]) -> bytes:
-    """Validate and return the produced PDF bytes."""
+def _output_limit(budgets: Mapping[str, object]) -> int:
+    """Return the validated ``max_output_bytes`` budget (checked pre-invocation)."""
     limit = budgets.get("max_output_bytes", _MAX_PDF_BYTES)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise AdapterExecutionError(
@@ -414,6 +496,11 @@ def _read_output(workspace: Path, budgets: Mapping[str, object]) -> bytes:
             adapter_id=_ADAPTER_ID,
             reason="conversion",
         )
+    return limit
+
+
+def _read_output(workspace: Path, limit: int) -> bytes:
+    """Validate and return the produced PDF bytes."""
     output = workspace / _OUTPUT_NAME
     if not output.is_file():
         raise AdapterExecutionError(
@@ -421,13 +508,20 @@ def _read_output(workspace: Path, budgets: Mapping[str, object]) -> bytes:
             adapter_id=_ADAPTER_ID,
             reason="conversion",
         )
-    if output.stat().st_size > limit:
+    try:
+        if output.stat().st_size > limit:
+            raise AdapterExecutionError(
+                f"WeasyPrint CLI output exceeds max_output_bytes={limit}",
+                adapter_id=_ADAPTER_ID,
+                reason="conversion",
+            )
+        data = output.read_bytes()
+    except OSError as exc:
         raise AdapterExecutionError(
-            f"WeasyPrint CLI output exceeds max_output_bytes={limit}",
+            f"WeasyPrint CLI output could not be read: {exc}",
             adapter_id=_ADAPTER_ID,
             reason="conversion",
-        )
-    data = output.read_bytes()
+        ) from exc
     if not data.startswith(b"%PDF"):
         raise AdapterExecutionError(
             "WeasyPrint CLI output does not start with %PDF magic",
@@ -465,13 +559,16 @@ def run_cli_conversion(
     failure must not silently produce an unstyled PDF.
     """
     with TemporaryDirectory() as temporary:
-        workspace = Path(temporary)
+        # One canonical workspace identity for staging, the invocation,
+        # the profile text, and the curated environment alike.
+        workspace = Path(temporary).resolve()
         try:
             _stage_resources(workspace, resources)
             wrapper = _write_wrapper(workspace, cli)
             _prepare_workspace_dirs(workspace)
+            output_limit = _output_limit(budgets)
             profile = build_profile(
-                workspace=workspace.resolve(),
+                workspace=workspace,
                 denied_roots=denied_roots,
                 profile_file=profile_file,
                 path_env=path_env,
@@ -529,7 +626,7 @@ def run_cli_conversion(
                 adapter_id=_ADAPTER_ID,
                 reason="conversion",
             )
-        return _read_output(workspace, budgets)
+        return _read_output(workspace, output_limit)
 
 
 def probe_cli(*, cli: str, profile_file: str | None, path_env: str | None) -> bool:
@@ -541,11 +638,11 @@ def probe_cli(*, cli: str, profile_file: str | None, path_env: str | None) -> bo
     """
     try:
         with TemporaryDirectory() as temporary:
-            workspace = Path(temporary)
+            workspace = Path(temporary).resolve()
             wrapper = _write_wrapper(workspace, cli)
             _prepare_workspace_dirs(workspace)
             profile = build_profile(
-                workspace=workspace.resolve(),
+                workspace=workspace,
                 denied_roots=(),
                 profile_file=profile_file,
                 path_env=path_env,

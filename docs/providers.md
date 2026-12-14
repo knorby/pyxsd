@@ -122,6 +122,21 @@ display-only read, write, and denied roots, and whether the profile
 permits network access. `confine_local` only constructs the wrapped
 invocation; adapters supply the host-specific profile text themselves, and
 `run_local` still never merges the parent environment or uses a shell.
+
+Default profiles keep a residual global read allow: system libraries,
+interpreters, and fonts must remain readable, so reads are broad and
+writes, network, and operator-configured denied roots are the
+restrictions that carry the confinement guarantee. Denied roots are
+exceptions carved out of that global read, canonicalized (resolved)
+before they reach the profile — they are not a read allowlist. Operators
+who need stricter read confinement supply their own profile file instead
+of relying on the default: list only the read subpaths the tool actually
+needs, keep writes scoped to the workspace, and always include an
+explicit network deny (a supplied profile with no explicit network deny,
+or one that allows network directly or by default, is rejected). Where
+the adapter substitutes workspace or denied-root placeholders into a
+supplied profile, the values are canonicalized and escaped for the
+profile's quoted strings.
 {py:class}`~pyxsd.providers.local.ProcessLimits` bounds the elapsed time and
 each output stream independently. A nonzero exit is returned as a
 {py:class}`~pyxsd.providers.local.ProcessResult` with the captured streams;

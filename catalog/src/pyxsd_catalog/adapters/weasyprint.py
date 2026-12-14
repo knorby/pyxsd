@@ -717,7 +717,9 @@ class WeasyPrintProvider:
     """
 
     def __init__(self) -> None:
-        self._cli_probe_cache: dict[tuple[str, str | None, str, str | None], bool] = {}
+        self._cli_probe_cache: dict[
+            tuple[str, tuple[int, int, int, int], str | None, str | None, str, str | None], bool
+        ] = {}
 
     def probe(self, context: ProviderContext) -> ProviderProbe:
         """Report rendering capability and optional distribution diagnostics."""
@@ -779,6 +781,9 @@ class WeasyPrintProvider:
         cli = _cli_transport.resolve_cli(paths, environment)
         if cli is None:
             return False
+        identity = _cli_transport.cli_identity(cli)
+        if identity is None:
+            return False
         path_env = _cli_transport.environment_path(environment)
         try:
             profile_file = _cli_transport.resolve_profile_file(paths, environment)
@@ -787,7 +792,17 @@ class WeasyPrintProvider:
                 _cli_transport.check_supplied_profile(profile_file)
         except CapabilityUnavailable:
             return False
-        key = (cli, profile_file, _cli_transport.platform_name(), path_env)
+        # The cache key identifies the actual binary (stat identity, not
+        # just its path) and the profile file's current contents, so
+        # replacing either re-probes instead of reusing a stale result.
+        key = (
+            cli,
+            identity,
+            profile_file,
+            _cli_transport.profile_digest(profile_file),
+            _cli_transport.platform_name(),
+            path_env,
+        )
         if key in self._cli_probe_cache:
             return self._cli_probe_cache[key]
         result = _cli_transport.probe_cli(cli=cli, profile_file=profile_file, path_env=path_env)

@@ -1953,21 +1953,24 @@ def test_check_confinement_unsupported_platform(monkeypatch):
 
 
 def test_darwin_profile_text_exact():
-    text = cli_adapter.darwin_profile_text(Path("/tmp/ws"), "/tmp/denied")
+    workspace = str(Path("/tmp/ws").resolve())
+    denied = str(Path("/tmp/denied").resolve())
+    text = cli_adapter.darwin_profile_text(Path("/tmp/ws"), ("/tmp/denied",))
     assert text == (
         "(version 1)\n"
         "(deny default)\n"
         "(allow process*)\n"
         "(allow sysctl-read)\n"
-        '(deny file-read* (subpath "/tmp/denied"))\n'
+        f'(deny file-read* (subpath "{denied}"))\n'
         "(allow file-read*)\n"
-        '(allow file-write* (subpath "/tmp/ws"))\n'
+        f'(allow file-write* (subpath "{workspace}"))\n'
         "(deny network*)\n"
     )
-    without = cli_adapter.darwin_profile_text(Path("/tmp/ws"), None)
+    without = cli_adapter.darwin_profile_text(Path("/tmp/ws"), ())
     assert "deny file-read" not in without
-    escaped = cli_adapter.darwin_profile_text(Path("/tmp/ws"), '/tmp/a"b')
+    escaped = cli_adapter.darwin_profile_text(Path("/tmp/ws"), ('/tmp/a"b', "/tmp/c\nd"))
     assert '\\"' in escaped
+    assert "\\n" in escaped
 
 
 def _darwin_profile(monkeypatch, *, denied_roots=(), profile_file=None):
@@ -1989,14 +1992,16 @@ def test_build_profile_darwin_default(tmp_path, monkeypatch):
     assert profile.argv_prefix[3] == "--"
     text = profile.argv_prefix[2]
     assert "(deny network*)" in text
-    assert '(allow file-write* (subpath "/tmp/ws"))' in text
+    assert f'(allow file-write* (subpath "{Path("/tmp/ws").resolve()}"))' in text
     assert "deny file-read" not in text
     assert profile.network is False
-    assert profile.write_roots == ("/tmp/ws",)
+    assert profile.write_roots == (str(Path("/tmp/ws").resolve()),)
     assert profile.denied_roots == ()
     denied = _darwin_profile(monkeypatch, denied_roots=("/tmp/denied",))
-    assert '(deny file-read* (subpath "/tmp/denied"))' in denied.argv_prefix[2]
-    assert denied.denied_roots == ("/tmp/denied",)
+    assert (
+        f'(deny file-read* (subpath "{Path("/tmp/denied").resolve()}"))' in (denied.argv_prefix[2])
+    )
+    assert denied.denied_roots == (str(Path("/tmp/denied").resolve()),)
 
 
 def test_build_profile_darwin_supplied_substitutions(tmp_path, monkeypatch):
@@ -2008,8 +2013,8 @@ def test_build_profile_darwin_supplied_substitutions(tmp_path, monkeypatch):
     )
     profile = _darwin_profile(monkeypatch, denied_roots=("/tmp/denied",), profile_file=profile_file)
     text = profile.argv_prefix[2]
-    assert "/tmp/ws" in text and "{workspace}" not in text
-    assert "/tmp/denied" in text and "{denied_root}" not in text
+    assert str(Path("/tmp/ws").resolve()) in text and "{workspace}" not in text
+    assert str(Path("/tmp/denied").resolve()) in text and "{denied_root}" not in text
     without = _darwin_profile(monkeypatch, profile_file=profile_file)
     assert "{denied_root}" not in without.argv_prefix[2]
     assert '(subpath "")' in without.argv_prefix[2]
@@ -2045,7 +2050,7 @@ def test_build_profile_linux(tmp_path, monkeypatch):
     assert profile.argv_prefix[0] == str(bwrap)
     assert "--unshare-network" in profile.argv_prefix
     assert "--tmpfs" in profile.argv_prefix
-    assert "/tmp/denied" in profile.argv_prefix
+    assert str(Path("/tmp/denied").resolve()) in profile.argv_prefix
     assert "--bind" in profile.argv_prefix
     assert profile.network is False
 
@@ -2236,7 +2241,7 @@ def test_cli_conversion_denied_root_in_profile(monkeypatch, tmp_path):
     run_adapter_transform(transform, package_document())
     (call,) = calls
     text = call["spec"].argv[1]
-    assert f'(deny file-read* (subpath "{outside}"))' in text
+    assert f'(deny file-read* (subpath "{outside.resolve()}"))' in text
     assert "(deny network*)" in text
     assert call["spec"].enforcement == "sandbox-exec"
 
@@ -2349,7 +2354,8 @@ def test_cli_conversion_invalid_output_budget(monkeypatch, tmp_path):
     transform = _direct_cli_transform(cli, budgets={"max_output_bytes": "many"})
     with pytest.raises(AdapterExecutionError, match="max_output_bytes"):
         run_adapter_transform(transform, package_document())
-    assert len(calls) == 1
+    # Rejected before invocation, like the timeout budget.
+    assert calls == []
 
 
 def test_cli_conversion_invalid_timeout_budget(monkeypatch, tmp_path):
@@ -2763,3 +2769,205 @@ def test_real_weasyprint_cli_network_denied():
     with pytest.raises(AdapterExecutionError) as caught:
         run_adapter_transform(transform, _bare_package_document(xhtml))
     assert "Failed to load" in str(caught.value)
+
+
+# ---------------------------------------------------------------------------
+# 9. Review fixes: supplied-profile safeguards, precedence, budgets, probe
+#    cache identity, canonical workspace and denied roots
+# ---------------------------------------------------------------------------
+
+SUPPLIED_NETWORK_BYPASSES = [
+    "(version 1)\n(allow default)\n(deny network*)\n",
+    "(version 1)\n(allow\n network*)\n(deny network*)\n",
+    "(version 1)\n(allow file-read*)\n",
+    "(version 1)\n(deny network-outbound)\n(deny network-inbound)\n",
+    "(version 1)\n(allow network-bind)\n(deny network*)\n",
+    "(version 1)\n(allow network*)\n(deny network*)\n",
+]
+
+
+@pytest.mark.parametrize("content", SUPPLIED_NETWORK_BYPASSES)
+def test_supplied_profile_network_bypass_rejected_at_build(tmp_path, monkeypatch, content):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    profile_file = tmp_path / "bypass.sb"
+    profile_file.write_text(content, encoding="utf-8")
+    with pytest.raises(AdapterExecutionError, match="network"):
+        _darwin_profile(monkeypatch, profile_file=profile_file)
+
+
+@pytest.mark.parametrize("content", SUPPLIED_NETWORK_BYPASSES)
+def test_supplied_profile_network_bypass_rejected_at_preparation(tmp_path, content):
+    profile_file = tmp_path / "bypass.sb"
+    profile_file.write_text(content, encoding="utf-8")
+    with pytest.raises(CapabilityUnavailable, match="network"):
+        cli_adapter.check_supplied_profile(str(profile_file))
+
+
+def test_supplied_profile_placeholder_injection_rejected(tmp_path, monkeypatch):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    profile_file = tmp_path / "inject.sb"
+    profile_file.write_text(
+        '(deny file-read* (subpath "{denied_root}"))\n(deny network*)\n',
+        encoding="utf-8",
+    )
+    payload = '/tmp/x"\n(allow network*)\n(bogus "'
+    with pytest.raises(AdapterExecutionError, match="network"):
+        _darwin_profile(monkeypatch, denied_roots=(payload,), profile_file=profile_file)
+
+
+def test_supplied_profile_substitution_escapes_values(tmp_path, monkeypatch):
+    profile_file = tmp_path / "escape.sb"
+    profile_file.write_text(
+        '(allow file-write* (subpath "{workspace}"))\n'
+        '(deny file-read* (subpath "{denied_root}"))\n(deny network*)\n',
+        encoding="utf-8",
+    )
+    denied = '/tmp/a"b\\c\nd'
+    profile = _darwin_profile(monkeypatch, denied_roots=(denied,), profile_file=profile_file)
+    text = profile.argv_prefix[2]
+    # Canonicalized then SBPL-escaped: quote, backslash, and newline stay
+    # inside the quoted subpath and cannot inject new rules.
+    assert '\\"' in text
+    assert "\\\\" in text
+    assert "\\n" in text
+    assert str(Path(denied).resolve()) not in text
+    workspace_profile = cli_adapter.build_profile(
+        workspace=Path('/tmp/w"s'),
+        denied_roots=(),
+        profile_file=str(profile_file),
+        path_env=None,
+    )
+    assert '\\"' in workspace_profile.argv_prefix[2]
+
+
+def test_cli_resolution_empty_and_falsy_values_block_fallback(tmp_path):
+    via_env = _write_executable(tmp_path / "env" / "weasyprint")
+    on_path = _write_executable(tmp_path / "path" / "weasyprint")
+    assert (
+        cli_adapter.resolve_cli({"weasyprint-cli": ""}, {"PYXSD_WEASYPRINT_CLI": str(via_env)})
+        is None
+    )
+    assert (
+        cli_adapter.resolve_cli({}, {"PYXSD_WEASYPRINT_CLI": "", "PATH": str(on_path.parent)})
+        is None
+    )
+    assert (
+        cli_adapter.resolve_cli({"weasyprint-cli": 0}, {"PYXSD_WEASYPRINT_CLI": str(via_env)})
+        is None  # type: ignore[arg-type]
+    )
+    assert cli_adapter.resolve_cli({"weasyprint-cli": False}, {}) is None  # type: ignore[arg-type]
+
+
+def test_profile_file_empty_and_falsy_values_block_fallback(tmp_path):
+    via_env = tmp_path / "env.sb"
+    via_env.write_text("(version 1)\n(deny network*)\n", encoding="utf-8")
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.resolve_profile_file(
+            {"weasyprint-sandbox-profile": ""},
+            {"PYXSD_WEASYPRINT_SANDBOX_PROFILE": str(via_env)},
+        )
+    with pytest.raises(CapabilityUnavailable):
+        cli_adapter.resolve_profile_file(
+            {},
+            {"PYXSD_WEASYPRINT_SANDBOX_PROFILE": 0},  # type: ignore[arg-type]
+        )
+
+
+def test_cli_conversion_unreadable_output_wrapped(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    real_read_bytes = Path.read_bytes
+
+    def flaky_read(self, *args, **kwargs):
+        if self.name == "output.pdf":
+            raise OSError("read blew up")
+        return real_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", flaky_read)
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError, match="could not be read"):
+        run_adapter_transform(transform, package_document())
+    assert len(calls) == 1
+
+
+def test_cli_identity_and_profile_digest_units(tmp_path):
+    import hashlib
+
+    assert cli_adapter.cli_identity(str(tmp_path / "missing")) is None
+    tool = _write_executable(tmp_path / "tool")
+    identity = cli_adapter.cli_identity(str(tool))
+    assert identity is not None and len(identity) == 4
+    assert cli_adapter.profile_digest(None) is None
+    profile_file = tmp_path / "p.sb"
+    profile_file.write_bytes(b"(deny network*)")
+    assert (
+        cli_adapter.profile_digest(str(profile_file))
+        == hashlib.sha256(b"(deny network*)").hexdigest()
+    )
+    assert cli_adapter.profile_digest(str(tmp_path / "missing.sb")) is None
+
+
+def test_cli_supports_profile_content_change_reprobes(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    profile_file = tmp_path / "profile.sb"
+    profile_file.write_text("(version 1)\n(deny network*)\n", encoding="utf-8")
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = _cli_context(cli=cli, profile_file=profile_file)
+    assert provider.supports_transport("cli", None, context) is True
+    assert provider.supports_transport("cli", None, context) is True
+    assert len(calls) == 1
+    profile_file.write_text("(version 1)\n(deny network*)\n; second revision\n", encoding="utf-8")
+    assert provider.supports_transport("cli", None, context) is True
+    assert len(calls) == 2
+
+
+def test_cli_supports_cli_binary_change_reprobes(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    provider = weasy_adapter.WeasyPrintProvider()
+    context = _cli_context(cli=cli)
+    assert provider.supports_transport("cli", None, context) is True
+    assert len(calls) == 1
+    cli.write_text("#!/bin/sh\nexit 0\n# replaced binary with a different size\n", encoding="utf-8")
+    cli.chmod(0o755)
+    assert provider.supports_transport("cli", None, context) is True
+    assert len(calls) == 2
+
+
+def test_cli_supports_identity_failure(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli_adapter, "cli_identity", lambda path: None)
+    provider = weasy_adapter.WeasyPrintProvider()
+    assert provider.supports_transport("cli", None, _cli_context(cli=cli)) is False
+    assert calls == []
+
+
+def test_cli_conversion_denied_roots_all_canonical(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    real_outside = tmp_path / "real-outside"
+    real_outside.mkdir()
+    other_outside = tmp_path / "other-outside"
+    other_outside.mkdir()
+    link = tmp_path / "link-outside"
+    link.symlink_to(real_outside, target_is_directory=True)
+    transform = _direct_cli_transform(cli, denied_roots=(str(link), str(other_outside)))
+    run_adapter_transform(transform, package_document())
+    (call,) = calls
+    text = call["spec"].argv[1]
+    assert f'(deny file-read* (subpath "{real_outside.resolve()}"))' in text
+    assert f'(deny file-read* (subpath "{other_outside.resolve()}"))' in text
+    assert f'(subpath "{link}")' not in text
+
+
+def test_cli_conversion_canonical_workspace(monkeypatch, tmp_path):
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    transform = _cli_provider_transform(cli)
+    run_adapter_transform(transform, package_document())
+    (call,) = calls
+    spec = call["spec"]
+    assert spec.workspace == spec.workspace.resolve()
+    assert f'(allow file-write* (subpath "{spec.workspace}"))' in spec.argv[1]
+    assert spec.argv[4] == "--base-url"
+    assert spec.argv[5] == f"{spec.workspace}/"
