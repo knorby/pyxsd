@@ -154,6 +154,10 @@ def _configured_value(
         return paths[path_key]
     if env_key in environment:
         return environment[env_key]
+    # The trusted-local executor runs in the configured process environment;
+    # a provider context that carries no slice still sees that environment.
+    if env_key in os.environ:
+        return os.environ[env_key]
     return _UNSET
 
 

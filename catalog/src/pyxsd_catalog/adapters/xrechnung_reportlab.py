@@ -175,7 +175,11 @@ def _context_tables(context: object) -> tuple[Mapping[str, object], Mapping[str,
 def _runner_python(context: object) -> str | None:
     """Resolve the prepared interpreter configured on *context*, if any."""
     paths, environment = _context_tables(context)
-    candidate = paths.get("runner-python") or environment.get("PYXSD_RUNNER_PYTHON")
+    candidate = paths.get("runner-python")
+    if candidate is None and "PYXSD_RUNNER_PYTHON" in environment:
+        candidate = environment["PYXSD_RUNNER_PYTHON"]
+    if candidate is None:
+        candidate = os.environ.get("PYXSD_RUNNER_PYTHON")
     if not isinstance(candidate, str) or not Path(candidate).is_absolute():
         return None
     return candidate

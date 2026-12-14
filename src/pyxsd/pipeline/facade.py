@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import gettempdir
-from typing import TYPE_CHECKING, cast, final
+from typing import TYPE_CHECKING, Any, cast, final
 
 import pyxsd as _pyxsd
 import pyxsd.pipeline as _pipeline
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.records import FormulaRecord, ImplementationRecord
     from pyxsd.pipeline._formula_setup import _FormulaChain, _FormulaSetup
     from pyxsd.pipeline.formats import FormatCandidate, FormatRegistry, FormatSelection
-    from pyxsd.pipeline.routes import RoutePlanner, RouteStep
+    from pyxsd.pipeline.routes import RouteCandidate, RoutePlanner, RouteStep
     from pyxsd.pipeline.values import FormatRef
     from pyxsd.providers.base import ProviderProbe
 
@@ -34,7 +34,9 @@ class _RouteContext:
     program: AssociationProgram | None
     steps: tuple[RouteStep, ...]
     formula: _FormulaChain | None = None
-    draft: _pipeline.RouteCandidate | None = None
+    # ``Any`` keeps dataclass annotation evaluation from importing the routes
+    # module (and the whole processing stack) when ``Pipeline`` is loaded.
+    draft: Any = None
 
 
 @final
@@ -628,7 +630,7 @@ class Pipeline:
                 ),
             )
         if context.draft is not None:
-            candidate = context.draft
+            candidate = cast("RouteCandidate", context.draft)
         gate_actions = tuple(candidate.plan.nodes[gate].action for gate in candidate.gates)
         actual = self._planner_required().route_identity(
             document,
