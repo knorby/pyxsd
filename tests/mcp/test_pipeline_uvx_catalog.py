@@ -43,6 +43,42 @@ from mcp import ClientSession, StdioServerParameters
 
 ROOT = Path(__file__).resolve().parents[2]
 NS = "catalog:pyxsd.official"
+
+
+def _require_bwrap() -> None:
+    """Require a bwrap that can create namespaces, or skip only on that host limit."""
+    bwrap = shutil.which("bwrap")
+    assert bwrap is not None, (
+        "real CLI confinement proof needs bwrap on PATH; "
+        "install bubblewrap in the provisioned integration environment"
+    )
+    probe = subprocess.run(
+        [
+            bwrap,
+            "--unshare-all",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--",
+            "/bin/true",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if probe.returncode == 0:
+        return
+    detail = (probe.stderr or probe.stdout).strip()
+    lowered = detail.lower()
+    if "namespace" in lowered or "apparmor" in lowered or "permission denied" in lowered:
+        pytest.skip(f"bwrap cannot create namespaces on this host: {detail}")
+    pytest.fail(f"bwrap capability probe failed: {detail}")
+
+
 FORMULA = f"{NS}/formula/xhtml-pdf@1"
 IMPLEMENTATION = f"{NS}/implementation/xhtml-pdf-weasyprint@adapter-1"
 TRANSFORM = f"{NS}/transform/xhtml-pdf@1"
@@ -448,10 +484,7 @@ def test_uvx_separate_cli_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_dir
             "real CLI confinement proof needs darwin sandbox-exec at /usr/bin/sandbox-exec"
         )
     elif sys.platform == "linux":
-        assert shutil.which("bwrap") is not None, (
-            "real CLI confinement proof needs bwrap on PATH; "
-            "install bubblewrap in the provisioned integration environment"
-        )
+        _require_bwrap()
     else:  # pragma: no cover - supported CI hosts are darwin and linux
         pytest.fail(f"no confinement profile is supported on platform {sys.platform!r}")
     env_extra = {

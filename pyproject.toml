@@ -76,6 +76,9 @@ dev = [
     # Test provisioning for the optional bundle codec on Python versions
     # without stdlib Zstandard; end users install pyxsd[bundles] instead.
     "backports.zstd>=1.9,<2; python_version < '3.14'",
+    # The official catalog is part of the core development environment so
+    # discovery and pipeline CLI tests exercise the shipped records.
+    "pyxsd-catalog",
 ]
 docs = [
     "sphinx>=8.2",
