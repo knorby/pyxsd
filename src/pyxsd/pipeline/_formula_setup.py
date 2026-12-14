@@ -323,9 +323,9 @@ def _mode(
         if blocked and not requirements_need_trusted:
             continue
         unsupported = []
-        for probe, _, adapter in snapshots:
+        for probe, context, adapter in snapshots:
             try:
-                supported = _supports_transport(adapter, transport, check.policy)
+                supported = _supports_transport(adapter, transport, check.policy, context)
             except Exception as error:
                 failures.append(
                     Remediation(f"{probe.provider_id} could not check {transport}: {error}")

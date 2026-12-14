@@ -684,6 +684,22 @@ def test_thread_start_failure_kills_and_reaps_child(tmp_path, monkeypatch):
     _assert_dead(_pid(tmp_path))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink interpreter")
+def test_symlinked_interpreter_keeps_configured_argv0(tmp_path):
+    # A venv interpreter is a symlink to the base python. The validated
+    # resolved file is executed, but the configured path stays argv[0] so
+    # the child python discovers its own venv (sys.executable) instead of
+    # silently becoming the base interpreter without venv site-packages.
+    link = tmp_path / "runner-python"
+    link.symlink_to(sys.executable)
+    script = "import sys\nprint(sys.executable)\n"
+    result = run_local(
+        _spec(tmp_path, script, executable=str(link)), input=b"", limits=ProcessLimits()
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.decode().strip() == str(link)
+
+
 def test_public_exports_are_exact_and_resolve():
     assert local.__all__ == EXPECTED_ALL
     for name in EXPECTED_ALL:

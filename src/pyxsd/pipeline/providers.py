@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -77,10 +78,15 @@ class ExecutableProviderAdapter(ProviderAdapter, Protocol):
     A provider can additionally implement
     ``supports_transport(transport, policy) -> bool``. Return ``True`` only
     when the mode is available and can enforce the supplied resource policy.
-    The check must not start a conversion. Without that method, the
-    adapter can run through D6 directly but has no eligible formula modes.
-    A formula invocation passes the selected mode in ``context.transport``.
-    The adapter must honor it without falling back to another mode.
+    The check must not start a conversion. A provider whose transport
+    availability depends on its configured probe context may accept that
+    context as an optional third argument,
+    ``supports_transport(transport, policy, context)``; callers pass the
+    snapshot's :class:`~pyxsd.providers.base.ProviderContext` only to
+    providers that accept it. Without that method, the adapter can run
+    through D6 directly but has no eligible formula modes. A formula
+    invocation passes the selected mode in ``context.transport``. The
+    adapter must honor it without falling back to another mode.
     """
 
     def transform(
@@ -95,10 +101,35 @@ class ExecutableProviderAdapter(ProviderAdapter, Protocol):
 
 
 def _supports_transport(
-    adapter: ExecutableProviderAdapter, transport: str, policy: ResourcePolicy
+    adapter: ExecutableProviderAdapter,
+    transport: str,
+    policy: ResourcePolicy,
+    context: ProviderContext | None = None,
 ) -> bool:
+    """Ask *adapter* about *transport*, passing *context* only when accepted."""
     supports = getattr(adapter, "supports_transport", None)
-    return callable(supports) and supports(transport, policy) is True
+    if not callable(supports):
+        return False
+    parameters: Mapping[str, inspect.Parameter]
+    try:
+        parameters = inspect.signature(supports).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    positional = sum(
+        parameter.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for parameter in parameters.values()
+    )
+    accepts_context = (
+        "context" in parameters
+        or positional >= 3
+        or any(
+            parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters.values()
+        )
+    )
+    if accepts_context:
+        return supports(transport, policy, context) is True
+    return supports(transport, policy) is True
 
 
 _ProviderSnapshot = tuple["ProviderProbe", "ProviderContext", ExecutableProviderAdapter]
