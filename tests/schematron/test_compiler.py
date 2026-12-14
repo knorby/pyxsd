@@ -465,7 +465,8 @@ def test_rule_less_pattern_lets_reach_embedded_xsl_function() -> None:
     body = """
       <s:pattern id="variables">
         <s:title>Global variables</s:title>
-        <s:let name="GREETING" value="'hello'"/>
+        <s:let name="GREETING" value="'hello'" as="xs:string"/>
+        <s:let name="OTHER" value="'other'"/>
         <s:let name="TEXTONLY">text only</s:let>
       </s:pattern>
       <xsl:function name="xr:greet" as="xs:string">
@@ -475,6 +476,28 @@ def test_rule_less_pattern_lets_reach_embedded_xsl_function() -> None:
       <s:pattern>
         <s:rule context="/">
           <s:assert test="xr:greet() = 'hello'">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    schema = SchematronSchema.compile(io.StringIO(_document(body, attrs='queryBinding="xslt2"')))
+
+    assert schema.validate(b"<root/>").is_valid
+
+
+def test_rule_less_pattern_let_may_reference_a_schema_scope_let() -> None:
+    body = """
+      <s:let name="BASE" value="'a'"/>
+      <s:pattern id="variables">
+        <s:let name="DERIVED" value="concat($BASE, 'b')"/>
+      </s:pattern>
+      <xsl:function name="xr:derived" as="xs:string">
+        <xsl:sequence select="$DERIVED"/>
+      </xsl:function>
+      <s:ns prefix="xr" uri="xrechnung"/>
+      <s:pattern>
+        <s:rule context="/">
+          <s:assert test="xr:derived() = 'ab'">ok</s:assert>
         </s:rule>
       </s:pattern>
     """

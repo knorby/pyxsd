@@ -566,7 +566,12 @@ def test_build_bundle_requires_cached_url_content(tmp_path, catalog, store):
     assert not (tmp_path / "absent").exists()
 
 
-def test_build_bundle_excludes_package_backed_resources(tmp_path, store):
+def test_build_bundle_includes_package_backed_resources(tmp_path, store, monkeypatch):
+    package_dir = tmp_path / "demo_pkg"
+    package_dir.mkdir()
+    (package_dir / "__init__.py").write_text("", encoding="utf-8")
+    (package_dir / "local.xsd").write_bytes(LOCAL_XSD)
+    monkeypatch.syspath_prepend(str(tmp_path))
     offer = ManifestOffer(
         manifest_text().encode("utf-8"),
         "package:demo_pkg:bundles.toml",
@@ -584,15 +589,18 @@ def test_build_bundle_excludes_package_backed_resources(tmp_path, store):
     index = build_bundle(
         resolved_formula(catalog, LOCAL_FORMULA), store, destination, catalog=catalog
     )
-    # The path-backed schema ships inside the catalog package, so the
-    # bundle carries no fetched content for this formula.
-    assert index.resources == ()
+    # The full declared closure is bundled: the package-backed schema is
+    # verified from its package read and recorded with a null source URL.
+    assert [item.resource_id for item in index.resources] == [LOCAL_ID]
+    assert index.resources[0].source_url is None
     assert destination.is_file()
 
     fresh = VerifiedResourceStore(ResourceCache(tmp_path / "fresh"))
-    report = import_bundle(destination, catalog=catalog, store=fresh)
-    assert report.resources == ()
+    lock = CatalogLock.create(catalog, LOCAL_FORMULA)
+    report = import_bundle(destination, catalog=catalog, store=fresh, lock=lock)
+    assert report.resources == (LOCAL_ID,)
     assert report.imported == ()
+    assert report.existing == (LOCAL_ID,)
 
 
 def test_build_bundle_rejects_wrong_types_and_write_failures(tmp_path, catalog, store, monkeypatch):

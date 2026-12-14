@@ -196,17 +196,23 @@ def test_schematron_successful_report_does_not_change_validity(source_document):
 
 
 @pytest.mark.parametrize(
-    ("flag", "validity"),
+    ("flag", "advisory", "validity"),
     [
-        (None, Validity.INVALID),
-        ("fatal", Validity.INVALID),
-        ("warning fatal", Validity.INVALID),
-        ("warning", Validity.VALID),
-        ("information", Validity.VALID),
-        ("warning information", Validity.VALID),
+        (None, False, Validity.INVALID),
+        (None, True, Validity.INVALID),
+        ("fatal", False, Validity.INVALID),
+        ("fatal", True, Validity.INVALID),
+        ("warning fatal", False, Validity.INVALID),
+        ("warning fatal", True, Validity.INVALID),
+        ("warning", False, Validity.INVALID),
+        ("warning", True, Validity.VALID),
+        ("information", False, Validity.INVALID),
+        ("information", True, Validity.VALID),
+        ("warning information", False, Validity.INVALID),
+        ("warning information", True, Validity.VALID),
     ],
 )
-def test_schematron_advisory_flags_do_not_invalidate_the_outcome(source_document, flag, validity):
+def test_schematron_advisory_flags_are_opt_in(source_document, flag, advisory, validity):
     from pyxsd.schematron import SchematronSchema
 
     flag_attribute = f' flag="{flag}"' if flag is not None else ""
@@ -217,11 +223,11 @@ def test_schematron_advisory_flags_do_not_invalidate_the_outcome(source_document
           </rule></pattern>
         </schema>""".encode()
     )
-    result = SchematronValidator(schema).validate(
+    result = SchematronValidator(schema, advisory_flags=advisory).validate(
         AdapterInput(source_document), AdapterContext("rules")
     )
     assert result.validity is validity
-    # The native report keeps its strict flag-independent verdict.
+    # The native report keeps its strict flag-independent verdict either way.
     assert result.native_report.is_valid is False
     assert [issue.message for issue in result.report] == ["Advisory or fatal"]
 
@@ -255,6 +261,8 @@ def test_schematron_validator_limits_budget_is_enforced(document_from_xml):
     assert limited.config_digest != default.config_digest
     with pytest.raises(TypeError, match="SchematronValidationLimits"):
         SchematronValidator(schema, limits="unlimited")
+    with pytest.raises(TypeError, match=r"advisory_flags.*boolean"):
+        SchematronValidator(schema, advisory_flags="yes")
 
 
 def test_schematron_retains_a_finding_with_a_parentless_text_subject(source_document):

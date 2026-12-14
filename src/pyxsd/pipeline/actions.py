@@ -211,12 +211,11 @@ def _schematron_limits(value: object) -> object | None:
     """Parse a TOML ``limits`` table into SchematronValidationLimits.
 
     Only integer budgets are expressible in TOML; ``None`` (unlimited)
-    therefore cannot be written and the engine defaults apply to omitted
-    fields. Anything malformed is a plan definition error, never a
+    therefore cannot be written: omitted budgets keep engine defaults,
+    while an explicit ``None`` is rejected instead of silently disabling
+    a cap. Anything malformed is a plan definition error, never a
     silently ignored budget.
     """
-    if value is None:
-        return None
     from pyxsd.schematron.limits import SchematronValidationLimits
     from pyxsd.xslt.runtime.frames import ExecutionLimits
 
@@ -229,17 +228,17 @@ def _schematron_limits(value: object) -> object | None:
         )
 
     def budget(table: Mapping[str, object], name: str) -> int | None:
-        raw = table.get(name)
-        if raw is None:
+        if name not in table:
             return None
+        raw = table[name]
         if type(raw) is not int or raw < 0:
             raise PlanDefinitionError(f"schematron limits.{name} must be a non-negative integer")
         return raw
 
-    execution_value = value.get("execution")
-    if execution_value is None:
+    if "execution" not in value:
         execution = ExecutionLimits()
     else:
+        execution_value = value["execution"]
         if not isinstance(execution_value, Mapping):
             raise PlanDefinitionError("schematron limits.execution must be a table")
         execution_fields = {
@@ -285,8 +284,12 @@ def _schematron(
     from pyxsd.schematron import SchematronSchema
 
     remaining = dict(options)
-    limits = _schematron_limits(remaining.pop("limits", None))
-    _options(remaining, {"phase": str, "query_binding": str}, "schematron")
+    limits = _schematron_limits(remaining.pop("limits")) if "limits" in remaining else None
+    _options(
+        remaining,
+        {"phase": str, "query_binding": str, "advisory_flags": bool},
+        "schematron",
+    )
     with _SchemaStream(resource) as stream:
         schema = SchematronSchema.compile(
             stream,
@@ -299,6 +302,8 @@ def _schematron(
         keywords["phase"] = phase
     if limits is not None:
         keywords["limits"] = limits
+    if remaining.get("advisory_flags"):
+        keywords["advisory_flags"] = True
     return SchematronValidator(schema, **keywords)
 
 

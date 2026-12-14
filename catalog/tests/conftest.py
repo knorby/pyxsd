@@ -53,6 +53,7 @@ PDF_FORMAT = FormatRef(
 FORMULA = f"{NS}/formula/xrechnung-invoice-pdf@1"
 DIRECT_IMPLEMENTATION = f"{NS}/implementation/xrechnung-reportlab@1"
 CHAINED_IMPLEMENTATION = f"{NS}/implementation/xrechnung-xhtml-weasyprint@1"
+NESTED_IMPLEMENTATION = f"{NS}/implementation/xhtml-pdf-weasyprint@adapter-1"
 
 UPSTREAM_IDS = (
     f"{NS}/resource/ubl-invoice-2.3-xsd@2021-06-15",

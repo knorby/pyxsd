@@ -460,11 +460,13 @@ class SchematronValidator:
     those scalars. Mapping-valued options such as ``parameters`` are not
     accepted. The keyword-only ``limits`` option carries a
     :class:`~pyxsd.schematron.SchematronValidationLimits` value for the
-    validation call instead. The call context supplies ``resource_policy``.
-    A failed assertion whose flags are only ``warning``/``information``
-    tokens is advisory at this layer: it stays in the projected issues and
-    the native report (whose ``is_valid`` remains strict), but it does not
-    make the outcome invalid. The input must
+    validation call instead, and the keyword-only ``advisory_flags`` option
+    opts into application-level advisory semantics: failed assertions whose
+    flags are only ``warning``/``information`` tokens then stay in the
+    projected issues without making the outcome invalid. By default the
+    outcome validity is strict (the native report's ``is_valid``), whatever
+    flags the failed assertions carry. The call context supplies
+    ``resource_policy``. The input must
     be a document with exactly one element child or a single element node;
     another XDM shape raises
     :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with
@@ -476,11 +478,17 @@ class SchematronValidator:
     schema: _SchematronSchema
     _options: tuple[tuple[str, _Option], ...] = field(repr=False)
     _limits: object = field(default=None, repr=False)
+    _advisory_flags: bool = field(default=False, repr=False)
     config_digest: str | None
     adapter_id: ClassVar[str] = "pyxsd.schematron"
 
     def __init__(
-        self, schema: SchematronSchema, *, limits: object = None, **options: object
+        self,
+        schema: SchematronSchema,
+        *,
+        limits: object = None,
+        advisory_flags: bool = False,
+        **options: object,
     ) -> None:
         from pyxsd.schematron import SchematronSchema
         from pyxsd.schematron.limits import SchematronValidationLimits
@@ -489,6 +497,8 @@ class SchematronValidator:
             raise TypeError("schema must be a compiled SchematronSchema")
         if limits is not None and not isinstance(limits, SchematronValidationLimits):
             raise TypeError("Schematron option 'limits' must be a SchematronValidationLimits")
+        if type(advisory_flags) is not bool:
+            raise TypeError("Schematron option 'advisory_flags' must be a boolean")
         if any(str.__str__(key) == "resource_policy" for key in options):
             raise TypeError(
                 "Schematron option 'resource_policy' is not accepted; "
@@ -502,6 +512,8 @@ class SchematronValidator:
         ]
         if limits is not None:
             identity.append(("limits", repr(limits)))
+        if advisory_flags:
+            identity.append(("advisory_flags", True))
         digest = None
         if identity:
             payload = json.dumps(
@@ -513,6 +525,7 @@ class SchematronValidator:
         object.__setattr__(self, "schema", schema)
         object.__setattr__(self, "_options", pairs)
         object.__setattr__(self, "_limits", limits)
+        object.__setattr__(self, "_advisory_flags", advisory_flags)
         object.__setattr__(self, "config_digest", digest)
 
     def validate(
@@ -553,8 +566,11 @@ class SchematronValidator:
                     native=outcome,
                 )
             )
+        valid = report.is_valid
+        if self._advisory_flags:
+            valid = not any(not _advisory(outcome) for outcome in report.failed_assertions)
         return ValidationOutcome(
-            _validity(not any(not _advisory(outcome) for outcome in report.failed_assertions)),
+            _validity(valid),
             ValidationReport(issues),
             native_report=report,
             occurrence=input.occurrence,

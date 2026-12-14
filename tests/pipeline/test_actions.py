@@ -689,11 +689,16 @@ def test_schematron_factory_forwards_phase_option(action_policy, document_from_x
     document = document_from_xml(b"<root/>")
     validator = _schematron(
         resource=ResourceData("base.sch", SCH),
-        options={"phase": "chosen", "limits": {"execution": {"max_annotations": 5}}},
+        options={
+            "phase": "chosen",
+            "advisory_flags": True,
+            "limits": {"execution": {"max_annotations": 5}},
+        },
         resource_policy=action_policy,
         document=document,
     )
     assert validator._options == (("phase", "chosen"),)
+    assert validator._advisory_flags is True
     assert validator._limits.execution.max_annotations == 5
 
 
@@ -702,7 +707,8 @@ def test_schematron_limits_table_parsing():
     from pyxsd.schematron.limits import SchematronValidationLimits
     from pyxsd.xslt.runtime.frames import ExecutionLimits
 
-    assert _schematron_limits(None) is None
+    with pytest.raises(PlanDefinitionError, match="must be a table"):
+        _schematron_limits(None)
     empty = _schematron_limits({})
     assert isinstance(empty, SchematronValidationLimits)
     assert empty.max_outcomes is None and empty.execution == ExecutionLimits()
@@ -718,6 +724,8 @@ def test_schematron_limits_table_parsing():
         ({"execution": "nope"}, "execution must be a table"),
         ({"execution": {"bogus": 1}}, "unknown budget"),
         ({"max_outcomes": -1}, "non-negative integer"),
+        ({"max_outcomes": None}, "non-negative integer"),
+        ({"execution": None}, "execution must be a table"),
         ({"execution": {"max_annotations": True}}, "non-negative integer"),
         ({"execution": {"max_annotations": 0}}, "limits.execution"),
     ]:

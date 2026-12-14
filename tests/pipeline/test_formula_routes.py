@@ -876,6 +876,21 @@ settings = { require_valid = false }
 )
 
 
+DELEGATED_DIRECT_UNAVAILABLE = DELEGATED_DIRECT.replace(
+    'modes = [{transport = "in-process"}]',
+    'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
+)
+
+
+def test_delegating_parent_does_not_inherit_unavailable_descendant_transport(scene, tmp_path):
+    load_manifest(scene, tmp_path, DELEGATED_DIRECT_UNAVAILABLE)
+    listed = routes(scene, formula=FORMULA, implementation=ALTERNATE)
+    assert listed.available == ()
+    (blocked,) = listed.blocked
+    assert any("alternate" in item.summary for item in blocked.remediation)
+    assert not scene.calls
+
+
 def test_delegating_parent_direct_steps_use_the_nested_transport(scene, tmp_path):
     load_manifest(scene, tmp_path, DELEGATED_DIRECT)
     listed = routes(scene, formula=FORMULA, implementation=ALTERNATE)

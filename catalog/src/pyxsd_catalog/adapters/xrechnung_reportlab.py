@@ -605,22 +605,24 @@ def render_pdf_bytes(document: Document) -> bytes:
     return _render_pdf_bytes(document, _load_reportlab())
 
 
-def _bind_document(
-    binding: BindingView | None, pipeline_document: PipelineDocument, adapter_id: str
-) -> Document:
+def _bind_document(binding: BindingView | None, adapter_id: str) -> Document:
     """Reconstruct the bound ``Document`` a pipeline ``ubl`` binding carries.
 
     A pipeline XSD binding exposes the typed root element, not the
     ``Document`` the example renderer consumes. The binding's validated
-    view retains the compiled schema that produced it, so the input tree
-    is bound again through the public ``Schema.parse`` seam and its
+    view retains both the tree that was validated/bound and the compiled
+    schema that produced it, so *that* tree — never the transform input's
+    possibly different document — is bound again through the public
+    ``Schema.parse`` seam. A reconstruction whose report has errors
+    (an invalid or mismatched validated tree) is rejected instead of
+    rendering its partial facts. The returned document's
     ``to_dict(typed=False)`` export keeps exact lexical values.
     """
     from pyxsd.schema import Schema
 
     view = binding.validated_view if binding is not None else None
     schema = view.schema_pool if view is not None else None
-    if not isinstance(schema, Schema):
+    if view is None or not isinstance(schema, Schema):
         raise AdapterExecutionError(
             "ReportLab rendering requires the 'ubl' binding to be a Document",
             adapter_id=adapter_id,
@@ -633,16 +635,24 @@ def _bind_document(
         from pyxsd.xslt.serialization.serializer import Serializer
 
         parameters = SerializationParameters(method="xml", encoding="UTF-8")
-        serialized = Serializer.encode(
-            Serializer.serialize(pipeline_document.xdm, parameters), parameters
-        )
-        return schema.parse(StringIO(serialized.decode("utf-8")))
+        serialized = Serializer.encode(Serializer.serialize((view.xdm,), parameters), parameters)
+        document = schema.parse(StringIO(serialized.decode("utf-8")))
     except Exception as exc:
         raise AdapterExecutionError(
             f"ReportLab could not bind the invoice document: {exc}",
             adapter_id=adapter_id,
             reason="conversion",
         ) from exc
+    if document.report.has_errors:
+        errors = "; ".join(
+            issue.message for issue in document.report.issues if issue.severity.value == "error"
+        )
+        raise AdapterExecutionError(
+            f"ReportLab bound an invalid invoice document: {errors or 'schema errors'}",
+            adapter_id=adapter_id,
+            reason="conversion",
+        )
+    return document
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -659,9 +669,7 @@ class ReportLabTransform:
         binding = input.bindings.get("ubl")
         value = binding.value if binding is not None else None
         document = (
-            value
-            if isinstance(value, Document)
-            else _bind_document(binding, input.document, self.adapter_id)
+            value if isinstance(value, Document) else _bind_document(binding, self.adapter_id)
         )
         try:
             pdf = _render_pdf_bytes(document, self.renderer)

@@ -88,7 +88,11 @@ UPSTREAM_RESOURCES: dict[str, dict[str, str | None]] = {
     },
     cid("resource", "en16931-ubl-validation", "validation-1.3.16"): {
         "revision": "validation-1.3.16",
-        "description": "EN 16931 UBL validation artefacts.",
+        "description": (
+            "EN 16931 UBL validation artefacts (preprocessed member; the native "
+            "abstract form is not usable under pyxsd's strict parameter rules "
+            "— see the Task 8c report, D8b)."
+        ),
         "url": (
             "https://github.com/ConnectingEurope/eInvoicing-EN16931/releases/"
             "download/validation-1.3.16/en16931-ubl-1.3.16.zip"

@@ -835,15 +835,19 @@ class _Run:
         )
 
     def _group_result(self, node: GroupNode, results: list[ActionResult]) -> ActionResult:
-        # Bind children contribute no validity of their own (their source
-        # validation already spoke); excluding them keeps a group that
-        # aggregates validations plus their bind from diluting to
-        # NOT_EVALUATED.
-        validities = [
-            result.validity
-            for result, child in zip(results, node.children, strict=False)
-            if not isinstance(self.plan.nodes[child], BindNode)
-        ] or [result.validity for result in results]
+        # A bind child reports NOT_EVALUATED itself; its verdict is the
+        # validity of the validation it binds from. Count that source
+        # validity (even when the source is not itself a group child, so
+        # a failed validation reached through a bind cannot be hidden by
+        # an unrelated passing sibling). When the source is also a group
+        # child the duplicate contribution is harmless to the verdict.
+        validities: list[Validity] = []
+        for result, child in zip(results, node.children, strict=False):
+            child_node = self.plan.nodes[child]
+            if isinstance(child_node, BindNode):
+                validities.append(self._actions[child_node.source].validity)
+            else:
+                validities.append(result.validity)
         validity = (
             _combine_all(validities) if node.mode is GroupMode.ALL else _combine_any(validities)
         )

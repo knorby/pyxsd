@@ -47,6 +47,7 @@ from pyxsd.xslt.expression_host import (
     HostedSequenceType,
     HostedTextValueTemplate,
     HostScope,
+    HostVariable,
     XsltExpressionHost,
     expand_parameter_name,
 )
@@ -740,8 +741,26 @@ def test_concurrent_sessions_of_one_host_keep_independent_state() -> None:
         assert (early, late, code) == (index % 2 == 0, index % 2 == 1, str(index % 2 + 1))
 
 
+def test_host_variable_validates_its_fields() -> None:
+    with pytest.raises(TypeError, match="name and select"):
+        HostVariable(1, "x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="name and select"):
+        HostVariable("n", 2)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="namespaces must be a mapping"):
+        HostVariable("n", "x", namespaces=[])  # type: ignore[arg-type]
+    variable = HostVariable("n", "x", namespaces={"p": "urn:p"})
+    assert variable.namespaces["p"] == "urn:p"
+    assert variable.as_type is None and variable.base_uri is None
+
+
 def test_library_extra_namespaces_skip_default_and_xml_prefixes() -> None:
+    function = _declaration(
+        f'<xsl:function xmlns:xsl="{XSLT}" name="xr:check" as="xs:boolean">'
+        '<xsl:param name="x" as="xs:string"/>'
+        "<xsl:sequence select=\"$x != ''\"/></xsl:function>".encode()
+    )
     host = XsltExpressionHost.compile(
+        (function,),
         version="3.0",
         namespaces={
             "": "urn:default",
@@ -750,6 +769,29 @@ def test_library_extra_namespaces_skip_default_and_xml_prefixes() -> None:
         },
     )
     assert host.version == "3.0"
+    # The caller-supplied prefix actually resolves the declaration's name.
+    expression = host.expression("xr:check('x')", scope=HostScope(namespaces={"xr": "xrechnung"}))
+    document = _document()
+    assert host.session(document).evaluate(expression, context=document)[0].string_value == "true"
+
+
+def test_declaration_namespace_merge_uses_only_caller_namespaces() -> None:
+    one = _declaration(
+        f'<xsl:function xmlns:xsl="{XSLT}" xmlns:p="urn:one" name="p:one" as="xs:string">'
+        '<xsl:param name="x" as="xs:string"/><xsl:sequence select="$x"/></xsl:function>'.encode()
+    )
+    two = _declaration(
+        f'<xsl:function xmlns:xsl="{XSLT}" name="p:two" as="xs:string">'
+        '<xsl:param name="x" as="xs:string"/><xsl:sequence select="$x"/></xsl:function>'.encode()
+    )
+    host = XsltExpressionHost.compile((one, two), version="3.0", namespaces={"p": "urn:two"})
+    document = _document()
+    session = host.session(document)
+
+    via_own = host.expression("p:one('a')", scope=HostScope(namespaces={"p": "urn:one"}))
+    assert session.evaluate(via_own, context=document)[0].string_value == "a"
+    via_caller = host.expression("p:two('b')", scope=HostScope(namespaces={"p": "urn:two"}))
+    assert session.evaluate(via_caller, context=document)[0].string_value == "b"
 
 
 def test_pattern_quantified_variables_are_not_free_references() -> None:

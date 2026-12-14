@@ -92,7 +92,7 @@ class BundleResource:
     archive_entry: str | None
     entry_sha256: str | None
     license: str | None
-    source_url: str
+    source_url: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +270,7 @@ def _notice_text(
         *(f"  {record}" for record in records),
         "resources:",
         *(
-            f"  {item.resource_id}  {item.license or 'NOASSERTION'}  {item.source_url}"
+            f"  {item.resource_id}  {item.license or 'NOASSERTION'}  {item.source_url or 'package'}"
             for item in resources
         ),
     ]
@@ -356,8 +356,9 @@ def build_bundle(
     Only verified cache bytes are read; nothing is fetched, installed, or
     executed. Archive-backed resources are bundled as their complete
     verified source archives, and identical bytes are stored once by
-    digest. Package-backed resources ship inside the catalog distribution
-    and are excluded: a bundle carries only fetched upstream content.
+    digest. Package-backed resources are verified against their local
+    package reads and included in the closure with a null ``source_url``,
+    so a bundle always carries the formula's full declared content.
     The destination is replaced atomically only after the whole
     bundle is written.
 
@@ -391,24 +392,20 @@ def build_bundle(
         resources: list[BundleResource] = []
         for record in closure.resources:
             if record.url is None:
-                if (
-                    record.path is not None
-                    and _package_path(record.path, record.provenance) is not None
-                ):
-                    # Package-backed content ships inside the catalog
-                    # distribution itself; a bundle carries only the
-                    # fetched upstream content it exists to transport.
-                    continue
-                raise BundleError(
-                    f"resource {record.id} is not URL-backed; "
-                    "release bundles require HTTPS-pinned content"
-                )
-            view = store.cached(record, provenance=record.provenance, authorize=_allow_cached)
-            if view is None:
-                raise BundleError(
-                    f"resource {record.id} is not in the verified cache; "
-                    f"run: pyxsd catalog fetch {record.id}"
-                )
+                assert record.path is not None
+                if _package_path(record.path, record.provenance) is None:
+                    raise BundleError(
+                        f"resource {record.id} is not URL-backed; "
+                        "release bundles require HTTPS-pinned content"
+                    )
+                view = store.read_local(record, provenance=record.provenance)
+            else:
+                view = store.cached(record, provenance=record.provenance, authorize=_allow_cached)
+                if view is None:
+                    raise BundleError(
+                        f"resource {record.id} is not in the verified cache; "
+                        f"run: pyxsd catalog fetch {record.id}"
+                    )
             if record.archive_entry is not None:
                 archive = cast(ResolvedArchive, view.archive)
                 content = archive.read_bytes()
@@ -633,10 +630,12 @@ def _parse_index(
                 f"bundle resource {resource_id} is not a resource record in the catalog"
             )
         if record.url is None:
-            raise BundleError(
-                f"bundle resource {resource_id} is not URL-backed; "
-                "release bundles require HTTPS-pinned content"
-            )
+            assert record.path is not None
+            if _package_path(record.path, record.provenance) is None:
+                raise BundleError(
+                    f"bundle resource {resource_id} is not URL-backed; "
+                    "release bundles require HTTPS-pinned content"
+                )
         digest = item["digest"]
         if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
             raise BundleError(f"bundle resource {resource_id} digest {digest!r} is not SHA-256")
@@ -933,14 +932,22 @@ def import_bundle(
         for item in index.resources:
             record = records_by_id[item.resource_id]
             already = store.contains(record)
-            url = record.url
-            assert url is not None
             try:
-                store.put(
-                    record,
-                    ResourceData(url, staged[item.member].read_bytes()),
-                    provenance=record.provenance,
-                )
+                if record.url is None:
+                    # Package-backed content is verified against the pinned
+                    # record but never published: it already ships with the
+                    # catalog package the import runs against.
+                    store.read_local(
+                        record,
+                        provenance=record.provenance,
+                        content=staged[item.member].read_bytes(),
+                    )
+                else:
+                    store.put(
+                        record,
+                        ResourceData(record.url, staged[item.member].read_bytes()),
+                        provenance=record.provenance,
+                    )
             except Exception as exc:
                 done = len(imported) + len(existing)
                 raise BundleError(
@@ -948,7 +955,7 @@ def import_bundle(
                     f"{item.resource_id}: {exc}; already published objects remain "
                     "and retry is safe"
                 ) from exc
-            (existing if already else imported).append(item.resource_id)
+            (existing if already or record.url is None else imported).append(item.resource_id)
         return BundleReport(
             formula=index.formula,
             records=index.records,

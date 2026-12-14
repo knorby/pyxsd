@@ -22,6 +22,7 @@ from conftest import (
     CHAINED_IMPLEMENTATION,
     DIRECT_IMPLEMENTATION,
     FORMULA,
+    NESTED_IMPLEMENTATION,
     NS,
     PDF_FORMAT,
     SAMPLE_ENTRY_SHA256,
@@ -46,7 +47,6 @@ from pyxsd.pipeline import (
     AdapterContext,
     BindingView,
     DocumentProvenance,
-    PipelineDocument,
     SourceRef,
     TransformInput,
     Validity,
@@ -56,7 +56,6 @@ from pyxsd.pipeline.routes import RoutePlanningError
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schema import Schema
-from pyxsd.xdm import as_xdm
 from pyxsd.xdm.nodes import XdmDocument
 
 UBL_XSD_RESOURCE = UPSTREAM_IDS[0]
@@ -154,11 +153,32 @@ def test_native_validation_runs_all_three_schemas_and_preserves_original(
     direct_run, assets, catalog
 ):
     candidate, result, document = direct_run.candidate, direct_run.result, direct_run.document
+    from pyxsd.schematron.model import SchematronReport
+    from pyxsd.validation import ValidationReport as NativeDocumentReport
+
     for action_id in VALIDATION_ACTIONS:
         action = result.actions[action_id]
         assert action.status.value == "executed", action_id
         assert action.validity is Validity.VALID, action_id
-        assert result.native_reports[action_id], action_id
+        reports = [r for r in result.native_reports[action_id] if r is not None]
+        assert reports, action_id
+    (xsd_report,) = [r for r in result.native_reports["ubl-xsd"] if r is not None]
+    assert isinstance(xsd_report, NativeDocumentReport)
+    for action_id in ("en16931", "xrechnung-rules"):
+        (report,) = [r for r in result.native_reports[action_id] if r is not None]
+        assert isinstance(report, SchematronReport), action_id
+    en16931_report = result.native_reports["en16931"][0]
+    assert en16931_report.is_valid is True
+    # Strict native verdict retained: the sample trips only the advisory
+    # BR-DE-TMP-32 information rule, so the native report is invalid while
+    # the profile's explicit advisory policy keeps the action valid.
+    xrechnung_report = result.native_reports["xrechnung-rules"][0]
+    assert xrechnung_report.is_valid is False
+    assert xrechnung_report.failed_assertions
+    assert all(
+        outcome.flags and all(token in ("warning", "information") for token in outcome.flags)
+        for outcome in xrechnung_report.failed_assertions
+    )
     assert result.actions["ubl"].status.value == "executed"
     gate_actions = {candidate.plan.nodes[gate].action for gate in candidate.gates}
     assert gate_actions == set(VALIDATION_ACTIONS)
@@ -258,6 +278,11 @@ def test_chained_weasyprint_route(chained_run, catalog):
     assert provenance.formula_id == FORMULA
     assert provenance.implementation_id == CHAINED_IMPLEMENTATION
     assert provenance.transform_ids == (XHTML_TRANSFORM, RESOURCES_TRANSFORM, WEASYPRINT_TRANSFORM)
+    # The final step is the nested implementation's own transform: the
+    # authored @adapter-1 implementation steps exactly that transform.
+    nested = catalog.get(NESTED_IMPLEMENTATION)
+    assert [str(step.to_id()) for step in nested.steps] == [WEASYPRINT_TRANSFORM]
+    assert provenance.transform_ids[-1] == WEASYPRINT_TRANSFORM
     assert provenance.step_transports == ("in-process", "in-process", "in-process")
     assert WEASYPRINT_TRANSFORM in provenance.adapter_ids
     resources = {(name, resource_id) for name, resource_id, _ in provenance.formula_resources}
@@ -414,7 +439,11 @@ def test_changed_cached_bytes_block_chained_route(catalog, assets):
     object_path.write_bytes(bytes(tampered))
     try:
         pipeline = make_pipeline(catalog, assets.store)
-        _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+        blocked = _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+        assert any(
+            EN16931_RESOURCE in item.summary and "SHA-256" in item.summary
+            for item in blocked.remediation
+        ), [item.summary for item in blocked.remediation]
     finally:
         assets.store.put(
             record,
@@ -431,7 +460,10 @@ def test_over_budget_resource_blocks_chained_route(catalog, assets):
         ResourceLimits(source_bytes=256 * 1024 * 1024, member_bytes=1024, total_bytes=2048),
     )
     pipeline = make_pipeline(catalog, limited)
-    _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+    blocked = _assert_blocked(pipeline, invoice_document(assets.sample_xml))
+    assert any("member_bytes" in item.summary for item in blocked.remediation), [
+        item.summary for item in blocked.remediation
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -479,18 +511,23 @@ def test_release_bundle_and_local_import(catalog, assets, tmp_path):
     destination = tmp_path / "xrechnung-invoice-pdf.bundle.tar.zst"
     index = build_bundle(resolved, assets.store, destination, catalog=catalog)
     bundled_ids = {item.resource_id for item in index.resources}
-    # Bundles carry fetched upstream content; package-backed XSLT/CSS/catalog
-    # resources ship inside the catalog wheel and are excluded by design.
-    assert bundled_ids == VALIDATION_RESOURCES
+    # The bundle carries the full declared closure: the three upstream
+    # validation archives plus the package-backed XSLT/CSS/catalog
+    # resources (recorded with a null source URL and verified on import).
+    assert bundled_ids == VALIDATION_RESOURCES | set(PACKAGE_RESOURCES)
     assert destination.is_file()
+
+    from pyxsd.catalog import CatalogLock
 
     fresh = VerifiedResourceStore(
         ResourceCache(tmp_path / "fresh-cache"),
         ResourceLimits(source_bytes=256 * 1024 * 1024, member_bytes=256 * 1024 * 1024),
     )
-    report = import_bundle(destination, catalog=catalog, store=fresh)
-    assert set(report.resources) == VALIDATION_RESOURCES
+    lock = CatalogLock.create(catalog, FORMULA)
+    report = import_bundle(destination, catalog=catalog, store=fresh, lock=lock)
+    assert set(report.resources) == bundled_ids
     assert set(report.imported) == VALIDATION_RESOURCES
+    assert set(report.existing) == set(PACKAGE_RESOURCES)
     for resource_id in VALIDATION_RESOURCES:
         record = catalog.get(resource_id)
         assert fresh.contains(record)
@@ -518,6 +555,15 @@ def test_release_bundle_and_local_import(catalog, assets, tmp_path):
     assert sample_view is not None
     assert sample_view.digest == SAMPLE_ENTRY_SHA256
     assert b">336.9<" in sample_view.read_bytes()
+
+    # The locked, freshly imported store executes the chained route
+    # fully offline (package resources come from the installed wheel).
+    pipeline = make_pipeline(catalog, fresh)
+    _candidate, result = run_formula(
+        pipeline, invoice_document(assets.sample_xml), CHAINED_IMPLEMENTATION
+    )
+    assert result.validity is Validity.VALID
+    assert "336.9" in pdf_text(pdf_bytes(result))
 
 
 # ---------------------------------------------------------------------------
@@ -550,31 +596,65 @@ def test_bind_document_failures(catalog, assets):
 
     transform = ReportLabTransform(renderer=_load_reportlab(), output_format=PDF_FORMAT)
     document = invoice_document(assets.sample_xml)
-    # Missing binding: the view-error path.
+    # Missing binding, and a binding without a validated view: view errors.
     with pytest.raises(AdapterExecutionError) as caught:
         transform.transform(TransformInput(document, {}, {}), AdapterContext("bind-missing"))
     assert caught.value.reason == "view"
+    schemaless = BindingView("ubl", "not a document", Validity.VALID, "ubl-xsd")
+    with pytest.raises(AdapterExecutionError) as caught:
+        transform.transform(
+            TransformInput(document, {"ubl": schemaless}, {}), AdapterContext("bind-viewless")
+        )
+    assert caught.value.reason == "view"
 
-    # A binding whose validated view carries a schema, over a binary input
-    # document, fails conversion while reconstructing the bound Document.
     from pyxsd.pipeline.documents import ValidatedXdmView
 
     schema = _ubl_schema(catalog, assets)
-    view = ValidatedXdmView(
+
+    def binding_for(xml: bytes) -> BindingView:
+        view = ValidatedXdmView(
+            "ubl-xsd",
+            XdmDocument.parse(xml),
+            DocumentProvenance(SourceRef("01.01a-INVOICE_ubl.xml")),
+            schema_pool=schema,
+        )
+        return BindingView("ubl", object(), Validity.VALID, "ubl-xsd", validated_view=view)
+
+    # The validated view is the source, not the transform input: a distinct
+    # input tree (different ID and payable) must not change the rendering.
+    distinct_input = invoice_document(
+        assets.sample_xml.replace(b"123456XX", b"999999XX").replace(b">336.9<", b">999.9<")
+    )
+    result = transform.transform(
+        TransformInput(distinct_input, {"ubl": binding_for(assets.sample_xml)}, {}),
+        AdapterContext("bind-distinct"),
+    )
+    text = pdf_text(pdf_bytes(SimpleNamespace(final_document=result)))
+    assert "123456XX" in text and "336.90" in text
+    assert "999999XX" not in text and "999.90" not in text
+
+    # A validated tree that does not bind against the view's schema is
+    # rejected instead of rendering partial facts.
+    with pytest.raises(AdapterExecutionError, match="invalid invoice") as caught:
+        transform.transform(
+            TransformInput(document, {"ubl": binding_for(b"<unknown/>")}, {}),
+            AdapterContext("bind-mismatched"),
+        )
+    assert caught.value.reason == "conversion"
+
+    # A validated view that cannot even be serialized/parsed as a document
+    # fails conversion in the reconstruction itself.
+    text_node = XdmDocument.parse(b"<root>text</root>").root_element.children[0]
+    text_view = ValidatedXdmView(
         "ubl-xsd",
-        XdmDocument.parse(assets.sample_xml),
+        text_node,
         DocumentProvenance(SourceRef("01.01a-INVOICE_ubl.xml")),
         schema_pool=schema,
     )
-    binding = BindingView("ubl", object(), Validity.VALID, "ubl-xsd", validated_view=view)
-    binary_document = PipelineDocument(
-        as_xdm(b"%PDF"),
-        PDF_FORMAT,
-        provenance=DocumentProvenance(SourceRef("rendered.pdf")),
-    )
-    with pytest.raises(AdapterExecutionError) as caught:
+    text_binding = BindingView("ubl", object(), Validity.VALID, "ubl-xsd", validated_view=text_view)
+    with pytest.raises(AdapterExecutionError, match="could not bind") as caught:
         transform.transform(
-            TransformInput(binary_document, {"ubl": binding}, {}),
-            AdapterContext("bind-conversion"),
+            TransformInput(document, {"ubl": text_binding}, {}),
+            AdapterContext("bind-unparsable"),
         )
     assert caught.value.reason == "conversion"

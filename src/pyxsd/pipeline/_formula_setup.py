@@ -257,17 +257,30 @@ class _RoutePreflight(FormulaPreflight):
         return blocked, bool(blocked) and only_trusted
 
 
-def _delegated_transports(nodes: Mapping[CatalogId, _Node], node: _Node) -> tuple[str, ...]:
-    """Declared transports of nested implementations, in declaration order."""
-    transports: list[str] = []
+def _delegated_modes(
+    nodes: Mapping[CatalogId, _Node], node: _Node
+) -> tuple[tuple[str, tuple[RequirementRecord, ...]], ...]:
+    """Declared modes of nested implementations, in declaration order.
+
+    Each candidate carries its own mode requirements: a delegating
+    parent's direct steps may only inherit a descendant transport whose
+    requirements are actually available, never an unavailable one with
+    an empty requirement set.
+    """
+    modes: list[tuple[str, tuple[RequirementRecord, ...]]] = []
     pending = [child for _, child in reversed(tuple(node.nested()))]
     while pending:
         child = pending.pop()
-        transports.extend(mode.transport for mode in child.modes)
-        pending.extend(
-            implementation for _, implementation in reversed(tuple(nodes[child.id].nested()))
+        child_node = nodes[child.id]
+        modes.extend(
+            zip(
+                (mode.transport for mode in child.modes),
+                child_node.mode_requirements,
+                strict=True,
+            )
         )
-    return tuple(dict.fromkeys(transports))
+        pending.extend(implementation for _, implementation in reversed(tuple(child_node.nested())))
+    return tuple(dict(modes).items())
 
 
 def _mode(
@@ -277,7 +290,7 @@ def _mode(
     *,
     has_steps: bool,
     trusted: bool,
-    delegated: tuple[str, ...] = (),
+    delegated: tuple[tuple[str, tuple[RequirementRecord, ...]], ...] = (),
 ) -> tuple[str | None, list[Remediation], bool]:
     failures: list[Remediation] = []
     needs_trusted = False
@@ -290,7 +303,7 @@ def _mode(
         (mode.transport, requirements) for mode, requirements in modes
     ]
     if not choices and has_steps:
-        choices = [(transport, ()) for transport in delegated]
+        choices = list(delegated)
         if not choices:
             return (
                 None,
@@ -425,7 +438,7 @@ def _prepare_formula(
             group,
             has_steps=identity in owners_with_steps,
             trusted=trusted,
-            delegated=_delegated_transports(nodes, nodes[identity]),
+            delegated=_delegated_modes(nodes, nodes[identity]),
         )
         modes[identity] = mode
         if failures:
