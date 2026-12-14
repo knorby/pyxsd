@@ -479,7 +479,7 @@ class SchematronValidator:
     _options: tuple[tuple[str, _Option], ...] = field(repr=False)
     _limits: object = field(default=None, repr=False)
     _advisory_flags: bool = field(default=False, repr=False)
-    config_digest: str | None
+    config_digest: str | None = field(default=None)
     adapter_id: ClassVar[str] = "pyxsd.schematron"
 
     def __init__(

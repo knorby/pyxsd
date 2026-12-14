@@ -400,12 +400,15 @@ def build_bundle(
                     )
                 view = store.read_local(record, provenance=record.provenance)
             else:
-                view = store.cached(record, provenance=record.provenance, authorize=_allow_cached)
-                if view is None:
+                cached_view = store.cached(
+                    record, provenance=record.provenance, authorize=_allow_cached
+                )
+                if cached_view is None:
                     raise BundleError(
                         f"resource {record.id} is not in the verified cache; "
                         f"run: pyxsd catalog fetch {record.id}"
                     )
+                view = cached_view
             if record.archive_entry is not None:
                 archive = cast(ResolvedArchive, view.archive)
                 content = archive.read_bytes()

@@ -223,8 +223,9 @@ class CatalogResourcePolicy:
                     # _archive_member binds the lookup to this archive.
                     source_id = f"{urljoin(record.url, record.archive_entry)}#{record.id}"
                 else:
-                    source_id = view.final_url
-                    assert source_id is not None
+                    final_url = view.final_url
+                    assert final_url is not None
+                    source_id = final_url
             else:
                 source_id = view.source
             return ResourceData(source_id, view.read_bytes())

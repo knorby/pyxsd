@@ -297,14 +297,13 @@ def _schematron(
             resource_policy=resource_policy,
         )
     phase = remaining.get("phase")
-    keywords: dict[str, object] = {}
-    if phase is not None:
-        keywords["phase"] = phase
-    if limits is not None:
-        keywords["limits"] = limits
-    if remaining.get("advisory_flags"):
-        keywords["advisory_flags"] = True
-    return SchematronValidator(schema, **keywords)
+    phase_options: dict[str, object] = {"phase": phase} if phase is not None else {}
+    return SchematronValidator(
+        schema,
+        limits=limits,
+        advisory_flags=bool(remaining.get("advisory_flags")),
+        **phase_options,
+    )
 
 
 @dataclass(frozen=True, slots=True)
