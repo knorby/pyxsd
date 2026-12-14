@@ -155,7 +155,7 @@ versions are diagnostics and are never recorded in a catalog lock.
 | Capability | Provider | Input to output | Execution boundary |
 | --- | --- | --- | --- |
 | `transform.xslt` | {py:class}`~pyxsd.pipeline.XsltProvider` | XML `xdm-document` to XML `xdm-document` | Python, CLI, and the clean MCP worker; a verified stylesheet resource is compiled under the caller's policy |
-| `render.html.pdf` | WeasyPrint, the external provider selected by `pyxsd-catalog` | XHTML `xdm-document` to `application/pdf` (`binary`) | Installed in the execution environment; trusted-local execution in MCP |
+| `render.xhtml.pdf` | WeasyPrint, the external provider selected by `pyxsd-catalog` | XHTML `xdm-document` to `application/pdf` (`binary`) | Installed in the execution environment; trusted-local execution in MCP |
 
 The XSLT provider advertises `transform.xslt` without importing the XSLT
 engine. It executes no Python extensions, writes no files itself, and

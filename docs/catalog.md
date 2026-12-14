@@ -217,24 +217,33 @@ the bundle's own digest checks.
 
 ## Lock manifest and resource identity
 
-`CatalogLock` is deterministic, sorted, UTF-8 JSON with lock format `1`. For
-each contributing manifest, the lock records its source identity, revision, and
-exact SHA-256. For an archive it records the selected entry and the verified
-member SHA-256, and for a direct resource the expected content digest. A
-distribution version is informational provenance and never makes a lock stale
-by itself.
+`CatalogLock` is deterministic, sorted, UTF-8 JSON. A lock for a formula
+selection is written with lock version `2`: it records the formula, the
+locked implementation (or no implementation, meaning the formula's full
+declared closure), the resolved closure's records, its `resource_refs`
+(each formula resource binding and the resource record it resolves to), and
+its resolved `steps` order, together with the manifest, alias, and resource
+identities below. A lock for a profile selection is written with lock
+version `1` and records the profile and overlay instead. Version-`1` locks
+remain readable and re-emit byte for byte; the reader accepts both versions
+and rejects any other. For each contributing manifest, the lock records its
+source identity, revision, and exact SHA-256. For an archive it records the
+selected entry and the verified member SHA-256, and for a direct resource
+the expected content digest. A distribution version is informational
+provenance and never makes a lock stale by itself.
 
 The lock stores no provider release pin; observed provider versions are
-diagnostics and are never inputs to a lock. A lock is resource-only: it pins
-manifest identities and digests, resolved record and resource identities,
-and resource content digests, plus alias and overlay identity — nothing
-else. It never contains a provider release, an executable path, or
-environment data, so changing an installed provider version never makes a
-lock stale by itself. `CatalogLock.verify` checks the
-normative manifest, alias, record, overlay, and resource identity and stops at
-the first mismatch. `CatalogLock.resolve` never falls back to a new alias or
-manifest after a mismatch. `CatalogLock.update` is a separate deliberate
-operation with before and after provenance.
+diagnostics and are never inputs to a lock. Neither version contains a
+provider release, an executable path, or environment data, so changing an
+installed provider version never makes a lock stale by itself.
+`CatalogLock.verify` checks the normative manifest, alias, record, overlay,
+formula, implementation, resource, and step identity and stops at the first
+mismatch; a version-`2` lock also re-resolves its formula selection and
+checks that the locked implementation still implements it and that the
+locked records, resource refs, and step order still match.
+`CatalogLock.resolve` never falls back to a new alias or manifest after a
+mismatch. `CatalogLock.update` is a separate deliberate operation with
+before and after provenance.
 
 The CLI forms of these operations are:
 

@@ -341,8 +341,10 @@ def test_format_and_provider_support_matrices_are_complete():
     # Built-in provider capabilities come from the provider modules.
     assert xslt_module._CAPABILITY in providers
     assert xslt_module._CAPABILITY in pipelines
-    assert "render.html.pdf" in providers
-    assert "render.html.pdf" in pipelines
+    assert "render.xhtml.pdf" in providers
+    assert "render.xhtml.pdf" in pipelines
+    assert "render.html.pdf" not in providers
+    assert "render.html.pdf" not in pipelines
     # Supported schema languages are named explicitly, not implied.
     for language in ("XSD", "RELAX NG", "Schematron", "NVDL", "JSON Schema"):
         assert language in pipelines
@@ -445,9 +447,13 @@ def test_provider_guidance_has_no_automatic_install_or_version_lock_example():
     assert "provider's installation documentation" in normalized
 
 
-def test_catalog_lock_is_resource_only():
+def test_catalog_lock_records_formula_selection_without_provider_releases():
     normalized = _normalized(_read("docs/catalog.md"))
-    assert "resource-only" in normalized
+    assert "resource-only" not in normalized
+    assert "lock version `2`" in normalized
+    assert "lock version `1`" in normalized
+    assert "resource_refs" in normalized and "steps" in normalized
+    assert "implementation" in normalized and "formula" in normalized
     assert "provider release" in normalized
     assert "never" in normalized and "lock" in normalized
 

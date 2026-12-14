@@ -19,12 +19,12 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   one selected route or an exact ordered transform chain — through Python,
   the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
   identities and remediation. Core includes the XSLT provider. The official
-  `pyxsd-catalog` selects WeasyPrint as the external provider for its planned
-  XHTML-to-PDF formula (`render.html.pdf`). External providers run in MCP
+  `pyxsd-catalog` selects WeasyPrint as the external provider for its
+  XHTML-to-PDF formula (`render.xhtml.pdf`). External providers run in MCP
   only under trusted-local execution. Fidelity outranks directness, a
   generic target never runs without an explicit choice, association
   programs compose with profiles under digest-checked re-reads, and locks
-  stay resource-only.
+  pin formula selections and verified resources, never provider releases.
 - [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and

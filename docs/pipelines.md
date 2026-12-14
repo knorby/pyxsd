@@ -336,7 +336,7 @@ Schema languages validate natively through the same plan contract: **XSD**,
 to a plan), and **JSON Schema** for imported JSON occurrences. Catalog
 profiles and association programs compose these checks without replacing
 the authoritative profile; see {doc}`associations` for discovery and
-{doc}`catalog` for records, verified resources, and resource-only locks.
+{doc}`catalog` for records, verified resources, and formula locks.
 
 ## Providers on a route
 
@@ -347,7 +347,7 @@ execution uses the matching adapter.
 | Capability | Provider | Route | Boundary |
 | --- | --- | --- | --- |
 | `transform.xslt` | {py:class}`~pyxsd.pipeline.XsltProvider` | XML (`xdm-document`) to XML (`xdm-document`) | Runs in Python, CLI, and the clean MCP worker; the stylesheet resource is verified before compilation |
-| `render.html.pdf` | WeasyPrint, the external provider selected by `pyxsd-catalog` | XHTML `xdm-document` to `application/pdf` (`binary`) | Requires an installed provider; in MCP it runs only through trusted-local execution |
+| `render.xhtml.pdf` | WeasyPrint, the external provider selected by `pyxsd-catalog` | XHTML `xdm-document` to `application/pdf` (`binary`) | Requires an installed provider; in MCP it runs only through trusted-local execution |
 
 An enabled stylesheet association becomes a built-in XSLT candidate edge
 keyed by its resolved URI and content digest, or maps to a matching catalog
