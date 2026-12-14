@@ -305,7 +305,7 @@ def _join_threads(threads: tuple[threading.Thread, ...], stopped: threading.Even
         deadline = time.monotonic() + _JOIN_GRACE_SECONDS
         for thread in threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        return False
+        return not any(thread.is_alive() for thread in threads)
     return True
 
 

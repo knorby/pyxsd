@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import inspect
 import json
 import os
@@ -78,6 +79,17 @@ def _curated_keys(seen: dict) -> set[str]:
 
 def _pid(tmp_path: Path) -> int:
     return int((tmp_path / "child.pid").read_text(encoding="utf-8"))
+
+
+def _try_read_pid(path: Path) -> int | None:
+    # The child creates the pid file before writing/flushing the pid, so
+    # existence alone is not enough: only a parseable int is ready.
+    with contextlib.suppress(FileNotFoundError):
+        try:
+            return int(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+    return None
 
 
 def _assert_dead(pid: int) -> None:
@@ -515,13 +527,22 @@ def test_staged_non_regular_file_is_rejected_by_fstat(tmp_path, monkeypatch):
 
 
 def test_writer_waits_when_child_is_slow_to_read_stdin(tmp_path):
-    script = "import time\ntime.sleep(0.6)\n"
+    script = (
+        "import hashlib, sys, time\n"
+        "time.sleep(0.6)\n"
+        "data = sys.stdin.buffer.read()\n"
+        "sys.stdout.write(f'{len(data)}:{hashlib.sha256(data).hexdigest()}')\n"
+    )
+    payload = b"x" * (1024 * 1024)
     result = run_local(
         _spec(tmp_path, script),
-        input=b"x" * (1024 * 1024),
+        input=payload,
         limits=ProcessLimits(timeout_seconds=10.0),
     )
     assert result.returncode == 0
+    assert result.stderr == b""
+    expected = f"{len(payload)}:{hashlib.sha256(payload).hexdigest()}"
+    assert result.stdout.decode() == expected
 
 
 @pytest.mark.skipif(
@@ -563,7 +584,7 @@ def test_leader_exit_kills_grandchild_holding_pipes(tmp_path):
     os.name != "posix" or not hasattr(os, "fork") or not hasattr(os, "killpg"),
     reason="POSIX fork/killpg process-group cleanup",
 )
-def test_escaped_grandchild_pipes_raise_limit_without_hanging(tmp_path):
+def test_escaped_grandchild_pipes_release_on_stop_without_hanging(tmp_path):
     script = (
         "import os, sys, time\n"
         "grandchild = os.fork()\n"
@@ -577,15 +598,30 @@ def test_escaped_grandchild_pipes_raise_limit_without_hanging(tmp_path):
     )
     started = time.monotonic()
     try:
-        with pytest.raises(ProcessLimitError, match="not released"):
-            run_local(
-                _spec(tmp_path, script),
-                input=b"",
-                limits=ProcessLimits(timeout_seconds=30.0),
-            )
+        result = run_local(
+            _spec(tmp_path, script),
+            input=b"",
+            limits=ProcessLimits(timeout_seconds=30.0),
+        )
     finally:
-        if (tmp_path / "grandchild.pid").exists():
-            _kill_quietly(int((tmp_path / "grandchild.pid").read_text(encoding="utf-8")))
+        pid = _try_read_pid(tmp_path / "grandchild.pid")
+        if pid is not None:
+            _kill_quietly(pid)
+    assert time.monotonic() - started < 5.0
+    assert result.returncode == 0
+    assert result.stdout.startswith(b"leader-done")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process cleanup")
+def test_unreleased_pipes_raise_limit_after_stop_grace(tmp_path, monkeypatch):
+    def stuck_reader(*args, **kwargs):
+        time.sleep(30)
+
+    monkeypatch.setattr(_process, "_read_stream", stuck_reader)
+    script = "import sys\nsys.stdout.write('done\\n')\n"
+    started = time.monotonic()
+    with pytest.raises(ProcessLimitError, match="not released"):
+        run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits(timeout_seconds=30.0))
     assert time.monotonic() - started < 5.0
 
 
@@ -630,7 +666,7 @@ def test_thread_start_failure_kills_and_reaps_child(tmp_path, monkeypatch):
         starts += 1
         if starts == 2:
             deadline = time.monotonic() + 5.0
-            while not (tmp_path / "child.pid").exists() and time.monotonic() < deadline:
+            while _try_read_pid(tmp_path / "child.pid") is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             raise RuntimeError("thread budget exhausted")
         return real_start(thread)
@@ -640,8 +676,9 @@ def test_thread_start_failure_kills_and_reaps_child(tmp_path, monkeypatch):
         with pytest.raises(ProcessSpawnError) as caught:
             run_local(_spec(tmp_path, script), input=b"", limits=ProcessLimits())
     finally:
-        if (tmp_path / "child.pid").exists():
-            _kill_quietly(_pid(tmp_path))
+        pid = _try_read_pid(tmp_path / "child.pid")
+        if pid is not None:
+            _kill_quietly(pid)
     assert "thread budget exhausted" in str(caught.value)
     assert "test-profile" in str(caught.value)
     _assert_dead(_pid(tmp_path))
