@@ -370,13 +370,14 @@ def run_local(
         staged = _stage_input(spec, workspace, input)
         arguments = tuple(str(staged) if token == "{input}" else token for token in spec.argv)
     try:
-        # Exec the validated resolved file, but keep the configured path as
-        # argv[0]: a symlinked venv interpreter (the common case) then
-        # discovers its own venv in the child, which the resolved base
-        # interpreter could not do once the parent environment is withheld.
+        # Execute the configured path itself, not the resolved target. A venv
+        # interpreter is commonly a symlink to a framework or base Python, and
+        # some builds (notably macOS framework builds) only discover the venv
+        # from the program path passed to exec. The path was validated above
+        # and comes from trusted local configuration, so re-resolving it here
+        # would discard the interpreter's own environment.
         proc = subprocess.Popen(
             (spec.executable, *arguments),
-            executable=str(executable),
             shell=False,
             close_fds=True,
             cwd=str(workspace),

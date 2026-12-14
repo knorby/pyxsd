@@ -689,19 +689,28 @@ def test_thread_start_failure_kills_and_reaps_child(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink interpreter")
-def test_symlinked_interpreter_keeps_configured_argv0(tmp_path):
-    # A venv interpreter is a symlink to the base python. The validated
-    # resolved file is executed, but the configured path stays argv[0] so
-    # the child python discovers its own venv (sys.executable) instead of
-    # silently becoming the base interpreter without venv site-packages.
-    link = tmp_path / "runner-python"
+def test_symlinked_interpreter_keeps_configured_venv(tmp_path):
+    # A venv interpreter is a symlink to the base python. The configured
+    # path must be the executed program: some framework builds only discover
+    # pyvenv.cfg from the program path, so executing the resolved target
+    # silently drops the venv's site-packages.
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    link = venv / "bin" / "python"
     link.symlink_to(sys.executable)
-    script = "import sys\nprint(sys.executable)\n"
+    base = Path(sys.executable).resolve()
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {base.parent}\ninclude-system-site-packages = false\n",
+        encoding="utf-8",
+    )
+    script = "import sys\nprint(sys.executable)\nprint(sys.prefix)\n"
     result = run_local(
         _spec(tmp_path, script, executable=str(link)), input=b"", limits=ProcessLimits()
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.decode().strip() == str(link)
+    executable, prefix = result.stdout.decode().splitlines()
+    assert executable == str(link)
+    assert Path(prefix).resolve() == venv.resolve()
 
 
 def test_public_exports_are_exact_and_resolve():
