@@ -21,7 +21,7 @@ import os
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin, urlsplit
 from urllib.request import url2pathname
@@ -58,6 +58,24 @@ if TYPE_CHECKING:
     from pyxsd.resource_policy import ResourceData
 
 __all__ = ["execute_pipeline"]
+
+# Operator-configured executor environment forwarded into the trusted
+# worker by the coordinator spawn. The clean worker receives none of it:
+# its registry never loads an external adapter, and its preflight searches
+# only the curated spawn PATH.
+_EXECUTOR_ENV_KEYS = (
+    "PATH",
+    "PYXSD_RUNNER_PYTHON",
+    "PYXSD_WEASYPRINT_CLI",
+    "PYXSD_WEASYPRINT_SANDBOX_PROFILE",
+)
+
+_PACKAGE_MEDIA_TYPES = {
+    ".xhtml": "application/xhtml+xml",
+    ".html": "text/html",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+}
 
 _POLICY_CODES = {
     "schema_limit": "limit_exceeded",
@@ -238,9 +256,14 @@ def _load_document(
     from pyxsd.xdm.nodes import XdmDocument
 
     data = policy.read(config.document.path, base=None, purpose="instance")
-    declared = (
-        _format_ref(catalog, config.source_format) if config.source_format is not None else None
-    )
+    source_format = config.source_format
+    declared = _format_ref(catalog, source_format) if source_format is not None else None
+    package_members: tuple[str, ...] = ()
+    if source_format is not None:
+        # _format_ref already resolved this ref as a format record.
+        from pyxsd.catalog.records import FormatRecord
+
+        package_members = cast(FormatRecord, catalog.resolve(source_format)).package_members
     base = config.document_base_uri or f"/workspace/{config.document.path}"
     source = SourceRef(config.document.path, base, config.document_digest)
     if declared is not None and declared.representation == "binary":
@@ -259,7 +282,38 @@ def _load_document(
         return PipelineDocument(
             as_xdm(data.content), fallback, provenance=DocumentProvenance(source)
         )
-    return PipelineDocument((tree,), fmt, provenance=DocumentProvenance(source))
+    resources = None
+    if package_members:
+        # A declared resource package carries its members beside the
+        # document in the capture. Attach them as the document bag so
+        # every transport (in-process fetcher, prepared runner request,
+        # confined CLI staging) resolves assets from the same verified
+        # captured bytes. Members the capture does not hold stay absent;
+        # adapters then fail that fetch closed instead of reading the
+        # host filesystem.
+        from pyxsd.pipeline.resources import PipelineResource, ResourceBag
+
+        directory = PurePosixPath(config.document.path).parent
+        members = []
+        for member in package_members:
+            try:
+                captured = policy.read(str(directory / member), base=None, purpose="instance")
+            except (FileNotFoundError, InputPolicyError):
+                continue
+            members.append(
+                PipelineResource.from_bytes(
+                    member,
+                    captured.content,
+                    media_type=_PACKAGE_MEDIA_TYPES.get(
+                        Path(member).suffix.lower(), "application/octet-stream"
+                    ),
+                    origin=source,
+                )
+            )
+        resources = ResourceBag(members)
+    return PipelineDocument(
+        (tree,), fmt, provenance=DocumentProvenance(source), resources=resources
+    )
 
 
 def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool = False) -> _Scene:
@@ -326,7 +380,23 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
     catalog_policy = CatalogResourcePolicy(
         catalog, policy, store=store, fetch_mode=FetchMode.OFFLINE
     )
-    registry = ProviderRegistry(catalog=catalog, entry_points=None if trusted else lambda: [])
+    environment_slices = None
+    if trusted:
+        # The coordinator spawn forwards only the documented executor
+        # configuration keys; hand each catalog provider the same slice so
+        # transport selection and execution assess PATH/configuration
+        # inside this executor, never the caller's terminal.
+        configured = {name: os.environ[name] for name in _EXECUTOR_ENV_KEYS if name in os.environ}
+        environment_slices = {
+            str(record.id): dict(configured)
+            for record in catalog.records.values()
+            if isinstance(record, ProviderRecord)
+        }
+    registry = ProviderRegistry(
+        catalog=catalog,
+        entry_points=None if trusted else lambda: [],
+        environment=environment_slices,
+    )
     formula_route = config.formula is not None or (
         operation.route_id is not None and operation.route_id.startswith(_FORMULA_ROUTE_PREFIX)
     )

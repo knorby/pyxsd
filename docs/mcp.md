@@ -63,6 +63,26 @@ pyxsd-mcp
 The equivalent isolated launch is `uvx --from 'pyxsd[mcp-all]' pyxsd-mcp`.
 Arrow preview and export still run in clean workers; installing `mcp-all`
 does not enable trusted-local transforms.
+
+Catalog formula routes (for example `formula/xhtml-pdf@1`) live in the
+separate `pyxsd-catalog` distribution. Add the extra for the renderer the
+executor should use — `reportlab`, `weasyprint`, or `xrechnung` (both
+renderers) — with the published setup shape:
+
+```bash
+uvx --from "pyxsd[mcp]" --with "pyxsd-catalog[<extra>]" pyxsd-mcp
+```
+
+With the base catalog and no extra, formula routes list as blocked with
+setup remediation; no tool call installs anything. Under
+`--execution-backend trusted-local`, the server forwards only these
+executor-configuration keys from its own environment into the trusted
+worker, where transport availability is assessed: `PATH`,
+`PYXSD_RUNNER_PYTHON` (prepared interpreter for the runner transport),
+`PYXSD_WEASYPRINT_CLI` (confined CLI executable), and
+`PYXSD_WEASYPRINT_SANDBOX_PROFILE` (operator confinement profile). The
+clean worker receives none of them. See {doc}`providers` for the
+configuration keys and {doc}`catalog` for the catalog extras.
 Native XML and JSON processing needs no integration extra. The Python
 {doc}`schemaless-data` API documents schema-free loading and JSON projection;
 it is not a separate set of native JSON MCP tools.

@@ -358,6 +358,13 @@ interfaces. See {doc}`providers` for provisioning and resource policy.
 The XRechnung/UBL examples under `examples/xrechnung` render the same
 validated invoice to HTML and PDF with family-owned code.
 
+Under MCP, the official catalog is added to the isolated launch with
+`uvx --from "pyxsd[mcp]" --with "pyxsd-catalog[<extra>]" pyxsd-mcp`,
+where `<extra>` is `reportlab`, `weasyprint`, or `xrechnung`. The base
+catalog without an extra lists the formula route as blocked with setup
+remediation, and separate CLI or prepared-runner transports are selected
+from the executor-environment keys documented in {doc}`providers`.
+
 ## CLI: inspect, route, compile, and run
 
 The `pyxsd` command tree inspects and runs the same routes. Every command

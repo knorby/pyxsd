@@ -1024,6 +1024,78 @@ def test_supports_transport_runner_context_forms(
     )
 
 
+def _probe_context(paths=None, environment=None):
+    return ProviderContext(
+        CatalogId.parse(WEASY_PROVIDER_ID), paths or {}, (), environment or {}, 5.0, "probe"
+    )
+
+
+def test_weasyprint_probe_unavailable_without_renderer_or_transport(monkeypatch):
+    def missing():
+        raise ImportError("no weasyprint")
+
+    monkeypatch.setattr(weasy_adapter, "_load_renderer", missing)
+    result = weasy_adapter.WeasyPrintProvider().probe(_probe_context())
+    assert result.available is False
+    assert result.capabilities == frozenset()
+    assert result.remediation is not None
+    assert result.remediation.summary.startswith("Use a Python environment with WeasyPrint")
+
+
+def test_weasyprint_probe_available_via_configured_runner(monkeypatch, tmp_path):
+    def missing():
+        raise ImportError("no weasyprint")
+
+    monkeypatch.setattr(weasy_adapter, "_load_renderer", missing)
+    provider = _supports_matrix(
+        weasy_adapter, weasy_adapter.WeasyPrintProvider, monkeypatch, tmp_path
+    )
+    result = provider.probe(_probe_context(paths={"runner-python": sys.executable}))
+    assert result.available is True
+    assert result.capabilities == frozenset({WEASY_CAPABILITY})
+    assert result.remediation is None
+
+
+def test_weasyprint_probe_available_via_configured_cli(monkeypatch, tmp_path):
+    def missing():
+        raise ImportError("no weasyprint")
+
+    monkeypatch.setattr(weasy_adapter, "_load_renderer", missing)
+    _calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    result = weasy_adapter.WeasyPrintProvider().probe(
+        _probe_context(paths={"weasyprint-cli": str(cli)})
+    )
+    assert result.available is True
+    assert result.capabilities == frozenset({WEASY_CAPABILITY})
+    assert result.remediation is None
+
+
+def test_weasyprint_probe_available_when_renderer_loads(monkeypatch):
+    monkeypatch.setattr(weasy_adapter, "_load_renderer", lambda: (object(), None))
+    result = weasy_adapter.WeasyPrintProvider().probe(_probe_context())
+    assert result.available is True
+    assert result.capabilities == frozenset({WEASY_CAPABILITY})
+
+
+def test_load_renderer_suppresses_import_banner_stdout(monkeypatch, tmp_path, capsys):
+    # WeasyPrint prints a banner to stdout when native libraries are
+    # missing; the adapter must keep stdout clean for caller protocols.
+    fake = tmp_path / "weasyprint.py"
+    fake.write_text(
+        "print('WeasyPrint could not import some external libraries.')\nclass HTML:\n    pass\n",
+        encoding="utf-8",
+    )
+    for name in [
+        key for key in sys.modules if key == "weasyprint" or key.startswith("weasyprint.")
+    ]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    html, response = weasy_adapter._load_renderer()
+    assert html.__name__ == "HTML"
+    assert response is None
+    assert capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize(
     ("adapter_module", "provider_type"),
     [

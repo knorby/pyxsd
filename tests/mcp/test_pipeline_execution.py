@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import time
 from io import BytesIO
@@ -936,6 +937,67 @@ def test_spawn_environment_passes_fallback_but_not_broad_dyld(tmp_path, monkeypa
     environment = captured["env"]
     assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib"
     assert "DYLD_LIBRARY_PATH" not in environment
+
+
+def test_spawn_environment_forwards_executor_keys_and_defaults_dyld(tmp_path, monkeypatch):
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.execution import TrustedLocalExecution
+
+    monkeypatch.delenv("DYLD_FALLBACK_LIBRARY_PATH", raising=False)
+    monkeypatch.setenv("PATH", "/prepared/bin")
+    monkeypatch.setenv("PYXSD_RUNNER_PYTHON", "/prepared/python")
+    monkeypatch.setenv("PYXSD_WEASYPRINT_CLI", "/prepared/weasyprint")
+    monkeypatch.setenv("PYXSD_WEASYPRINT_SANDBOX_PROFILE", "/prepared/profile.sb")
+    monkeypatch.setenv("PYXSD_UNRELATED_SECRET", "do-not-forward")
+    captured: dict[str, object] = {}
+
+    class _Stdin:
+        async def send(self, _frame):
+            return None
+
+        async def aclose(self):
+            return None
+
+    class _Stdout:
+        async def receive(self, _size):
+            raise anyio.EndOfStream
+
+    class _Process:
+        stdin = _Stdin()
+        stdout = _Stdout()
+        pid = 999999
+        returncode = 0
+
+        async def wait(self):
+            return None
+
+        async def aclose(self):
+            return None
+
+    async def fake_open_process(*_args, **kwargs):
+        captured.update(kwargs)
+        return _Process()
+
+    monkeypatch.setattr("pyxsd.mcp.execution.anyio.open_process", fake_open_process)
+    monkeypatch.setattr(os, "killpg", lambda *_args: None)
+    runtime = TrustedLocalExecution(tmp_path / "trusted", Limits())
+
+    async def scenario():
+        return await runtime._spawn(b"frame\n", deadline=None, cwd=str(tmp_path))
+
+    anyio.run(scenario)
+    environment = captured["env"]
+    assert environment["PATH"] == "/prepared/bin"
+    assert environment["PYXSD_RUNNER_PYTHON"] == "/prepared/python"
+    assert environment["PYXSD_WEASYPRINT_CLI"] == "/prepared/weasyprint"
+    assert environment["PYXSD_WEASYPRINT_SANDBOX_PROFILE"] == "/prepared/profile.sb"
+    assert "PYXSD_UNRELATED_SECRET" not in environment
+    if sys.platform == "darwin":
+        # uvx launch drops the operator dyld path before the server starts;
+        # the spawn defaults the standard Homebrew prefixes instead.
+        assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib:/usr/local/lib"
+    else:
+        assert "DYLD_FALLBACK_LIBRARY_PATH" not in environment
 
 
 def test_pipeline_execution_request_shape_validation(tmp_path):

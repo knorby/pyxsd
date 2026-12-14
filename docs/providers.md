@@ -178,6 +178,17 @@ Matching resource-bag members are used first; local file reads need an explicit
 policy, and remote reads need a pinned catalog resource record. Denied, missing,
 changed, or over-budget resources are operational failures.
 
+Transport configuration travels in the provider context `paths` and
+`environment` slices (keyed by provider record), never in catalog data.
+In MCP, the trusted-local worker builds those slices from the server
+process environment: only `PATH`, `PYXSD_RUNNER_PYTHON`,
+`PYXSD_WEASYPRINT_CLI`, and `PYXSD_WEASYPRINT_SANDBOX_PROFILE` are
+forwarded, and only into the trusted execution worker. Availability is
+therefore assessed inside the executor: a CLI or interpreter visible in
+the caller's terminal or project environment counts only when the server
+environment explicitly configures it. The clean worker receives no such
+configuration and never loads the external adapter.
+
 Probe providers from the CLI with:
 
 ```sh

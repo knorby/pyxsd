@@ -306,6 +306,14 @@ Build it locally from the repository without reaching the network:
 uv build catalog --offline --out-dir "$(mktemp -d)"
 ```
 
+The base distribution declares no dependencies. Renderer extras are
+opt-in: `reportlab` provides the direct XRechnung ReportLab renderer,
+`weasyprint` provides the XHTML-to-PDF renderer, and `xrechnung`
+provides both. Under `uvx` MCP, select one with the published shape
+`uvx --from "pyxsd[mcp]" --with "pyxsd-catalog[<extra>]" pyxsd-mcp`
+(see {doc}`mcp`); without an extra, the affected formula routes report
+blocked with setup remediation naming the extra.
+
 ## Type aliases
 
 The following describe native TOML action values, not additional runtime entry

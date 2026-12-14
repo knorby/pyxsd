@@ -13,11 +13,13 @@ denied rather than fetched, and there is no default renderer fetcher.
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping
+from contextlib import redirect_stdout
 from dataclasses import dataclass, field, replace
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -256,7 +258,11 @@ class _FetchResponseFactory(Protocol):
 
 
 def _load_renderer() -> tuple[_HtmlFactory, _FetchResponseFactory | None]:
-    module = import_module("weasyprint")
+    # WeasyPrint prints a banner to stdout when its native libraries are
+    # missing; keep stdout reserved for the caller's own protocol (the
+    # MCP worker frame, the runner reply, CLI reports).
+    with redirect_stdout(io.StringIO()):
+        module = import_module("weasyprint")
     html = getattr(module, "HTML", None)
     if not callable(html):
         raise ImportError("weasyprint.HTML is unavailable")
@@ -722,17 +728,31 @@ class WeasyPrintProvider:
         ] = {}
 
     def probe(self, context: ProviderContext) -> ProviderProbe:
-        """Report rendering capability and optional distribution diagnostics."""
+        """Report rendering capability and optional distribution diagnostics.
+
+        The probe is configuration-aware: when the in-process renderer
+        cannot load but a configured prepared runner or confined CLI
+        transport is available, the provider still reports the capability
+        available, because transport selection (not this probe) decides
+        which mode a formula step uses. With no configured transport the
+        probe stays unavailable with the in-process remediation.
+        """
+        load_error: ImportError | OSError | None = None
         try:
             _load_renderer()
         except (ImportError, OSError) as exc:
+            load_error = exc
+        if load_error is not None and not (
+            self.supports_transport("runner", None, context)
+            or self.supports_transport("cli", None, context)
+        ):
             return ProviderProbe(
                 context.provider_id,
                 False,
                 frozenset(),
                 None,
                 None,
-                {"error": f"{type(exc).__name__}: {exc}"},
+                {"error": f"{type(load_error).__name__}: {load_error}"},
                 _remediation(),
             )
         try:
