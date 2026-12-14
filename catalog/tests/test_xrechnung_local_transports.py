@@ -2193,7 +2193,7 @@ def test_build_profile_linux(tmp_path, monkeypatch):
     )
     assert profile.kind == "bwrap"
     assert profile.argv_prefix[0] == str(bwrap)
-    assert "--unshare-network" in profile.argv_prefix
+    assert "--unshare-net" in profile.argv_prefix
     assert "--tmpfs" in profile.argv_prefix
     assert str(Path("/tmp/denied").resolve()) in profile.argv_prefix
     assert "--bind" in profile.argv_prefix

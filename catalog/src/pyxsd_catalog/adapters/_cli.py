@@ -479,7 +479,7 @@ def build_profile(
         "--bind",
         str(workspace),
         str(workspace),
-        "--unshare-network",
+        "--unshare-net",
         "--die-with-parent",
         "--chdir",
         str(workspace),
