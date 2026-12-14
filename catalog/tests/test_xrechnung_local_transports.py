@@ -21,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -1024,9 +1025,9 @@ def test_supports_transport_runner_context_forms(
     )
 
 
-def _probe_context(paths=None, environment=None):
+def _probe_context(provider_id=WEASY_PROVIDER_ID, paths=None, environment=None):
     return ProviderContext(
-        CatalogId.parse(WEASY_PROVIDER_ID), paths or {}, (), environment or {}, 5.0, "probe"
+        CatalogId.parse(provider_id), paths or {}, (), environment or {}, 5.0, "probe"
     )
 
 
@@ -1075,6 +1076,78 @@ def test_weasyprint_probe_available_when_renderer_loads(monkeypatch):
     result = weasy_adapter.WeasyPrintProvider().probe(_probe_context())
     assert result.available is True
     assert result.capabilities == frozenset({WEASY_CAPABILITY})
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ImportError("no reportlab"), PackageNotFoundError("reportlab")],
+    ids=["import-error", "package-not-found"],
+)
+@pytest.mark.parametrize("location", ["paths", "environment"])
+def test_reportlab_probe_available_via_configured_runner(monkeypatch, tmp_path, error, location):
+    def missing():
+        raise error
+
+    monkeypatch.setattr(reportlab_adapter, "_load_reportlab", missing)
+    provider = _supports_matrix(
+        reportlab_adapter, reportlab_adapter.ReportLabProvider, monkeypatch, tmp_path
+    )
+    if location == "paths":
+        context = _probe_context(REPORTLAB_PROVIDER_ID, paths={"runner-python": sys.executable})
+    else:
+        context = _probe_context(
+            REPORTLAB_PROVIDER_ID, environment={"PYXSD_RUNNER_PYTHON": sys.executable}
+        )
+    result = provider.probe(context)
+    assert result.available is True
+    assert result.capabilities == frozenset({REPORTLAB_CAPABILITY})
+    assert result.remediation is None
+    assert provider.supports_transport("runner", None, context) is True
+
+
+def test_reportlab_probe_available_via_runner_returns_registry_adapter(
+    catalog, monkeypatch, tmp_path
+):
+    def missing():
+        raise ImportError("no reportlab")
+
+    monkeypatch.setattr(reportlab_adapter, "_load_reportlab", missing)
+    root, _record = write_fake_runner_root(tmp_path)
+    monkeypatch.setattr(reportlab_adapter, "_runner_package_root", lambda: root)
+    from pyxsd.providers import ProviderRegistry
+
+    providers = ProviderRegistry(catalog=catalog)
+    providers.configure(REPORTLAB_PROVIDER_ID, paths={"runner-python": sys.executable})
+    probe = providers.probe(REPORTLAB_PROVIDER_ID)
+    assert probe.available is True
+    assert REPORTLAB_CAPABILITY in probe.capabilities
+    # The registry hands the adapter to execution only when its probe reports
+    # the capability available; a runner-only provider must pass that gate.
+    _probe, _context, adapter = providers._execution_snapshot(
+        REPORTLAB_PROVIDER_ID, REPORTLAB_CAPABILITY
+    )
+    assert adapter is not None
+
+
+def test_reportlab_probe_unavailable_when_runner_not_ready(monkeypatch, tmp_path):
+    def missing():
+        raise ImportError("no reportlab")
+
+    monkeypatch.setattr(reportlab_adapter, "_load_reportlab", missing)
+    provider = _supports_matrix(
+        reportlab_adapter,
+        reportlab_adapter.ReportLabProvider,
+        monkeypatch,
+        tmp_path,
+        mode="probe-not-ready",
+    )
+    context = _probe_context(REPORTLAB_PROVIDER_ID, paths={"runner-python": sys.executable})
+    result = provider.probe(context)
+    assert result.available is False
+    assert result.capabilities == frozenset()
+    assert result.remediation is not None
+    assert "pyxsd-catalog[reportlab]" in result.remediation.summary
+    assert "ImportError" in result.details["error"]
 
 
 def test_load_renderer_suppresses_import_banner_stdout(monkeypatch, tmp_path, capsys):

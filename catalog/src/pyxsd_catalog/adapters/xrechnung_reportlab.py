@@ -978,17 +978,30 @@ class ReportLabProvider:
     """Probe an installed ReportLab and prepare an in-memory invoice PDF."""
 
     def probe(self, context: ProviderContext) -> ProviderProbe:
-        """Report rendering capability and optional distribution diagnostics."""
+        """Report rendering capability and optional distribution diagnostics.
+
+        The probe is configuration-aware: when the in-process renderer
+        cannot load but a configured prepared runner is available, the
+        provider still reports the capability available, because transport
+        selection (not this probe) decides which mode a formula step uses.
+        With no configured runner the probe stays unavailable with the
+        in-process remediation. ReportLab is never imported in the executor
+        process by the runner check; readiness comes from the bounded
+        runner probe reply.
+        """
+        load_error: ImportError | OSError | None = None
         try:
             _load_reportlab()
         except (ImportError, OSError) as exc:
+            load_error = exc
+        if load_error is not None and not self.supports_transport("runner", None, context):
             return ProviderProbe(
                 context.provider_id,
                 False,
                 frozenset(),
                 None,
                 None,
-                {"error": f"{type(exc).__name__}: {exc}"},
+                {"error": f"{type(load_error).__name__}: {load_error}"},
                 _remediation(),
             )
         try:
