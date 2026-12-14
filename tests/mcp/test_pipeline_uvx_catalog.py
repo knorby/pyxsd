@@ -516,6 +516,8 @@ def test_uvx_separate_cli_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_dir
                 routes = await _routes(client, _common(workspace, manifests))
                 candidate = _blocked(routes)
                 run = await _run(client, _common(workspace, manifests), candidate["id"])
+                if run.is_error:
+                    print(run.structured_content["data"]["fault"], flush=True)
                 assert run.is_error is False, run.structured_content
                 provenance = run.structured_content["data"]["result"]["provenance"]
                 assert provenance["transport"] == "cli"

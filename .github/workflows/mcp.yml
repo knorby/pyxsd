@@ -64,6 +64,67 @@ jobs:
         run: >-
           .venv/bin/python -m pytest -q tests/mcp tests/test_mcp_packaging.py
           tests/test_integration_imports.py
+      - name: Diagnose confined CLI probe
+        if: failure()
+        continue-on-error: true
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          import shutil
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          print("python:", sys.executable)
+          print("PATH:", os.environ.get("PATH"))
+          print("bwrap:", shutil.which("bwrap"))
+
+          from pyxsd_catalog.adapters import _cli
+
+          work = Path(tempfile.mkdtemp(prefix="pyxsd-cli-diag-"))
+          cli = work / "weasyprint"
+          cli.write_text(
+              f'#!/bin/sh\nexec "{sys.executable}" -m weasyprint "$@"\n',
+              encoding="utf-8",
+          )
+          cli.chmod(0o755)
+          _cli._prepare_workspace_dirs(work)
+          try:
+              profile = _cli.build_profile(
+                  workspace=work,
+                  denied_roots=(),
+                  profile_file=None,
+                  path_env=os.environ.get("PATH"),
+              )
+              print("profile kind:", profile.kind)
+              print("profile argv:", profile.argv_prefix)
+              invocation = _cli.LocalInvocation(
+                  executable=str(_cli._write_wrapper(work, str(cli))),
+                  argv=("--version",),
+                  workspace=work,
+                  environment=_cli._curated_environment(work),
+                  enforcement=profile.kind,
+              )
+              confined = _cli.confine_local(invocation, profile, workspace=work)
+              result = _cli.run_local(
+                  confined,
+                  input=b"",
+                  limits=_cli.ProcessLimits(timeout_seconds=30.0),
+              )
+              print("returncode:", result.returncode)
+              print("stdout:", result.stdout.decode("utf-8", "replace"))
+              print("stderr:", result.stderr.decode("utf-8", "replace"))
+          except Exception:
+              import traceback
+
+              traceback.print_exc()
+          print(
+              "probe_cli:",
+              _cli.probe_cli(
+                  cli=str(cli), profile_file=None, path_env=os.environ.get("PATH")
+              ),
+          )
+          PY
 
   mcp-arrow:
     runs-on: ubuntu-latest
