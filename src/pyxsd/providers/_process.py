@@ -18,6 +18,7 @@ from types import MappingProxyType
 from typing import Literal, cast
 
 __all__ = [
+    "ConfinementProfile",
     "LocalInvocation",
     "LocalProcessError",
     "ProcessCancelledError",
@@ -26,6 +27,7 @@ __all__ = [
     "ProcessResult",
     "ProcessSpawnError",
     "ProcessTimeoutError",
+    "confine_local",
     "run_local",
 ]
 
@@ -460,4 +462,115 @@ def run_local(
         returncode=returncode,
         stdout=b"".join(stdout_chunks),
         stderr=b"".join(stderr_chunks),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ConfinementProfile:
+    """A caller-defined confinement profile applied around one invocation.
+
+    ``kind`` is a nonblank token recorded as the confined invocation's
+    ``enforcement`` (for example ``"sandbox-exec"`` or ``"bwrap"``).
+    ``argv_prefix`` is the complete argument prefix placed before the
+    original executable; its first item is the confinement executable and
+    must be an absolute path. ``environment`` is snapshotted and merged
+    over the invocation's curated environment by :func:`confine_local`.
+    ``read_roots``, ``write_roots``, and ``denied_roots`` are absolute
+    display and diagnostic values only; they never substitute for the
+    actual profile text carried in ``argv_prefix``. ``network`` records
+    whether the profile permits network access; core records the flag
+    without rejecting network-allowing profiles.
+
+    :raises TypeError: A field has the wrong type.
+    :raises ValueError: A field is blank, contains a NUL, or a root or the
+        first ``argv_prefix`` item is not an absolute path.
+    """
+
+    kind: str
+    argv_prefix: tuple[str, ...]
+    environment: Mapping[str, str]
+    read_roots: tuple[str, ...]
+    write_roots: tuple[str, ...]
+    denied_roots: tuple[str, ...]
+    network: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str):
+            raise TypeError("kind must be a nonblank string token")
+        if not self.kind.strip() or "\x00" in self.kind:
+            raise ValueError("kind must be a nonblank string token without NUL")
+        if not isinstance(self.argv_prefix, tuple):
+            raise TypeError("argv_prefix must be a tuple of strings")
+        if not self.argv_prefix:
+            raise ValueError("argv_prefix must be a non-empty tuple of strings")
+        for item in self.argv_prefix:
+            if not isinstance(item, str):
+                raise TypeError("argv_prefix must be a tuple of strings")
+            if not item.strip() or "\x00" in item:
+                raise ValueError("argv_prefix items must be nonblank strings without NUL")
+        if not Path(self.argv_prefix[0]).is_absolute():
+            raise ValueError("argv_prefix must start with an absolute path")
+        if not isinstance(self.environment, Mapping):
+            raise TypeError("environment must be a mapping of strings")
+        for key, value in self.environment.items():
+            if not isinstance(key, str):
+                raise TypeError("environment keys must be nonblank strings")
+            if not key.strip() or "=" in key or "\x00" in key:
+                raise ValueError("environment keys must be nonblank and contain no '=' or NUL")
+            if not isinstance(value, str):
+                raise TypeError("environment values must be strings")
+            if "\x00" in value:
+                raise ValueError("environment values must not contain NUL")
+        object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
+        for name in ("read_roots", "write_roots", "denied_roots"):
+            roots = getattr(self, name)
+            if not isinstance(roots, tuple):
+                raise TypeError(f"{name} must be a tuple of strings")
+            for item in roots:
+                if not isinstance(item, str):
+                    raise TypeError(f"{name} must be a tuple of strings")
+                if not item.strip() or "\x00" in item:
+                    raise ValueError(f"{name} items must be nonblank strings without NUL")
+                if not Path(item).is_absolute():
+                    raise ValueError(f"{name} items must be absolute paths")
+        if type(self.network) is not bool:
+            raise TypeError("network must be a bool")
+
+
+def confine_local(
+    invocation: LocalInvocation,
+    profile: ConfinementProfile,
+    *,
+    workspace: Path,
+) -> LocalInvocation:
+    """Return *invocation* wrapped by *profile* without running anything.
+
+    The confined invocation runs ``profile.argv_prefix`` followed by the
+    original executable and argv, with the profile environment merged
+    over the invocation environment and ``enforcement`` set to the
+    profile kind. Workspace, input mode, and input name are preserved.
+    No files are written and no process is started.
+
+    :param invocation: The validated invocation to wrap.
+    :param profile: The caller-defined confinement profile.
+    :param workspace: The invocation workspace, exactly as constructed.
+    :raises TypeError: An argument has the wrong type.
+    :raises ValueError: ``workspace`` is not the invocation workspace.
+    """
+    if not isinstance(invocation, LocalInvocation):
+        raise TypeError("invocation must be a LocalInvocation")
+    if not isinstance(profile, ConfinementProfile):
+        raise TypeError("profile must be a ConfinementProfile")
+    if not isinstance(workspace, Path):
+        raise TypeError("workspace must be a path")
+    if workspace != invocation.workspace:
+        raise ValueError("workspace must be the invocation workspace")
+    return LocalInvocation(
+        executable=profile.argv_prefix[0],
+        argv=(*profile.argv_prefix[1:], invocation.executable, *invocation.argv),
+        workspace=invocation.workspace,
+        environment={**invocation.environment, **profile.environment},
+        enforcement=profile.kind,
+        input_mode=invocation.input_mode,
+        input_name=invocation.input_name,
     )

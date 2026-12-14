@@ -23,6 +23,7 @@ import pytest
 import pyxsd.providers.local as local
 from pyxsd.providers import _process
 from pyxsd.providers.local import (
+    ConfinementProfile,
     LocalInvocation,
     LocalProcessError,
     ProcessCancelledError,
@@ -31,10 +32,12 @@ from pyxsd.providers.local import (
     ProcessResult,
     ProcessSpawnError,
     ProcessTimeoutError,
+    confine_local,
     run_local,
 )
 
 EXPECTED_ALL = [
+    "ConfinementProfile",
     "LocalInvocation",
     "LocalProcessError",
     "ProcessCancelledError",
@@ -43,6 +46,7 @@ EXPECTED_ALL = [
     "ProcessResult",
     "ProcessSpawnError",
     "ProcessTimeoutError",
+    "confine_local",
     "run_local",
 ]
 
@@ -746,3 +750,180 @@ def test_docs_register_local_module_and_section():
     providers_doc = (root / "docs" / "providers.md").read_text(encoding="utf-8")
     assert "pyxsd.providers.local" in providers_doc
     assert "run_local" in providers_doc
+    assert "ConfinementProfile" in providers_doc
+    assert "confine_local" in providers_doc
+
+
+def _profile_kwargs(**overrides):
+    values = {
+        "kind": "sandbox-exec",
+        "argv_prefix": ("/usr/bin/sandbox-exec", "-p", "(version 1)", "--"),
+        "environment": {"PYXSD_PROFILE": "1"},
+        "read_roots": ("/",),
+        "write_roots": ("/tmp/workspace",),
+        "denied_roots": ("/tmp/denied",),
+        "network": False,
+    }
+    values.update(overrides)
+    return values
+
+
+def _profile(**overrides) -> ConfinementProfile:
+    return ConfinementProfile(**_profile_kwargs(**overrides))
+
+
+def test_confinement_profile_snapshots_environment(tmp_path):
+    environment = {"PYXSD_PROFILE": "first"}
+    profile = _profile(environment=environment)
+    environment["PYXSD_PROFILE"] = "changed"
+    environment["PYXSD_EXTRA"] = "late"
+    assert dict(profile.environment) == {"PYXSD_PROFILE": "first"}
+    with pytest.raises(TypeError):
+        profile.environment["NEW"] = "x"  # type: ignore[index]
+    assert profile.kind == "sandbox-exec"
+    assert profile.argv_prefix == ("/usr/bin/sandbox-exec", "-p", "(version 1)", "--")
+    assert profile.read_roots == ("/",)
+    assert profile.write_roots == ("/tmp/workspace",)
+    assert profile.denied_roots == ("/tmp/denied",)
+    assert profile.network is False
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error", "field"),
+    [
+        ({"kind": 123}, TypeError, "kind"),
+        ({"kind": ""}, ValueError, "kind"),
+        ({"kind": " \t"}, ValueError, "kind"),
+        ({"kind": "a\x00b"}, ValueError, "kind"),
+        ({"argv_prefix": ["/usr/bin/sandbox-exec"]}, TypeError, "argv_prefix"),
+        ({"argv_prefix": ()}, ValueError, "argv_prefix"),
+        ({"argv_prefix": (123,)}, TypeError, "argv_prefix"),
+        ({"argv_prefix": ("",)}, ValueError, "argv_prefix"),
+        ({"argv_prefix": ("a\x00b",)}, ValueError, "argv_prefix"),
+        ({"argv_prefix": ("relative/sandbox",)}, ValueError, "argv_prefix"),
+        ({"argv_prefix": ("/usr/bin/sandbox-exec", "")}, ValueError, "argv_prefix"),
+        ({"environment": [("A", "1")]}, TypeError, "environment"),
+        ({"environment": {1: "v"}}, TypeError, "environment"),
+        ({"environment": {"": "v"}}, ValueError, "environment"),
+        ({"environment": {"A=B": "v"}}, ValueError, "environment"),
+        ({"environment": {"A\x00": "v"}}, ValueError, "environment"),
+        ({"environment": {"A": 1}}, TypeError, "environment"),
+        ({"environment": {"A": "v\x00"}}, ValueError, "environment"),
+        ({"read_roots": "/tmp/root"}, TypeError, "read_roots"),
+        ({"read_roots": (123,)}, TypeError, "read_roots"),
+        ({"read_roots": ("",)}, ValueError, "read_roots"),
+        ({"read_roots": ("relative/root",)}, ValueError, "read_roots"),
+        ({"read_roots": ("/tmp/bad\x00root",)}, ValueError, "read_roots"),
+        ({"write_roots": "/tmp/root"}, TypeError, "write_roots"),
+        ({"write_roots": (123,)}, TypeError, "write_roots"),
+        ({"write_roots": (" ",)}, ValueError, "write_roots"),
+        ({"write_roots": ("relative/root",)}, ValueError, "write_roots"),
+        ({"denied_roots": "/tmp/root"}, TypeError, "denied_roots"),
+        ({"denied_roots": (123,)}, TypeError, "denied_roots"),
+        ({"denied_roots": ("",)}, ValueError, "denied_roots"),
+        ({"denied_roots": ("relative/root",)}, ValueError, "denied_roots"),
+        ({"denied_roots": ("/tmp/bad\x00root",)}, ValueError, "denied_roots"),
+        ({"network": 1}, TypeError, "network"),
+        ({"network": "no"}, TypeError, "network"),
+        ({"network": None}, TypeError, "network"),
+    ],
+)
+def test_invalid_confinement_profile_fields(overrides, error, field):
+    with pytest.raises(error, match=field):
+        ConfinementProfile(**_profile_kwargs(**overrides))
+
+
+def test_confine_local_wraps_invocation_and_merges_environment(tmp_path):
+    script = "pass\n"
+    spec = _spec(
+        tmp_path,
+        script,
+        argv=("-c", script, "{input}"),
+        input_mode="file",
+        input_name="document.xml",
+    )
+    profile = _profile(environment={"PYXSD_MARKER": "profile", "PYXSD_EXTRA": "x"})
+    confined = confine_local(spec, profile, workspace=tmp_path)
+    assert confined.executable == "/usr/bin/sandbox-exec"
+    assert confined.argv == (
+        "-p",
+        "(version 1)",
+        "--",
+        sys.executable,
+        "-c",
+        script,
+        "{input}",
+    )
+    assert dict(confined.environment) == {"PYXSD_MARKER": "profile", "PYXSD_EXTRA": "x"}
+    assert confined.enforcement == "sandbox-exec"
+    assert confined.workspace == tmp_path
+    assert confined.input_mode == "file"
+    assert confined.input_name == "document.xml"
+    # The original invocation is unchanged.
+    assert spec.executable == sys.executable
+    assert spec.enforcement == "test-profile"
+    assert dict(spec.environment) == {"PYXSD_MARKER": "curated"}
+
+
+def test_confine_local_with_bare_prefix(tmp_path):
+    spec = _spec(tmp_path, "pass\n")
+    profile = _profile(argv_prefix=("/usr/bin/sandbox-exec",))
+    confined = confine_local(spec, profile, workspace=tmp_path)
+    assert confined.executable == "/usr/bin/sandbox-exec"
+    assert confined.argv == (sys.executable, "-c", "pass\n")
+
+
+def test_confine_local_records_network_flag_without_rejecting(tmp_path):
+    # Core confinement only records the profile; rejecting a network-allowing
+    # profile for renderer CLI use is the catalog adapter's decision.
+    spec = _spec(tmp_path, "pass\n")
+    profile = _profile(kind="custom-profile", network=True)
+    confined = confine_local(spec, profile, workspace=tmp_path)
+    assert confined.enforcement == "custom-profile"
+    assert profile.network is True
+
+
+def test_confine_local_workspace_must_be_invocation_workspace(tmp_path):
+    spec = _spec(tmp_path, "pass\n")
+    with pytest.raises(ValueError, match="invocation workspace"):
+        confine_local(spec, _profile(), workspace=tmp_path / "elsewhere")
+
+
+def test_confine_local_argument_types(tmp_path):
+    spec = _spec(tmp_path, "pass\n")
+    profile = _profile()
+    with pytest.raises(TypeError, match="invocation"):
+        confine_local("not-a-spec", profile, workspace=tmp_path)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="profile"):
+        confine_local(spec, "not-a-profile", workspace=tmp_path)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="workspace"):
+        confine_local(spec, profile, workspace="relative")  # type: ignore[arg-type]
+
+
+def test_confine_local_writes_no_files(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    spec = _spec(workspace, "pass\n", workspace=workspace)
+    confine_local(spec, _profile(), workspace=workspace)
+    assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX shell wrapper")
+def test_confined_invocation_runs_through_wrapper(tmp_path):
+    wrapper = tmp_path / "wrapper"
+    wrapper.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o700)
+    script = "import os, sys\nsys.stdout.write(os.environ.get('PYXSD_MARKER', ''))\n"
+    spec = _spec(tmp_path, script)
+    profile = _profile(
+        kind="wrapper",
+        argv_prefix=(str(wrapper),),
+        environment={"PYXSD_MARKER": "confined"},
+        read_roots=(),
+        write_roots=(str(tmp_path),),
+        denied_roots=(),
+    )
+    confined = confine_local(spec, profile, workspace=tmp_path)
+    result = run_local(confined, input=b"", limits=ProcessLimits())
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"confined"

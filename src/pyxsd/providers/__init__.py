@@ -21,6 +21,7 @@ configuration token and invalidates only that provider's cached adapter and prob
 from typing import TYPE_CHECKING, Any
 
 __all__ = [
+    "ConfinementProfile",
     "ProviderAdapter",
     "ProviderContext",
     "ProviderEntry",
@@ -28,10 +29,12 @@ __all__ = [
     "ProviderProbeError",
     "ProviderRegistry",
     "ProviderRegistryError",
+    "confine_local",
 ]
 
 if TYPE_CHECKING:
     from pyxsd.catalog.errors import ProviderProbeError, ProviderRegistryError
+    from pyxsd.providers._process import ConfinementProfile, confine_local
     from pyxsd.providers.base import ProviderAdapter, ProviderContext, ProviderProbe
     from pyxsd.providers.registry import ProviderEntry, ProviderRegistry
 
@@ -49,4 +52,8 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import errors
 
         return getattr(errors, name)
+    if name in {"ConfinementProfile", "confine_local"}:
+        from pyxsd.providers import local
+
+        return getattr(local, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

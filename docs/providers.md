@@ -111,6 +111,17 @@ sandboxing the child.
 Input reaches the child on stdin by default. In file mode the input is
 staged as `<workspace>/<input_name>` with mode `0o644`, and the exact argv
 token `"{input}"` is replaced with that absolute path.
+
+A trusted adapter that holds a confinement profile for its host wraps its
+invocation with {py:func}`~pyxsd.providers.local.confine_local` and a
+{py:class}`~pyxsd.providers.local.ConfinementProfile` instead of launching
+the tool directly. The profile carries the complete confinement argv
+prefix (for example a `sandbox-exec` profile or a `bwrap` invocation), an
+environment merged over the invocation's curated environment, the
+display-only read, write, and denied roots, and whether the profile
+permits network access. `confine_local` only constructs the wrapped
+invocation; adapters supply the host-specific profile text themselves, and
+`run_local` still never merges the parent environment or uses a shell.
 {py:class}`~pyxsd.providers.local.ProcessLimits` bounds the elapsed time and
 each output stream independently. A nonzero exit is returned as a
 {py:class}`~pyxsd.providers.local.ProcessResult` with the captured streams;

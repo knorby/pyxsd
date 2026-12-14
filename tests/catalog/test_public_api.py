@@ -144,6 +144,7 @@ PUBLIC_EXPORTS = frozenset(
 
 PROVIDER_EXPORTS = frozenset(
     {
+        "ConfinementProfile",
         "ProviderAdapter",
         "ProviderContext",
         "ProviderEntry",
@@ -151,6 +152,7 @@ PROVIDER_EXPORTS = frozenset(
         "ProviderProbeError",
         "ProviderRegistry",
         "ProviderRegistryError",
+        "confine_local",
     }
 )
 
