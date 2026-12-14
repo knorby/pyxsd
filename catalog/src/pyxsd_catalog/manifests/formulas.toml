@@ -37,6 +37,27 @@ kind = "extra"
 requires = { distribution = "pyxsd-catalog", extra = "weasyprint" }
 setup = { summary = "Add the WeasyPrint extra to the environment that runs pyxsd.", extra = "weasyprint", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[weasyprint]' pyxsd-mcp" }
 
+[requirements.reportlab-runner]
+revision = "1"
+layer = "python"
+kind = "runner"
+requires = { distribution = "pyxsd-catalog", extra = "reportlab", module = "pyxsd_catalog.runners.reportlab", protocol = "1" }
+setup = { summary = "Prepare a Python environment with the ReportLab extra for the isolated runner.", extra = "reportlab", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[reportlab]' pyxsd-mcp" }
+
+[requirements.weasyprint-runner]
+revision = "1"
+layer = "python"
+kind = "runner"
+requires = { distribution = "pyxsd-catalog", extra = "weasyprint", module = "pyxsd_catalog.runners.weasyprint", protocol = "1" }
+setup = { summary = "Prepare a Python environment with the WeasyPrint extra for the isolated runner.", extra = "weasyprint", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[weasyprint]' pyxsd-mcp" }
+
+[requirements.weasyprint-cli]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "weasyprint", version = ">=62" }
+setup = { summary = "Install the WeasyPrint CLI where the executor can find it; a confinement profile is required before it can be used.", package = "weasyprint", channels = { homebrew = "brew install weasyprint", apt = "apt-get install weasyprint", manual = "https://doc.courtbouillon.org/weasyprint/stable/first_steps.html" } }
+
 [formulas.xhtml-pdf]
 revision = "1"
 description = "Render a self-contained XHTML resource package to PDF."
@@ -53,6 +74,8 @@ steps = ["transform/xhtml-pdf@1"]
 guarantees = ["preserves-resources"]
 modes = [
   { transport = "in-process", requirements = ["requirement/weasyprint-python@1"] },
+  { transport = "cli", requirements = ["requirement/weasyprint-cli@1"] },
+  { transport = "runner", requirements = ["requirement/weasyprint-runner@1"] },
 ]
 
 [formulas.xrechnung-invoice-pdf]
@@ -82,6 +105,7 @@ steps = ["transform/xrechnung-reportlab-pdf@1"]
 guarantees = ["valid-invoice", "preserves-lexical-values"]
 modes = [
   { transport = "in-process", requirements = ["requirement/reportlab-python@1"] },
+  { transport = "runner", requirements = ["requirement/reportlab-runner@1"] },
 ]
 
 [implementations.xrechnung-xhtml-weasyprint]

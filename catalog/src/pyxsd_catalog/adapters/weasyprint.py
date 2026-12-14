@@ -13,10 +13,19 @@ denied rather than fetched, and there is no default renderer fetcher.
 
 from __future__ import annotations
 
+import os
+import sys
+from base64 import b64decode, b64encode
+from binascii import Error as BinasciiError
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
+from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 from urllib.request import url2pathname
@@ -32,11 +41,25 @@ from pyxsd.pipeline.errors import (
 )
 from pyxsd.pipeline.values import FormatRef
 from pyxsd.providers.base import ProviderProbe
+from pyxsd.providers.local import (
+    LocalInvocation,
+    LocalProcessError,
+    ProcessLimits,
+    ProcessSpawnError,
+    run_local,
+)
 from pyxsd.resource_policy import ResourcePolicyError, policy_compilation
 from pyxsd.resource_refs import MEMORY_SOURCE, classify_resource
+from pyxsd.xslt.serialization.serializer import Serializer
+from pyxsd_catalog.runners._protocol import (
+    MAX_REPLY_BYTES,
+    ProtocolError,
+    _parse_json_object,
+    write_reply,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     from pyxsd.catalog.records import CatalogRecord, TransformRecord
     from pyxsd.catalog.resources import ResolvedResource
@@ -47,7 +70,13 @@ if TYPE_CHECKING:
     from pyxsd.providers.base import ProviderContext
     from pyxsd.resource_policy import ResourcePolicy
 
-__all__ = ["PolicyUrlFetcher", "WeasyPrintProvider", "WeasyPrintTransform", "provider"]
+__all__ = [
+    "PolicyUrlFetcher",
+    "WeasyPrintProvider",
+    "WeasyPrintRunnerTransform",
+    "WeasyPrintTransform",
+    "provider",
+]
 
 _CAPABILITY = "render.xhtml.pdf"
 _ADAPTER_ID = "pyxsd-catalog-weasyprint"
@@ -57,6 +86,10 @@ _PDF_FORMAT = FormatRef("application/pdf", representation="binary")
 # Misses at this reserved origin are never passed to the underlying policy.
 _MEMORY_BASE = "https://pyxsd.invalid/"
 _RESOURCE_TYPES = {".css": "text/css", ".svg": "image/svg+xml"}
+_RUNNER_MODULE = "pyxsd_catalog.runners.weasyprint"
+_PROBE_TIMEOUT_SECONDS = 5.0
+_MAX_RUNNER_STDOUT_BYTES = MAX_REPLY_BYTES
+_MAX_RUNNER_STDERR_BYTES = 1024 * 1024
 
 
 def _check_budget(budgets: Mapping[str, int], name: str, value: int) -> None:
@@ -245,6 +278,232 @@ def _remediation() -> Remediation:
     )
 
 
+def _runner_remediation() -> Remediation:
+    return Remediation(
+        "Configure a prepared Python interpreter with the WeasyPrint extra "
+        "(paths['runner-python'] or environment['PYXSD_RUNNER_PYTHON']).",
+        adapter_id=_ADAPTER_ID,
+        capabilities=(_CAPABILITY,),
+        configuration_keys=("provider_paths", "environment"),
+        documentation_links=(_DOCS,),
+    )
+
+
+def _runner_package_root() -> Path:
+    """Return the directory holding the ``pyxsd_catalog`` package."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _context_tables(context: object) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    """Return the ``paths`` and ``environment`` tables a context carries."""
+    if context is None:
+        return {}, {}
+    if isinstance(context, Mapping):
+        paths, environment = context.get("paths"), context.get("environment")
+    else:
+        paths = getattr(context, "paths", None)
+        environment = getattr(context, "environment", None)
+    return (
+        paths if isinstance(paths, Mapping) else {},
+        environment if isinstance(environment, Mapping) else {},
+    )
+
+
+def _runner_python(context: object) -> str | None:
+    """Resolve the prepared interpreter configured on *context*, if any."""
+    paths, environment = _context_tables(context)
+    candidate = paths.get("runner-python") or environment.get("PYXSD_RUNNER_PYTHON")
+    if not isinstance(candidate, str) or not Path(candidate).is_absolute():
+        return None
+    return candidate
+
+
+def _runner_environment() -> dict[str, str]:
+    environment = {
+        "PYTHONPATH": str(_runner_package_root()),
+        "PYTHONUTF8": "1",
+        "PATH": os.defpath,
+    }
+    if sys.platform == "darwin":
+        # WeasyPrint's native libraries are typically found through the
+        # dyld fallback path on macOS; the parent environment (which may
+        # carry it) is deliberately not inherited, so name the standard
+        # prefixes directly. Nonexistent entries are harmless to dyld.
+        environment["DYLD_FALLBACK_LIBRARY_PATH"] = os.pathsep.join(
+            ("/opt/homebrew/lib", "/usr/local/lib")
+        )
+    return environment
+
+
+def _invoke_runner(python: str, argv: tuple[str, ...], payload: bytes, timeout: float):
+    """Run one prepared-runner invocation under bounded local-process limits."""
+    with TemporaryDirectory() as workspace:
+        spec = LocalInvocation(
+            executable=python,
+            argv=argv,
+            workspace=Path(workspace),
+            environment=_runner_environment(),
+            enforcement="prepared-python",
+            input_mode="stdin",
+        )
+        return run_local(
+            spec,
+            input=payload,
+            limits=ProcessLimits(
+                timeout_seconds=timeout,
+                max_stdout_bytes=_MAX_RUNNER_STDOUT_BYTES,
+                max_stderr_bytes=_MAX_RUNNER_STDERR_BYTES,
+            ),
+        )
+
+
+def _probe_runner(python: str) -> bool:
+    """Report whether *python*'s runner answers the protocol-v1 probe."""
+    try:
+        result = _invoke_runner(
+            python, ("-m", _RUNNER_MODULE, "--probe"), b"", _PROBE_TIMEOUT_SECONDS
+        )
+    except Exception:
+        return False
+    if result.returncode != 0:
+        return False
+    try:
+        payload = _parse_json_object(result.stdout)
+    except ProtocolError:
+        return False
+    protocol = payload.get("protocol")
+    return (
+        type(protocol) is int
+        and protocol == 1
+        and payload.get("capability") == _CAPABILITY
+        and payload.get("ready") is True
+    )
+
+
+def _parse_runner_reply(stdout: bytes) -> bytes:
+    """Return the PDF bytes of one successful runner reply."""
+    try:
+        payload = _parse_json_object(stdout)
+    except ProtocolError as exc:
+        raise AdapterExecutionError(
+            "prepared runner returned a malformed reply",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        ) from exc
+    protocol = payload.get("protocol")
+    if type(protocol) is not int or protocol != 1:
+        raise AdapterExecutionError(
+            "prepared runner reply protocol mismatch",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    if payload.get("ok") is not True:
+        error = payload.get("error")
+        code = error.get("code") if isinstance(error, Mapping) else None
+        message = error.get("message") if isinstance(error, Mapping) else None
+        code_text = code if isinstance(code, str) and code else "conversion-failed"
+        message_text = message if isinstance(message, str) and message else code_text
+        if code_text == "renderer-unavailable":
+            raise CapabilityUnavailable(
+                code_text,
+                f"prepared runner unavailable: {message_text}",
+                adapter_id=_ADAPTER_ID,
+                capabilities=(_CAPABILITY,),
+                remediation=_runner_remediation(),
+            )
+        raise AdapterExecutionError(
+            f"prepared runner failed ({code_text}): {message_text}",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    output = payload.get("output")
+    encoded = output.get("pdf") if isinstance(output, Mapping) else None
+    if not isinstance(encoded, str) or not encoded:
+        raise AdapterExecutionError(
+            "prepared runner reply carries no pdf output",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    try:
+        return b64decode(encoded, validate=True)
+    except (BinasciiError, ValueError) as exc:
+        raise AdapterExecutionError(
+            "prepared runner reply pdf is not valid base64",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        ) from exc
+
+
+def _convert_with_runner(
+    python: str, request: Mapping[str, object], budgets: Mapping[str, object]
+) -> bytes:
+    """Encode *request*, run the prepared runner once, and return its PDF."""
+    buffer = BytesIO()
+    try:
+        write_reply(buffer, request)
+    except (ProtocolError, TypeError, ValueError) as exc:
+        raise AdapterExecutionError(
+            f"prepared runner request could not be encoded: {exc}",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        ) from exc
+    try:
+        result = _invoke_runner(
+            python,
+            ("-m", _RUNNER_MODULE),
+            buffer.getvalue(),
+            budgets.get("runner_timeout_seconds", 60.0),  # type: ignore[arg-type]
+        )
+    except ProcessSpawnError as exc:
+        remediation = _runner_remediation()
+        raise CapabilityUnavailable(
+            "capability-unavailable",
+            f"prepared runner could not be started: {exc}",
+            adapter_id=_ADAPTER_ID,
+            capabilities=(_CAPABILITY,),
+            remediation=remediation,
+        ) from exc
+    except LocalProcessError as exc:
+        raise AdapterExecutionError(
+            f"prepared runner did not complete: {exc}",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        ) from exc
+    except (TypeError, ValueError) as exc:
+        raise AdapterExecutionError(
+            f"invalid prepared runner timeout budget: {exc}",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        ) from exc
+    if result.returncode != 0:
+        diagnostic = result.stderr.decode("utf-8", "replace").strip()[-2000:]
+        raise AdapterExecutionError(
+            f"prepared runner exited with status {result.returncode}: {diagnostic}",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    return _parse_runner_reply(result.stdout)
+
+
+def _xhtml_root(document: object, adapter_id: str) -> None:
+    """Require *document* to carry an XHTML ``html`` root element."""
+    from pyxsd.xdm.nodes import XdmDocument
+
+    try:
+        tree = document.tree  # type: ignore[attr-defined]
+    except TypeError as exc:
+        raise AdapterExecutionError(
+            "WeasyPrint requires an XHTML document", adapter_id=adapter_id, reason="shape"
+        ) from exc
+    root = tree.root_element if isinstance(tree, XdmDocument) else tree
+    if getattr(root, "name", None) != "{http://www.w3.org/1999/xhtml}html":
+        raise AdapterExecutionError(
+            "WeasyPrint requires an XHTML html element",
+            adapter_id=adapter_id,
+            reason="shape",
+        )
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class WeasyPrintTransform:
     """Serialize the input XHTML package and derive a binary PDF in memory.
@@ -266,24 +525,11 @@ class WeasyPrintTransform:
     def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
         """Return a fresh PDF document or raise an operational adapter error."""
         from pyxsd.xdm import as_xdm
-        from pyxsd.xdm.nodes import XdmDocument
         from pyxsd.xslt.serialization.parameters import SerializationParameters
         from pyxsd.xslt.serialization.serializer import Serializer
 
         document = input.document
-        try:
-            tree = document.tree
-        except TypeError as exc:
-            raise AdapterExecutionError(
-                "WeasyPrint requires an XHTML document", adapter_id=self.adapter_id, reason="shape"
-            ) from exc
-        root = tree.root_element if isinstance(tree, XdmDocument) else tree
-        if getattr(root, "name", None) != "{http://www.w3.org/1999/xhtml}html":
-            raise AdapterExecutionError(
-                "WeasyPrint requires an XHTML html element",
-                adapter_id=self.adapter_id,
-                reason="shape",
-            )
+        _xhtml_root(document, self.adapter_id)
         budgets = {**self.fetcher.budgets, **context.budgets}
         fetcher = replace(self.fetcher, budgets=budgets)
         fetch_failure: tuple[str, Exception] | None = None
@@ -337,6 +583,69 @@ class WeasyPrintTransform:
         )
 
 
+def _runner_request(document, budgets: Mapping[str, object], adapter_id: str) -> dict:
+    """Build the runner request for one XHTML package document."""
+    from pyxsd.xslt.serialization.parameters import SerializationParameters
+
+    _xhtml_root(document, adapter_id)
+    parameters = SerializationParameters(
+        method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
+    )
+    try:
+        xhtml = Serializer.encode(Serializer.serialize(document.xdm, parameters), parameters)
+    except Exception as exc:
+        raise AdapterExecutionError(
+            f"WeasyPrint runner could not serialize the XHTML document: {exc}",
+            adapter_id=adapter_id,
+            reason="conversion",
+        ) from exc
+    _check_budget(budgets, "max_input_bytes", len(xhtml))  # type: ignore[arg-type]
+    resources = []
+    if document.resources is not None:
+        for member in document.resources.resources:
+            resources.append(
+                {
+                    "uri": member.uri,
+                    "media_type": member.media_type,
+                    "data": b64encode(member.read_bytes()).decode("ascii"),
+                }
+            )
+    return {
+        "protocol": 1,
+        "capability": _CAPABILITY,
+        "input": {
+            "xhtml": b64encode(xhtml).decode("ascii"),
+            "resources": resources,
+        },
+    }
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class WeasyPrintRunnerTransform:
+    """Derive a binary PDF by delegating a package to a prepared runner."""
+
+    python: str
+    budgets: Mapping[str, object] = field(default_factory=dict)
+    output_format: FormatRef = _PDF_FORMAT
+    adapter_id: ClassVar[str] = _ADAPTER_ID
+    config_digest: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
+
+    def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
+        """Send the serialized package to the runner once; no fallback occurs."""
+        from pyxsd.xdm import as_xdm
+
+        budgets: dict[str, object] = {**self.budgets, **context.budgets}
+        request = _runner_request(input.document, budgets, self.adapter_id)
+        pdf = _convert_with_runner(self.python, request, budgets)
+        _check_budget(budgets, "max_output_bytes", len(pdf))  # type: ignore[arg-type]
+        return input.document.replace_xdm(
+            as_xdm(pdf), action_id=context.action_id, format=self.output_format
+        )
+
+
 class WeasyPrintProvider:
     """Probe an installed WeasyPrint and prepare a policy-mediated PDF transform.
 
@@ -375,9 +684,26 @@ class WeasyPrintProvider:
             None,
         )
 
-    def supports_transport(self, transport: str, policy: ResourcePolicy | None = None) -> bool:
-        """WeasyPrint runs in-process in this slice; probing starts no conversion."""
-        return transport == "in-process"
+    def supports_transport(
+        self, transport: str, policy: ResourcePolicy | None = None, context: object = None
+    ) -> bool:
+        """Report in-process and prepared-runner availability without converting.
+
+        ``context`` (a provider or execution context, when supplied)
+        carries the configured prepared interpreter; without one the
+        runner transport is unavailable rather than guessing the parent
+        interpreter. The CLI transport has no confinement profile in
+        this slice and is unavailable.
+        """
+        if transport == "in-process":
+            try:
+                return find_spec("weasyprint") is not None
+            except (ImportError, AttributeError, ValueError):
+                return False
+        if transport == "runner":
+            python = _runner_python(context)
+            return python is not None and _probe_runner(python)
+        return False
 
     def transform(
         self,
@@ -386,14 +712,46 @@ class WeasyPrintProvider:
         resources: Mapping[str, ResolvedResource],
         context: ProviderExecutionContext,
     ) -> TransformAdapter:
-        """Prepare in-memory rendering with the caller's policy and budgets.
+        """Prepare in-memory or prepared-runner rendering with caller budgets.
 
         Renderer resource URLs are resolved against the package's resource
         bag and policy rather than interpreted as named transform resources.
 
-        :raises CapabilityUnavailable: The renderer cannot be imported.
+        :raises CapabilityUnavailable: The renderer cannot be imported, the
+            selected transport is unsupported, or no prepared interpreter
+            is configured for the runner transport.
         :raises AdapterExecutionError: The target is not a binary PDF.
         """
+        if context.transport == "runner":
+            target = context.output_format or _PDF_FORMAT
+            if target.media_type != "application/pdf" or target.representation != "binary":
+                raise AdapterExecutionError(
+                    "WeasyPrint requires a binary PDF output format",
+                    adapter_id=_ADAPTER_ID,
+                    reason="shape",
+                )
+            python = _runner_python(context)
+            if python is None:
+                remediation = _runner_remediation()
+                raise CapabilityUnavailable(
+                    "capability-unavailable",
+                    remediation.summary,
+                    adapter_id=str(record.provider),
+                    capabilities=(_CAPABILITY,),
+                    remediation=remediation,
+                )
+            return WeasyPrintRunnerTransform(
+                python=python, budgets=context.budgets, output_format=target
+            )
+        if context.transport is not None and context.transport != "in-process":
+            remediation = _remediation()
+            raise CapabilityUnavailable(
+                "capability-unavailable",
+                f"transport {context.transport!r} is unavailable for WeasyPrint",
+                adapter_id=str(record.provider),
+                capabilities=(_CAPABILITY,),
+                remediation=remediation,
+            )
         try:
             html, response = _load_renderer()
         except (ImportError, OSError) as exc:

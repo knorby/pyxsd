@@ -186,6 +186,9 @@ EXPECTED_RECORDS = {
     cid("requirement", "xrechnung-validation"),
     cid("requirement", "reportlab-python"),
     cid("requirement", "weasyprint-python"),
+    cid("requirement", "reportlab-runner"),
+    cid("requirement", "weasyprint-runner"),
+    cid("requirement", "weasyprint-cli"),
     cid("formula", "xhtml-pdf"),
     cid("formula", "xrechnung-invoice-pdf"),
     cid("implementation", "xhtml-pdf-weasyprint", "adapter-1"),
@@ -434,6 +437,31 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             "extra",
             {"distribution": "pyxsd-catalog", "extra": "weasyprint"},
         ),
+        "reportlab-runner": (
+            "python",
+            "runner",
+            {
+                "distribution": "pyxsd-catalog",
+                "extra": "reportlab",
+                "module": "pyxsd_catalog.runners.reportlab",
+                "protocol": "1",
+            },
+        ),
+        "weasyprint-runner": (
+            "python",
+            "runner",
+            {
+                "distribution": "pyxsd-catalog",
+                "extra": "weasyprint",
+                "module": "pyxsd_catalog.runners.weasyprint",
+                "protocol": "1",
+            },
+        ),
+        "weasyprint-cli": (
+            "non-python",
+            "executable",
+            {"executable": "weasyprint", "version": ">=62"},
+        ),
     }
     for name, (layer, kind, requires) in requirements.items():
         requirement = get(catalog, cid("requirement", name))
@@ -474,6 +502,7 @@ def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(of
     assert list(resolved.requirements) == [
         cid("requirement", "en16931-validation"),
         cid("requirement", "reportlab-python"),
+        cid("requirement", "reportlab-runner"),
         cid("requirement", "ubl-invoice-xsd"),
         cid("requirement", "xrechnung-validation"),
     ]
@@ -484,7 +513,10 @@ def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(of
     assert direct.guarantees == ("valid-invoice", "preserves-lexical-values")
     assert [
         (mode.transport, [ref_id(item) for item in mode.requirements]) for mode in direct.modes
-    ] == [("in-process", [cid("requirement", "reportlab-python")])]
+    ] == [
+        ("in-process", [cid("requirement", "reportlab-python")]),
+        ("runner", [cid("requirement", "reportlab-runner")]),
+    ]
     assert [ref_id(step) for step in chained.steps] == [
         cid("transform", "ubl-invoice-xhtml"),
         cid("transform", "xhtml-resources"),
@@ -501,12 +533,20 @@ def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(of
     assert nested.guarantees == ("preserves-resources",)
     assert [
         (mode.transport, [ref_id(item) for item in mode.requirements]) for mode in nested.modes
-    ] == [("in-process", [cid("requirement", "weasyprint-python")])]
+    ] == [
+        ("in-process", [cid("requirement", "weasyprint-python")]),
+        ("cli", [cid("requirement", "weasyprint-cli")]),
+        ("runner", [cid("requirement", "weasyprint-runner")]),
+    ]
 
     renderer = resolve_formula(catalog, XHTML_PDF_FORMULA)
     assert renderer.profile is None
     assert dict(renderer.resources) == {}
-    assert list(renderer.requirements) == [cid("requirement", "weasyprint-python")]
+    assert list(renderer.requirements) == [
+        cid("requirement", "weasyprint-cli"),
+        cid("requirement", "weasyprint-python"),
+        cid("requirement", "weasyprint-runner"),
+    ]
     assert [str(item.id) for item in renderer.implementations] == [NESTED_IMPLEMENTATION]
     assert renderer.formula.guarantees == ("preserves-resources",)
     assert ref_id(renderer.formula.input) == cid("format", "xhtml-package")

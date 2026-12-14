@@ -1,0 +1,1702 @@
+"""Prepared Python runner transports for the XRechnung catalog adapters.
+
+Covers the versioned stdin/stdout runner protocol, both runner modules
+(WeasyPrint and ReportLab) with fake renderers, adapter ``supports_transport``
+selection, ``run_local`` integration against fake runner modules, error
+mapping with no transport fallback, and a real prepared-runner proof that
+renders the pinned XRechnung sample through ``sys.executable``.
+
+The real-runner tests never skip: when the catalog extras are missing from
+the test environment they fail with setup guidance.
+"""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
+
+import pytest
+import pyxsd_catalog.adapters.weasyprint as weasy_adapter
+import pyxsd_catalog.adapters.xrechnung_reportlab as reportlab_adapter
+
+from conftest import (
+    CHAINED_IMPLEMENTATION,
+    DIRECT_IMPLEMENTATION,
+    FORMULA,
+    NS,
+    PDF_FORMAT,
+    UBL_FORMAT,
+    invoice_document,
+    make_pipeline,
+    pdf_bytes,
+    pdf_text,
+)
+from pyxsd.catalog.ids import CatalogId
+from pyxsd.document import Document
+from pyxsd.pipeline import (
+    AdapterContext,
+    BindingView,
+    CapabilityUnavailable,
+    DocumentProvenance,
+    FormatRef,
+    PipelineDocument,
+    PipelineResource,
+    ResourceBag,
+    SourceRef,
+    TransformInput,
+    Validity,
+)
+from pyxsd.pipeline.providers import ProviderExecutionContext, _supports_transport
+from pyxsd.providers.base import ProviderContext
+from pyxsd.validation import ValidationReport as DocumentReport
+from pyxsd.xdm.nodes import XdmDocument
+
+WEASY_CAPABILITY = "render.xhtml.pdf"
+REPORTLAB_CAPABILITY = "render.xrechnung.pdf"
+WEASY_PROVIDER_ID = f"{NS}/provider/weasyprint@adapter-1"
+REPORTLAB_PROVIDER_ID = f"{NS}/provider/xrechnung-reportlab@adapter-1"
+XHTML_BYTES = (
+    b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+    b'<link rel="stylesheet" type="text/css" href="styles/invoice.css"/></head>'
+    b"<body><p>Invoice INV-42</p></body></html>"
+)
+CSS_BYTES = b"body { color: #1f4e79; }"
+PACKAGE_BASE_URI = "https://pyxsd.invalid/invoice.xhtml"
+PDF_FORMAT_REF = FormatRef("application/pdf", representation="binary")
+CBC = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
+CAC = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+
+FAKE_RUNNER = """
+import base64, json, os, sys, time
+MODE = __MODE__
+CAPABILITY = __CAPABILITY__
+RECORD = __RECORD__
+def emit(obj):
+    sys.stdout.write(json.dumps(obj))
+    sys.stdout.write("\\n")
+if "--probe" in sys.argv:
+    if MODE == "probe-sleep":
+        time.sleep(10)
+    elif MODE == "probe-wrong-protocol":
+        emit({"protocol": 2, "capability": CAPABILITY, "ready": True})
+    elif MODE == "probe-wrong-capability":
+        emit({"protocol": 1, "capability": "render.other.pdf", "ready": True})
+    elif MODE == "probe-not-ready":
+        emit({"protocol": 1, "capability": CAPABILITY, "ready": False})
+    elif MODE == "probe-garbage":
+        sys.stdout.write("garbage")
+    elif MODE == "probe-nonzero":
+        sys.stderr.write("probe boom")
+        raise SystemExit(3)
+    else:
+        emit({"protocol": 1, "capability": CAPABILITY, "ready": True, "version": "0-fake"})
+else:
+    data = sys.stdin.buffer.read()
+    if MODE == "sleep":
+        time.sleep(10)
+    elif MODE == "flood":
+        sys.stdout.buffer.write(b"x" * 8192)
+        sys.stdout.buffer.flush()
+    elif MODE == "nonzero":
+        sys.stderr.write("runner boom\\n")
+        raise SystemExit(3)
+    elif MODE == "garbage":
+        sys.stdout.write("not json\\n")
+    elif MODE == "wrong-protocol":
+        emit({"protocol": 2, "ok": True, "output": {"pdf": "JVBERi0="}})
+    elif MODE == "error-conversion":
+        emit({"protocol": 1, "ok": False, "error": {"code": "conversion-failed", "message": "fake conversion failed"}})
+    elif MODE == "error-renderer":
+        emit({"protocol": 1, "ok": False, "error": {"code": "renderer-unavailable", "message": "fake renderer missing"}})
+    elif MODE == "bad-pdf":
+        emit({"protocol": 1, "ok": True, "output": {"pdf": "!!!not-base64!!!"}})
+    elif MODE == "missing-pdf":
+        emit({"protocol": 1, "ok": True, "output": {}})
+    elif MODE == "empty-pdf":
+        emit({"protocol": 1, "ok": True, "output": {"pdf": ""}})
+    else:
+        request = json.loads(data.decode("utf-8"))
+        with open(RECORD, "w", encoding="utf-8") as stream:
+            json.dump({"argv": sys.argv, "environment": dict(os.environ), "request": request}, stream)
+        emit({"protocol": 1, "ok": True, "output": {"pdf": base64.b64encode(b"%PDF-1.7 fake runner").decode("ascii")}})
+"""
+
+
+def write_fake_runner_root(tmp_path: Path, *, mode: str = "ok"):
+    """Write a fake ``pyxsd_catalog.runners`` package recording its request."""
+    root = tmp_path / "fake-src"
+    package = root / "pyxsd_catalog" / "runners"
+    package.mkdir(parents=True, exist_ok=True)
+    (root / "pyxsd_catalog" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    record = tmp_path / "recorded.json"
+    for name, capability in (
+        ("weasyprint", WEASY_CAPABILITY),
+        ("reportlab", REPORTLAB_CAPABILITY),
+    ):
+        text = (
+            FAKE_RUNNER.replace("__MODE__", repr(mode))
+            .replace("__CAPABILITY__", repr(capability))
+            .replace("__RECORD__", repr(str(record)))
+        )
+        (package / f"{name}.py").write_text(text, encoding="utf-8")
+    # Same-size rewrites within one wall-clock second would reuse stale
+    # timestamp-validated bytecode; drop caches from earlier invocations.
+    for cache in root.rglob("__pycache__"):
+        shutil.rmtree(cache, ignore_errors=True)
+    return root, record
+
+
+def package_document(*, bag_uri="styles/invoice.css"):
+    """An XHTML package document carrying XHTML and CSS bag members."""
+    source = SourceRef("invoice", PACKAGE_BASE_URI)
+    bag = ResourceBag(
+        (
+            PipelineResource.from_bytes(
+                "invoice.xhtml", XHTML_BYTES, media_type="application/xhtml+xml", origin=source
+            ),
+            PipelineResource.from_bytes(bag_uri, CSS_BYTES, media_type="text/css", origin=source),
+        )
+    )
+    return PipelineDocument(
+        (XdmDocument.parse(XHTML_BYTES),),
+        FormatRef(
+            "application/vnd.pyxsd.xhtml-package",
+            catalog_id=f"{NS}/format/xhtml-package@1",
+            representation="resource-package",
+        ),
+        provenance=DocumentProvenance(source),
+        resources=bag,
+    )
+
+
+def bound_invoice_document(root: dict) -> Document:
+    document = Document(None, None, None, DocumentReport())
+    document.to_dict = lambda typed=False, _root=root: _root  # type: ignore[method-assign]
+    return document
+
+
+def invoice_root() -> dict:
+    return {
+        f"{{{CBC}}}ID": "INV-42",
+        f"{{{CAC}}}LegalMonetaryTotal": {
+            f"{{{CBC}}}PayableAmount": "336.9",
+        },
+    }
+
+
+def ubl_binding(document: Document) -> BindingView:
+    return BindingView(name="ubl", value=document, validity=Validity.VALID, source_action="ubl-xsd")
+
+
+def ubl_pipeline_document() -> PipelineDocument:
+    return PipelineDocument(
+        (XdmDocument.parse(b"<Invoice/>"),),
+        FormatRef("application/xml", representation="xdm-document"),
+        provenance=DocumentProvenance(SourceRef("ubl-invoice")),
+    )
+
+
+def provider_stub(provider_id: str):
+    return SimpleNamespace(provider=CatalogId.parse(provider_id))
+
+
+def runner_context(**overrides):
+    values = {"transport": "runner", "paths": {"runner-python": sys.executable}}
+    values.update(overrides)
+    return ProviderExecutionContext(**values)
+
+
+def run_adapter_transform(transform, document, bindings=None, action_id="runner-action"):
+    return transform.transform(
+        TransformInput(document, bindings or {}, {}), AdapterContext(action_id)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Runner protocol v1
+# ---------------------------------------------------------------------------
+
+
+def _protocol():
+    from pyxsd_catalog.runners import _protocol as protocol
+
+    return protocol
+
+
+def _request_bytes(**overrides) -> bytes:
+    request = {"protocol": 1, "capability": WEASY_CAPABILITY, "input": {"xhtml": "eA=="}}
+    request.update(overrides)
+    return json.dumps(request).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        (b"", "invalid-request"),
+        (b"not json", "invalid-request"),
+        (b'{"protocol": 1, "protocol": 1, "capability": "x", "input": {}}', "invalid-request"),
+        (b'{"protocol": 1, "capability": "x", "input": {"a": 1, "a": 2}}', "invalid-request"),
+        (b"[1, 2]", "invalid-request"),
+        (b'"text"', "invalid-request"),
+        (b"42", "invalid-request"),
+        (b"null", "invalid-request"),
+        (b'{"protocol": 1, "capability": "x"}', "invalid-request"),
+        (b'{"protocol": 1, "input": {}}', "invalid-request"),
+        (b'{"capability": "x", "input": {}}', "invalid-request"),
+        (b'{"protocol": 1, "capability": "x", "input": {}, "extra": 1}', "invalid-request"),
+        (b'{"protocol": 2, "capability": "x", "input": {}}', "protocol-mismatch"),
+        (b'{"protocol": "1", "capability": "x", "input": {}}', "protocol-mismatch"),
+        (b'{"protocol": true, "capability": "x", "input": {}}', "protocol-mismatch"),
+        (b'{"protocol": 1.0, "capability": "x", "input": {}}', "protocol-mismatch"),
+        (b'{"protocol": 1, "capability": "", "input": {}}', "invalid-request"),
+        (b'{"protocol": 1, "capability": "  ", "input": {}}', "invalid-request"),
+        (b'{"protocol": 1, "capability": 7, "input": {}}', "invalid-request"),
+        (b'{"protocol": 1, "capability": "x", "input": []}', "invalid-request"),
+        (b'{"protocol": 1, "capability": "x", "input": null}', "invalid-request"),
+        (b'{"protocol": 1, "capability": "x", "input": {}} trailing', "invalid-request"),
+        (b"\xff\xfe{}", "invalid-request"),
+    ],
+)
+def test_read_request_rejects_malformed(raw, code):
+    protocol = _protocol()
+    with pytest.raises(protocol.ProtocolError) as caught:
+        protocol.read_request(io.BytesIO(raw))
+    assert str(caught.value) == code
+    assert isinstance(caught.value, ValueError)
+
+
+def test_read_request_accepts_valid_and_trailing_whitespace():
+    protocol = _protocol()
+    request = protocol.read_request(io.BytesIO(_request_bytes() + b" \n\t"))
+    assert request == {"protocol": 1, "capability": WEASY_CAPABILITY, "input": {"xhtml": "eA=="}}
+    assert protocol.PROTOCOL == 1
+    assert protocol.MAX_REQUEST_BYTES == 64 * 1024 * 1024
+    assert protocol.MAX_REPLY_BYTES == 64 * 1024 * 1024
+
+
+class _DripStream:
+    """A stream whose reads return at most three bytes at a time."""
+
+    def __init__(self, data: bytes):
+        self._data = data
+        self._position = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._data[self._position : self._position + 3]
+        self._position += len(chunk)
+        return chunk
+
+
+def test_read_request_handles_short_reads():
+    protocol = _protocol()
+    request = protocol.read_request(_DripStream(_request_bytes()))
+    assert request["capability"] == WEASY_CAPABILITY
+
+
+def test_read_request_rejects_oversized_input():
+    protocol = _protocol()
+    oversized = b"x" * (protocol.MAX_REQUEST_BYTES + 1)
+    with pytest.raises(protocol.ProtocolError, match="request-too-large"):
+        protocol.read_request(io.BytesIO(oversized))
+
+
+def test_write_reply_is_canonical_with_final_newline():
+    protocol = _protocol()
+    stream = io.BytesIO()
+    protocol.write_reply(stream, {"b": 1, "a": {"pdf": "x"}, "ok": True})
+    assert stream.getvalue() == b'{"a":{"pdf":"x"},"b":1,"ok":true}\n'
+
+
+def test_write_reply_rejects_oversized_reply_without_writing():
+    protocol = _protocol()
+    stream = io.BytesIO()
+    with pytest.raises(protocol.ProtocolError, match="reply-too-large"):
+        protocol.write_reply(stream, {"data": "x" * protocol.MAX_REPLY_BYTES})
+    assert stream.getvalue() == b""
+
+
+def test_write_reply_rejects_non_serializable_values():
+    protocol = _protocol()
+    with pytest.raises(TypeError):
+        protocol.write_reply(io.BytesIO(), {"value": object()})
+
+
+def test_error_reply_shape():
+    protocol = _protocol()
+    assert protocol.error_reply("invalid-request", "bad input") == {
+        "protocol": 1,
+        "ok": False,
+        "error": {"code": "invalid-request", "message": "bad input"},
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Runner modules with fake renderers
+# ---------------------------------------------------------------------------
+
+
+class FakeHTML:
+    """A ``weasyprint.HTML`` stand-in recording construction and fetches."""
+
+    pdf = b"%PDF-fake"
+    error = None
+    fetch_urls: tuple[str, ...] = ()
+    swallow_fetch_error = False
+
+    def __init__(self, *, string, base_url, url_fetcher):
+        self.string = string
+        self.base_url = base_url
+        self.url_fetcher = url_fetcher
+        self.responses = []
+        FakeHTML.instances.append(self)
+
+    instances: ClassVar[list[FakeHTML]] = []
+
+    def write_pdf(self):
+        for url in self.fetch_urls:
+            try:
+                self.responses.append(self.url_fetcher(url))
+            except BaseException:
+                if not self.swallow_fetch_error:
+                    raise
+        if self.error is not None:
+            raise self.error
+        return self.pdf
+
+
+class FakeResponse:
+    def __init__(self, url, body, headers):
+        self.url = url
+        self.body = body
+        self.headers = headers
+
+
+def weasy_request(**input_overrides):
+    payload = {
+        "xhtml": base64.b64encode(XHTML_BYTES).decode("ascii"),
+        "resources": [
+            {
+                "uri": "styles/invoice.css",
+                "media_type": "text/css",
+                "data": base64.b64encode(CSS_BYTES).decode("ascii"),
+            }
+        ],
+    }
+    payload.update(input_overrides)
+    return {"protocol": 1, "capability": WEASY_CAPABILITY, "input": payload}
+
+
+def _weasy_runner(monkeypatch, *, response_factory=None, **fake_overrides):
+    from pyxsd_catalog.runners import weasyprint as runner
+
+    FakeHTML.instances = []
+    FakeHTML.pdf = b"%PDF-fake"
+    FakeHTML.error = None
+    FakeHTML.fetch_urls = ()
+    FakeHTML.swallow_fetch_error = False
+    for name, value in fake_overrides.items():
+        setattr(FakeHTML, name, value)
+    monkeypatch.setattr(runner, "_load_renderer", lambda: (FakeHTML, response_factory))
+    return runner
+
+
+def test_weasyprint_runner_render_fetches_supplied_resources_only(monkeypatch):
+    runner = _weasy_runner(monkeypatch, fetch_urls=("styles/invoice.css",))
+    pdf = runner.render(weasy_request())
+    assert pdf == b"%PDF-fake"
+    (html,) = FakeHTML.instances
+    assert html.string == XHTML_BYTES
+    assert html.base_url == PACKAGE_BASE_URI
+    (response,) = html.responses
+    assert response["string"] == CSS_BYTES
+    assert response["mime_type"] == "text/css"
+    assert response["redirected_url"] == f"{PACKAGE_BASE_URI.rsplit('/', 1)[0]}/styles/invoice.css"
+
+
+def test_weasyprint_runner_render_uses_response_factory(monkeypatch):
+    runner = _weasy_runner(
+        monkeypatch, response_factory=FakeResponse, fetch_urls=("styles/invoice.css",)
+    )
+    assert runner.render(weasy_request()) == b"%PDF-fake"
+    (response,) = FakeHTML.instances[0].responses
+    assert isinstance(response, FakeResponse)
+    assert response.body == CSS_BYTES
+    assert response.headers == {"Content-Type": "text/css"}
+
+
+def test_weasyprint_runner_render_denies_missing_resources(monkeypatch):
+    runner = _weasy_runner(monkeypatch, fetch_urls=("missing.css",))
+    with pytest.raises(Exception) as caught:
+        runner.render(weasy_request())
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    assert isinstance(caught.value, ProtocolError)
+    assert str(caught.value) == "conversion-failed"
+
+
+def test_weasyprint_runner_render_reports_swallowed_fetch_failure(monkeypatch):
+    runner = _weasy_runner(
+        monkeypatch,
+        fetch_urls=("missing.css", "also-missing.css"),
+        swallow_fetch_error=True,
+    )
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    with pytest.raises(ProtocolError, match="conversion-failed"):
+        runner.render(weasy_request())
+
+
+@pytest.mark.parametrize("pdf", [b"", "text", None])
+def test_weasyprint_runner_render_rejects_bad_pdf(monkeypatch, pdf):
+    runner = _weasy_runner(monkeypatch, pdf=pdf)
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    with pytest.raises(ProtocolError, match="conversion-failed"):
+        runner.render(weasy_request())
+
+
+def test_weasyprint_runner_render_wraps_renderer_errors(monkeypatch):
+    runner = _weasy_runner(monkeypatch, error=RuntimeError("layout exploded"))
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    with pytest.raises(ProtocolError, match="conversion-failed") as caught:
+        runner.render(weasy_request())
+    assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+def test_weasyprint_runner_render_reports_unavailable_renderer(monkeypatch):
+    runner = _weasy_runner(monkeypatch)
+
+    def unavailable():
+        raise ImportError("no weasyprint")
+
+    monkeypatch.setattr(runner, "_load_renderer", unavailable)
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    with pytest.raises(ProtocolError, match="renderer-unavailable"):
+        runner.render(weasy_request())
+
+
+@pytest.mark.parametrize(
+    ("bad_request", "code"),
+    [
+        (["not", "a", "mapping"], "invalid-request"),
+        ({"protocol": 1, "capability": "other.pdf", "input": {}}, "protocol-mismatch"),
+        ({"protocol": 1, "capability": WEASY_CAPABILITY}, "invalid-request"),
+        ({"protocol": 1, "capability": WEASY_CAPABILITY, "input": []}, "invalid-request"),
+        (weasy_request(xhtml=7), "invalid-request"),
+        (weasy_request(xhtml="!!!"), "invalid-request"),
+        (weasy_request(resources="nope"), "invalid-request"),
+        (weasy_request(resources=["nope"]), "invalid-request"),
+        (weasy_request(resources=[{"data": "eA=="}]), "invalid-request"),
+        (weasy_request(resources=[{"uri": 7, "data": "eA=="}]), "invalid-request"),
+        (weasy_request(resources=[{"uri": "a.css"}]), "invalid-request"),
+        (weasy_request(resources=[{"uri": "a.css", "data": "!!!"}]), "invalid-request"),
+        (
+            weasy_request(resources=[{"uri": "a.css", "data": "eA==", "media_type": 7}]),
+            "invalid-request",
+        ),
+        (weasy_request(resources=[{"uri": "/absolute.css", "data": "eA=="}]), "invalid-request"),
+        (
+            weasy_request(
+                resources=[
+                    {"uri": "a.css", "data": "eA=="},
+                    {"uri": "a.css", "data": "eQ=="},
+                ]
+            ),
+            "invalid-request",
+        ),
+    ],
+)
+def test_weasyprint_runner_render_rejects_bad_requests(monkeypatch, bad_request, code):
+    runner = _weasy_runner(monkeypatch)
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    with pytest.raises(ProtocolError) as caught:
+        runner.render(bad_request)
+    assert str(caught.value) == code
+
+
+def test_weasyprint_runner_probe_ready_and_unready(monkeypatch):
+    runner = _weasy_runner(monkeypatch)
+    monkeypatch.setattr(runner, "version", lambda name: "62.3")
+    assert runner.probe() == {
+        "protocol": 1,
+        "capability": WEASY_CAPABILITY,
+        "ready": True,
+        "version": "62.3",
+    }
+    assert FakeHTML.instances == []  # a probe never converts
+
+    from importlib.metadata import PackageNotFoundError
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(runner, "version", missing)
+    assert runner.probe() == {
+        "protocol": 1,
+        "capability": WEASY_CAPABILITY,
+        "ready": True,
+    }
+    monkeypatch.setattr(runner, "version", lambda name: " ")
+    assert "version" not in runner.probe()
+
+    def unavailable():
+        raise OSError("native library missing")
+
+    monkeypatch.setattr(runner, "_load_renderer", unavailable)
+    assert runner.probe() == {
+        "protocol": 1,
+        "capability": WEASY_CAPABILITY,
+        "ready": False,
+    }
+
+
+def reportlab_request(facts=None):
+    return {
+        "protocol": 1,
+        "capability": REPORTLAB_CAPABILITY,
+        "input": {"facts": {"id": "INV-42"} if facts is None else facts},
+    }
+
+
+def test_reportlab_runner_render_uses_shared_facts_path(monkeypatch):
+    from pyxsd_catalog.runners import reportlab as runner
+
+    seen = {}
+
+    def fake_render(facts):
+        seen["facts"] = facts
+        return b"%PDF-fake-reportlab"
+
+    monkeypatch.setattr(runner, "render_facts_pdf_bytes", fake_render)
+    assert runner.render(reportlab_request()) == b"%PDF-fake-reportlab"
+    assert seen["facts"] == {"id": "INV-42"}
+
+
+@pytest.mark.parametrize(
+    ("bad_request", "code"),
+    [
+        (["not", "a", "mapping"], "invalid-request"),
+        ({"protocol": 1, "capability": "other.pdf", "input": {}}, "protocol-mismatch"),
+        ({"protocol": 1, "capability": REPORTLAB_CAPABILITY}, "invalid-request"),
+        (reportlab_request(facts=[]), "invalid-request"),
+        (
+            {"protocol": 1, "capability": REPORTLAB_CAPABILITY, "input": {"facts": None}},
+            "invalid-request",
+        ),
+        ({"protocol": 1, "capability": REPORTLAB_CAPABILITY, "input": {}}, "invalid-request"),
+    ],
+)
+def test_reportlab_runner_render_rejects_bad_requests(monkeypatch, bad_request, code):
+    from pyxsd_catalog.runners import reportlab as runner
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    monkeypatch.setattr(runner, "render_facts_pdf_bytes", lambda facts: b"%PDF")
+    with pytest.raises(ProtocolError) as caught:
+        runner.render(bad_request)
+    assert str(caught.value) == code
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (ImportError("no reportlab"), "renderer-unavailable"),
+        (OSError("native library missing"), "renderer-unavailable"),
+        (RuntimeError("layout exploded"), "conversion-failed"),
+    ],
+)
+def test_reportlab_runner_render_maps_renderer_errors(monkeypatch, error, code):
+    from pyxsd_catalog.runners import reportlab as runner
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    def fail(facts):
+        raise error
+
+    monkeypatch.setattr(runner, "render_facts_pdf_bytes", fail)
+    with pytest.raises(ProtocolError) as caught:
+        runner.render(reportlab_request())
+    assert str(caught.value) == code
+    assert caught.value.__cause__ is error
+
+
+def test_reportlab_runner_render_passes_through_protocol_errors(monkeypatch):
+    from pyxsd_catalog.runners import reportlab as runner
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    failure = ProtocolError("conversion-failed")
+
+    def fail(facts):
+        raise failure
+
+    monkeypatch.setattr(runner, "render_facts_pdf_bytes", fail)
+    with pytest.raises(ProtocolError) as caught:
+        runner.render(reportlab_request())
+    assert caught.value is failure
+
+
+def test_reportlab_runner_probe_ready_and_unready(monkeypatch):
+    from pyxsd_catalog.runners import reportlab as runner
+
+    converted = []
+    monkeypatch.setattr(runner, "_load_reportlab", lambda: SimpleNamespace())
+    monkeypatch.setattr(runner, "render_facts_pdf_bytes", lambda facts: converted.append(facts))
+    monkeypatch.setattr(runner, "version", lambda name: "4.5.1")
+    assert runner.probe() == {
+        "protocol": 1,
+        "capability": REPORTLAB_CAPABILITY,
+        "ready": True,
+        "version": "4.5.1",
+    }
+    assert converted == []
+
+    from importlib.metadata import PackageNotFoundError
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(runner, "version", missing)
+    assert runner.probe() == {
+        "protocol": 1,
+        "capability": REPORTLAB_CAPABILITY,
+        "ready": True,
+    }
+
+    def unavailable():
+        raise ImportError("no reportlab")
+
+    monkeypatch.setattr(runner, "_load_reportlab", unavailable)
+    assert runner.probe() == {
+        "protocol": 1,
+        "capability": REPORTLAB_CAPABILITY,
+        "ready": False,
+    }
+
+
+def test_runner_modules_import_without_renderers():
+    # In a fresh interpreter, importing the runner packages must not import
+    # either renderer (both are imported lazily, on probe/render).
+    script = (
+        "import sys\n"
+        "import pyxsd_catalog.runners.reportlab, pyxsd_catalog.runners.weasyprint\n"
+        "print('weasyprint' in sys.modules, 'reportlab' in sys.modules)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False False"
+
+
+# ---------------------------------------------------------------------------
+# Runner main() plumbing (stdin/stdout, error replies, exit codes)
+# ---------------------------------------------------------------------------
+
+
+class _BrokenStream:
+    def write(self, data):
+        raise OSError("stdout closed")
+
+
+def _run_main(monkeypatch, module, argv, *, stdin_data=b"", broken_stdout=False):
+    output = io.BytesIO()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(stdin_data)))
+    monkeypatch.setattr(
+        sys, "stdout", SimpleNamespace(buffer=_BrokenStream() if broken_stdout else output)
+    )
+    result = module.main(argv) if argv is not None else module.main()
+    return result, output.getvalue()
+
+
+def _runner_modules():
+    from pyxsd_catalog.runners import reportlab, weasyprint
+
+    return [weasyprint, reportlab]
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_probe(monkeypatch, module):
+    monkeypatch.setattr(
+        module, "probe", lambda: {"protocol": 1, "capability": module.CAPABILITY, "ready": True}
+    )
+    code, out = _run_main(monkeypatch, module, ["--probe"])
+    assert code == 0
+    assert json.loads(out) == {
+        "capability": module.CAPABILITY,
+        "protocol": 1,
+        "ready": True,
+    }
+    assert out.endswith(b"\n")
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_probe_unwritable_returns_two(monkeypatch, module):
+    monkeypatch.setattr(module, "probe", lambda: {"protocol": 1, "ready": True})
+    code, _out = _run_main(monkeypatch, module, ["--probe"], broken_stdout=True)
+    assert code == 2
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_conversion_success(monkeypatch, module):
+    monkeypatch.setattr(module, "render", lambda request: b"%PDF-main")
+    request = {"protocol": 1, "capability": module.CAPABILITY, "input": {}}
+    code, out = _run_main(monkeypatch, module, [], stdin_data=json.dumps(request).encode("utf-8"))
+    assert code == 0
+    reply = json.loads(out)
+    assert reply["protocol"] == 1 and reply["ok"] is True
+    assert base64.b64decode(reply["output"]["pdf"]) == b"%PDF-main"
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_protocol_error_reply(monkeypatch, module):
+    monkeypatch.setattr(module, "render", lambda request: b"%PDF")  # never reached
+    code, out = _run_main(monkeypatch, module, [], stdin_data=b"garbage")
+    assert code == 0
+    reply = json.loads(out)
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "invalid-request"
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_render_protocol_error_reply(monkeypatch, module):
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    def fail(request):
+        raise ProtocolError("protocol-mismatch")
+
+    monkeypatch.setattr(module, "render", fail)
+    request = {"protocol": 1, "capability": module.CAPABILITY, "input": {}}
+    code, out = _run_main(monkeypatch, module, [], stdin_data=json.dumps(request).encode("utf-8"))
+    assert code == 0
+    assert json.loads(out)["error"]["code"] == "protocol-mismatch"
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_render_failure_is_conversion_failed(monkeypatch, module):
+    def fail(request):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(module, "render", fail)
+    request = {"protocol": 1, "capability": module.CAPABILITY, "input": {}}
+    code, out = _run_main(monkeypatch, module, [], stdin_data=json.dumps(request).encode("utf-8"))
+    assert code == 0
+    assert json.loads(out)["error"]["code"] == "conversion-failed"
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["success", "protocol-error", "render-error", "unknown-args"],
+    ids=["success", "protocol-error", "render-error", "unknown-args"],
+)
+def test_runner_main_unwritable_reply_returns_two(monkeypatch, module, scenario):
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    request = {"protocol": 1, "capability": module.CAPABILITY, "input": {}}
+    if scenario == "success":
+        monkeypatch.setattr(module, "render", lambda req: b"%PDF")
+        argv, stdin_data = [], json.dumps(request).encode("utf-8")
+    elif scenario == "protocol-error":
+        argv, stdin_data = [], b"garbage"
+    elif scenario == "render-error":
+
+        def fail(req):
+            raise ProtocolError("invalid-request")
+
+        monkeypatch.setattr(module, "render", fail)
+        argv, stdin_data = [], json.dumps(request).encode("utf-8")
+    else:
+        argv, stdin_data = ["--bogus"], b""
+    code, _out = _run_main(monkeypatch, module, argv, stdin_data=stdin_data, broken_stdout=True)
+    assert code == 2
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_unknown_args_reply(monkeypatch, module):
+    called = []
+    monkeypatch.setattr(module, "render", lambda request: called.append(request))
+    code, out = _run_main(monkeypatch, module, ["--bogus"])
+    assert code == 0
+    assert called == []
+    assert json.loads(out)["error"]["code"] == "invalid-request"
+
+
+@pytest.mark.parametrize("module", _runner_modules(), ids=["weasyprint", "reportlab"])
+def test_runner_main_default_argv_uses_sys_argv(monkeypatch, module):
+    monkeypatch.setattr(
+        module, "probe", lambda: {"protocol": 1, "capability": module.CAPABILITY, "ready": False}
+    )
+    monkeypatch.setattr(sys, "argv", ["pyxsd_catalog.runners", "--probe"])
+    code, out = _run_main(monkeypatch, module, None)
+    assert code == 0
+    assert json.loads(out)["ready"] is False
+
+
+# ---------------------------------------------------------------------------
+# 3. supports_transport matrices
+# ---------------------------------------------------------------------------
+
+
+def test_core_supports_transport_context_threading():
+    class TwoArg:
+        def supports_transport(self, transport, policy):
+            return transport == "in-process"
+
+    class ThreeArg:
+        def supports_transport(self, transport, policy, context=None):
+            return context is not None and getattr(context, "marker", None) == "ctx"
+
+    class VarArgs:
+        def supports_transport(self, transport, policy, *args):
+            return bool(args) and getattr(args[0], "marker", None) == "ctx"
+
+    class NonBool:
+        def supports_transport(self, transport, policy, context=None):
+            return 1
+
+    class RaisingSignature:
+        @property
+        def __signature__(self):
+            raise ValueError("no signature")
+
+        def __call__(self, transport, policy):
+            return transport == "in-process"
+
+    class RaisingCallable:
+        supports_transport = RaisingSignature()
+
+    context = SimpleNamespace(marker="ctx")
+    assert _supports_transport(TwoArg(), "in-process", None, context) is True
+    assert _supports_transport(TwoArg(), "runner", None, context) is False
+    assert _supports_transport(TwoArg(), "in-process", None) is True
+    assert _supports_transport(ThreeArg(), "runner", None, context) is True
+    assert _supports_transport(ThreeArg(), "runner", None) is False
+    assert _supports_transport(VarArgs(), "runner", None, context) is True
+    assert _supports_transport(NonBool(), "runner", None, context) is False
+    assert _supports_transport(RaisingCallable(), "in-process", None, context) is True
+    assert _supports_transport(object(), "in-process", None, context) is False
+    assert (
+        _supports_transport(SimpleNamespace(supports_transport=True), "in-process", None, context)
+        is False
+    )
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_weasyprint_supports_in_process_requires_importable(monkeypatch, present):
+    provider = weasy_adapter.WeasyPrintProvider()
+    monkeypatch.setattr(weasy_adapter, "find_spec", lambda name: object() if present else None)
+    assert provider.supports_transport("in-process", None) is present
+    assert provider.supports_transport("in-process", object()) is present
+
+
+def test_weasyprint_supports_in_process_find_spec_failure(monkeypatch):
+    def broken(name):
+        raise ValueError("spec is None")
+
+    monkeypatch.setattr(weasy_adapter, "find_spec", broken)
+    assert weasy_adapter.WeasyPrintProvider().supports_transport("in-process", None) is False
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_reportlab_supports_in_process_requires_importable(monkeypatch, present):
+    provider = reportlab_adapter.ReportLabProvider()
+    monkeypatch.setattr(reportlab_adapter, "find_spec", lambda name: object() if present else None)
+    assert provider.supports_transport("in-process", None) is present
+
+
+def test_reportlab_supports_in_process_find_spec_failure(monkeypatch):
+    def broken(name):
+        raise ValueError("spec is None")
+
+    monkeypatch.setattr(reportlab_adapter, "find_spec", broken)
+    assert reportlab_adapter.ReportLabProvider().supports_transport("in-process", None) is False
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+@pytest.mark.parametrize("transport", ["cli", "http", "", "runner "])
+def test_supports_transport_rejects_cli_and_unknown(adapter_module, provider_type, transport):
+    # "cli" is False in this slice: the WeasyPrint confinement profile is
+    # Task 9b-2 and ReportLab has no CLI.
+    assert provider_type().supports_transport(transport, None) is False
+
+
+def _supports_matrix(adapter_module, provider_type, monkeypatch, tmp_path, mode="ok"):
+    root, _record = write_fake_runner_root(tmp_path, mode=mode)
+    monkeypatch.setattr(adapter_module, "_runner_package_root", lambda: root)
+    return provider_type()
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type", "provider_id"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider, WEASY_PROVIDER_ID),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider, REPORTLAB_PROVIDER_ID),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+def test_supports_transport_runner_context_forms(
+    adapter_module, provider_type, provider_id, monkeypatch, tmp_path
+):
+    provider = _supports_matrix(adapter_module, provider_type, monkeypatch, tmp_path)
+    probe_context = ProviderContext(
+        CatalogId.parse(provider_id), {"runner-python": sys.executable}, (), {}, 5.0, "supports"
+    )
+    assert provider.supports_transport("runner", None, probe_context) is True
+    assert provider.supports_transport("runner", None, runner_context()) is True
+    assert (
+        provider.supports_transport(
+            "runner", None, {"paths": {"runner-python": sys.executable}, "environment": {}}
+        )
+        is True
+    )
+    assert (
+        provider.supports_transport(
+            "runner", None, {"environment": {"PYXSD_RUNNER_PYTHON": sys.executable}}
+        )
+        is True
+    )
+    assert (
+        provider.supports_transport(
+            "runner", None, SimpleNamespace(paths={"runner-python": sys.executable}, environment={})
+        )
+        is True
+    )
+    # No context, empty context, and context without interpreter tables.
+    assert provider.supports_transport("runner", None) is False
+    assert provider.supports_transport("runner", None, None) is False
+    assert provider.supports_transport("runner", None, object()) is False
+    assert provider.supports_transport("runner", None, {}) is False
+    assert (
+        provider.supports_transport("runner", None, SimpleNamespace(paths=None, environment=None))
+        is False
+    )
+    # Paths take precedence over environment, even when the path is unusable.
+    assert (
+        provider.supports_transport(
+            "runner",
+            None,
+            {
+                "paths": {"runner-python": "relative/python"},
+                "environment": {"PYXSD_RUNNER_PYTHON": sys.executable},
+            },
+        )
+        is False
+    )
+    assert (
+        provider.supports_transport(
+            "runner", None, {"paths": {"runner-python": 7}, "environment": {}}
+        )
+        is False
+    )
+    assert (
+        provider.supports_transport(
+            "runner", None, {"environment": {"PYXSD_RUNNER_PYTHON": "relative/python"}}
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "probe-wrong-protocol",
+        "probe-wrong-capability",
+        "probe-not-ready",
+        "probe-garbage",
+        "probe-nonzero",
+    ],
+)
+def test_supports_transport_runner_probe_failures(
+    adapter_module, provider_type, monkeypatch, tmp_path, mode
+):
+    provider = _supports_matrix(adapter_module, provider_type, monkeypatch, tmp_path, mode=mode)
+    assert provider.supports_transport("runner", None, runner_context()) is False
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+def test_supports_transport_runner_probe_timeout(
+    adapter_module, provider_type, monkeypatch, tmp_path
+):
+    provider = _supports_matrix(
+        adapter_module, provider_type, monkeypatch, tmp_path, mode="probe-sleep"
+    )
+    monkeypatch.setattr(adapter_module, "_PROBE_TIMEOUT_SECONDS", 0.3)
+    assert provider.supports_transport("runner", None, runner_context()) is False
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+def test_supports_transport_runner_missing_interpreter(
+    adapter_module, provider_type, monkeypatch, tmp_path
+):
+    provider = _supports_matrix(adapter_module, provider_type, monkeypatch, tmp_path)
+    context = runner_context(paths={"runner-python": "/nonexistent/pyxsd-runner-python"})
+    assert provider.supports_transport("runner", None, context) is False
+
+
+# ---------------------------------------------------------------------------
+# 4-5. Runner transform preparation and run_local integration / error mapping
+# ---------------------------------------------------------------------------
+
+
+def _weasy_runner_transform(monkeypatch, tmp_path, *, mode="ok", **context_overrides):
+    root, record = write_fake_runner_root(tmp_path, mode=mode)
+    monkeypatch.setattr(weasy_adapter, "_runner_package_root", lambda: root)
+    provider = weasy_adapter.WeasyPrintProvider()
+    transform = provider.transform(
+        provider_stub(WEASY_PROVIDER_ID),
+        resources={},
+        context=runner_context(**context_overrides),
+    )
+    return transform, record
+
+
+def _reportlab_runner_transform(monkeypatch, tmp_path, *, mode="ok", **context_overrides):
+    root, record = write_fake_runner_root(tmp_path, mode=mode)
+    monkeypatch.setattr(reportlab_adapter, "_runner_package_root", lambda: root)
+    provider = reportlab_adapter.ReportLabProvider()
+    transform = provider.transform(
+        provider_stub(REPORTLAB_PROVIDER_ID),
+        resources={},
+        context=runner_context(**context_overrides),
+    )
+    return transform, record
+
+
+@pytest.mark.parametrize(
+    "adapter_module", [weasy_adapter, reportlab_adapter], ids=["weasyprint", "reportlab"]
+)
+def test_runner_environment_platform_keys(adapter_module, monkeypatch):
+    monkeypatch.setattr(adapter_module.sys, "platform", "linux")
+    linux_env = adapter_module._runner_environment()
+    assert set(linux_env) == {"PYTHONPATH", "PYTHONUTF8", "PATH"}
+    monkeypatch.setattr(adapter_module.sys, "platform", "darwin")
+    darwin_env = adapter_module._runner_environment()
+    assert darwin_env["DYLD_FALLBACK_LIBRARY_PATH"] == os.pathsep.join(
+        ("/opt/homebrew/lib", "/usr/local/lib")
+    )
+
+
+def test_weasyprint_runner_transform_sends_exact_xhtml_and_css(monkeypatch, tmp_path):
+    transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
+    result = run_adapter_transform(transform, package_document())
+    assert result.format == PDF_FORMAT_REF
+    assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-1.7 fake runner"
+    assert result.provenance.action_id == "runner-action"
+
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert recorded["argv"][0].endswith("pyxsd_catalog/runners/weasyprint.py")
+    request = recorded["request"]
+    assert request["protocol"] == 1
+    assert request["capability"] == WEASY_CAPABILITY
+
+    from pyxsd.xslt.serialization.parameters import SerializationParameters
+    from pyxsd.xslt.serialization.serializer import Serializer
+
+    parameters = SerializationParameters(
+        method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
+    )
+    expected_xhtml = Serializer.encode(
+        Serializer.serialize(package_document().xdm, parameters), parameters
+    )
+    assert base64.b64decode(request["input"]["xhtml"]) == expected_xhtml
+    resources = {item["uri"]: item for item in request["input"]["resources"]}
+    assert base64.b64decode(resources["styles/invoice.css"]["data"]) == CSS_BYTES
+    assert resources["styles/invoice.css"]["media_type"] == "text/css"
+
+    environment = recorded["environment"]
+    runtime_keys = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+    assert set(environment) - runtime_keys <= {
+        "PYTHONPATH",
+        "PYTHONUTF8",
+        "PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    }
+    assert {"PYTHONPATH", "PYTHONUTF8", "PATH"} <= set(environment)
+    assert environment["PYTHONPATH"] == str(tmp_path / "fake-src")
+    assert environment["PYTHONUTF8"] == "1"
+    assert environment["PATH"]
+    if sys.platform == "darwin":
+        assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == os.pathsep.join(
+            ("/opt/homebrew/lib", "/usr/local/lib")
+        )
+    else:
+        assert "DYLD_FALLBACK_LIBRARY_PATH" not in environment
+
+
+def test_reportlab_runner_transform_sends_exact_facts(monkeypatch, tmp_path):
+    transform, record = _reportlab_runner_transform(monkeypatch, tmp_path)
+    document = ubl_pipeline_document()
+    result = run_adapter_transform(
+        transform, document, bindings={"ubl": ubl_binding(bound_invoice_document(invoice_root()))}
+    )
+    assert result.format == PDF_FORMAT_REF
+    assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-1.7 fake runner"
+
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert recorded["argv"][0].endswith("pyxsd_catalog/runners/reportlab.py")
+    request = recorded["request"]
+    assert request["capability"] == REPORTLAB_CAPABILITY
+    facts = request["input"]["facts"]
+    assert facts["id"] == "INV-42"
+    assert facts["totals"]["payable"] == "336.9"
+
+
+def _fake_reportlab_renderer():
+    class FakeTemplate:
+        def __init__(self, buffer, **kwargs):
+            self.buffer = buffer
+            self.kwargs = kwargs
+
+        def build(self, story):
+            self.buffer.write(b"%PDF-facts")
+
+    return SimpleNamespace(
+        colors=SimpleNamespace(HexColor=lambda value: value),
+        ta_left="LEFT",
+        a4="A4",
+        paragraph_style=lambda *a, **kw: SimpleNamespace(),
+        sample_styles=lambda: {"Title": {}, "Normal": {}, "Heading2": {}},
+        mm=1,
+        paragraph=lambda *a: SimpleNamespace(),
+        simple_doc_template=FakeTemplate,
+        spacer=lambda *a: SimpleNamespace(),
+        table=lambda *a, **kw: SimpleNamespace(setStyle=lambda style: None),
+        table_style=lambda commands: commands,
+    )
+
+
+def test_reportlab_in_process_paths_share_facts_layout(monkeypatch):
+    # render_pdf_bytes (document path) and ReportLabTransform both route
+    # through the shared facts renderer used by the runner.
+    renderer = _fake_reportlab_renderer()
+    monkeypatch.setattr(reportlab_adapter, "_load_reportlab", lambda: renderer)
+    document = bound_invoice_document(invoice_root())
+    assert reportlab_adapter.render_pdf_bytes(document) == b"%PDF-facts"
+    transform = reportlab_adapter.ReportLabTransform(renderer=renderer)
+    result = run_adapter_transform(
+        transform,
+        ubl_pipeline_document(),
+        bindings={"ubl": ubl_binding(document)},
+    )
+    assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-facts"
+
+
+def test_weasyprint_in_process_transform_and_shape_guard(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    FakeHTML.instances = []
+    FakeHTML.pdf = b"%PDF-inprocess"
+    FakeHTML.error = None
+    FakeHTML.fetch_urls = ()
+    FakeHTML.swallow_fetch_error = False
+    transform = weasy_adapter.WeasyPrintTransform(
+        html_factory=FakeHTML,
+        fetcher=weasy_adapter.PolicyUrlFetcher(resource_bag=package_document().resources),
+    )
+    result = run_adapter_transform(transform, package_document())
+    assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-inprocess"
+
+    runner_transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
+    multi_node_document = PipelineDocument(
+        (XdmDocument.parse(XHTML_BYTES), XdmDocument.parse(XHTML_BYTES)),
+        FormatRef("application/xhtml+xml", representation="xdm-document"),
+        provenance=DocumentProvenance(SourceRef("invoice")),
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(runner_transform, multi_node_document)
+    assert caught.value.reason == "shape"
+    assert not record.exists()
+
+
+def test_reportlab_render_facts_pdf_bytes_shares_layout(monkeypatch):
+    # The public helper accepts the JSON-safe facts the runner receives.
+    calls = {}
+
+    class FakeTemplate:
+        def __init__(self, buffer, **kwargs):
+            calls["kwargs"] = kwargs
+            self.buffer = buffer
+
+        def build(self, story):
+            self.buffer.write(b"%PDF-facts")
+
+    renderer = SimpleNamespace(
+        colors=SimpleNamespace(HexColor=lambda value: value),
+        ta_left="LEFT",
+        a4="A4",
+        paragraph_style=lambda *a, **kw: SimpleNamespace(),
+        sample_styles=lambda: {"Title": {}, "Normal": {}, "Heading2": {}},
+        mm=1,
+        paragraph=lambda *a: SimpleNamespace(),
+        simple_doc_template=FakeTemplate,
+        spacer=lambda *a: SimpleNamespace(),
+        table=lambda *a, **kw: SimpleNamespace(setStyle=lambda style: None),
+        table_style=lambda commands: commands,
+    )
+    monkeypatch.setattr(reportlab_adapter, "_load_reportlab", lambda: renderer)
+    facts = reportlab_adapter._invoice_facts(bound_invoice_document(invoice_root()))
+    assert reportlab_adapter.render_facts_pdf_bytes(facts) == b"%PDF-facts"
+    assert calls["kwargs"]["title"] == "Invoice INV-42"
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type", "provider_id"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider, WEASY_PROVIDER_ID),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider, REPORTLAB_PROVIDER_ID),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+@pytest.mark.parametrize("transport", ["cli", "http", "bogus"])
+def test_transform_rejects_unsupported_transport_without_conversion(
+    adapter_module, provider_type, provider_id, monkeypatch, tmp_path, transport
+):
+    root, record = write_fake_runner_root(tmp_path)
+    monkeypatch.setattr(adapter_module, "_runner_package_root", lambda: root)
+    context = ProviderExecutionContext(transport=transport, paths={"runner-python": sys.executable})
+    with pytest.raises(CapabilityUnavailable) as caught:
+        provider_type().transform(provider_stub(provider_id), resources={}, context=context)
+    assert caught.value.capabilities
+    assert not record.exists()
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type", "provider_id"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider, WEASY_PROVIDER_ID),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider, REPORTLAB_PROVIDER_ID),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+@pytest.mark.parametrize(
+    "context",
+    [
+        ProviderExecutionContext(transport="runner"),
+        ProviderExecutionContext(transport="runner", paths={"runner-python": "relative/python"}),
+        ProviderExecutionContext(transport="runner", environment={"PYXSD_RUNNER_PYTHON": ""}),
+    ],
+)
+def test_transform_runner_without_interpreter_is_unavailable(
+    adapter_module, provider_type, provider_id, context
+):
+    with pytest.raises(CapabilityUnavailable):
+        provider_type().transform(provider_stub(provider_id), resources={}, context=context)
+
+
+@pytest.mark.parametrize(
+    ("adapter_module", "provider_type", "provider_id"),
+    [
+        (weasy_adapter, weasy_adapter.WeasyPrintProvider, WEASY_PROVIDER_ID),
+        (reportlab_adapter, reportlab_adapter.ReportLabProvider, REPORTLAB_PROVIDER_ID),
+    ],
+    ids=["weasyprint", "reportlab"],
+)
+def test_transform_runner_rejects_non_pdf_target(
+    adapter_module, provider_type, provider_id, monkeypatch, tmp_path
+):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    root, _record = write_fake_runner_root(tmp_path)
+    monkeypatch.setattr(adapter_module, "_runner_package_root", lambda: root)
+    context = ProviderExecutionContext(
+        transport="runner",
+        paths={"runner-python": sys.executable},
+        output_format=FormatRef("text/plain", representation="xdm-document"),
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        provider_type().transform(provider_stub(provider_id), resources={}, context=context)
+    assert caught.value.reason == "shape"
+
+
+def test_weasyprint_runner_transform_rejects_non_xhtml_before_process(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
+    document = PipelineDocument(
+        (XdmDocument.parse(b"<root/>"),),
+        FormatRef("application/xhtml+xml", representation="xdm-document"),
+        provenance=DocumentProvenance(SourceRef("invoice")),
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, document)
+    assert caught.value.reason == "shape"
+    assert not record.exists()
+
+
+def test_reportlab_runner_transform_requires_binding_before_process(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    transform, record = _reportlab_runner_transform(monkeypatch, tmp_path)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, ubl_pipeline_document())
+    assert caught.value.reason == "view"
+    assert not record.exists()
+
+
+RUNNER_ERROR_SCENARIOS = [
+    # (mode, exception type, message fragment)
+    ("garbage", Exception, "malformed"),
+    ("wrong-protocol", Exception, "protocol"),
+    ("error-conversion", Exception, "conversion-failed"),
+    ("bad-pdf", Exception, "base64"),
+    ("missing-pdf", Exception, "pdf"),
+    ("empty-pdf", Exception, "pdf"),
+    ("nonzero", Exception, "runner boom"),
+]
+
+
+@pytest.mark.parametrize("mode,fragment", [(m, f) for m, _e, f in RUNNER_ERROR_SCENARIOS])
+def test_weasyprint_runner_errors_map_without_fallback(monkeypatch, tmp_path, mode, fragment):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    transform, _record = _weasy_runner_transform(monkeypatch, tmp_path, mode=mode)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    assert fragment in str(caught.value)
+
+
+@pytest.mark.parametrize("mode,fragment", [(m, f) for m, _e, f in RUNNER_ERROR_SCENARIOS])
+def test_reportlab_runner_errors_map_without_fallback(monkeypatch, tmp_path, mode, fragment):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    transform, _record = _reportlab_runner_transform(monkeypatch, tmp_path, mode=mode)
+    document = ubl_pipeline_document()
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(
+            transform,
+            document,
+            bindings={"ubl": ubl_binding(bound_invoice_document(invoice_root()))},
+        )
+    assert fragment in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("builder", "run"),
+    [
+        ("weasy", None),
+        ("reportlab", None),
+    ],
+)
+def test_runner_renderer_unavailable_reply_maps_to_capability(builder, run, monkeypatch, tmp_path):
+    if builder == "weasy":
+        transform, _record = _weasy_runner_transform(monkeypatch, tmp_path, mode="error-renderer")
+        document, bindings = package_document(), {}
+    else:
+        transform, _record = _reportlab_runner_transform(
+            monkeypatch, tmp_path, mode="error-renderer"
+        )
+        document = ubl_pipeline_document()
+        bindings = {"ubl": ubl_binding(bound_invoice_document(invoice_root()))}
+    with pytest.raises(CapabilityUnavailable) as caught:
+        run_adapter_transform(transform, document, bindings=bindings)
+    assert "fake renderer missing" in str(caught.value)
+
+
+def test_weasyprint_runner_timeout_and_limit_map_without_fallback(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    transform, _record = _weasy_runner_transform(
+        monkeypatch, tmp_path, mode="sleep", budgets={"runner_timeout_seconds": 0.3}
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    assert "timeout" in str(caught.value)
+
+    transform, _record = _weasy_runner_transform(monkeypatch, tmp_path, mode="flood")
+    monkeypatch.setattr(weasy_adapter, "_MAX_RUNNER_STDOUT_BYTES", 1024)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    assert "stdout" in str(caught.value)
+
+
+def test_reportlab_runner_timeout_and_limit_map_without_fallback(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    bindings = {"ubl": ubl_binding(bound_invoice_document(invoice_root()))}
+    transform, _record = _reportlab_runner_transform(
+        monkeypatch, tmp_path, mode="sleep", budgets={"runner_timeout_seconds": 0.3}
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, ubl_pipeline_document(), bindings=bindings)
+    assert "timeout" in str(caught.value)
+
+    transform, _record = _reportlab_runner_transform(monkeypatch, tmp_path, mode="flood")
+    monkeypatch.setattr(reportlab_adapter, "_MAX_RUNNER_STDOUT_BYTES", 1024)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, ubl_pipeline_document(), bindings=bindings)
+    assert "stdout" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("builder", "adapter_module"),
+    [("weasy", weasy_adapter), ("reportlab", reportlab_adapter)],
+)
+def test_runner_missing_interpreter_file_maps_to_unavailable(
+    builder, adapter_module, monkeypatch, tmp_path
+):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    context = ProviderExecutionContext(
+        transport="runner", paths={"runner-python": "/nonexistent/pyxsd-runner-python"}
+    )
+    # Preparation succeeds (absolute path); invocation surfaces the spawn error.
+    if builder == "weasy":
+        transform = weasy_adapter.WeasyPrintProvider().transform(
+            provider_stub(WEASY_PROVIDER_ID), resources={}, context=context
+        )
+        document, bindings = package_document(), {}
+    else:
+        transform = reportlab_adapter.ReportLabProvider().transform(
+            provider_stub(REPORTLAB_PROVIDER_ID), resources={}, context=context
+        )
+        document = ubl_pipeline_document()
+        bindings = {"ubl": ubl_binding(bound_invoice_document(invoice_root()))}
+    with pytest.raises((CapabilityUnavailable, AdapterExecutionError)):
+        run_adapter_transform(transform, document, bindings=bindings)
+
+
+def test_weasyprint_runner_serialization_failure_before_process(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
+
+    class BoomSerializer:
+        @staticmethod
+        def serialize(sequence, parameters):
+            raise RuntimeError("cannot serialize")
+
+        @staticmethod
+        def encode(value, parameters):
+            return b""
+
+    monkeypatch.setattr(weasy_adapter, "Serializer", BoomSerializer)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, package_document())
+    assert caught.value.reason == "conversion"
+    assert not record.exists()
+
+
+def test_weasyprint_runner_respects_input_budget(monkeypatch, tmp_path):
+    from pyxsd.pipeline import ResourceLimitError
+
+    transform, record = _weasy_runner_transform(
+        monkeypatch, tmp_path, budgets={"max_input_bytes": 8}
+    )
+    with pytest.raises(ResourceLimitError):
+        run_adapter_transform(transform, package_document())
+    assert not record.exists()
+
+
+def test_weasyprint_runner_respects_output_budget(monkeypatch, tmp_path):
+    from pyxsd.pipeline import ResourceLimitError
+
+    transform, _record = _weasy_runner_transform(
+        monkeypatch, tmp_path, budgets={"max_output_bytes": 4}
+    )
+    with pytest.raises(ResourceLimitError):
+        run_adapter_transform(transform, package_document())
+
+
+@pytest.mark.parametrize(
+    ("builder", "adapter_module"),
+    [("weasy", weasy_adapter), ("reportlab", reportlab_adapter)],
+)
+def test_runner_request_encoding_failure_maps_to_adapter_error(
+    builder, adapter_module, monkeypatch, tmp_path
+):
+    from pyxsd_catalog.runners._protocol import ProtocolError
+
+    def deny(stream, reply):
+        raise ProtocolError("reply-too-large")
+
+    monkeypatch.setattr(adapter_module, "write_reply", deny)
+    if builder == "weasy":
+        transform, _record = _weasy_runner_transform(monkeypatch, tmp_path)
+        document, bindings = package_document(), {}
+    else:
+        transform, _record = _reportlab_runner_transform(monkeypatch, tmp_path)
+        document = ubl_pipeline_document()
+        bindings = {"ubl": ubl_binding(bound_invoice_document(invoice_root()))}
+    with pytest.raises(Exception) as caught:
+        run_adapter_transform(transform, document, bindings=bindings)
+    assert "could not be encoded" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("builder", "adapter_module"),
+    [("weasy", weasy_adapter), ("reportlab", reportlab_adapter)],
+)
+def test_runner_invalid_timeout_budget_maps_to_adapter_error(
+    builder, adapter_module, monkeypatch, tmp_path
+):
+    if builder == "weasy":
+        transform, _record = _weasy_runner_transform(
+            monkeypatch, tmp_path, budgets={"runner_timeout_seconds": "soon"}
+        )
+        document, bindings = package_document(), {}
+    else:
+        transform, _record = _reportlab_runner_transform(
+            monkeypatch, tmp_path, budgets={"runner_timeout_seconds": "soon"}
+        )
+        document = ubl_pipeline_document()
+        bindings = {"ubl": ubl_binding(bound_invoice_document(invoice_root()))}
+    with pytest.raises(Exception) as caught:
+        run_adapter_transform(transform, document, bindings=bindings)
+    assert "invalid prepared runner timeout" in str(caught.value)
+
+
+def test_reportlab_runner_facts_failure_maps_to_adapter_error(monkeypatch, tmp_path):
+    transform, record = _reportlab_runner_transform(monkeypatch, tmp_path)
+    broken = bound_invoice_document(invoice_root())
+
+    def explode(typed=False):
+        raise RuntimeError("facts exploded")
+
+    broken.to_dict = explode  # type: ignore[method-assign]
+    with pytest.raises(Exception) as caught:
+        run_adapter_transform(
+            transform,
+            ubl_pipeline_document(),
+            bindings={"ubl": ubl_binding(broken)},
+        )
+    assert "could not render" in str(caught.value)
+    assert not record.exists()
+
+
+def test_weasyprint_runner_without_resource_bag(monkeypatch, tmp_path):
+    transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
+    document = PipelineDocument(
+        (XdmDocument.parse(XHTML_BYTES),),
+        FormatRef(
+            "application/vnd.pyxsd.xhtml-package",
+            catalog_id=f"{NS}/format/xhtml-package@1",
+            representation="resource-package",
+        ),
+        provenance=DocumentProvenance(SourceRef("invoice", PACKAGE_BASE_URI)),
+    )
+    assert document.resources is None
+    result = run_adapter_transform(transform, document)
+    assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-1.7 fake runner"
+    recorded = json.loads(record.read_text(encoding="utf-8"))
+    assert recorded["request"]["input"]["resources"] == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Real prepared-runner proof (no skip: extras must be installed)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def runner_python():
+    missing = [
+        name for name in ("weasyprint", "reportlab") if importlib.util.find_spec(name) is None
+    ]
+    assert not missing, (
+        f"prepared-runner proof needs the catalog extras in the test "
+        f"environment (missing: {', '.join(missing)}); rerun with "
+        "`uv run --extra xrechnung --with pytest --with <pyxsd-wheel> "
+        "pytest tests/test_xrechnung_local_transports.py` from catalog/"
+    )
+    assert Path(sys.executable).is_absolute()
+    return sys.executable
+
+
+def _runner_providers(catalog, runner_python_executable):
+    from pyxsd.pipeline.xslt import XsltProvider
+    from pyxsd.providers import ProviderRegistry
+
+    providers = ProviderRegistry(catalog=catalog)
+    providers.register(catalog.get(f"{NS}/provider/xslt@builtin-1"), XsltProvider)
+    providers.configure(WEASY_PROVIDER_ID, paths={"runner-python": runner_python_executable})
+    providers.configure(REPORTLAB_PROVIDER_ID, paths={"runner-python": runner_python_executable})
+    return providers
+
+
+def test_real_reportlab_prepared_runner_route(catalog, assets, runner_python, monkeypatch):
+    monkeypatch.setattr(reportlab_adapter, "find_spec", lambda name: None)
+    providers = _runner_providers(catalog, runner_python)
+    pipeline = make_pipeline(catalog, assets.store, providers=providers)
+    document = invoice_document(assets.sample_xml)
+    listed = pipeline.routes(
+        document,
+        PDF_FORMAT,
+        source=UBL_FORMAT,
+        formula=FORMULA,
+        implementation=DIRECT_IMPLEMENTATION,
+    )
+    assert listed.available, [item.remediation for item in listed.blocked]
+    (candidate,) = listed.available
+    assert candidate.transport == "runner"
+    result = pipeline.run_route(candidate, document)
+    pdf = pdf_bytes(result)
+    assert pdf.startswith(b"%PDF") and len(pdf) > 1000
+    assert "336.90" in pdf_text(pdf)
+    assert result.provenance.transport == "runner"
+    assert result.provenance.step_transports == ("runner",)
+    assert result.provenance.implementation_id == DIRECT_IMPLEMENTATION
+
+
+def test_real_weasyprint_prepared_runner_route(catalog, assets, runner_python, monkeypatch):
+    monkeypatch.setattr(weasy_adapter, "find_spec", lambda name: None)
+    providers = _runner_providers(catalog, runner_python)
+    pipeline = make_pipeline(catalog, assets.store, providers=providers)
+    document = invoice_document(assets.sample_xml)
+    listed = pipeline.routes(
+        document,
+        PDF_FORMAT,
+        source=UBL_FORMAT,
+        formula=FORMULA,
+        implementation=CHAINED_IMPLEMENTATION,
+    )
+    assert listed.available, [item.remediation for item in listed.blocked]
+    (candidate,) = listed.available
+    result = pipeline.run_route(candidate, document)
+    pdf = pdf_bytes(result)
+    assert pdf.startswith(b"%PDF") and len(pdf) > 1000
+    text = pdf_text(pdf)
+    assert "336.9" in text
+    assert "123456XX" in text
+    # Composition steps stay in-process; the nested WeasyPrint step is the
+    # prepared runner step.
+    assert result.provenance.step_transports == ("in-process", "in-process", "runner")
+    assert result.provenance.implementation_id == CHAINED_IMPLEMENTATION

@@ -772,7 +772,8 @@ def test_weasyprint_modern_response_factory_is_used(adapters):
     ("transport", "supported"),
     [("in-process", True), ("cli", False), ("runner", False), ("http", False)],
 )
-def test_weasyprint_supports_transport_matrix(adapters, transport, supported):
+def test_weasyprint_supports_transport_matrix(adapters, monkeypatch, transport, supported):
+    monkeypatch.setattr(adapters.weasyprint, "find_spec", lambda name: object())
     provider = adapters.weasyprint.provider()
     assert provider.supports_transport(transport, None) is supported
     assert provider.supports_transport(transport, object()) is supported
@@ -1501,7 +1502,8 @@ def test_reportlab_loader_imports_the_real_submodules(adapters, monkeypatch):
     ("transport", "supported"),
     [("in-process", True), ("cli", False), ("runner", False), ("http", False)],
 )
-def test_reportlab_supports_transport_matrix(adapters, transport, supported):
+def test_reportlab_supports_transport_matrix(adapters, monkeypatch, transport, supported):
+    monkeypatch.setattr(adapters.reportlab, "find_spec", lambda name: object())
     provider = adapters.reportlab.provider()
     assert provider.supports_transport(transport, None) is supported
     assert provider.supports_transport(transport, object()) is supported
