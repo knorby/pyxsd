@@ -14,7 +14,7 @@ import os
 import secrets
 import tempfile
 import time
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -28,7 +28,7 @@ from .captures import InputCapture
 from .catalog_guard import check_workspace_catalog
 from .contracts import ArtifactRef, FileRef, Nonempty, Page, PageResult, ToolEnvelope, WireModel
 from .errors import ToolError
-from .execution import TrustedLocalExecution, capture_pipeline_output
+from .execution import ProviderEnvironmentSlice, TrustedLocalExecution, capture_pipeline_output
 from .inputs import SessionInputs
 from .output_store import OutputRef, OutputStore
 from .pagination import PageTokens
@@ -260,6 +260,7 @@ class PipelineService:
         *,
         outputs: OutputStore,
         execution_backend: str = "disabled",
+        provider_env: Mapping[str, str] | None = None,
     ) -> None:
         self.inputs, self.pool, self.outputs = inputs, pool, outputs
         self.limits = pool.limits
@@ -267,6 +268,7 @@ class PipelineService:
         self.staging = outputs.storage.scratch / "pipeline-staging"
         self.staging.mkdir(mode=0o700, exist_ok=True)
         self.execution_backend = execution_backend
+        self.provider_env = dict(provider_env or {})
         # Trusted-local is the only path for external providers; the clean
         # worker alone serves built-in-only runs when this stays None.
         self.trusted_execution = (
@@ -494,19 +496,70 @@ class PipelineService:
             verified.append(entry)
         return CatalogCacheGrant(root=str(root), entries=tuple(verified))
 
+    @staticmethod
+    def _installed_provider(record: Any) -> bool:
+        from pyxsd.catalog.records import ProviderRecord
+
+        if not isinstance(record, ProviderRecord):
+            return False
+        provenance = record.provenance
+        if (
+            provenance is None
+            or provenance.package is None
+            or provenance.distribution is None
+            or provenance.entry_point is None
+            or provenance.manifest_path is None
+        ):
+            return False
+        return provenance.source_id == (
+            f"installed:{provenance.distribution}:{provenance.entry_point}:"
+            f"{provenance.manifest_path}"
+        )
+
+    def _provider_environment_slices(self, catalog: Any) -> tuple[ProviderEnvironmentSlice, ...]:
+        from pyxsd.catalog.ids import CatalogId
+
+        if not self.provider_env:
+            return ()
+        slices: list[ProviderEnvironmentSlice] = []
+        for provider_id in sorted(self.provider_env):
+            env_name = self.provider_env[provider_id]
+            record = catalog.records.get(CatalogId.parse(provider_id))
+            if not self._installed_provider(record):
+                continue
+            if env_name not in os.environ:
+                continue
+            slices.append(
+                ProviderEnvironmentSlice(
+                    provider_id=str(record.id),
+                    distribution=record.distribution,
+                    entry_point=record.entry_point,
+                    environment={env_name: os.environ[env_name]},
+                )
+            )
+        return tuple(slices)
+
     @asynccontextmanager
-    async def _catalog_grant(
+    async def _operation_catalog(
         self, capture: InputCapture, config: PipelineConfig
-    ) -> AsyncIterator[CatalogCacheGrant]:
+    ) -> AsyncIterator[tuple[CatalogCacheGrant, tuple[ProviderEnvironmentSlice, ...]]]:
         try:
             catalog = await anyio.to_thread.run_sync(
                 self._build_catalog, capture, config.catalog_manifests
             )
         except BaseException as exc:
             raise _fault(exc) from exc
+        provider_environment = self._provider_environment_slices(catalog)
         with tempfile.TemporaryDirectory(prefix="catalog-grant-", dir=self.grant_root) as directory:
             root = Path(directory).resolve()
             grant = await anyio.to_thread.run_sync(self._stage_grant, catalog, root)
+            yield grant, provider_environment
+
+    @asynccontextmanager
+    async def _catalog_grant(
+        self, capture: InputCapture, config: PipelineConfig
+    ) -> AsyncIterator[CatalogCacheGrant]:
+        async with self._operation_catalog(capture, config) as (grant, _):
             yield grant
 
     def _records_sync(
@@ -980,7 +1033,7 @@ class PipelineService:
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
-            async with self._catalog_grant(capture, config) as grant:
+            async with self._operation_catalog(capture, config) as (grant, provider_environment):
                 try:
                     with tempfile.TemporaryDirectory(
                         prefix="pipeline-run-", dir=self.staging
@@ -1039,6 +1092,7 @@ class PipelineService:
                         outputs=request.outputs,
                         deadline=deadline,
                         catalog_grant=grant,
+                        provider_environment=provider_environment,
                     )
                     return await self._run_envelope(
                         captured.result,

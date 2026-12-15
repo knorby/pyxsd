@@ -18,7 +18,7 @@ import anyio
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from .captures import InputCapture
-from .config import Limits
+from .config import Limits, validate_provider_env_entry
 from .contracts import FileRef, Nonempty, SchemaRef, WireModel
 from .errors import ToolError
 from .pipeline_contracts import (
@@ -59,6 +59,30 @@ class ExecutionRequest(WireModel):
     limits: Limits
 
 
+class ProviderEnvironmentSlice(WireModel):
+    """One operator-selected environment slice for a trusted installed provider."""
+
+    provider_id: Annotated[
+        str,
+        Field(
+            pattern=(
+                r"^catalog:[A-Za-z0-9][A-Za-z0-9._-]*/provider/"
+                r"[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$"
+            ),
+            max_length=256,
+        ),
+    ]
+    distribution: Nonempty
+    entry_point: Nonempty
+    environment: dict[str, str] = Field(default_factory=dict, repr=False)
+
+    @model_validator(mode="after")
+    def validate_environment_names(self) -> "ProviderEnvironmentSlice":
+        for env_name in self.environment:
+            validate_provider_env_entry(self.provider_id, env_name)
+        return self
+
+
 class PipelineExecutionRequest(WireModel):
     """One trusted pipeline run rebuilt from canonical captured inputs.
 
@@ -78,6 +102,7 @@ class PipelineExecutionRequest(WireModel):
     output_directory: Annotated[Nonempty, Field(max_length=2048)]
     limits: Limits
     catalog_grant: CatalogCacheGrant | None = None
+    provider_environment: Annotated[tuple[ProviderEnvironmentSlice, ...], Field(max_length=64)] = ()
 
     @model_validator(mode="after")
     def run_shape(self) -> "PipelineExecutionRequest":
@@ -85,6 +110,10 @@ class PipelineExecutionRequest(WireModel):
             raise ValueError("transform_ids must not repeat a transform")
         if len(set(self.outputs)) != len(self.outputs):
             raise ValueError("outputs must not repeat a name")
+        if len({item.provider_id for item in self.provider_environment}) != len(
+            self.provider_environment
+        ):
+            raise ValueError("provider_environment must not repeat a provider")
         validate_output_directory(self.output_directory)
         if (self.route_id is not None) == bool(self.transform_ids):
             raise ValueError("pipeline run requires exactly one of route_id or transform_ids")
@@ -220,15 +249,7 @@ class TrustedLocalExecution:
             "COVERAGE_PROCESS_CONFIG",
             "COVERAGE_RUN",
             "DYLD_FALLBACK_LIBRARY_PATH",
-            # Operator-configured executor environment for trusted provider
-            # transports (prepared runner interpreter, confined CLI path and
-            # profile, and the PATH preflight searches). These keys are the
-            # documented server configuration surface; nothing else from the
-            # coordinator environment crosses into the worker.
             "PATH",
-            "PYXSD_RUNNER_PYTHON",
-            "PYXSD_WEASYPRINT_CLI",
-            "PYXSD_WEASYPRINT_SANDBOX_PROFILE",
         ):
             if name in os.environ:
                 environment[name] = os.environ[name]
@@ -388,6 +409,7 @@ class TrustedLocalExecution:
         outputs: tuple[OutputName, ...],
         deadline: float | None,
         catalog_grant: CatalogCacheGrant | None = None,
+        provider_environment: tuple[ProviderEnvironmentSlice, ...] = (),
     ) -> PipelineRunCapture:
         """Run one selected route or exact transform chain in a scoped worker.
 
@@ -421,6 +443,7 @@ class TrustedLocalExecution:
                     output_directory=directory,
                     limits=self.limits,
                     catalog_grant=catalog_grant,
+                    provider_environment=tuple(provider_environment),
                 )
                 frame = encode_frame(request, max_bytes=self.limits.request_bytes)
                 output, returncode = await self._spawn(frame, deadline=deadline, cwd=directory)

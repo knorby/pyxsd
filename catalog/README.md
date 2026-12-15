@@ -35,6 +35,38 @@ loads the relevant factory when it probes that provider. See the
 [package metadata](pyproject.toml) for available extras and the formula's
 setup report for the requirements of the selected implementation.
 
+## Configure provider launch environment
+
+MCP forwards provider settings only when the operator grants each environment
+variable to a canonical installed provider record with the repeatable
+`--provider-env PROVIDER_ID=NAME` server option. `NAME` is read from the
+server's launch environment and delivered only to that provider in trusted
+pipeline execution; clean workers and other providers do not receive it.
+
+The catalog providers use these settings:
+
+- `catalog:pyxsd.official/provider/weasyprint@adapter-1`:
+  `PYXSD_RUNNER_PYTHON` for a prepared Python runner, or
+  `PYXSD_WEASYPRINT_CLI` for a confinement-ready CLI wrapper, optionally with
+  `PYXSD_WEASYPRINT_SANDBOX_PROFILE`.
+- `catalog:pyxsd.official/provider/xrechnung-reportlab@adapter-1`:
+  `PYXSD_RUNNER_PYTHON` for a prepared Python runner.
+
+For example, to use one prepared Python environment for both providers:
+
+```bash
+PYXSD_RUNNER_PYTHON=/path/to/prepared/python \
+pyxsd-mcp --execution-backend trusted-local \
+  --provider-env catalog:pyxsd.official/provider/weasyprint@adapter-1=PYXSD_RUNNER_PYTHON \
+  --provider-env catalog:pyxsd.official/provider/xrechnung-reportlab@adapter-1=PYXSD_RUNNER_PYTHON
+```
+
+In-process rendering uses the extras installed in the MCP launch environment,
+for example `uvx --from 'pyxsd[mcp]' --with 'pyxsd-catalog[weasyprint,reportlab]' pyxsd-mcp`,
+and needs no provider environment grant. The WeasyPrint CLI transport also
+requires the configured executable to be available through `PYXSD_WEASYPRINT_CLI`
+or the executor `PATH`; grant `PYXSD_WEASYPRINT_CLI` or `PATH` to that provider.
+
 ## Compatibility contract
 
 `catalog_version`, `namespace`, and `manifest_revision` in each manifest are

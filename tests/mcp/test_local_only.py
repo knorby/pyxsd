@@ -49,6 +49,7 @@ def test_settings_have_no_remote_transport_fields(tmp_path):
         "enabled_groups",
         "pydantic",
         "arrow",
+        "provider_env",
     }
     with pytest.raises(ValidationError):
         Settings(state_dir=tmp_path, transport="stdio")

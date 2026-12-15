@@ -102,6 +102,18 @@ Use that explicit `disabled` form when a wrapper or shell profile has already
 exported `trusted-local` but a particular server must not run supplied Python.
 See {doc}`mcp-deployment` for the trust boundary.
 
+Trusted installed providers receive no process environment by default beyond
+the curated `PATH`. Grant selected variables at launch with the repeatable
+`--provider-env PROVIDER_ID=NAME` option: `PROVIDER_ID` is a canonical
+provider record installed through a trusted catalog entry point, and `NAME` is
+a variable in the server's launch environment. The inherited value is bound to
+that installed provider record and delivered only as that provider's slice to
+trusted pipeline execution; other providers, clean workers, and legacy
+transform spawns receive none of it. Workspace catalog records cannot create or
+rebind a grant, and tool requests have no environment field. A variable absent
+from the server environment is not forwarded. See {doc}`providers` for provider
+configuration semantics.
+
 Resource limits are separate from execution and are **disabled by default**:
 file sizes, XML depth and element counts, corpus sizes, IPC/result sizes,
 paging, cache, worker count/queue, and operation deadlines are unlimited unless
@@ -422,10 +434,13 @@ inspectable, but with the backend disabled it returns `route-blocked` with
 remediation and retains no artifact; with `--execution-backend
 trusted-local` the same route ID runs in the trusted subprocess and its
 output is captured with the same digest and confinement checks. Launch
-trusted-local only for providers you trust (see {doc}`providers`). The server
-passes selected adapter configuration from its own environment to the
-trusted worker. Set executable or runner paths in the server's launch
-environment as directed by the provider's setup instructions.
+trusted-local only for providers you trust (see {doc}`providers`). Grant
+selected server environment variables to specific installed providers with the
+repeatable `--provider-env PROVIDER_ID=NAME` launch option; the trusted
+pipeline frame carries only those per-provider slices, not the global process
+environment. Workspace manifests cannot add or change a grant, and clean
+workers never receive provider slices. Set executable or runner paths in the
+server's launch environment as directed by the provider's setup instructions.
 
 ## Artifacts
 

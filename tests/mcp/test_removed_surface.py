@@ -47,6 +47,7 @@ def test_obsolete_modules_and_symbols_are_absent():
         "enabled_groups",
         "pydantic",
         "arrow",
+        "provider_env",
     }
 
 

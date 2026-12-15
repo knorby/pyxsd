@@ -21,6 +21,7 @@ unchanged apart from the declared artifact store.
 
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -80,6 +81,9 @@ def _require_bwrap() -> None:
 
 
 FORMULA = f"{NS}/formula/xhtml-pdf@1"
+WEASY_PROVIDER = f"{NS}/provider/weasyprint@adapter-1"
+REPORTLAB_PROVIDER = f"{NS}/provider/xrechnung-reportlab@adapter-1"
+UBL_FORMAT = f"{NS}/format/ubl-invoice@1"
 IMPLEMENTATION = f"{NS}/implementation/xhtml-pdf-weasyprint@adapter-1"
 TRANSFORM = f"{NS}/transform/xhtml-pdf@1"
 SOURCE_FORMAT = f"{NS}/format/xhtml-package@1"
@@ -208,7 +212,7 @@ def _pdf_css_applied(pdf: bytes) -> bool:
     return False
 
 
-def _parameters(uvx_path, wheels, uv_cache_dir, *, extra, backend, env_extra, cwd):
+def _parameters(uvx_path, wheels, uv_cache_dir, *, extra, backend, env_extra, cwd, provider_env=()):
     pyxsd_wheel, catalog_wheel = wheels
     catalog_spec = f"{catalog_wheel}[{extra}]" if extra else str(catalog_wheel)
     args = [
@@ -222,6 +226,8 @@ def _parameters(uvx_path, wheels, uv_cache_dir, *, extra, backend, env_extra, cw
     ]
     if backend is not None:
         args += ["--execution-backend", backend]
+    for provider_id, env_name in provider_env:
+        args += ["--provider-env", f"{provider_id}={env_name}"]
     env = {
         "UV_ISOLATED": "1",
         "UV_CACHE_DIR": str(uv_cache_dir),
@@ -233,10 +239,11 @@ def _parameters(uvx_path, wheels, uv_cache_dir, *, extra, backend, env_extra, cw
     return StdioServerParameters(command=uvx_path, args=args, env=env, cwd=str(cwd))
 
 
-async def _workspace(client, *, xhtml=XHTML, with_css=True):
-    files = {"invoice.xhtml": xhtml}
-    if with_css:
-        files["styles/invoice.css"] = CSS
+async def _workspace(client, *, xhtml=XHTML, with_css=True, files=None):
+    if files is None:
+        files = {"invoice.xhtml": xhtml}
+        if with_css:
+            files["styles/invoice.css"] = CSS
     created = await client.call_tool("pyxsd_manage_workspace", {"action": "create"})
     workspace = created.structured_content["data"]["id"]
     saved = await client.call_tool(
@@ -271,9 +278,9 @@ async def _run(client, common, route_id):
     )
 
 
-def _blocked(routes):
+def _blocked(routes, implementation=IMPLEMENTATION):
     (candidate,) = [
-        item for item in routes["blocked"] if item.get("implementation_id") == IMPLEMENTATION
+        item for item in routes["blocked"] if item.get("implementation_id") == implementation
     ]
     return candidate
 
@@ -421,6 +428,7 @@ def test_uvx_weasyprint_extra_trusted_local_in_process_pdf(
             backend="trusted-local",
             env_extra={},
             cwd=cwd,
+            provider_env=[(WEASY_PROVIDER, "PATH")],
         )
         async with (
             stdio_client(parameters) as (read, write),
@@ -482,6 +490,7 @@ def test_uvx_separate_cli_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_dir
             backend="trusted-local",
             env_extra=env_extra,
             cwd=cwd,
+            provider_env=[(WEASY_PROVIDER, "PYXSD_WEASYPRINT_CLI")],
         )
         async with (
             stdio_client(parameters) as (read, write),
@@ -554,6 +563,7 @@ def test_uvx_prepared_runner_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_
             backend="trusted-local",
             env_extra=env_extra,
             cwd=cwd,
+            provider_env=[(WEASY_PROVIDER, "PYXSD_RUNNER_PYTHON")],
         )
         async with (
             stdio_client(parameters) as (read, write),
@@ -582,6 +592,184 @@ def test_uvx_prepared_runner_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_
                 missing_run = await _run(client, _common(missing), _blocked(missing_routes)["id"])
                 assert missing_run.is_error
                 assert missing_run.structured_content["artifacts"] == []
+                assert _snapshot(uv_cache_dir, exclude_pycache=True) == before_cache
+        assert _snapshot(cwd) == before_cwd
+
+    anyio.run(scenario)
+
+
+# ---------------------------------------------------------------------------
+# Prepared ReportLab route with a verified cached schema-backed input.
+# ---------------------------------------------------------------------------
+
+_REPORTLAB_SCHEMA = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    targetNamespace="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+    xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+    elementFormDefault="qualified">
+  <xs:element name="Invoice">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:any namespace="##any" processContents="lax" minOccurs="0" maxOccurs="unbounded"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>
+"""
+_REPORTLAB_INVOICE = """<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+ xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
+ xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2">
+ <cbc:ID>INV-42</cbc:ID>
+ <cbc:IssueDate>2026-01-01</cbc:IssueDate>
+ <cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode>
+ <cac:AccountingSupplierParty><cac:Party><cac:PartyLegalEntity><cbc:RegistrationName>Seller</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>
+ <cac:AccountingCustomerParty><cac:Party><cac:PartyLegalEntity><cbc:RegistrationName>Buyer</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty>
+ <cac:LegalMonetaryTotal><cbc:PayableAmount currencyID="EUR">336.9</cbc:PayableAmount></cac:LegalMonetaryTotal>
+</Invoice>
+"""
+_REPORTLAB_SCHEMA_URL = "https://example.test/reportlab-invoice.xsd"
+
+
+def _reportlab_manifest() -> str:
+    digest = hashlib.sha256(_REPORTLAB_SCHEMA.encode()).hexdigest()
+    return f"""catalog_version = 2
+namespace = "demo"
+manifest_revision = "1"
+
+[resources.invoice-schema]
+revision = "1"
+url = "{_REPORTLAB_SCHEMA_URL}"
+media_type = "application/xml"
+sha256 = "{digest}"
+
+[schemas.invoice]
+revision = "1"
+language = "xsd"
+resource = "resource/invoice-schema@1"
+
+[profiles.invoice]
+revision = "1"
+source_format = "catalog:pyxsd.official/format/ubl-invoice@1"
+actions = [
+  {{ id = "ubl-xsd", kind = "validate", schema = "schema/invoice@1" }},
+  {{ id = "ubl", kind = "bind", from = "ubl-xsd", name = "ubl" }},
+]
+bindings = ["ubl"]
+
+[formulas.invoice-pdf]
+revision = "1"
+input = "catalog:pyxsd.official/format/ubl-invoice@1"
+output = "catalog:pyxsd.official/format/pdf@1"
+profile = "profile/invoice@1"
+required_bindings = ["ubl"]
+
+[implementations.invoice-pdf-reportlab]
+revision = "1"
+formula = "formula/invoice-pdf@1"
+steps = ["catalog:pyxsd.official/transform/xrechnung-reportlab-pdf@1"]
+modes = [
+  {{ transport = "in-process", requirements = ["catalog:pyxsd.official/requirement/reportlab-python@1"] }},
+  {{ transport = "runner", requirements = ["catalog:pyxsd.official/requirement/reportlab-runner@1"] }},
+]
+"""
+
+
+def _seed_verified_cache(server_tmp: Path, *, source_id: str, url: str, content: bytes) -> None:
+    """Seed the coordinator's verified cache as an explicit MCP fetch would."""
+    (root,) = [path for path in server_tmp.glob("pyxsd-mcp-*") if path.is_dir()]
+    cache = root / "pipeline-staging" / "catalog-cache"
+    for directory in ("objects/sha256", "members", "metadata", "locks"):
+        (cache / directory).mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(content).hexdigest()
+    (cache / "objects" / "sha256" / digest).write_bytes(content)
+    metadata = {
+        "format": 1,
+        "origins": [{"chain": [url], "source_id": source_id}],
+        "entries": {},
+    }
+    (cache / "metadata" / f"{digest}.json").write_text(
+        json.dumps(metadata, sort_keys=True), encoding="utf-8"
+    )
+
+
+def test_uvx_prepared_reportlab_transport_pdf_with_cached_schema(
+    tmp_path, uvx_path, wheels, uv_cache_dir
+):
+    probe = subprocess.run(
+        [sys.executable, "-c", "import reportlab, pyxsd_catalog.runners.reportlab"],
+        capture_output=True,
+        timeout=60,
+    )
+    assert probe.returncode == 0, (
+        "the prepared ReportLab scenario needs the test interpreter provisioned with "
+        "pyxsd-catalog[reportlab]; "
+        f"stderr: {probe.stderr.decode('utf-8', 'replace')[-500:]}"
+    )
+    assert Path(sys.executable).is_absolute()
+    server_tmp = tmp_path / "server-tmp"
+    server_tmp.mkdir()
+    env_extra = {"PYXSD_RUNNER_PYTHON": sys.executable, "TMPDIR": str(server_tmp)}
+    transform_id = f"{NS}/transform/xrechnung-reportlab-pdf@1"
+
+    async def scenario():
+        cwd = tmp_path / "work"
+        cwd.mkdir()
+        before_cwd = _snapshot(cwd)
+        parameters = _parameters(
+            uvx_path,
+            wheels,
+            uv_cache_dir,
+            extra=None,
+            backend="trusted-local",
+            env_extra=env_extra,
+            cwd=cwd,
+            provider_env=[(REPORTLAB_PROVIDER, "PYXSD_RUNNER_PYTHON")],
+        )
+        async with (
+            stdio_client(parameters) as (read, write),
+            ClientSession(read, write) as client,
+        ):
+            with anyio.fail_after(300):
+                await client.initialize()
+                _seed_verified_cache(
+                    server_tmp,
+                    source_id="catalog.toml",
+                    url=_REPORTLAB_SCHEMA_URL,
+                    content=_REPORTLAB_SCHEMA.encode(),
+                )
+                before_cache = _snapshot(uv_cache_dir, exclude_pycache=True)
+                workspace = await _workspace(
+                    client,
+                    files={
+                        "catalog.toml": _reportlab_manifest(),
+                        "invoice.xml": _REPORTLAB_INVOICE,
+                    },
+                )
+                common = {
+                    "workspace_id": workspace,
+                    "document": {"path": "invoice.xml"},
+                    "catalog_manifests": [{"path": "catalog.toml"}],
+                    "source_format": UBL_FORMAT,
+                    "target_format": PDF_FORMAT,
+                    "formula": "catalog:demo/formula/invoice-pdf@1",
+                    "implementation": "catalog:demo/implementation/invoice-pdf-reportlab@1",
+                }
+                # The installed ReportLab adapter is blocked by the clean
+                # worker and trusted-local runs its prepared runner from the
+                # verified cached schema bytes carried by the operation grant.
+                routes = await _routes(client, common)
+                candidate = _blocked(routes, "catalog:demo/implementation/invoice-pdf-reportlab@1")
+                run = await _run(client, common, candidate["id"])
+                assert run.is_error is False, run.structured_content
+                provenance = run.structured_content["data"]["result"]["provenance"]
+                assert provenance["transport"] == "runner"
+                assert provenance["step_transports"] == ["runner"]
+                assert provenance["route_id"] == candidate["id"]
+                assert provenance["implementation_id"] == (
+                    "catalog:demo/implementation/invoice-pdf-reportlab@1"
+                )
+                assert transform_id in provenance["adapter_ids"]
+                _artifact, content = await _read_pdf(client, run)
+                assert len(content) > 1000
                 assert _snapshot(uv_cache_dir, exclude_pycache=True) == before_cache
         assert _snapshot(cwd) == before_cwd
 
@@ -697,24 +885,45 @@ def test_worker_bag_skips_absent_package_members(tmp_path):
     assert members == {"invoice.xhtml"}
 
 
-def test_worker_trusted_registry_receives_executor_environment(tmp_path, monkeypatch):
+def test_worker_executor_environment_is_only_operator_provider_slices(tmp_path, monkeypatch):
     from tests.mcp.test_pipeline_worker import make_operation
 
     from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.execution import ProviderEnvironmentSlice
     from pyxsd.mcp.pipeline_worker import _build_scene
 
-    monkeypatch.setenv("PYXSD_RUNNER_PYTHON", "/prepared/python")
-    monkeypatch.setenv("PYXSD_WEASYPRINT_CLI", "/prepared/weasyprint")
-    monkeypatch.setenv("PYXSD_WEASYPRINT_SANDBOX_PROFILE", "/prepared/profile.sb")
+    monkeypatch.setenv("OPERATOR_PROVIDER_SETTING", "/prepared/value")
     scene, config = _package_scene(tmp_path, with_css=True)
     operation = make_operation(scene, config, "routes")
-    built = _build_scene(operation, Limits(enforced=True, workers=1), trusted=True)
+    official = (
+        "catalog:pyxsd.official/provider/weasyprint@adapter-1",
+        "pyxsd-catalog",
+        "weasyprint",
+    )
+    other = (
+        "catalog:pyxsd.official/provider/xrechnung-reportlab@adapter-1",
+        "pyxsd-catalog",
+        "xrechnung-reportlab",
+    )
+    grants = (
+        ProviderEnvironmentSlice(
+            provider_id=official[0],
+            distribution=official[1],
+            entry_point=official[2],
+            environment={"OPERATOR_PROVIDER_SETTING": "/prepared/value"},
+        ),
+    )
+    built = _build_scene(
+        operation,
+        Limits(enforced=True, workers=1),
+        trusted=True,
+        provider_environment=grants,
+    )
     slices = built.pipeline._providers._environment
-    environment = slices["catalog:demo/provider/weasyprint@1"]
-    assert environment["PYXSD_RUNNER_PYTHON"] == "/prepared/python"
-    assert environment["PYXSD_WEASYPRINT_CLI"] == "/prepared/weasyprint"
-    assert environment["PYXSD_WEASYPRINT_SANDBOX_PROFILE"] == "/prepared/profile.sb"
-    assert environment["PATH"]
+    assert slices[official[0]]["OPERATOR_PROVIDER_SETTING"] == "/prepared/value"
+    assert "OPERATOR_PROVIDER_SETTING" not in slices[other[0]]
+    assert slices[official[0]]["PATH"]
+    assert "OPERATOR_PROVIDER_SETTING" not in slices["catalog:demo/provider/weasyprint@1"]
     # The clean worker never receives executor configuration.
     clean = _build_scene(operation, Limits(enforced=True, workers=1))
     assert dict(clean.pipeline._providers._environment) == {}

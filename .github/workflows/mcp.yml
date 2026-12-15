@@ -54,7 +54,7 @@ jobs:
         run: |
           uv build --wheel --out-dir dist catalog
           CATALOG_WHEEL=$(find dist -name 'pyxsd_catalog-*.whl' -print -quit)
-          uv pip install "${CATALOG_WHEEL}[weasyprint]"
+          uv pip install "${CATALOG_WHEEL}[weasyprint,reportlab]"
           sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b
       - name: Allow unprivileged user namespaces for bwrap
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -92,7 +92,7 @@ jobs:
         run: |
           uv build --wheel --out-dir dist catalog
           CATALOG_WHEEL=$(find dist -name 'pyxsd_catalog-*.whl' -print -quit)
-          uv pip install "${CATALOG_WHEEL}[weasyprint]"
+          uv pip install "${CATALOG_WHEEL}[weasyprint,reportlab]"
           sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b
       - name: Allow unprivileged user namespaces for bwrap
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -138,7 +138,7 @@ jobs:
           uv pip install "${WHEEL}[mcp]" 'pytest>=8.4'
           uv build --wheel --out-dir dist catalog
           CATALOG_WHEEL=$(find dist -name 'pyxsd_catalog-*.whl' -print -quit)
-          uv pip install "${CATALOG_WHEEL}[weasyprint]"
+          uv pip install "${CATALOG_WHEEL}[weasyprint,reportlab]"
       - name: Exercise documented stdio launch and both protocol versions
         run: |
           .venv/bin/python -m pytest -q \

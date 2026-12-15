@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.ids import CatalogRef
     from pyxsd.catalog.overlays import ResolvedProfile
     from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.records import ProviderRecord
     from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.sources import ManifestOffer, ManifestStream
@@ -60,18 +61,9 @@ if TYPE_CHECKING:
     from pyxsd.pipeline.values import FormatRef
     from pyxsd.resource_policy import ResourceData, ResourcePurpose
 
-__all__ = ["execute_pipeline"]
+    from .execution import ProviderEnvironmentSlice
 
-# Operator-configured executor environment forwarded into the trusted
-# worker by the coordinator spawn. The clean worker receives none of it:
-# its registry never loads an external adapter, and its preflight searches
-# only the curated spawn PATH.
-_EXECUTOR_ENV_KEYS = (
-    "PATH",
-    "PYXSD_RUNNER_PYTHON",
-    "PYXSD_WEASYPRINT_CLI",
-    "PYXSD_WEASYPRINT_SANDBOX_PROFILE",
-)
+__all__ = ["execute_pipeline"]
 
 _PACKAGE_MEDIA_TYPES = {
     ".xhtml": "application/xhtml+xml",
@@ -405,7 +397,28 @@ def _load_document(
     )
 
 
-def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool = False) -> _Scene:
+def _installed_provider(record: ProviderRecord) -> bool:
+    provenance = record.provenance
+    if (
+        provenance is None
+        or provenance.package is None
+        or provenance.distribution is None
+        or provenance.entry_point is None
+        or provenance.manifest_path is None
+    ):
+        return False
+    return provenance.source_id == (
+        f"installed:{provenance.distribution}:{provenance.entry_point}:{provenance.manifest_path}"
+    )
+
+
+def _build_scene(
+    operation: PipelineOperation,
+    limits: Limits,
+    *,
+    trusted: bool = False,
+    provider_environment: Sequence[ProviderEnvironmentSlice] = (),
+) -> _Scene:
     from pyxsd.catalog.cache import ResourceCache
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.records import ProviderRecord
@@ -477,16 +490,29 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
     )
     environment_slices = None
     if trusted:
-        # The coordinator spawn forwards only the documented executor
-        # configuration keys; hand each catalog provider the same slice so
-        # transport selection and execution assess PATH/configuration
-        # inside this executor, never the caller's terminal.
-        configured = {name: os.environ[name] for name in _EXECUTOR_ENV_KEYS if name in os.environ}
+        # The trusted pipeline frame carries only operator-selected,
+        # coordinator-authorized per-provider slices. Preserve the curated
+        # executor PATH for normal executable lookup without forwarding any
+        # other process environment setting.
+        baseline = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
         environment_slices = {
-            str(record.id): dict(configured)
+            str(record.id): dict(baseline)
             for record in catalog.records.values()
             if isinstance(record, ProviderRecord)
         }
+        grants = {item.provider_id: item for item in provider_environment}
+        for record in catalog.records.values():
+            if not isinstance(record, ProviderRecord):
+                continue
+            provider_grant = grants.get(str(record.id))
+            if provider_grant is None or not _installed_provider(record):
+                continue
+            if (
+                record.distribution != provider_grant.distribution
+                or record.entry_point != provider_grant.entry_point
+            ):
+                continue
+            environment_slices[str(record.id)].update(provider_grant.environment)
     registry = ProviderRegistry(
         catalog=catalog,
         entry_points=None if trusted else lambda: [],
@@ -867,7 +893,11 @@ def _compile(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue
 
 
 def execute_pipeline(
-    operation: PipelineOperation, limits: Limits, *, trusted: bool = False
+    operation: PipelineOperation,
+    limits: Limits,
+    *,
+    trusted: bool = False,
+    provider_environment: Sequence[ProviderEnvironmentSlice] = (),
 ) -> dict[str, JsonValue]:
     """Execute one validated pipeline operation in this clean worker.
 
@@ -881,7 +911,12 @@ def execute_pipeline(
 
     operation = PipelineOperation.model_validate(operation.model_dump())
     try:
-        scene = _build_scene(operation, limits, trusted=trusted)
+        scene = _build_scene(
+            operation,
+            limits,
+            trusted=trusted,
+            provider_environment=provider_environment,
+        )
         if operation.action == "inspect":
             config = operation.config
             declared = (

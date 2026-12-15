@@ -232,7 +232,12 @@ def execute_pipeline_request(request: PipelineExecutionRequest) -> dict[str, Any
         output_directory=request.output_directory,
         catalog_grant=request.catalog_grant,
     )
-    return execute_pipeline(operation, request.limits, trusted=True)
+    return execute_pipeline(
+        operation,
+        request.limits,
+        trusted=True,
+        provider_environment=request.provider_environment,
+    )
 
 
 def _byte_budget(value: str) -> int | None:

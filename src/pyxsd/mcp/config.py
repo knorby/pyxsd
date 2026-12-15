@@ -1,5 +1,6 @@
 """Explicit startup settings and positive, operator-controlled budgets."""
 
+import re
 from pathlib import Path
 from typing import Literal, Self
 
@@ -9,6 +10,20 @@ from pyxsd.relaxng.limits import RelaxNGLimits
 from .contracts import PositiveBudget, WireModel
 
 ResourceBudget = PositiveBudget | None
+
+_PROVIDER_ID_PATTERN = re.compile(
+    r"^catalog:[A-Za-z0-9][A-Za-z0-9._-]*/provider/"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$"
+)
+_ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_provider_env_entry(provider_id: str, env_name: str) -> None:
+    """Reject a malformed ``--provider-env PROVIDER_ID=NAME`` grant."""
+    if _PROVIDER_ID_PATTERN.fullmatch(provider_id) is None:
+        raise ValueError("provider-env provider ID must be a canonical catalog provider ID")
+    if _ENV_NAME_PATTERN.fullmatch(env_name) is None:
+        raise ValueError("provider-env environment variable name is invalid")
 
 
 def default_state_dir(project_root: Path) -> Path:
@@ -127,6 +142,14 @@ class Settings(WireModel):
     enabled_groups: set[str] = Field(default_factory=lambda: {"exploration", "workspaces"})
     pydantic: bool = True
     arrow: Literal["auto", "enabled", "disabled"] = "auto"
+    provider_env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("provider_env")
+    @classmethod
+    def validate_provider_env(cls, value: dict[str, str]) -> dict[str, str]:
+        for provider_id, env_name in value.items():
+            validate_provider_env_entry(provider_id, env_name)
+        return value
 
     @model_validator(mode="after")
     def resolve_scope(self) -> Self:

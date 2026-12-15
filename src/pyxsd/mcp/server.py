@@ -66,6 +66,7 @@ class Services:
                 self.pool,
                 outputs=self.outputs,
                 execution_backend=settings.execution_backend,
+                provider_env=settings.provider_env,
             )
         except BaseException:
             self.storage.close()

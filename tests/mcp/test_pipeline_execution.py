@@ -192,6 +192,162 @@ class FakePdfProvider:
         return _FakePdfAdapter()
 
 
+_FIXTURE_OBSERVED: dict[str, dict[str, str]] = {}
+FIXTURE_NAMESPACE = "catalog:fixture"
+FIXTURE_SOURCE = f"{FIXTURE_NAMESPACE}/format/source@1"
+FIXTURE_PDF = f"{FIXTURE_NAMESPACE}/format/pdf@1"
+FIXTURE_TRANSFORM = f"{FIXTURE_NAMESPACE}/transform/convert@1"
+FIXTURE_CONFIGURED = f"{FIXTURE_NAMESPACE}/provider/configured@1"
+FIXTURE_OTHER = f"{FIXTURE_NAMESPACE}/provider/other@1"
+
+
+class _FixtureAdapter:
+    adapter_id = "fixture.env"
+    config_digest = None
+
+    def transform(self, input, context):
+        from pyxsd.pipeline.values import FormatRef
+        from pyxsd.xdm import as_xdm
+
+        return input.document.replace_xdm(
+            as_xdm(b"%PDF-fixture"),
+            action_id=context.action_id,
+            format=FormatRef("application/pdf", representation="binary"),
+        )
+
+
+class _FixtureConfiguredProvider:
+    capability = "convert"
+
+    def probe(self, context):
+        _FIXTURE_OBSERVED.setdefault(str(context.provider_id), {})["probe"] = dict(
+            context.environment
+        )
+        return ProviderProbe(
+            context.provider_id,
+            True,
+            frozenset({self.capability}),
+            "Fixture Configured",
+            "1",
+            {},
+            None,
+        )
+
+    def transform(self, record, *, resources, context):
+        del record, resources
+        _FIXTURE_OBSERVED.setdefault("transform", {})["environment"] = dict(context.environment)
+        return _FixtureAdapter()
+
+
+class _FixtureOtherProvider(_FixtureConfiguredProvider):
+    pass
+
+
+def _fixture_installed_catalog(tmp_path, monkeypatch):
+    package_name = f"fixture_catalog_pkg_{abs(hash(str(tmp_path))) % 10**8}"
+    package = tmp_path / package_name
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "fixture.toml").write_text(
+        """catalog_version = 1
+namespace = "fixture"
+manifest_revision = "1"
+
+[formats.source]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["source"]
+
+[formats.pdf]
+revision = "1"
+representation = "binary"
+media_type = "application/pdf"
+
+[providers.configured]
+revision = "1"
+kind = "python"
+distribution = "fixture-catalog"
+entry_point = "configured"
+capabilities = ["convert"]
+
+[providers.other]
+revision = "1"
+kind = "python"
+distribution = "fixture-catalog"
+entry_point = "other"
+capabilities = ["convert"]
+
+[transforms.convert]
+revision = "1"
+input = "format/source@1"
+output = "format/pdf@1"
+provider = "provider/configured@1"
+capability = "convert"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    catalog_point = entry_point(
+        "official",
+        package_name,
+        dist=("fixture-catalog", "1.0"),
+        group="pyxsd.catalog",
+    )
+    configured = Point(
+        entry_point("configured", f"{__name__}:_FixtureConfiguredProvider"),
+        _FixtureConfiguredProvider,
+    )
+    other = Point(
+        entry_point("other", f"{__name__}:_FixtureOtherProvider"),
+        _FixtureOtherProvider,
+    )
+
+    def entry_points(*, group):
+        if group == "pyxsd.catalog":
+            return (catalog_point,)
+        if group == "pyxsd.providers":
+            return (configured, other)
+        return ()
+
+    monkeypatch.setattr("pyxsd.providers.registry.importlib.metadata.entry_points", entry_points)
+    monkeypatch.setattr("pyxsd.catalog.sources.importlib.metadata.entry_points", entry_points)
+    return package_name, configured, other
+
+
+class _InProcessCleanPool:
+    """Run clean pipeline operations in-process over the fixture catalog."""
+
+    def __init__(self, limits):
+        self.limits = limits
+        self.operations = []
+        self.clean_environment_slices = []
+
+    async def run(self, operation, *, deadline):
+        from pyxsd.mcp.pipeline_worker import _build_scene, execute_pipeline
+        from pyxsd.mcp.worker_protocol import WorkerReply
+
+        del deadline
+        self.operations.append(operation)
+        clean_scene = _build_scene(operation, self.limits)
+        self.clean_environment_slices.append(dict(clean_scene.pipeline._providers._environment))
+        try:
+            result = execute_pipeline(operation, self.limits)
+        except ToolError as exc:
+            return WorkerReply(
+                request_id=operation.request_id,
+                role="clean",
+                status="error",
+                fault=exc.fault,
+            )
+        return WorkerReply(
+            request_id=operation.request_id,
+            role="clean",
+            status="ok",
+            result=result,
+        )
+
+
 class _InProcessTrusted:
     """Run the trusted pipeline path in-process with the fake provider installed."""
 
@@ -209,6 +365,7 @@ class _InProcessTrusted:
         outputs,
         deadline,
         catalog_grant=None,
+        provider_environment=(),
     ):
         self.calls.append(
             {
@@ -216,6 +373,7 @@ class _InProcessTrusted:
                 "transform_ids": tuple(transform_ids),
                 "outputs": tuple(outputs),
                 "catalog_grant": catalog_grant,
+                "provider_environment": tuple(provider_environment),
             }
         )
         from pyxsd.mcp.execution import (
@@ -241,6 +399,7 @@ class _InProcessTrusted:
                 output_directory=directory,
                 limits=self._limits if self._limits is not None else _limits(),
                 catalog_grant=catalog_grant,
+                provider_environment=tuple(provider_environment),
             )
             payload = execute_pipeline_request(request)
             directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -1108,7 +1267,9 @@ def test_spawn_environment_passes_fallback_but_not_broad_dyld(tmp_path, monkeypa
     assert "DYLD_LIBRARY_PATH" not in environment
 
 
-def test_spawn_environment_forwards_executor_keys_and_defaults_dyld(tmp_path, monkeypatch):
+def test_spawn_environment_preserves_curated_keys_without_provider_configuration(
+    tmp_path, monkeypatch
+):
     from pyxsd.mcp.config import Limits
     from pyxsd.mcp.execution import TrustedLocalExecution
 
@@ -1158,13 +1319,349 @@ def test_spawn_environment_forwards_executor_keys_and_defaults_dyld(tmp_path, mo
     anyio.run(scenario)
     environment = captured["env"]
     assert environment["PATH"] == "/prepared/bin"
-    assert environment["PYXSD_RUNNER_PYTHON"] == "/prepared/python"
-    assert environment["PYXSD_WEASYPRINT_CLI"] == "/prepared/weasyprint"
-    assert environment["PYXSD_WEASYPRINT_SANDBOX_PROFILE"] == "/prepared/profile.sb"
+    assert "PYXSD_RUNNER_PYTHON" not in environment
+    assert "PYXSD_WEASYPRINT_CLI" not in environment
+    assert "PYXSD_WEASYPRINT_SANDBOX_PROFILE" not in environment
     assert "PYXSD_UNRELATED_SECRET" not in environment
     # uvx launch drops the operator dyld path before the server starts; the
     # spawn defaults the standard Homebrew prefixes instead.
     assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/opt/homebrew/lib:/usr/local/lib"
+
+
+def test_trusted_provider_receives_only_its_operator_configured_environment(
+    tmp_path, monkeypatch, capsys
+):
+    from pydantic import ValidationError
+    from pyxsd.mcp.config import Limits, Settings
+    from pyxsd.mcp.execution import ProviderEnvironmentSlice, TrustedLocalExecution
+    from pyxsd.mcp.pipeline_contracts import PipelineConfig
+    from pyxsd.mcp.pipeline_worker import _build_scene
+    from pyxsd.mcp.worker_protocol import PipelineOperation
+    from pyxsd.mcp.workers import capture_to_wire
+
+    monkeypatch.setenv("FIXTURE_CONFIGURED_SETTING", "configured-secret-value")
+    monkeypatch.setenv("FIXTURE_OTHER_SETTING", "other-secret-value")
+    monkeypatch.setenv("FIXTURE_RECORD_SETTING", "workspace-secret-value")
+    _FIXTURE_OBSERVED.clear()
+    _fixture_installed_catalog(tmp_path, monkeypatch)
+
+    # Startup accepts repeatable grants and rejects malformed ones.
+    from pyxsd.mcp import __main__ as entrypoint
+
+    parsed = entrypoint._parse_provider_env([f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING"])
+    assert parsed == {FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING"}
+    seen_settings = []
+    monkeypatch.setattr("pyxsd.mcp.server.run", seen_settings.append)
+    assert (
+        entrypoint.main(
+            [
+                "--state-dir",
+                str(tmp_path / "state"),
+                "--provider-env",
+                f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING",
+            ]
+        )
+        == 0
+    )
+    assert seen_settings[-1].provider_env == {FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING"}
+    for bad_settings in (
+        {"catalog:fixture/format/source@1": "FIXTURE_CONFIGURED_SETTING"},
+        {FIXTURE_CONFIGURED: "bad-name"},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(state_dir=tmp_path / "state", provider_env=bad_settings)
+    for malformed in (
+        "missing-equals",
+        "catalog:fixture/format/source@1=FIXTURE_CONFIGURED_SETTING",
+        f"{FIXTURE_CONFIGURED}=bad-name",
+        f"{FIXTURE_CONFIGURED}=",
+        "=FIXTURE_CONFIGURED_SETTING",
+    ):
+        with pytest.raises(SystemExit):
+            entrypoint.main(["--provider-env", malformed])
+    assert "provider-env" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        entrypoint.main(
+            [
+                "--provider-env",
+                f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING",
+                "--provider-env",
+                f"{FIXTURE_CONFIGURED}=FIXTURE_OTHER_SETTING",
+            ]
+        )
+    assert "more than once" in capsys.readouterr().err
+
+    # Worker-side slice construction: only the installed configured provider
+    # receives its own key, and the clean worker receives no slices.
+    from pyxsd.mcp.captures import CaptureFile, InputCapture
+
+    capture_root = tmp_path / "capture"
+    capture_root.mkdir()
+    document = b"<source/>"
+    (capture_root / "invoice.xml").write_bytes(document)
+    capture = InputCapture(
+        "workspace",
+        1,
+        capture_root,
+        (CaptureFile("invoice.xml", sha(document.decode()), len(document)),),
+    )
+    operation = PipelineOperation(
+        request_id="fixture",
+        capture=capture_to_wire(capture),
+        config=PipelineConfig(
+            document=FileRef(path="invoice.xml"),
+            document_digest=sha(document.decode()),
+            source_format=FIXTURE_SOURCE,
+            target_format=FIXTURE_PDF,
+        ),
+        action="run",
+        transform_ids=(FIXTURE_TRANSFORM,),
+        outputs=("result.pdf",),
+        output_directory=str(tmp_path / "out"),
+    )
+    (tmp_path / "out").mkdir()
+    trusted_scene = _build_scene(
+        operation,
+        Limits(),
+        trusted=True,
+        provider_environment=(
+            ProviderEnvironmentSlice(
+                provider_id=FIXTURE_CONFIGURED,
+                distribution="fixture-catalog",
+                entry_point="configured",
+                environment={"FIXTURE_CONFIGURED_SETTING": "configured-secret-value"},
+            ),
+            ProviderEnvironmentSlice(
+                provider_id=FIXTURE_OTHER,
+                distribution="fixture-catalog",
+                entry_point="other",
+                environment={"FIXTURE_OTHER_SETTING": "other-secret-value"},
+            ),
+        ),
+    )
+    slices = trusted_scene.pipeline._providers._environment
+    assert slices[FIXTURE_CONFIGURED]["FIXTURE_CONFIGURED_SETTING"] == "configured-secret-value"
+    assert "FIXTURE_OTHER_SETTING" not in slices[FIXTURE_CONFIGURED]
+    assert slices[FIXTURE_OTHER]["FIXTURE_OTHER_SETTING"] == "other-secret-value"
+    assert "FIXTURE_CONFIGURED_SETTING" not in slices[FIXTURE_OTHER]
+    assert slices[FIXTURE_CONFIGURED]["PATH"] and slices[FIXTURE_OTHER]["PATH"]
+    clean_scene = _build_scene(operation, Limits())
+    assert dict(clean_scene.pipeline._providers._environment) == {}
+
+    # A workspace manifest record cannot rebind an operator grant, and the
+    # coordinator never builds a slice from a workspace record.
+    from pyxsd.catalog.registry import Catalog
+    from pyxsd.catalog.sources import FileCatalogSource
+    from pyxsd.mcp.pipeline_service import PipelineService
+
+    workspace_manifest = tmp_path / "workspace.toml"
+    workspace_manifest.write_text(
+        """catalog_version = 1
+namespace = "workspace"
+manifest_revision = "1"
+
+[providers.granted]
+revision = "1"
+kind = "python"
+distribution = "fixture-catalog"
+entry_point = "configured"
+capabilities = ["convert"]
+""",
+        encoding="utf-8",
+    )
+    workspace_catalog = Catalog.load([FileCatalogSource(workspace_manifest)])
+    coordinator = object.__new__(PipelineService)
+    coordinator.provider_env = {"catalog:workspace/provider/granted@1": "FIXTURE_RECORD_SETTING"}
+    assert coordinator._provider_environment_slices(workspace_catalog) == ()
+    workspace_capture_root = tmp_path / "workspace-capture"
+    workspace_capture_root.mkdir()
+    (workspace_capture_root / "workspace.toml").write_bytes(workspace_manifest.read_bytes())
+    (workspace_capture_root / "invoice.xml").write_bytes(document)
+    workspace_capture = InputCapture(
+        "workspace",
+        1,
+        workspace_capture_root,
+        (
+            CaptureFile(
+                "workspace.toml",
+                sha(workspace_manifest.read_text(encoding="utf-8")),
+                len(workspace_manifest.read_bytes()),
+            ),
+            CaptureFile("invoice.xml", sha(document.decode()), len(document)),
+        ),
+    )
+    workspace_operation = PipelineOperation(
+        request_id="workspace-fixture",
+        capture=capture_to_wire(workspace_capture),
+        config=PipelineConfig(
+            document=FileRef(path="invoice.xml"),
+            document_digest=sha(document.decode()),
+            catalog_manifests=(FileRef(path="workspace.toml"),),
+            source_format=FIXTURE_SOURCE,
+            target_format=FIXTURE_PDF,
+        ),
+        action="run",
+        transform_ids=(FIXTURE_TRANSFORM,),
+        outputs=("result.pdf",),
+        output_directory=str(tmp_path / "out"),
+    )
+    rebinding = _build_scene(
+        workspace_operation,
+        Limits(),
+        trusted=True,
+        provider_environment=(
+            ProviderEnvironmentSlice(
+                provider_id="catalog:workspace/provider/granted@1",
+                distribution="fixture-catalog",
+                entry_point="configured",
+                environment={"FIXTURE_RECORD_SETTING": "workspace-secret-value"},
+            ),
+        ),
+    )
+    workspace_slices = rebinding.pipeline._providers._environment
+    assert "FIXTURE_RECORD_SETTING" not in workspace_slices["catalog:workspace/provider/granted@1"]
+    mismatched_installed = _build_scene(
+        operation,
+        Limits(),
+        trusted=True,
+        provider_environment=(
+            ProviderEnvironmentSlice(
+                provider_id=FIXTURE_CONFIGURED,
+                distribution="wrong-distribution",
+                entry_point="configured",
+                environment={"FIXTURE_CONFIGURED_SETTING": "configured-secret-value"},
+            ),
+        ),
+    )
+    assert (
+        "FIXTURE_CONFIGURED_SETTING"
+        not in (mismatched_installed.pipeline._providers._environment[FIXTURE_CONFIGURED])
+    )
+    mismatched_entry = _build_scene(
+        operation,
+        Limits(),
+        trusted=True,
+        provider_environment=(
+            ProviderEnvironmentSlice(
+                provider_id=FIXTURE_CONFIGURED,
+                distribution="fixture-catalog",
+                entry_point="wrong-entry-point",
+                environment={"FIXTURE_CONFIGURED_SETTING": "configured-secret-value"},
+            ),
+        ),
+    )
+    assert (
+        "FIXTURE_CONFIGURED_SETTING"
+        not in (mismatched_entry.pipeline._providers._environment[FIXTURE_CONFIGURED])
+    )
+    with monkeypatch.context() as no_path:
+        no_path.delenv("PATH", raising=False)
+        no_path_scene = _build_scene(
+            operation,
+            Limits(),
+            trusted=True,
+            provider_environment=(),
+        )
+    assert "PATH" not in no_path_scene.pipeline._providers._environment[FIXTURE_CONFIGURED]
+    coordinator.provider_env = {
+        FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING",
+        FIXTURE_OTHER: "FIXTURE_MISSING_SETTING",
+        "catalog:missing/provider/unknown@1": "FIXTURE_CONFIGURED_SETTING",
+    }
+    resolved_slices = coordinator._provider_environment_slices(trusted_scene.catalog)
+    assert [item.provider_id for item in resolved_slices] == [FIXTURE_CONFIGURED]
+    assert resolved_slices[0].environment == {
+        "FIXTURE_CONFIGURED_SETTING": "configured-secret-value"
+    }
+
+    # Full MCP run: the configured installed provider sees its key, the clean
+    # worker receives no slices, and the secret values never reach tool output.
+    async def scenario():
+        async with connected(
+            tmp_path / "server",
+            execution_backend="trusted-local",
+            provider_env={
+                FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING",
+                FIXTURE_OTHER: "FIXTURE_OTHER_SETTING",
+            },
+        ) as (client, services):
+            services.pipeline.pool = _InProcessCleanPool(services.pipeline.limits)
+            trusted = _InProcessTrusted(services.pipeline.limits)
+            services.pipeline.trusted_execution = trusted
+            workspace = await create_workspace(client)
+            await upload_files(
+                client,
+                workspace,
+                {"invoice.xml": document.decode("utf-8")},
+            )
+            result = await client.call_tool(
+                "pyxsd_pipeline_run",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "invoice.xml"},
+                    "source_format": FIXTURE_SOURCE,
+                    "target_format": FIXTURE_PDF,
+                    "transform_ids": [FIXTURE_TRANSFORM],
+                    "outputs": ["result.pdf"],
+                },
+            )
+            assert result.is_error is False, result.structured_content
+            observed = _FIXTURE_OBSERVED["transform"]["environment"]
+            assert observed["FIXTURE_CONFIGURED_SETTING"] == "configured-secret-value"
+            assert "FIXTURE_OTHER_SETTING" not in observed
+            assert all(
+                environment == {} for environment in services.pipeline.pool.clean_environment_slices
+            )
+            assert trusted.calls[-1]["provider_environment"]
+            output = json.dumps(structured(result))
+            for value in (
+                "configured-secret-value",
+                "other-secret-value",
+                "workspace-secret-value",
+            ):
+                assert value not in output
+
+    anyio.run(scenario)
+
+    # The legacy trusted-transform spawn still uses only the curated process
+    # environment, so provider settings never cross into it.
+    captured: dict[str, object] = {}
+
+    class _Stdin:
+        async def send(self, _frame):
+            return None
+
+        async def aclose(self):
+            return None
+
+    class _Stdout:
+        async def receive(self, _size):
+            raise anyio.EndOfStream
+
+    class _Process:
+        stdin = _Stdin()
+        stdout = _Stdout()
+        pid = 999999
+        returncode = 0
+
+        async def wait(self):
+            return None
+
+        async def aclose(self):
+            return None
+
+    async def fake_open_process(*_args, **kwargs):
+        captured.update(kwargs)
+        return _Process()
+
+    monkeypatch.setattr("pyxsd.mcp.execution.anyio.open_process", fake_open_process)
+    monkeypatch.setattr(os, "killpg", lambda *_args: None)
+    runtime = TrustedLocalExecution(tmp_path / "trusted", Limits())
+    anyio.run(lambda: runtime._spawn(b"frame\n", deadline=None, cwd=str(tmp_path)))
+    environment = captured["env"]
+    assert "FIXTURE_CONFIGURED_SETTING" not in environment
+    assert "FIXTURE_OTHER_SETTING" not in environment
+    assert "PATH" in environment
 
 
 def test_pipeline_execution_request_shape_validation(tmp_path):
@@ -1208,6 +1705,24 @@ def test_pipeline_execution_request_shape_validation(tmp_path):
     with pytest.raises(ValidationError):
         PipelineExecutionRequest(
             **{**base, "outputs": ("result.pdf", "result.pdf")}, transform_ids=(TO_PDF_ID,)
+        )
+    from pyxsd.mcp.execution import ProviderEnvironmentSlice
+
+    grant = ProviderEnvironmentSlice(
+        provider_id=PDF_PROVIDER,
+        distribution="demo-pdf",
+        entry_point="demo-pdf",
+    )
+    with pytest.raises(ValidationError):
+        PipelineExecutionRequest(
+            **base, transform_ids=(TO_PDF_ID,), provider_environment=(grant, grant)
+        )
+    with pytest.raises(ValidationError):
+        ProviderEnvironmentSlice(
+            provider_id=PDF_PROVIDER,
+            distribution="demo-pdf",
+            entry_point="demo-pdf",
+            environment={"bad-name": "value"},
         )
 
 

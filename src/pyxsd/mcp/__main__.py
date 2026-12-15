@@ -37,6 +37,21 @@ def _resolve_execution_backend(
     return cast(Literal["disabled", "trusted-local"], value)
 
 
+def _parse_provider_env(values: Sequence[str]) -> dict[str, str]:
+    from .config import validate_provider_env_entry
+
+    selected: dict[str, str] = {}
+    for raw in values:
+        provider_id, separator, env_name = raw.partition("=")
+        if not separator or not provider_id or not env_name:
+            raise ValueError("--provider-env requires PROVIDER_ID=NAME")
+        if provider_id in selected:
+            raise ValueError(f"--provider-env specifies {provider_id} more than once")
+        validate_provider_env_entry(provider_id, env_name)
+        selected[provider_id] = env_name
+    return selected
+
+
 def _parse_limit_override(raw: str, fields: Sequence[str]) -> tuple[str, int]:
     field, separator, value = raw.partition("=")
     if not separator or field not in fields:
@@ -129,6 +144,16 @@ def _parser() -> argparse.ArgumentParser:
         metavar="FIELD=VALUE",
         help="Override one enabled resource budget (repeatable; requires --resource-limits enabled)",
     )
+    parser.add_argument(
+        "--provider-env",
+        action="append",
+        default=[],
+        metavar="PROVIDER_ID=NAME",
+        help=(
+            "Forward one server environment variable to a trusted installed provider "
+            "as its configuration (repeatable)"
+        ),
+    )
     parser.add_argument("--version", action="store_true", help="Print pyxsd version and exit")
     return parser
 
@@ -150,6 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resource_limits = _resolve_resource_limits(
             arguments.resource_limits, arguments.limit, dict(os.environ)
         )
+        provider_env = _parse_provider_env(arguments.provider_env)
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -172,6 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         source_root=arguments.source_root,
         execution_backend=execution_backend,
         limits=resource_limits,
+        provider_env=provider_env,
         # Clean XSLT previews do not require the trusted Python backend. Keep
         # the execution group registered in both modes; Python/pipeline still
         # fail with execution_unavailable when the backend is disabled.
