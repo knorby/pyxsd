@@ -1,0 +1,40 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[resources."ubl-invoice-2.3-xsd"]
+revision = "2021-06-15"
+description = "OASIS UBL 2.3 Invoice schema closure."
+url = "https://docs.oasis-open.org/ubl/os-UBL-2.3/UBL-2.3.zip"
+sha256 = "623bef8310db4d979ff28000a96bcc56dbcdda4f6206cf094c0aa79b75817970"
+archive_entry = "xsd/maindoc/UBL-Invoice-2.3.xsd"
+entry_sha256 = "17be67538966292a3e8e7bd6404c9017b38919184cb7d4c8dc12f0937358e1a4"
+media_type = "application/zip"
+license = "OASIS copyright notice; unmodified redistribution permitted with the notice retained"
+role = "UBL 2.3 Invoice schema closure"
+
+[resources.ubl-invoice-xhtml-xsl]
+revision = "1"
+description = "Authored UBL invoice to XHTML stylesheet."
+path = "resources/xrechnung/invoice-xhtml.xsl"
+sha256 = "c5546bea0c4135cf210d8aac7507666bbe57acfa6487364d0f7e145dca2efb6b"
+byte_size = 11563
+media_type = "application/xslt+xml"
+license = "Apache-2.0"
+role = "XHTML presentation stylesheet"
+
+[resources.ubl-oasis-catalog]
+revision = "1"
+description = "OASIS catalog mapping the standard UBL Invoice schema URL to the pinned resource."
+path = "resources/ubl/catalog.xml"
+sha256 = "bb65097d633c44f4a39b603de638c7e657b68fe2793f94b33ea69b81b13bdca8"
+byte_size = 814
+media_type = "application/xml"
+license = "Apache-2.0"
+role = "OASIS XML catalog"
+
+[schemas."ubl-invoice-2.3"]
+revision = "1"
+language = "xsd"
+resource = "resource/ubl-invoice-2.3-xsd@2021-06-15"
+namespaces = ["urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"]

@@ -246,7 +246,7 @@ def create_app(
         except FileNotFoundError as exc:
             raise _unavailable() from exc
         except ImportError as exc:
-            raise HTTPException(503, "Install the examples-reportlab group") from exc
+            raise HTTPException(503, "Install the examples-xrechnung group") from exc
         except (PyXSDError, ValueError, LookupError, ParseError, DefusedXmlException):
             return JSONResponse(_input_error(), status_code=422)
 

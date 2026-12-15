@@ -39,14 +39,17 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   {doc}`relax-ng`.
 - Validate standalone ISO Schematron schemas and inspect native outcomes:
   {doc}`schematron`.
-- Validate one document with several schema languages and choose what to write:
-  {doc}`pipelines`.
+- Validate one document with several schema languages, inspect and select
+  its format explicitly, enumerate typed routes to a target, and choose what
+  to write: {doc}`pipelines`.
 - Validate compound documents with coordinated NVDL validation, dispatching
   sections to their schema languages: {doc}`nvdl`.
 - Discover a document's own schema, stylesheet, and catalog associations
   under explicit resource policy: {doc}`associations`.
-- Resolve catalog records and reuse verified offline resources: {doc}`catalog`.
-- Discover installed provider capabilities and remediation: {doc}`providers`.
+- Resolve catalog formats, profiles, and conversion formulas, and reuse
+  verified resources offline: {doc}`catalog`.
+- Discover installed provider capabilities and diagnose missing setup:
+  {doc}`providers`.
 - Run XSLT stylesheets with XSD types and source/target validation: {doc}`xslt`.
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.

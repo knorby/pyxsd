@@ -292,7 +292,7 @@ def _modified(text, path, value):
     "path,value,pointer",
     [
         (("lock_version",), _DELETE, "/lock_version"),
-        (("lock_version",), 2, "/lock_version"),
+        (("lock_version",), 3, "/lock_version"),
         (("lock_version",), "1", "/lock_version"),
         (("lock_version",), 1.0, "/lock_version"),
         (("lock_version",), True, "/lock_version"),
@@ -377,7 +377,9 @@ def test_read_order_and_existing_validator_messages():
     with pytest.raises(CatalogLockError) as caught:
         CatalogLock.from_json(json.dumps(doc))
     assert caught.value.pointer == "/lock_version"
-    assert str(caught.value) == "unsupported lock version False; this pyxsd reads lock version 1"
+    assert str(caught.value) == (
+        "unsupported lock version False; this pyxsd reads lock versions 1 and 2"
+    )
     doc["lock_version"] = 1
     with pytest.raises(CatalogLockError) as caught:
         CatalogLock.from_json(json.dumps(doc))
@@ -503,7 +505,7 @@ def test_create_rejects_incompatible_or_missing_records(selection):
         CatalogLock.create(catalog, PROFILE[:-1] + "2")
     with pytest.raises(KeyError, match="locked@1"):
         CatalogLock.create(catalog, replace(catalog.get(PROFILE)))
-    with pytest.raises(CatalogDefinitionError, match="requires a profile record"):
+    with pytest.raises(CatalogDefinitionError, match="requires a profile or formula record"):
         CatalogLock.create(catalog, SCHEMA)
     with pytest.raises(KeyError, match="schema/missing"):
         CatalogLock.create(catalog, PROFILE, aliases=["catalog:demo/schema/missing"])

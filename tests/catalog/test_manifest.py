@@ -166,7 +166,7 @@ def test_text_is_not_a_manifest_source():
         ManifestReader.read(ENVELOPE, source_id=SOURCE_ID)
 
 
-@pytest.mark.parametrize("version", ["2", "1.0", "true", '"2"'])
+@pytest.mark.parametrize("version", ["3", "0", "1.0", "true", '"2"'])
 @pytest.mark.parametrize("later_error", ["", "mystery = 1\n"])
 def test_unsupported_version_has_precedence(version, later_error):
     with pytest.raises(CatalogCompatibilityError) as caught:

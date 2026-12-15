@@ -15,7 +15,7 @@ requires-python = ">=3.11"
 # Minimal, pure-Python base dependencies; optional extras may contain compiled packages. elementpath
 # supplies the XSD regular-expression translator used to enforce the
 # xs:pattern facet.
-dependencies = ["defusedxml>=0.7.1,<1", "elementpath>=4.7,<6"]
+dependencies = ["defusedxml>=0.7.1,<1", "elementpath>=4.7,<6", "packaging>=24,<27"]
 keywords = ["xml", "xsd", "relaxng", "schematron", "xslt", "schema", "validation"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -32,6 +32,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+bundles = ["backports.zstd>=1.9,<2; python_version < '3.14'"]
 jsonschema = ["jsonschema>=4.25,<5"]
 pydantic = ["pydantic>=2.12.5,<3"]
 arrow = ["pyarrow>=22"]
@@ -72,6 +73,12 @@ dev = [
     # declared here rather than inherited through pre-commit.
     "pyyaml>=6",
     "pytest-xdist>=3.8",
+    # Test provisioning for the optional bundle codec on Python versions
+    # without stdlib Zstandard; end users install pyxsd[bundles] instead.
+    "backports.zstd>=1.9,<2; python_version < '3.14'",
+    # The official catalog is part of the core development environment so
+    # discovery and pipeline CLI tests exercise the shipped records.
+    "pyxsd-catalog",
 ]
 docs = [
     "sphinx>=8.2",
@@ -87,7 +94,10 @@ examples-duckdb = ["duckdb>=1.4,<2"]
 examples-polars = ["polars>=1.32,<2"]
 examples-matplotlib = ["matplotlib>=3.9,<4"]
 examples-fastapi = ["fastapi>=0.115,<1", "uvicorn>=0.32,<1"]
-examples-reportlab = ["reportlab>=4,<5"]
+examples-xrechnung = ["pyxsd-catalog[xrechnung]"]
+
+[tool.uv.sources]
+pyxsd-catalog = { path = "catalog" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pyxsd"]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Set
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -16,11 +16,14 @@ from pyxsd.catalog.errors import (
     CatalogLockError,
 )
 from pyxsd.catalog.fetch import _resolve_record
+from pyxsd.catalog.formulas import ResolvedFormula, _closure, resolve_formula
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef, _token
 from pyxsd.catalog.overlays import ProfileOverlay, ResolvedProfile
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import (
     CatalogRecord,
+    FormulaRecord,
+    ImplementationRecord,
     ManifestProvenance,
     ProfileRecord,
     ResourceRecord,
@@ -33,14 +36,21 @@ from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.resources import ResolvedResource
 from pyxsd.remote import RemoteResourcePolicy
 
-__all__ = ["CatalogLock", "LockChange", "LockUpdate", "LockedResolution"]
+__all__ = ["CatalogLock", "LockChange", "LockUpdate", "LockedResolution", "select_lock"]
 
 _PLANE = "pyxsd.catalog"
 _VERSION = 1
+# Written only when a formula or implementation selection is recorded.
+_FORMULA_VERSION = 2
 _TOP_KEYS = ("aliases", "lock_version", "manifests", "overlay", "plane", "profile", "resources")
+_FORMULA_KEYS = ("formula", "implementation", "records", "resource_refs", "steps")
+_V2_KEYS = (*_TOP_KEYS, *_FORMULA_KEYS)
 _Leaf = str | int | None
 _Origins = tuple[tuple[str, ...], ...]
 _ProfileSelection = str | CatalogRef | CatalogId | ProfileRecord
+_Selection = _ProfileSelection | FormulaRecord
+_ImplementationSelection = str | CatalogRef | CatalogId | ImplementationRecord
+_SELECTION_RECORDS = (ProfileRecord, FormulaRecord, ImplementationRecord)
 _T = TypeVar("_T")
 
 
@@ -74,13 +84,21 @@ class _Resource(NamedTuple):
     url: str | None
 
 
+class _Target(NamedTuple):
+    """A resolved lock selection: a profile, or a formula with an implementation."""
+
+    profile: ProfileRecord | None
+    formula: ResolvedFormula | None
+    implementation: ImplementationRecord | None
+
+
 @dataclass(frozen=True, slots=True)
 class LockChange:
     """One leaf difference at a JSON Pointer into a catalog lock.
 
     ``kind`` describes an ``"added"``, ``"removed"``, or ``"changed"`` leaf.
-    Absent values are represented by ``None``; origin chains are represented
-    by compact JSON strings.
+    Absent values are represented by ``None``; origin chains and record lists
+    are represented by compact JSON strings.
     """
 
     pointer: str
@@ -91,17 +109,22 @@ class LockChange:
 
 @dataclass(frozen=True, slots=True, init=False)
 class LockedResolution:
-    """The profile, applied overlay, aliases and resources read from a lock.
+    """The selection, applied overlay, aliases and resources read from a lock.
 
-    Aliases are read-only and resources are in canonical ID order. Obtain
-    this value through :meth:`CatalogLock.resolve`; direct construction
-    raises :exc:`TypeError`.
+    A version-1 lock sets ``profile`` and ``overlay``. A version-2 lock sets
+    ``formula``, the resolved :class:`~pyxsd.catalog.ResolvedFormula`, and
+    ``implementation``, which is the selected implementation or ``None``
+    when the whole declared closure is locked. Aliases are read-only and
+    resources are in canonical ID order. Obtain this value through
+    :meth:`CatalogLock.resolve`; direct construction raises :exc:`TypeError`.
     """
 
-    profile: ProfileRecord
+    profile: ProfileRecord | None
     overlay: ResolvedProfile | None
     aliases: Mapping[str, CatalogId]
     resources: tuple[ResolvedResource, ...]
+    formula: ResolvedFormula | None
+    implementation: ImplementationRecord | None
 
     def __init__(self) -> None:
         raise TypeError("obtain a LockedResolution through CatalogLock.resolve()")
@@ -127,18 +150,27 @@ class CatalogLock:
     """Immutable, versioned evidence of one catalog and resource selection.
 
     The lock records resolved identities and digests. It never contains
-    provider releases, executable paths or environment data. Its canonical
-    JSON text defines equality and hashing. Obtain it through :meth:`create`,
-    :meth:`update` or :meth:`from_json`; direct construction raises
-    :exc:`TypeError`.
+    provider releases, executable paths or environment data. Version 1
+    records a profile selection. Version 2 records a formula and an optional
+    implementation together with its ordered step references, dependency
+    records, named resources, and content. It is written only for a formula
+    selection.
+    Its canonical JSON text defines equality and hashing. Obtain it through
+    :meth:`create`, :meth:`update` or :meth:`from_json`; direct construction
+    raises :exc:`TypeError`.
     """
 
     _text: str = field(repr=False)
-    _profile: _Profile = field(compare=False)
+    _profile: _Profile | None = field(compare=False)
     _aliases: Mapping[str, str] = field(compare=False)
     _manifests: Mapping[str, _Manifest] = field(compare=False)
     _overlay: _Overlay | None = field(compare=False)
     _resources: Mapping[str, _Resource] = field(compare=False)
+    _formula: CatalogId | None = field(compare=False)
+    _implementation: CatalogId | None = field(compare=False)
+    _records: tuple[str, ...] = field(compare=False)
+    _resource_refs: Mapping[str, str] = field(compare=False)
+    _steps: Mapping[str, tuple[str, ...]] = field(compare=False)
 
     def __init__(self) -> None:
         raise TypeError(
@@ -149,11 +181,16 @@ class CatalogLock:
     @classmethod
     def _new(
         cls,
-        profile: _Profile,
+        profile: _Profile | None,
         aliases: dict[str, str],
         manifests: dict[str, _Manifest],
         overlay: _Overlay | None,
         resources: dict[str, _Resource],
+        formula: CatalogId | None = None,
+        implementation: CatalogId | None = None,
+        records: Iterable[str] = (),
+        resource_refs: Mapping[str, str] | None = None,
+        steps: Mapping[str, tuple[str, ...]] | None = None,
     ) -> CatalogLock:
         lock = object.__new__(cls)
         object.__setattr__(lock, "_profile", profile)
@@ -161,6 +198,15 @@ class CatalogLock:
         object.__setattr__(lock, "_manifests", MappingProxyType(dict(sorted(manifests.items()))))
         object.__setattr__(lock, "_overlay", overlay)
         object.__setattr__(lock, "_resources", MappingProxyType(dict(sorted(resources.items()))))
+        object.__setattr__(lock, "_formula", formula)
+        object.__setattr__(lock, "_implementation", implementation)
+        object.__setattr__(lock, "_records", tuple(records))
+        object.__setattr__(
+            lock,
+            "_resource_refs",
+            MappingProxyType(dict(sorted((resource_refs or {}).items()))),
+        )
+        object.__setattr__(lock, "_steps", MappingProxyType(dict(steps or {})))
         text = json.dumps(
             lock._document(), ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True
         )
@@ -168,26 +214,43 @@ class CatalogLock:
         return lock
 
     def _document(self) -> dict[str, object]:
-        return {
-            "lock_version": _VERSION,
+        document: dict[str, object] = {
+            "lock_version": self.version,
             "plane": _PLANE,
-            "profile": self._profile._asdict(),
+            "profile": None if self._profile is None else self._profile._asdict(),
             "aliases": dict(self._aliases),
             "manifests": {key: value._asdict() for key, value in self._manifests.items()},
             "overlay": None if self._overlay is None else self._overlay._asdict(),
             "resources": {key: value._asdict() for key, value in self._resources.items()},
         }
+        if self._formula is not None:
+            document.update(
+                formula=str(self._formula),
+                implementation=(
+                    None if self._implementation is None else str(self._implementation)
+                ),
+                records=list(self._records),
+                resource_refs=dict(self._resource_refs),
+                steps={key: list(value) for key, value in self._steps.items()},
+            )
+        return document
+
+    @property
+    def version(self) -> int:
+        """Return the lock document's version."""
+        return _VERSION if self._formula is None else _FORMULA_VERSION
 
     def to_json(self) -> str:
-        """Return canonical format-1 JSON text with a final newline."""
+        """Return the canonical JSON text of the lock's version with a final newline."""
         return self._text
 
     @classmethod
     def from_json(cls, document: str | bytes | bytearray) -> CatalogLock:
-        """Read a format-1 lock from text or strict UTF-8 bytes.
+        """Read a format-1 or format-2 lock from text or strict UTF-8 bytes.
 
         The reader rejects duplicate keys and validates all fields before
-        producing a canonical lock.
+        producing a canonical lock. A version-1 lock reads and re-emits
+        byte for byte, exactly as before formula records existed.
 
         :raises TypeError: ``document`` is not text, bytes or a bytearray.
         :raises CatalogLockError: The document is malformed or unsupported.
@@ -201,71 +264,103 @@ class CatalogLock:
             raise TypeError("document must be a str, bytes or bytearray")
         data = _read_json(document)
         version = data.get("lock_version")
-        if type(version) is not int or version != _VERSION:
+        if type(version) is not int or version not in (_VERSION, _FORMULA_VERSION):
             raise CatalogLockError(
-                f"unsupported lock version {version!r}; this pyxsd reads lock version 1",
+                f"unsupported lock version {version!r}; this pyxsd reads lock versions 1 and 2",
                 pointer="/lock_version",
             )
-        _check_keys(data, _TOP_KEYS, "")
+        _check_keys(data, _TOP_KEYS if version == _VERSION else _V2_KEYS, "")
         if data["plane"] != _PLANE:
             raise CatalogLockError(f"the lock plane must be {_PLANE!r}", pointer="/plane")
-        profile = _read_profile(data["profile"])
-        aliases = _read_aliases(data["aliases"])
-        manifests = _read_manifests(data["manifests"], profile)
-        overlay = _read_overlay(data["overlay"], profile)
+        aliases = _read_aliases(data["aliases"], legacy=version == _VERSION)
         resources = _read_resources(data["resources"])
-        return cls._new(profile, aliases, manifests, overlay, resources)
+        if version == _VERSION:
+            profile = _read_profile(data["profile"])
+            return cls._new(
+                profile,
+                aliases,
+                _read_manifests(data["manifests"], profile),
+                _read_overlay(data["overlay"], profile),
+                resources,
+            )
+        formula, implementation, records, resource_refs = _read_formula_selection(data)
+        return cls._new(
+            None,
+            aliases,
+            _read_manifests(data["manifests"], None),
+            None,
+            resources,
+            formula,
+            implementation,
+            records,
+            resource_refs,
+            _read_steps(data["steps"]),
+        )
 
     @classmethod
     def create(
         cls,
         catalog: Catalog,
-        profile: _ProfileSelection,
+        profile: _Selection,
         *,
         aliases: Iterable[str] = (),
         overlay: ProfileOverlay | None = None,
         resources: Iterable[ResolvedResource] = (),
+        implementation: _ImplementationSelection | None = None,
     ) -> CatalogLock:
         """Record one resolved selection without reading resources or writing files.
 
-        ``profile`` names a full catalog ID or is the catalog's own profile
-        record. Alias keys must already resolve in the catalog. Resource
-        views must already have been verified against catalog source pins.
+        ``profile`` names a profile or a formula by full catalog ID or as the
+        catalog's own record. A profile cannot take ``implementation``. A
+        formula without one locks its full declared closure: every
+        implementation, the records they depend on, and all declared
+        content. With one, only that implementation and what it nests are
+        locked. Alias keys must already resolve in the catalog. Resource
+        views must already have been verified against catalog source pins,
+        belong to the locked content, and may be omitted; a locked resource
+        without a view is recorded from its catalog pins.
 
         :raises TypeError: An argument has an unsupported type.
         :raises KeyError: A selected record, alias or alias target is absent.
-        :raises CatalogIdentityError: The profile reference is invalid.
+        :raises CatalogIdentityError: A reference is invalid.
         :raises CatalogDefinitionError: A selected record has the wrong kind.
-        :raises CatalogConflict: The overlay, resource pin or manifest evidence conflicts.
-        :raises ValueError: A resource view lacks a catalog record or repeats one.
+        :raises CatalogConflict: The overlay, a resource pin or the manifest
+            evidence conflicts.
+        :raises ValueError: ``implementation`` is given with a profile, does
+            not implement the formula, or a resource view is outside the
+            locked content.
         """
         _check_catalog(catalog)
         keys = _alias_keys(aliases)
         _check_overlay(overlay)
         views = _views(resources)
-        record = _select_profile(catalog, profile)
-        return cls._record_selection(catalog, record, keys, overlay, views)
+        target = select_lock(catalog, profile, implementation)
+        return cls._record_selection(catalog, target, keys, overlay, views)
 
     @classmethod
     def _record_selection(
         cls,
         catalog: Catalog,
-        profile: ProfileRecord,
+        target: _Target,
         aliases: Iterable[str],
         overlay: ProfileOverlay | None,
         views: tuple[ResolvedResource, ...],
     ) -> CatalogLock:
-        provenance = _provenance(profile)
-        locked_profile = _Profile(str(profile.id), provenance.source_id)
+        profile = target.profile
+        if profile is None:
+            formula = target.formula
+            assert formula is not None
+            if overlay is not None:
+                raise CatalogConflict(
+                    f"the overlay {overlay.overlay_id!r} targets {overlay.base_id}, "
+                    f"got {formula.formula.id}"
+                )
+            return cls._record_formula(catalog, target, aliases, views)
         locked_overlay = None
         if overlay is not None:
             overlay.apply(profile)
             locked_overlay = _overlay_entry(overlay)
-        locked_aliases = {}
-        for key in sorted(set(aliases)):
-            target = catalog.aliases[key]
-            catalog.get(CatalogId.parse(target))
-            locked_aliases[key] = target
+        locked_aliases = _read_aliases(_locked_aliases(catalog, aliases), legacy=True)
         locked_resources: dict[str, _Resource] = {}
         for identity, view in _index_views(views).items():
             record = catalog.get(identity)
@@ -278,16 +373,54 @@ class CatalogLock:
                     f"the resolved resource {identity} was verified against {view.source_digest}, "
                     f"the catalog records {record.sha256}"
                 )
-            locked_resources[identity] = _Resource(
-                view.archive_entry,
-                view.digest if view.archive_entry is not None else None,
-                _origins(view) if record.url is not None else (),
-                record.path,
-                record.sha256,
-                record.url,
-            )
-        manifests = _contributing_manifests(catalog, profile, locked_aliases, locked_resources)
-        return cls._new(locked_profile, locked_aliases, manifests, locked_overlay, locked_resources)
+            locked_resources[identity] = _resource_entry(record, view)
+        provenance = _provenance(profile)
+        manifests = _contributing_manifests(catalog, (profile,), locked_aliases, locked_resources)
+        return cls._new(
+            _Profile(str(profile.id), provenance.source_id),
+            locked_aliases,
+            manifests,
+            locked_overlay,
+            locked_resources,
+        )
+
+    @classmethod
+    def _record_formula(
+        cls,
+        catalog: Catalog,
+        target: _Target,
+        aliases: Iterable[str],
+        views: tuple[ResolvedResource, ...],
+        *,
+        previous: CatalogLock | None = None,
+    ) -> CatalogLock:
+        resolved = target.formula
+        implementation = target.implementation
+        assert resolved is not None
+        closure = _closure(catalog, resolved, implementation)
+        indexed = _index_views(views)
+        if previous is not None:
+            current_resources = {str(record.id) for record in closure.resources}
+            _check_update_views(current_resources, indexed)
+            dropped = previous._resources.keys() - current_resources
+            aliases = tuple(key for key, value in previous._aliases.items() if value not in dropped)
+        locked_aliases = _locked_aliases(catalog, aliases)
+        locked_resources = _locked_resources(catalog, indexed, closure.resources)
+        manifests = _contributing_manifests(
+            catalog, (*closure.selections, *closure.records), locked_aliases, locked_resources
+        )
+        return cls._new(
+            None,
+            locked_aliases,
+            manifests,
+            None,
+            locked_resources,
+            resolved.formula.id,
+            None if implementation is None else implementation.id,
+            tuple(str(record.id) for record in closure.records),
+            {name: str(record.id) for name, record in resolved.resources.items()},
+            closure.steps,
+        )
 
     def verify(
         self,
@@ -298,29 +431,49 @@ class CatalogLock:
     ) -> tuple[LockChange, ...]:
         """Check the selected inputs and return informational changes.
 
-        This method never rewrites the lock or reads resources. Supplied
-        views are checked against the lock and their origin changes are
-        reported. Checks stop at the first normative mismatch.
+        This method never rewrites the lock, reads a resource, or probes an
+        installed tool. Supplied views are checked against the lock and their
+        origin changes are reported. A version-2 lock is checked against the
+        current formula: its selection must still resolve, and the records
+        and content it depends on must match the lock. Checks stop at the
+        first normative mismatch.
 
         :raises TypeError: An argument has an unsupported type.
         :raises CatalogLockError: A normative field no longer matches.
         :raises CatalogConflict: A contributing manifest identity is ambiguous.
+        :raises CatalogDefinitionError: A locked formula no longer resolves.
         :raises KeyError: A supplied resource view's record is not locked.
         :raises ValueError: A view lacks its catalog record or repeats one.
         """
+        changes, _ = self._verify(catalog, overlay, resources)
+        return changes
+
+    def _verify(
+        self,
+        catalog: Catalog,
+        overlay: ProfileOverlay | None,
+        resources: Iterable[ResolvedResource],
+    ) -> tuple[tuple[LockChange, ...], _Target]:
         _check_catalog(catalog)
         _check_overlay(overlay)
         views = _views(resources)
-        profile = self._check_profile(catalog)
+        if self._formula is None:
+            profile = self._check_profile(catalog)
+            selected: tuple[CatalogRecord, ...] = (profile,)
+            target = _Target(profile, None, None)
+        else:
+            selected, target = self._check_formula(catalog)
         self._check_aliases(catalog)
         self._check_overlay(overlay)
         self._check_resource_records(catalog)
         changes = self._check_resource_views(views)
-        changes.extend(self._check_manifests(catalog, profile))
-        return _sorted_changes(changes)
+        changes.extend(self._check_manifests(catalog, selected))
+        return _sorted_changes(changes), target
 
     def _check_profile(self, catalog: Catalog) -> ProfileRecord:
-        identity, locked = self._profile
+        profile = self._profile
+        assert profile is not None
+        identity, locked = profile
         record = catalog.records.get(CatalogId.parse(identity))
         if record is None:
             raise CatalogLockError(
@@ -335,6 +488,104 @@ class CatalogLock:
             f"the locked profile {identity} is now declared by {current}, the lock records {locked}",
         )
         return record
+
+    def _selection(
+        self, catalog: Catalog, record: FormulaRecord
+    ) -> tuple[ResolvedFormula, ImplementationRecord | None]:
+        """Resolve the locked formula and check the locked implementation."""
+        formula = self._formula
+        assert formula is not None
+        resolved = resolve_formula(catalog, record)
+        locked = self._implementation
+        if locked is None:
+            return resolved, None
+        chosen = catalog.records.get(locked)
+        if chosen is None:
+            raise CatalogLockError(
+                f"the locked implementation {locked} is not in the catalog",
+                pointer="/implementation",
+            )
+        if chosen not in resolved.implementations:
+            raise CatalogLockError(
+                f"the locked implementation {locked} does not implement the formula {formula}",
+                pointer="/implementation",
+            )
+        return resolved, chosen
+
+    def _check_formula(self, catalog: Catalog) -> tuple[tuple[CatalogRecord, ...], _Target]:
+        """Check a version-2 selection and return the records it depends on."""
+        formula = self._formula
+        record = None if formula is None else catalog.records.get(formula)
+        if record is None:
+            raise CatalogLockError(
+                f"the locked formula {formula} is not in the catalog", pointer="/formula"
+            )
+        assert isinstance(record, FormulaRecord)
+        resolved, implementation = self._selection(catalog, record)
+        closure = _closure(catalog, resolved, implementation)
+        for index, identity in enumerate(self._records):
+            if catalog.records.get(CatalogId.parse(identity)) is None:
+                raise CatalogLockError(
+                    f"the locked record {identity} is not in the catalog",
+                    pointer=_pointer("/records", index),
+                )
+        for name, locked in self._resource_refs.items():
+            pointer = _pointer("/resource_refs", name)
+            if name not in resolved.resources:
+                raise CatalogLockError(
+                    f"the formula {formula} no longer names the resource {name!r}",
+                    pointer=pointer,
+                )
+            current = str(resolved.resources[name].id)
+            _compare(
+                locked,
+                current,
+                pointer,
+                f"the formula resource {name!r} now resolves to {current}, "
+                f"the lock records {locked}",
+            )
+        missing_refs = sorted(resolved.resources.keys() - self._resource_refs.keys())
+        if missing_refs:
+            name = missing_refs[0]
+            raise CatalogLockError(
+                f"the lock does not record the formula resource {name!r}",
+                pointer=_pointer("/resource_refs", name),
+            )
+        current_records = {str(item.id) for item in closure.records}
+        current_resources = {str(item.id) for item in closure.resources}
+        added = sorted(current_records - set(self._records))
+        if added:
+            raise CatalogLockError(
+                f"the formula selection now depends on the record {added[0]}, "
+                "which the lock does not record",
+                pointer="/records",
+            )
+        removed = sorted(set(self._records) - current_records)
+        if removed:
+            first = removed[0]
+            raise CatalogLockError(
+                f"the locked record {first} no longer contributes to this selection",
+                pointer=_pointer("/records", self._records.index(first)),
+            )
+        added = sorted(current_resources - set(self._resources))
+        if added:
+            raise CatalogLockError(
+                f"the formula selection now requires the resource {added[0]}, "
+                "which the lock does not record",
+                pointer="/resources",
+            )
+        removed = sorted(set(self._resources) - current_resources)
+        if removed:
+            raise CatalogLockError(
+                f"the locked resource {removed[0]} no longer contributes to this selection",
+                pointer=_pointer("/resources", removed[0]),
+            )
+        if self._steps != closure.steps:
+            raise CatalogLockError(
+                "the formula selection's resolved step order differs from the lock",
+                pointer="/steps",
+            )
+        return (*closure.selections, *closure.records), _Target(None, resolved, implementation)
 
     def _check_aliases(self, catalog: Catalog) -> None:
         for key, locked in self._aliases.items():
@@ -451,14 +702,16 @@ class CatalogLock:
                     LockChange(
                         f"{pointer}/origins",
                         "changed",
-                        _origins_json(locked.origins),
-                        _origins_json(origins),
+                        _compact_json(locked.origins),
+                        _compact_json(origins),
                     )
                 )
         return changes
 
-    def _check_manifests(self, catalog: Catalog, profile: ProfileRecord) -> list[LockChange]:
-        manifests = _contributing_manifests(catalog, profile, self._aliases, self._resources)
+    def _check_manifests(
+        self, catalog: Catalog, selected: tuple[CatalogRecord, ...]
+    ) -> list[LockChange]:
+        manifests = _contributing_manifests(catalog, selected, self._aliases, self._resources)
         changes = []
         for key, locked in self._manifests.items():
             pointer = _pointer("/manifests", key)
@@ -487,6 +740,14 @@ class CatalogLock:
                         current.distribution_version,
                     )
                 )
+        if self._formula is not None:
+            # Every manifest that contributes to a v2 selection must be locked.
+            unlisted = sorted(manifests.keys() - self._manifests.keys())
+            if unlisted:
+                raise CatalogLockError(
+                    f"the manifest {unlisted[0]} contributes to this selection but is not locked",
+                    pointer="/manifests",
+                )
         return changes
 
     def resolve(
@@ -500,18 +761,20 @@ class CatalogLock:
 
         If resources are locked, ``policy`` must belong to ``catalog``. Each
         read is a standalone schema read. Policy refusals, unavailable
-        resources and content verification errors propagate unchanged.
+        resources and content verification errors propagate unchanged. A
+        version-1 lock resolves its profile; a version-2 lock resolves its
+        formula and implementation without probing any installed tool.
 
         :raises CatalogLockError: The lock or a read member digest does not match.
         :raises TypeError: An argument has an unsupported type.
         :raises ValueError: A required policy is absent or belongs to another catalog.
         """
-        self.verify(catalog, overlay=overlay)
+        _, target = self._verify(catalog, overlay, ())
         if policy is not None and not isinstance(policy, CatalogResourcePolicy):
             raise TypeError("policy must be a CatalogResourcePolicy or None")
-        profile = catalog.get(self._profile.id)
-        assert isinstance(profile, ProfileRecord)
-        applied_overlay = None if overlay is None else overlay.apply(profile)
+        applied_overlay = None
+        if target.profile is not None and overlay is not None:
+            applied_overlay = overlay.apply(target.profile)
         aliases = {key: CatalogId.parse(catalog.aliases[key]) for key in self._aliases}
         resources: tuple[ResolvedResource, ...] = ()
         if self._resources:
@@ -524,10 +787,12 @@ class CatalogLock:
                 raise ValueError("policy.catalog is not the catalog being resolved")
             resources = self._read_resources(policy)
         result = object.__new__(LockedResolution)
-        object.__setattr__(result, "profile", profile)
+        object.__setattr__(result, "profile", target.profile)
         object.__setattr__(result, "overlay", applied_overlay)
         object.__setattr__(result, "aliases", MappingProxyType(aliases))
         object.__setattr__(result, "resources", resources)
+        object.__setattr__(result, "formula", target.formula)
+        object.__setattr__(result, "implementation", target.implementation)
         return result
 
     def _read_resources(self, policy: CatalogResourcePolicy) -> tuple[ResolvedResource, ...]:
@@ -559,10 +824,11 @@ class CatalogLock:
     ) -> LockUpdate:
         """Re-record the same selection and list its leaf changes.
 
-        Supply the same overlay ID and resource IDs, now resolved against the
-        current catalog. Use :meth:`create` to change which items are locked.
-        Update preserves the original lock and refreshes informational
-        fields in the returned lock.
+        Supply the same overlay ID and current resource views. A version-1
+        lock keeps its resource IDs. A version-2 lock keeps its formula,
+        implementation, and version, and uses the views of the resources the
+        selection currently depends on. Update preserves the original lock
+        and refreshes informational fields in the returned lock.
 
         :raises ValueError: The overlay or resource selection differs.
         :raises TypeError: An argument has an unsupported type.
@@ -579,19 +845,16 @@ class CatalogLock:
                 f"update() keeps the locked selection; expected overlay {locked_name!r}, "
                 f"got {current_name!r}; use CatalogLock.create()"
             )
-        indexed = _index_views(views)
-        for identity in self._resources:
-            if identity not in indexed:
-                raise ValueError(
-                    f"update() needs the current resolution of the resource {identity}"
-                )
-        for identity in sorted(indexed):
-            if identity not in self._resources:
-                raise ValueError(
-                    f"update() keeps the locked selection; the resource {identity} is not locked"
-                )
-        profile = _select_profile(catalog, self._profile.id)
-        lock = self._record_selection(catalog, profile, self._aliases, overlay, views)
+        formula = self._formula
+        if formula is None:
+            _check_update_views(self._resources.keys(), _index_views(views))
+            locked = self._profile
+            assert locked is not None
+            target = select_lock(catalog, locked.id)
+            lock = self._record_selection(catalog, target, self._aliases, overlay, views)
+        else:
+            target = select_lock(catalog, formula, self._implementation)
+            lock = self._record_formula(catalog, target, self._aliases, views, previous=self)
         changes = _document_changes(self._document(), lock._document())
         result = object.__new__(LockUpdate)
         object.__setattr__(result, "lock", lock)
@@ -678,19 +941,24 @@ def _nonblank(value: object, pointer: str, label: str) -> str:
     return value
 
 
-def _catalog_id(value: object, pointer: str, kind: CatalogKind | None = None) -> CatalogId:
+def _catalog_id(
+    value: object, pointer: str, kind: CatalogKind | None = None, *, legacy: bool = False
+) -> CatalogId:
     text = _string(value, pointer, "value")
     try:
-        identity = CatalogId.parse(text)
+        identity = CatalogId._parse(text, legacy=legacy)
     except CatalogIdentityError as exc:
         raise CatalogLockError(exc.message, pointer=pointer) from exc
     if kind is not None and identity.kind is not kind:
-        if kind is CatalogKind.PROFILE:
-            message = "the locked selection must be a profile"
-        else:
-            assert kind is CatalogKind.RESOURCE
-            message = "locked resources must be resource records"
-        raise CatalogLockError(f"{message}; {text!r} is a {identity.kind.value}", pointer=pointer)
+        messages = {
+            CatalogKind.PROFILE: "the locked selection must be a profile",
+            CatalogKind.RESOURCE: "locked resources must be resource records",
+            CatalogKind.FORMULA: "the locked formula must be a formula record",
+            CatalogKind.IMPLEMENTATION: "the locked implementation must be an implementation record",
+        }
+        raise CatalogLockError(
+            f"{messages[kind]}; {text!r} is a {identity.kind.value}", pointer=pointer
+        )
     return identity
 
 
@@ -722,18 +990,18 @@ def _read_profile(value: object) -> _Profile:
     return _Profile(str(identity), _nonblank(data["manifest"], "/profile/manifest", "manifest"))
 
 
-def _read_aliases(value: object) -> dict[str, str]:
+def _read_aliases(value: object, *, legacy: bool) -> dict[str, str]:
     data = _object(value, "/aliases")
     aliases = {}
     for key in sorted(data):
         pointer = _pointer("/aliases", key)
         try:
-            ref = CatalogRef.parse(key)
+            ref = CatalogRef._parse(key, legacy=legacy)
         except CatalogIdentityError as exc:
             raise CatalogLockError(exc.message, pointer=pointer) from exc
         if ref.revision is not None:
             raise CatalogLockError("the locked alias key must be unversioned", pointer=pointer)
-        target = _catalog_id(data[key], pointer)
+        target = _catalog_id(data[key], pointer, legacy=legacy)
         if target.namespace != ref.namespace or target.kind != ref.kind:
             raise CatalogLockError(
                 f"the locked alias {key} and target {target} must have the same namespace and kind",
@@ -743,9 +1011,9 @@ def _read_aliases(value: object) -> dict[str, str]:
     return aliases
 
 
-def _read_manifests(value: object, profile: _Profile) -> dict[str, _Manifest]:
+def _read_manifests(value: object, profile: _Profile | None) -> dict[str, _Manifest]:
     data = _object(value, "/manifests")
-    if profile.manifest not in data:
+    if profile is not None and profile.manifest not in data:
         raise CatalogLockError(
             f"the locked profile's manifest {profile.manifest!r} is not listed",
             pointer="/profile/manifest",
@@ -867,6 +1135,85 @@ def _read_origins(value: object, pointer: str) -> _Origins:
     return tuple(chains)
 
 
+def _read_formula_selection(
+    data: dict[str, object],
+) -> tuple[CatalogId, CatalogId | None, tuple[str, ...], dict[str, str]]:
+    """Read the formula, implementation, record, and named-resource fields."""
+    if data["profile"] is not None:
+        raise CatalogLockError(
+            "a version-2 lock records a formula selection; profile must be null",
+            pointer="/profile",
+        )
+    if data["overlay"] is not None:
+        raise CatalogLockError(
+            "a version-2 lock records a formula selection; overlay must be null",
+            pointer="/overlay",
+        )
+    if data["formula"] is None:
+        raise CatalogLockError("a version-2 lock must record a formula", pointer="/formula")
+    formula = _catalog_id(data["formula"], "/formula", CatalogKind.FORMULA)
+    implementation = (
+        None
+        if data["implementation"] is None
+        else _catalog_id(data["implementation"], "/implementation", CatalogKind.IMPLEMENTATION)
+    )
+    return (
+        formula,
+        implementation,
+        _read_records(data["records"], formula, implementation),
+        _read_resource_refs(data["resource_refs"]),
+    )
+
+
+def _read_records(
+    value: object, formula: CatalogId, implementation: CatalogId | None
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise CatalogLockError("records must be an array", pointer="/records")
+    records: set[str] = set()
+    for index, item in enumerate(value):
+        pointer = _pointer("/records", index)
+        identity = _catalog_id(item, pointer)
+        if identity in (formula, implementation):
+            raise CatalogLockError(
+                f"the locked records list must not repeat {identity}; it has its own field",
+                pointer=pointer,
+            )
+        if str(identity) in records:
+            raise CatalogLockError(f"the locked records list repeats {identity}", pointer=pointer)
+        records.add(str(identity))
+    return tuple(sorted(records))
+
+
+def _read_resource_refs(value: object) -> dict[str, str]:
+    data = _object(value, "/resource_refs")
+    refs = {}
+    for name in sorted(data):
+        pointer = _pointer("/resource_refs", name)
+        _nonblank(name, pointer, "resource name")
+        refs[name] = str(_catalog_id(data[name], pointer, CatalogKind.RESOURCE))
+    return refs
+
+
+def _read_steps(value: object) -> dict[str, tuple[str, ...]]:
+    data = _object(value, "/steps")
+    steps = {}
+    for identity, chain in data.items():
+        pointer = _pointer("/steps", identity)
+        _catalog_id(identity, pointer, CatalogKind.IMPLEMENTATION)
+        if not isinstance(chain, list) or not chain:
+            raise CatalogLockError("expected a non-empty array of steps", pointer=pointer)
+        resolved = []
+        for index, item in enumerate(chain):
+            at = _pointer(pointer, index)
+            step = _catalog_id(item, at)
+            if step.kind not in (CatalogKind.TRANSFORM, CatalogKind.IMPLEMENTATION):
+                raise CatalogLockError("a step must be a transform or implementation", pointer=at)
+            resolved.append(str(step))
+        steps[identity] = tuple(resolved)
+    return steps
+
+
 def _check_catalog(catalog: Catalog) -> None:
     if not isinstance(catalog, Catalog):
         raise TypeError("catalog must be a Catalog")
@@ -918,17 +1265,134 @@ def _index_views(views: tuple[ResolvedResource, ...]) -> dict[str, ResolvedResou
     return entries
 
 
-def _select_profile(catalog: Catalog, profile: _ProfileSelection) -> ProfileRecord:
-    if isinstance(profile, ProfileRecord):
-        if catalog.get(profile.id) is not profile:
-            raise KeyError(str(profile.id))
-        return profile
-    record = catalog.get(profile)
-    if not isinstance(record, ProfileRecord):
+def _check_update_views(expected: Set[str], indexed: Mapping[str, ResolvedResource]) -> None:
+    missing = sorted(expected - indexed.keys())
+    if missing:
+        raise ValueError(f"update() needs the current resolution of the resource {missing[0]}")
+    extra = sorted(indexed.keys() - expected)
+    if extra:
+        raise ValueError(
+            f"update() keeps the locked selection; the resource {extra[0]} is not locked"
+        )
+
+
+def _selected(
+    catalog: Catalog,
+    selection: _Selection | _ImplementationSelection,
+    kinds: tuple[type[CatalogRecord], ...],
+    requirement: str,
+) -> CatalogRecord:
+    """Return the catalog's own record a selection names, requiring its kind.
+
+    ``requirement`` names the accepted records with their article.
+    """
+    if isinstance(selection, _SELECTION_RECORDS):
+        if catalog.get(selection.id) is not selection:
+            raise KeyError(str(selection.id))
+        record: CatalogRecord = selection
+    else:
+        record = catalog.get(selection)
+    if not isinstance(record, kinds):
         raise CatalogDefinitionError(
-            f"CatalogLock requires a profile record; {record.id} is a {record.id.kind.value}"
+            f"CatalogLock requires {requirement} record; {record.id} is a {record.id.kind.value}"
         )
     return record
+
+
+def select_lock(
+    catalog: Catalog,
+    selection: _Selection,
+    implementation: _ImplementationSelection | None = None,
+) -> _Target:
+    """Resolve the records a lock selection names.
+
+    ``selection`` is a profile or a formula, by full catalog ID or as the
+    catalog's own record. A profile cannot take ``implementation``. A formula
+    is resolved through :func:`~pyxsd.catalog.resolve_formula`, and a selected
+    ``implementation`` must be one of its implementations. :meth:`CatalogLock.create`
+    and :meth:`CatalogLock.update` resolve selections here, and the CLI and
+    the MCP lock tool call this before recording, so every surface reports
+    the same diagnostics for the same selection. Nothing is read or probed.
+
+    :raises TypeError: ``catalog``, ``selection``, or ``implementation`` has an
+        unsupported type.
+    :raises KeyError: A selected record is absent, or is a copy of one.
+    :raises CatalogIdentityError: A reference is malformed.
+    :raises CatalogDefinitionError: A selection has the wrong kind, or the
+        formula or one of its implementation chains does not resolve.
+    :raises ValueError: ``implementation`` is given with a profile, or does
+        not implement the formula.
+    """
+    _check_catalog(catalog)
+    record = _selected(catalog, selection, (ProfileRecord, FormulaRecord), "a profile or formula")
+    if isinstance(record, ProfileRecord):
+        if implementation is not None:
+            raise ValueError(
+                f"an implementation selector requires a formula selection; {record.id} is a profile"
+            )
+        return _Target(record, None, None)
+    assert isinstance(record, FormulaRecord)
+    resolved = resolve_formula(catalog, record)
+    if implementation is None:
+        return _Target(None, resolved, None)
+    chosen = _selected(catalog, implementation, (ImplementationRecord,), "an implementation")
+    assert isinstance(chosen, ImplementationRecord)
+    if chosen not in resolved.implementations:
+        raise ValueError(
+            f"the implementation {chosen.id} does not implement the formula {record.id}"
+        )
+    return _Target(None, resolved, chosen)
+
+
+def _locked_aliases(catalog: Catalog, aliases: Iterable[str]) -> dict[str, str]:
+    locked: dict[str, str] = {}
+    for key in sorted(set(aliases)):
+        target = catalog.aliases[key]
+        catalog.get(CatalogId.parse(target))
+        locked[key] = target
+    return locked
+
+
+def _resource_entry(record: ResourceRecord, view: ResolvedResource | None) -> _Resource:
+    """Build the evidence of one locked resource from its record and any view."""
+    if view is None:
+        return _Resource(
+            record.archive_entry, record.entry_sha256, (), record.path, record.sha256, record.url
+        )
+    return _Resource(
+        view.archive_entry,
+        view.digest if view.archive_entry is not None else None,
+        _origins(view) if record.url is not None else (),
+        record.path,
+        record.sha256,
+        record.url,
+    )
+
+
+def _locked_resources(
+    catalog: Catalog,
+    indexed: dict[str, ResolvedResource],
+    records: Iterable[ResourceRecord],
+) -> dict[str, _Resource]:
+    """Record the content of a formula selection from its records and any views."""
+    locked: dict[str, _Resource] = {}
+    for record in records:
+        identity = str(record.id)
+        view = indexed.pop(identity, None)
+        if view is not None and view.source_digest != record.sha256:
+            raise CatalogConflict(
+                f"the resolved resource {identity} was verified against {view.source_digest}, "
+                f"the catalog records {record.sha256}"
+            )
+        locked[identity] = _resource_entry(record, view)
+    for identity in sorted(indexed):
+        extra = catalog.get(CatalogId.parse(identity))
+        if not isinstance(extra, ResourceRecord):
+            raise CatalogDefinitionError(
+                f"CatalogLock requires a resource record; {identity} is a {extra.id.kind.value}"
+            )
+        raise ValueError(f"the resource {identity} is not part of the locked formula selection")
+    return locked
 
 
 def _overlay_entry(overlay: ProfileOverlay) -> _Overlay:
@@ -981,11 +1445,11 @@ def _manifest_entry(provenance: ManifestProvenance) -> _Manifest:
 
 def _contributing_manifests(
     catalog: Catalog,
-    profile: ProfileRecord,
+    records: Iterable[CatalogRecord],
     aliases: Mapping[str, str],
     resources: Mapping[str, _Resource],
 ) -> dict[str, _Manifest]:
-    provenances = {_provenance(profile)}
+    provenances = {_provenance(record) for record in records}
     for key, target in aliases.items():
         provenances.update(catalog._lock_evidence.aliases.get(key, ()))
         provenances.add(_provenance(catalog.records[CatalogId.parse(target)]))
@@ -1034,8 +1498,9 @@ def _origins(view: ResolvedResource) -> _Origins:
     return tuple(origin.chain for origin in view.origins)
 
 
-def _origins_json(origins: _Origins) -> str:
-    return json.dumps(origins, ensure_ascii=False, separators=(",", ":"))
+def _compact_json(value: _Origins | list[str]) -> str:
+    """Render an array leaf, such as origin chains or a record list, compactly."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 def _sorted_changes(changes: Iterable[LockChange]) -> tuple[LockChange, ...]:
@@ -1048,8 +1513,8 @@ def _leaves(document: dict[str, object], pointer: str = "") -> dict[str, _Leaf]:
         child = _pointer(pointer, key)
         if isinstance(value, dict):
             leaves.update(_leaves(value, child))
-        elif isinstance(value, tuple):
-            leaves[child] = _origins_json(value)
+        elif isinstance(value, (tuple, list)):
+            leaves[child] = _compact_json(value)
         else:
             assert value is None or isinstance(value, (int, str))
             leaves[child] = value

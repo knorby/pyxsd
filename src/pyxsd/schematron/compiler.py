@@ -109,6 +109,7 @@ from pyxsd.xslt.expression_host import (
     HostedSequenceType,
     HostedTextValueTemplate,
     HostScope,
+    HostVariable,
     LanguageVersion,
     XsltExpressionHost,
 )
@@ -131,6 +132,14 @@ _KNOWN_UNSUPPORTED_BINDINGS = frozenset(
 
 #: Prefixes the expression host supplies itself or that XML reserves.
 _RESERVED_PREFIXES = frozenset({"xml", "xmlns", "xsl", "xs", "fn"})
+
+#: Host-supplied prefixes a schema may redeclare only for the host's own URI:
+#: the declaration then names the same namespace the host would supply, as
+#: upstream EN 16931 rules do for ``xs``. Any other URI would shadow the host.
+_HOST_PREFIX_URIS = {
+    "xs": "http://www.w3.org/2001/XMLSchema",
+    "fn": "http://www.w3.org/2005/xpath-functions",
+}
 
 
 def compile_expanded(
@@ -235,6 +244,8 @@ class _Compiler:
         self._parameter_wrappers: dict[str, SourceElement] = {}
         self._all_let_names: set[str] = set()
         self._host: XsltExpressionHost | None = None
+        self._global_variables: dict[str, HostVariable] = {}
+        self._conflicted_variables: set[str] = set()
 
     def compile(self) -> CompiledSchema:
         """Validate the source, build the host, and compile every definition."""
@@ -307,10 +318,13 @@ class _Compiler:
                 self._validate_namespace(child)
             elif name == LET_NAME:
                 self._validate_let(child)
+                self._hoist_let(child)
             elif name == PHASE_NAME:
                 self._validate_phase(child)
             elif name in (PATTERN_NAME, GROUP_NAME):
                 self._validate_pattern(child)
+                if name == PATTERN_NAME:
+                    self._collect_global_variables(child)
             elif name == DIAGNOSTICS_NAME:
                 if diagnostics_seen:
                     _fail(
@@ -424,19 +438,103 @@ class _Compiler:
                     continue
                 stack.extend(wrapper.children)
 
+    def _hoist_let(self, wrapper: SourceElement) -> None:
+        """Hoist one ``let`` to a host global with its lexical context.
+
+        The variable carries its declaration-site namespaces, ``as``
+        type, and base URI, so its ``select`` resolves in the library
+        exactly as it would lexically at the declaration site (including
+        references to other hoisted lets). A name declared with any
+        conflicting context is not hoisted: it remains usable only
+        lexically, exactly as without hoisting.
+        """
+        name = wrapper.attribute("name")
+        value = wrapper.attribute("value")
+        if name is None or value is None or name in self._conflicted_variables:
+            return
+        variable = HostVariable(
+            name,
+            value,
+            namespaces=dict(wrapper.element.in_scope_namespaces),
+            as_type=wrapper.attribute("as"),
+            base_uri=wrapper.base_uri,
+        )
+        existing = self._global_variables.get(name)
+        if existing is not None and existing != variable:
+            del self._global_variables[name]
+            self._conflicted_variables.add(name)
+            return
+        self._global_variables[name] = variable
+
+    def _hoistable_variables(self) -> dict[str, HostVariable]:
+        """Prune hoisted lets whose selects need non-hoisted variables.
+
+        A hoisted ``xsl:variable`` select may reference only other
+        hoisted lets: schema parameters and lexical lets stay available
+        to hosted expressions through their scopes, but they are not
+        library globals, so a let that references one cannot move into
+        the library (it would fail there with an undeclared variable).
+        Pruning is a fixpoint over textual ``$name`` references; a
+        reference inside a string literal can only over-prune, never
+        hoist a variable into a scope where it cannot resolve.
+        """
+        keep = dict(self._global_variables)
+        if any(variable.as_type is not None for variable in keep.values()):
+            # An invalid ``as`` type must fail at its declaration during
+            # lexical compilation, not inside the synthesized library
+            # variable (whose location would point at the library), so
+            # uncompilable types are pruned back to lexical handling.
+            checker = XsltExpressionHost.compile(
+                version=self._version, base_uri=self._root.base_uri
+            )
+            for name, variable in list(keep.items()):
+                if variable.as_type is None:
+                    continue
+                try:
+                    checker.sequence_type(
+                        variable.as_type,
+                        scope=HostScope(namespaces=variable.namespaces, base_uri=variable.base_uri),
+                    )
+                except Exception:
+                    del keep[name]
+        changed = True
+        while changed:
+            changed = False
+            for name, variable in list(keep.items()):
+                references = set(re.findall(r"\$([A-Za-z_][\w.\-]*(?::[^\s$]+)?)", variable.select))
+                if any(":" in reference or reference not in keep for reference in references):
+                    del keep[name]
+                    changed = True
+        return keep
+
+    def _collect_global_variables(self, pattern: SourceElement) -> None:
+        """Hoist ``let`` variables of a rule-less pattern to host globals.
+
+        A pattern without rules exists only to declare variables (the
+        KoSIT ``variable-pattern`` idiom). Embedded top-level XSLT
+        functions reference those lets as globals, so the host library
+        receives them as ``xsl:variable`` declarations.
+        """
+        if any(_name(child) == RULE_NAME for child in pattern.children):
+            return
+        for child in pattern.children:
+            if _name(child) != LET_NAME:
+                continue
+            self._hoist_let(child)
+
     def _validate_namespace(self, wrapper: SourceElement) -> None:
         """Validate one ``sch:ns`` declaration and add its binding."""
         prefix = wrapper.attribute("prefix")
         if prefix is None:
             _fail("a namespace declaration requires a prefix", wrapper)
         _require_ncname(prefix, wrapper, "namespace prefix")
-        if prefix in _RESERVED_PREFIXES:
-            _fail(f"the namespace prefix {prefix!r} is reserved", wrapper)
-        if prefix in self._namespaces:
-            _fail(f"duplicate namespace prefix {prefix!r}", wrapper)
         uri = wrapper.attribute("uri")
         if uri is None:
             _fail("a namespace declaration requires a uri", wrapper)
+        if prefix in _RESERVED_PREFIXES and _HOST_PREFIX_URIS.get(prefix) != uri:
+            _fail(f"the namespace prefix {prefix!r} is reserved", wrapper)
+        if prefix in self._namespaces:
+            _fail(f"duplicate namespace prefix {prefix!r}", wrapper)
         self._namespaces[prefix] = uri
 
     def _validate_id(self, wrapper: SourceElement, *, definition: bool = False) -> None:
@@ -855,12 +953,15 @@ class _Compiler:
         # the policy itself raised stays distinguishable from the loader's own
         # unusable-reference errors, which share the exception type.
         policy = None if self._resource_policy is None else _HostPolicy(self._resource_policy)
+        variables = self._hoistable_variables()
         try:
             return XsltExpressionHost.compile(
                 tuple(self._declarations),
                 version=self._version,
                 base_uri=self._root.base_uri,
                 resource_policy=None if policy is None else cast(ResourcePolicy, policy),
+                namespaces=self._namespaces,
+                variables=tuple(variables.values()) or None,
             )
         except XsltStaticError as error:
             denial = _refusal(policy, error.cause)

@@ -75,6 +75,48 @@ def test_emit_stubs_composes_with_compilation_flags(tmp_path):
     assert "class itemType" in out.read_text()
 
 
+def test_legacy_root_dispatch_unchanged():
+    xslt = run_cli("xslt", "--help")
+    assert xslt.returncode == 0
+    assert "pyxsd xslt" in xslt.stdout
+    schematron = run_cli("schematron", "--help")
+    assert schematron.returncode == 0
+    assert "pyxsd schematron" in schematron.stdout
+    mcp = run_cli("mcp", "--help")
+    assert mcp.returncode == 0
+    assert "pyxsd-mcp" in mcp.stdout
+    version = run_cli("--version")
+    assert version.returncode == 0
+    assert "PyXSD" in version.stdout
+
+
+def test_pipeline_roots_dispatch_before_xml_parser(tmp_path):
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n\n'
+        "[formats.ubl]\n"
+        'revision = "1"\nrepresentation = "xdm-document"\nmedia_type = "application/xml"\n'
+        'root_local_names = ["invoice"]\n',
+        encoding="utf-8",
+    )
+    result = run_cli(
+        "catalog",
+        "list",
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(tmp_path / "cache"),
+        "--json",
+    )
+    assert result.returncode == 0
+    assert "catalog:demo/format/ubl@1" in result.stdout
+    invoice = tmp_path / "invoice.xml"
+    invoice.write_text('<invoice version="1"><amount>2</amount></invoice>', encoding="utf-8")
+    inspected = run_cli("pipeline", "inspect", str(invoice), "--catalog", str(manifest), "--json")
+    assert inspected.returncode == 0
+    assert "catalog:demo/format/ubl@1" in inspected.stdout
+
+
 def test_emit_stubs_composes_with_overlay_class_file(tmp_path):
     overlay = tmp_path / "overlay.py"
     overlay.write_text(

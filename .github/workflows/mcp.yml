@@ -50,6 +50,14 @@ jobs:
           else
             uv pip install "${WHEEL}[mcp]" 'pytest>=8.4' 'pytest-cov>=7' 'mypy>=1.18' 'types-defusedxml>=0.7.0.20260504'
           fi
+      - name: Provision catalog renderer for the uvx launch matrix
+        run: |
+          uv build --wheel --out-dir dist catalog
+          CATALOG_WHEEL=$(find dist -name 'pyxsd_catalog-*.whl' -print -quit)
+          uv pip install "${CATALOG_WHEEL}[weasyprint,reportlab]"
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b
+      - name: Allow unprivileged user namespaces for bwrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Type-check MCP modules with the real optional dependencies
         run: .venv/bin/python -m mypy src/pyxsd/mcp
       - name: Test installed MCP runtime (MCP-only, no Arrow)
@@ -80,6 +88,14 @@ jobs:
           uv venv --python "$PYTHON_VERSION"
           WHEEL=$(find dist -name '*.whl' -print -quit)
           uv pip install "${WHEEL}[mcp-all]" 'pytest>=8.4' 'pytest-cov>=7'
+      - name: Provision catalog renderer for the uvx launch matrix
+        run: |
+          uv build --wheel --out-dir dist catalog
+          CATALOG_WHEEL=$(find dist -name 'pyxsd_catalog-*.whl' -print -quit)
+          uv pip install "${CATALOG_WHEEL}[weasyprint,reportlab]"
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b
+      - name: Allow unprivileged user namespaces for bwrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Test installed MCP and Arrow integration with branch coverage
         run: >-
           .venv/bin/python -m pytest -q tests/mcp tests/test_mcp_packaging.py
@@ -112,14 +128,20 @@ jobs:
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           python-version: "3.11"
+      - name: Install native WeasyPrint libraries
+        run: brew install pango
       - name: Build wheel and create clean environment
         run: |
           uv build --wheel
           uv venv --python 3.11
           WHEEL=$(find dist -name '*.whl' -print -quit)
           uv pip install "${WHEEL}[mcp]" 'pytest>=8.4'
+          uv build --wheel --out-dir dist catalog
+          CATALOG_WHEEL=$(find dist -name 'pyxsd_catalog-*.whl' -print -quit)
+          uv pip install "${CATALOG_WHEEL}[weasyprint,reportlab]"
       - name: Exercise documented stdio launch and both protocol versions
         run: |
           .venv/bin/python -m pytest -q \
             tests/mcp/test_installed_package.py \
+            tests/mcp/test_pipeline_uvx_catalog.py \
             tests/mcp/test_protocol_versions.py

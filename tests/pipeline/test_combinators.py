@@ -8,6 +8,8 @@ from pyxsd.pipeline import (
     ActionStatus,
     AdapterContext,
     AdapterInput,
+    BindingView,
+    CallableTransform,
     CapabilityUnavailable,
     FallbackAttempt,
     PipelineExecutionError,
@@ -52,6 +54,23 @@ class _ScriptedValidator:
             native_report=self.native_report,
             validated_view=self.view,
             occurrence=input.occurrence,
+        )
+
+
+class _ScriptedBinder:
+    """Bind with a scripted validity, mirroring the source validation."""
+
+    adapter_id = "test.scripted-bind"
+    config_digest = None
+
+    def __init__(self, validity: Validity) -> None:
+        self.validity = validity
+        self.calls = 0
+
+    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+        self.calls += 1
+        return BindingView(
+            context.action_id, object(), self.validity, "b-check", validated_view=input.view
         )
 
 
@@ -194,6 +213,46 @@ def test_first_valid_marks_later_children_skipped(source_document):
     assert "short-circuited" in skipped.reason
     assert "'g'" in skipped.reason
     assert result.actions["g"].validity is Validity.VALID
+
+
+@pytest.mark.parametrize(
+    ("source_validity", "expected"),
+    [(Validity.INVALID, Validity.INVALID), (Validity.VALID, Validity.VALID)],
+)
+def test_group_verdict_counts_validation_reached_through_bind(
+    source_document, source_validity, expected
+):
+    calls: list[object] = []
+    view = ValidatedXdmView("b-check", source_document.tree, source_document.provenance)
+    builder = PlanBuilder()
+    builder.validate(
+        "b-check", source="input", using=_ScriptedValidator(source_validity, view=view)
+    )
+    builder.validate("a-check", source="input", using=_ScriptedValidator(Validity.VALID))
+    builder.bind("bound", using=_ScriptedBinder(source_validity), source="b-check")
+    builder.all("g", children=["bound", "a-check"])
+    builder.transform(
+        "render",
+        source="input",
+        using=CallableTransform(
+            lambda value: (
+                calls.append(value)
+                or value.document.replace_xdm(value.document.xdm, action_id="render")
+            )
+        ),
+        require_valid=False,
+    )
+    builder.gate("gate1", action="g", transform="render")
+    result = execute_plan(builder.build("render"), source_document)
+
+    assert result.actions["g"].validity is expected
+    assert result.validity is expected
+    if expected is Validity.VALID:
+        assert result.actions["render"].status is ActionStatus.EXECUTED
+        assert calls
+    else:
+        assert result.actions["render"].status is ActionStatus.BLOCKED
+        assert calls == []
 
 
 def test_group_report_merges_children_in_executed_order(source_document):

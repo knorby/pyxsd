@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     ClassVar,
+    Literal,
     NamedTuple,
     Never,
     Protocol,
@@ -36,6 +37,9 @@ __all__ = [
     "ActionValue",
     "CatalogRecord",
     "FormatRecord",
+    "FormulaRecord",
+    "ImplementationMode",
+    "ImplementationRecord",
     "ManifestProvenance",
     "NativeInput",
     "NativeScalar",
@@ -43,6 +47,7 @@ __all__ = [
     "PackageLocator",
     "ProfileRecord",
     "ProviderRecord",
+    "RequirementRecord",
     "ResourceRecord",
     "SchemaRecord",
     "TransformRecord",
@@ -75,11 +80,68 @@ _Path: TypeAlias = tuple[str | int, ...]
 
 
 class _ReferenceField(NamedTuple):
-    """One typed record reference: its constructor field and target kind."""
+    """One typed record reference: its constructor field and target kind.
+
+    ``kind`` may name several kinds. ``array`` marks a sequence of references
+    and ``mapping`` a named table of them. ``nested`` names the reference
+    attribute of each object in the ``name`` tuple; those objects normalize
+    their own references, so only the catalog's target walk reads them.
+    ``member`` names the one key of the ``name`` table that holds a reference,
+    which keeps its text spelling.
+    """
 
     name: str
-    kind: CatalogKind
+    kind: CatalogKind | tuple[CatalogKind, ...]
     array: bool = False
+    mapping: bool = False
+    nested: str | None = None
+    member: str | None = None
+
+    def values(self, record: CatalogRecord) -> Iterator[tuple[object, _Path]]:
+        """Yield each reference of ``record`` with its path relative to it."""
+        value = getattr(record, self.name)
+        if self.nested is not None:
+            for index, item in enumerate(value):
+                for offset, reference in enumerate(getattr(item, self.nested)):
+                    yield reference, (self.name, index, self.nested, offset)
+        elif self.mapping:
+            for key, reference in value.items():
+                yield reference, (self.name, key)
+        elif self.member is not None:
+            if self.member in value:
+                yield value[self.member], (self.name, self.member)
+        elif self.array:
+            for index, reference in enumerate(value):
+                yield reference, (self.name, index)
+        elif value is not None:
+            yield value, (self.name,)
+
+    def write(self, record: _Record, references: Mapping[_Path, CatalogRef]) -> None:
+        """Store normalized references in the field that owns them."""
+        if self.mapping:
+            named = {path[-1]: reference for path, reference in references.items()}
+            object.__setattr__(record, self.name, MappingProxyType(named))
+        elif self.array:
+            object.__setattr__(record, self.name, tuple(references.values()))
+        elif self.member is None and self.nested is None and references:
+            object.__setattr__(record, self.name, next(iter(references.values())))
+
+
+def _reference_label(path: _Path) -> str:
+    """Name a reference position, such as ``steps[0]`` or ``modes[0].requirements[1]``."""
+    label = ""
+    previous: str | int | None = None
+    for part in path:
+        if isinstance(part, int):
+            label += f"[{part}]"
+        elif previous is None:
+            label = str.__str__(part)
+        elif isinstance(previous, int):
+            label += f".{part}"
+        else:
+            label += f"[{part}]"
+        previous = part
+    return label
 
 
 # The one table behind both the record constructors' kind checks and the
@@ -100,6 +162,23 @@ _REFERENCE_FIELDS: Mapping[CatalogKind, tuple[_ReferenceField, ...]] = {
         _ReferenceField("input", CatalogKind.FORMAT),
         _ReferenceField("output", CatalogKind.FORMAT),
         _ReferenceField("provider", CatalogKind.PROVIDER),
+    ),
+    CatalogKind.FORMULA: (
+        _ReferenceField("input", CatalogKind.FORMAT),
+        _ReferenceField("output", CatalogKind.FORMAT),
+        _ReferenceField("profile", CatalogKind.PROFILE),
+        _ReferenceField("resources", CatalogKind.RESOURCE, mapping=True),
+        _ReferenceField("requirements", CatalogKind.REQUIREMENT, array=True),
+    ),
+    CatalogKind.IMPLEMENTATION: (
+        _ReferenceField("formula", CatalogKind.FORMULA),
+        _ReferenceField("steps", (CatalogKind.TRANSFORM, CatalogKind.IMPLEMENTATION), array=True),
+        _ReferenceField("modes", CatalogKind.REQUIREMENT, nested="requirements"),
+    ),
+    # The two keys a requirement may reference agree with _REQUIRES below.
+    CatalogKind.REQUIREMENT: (
+        _ReferenceField("requires", CatalogKind.FORMULA, member="formula"),
+        _ReferenceField("requires", CatalogKind.RESOURCE, member="resource"),
     ),
 }
 
@@ -437,8 +516,16 @@ def _resource_path(value: str) -> str:
     return path
 
 
+def _target_kinds(kind: CatalogKind | tuple[CatalogKind, ...]) -> tuple[CatalogKind, ...]:
+    return (kind,) if isinstance(kind, CatalogKind) else kind
+
+
 def _ref(
-    value: _RefInput, namespace: str, kind: CatalogKind, label: str, *indices: int
+    value: _RefInput,
+    namespace: str | None,
+    kind: CatalogKind | tuple[CatalogKind, ...],
+    label: str,
+    *indices: str | int,
 ) -> CatalogRef:
     if isinstance(value, str):
         try:
@@ -447,15 +534,19 @@ def _ref(
             raise CatalogDefinitionError(f"{label}: {exc}", path=(label, *indices)) from exc
     else:
         ref = value
-    if ref.kind is not kind:
+    if ref.kind not in _target_kinds(kind):
+        names = " or ".join(target.value for target in _target_kinds(kind))
         raise CatalogDefinitionError(
-            f"{label} must refer to a {kind.value} record", path=(label, *indices)
+            f"{label} must refer to a {names} record", path=(label, *indices)
         )
     return ref
 
 
 def _refs(
-    value: Sequence[_RefInput], namespace: str, kind: CatalogKind, label: str
+    value: Sequence[_RefInput],
+    namespace: str | None,
+    kind: CatalogKind | tuple[CatalogKind, ...],
+    label: str,
 ) -> tuple[CatalogRef, ...]:
     return tuple(_ref(ref, namespace, kind, label, index) for index, ref in enumerate(value))
 
@@ -463,15 +554,35 @@ def _refs(
 def _normalize_references(record: _Record) -> None:
     """Check and normalize the record's typed references from the shared table."""
     for reference_field in _REFERENCE_FIELDS.get(record._catalog_kind, ()):
-        value = getattr(record, reference_field.name)
-        label = reference_field.name
-        if reference_field.array:
-            normalized: object = _refs(value, record.namespace, reference_field.kind, label)
-        elif value is None:
-            continue
-        else:
-            normalized = _ref(value, record.namespace, reference_field.kind, label)
-        object.__setattr__(record, label, normalized)
+        normalized = {
+            path: _ref(
+                cast(_RefInput, value),
+                record.namespace,
+                reference_field.kind,
+                reference_field.name,
+                *path[1:],
+            )
+            for value, path in reference_field.values(record)
+        }
+        reference_field.write(record, normalized)
+
+
+def _text_value(value: object, label: str, path: _Path) -> str:
+    """Return a plain nonblank string or raise :exc:`CatalogDefinitionError`."""
+    if not isinstance(value, str) or not value.strip():
+        raise CatalogDefinitionError(f"{label} must be a nonblank string", path=path)
+    return str.__str__(value)
+
+
+def _named(values: Mapping[str, object], label: str) -> dict[str, object]:
+    """Copy a named table, requiring nonblank names that occur once."""
+    result: dict[str, object] = {}
+    for raw_name, item in values.items():
+        name = _text_value(raw_name, f"{label} name", (label, str.__str__(raw_name)))
+        if name in result:
+            raise CatalogDefinitionError(f"duplicate {label} name {name!r}", path=(label, name))
+        result[name] = item
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1165,6 +1276,329 @@ class TransformRecord(_Record):
             self, "required_bindings", _text_array(self.required_bindings, "required_bindings")
         )
         object.__setattr__(self, "settings", _native_table(self.settings))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FormulaRecord(_Record):
+    """A typed conversion contract that several implementations can satisfy.
+
+    ``input`` and ``output`` refer to formats. The optional ``profile`` is the
+    profile that validates the input and supplies bindings. ``resources`` maps
+    nonblank, unique names to resources. ``required_bindings`` names the
+    bindings the conversion needs, ``guarantees`` the properties every
+    implementation must declare, and ``requirements`` the shared requirement
+    references. Reference strings are parsed relative to this namespace.
+    Lists accept nonblank strings, and the resource table is copied into a
+    read-only mapping that keeps its declaration order.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a formula rule.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    _catalog_kind: ClassVar[CatalogKind] = CatalogKind.FORMULA
+    input: CatalogRef
+    output: CatalogRef
+    profile: CatalogRef | None = None
+    resources: Mapping[str, CatalogRef] = field(default_factory=dict)
+    required_bindings: tuple[str, ...] = ()
+    guarantees: tuple[str, ...] = ()
+    requirements: tuple[CatalogRef, ...] = ()
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            namespace: str,
+            name: str,
+            revision: str,
+            *,
+            input: _RefInput,
+            output: _RefInput,
+            profile: _RefInput | None = None,
+            resources: Mapping[str, _RefInput] = _EMPTY_INPUT,
+            required_bindings: Sequence[str] = (),
+            guarantees: Sequence[str] = (),
+            requirements: Sequence[_RefInput] = (),
+            description: str = "",
+            provenance: ManifestProvenance | None = None,
+            extension_data: Mapping[str, Mapping[str, NativeInput]] = _EMPTY_INPUT,
+        ) -> None: ...
+
+    def __post_init__(self) -> None:
+        self._check_record_types(
+            input=_REF_TYPES,
+            output=_REF_TYPES,
+            profile=(*_REF_TYPES, type(None)),
+            resources=_TableOf(_REF_TYPES),
+            required_bindings=_ArrayOf(str),
+            guarantees=_ArrayOf(str),
+            requirements=_ArrayOf(_REF_TYPES),
+        )
+        _Record.__post_init__(self)
+        object.__setattr__(self, "resources", _named(self.resources, "resources"))
+        _normalize_references(self)
+        object.__setattr__(
+            self, "required_bindings", _text_array(self.required_bindings, "required_bindings")
+        )
+        object.__setattr__(self, "guarantees", _text_array(self.guarantees, "guarantees"))
+
+
+_Transport = Literal["in-process", "cli", "runner", "http"]
+_TRANSPORTS: tuple[_Transport, ...] = ("in-process", "cli", "runner", "http")
+
+
+@dataclass(frozen=True, slots=True)
+class ImplementationMode:
+    """One transport an implementation declares and the requirements it needs.
+
+    ``transport`` is ``in-process``, ``cli``, ``runner``, or ``http``.
+    ``requirements`` keeps its order and takes :class:`CatalogRef` values or
+    absolute reference strings of requirements. Relative strings are parsed by
+    the owning :class:`ImplementationRecord`, which knows the namespace.
+
+    :raises CatalogDefinitionError: The transport is unknown or a reference
+        names another kind.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    transport: Literal["in-process", "cli", "runner", "http"]
+    requirements: tuple[CatalogRef, ...] = ()
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            transport: Literal["in-process", "cli", "runner", "http"],
+            requirements: Sequence[_RefInput] = (),
+        ) -> None: ...
+
+    def __post_init__(self) -> None:
+        check = _ArgumentTypes()
+        check.check("transport", self.transport, str, ("transport",))
+        check.check("requirements", self.requirements, _ArrayOf(_REF_TYPES), ("requirements",))
+        check.finish()
+        transport = next((name for name in _TRANSPORTS if str.__eq__(name, self.transport)), None)
+        if transport is None:
+            raise CatalogDefinitionError(
+                "transport must be one of in-process, cli, runner, http", path=("transport",)
+            )
+        object.__setattr__(self, "transport", transport)
+        object.__setattr__(
+            self,
+            "requirements",
+            _refs(self.requirements, None, CatalogKind.REQUIREMENT, "requirements"),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ImplementationRecord(_Record):
+    """One authored way to satisfy a formula.
+
+    ``formula`` refers to the formula, and ``steps`` names at least one
+    transform or other implementation in execution order. ``guarantees`` must
+    include every guarantee of the formula and may add more. ``modes`` takes
+    constructed :class:`ImplementationMode` values in declared order, each
+    transport at most once. Reference strings are parsed relative to this
+    namespace. Chains, bindings, and nested cycles are checked when the
+    formula is resolved, not here.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates an implementation
+        rule.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    _catalog_kind: ClassVar[CatalogKind] = CatalogKind.IMPLEMENTATION
+    formula: CatalogRef
+    steps: tuple[CatalogRef, ...]
+    guarantees: tuple[str, ...] = ()
+    modes: tuple[ImplementationMode, ...] = ()
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            namespace: str,
+            name: str,
+            revision: str,
+            *,
+            formula: _RefInput,
+            steps: Sequence[_RefInput],
+            guarantees: Sequence[str] = (),
+            modes: Sequence[ImplementationMode] = (),
+            description: str = "",
+            provenance: ManifestProvenance | None = None,
+            extension_data: Mapping[str, Mapping[str, NativeInput]] = _EMPTY_INPUT,
+        ) -> None: ...
+
+    def __post_init__(self) -> None:
+        self._check_record_types(
+            formula=_REF_TYPES,
+            steps=_ArrayOf(_REF_TYPES),
+            guarantees=_ArrayOf(str),
+            modes=_ArrayOf(ImplementationMode),
+        )
+        _Record.__post_init__(self)
+        _normalize_references(self)
+        if not self.steps:
+            raise CatalogDefinitionError(
+                "steps must name at least one transform or implementation", path=("steps",)
+            )
+        object.__setattr__(self, "guarantees", _text_array(self.guarantees, "guarantees"))
+        modes = tuple(self.modes)
+        seen: set[str] = set()
+        for index, mode in enumerate(modes):
+            if mode.transport in seen:
+                raise CatalogDefinitionError(
+                    f"modes contains duplicate transport {mode.transport!r}",
+                    path=("modes", index),
+                )
+            seen.add(mode.transport)
+        object.__setattr__(self, "modes", modes)
+
+
+# Requirement layer -> the kinds it admits.
+_LAYERS: Mapping[str, tuple[str, ...]] = {
+    "data": ("bundle", "resource"),
+    "python": ("extra", "distribution", "runner"),
+    "non-python": ("executable", "native-library", "service"),
+}
+# Requirement kind -> its required and optional ``requires`` keys. The two
+# reference keys agree with the requirement entries in _REFERENCE_FIELDS.
+_REQUIRES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "bundle": (("formula",), ()),
+    "resource": (("resource",), ()),
+    "extra": (("distribution", "extra"), ()),
+    "distribution": (("distribution",), ("version",)),
+    "runner": (("distribution", "extra", "module", "protocol"), ()),
+    "executable": (("executable",), ("version",)),
+    "native-library": (("library",), ()),
+    "service": (("configuration_key",), ("scheme",)),
+}
+_REQUIRES_DEFAULTS: Mapping[str, Mapping[str, str]] = {"service": {"scheme": "http"}}
+_SETUP_TEXT = ("summary", "extra", "package", "project", "uvx")
+
+
+def _requires(kind: str, values: Mapping[str, object]) -> Mapping[str, str]:
+    """Validate the ``requires`` table of one requirement kind."""
+    required, optional = _REQUIRES[kind]
+    expected = (*required, *optional)
+    for key in values:
+        if key not in expected:
+            raise CatalogDefinitionError(
+                f"unknown requires field {key!r} for kind {kind}; "
+                f"expected keys: {', '.join(expected)}",
+                path=(key,),
+            )
+    for key in required:
+        if key not in values:
+            raise CatalogDefinitionError(f"{kind} requirements must specify {key!r}", path=(key,))
+    return MappingProxyType(
+        {
+            **_REQUIRES_DEFAULTS.get(kind, {}),
+            **{key: _text_value(item, f"requires.{key}", (key,)) for key, item in values.items()},
+        }
+    )
+
+
+def _setup(values: Mapping[str, object]) -> Mapping[str, NativeValue]:
+    """Validate the display-only ``setup`` table of a requirement."""
+    expected = (*_SETUP_TEXT, "channels")
+    for key in values:
+        if key not in expected:
+            raise CatalogDefinitionError(
+                f"unknown setup field {key!r}; expected keys: {', '.join(expected)}",
+                path=(key,),
+            )
+    if "summary" not in values:
+        raise CatalogDefinitionError("setup must specify 'summary'", path=("summary",))
+    result: dict[str, NativeValue] = {
+        key: _text_value(values[key], f"setup.{key}", (key,))
+        for key in _SETUP_TEXT
+        if key in values
+    }
+    if "channels" in values:
+        channels = values["channels"]
+        if not isinstance(channels, Mapping):
+            raise CatalogDefinitionError(
+                "setup.channels must be a table of channel guidance", path=("channels",)
+            )
+        result["channels"] = MappingProxyType(
+            {
+                name: _text_value(item, f"setup.channels.{name}", ("channels", name))
+                for name, item in _named(channels, "channels").items()
+            }
+        )
+    return MappingProxyType(result)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RequirementRecord(_Record):
+    """One thing an execution environment needs, with setup display data.
+
+    ``layer`` is ``data``, ``python``, or ``non-python``, and ``kind`` is one
+    of the kinds that layer admits. ``requires`` holds exactly the keys of that
+    kind, each a nonblank string: a ``bundle`` names a formula, a ``resource``
+    names a resource, an ``extra`` a distribution and extra, a ``runner`` a
+    distribution, extra, module, and protocol, an ``executable`` an executable
+    and optional version, a ``native-library`` a library, and a ``service`` a
+    configuration key with the scheme ``http`` unless given. Reference strings
+    are checked relative to this namespace and kept as written. ``setup``
+    requires ``summary`` and accepts ``extra``, ``package``, ``project``,
+    ``uvx``, and ``channels``; it is display data that nothing evaluates. No
+    other key is accepted, so no requirement can carry a command or an
+    endpoint. Both tables are copied into read-only mappings.
+
+    :raises CatalogIdentityError: An identity part is not a valid token.
+    :raises CatalogDefinitionError: A native value violates a requirement rule.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    _catalog_kind: ClassVar[CatalogKind] = CatalogKind.REQUIREMENT
+    layer: str
+    kind: str
+    requires: Mapping[str, NativeValue]
+    setup: Mapping[str, NativeValue]
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            namespace: str,
+            name: str,
+            revision: str,
+            *,
+            layer: str,
+            kind: str,
+            requires: Mapping[str, NativeInput],
+            setup: Mapping[str, NativeInput],
+            description: str = "",
+            provenance: ManifestProvenance | None = None,
+            extension_data: Mapping[str, Mapping[str, NativeInput]] = _EMPTY_INPUT,
+        ) -> None: ...
+
+    def __post_init__(self) -> None:
+        self._check_record_types(layer=str, kind=str, requires=_NATIVE_TABLE, setup=_NATIVE_TABLE)
+        _Record.__post_init__(self)
+        layer = str.__str__(self.layer)
+        if layer not in _LAYERS:
+            raise CatalogDefinitionError(
+                "layer must be one of data, python, non-python", path=("layer",)
+            )
+        kind = str.__str__(self.kind)
+        if kind not in _LAYERS[layer]:
+            raise CatalogDefinitionError(
+                f"kind must be one of {', '.join(_LAYERS[layer])} for the {layer} layer",
+                path=("kind",),
+            )
+        object.__setattr__(self, "layer", layer)
+        object.__setattr__(self, "kind", kind)
+        with _prefix_path("requires"):
+            object.__setattr__(self, "requires", _requires(kind, _named(self.requires, "requires")))
+        with _prefix_path("setup"):
+            object.__setattr__(self, "setup", _setup(_named(self.setup, "setup")))
+        _normalize_references(self)
 
 
 _REQUIREMENT_TARGET = {"python": "distribution", "executable": "name"}

@@ -1,0 +1,10 @@
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:demo:bar" xmlns:bar="urn:demo:bar" elementFormDefault="qualified">
+  <xs:element name="bar">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="id" type="xs:token"/>
+        <xs:element name="value" type="xs:decimal"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>

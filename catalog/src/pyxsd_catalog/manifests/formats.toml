@@ -1,0 +1,29 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[formats.ubl-invoice]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_namespaces = ["urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"]
+root_local_names = ["Invoice"]
+
+[formats.xhtml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xhtml+xml"
+root_namespaces = ["http://www.w3.org/1999/xhtml"]
+root_local_names = ["html"]
+
+[formats.xhtml-package]
+revision = "1"
+representation = "resource-package"
+media_type = "application/vnd.pyxsd.xhtml-package"
+package_members = ["invoice.xhtml", "styles/invoice.css"]
+
+[formats.pdf]
+revision = "1"
+representation = "binary"
+media_type = "application/pdf"
+extensions = ["pdf"]

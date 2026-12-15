@@ -1,0 +1,222 @@
+/* XRechnung invoice print stylesheet. No external references. */
+
+@page {
+  size: A4;
+  margin: 20mm;
+
+  @bottom-center {
+    content: "Page " counter(page) " of " counter(pages);
+    font-family: sans-serif;
+    font-size: 9pt;
+    color: #52606d;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background: #fff;
+  color: #1f2933;
+  font: 10.5pt/1.5 "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+main {
+  max-width: none;
+  margin: 0 auto;
+  padding: 0;
+  background: #fff;
+}
+
+header {
+  display: flex;
+  justify-content: space-between;
+  gap: 40px;
+  margin-bottom: 28px;
+}
+
+.eyebrow {
+  margin: 0;
+  color: #52606d;
+  font-size: 9pt;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+h1 {
+  margin: 4px 0 0;
+  font-size: 22pt;
+  line-height: 1.15;
+  color: #b00020;
+}
+
+h2 {
+  margin: 0 0 8px;
+  color: #1f4e79;
+  font-size: 10pt;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(140px, auto));
+  gap: 8px 28px;
+  margin: 0;
+  text-align: right;
+}
+
+.meta dt {
+  color: #697b8c;
+  font-size: 8.5pt;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.meta dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.parties {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 28px;
+  margin-bottom: 28px;
+}
+
+.party {
+  padding: 14px 16px;
+  background: #f8fafc;
+  border: 1px solid #e4e9ef;
+  border-radius: 3px;
+}
+
+.party .name {
+  margin: 0 0 6px;
+  font-size: 11.5pt;
+  font-weight: 700;
+}
+
+.party p {
+  margin: 0;
+}
+
+.party .address {
+  color: #334e68;
+}
+
+.party .meta {
+  display: block;
+  margin-top: 8px;
+  color: #52606d;
+  font-size: 9pt;
+  text-align: left;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 7px 9px;
+}
+
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.lines {
+  margin-bottom: 24px;
+}
+
+.lines thead th {
+  border-bottom: 2px solid #1f4e79;
+  color: #52606d;
+  font-size: 8.5pt;
+  letter-spacing: 0.08em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.lines thead th.num {
+  text-align: right;
+}
+
+.lines tbody tr {
+  border-bottom: 1px solid #e4e9ef;
+}
+
+.lines .item {
+  font-weight: 600;
+}
+
+.grid {
+  margin-bottom: 22px;
+}
+
+.grid thead th {
+  background: #eef2f6;
+  color: #52606d;
+  font-size: 8.5pt;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.grid thead th.num {
+  text-align: right;
+}
+
+.grid tbody td,
+.grid tbody th {
+  border-bottom: 1px solid #e4e9ef;
+  font-weight: 400;
+}
+
+.totals {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 22px;
+}
+
+.totals table {
+  width: 340px;
+}
+
+.totals th {
+  color: #52606d;
+  font-weight: 400;
+  text-align: left;
+}
+
+.totals td {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.totals .grand th,
+.totals .grand td {
+  padding-top: 10px;
+  border-top: 2px solid #1f4e79;
+  color: #1f4e79;
+  font-size: 12.5pt;
+  font-weight: 700;
+}
+
+.notes {
+  padding-top: 14px;
+  border-top: 1px solid #e4e9ef;
+  color: #52606d;
+  font-size: 9.5pt;
+}
+
+.notes p {
+  margin: 0 0 4px;
+}

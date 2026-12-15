@@ -1,4 +1,4 @@
-"""Lazy discovery and configuration-scoped caching of provider probes."""
+"""Lazy discovery and configuration-scoped caching of provider adapters and probes."""
 
 from __future__ import annotations
 
@@ -11,23 +11,27 @@ from functools import partial
 from hashlib import sha256
 from threading import Lock
 from time import perf_counter
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from pyxsd.catalog.errors import CatalogIdentityError
 from pyxsd.catalog.errors import ProviderProbeError as _ProviderProbeError
 from pyxsd.catalog.errors import ProviderRegistryError as _ProviderRegistryError
-from pyxsd.catalog.ids import CatalogId, CatalogKind
+from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
 from pyxsd.catalog.records import ProviderRecord
 from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.settings import CatalogSettings
 from pyxsd.pipeline.errors import Remediation
+from pyxsd.providers.base import ProviderAdapter, ProviderProbe, _text_table, _timeout
 from pyxsd.providers.base import ProviderContext as _ProviderContext
-from pyxsd.providers.base import ProviderProbe, _text_table, _timeout
+
+if TYPE_CHECKING:
+    from pyxsd.pipeline.providers import ExecutableProviderAdapter
 
 __all__ = ["ProviderEntry", "ProviderRegistry"]
 
 _GROUP = "pyxsd.providers"
 _Provider = ProviderRecord | CatalogId | str
+_ProviderLookup = _Provider | CatalogRef
 _Enumerator = Callable[[], Iterable[importlib.metadata.EntryPoint]]
 _Factory = Callable[[], object]
 _Point = tuple["ProviderEntry", importlib.metadata.EntryPoint]
@@ -47,6 +51,13 @@ class ProviderEntry:
     value: str
     distribution: str | None
     distribution_version: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedAdapter:
+    adapter: ProviderAdapter
+    probe: Callable[[_ProviderContext], object]
+    entry: ProviderEntry | None
 
 
 def _registry_error(message: str) -> _ProviderRegistryError:
@@ -305,7 +316,7 @@ def _validated_probe(
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
 class ProviderRegistry:
-    """Discover installed provider factories and cache their capability probes.
+    """Discover installed provider factories and cache their adapters and probes.
 
     Construction does not enumerate installed metadata or load adapters.
     ``catalog`` supplies records for ID lookups. ``settings`` overrides its
@@ -315,8 +326,8 @@ class ProviderRegistry:
     registry owns a copy of each slice.
 
     A factory or adapter must not call :meth:`register`, :meth:`configure` or
-    :meth:`invalidate` on the same registry during discovery or probing. The
-    registry holds a non-reentrant lock for the whole probe, so such a callback
+    :meth:`invalidate` on the same registry during discovery, loading, or probing.
+    The registry holds a non-reentrant lock, so such a callback
     deadlocks; a reentrant invalidation would also leave the outer probe free
     to cache a result that the invalidation had already dropped.
 
@@ -334,6 +345,7 @@ class ProviderRegistry:
     _discovery: tuple[_Point, ...] | BaseException | None = field(repr=False)
     _factories: dict[str, _Factory] = field(repr=False)
     _cache: dict[tuple[str, str], ProviderProbe] = field(repr=False)
+    _adapters: dict[tuple[str, str], _LoadedAdapter | ProviderProbe] = field(repr=False)
 
     def __init__(
         self,
@@ -365,6 +377,7 @@ class ProviderRegistry:
         object.__setattr__(self, "_discovery", None)
         object.__setattr__(self, "_factories", {})
         object.__setattr__(self, "_cache", {})
+        object.__setattr__(self, "_adapters", {})
 
     @property
     def probe_timeout(self) -> float:
@@ -399,20 +412,26 @@ class ProviderRegistry:
         with self._lock:
             return tuple(entry for entry, _ in self._discover())
 
-    def _record(self, provider: _Provider) -> ProviderRecord:
+    def _record(self, provider: _ProviderLookup) -> ProviderRecord:
         if isinstance(provider, ProviderRecord):
             return provider
-        identity = _provider_id(provider)
+        identity = (
+            replace(provider, relative=False)
+            if isinstance(provider, CatalogRef)
+            else _provider_id(provider)
+        )
+        if identity.kind is not CatalogKind.PROVIDER:
+            raise _registry_error(f"{provider!r} is not a provider ID")
         if self._catalog is None:
             raise _registry_error(
                 f"provider {identity} cannot be looked up: this registry has no catalog; "
                 "pass the ProviderRecord instead"
             )
-        record = self._catalog.get(identity)
+        record = self._catalog.resolve(identity)
         assert isinstance(record, ProviderRecord)
         return record
 
-    def _run_probe(self, record: ProviderRecord, context: _ProviderContext) -> ProviderProbe:
+    def _load_adapter(self, record: ProviderRecord) -> _LoadedAdapter | ProviderProbe:
         factory = self._factories.get(str(record.id))
         entry = None
         if factory is None:
@@ -430,7 +449,6 @@ class ProviderRegistry:
                 raise _duplicate(record, matches)
             entry, point = matches[0]
 
-        started = None
         try:
             if entry is not None:
                 loaded = _call(lambda: point.load(), record, entry)
@@ -443,12 +461,19 @@ class ProviderRegistry:
                 factory = loaded
             assert factory is not None
             adapter = _call(factory, record, entry)
-            probe = _probe_method(adapter, record, entry)
-            started = perf_counter()
-            result = _call(partial(probe, context), record, entry)
         except _ABSENCE as error:
-            elapsed = 0.0 if started is None else perf_counter() - started
-            return _absence(record, entry, error, elapsed)
+            return _absence(record, entry, error, 0.0)
+        probe = _probe_method(adapter, record, entry)
+        return _LoadedAdapter(cast(ProviderAdapter, adapter), probe, entry)
+
+    def _run_probe(
+        self, record: ProviderRecord, context: _ProviderContext, loaded: _LoadedAdapter
+    ) -> ProviderProbe:
+        started = perf_counter()
+        try:
+            result = _call(partial(loaded.probe, context), record, loaded.entry)
+        except _ABSENCE as error:
+            return _absence(record, loaded.entry, error, perf_counter() - started)
         elapsed = perf_counter() - started
         if elapsed > self._probe_timeout:
             raise _probe_error(
@@ -456,10 +481,91 @@ class ProviderRegistry:
                 f"the probe of provider {record.id} took {elapsed:.3f} s, "
                 f"over the budget of {self._probe_timeout} s",
             )
-        return _validated_probe(result, record, elapsed, entry)
+        return _validated_probe(result, record, elapsed, loaded.entry)
 
-    def probe(self, provider: _Provider) -> ProviderProbe:
-        """Probe one record or canonical provider ID, returning a cached outcome on a hit.
+    def _context(self, record: ProviderRecord) -> _ProviderContext:
+        identity = str(record.id)
+        paths = self._paths.get(identity, {})
+        environment = self._environment.get(identity, {})
+        payload = {
+            "environment": environment,
+            "paths": paths,
+            "probe_timeout": self._probe_timeout,
+            "provider_cache_token": self._settings.provider_cache_token,
+            "provider_id": identity,
+        }
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+        token = sha256(encoded.encode("utf-8")).hexdigest()
+        return _ProviderContext(
+            record.id, paths, self._settings.provider_paths, environment, self._probe_timeout, token
+        )
+
+    def _probe(self, record: ProviderRecord, context: _ProviderContext) -> ProviderProbe:
+        key = (str(record.id), context.token)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        loaded = self._adapters.get(key) or self._load_adapter(record)
+        if isinstance(loaded, ProviderProbe):
+            result = loaded
+        else:
+            result = self._run_probe(record, context, loaded)
+        self._adapters[key] = loaded
+        self._cache[key] = result
+        return result
+
+    def adapter(self, provider: _ProviderLookup) -> ProviderAdapter:
+        """Return the adapter loaded for the provider's current configuration.
+
+        Accepts the same identifiers as :meth:`probe`. Loading does not
+        probe availability. A later probe uses this adapter instance.
+
+        :raises ProviderRegistryError: No adapter can be loaded or the lookup fails.
+        :raises ProviderProbeError: The factory or adapter is broken.
+        """
+        with self._lock:
+            record = self._record(provider)
+            key = (str(record.id), self._context(record).token)
+            loaded = self._adapters.get(key) or self._load_adapter(record)
+            self._adapters[key] = loaded
+            if isinstance(loaded, ProviderProbe):
+                remediation = loaded.remediation
+                assert remediation is not None
+                raise _ProviderRegistryError(remediation.summary, remediation=remediation)
+            return loaded.adapter
+
+    def executable(self, provider: _ProviderLookup) -> ExecutableProviderAdapter:
+        """Return the loaded adapter or raise if it cannot execute transforms.
+
+        :raises pyxsd.catalog.ProviderRegistryError: The adapter is probe-only
+            or cannot be loaded.
+        """
+        return self._executable(self.adapter(provider))
+
+    @staticmethod
+    def _executable(adapter: ProviderAdapter) -> ExecutableProviderAdapter:
+        if not callable(getattr(adapter, "transform", None)):
+            raise _registry_error("the provider adapter is not executable: it requires transform()")
+        return cast("ExecutableProviderAdapter", adapter)
+
+    def _execution_snapshot(
+        self, provider: _ProviderLookup, capability: str, *, refresh: bool = False
+    ) -> tuple[ProviderProbe, _ProviderContext, ExecutableProviderAdapter | None]:
+        """Use a single configuration for the probe, adapter, and explicit overrides."""
+        with self._lock:
+            record = self._record(provider)
+            context = self._context(record)
+            if refresh:
+                self._cache.pop((str(record.id), context.token), None)
+            probe = self._probe(record, context)
+            if not probe.available or capability not in probe.capabilities:
+                return probe, context, None
+            loaded = self._adapters[(str(record.id), context.token)]
+            assert isinstance(loaded, _LoadedAdapter)
+            return probe, context, self._executable(loaded.adapter)
+
+    def probe(self, provider: _ProviderLookup) -> ProviderProbe:
+        """Probe one record or provider reference, returning a cached outcome on a hit.
 
         Probes within one registry are serialized. The registry measures normal
         probe returns and cannot interrupt a running probe; the adapter must
@@ -468,7 +574,7 @@ class ProviderRegistry:
         not call :meth:`register`, :meth:`configure` or :meth:`invalidate` on
         this registry while it is probed: the probe lock is not reentrant.
 
-        :raises TypeError: ``provider`` is not a record, ID, or string.
+        :raises TypeError: ``provider`` is not a record, reference, ID, or string.
         :raises CatalogIdentityError: ``provider`` is not canonical text.
         :raises KeyError: The catalog does not contain the provider ID.
         :raises ProviderRegistryError: The ID is not a provider, there is no
@@ -477,44 +583,19 @@ class ProviderRegistry:
         """
         with self._lock:
             record = self._record(provider)
-            identity = str(record.id)
-            paths = self._paths.get(identity, {})
-            environment = self._environment.get(identity, {})
-            payload = {
-                "environment": environment,
-                "paths": paths,
-                "probe_timeout": self._probe_timeout,
-                "provider_cache_token": self._settings.provider_cache_token,
-                "provider_id": identity,
-            }
-            encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-            token = sha256(encoded.encode("utf-8")).hexdigest()
-            key = (identity, token)
-            cached = self._cache.get(key)
-            if cached is not None:
-                return cached
-            context = _ProviderContext(
-                record.id,
-                paths,
-                self._settings.provider_paths,
-                environment,
-                self._probe_timeout,
-                token,
-            )
-            result = self._run_probe(record, context)
-            self._cache[key] = result
-            return result
+            return self._probe(record, self._context(record))
 
     def _invalidate(self, identity: str) -> None:
-        for key in tuple(self._cache):
-            if key[0] == identity:
-                del self._cache[key]
+        for cache in (self._cache, self._adapters):
+            for key in tuple(cache):
+                if key[0] == identity:
+                    del cache[key]
 
     def register(self, record: ProviderRecord, factory: _Factory) -> None:
         """Replace the zero-argument adapter factory for the exact record ID.
 
-        Drops that provider's cached probes. The factory runs only when needed
-        by :meth:`probe`.
+        Drops that provider's cached adapters and probes. The factory runs only
+        when needed by :meth:`adapter` or :meth:`probe`.
 
         :raises TypeError: ``record`` is not a :class:`ProviderRecord` or
             ``factory`` is not callable.
@@ -535,7 +616,7 @@ class ProviderRegistry:
         paths: Mapping[str, str] | None = None,
         environment: Mapping[str, str] | None = None,
     ) -> None:
-        """Replace any supplied configuration slice and drop this provider's probes.
+        """Replace configuration slices and drop this provider's adapters and probes.
 
         An empty mapping clears its slice; ``None`` leaves it unchanged.
         ``provider`` can name an ID without a catalog.
@@ -555,7 +636,7 @@ class ProviderRegistry:
             self._invalidate(identity)
 
     def invalidate(self, provider: _Provider) -> None:
-        """Drop cached probes for a provider ID, even if it has not been probed.
+        """Drop cached adapters and probes for a provider ID.
 
         :raises TypeError: ``provider`` is not a record, ID, or string.
         :raises CatalogIdentityError: ``provider`` is not canonical text.

@@ -16,6 +16,13 @@ runs. You can check JSON embedded in selected XML nodes and trace each JSON
 Pointer back to its source occurrence. A sink delivers the result to a
 destination you choose.
 
+Coordinated processing also selects routes, not just plans. Inspect a source
+without executing it, choose its format explicitly, enumerate ranked
+available and blocked typed routes to a target, then run one selected route
+or one exact ordered transform chain. The same selection, route identity,
+diagnostics, and remediation apply from Python, the `pyxsd pipeline` CLI,
+and the MCP pipeline tools.
+
 Two plans with the same structure, adapter kinds, and configuration digests
 have the same {py:attr}`~pyxsd.pipeline.ProcessingPlan.identity`.
 
@@ -219,6 +226,169 @@ are removed when that context exits.
 `RunProvenance.resource_hashes` records each input resource's logical URI and
 SHA-256 digest in bag order.
 
+## Inspect a source and select its format explicitly
+
+{py:class}`~pyxsd.pipeline.FormatRegistry` inspects an admitted snapshot
+without resolving referenced resources, executing a transform, or writing
+output. Inspection also carries the document's unresolved association
+report (see {doc}`associations`). A declared source format produces one
+explicit selection; otherwise every inferred candidate needs an explicit
+choice, even when only one candidate exists. Equal top scores are
+`ambiguous` and never select themselves.
+
+```python
+# inspection-example: explicit-selection
+from io import BytesIO
+
+from pyxsd.catalog import FormatRecord
+from pyxsd.pipeline import (
+    DocumentProvenance,
+    FormatRef,
+    FormatRegistry,
+    PipelineDocument,
+    SourceRef,
+)
+from pyxsd.xdm.nodes import XdmDocument
+
+record = FormatRecord(
+    namespace="example",
+    name="invoice",
+    revision="1",
+    representation="xdm-document",
+    media_type="application/xml",
+    root_local_names=("invoice",),
+)
+document = PipelineDocument(
+    (XdmDocument.parse(BytesIO(b'<invoice version="1"/>')),),
+    FormatRef("application/xml"),
+    provenance=DocumentProvenance(SourceRef("invoice.xml")),
+)
+inspection = FormatRegistry((record,)).inspect(document)
+selection = inspection.select(inspection.formats.candidates[0].candidate_id)
+assert selection.explicit is True
+assert inspection.formats.selected is None
+```
+
+Select with `inspection.select(candidate_id)` or
+`inspection.formats.select(candidate_id)`. The returned
+{py:class}`~pyxsd.pipeline.FormatSelection` is the explicit source a route
+call consumes. Compatibility is never established by media type alone: a
+media type alone never selects a format, and matching requires the
+canonical catalog ID when both sides have one, otherwise representation,
+normalized media type, profile, version, and packaging together.
+
+## Typed routes: select one, or name the exact chain
+
+{py:meth}`~pyxsd.pipeline.Pipeline.routes` enumerates ranked routes from an
+explicit source selection to an explicit target format, optionally under a
+catalog profile and an association program. Planning executes no transform
+and fetches no resource. Each result is a
+{py:class}`~pyxsd.pipeline.RouteCandidate` in `available` or `blocked`;
+selection is always the caller's `candidate.id`. Run one with
+{py:meth}`~pyxsd.pipeline.Pipeline.run_route`, which verifies the candidate
+against the document, rechecks provider capability, rematerializes the plan
+under the caller's policy, and preflights destinations before the first
+transform.
+
+{py:meth}`~pyxsd.pipeline.Pipeline.run_transforms` is the direct form: pass
+the exact ordered catalog transform references and the planner verifies
+that chain without ranking, searching for alternatives, or substituting a
+provider. No generic ranking occurs, and a generic target is never executed
+merely because one candidate exists — a generic target such as plain
+`application/xml` with an `xdm-document` representation still needs an
+explicit route choice or an explicit ordered chain. Without either choice
+the CLI lists the routes and reports an ambiguous selection instead of
+running one.
+
+A direct route has one transform step. A chained route applies transforms
+in order through named intermediate formats, and the run provenance records
+every intermediate format, the route ID, and the provider probes observed
+at execution. Fidelity outranks directness: routes rank first by declared
+fidelity (`lossless` 4, `faithful` 3, `rendering` 2, `lossy` 1, with
+accepted-loss and cost preferences applied), so a shorter lossy route does
+not beat a longer faithful one merely for being direct. Blocked routes stay
+visible with structured remediation for unaccepted loss, excess cost or
+steps, missing ports or bindings, unavailable capabilities, or an invalid
+profile.
+
+## Formats and schema languages
+
+A format is a representation plus identity, not only a media type. Catalog
+`FormatRecord` values use exactly these representations:
+
+| Representation | What it holds | Example identity |
+| --- | --- | --- |
+| `xdm-document` | One XDM document | `application/xml` invoice; XHTML for PDF rendering |
+| `xdm-map` | One XDM map | Native JSON/TOML map values as XDM |
+| `xdm-sequence` | An XDM sequence | A sequence of items, not a rooted document |
+| `resource-package` | A package whose members stay in a `ResourceBag` | Archive or package members read by name |
+| `binary` | Stored bytes as one XDM `xs:base64Binary` atomic | `application/pdf` output |
+
+Binary inputs and outputs travel as XDM binary atomics (`as_xdm(bytes)`);
+import and export between binary, package, and document representations are
+ordinary typed transform edges.
+
+Schema languages validate natively through the same plan contract: **XSD**,
+**RELAX NG**, **Schematron**, **NVDL** (compound-document dispatch compiled
+to a plan), and **JSON Schema** for imported JSON occurrences. Catalog
+profiles and association programs compose these checks without replacing
+the authoritative profile; see {doc}`associations` for discovery and
+{doc}`catalog` for records, verified resources, and formula locks.
+
+## Providers on a route
+
+A catalog transform edge names a provider record and one declared
+capability. Planning probes availability without running transforms, and
+execution uses the matching adapter.
+
+The built-in {py:class}`~pyxsd.pipeline.XsltProvider` supplies
+`transform.xslt`. An enabled stylesheet association becomes an XSLT candidate
+edge keyed by resolved URI and content digest, or maps to a matching catalog
+transform that names the same resource. See {doc}`providers` for capability
+probes and execution boundaries.
+
+Pass `formula=` to `Pipeline.routes` (CLI: `--formula`) to restrict planning
+to the formula's authored implementation chains. Add `implementation=`
+(`--implementation`) to consider only one chain. The planner reports
+available and blocked routes with setup details. The run rechecks eligibility
+in its execution environment before using the selected route.
+
+## CLI: inspect, route, compile, and run
+
+The `pyxsd` command tree inspects and runs the same routes. Every command
+takes explicit `--catalog` and `--cache-root` values where shown; without
+`--allow-network`, remote misses do not fetch.
+
+```sh
+pyxsd pipeline inspect invoice.xml --catalog catalog.toml --cache-root .cache
+pyxsd pipeline routes invoice.xml --to catalog:example/format/pdf@1 --catalog catalog.toml --cache-root .cache
+pyxsd pipeline compile invoice.xml --profile catalog:example/profile/invoice@1 --catalog catalog.toml
+pyxsd pipeline run invoice.xml --to catalog:example/format/xhtml@1 --route ROUTE_ID --catalog catalog.toml --output result=out/invoice.xhtml --overwrite
+pyxsd pipeline run invoice.xml --to catalog:example/format/pdf@1 --transform catalog:example/transform/to-xhtml@1 --transform catalog:example/transform/to-pdf@1 --catalog catalog.toml --output result=out/invoice.pdf
+pyxsd catalog list --catalog catalog.toml --kind format
+pyxsd catalog show catalog:example/format/invoice@1 --catalog catalog.toml
+pyxsd catalog fetch catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog verify catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock create example.lock catalog:example/profile/invoice@1 catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd providers list --catalog catalog.toml
+pyxsd providers show catalog:example/provider/xslt@1 --catalog catalog.toml
+```
+
+Exit codes are **exit 0** for success or help, **exit 1** for a completed
+run whose validity is invalid, **exit 2** for usage errors and ambiguous
+format or route selections (no transform runs), and **exit 3** for
+operational, resource, provider, and I/O failures. `--json` emits the same
+structured error and remediation payloads as MCP. Inspection, listing,
+routes, and compile write no document output; `pipeline run` writes only
+the `--output NAME=PATH` destinations you name.
+
+`--hints off|inspect|additive|document` selects the association mode for
+routes, run, and compile (inspect defaults to `inspect`; routes and run
+default to `off`). `--allow-document-catalogs` is honored only with
+`additive` or `document` hints. See {doc}`associations` for hint semantics.
+
 ## Failure matrix
 
 | Situation | What the caller gets |
@@ -230,6 +400,8 @@ SHA-256 digest in bag order.
 | A resource policy refuses a read, or an action sees malformed input | `PipelineExecutionError` preserves the cause and a `partial_result` with completed work. |
 | A destination key is missing, unexpected, or duplicated | Missing or unexpected keys raise `DestinationError` before an adapter runs. Reusing a key across sinks raises `PlanDefinitionError` at `build()`. |
 | An adapter rejects an input shape or conversion, or receives an incompatible view | An operational `PipelineExecutionError` preserves the adapter's failure and `partial_result`. |
+| Format candidates tie or no source selection was made | Inspection reports `ambiguous` candidates and selects none; routes and CLI require an explicit selection (CLI exit 2) and execute nothing. |
+| A route is blocked (unavailable provider, missing port, unaccepted loss) | The candidate stays listed with remediation; `run_route` raises `RoutePlanningError` (`route-blocked`) before any transform. |
 
 The executor runs sequentially, performs no network access of its own, and
 writes durable output only through explicit sinks. Plan identity records
@@ -237,30 +409,63 @@ structure, adapter kinds, and configuration digests; it does not distinguish
 compiled schemas. Use the run's provenance to inspect its adapter IDs and
 resource hashes.
 
-## Document associations: the seam before a plan
+## Document associations on a route
 
-A document can name its own schemas, stylesheets, and catalogs.
-{py:func}`~pyxsd.associations.discover` inspects those associations without
-resolving anything, and
-{py:class}`~pyxsd.associations.AssociationCompiler` compiles them under an
-explicit {py:class}`~pyxsd.associations.HintMode` into an immutable program
-whose validations are ordered additions on top of an optional authoritative
-profile. The default `INSPECT` mode performs no reads; `ADDITIVE` and
-`DOCUMENT` resolve selected associations through the caller's resource
-policy, with document catalogs loaded only under the separate
-`allow_document_catalogs` opt-in. A supplied profile stays authoritative by
-identity — `program.profile is profile` and its actions are unchanged —
-while document associations never replace or overlay it. Association
-compilation executes no stylesheet and writes no output; it produces the
-inputs a plan or route can then consume. See {doc}`associations` for the
-complete discovery, resolution, deduplication, limits, and
-route-consumption matrix.
+{doc}`associations` is the complete guide to discovery, resolution,
+deduplication, and limits; this section is only the seam where a compiled
+association program meets a plan or route.
 
-## What comes next
+An explicit {py:class}`~pyxsd.associations.HintMode` decides what happens:
+`OFF` adds nothing, `INSPECT` reports associations with zero reads, and
+`ADDITIVE` or `DOCUMENT` resolve selected associations through the
+caller's resource policy. {py:func}`~pyxsd.associations.discover` inspects
+those associations without resolving anything, and
+{py:class}`~pyxsd.associations.AssociationCompiler` compiles them into the
+immutable program below. The compiled
+{py:class}`~pyxsd.associations.AssociationProgram` composes with profiles
+without replacing them: a supplied profile stays authoritative by identity
+(`program.profile is profile`, actions unchanged), and program validations
+append in stable `association-NNNN` order on top of it. The program carries
+resolved URIs, digests, and record IDs, not bytes, so enabled resources are
+re-read through the authorized catalog/policy path when a plan is compiled
+or a route is materialized, and every byte is digest-checked against the
+recorded SHA-256. Substituted bytes fail as `resource-changed` instead of
+reaching a validator. Document catalogs, loaded only with the separate
+`allow_document_catalogs` opt-in, affect only association resolution, never
+authoritative profile resources. D5 errors keep their identity across this
+seam: {py:class}`~pyxsd.associations.AssociationResolutionError` preserves
+codes such as `association-resource-denied`,
+`association-resource-unavailable`, `association-language-unsupported`,
+`association-language-ambiguous`,
+`association-root-evidence-unavailable`, and
+`association-href-unsupported-scheme`, with the failing association's
+location, the partial report (issues and group decisions included), and
+remediation; {py:class}`~pyxsd.associations.AssociationLimitError` likewise
+keeps its budget evidence. They surface as CLI exit 3 and the MCP
+operational-error envelope with the D5 code intact.
 
-Catalog-driven resolution ({doc}`catalog`) and NVDL dispatch ({doc}`nvdl`)
-build ordinary plans through the same run contract; transform routes and
-providers are planned as additional ways to build and run processing plans.
+Stylesheet candidates follow the same explicit path. An enabled candidate
+becomes a selectable built-in XSLT route edge (or maps to a matching
+catalog transform); a disabled candidate stays visible as a blocked route
+with its unsupported reason and remediation and never executes or becomes a
+validation. A fragment-only candidate names embedded content, so it is
+never fetched as an ordinary file: it stays blocked with
+`embedded-stylesheet-unsupported` remediation until embedded stylesheet
+resolution is selected explicitly.
+
+Route identity includes the association inputs that can change the result:
+source identity and digest, document base URI, each association PI
+target/content pair (the full association processing-instruction
+target/content, even for ignored or malformed instructions), resolved
+validation and stylesheet URIs, digests, and record IDs, the authoritative
+profile selection, the association mode and selection, the ordered
+transform IDs, the required gates, and the target format. When the document
+carries a resource package, identity also includes canonical package-member
+metadata: every member's logical URI, digest, and declared media type, sorted
+by logical URI so admission order does not affect the ID. Inputs without a
+package omit that component. Provider availability or an observed provider
+version does not change the route ID; capability is rechecked at execution
+instead.
 
 ## References
 

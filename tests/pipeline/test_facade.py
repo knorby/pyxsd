@@ -38,12 +38,16 @@ class ReadOnlyPolicy:
         pytest.fail("constructor must not read")
 
 
-def test_facade_exposes_only_builder_compile_and_run():
+def test_facade_exposes_pipeline_operations():
     pipeline = Pipeline()
     assert {name for name in dir(pipeline) if not name.startswith("_")} == {
         "builder",
         "compile",
+        "inspect",
+        "routes",
         "run",
+        "run_route",
+        "run_transforms",
     }
     first = pipeline.builder()
     assert type(first) is PlanBuilder

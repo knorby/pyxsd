@@ -13,11 +13,13 @@ import pytest
 import pyxsd.pipeline as pipeline
 
 PUBLIC_EXPORTS = {
+    "ActionAdapterRegistry",
     "ActionResult",
     "ActionStatus",
     "AdapterContext",
     "AdapterExecutionError",
     "AdapterInput",
+    "AssociationPlanCompiler",
     "BinaryFileSink",
     "BindNode",
     "BindingAdapter",
@@ -27,10 +29,16 @@ PUBLIC_EXPORTS = {
     "CapabilityUnavailable",
     "Destination",
     "DestinationError",
+    "DetectionEvidence",
     "DocumentProvenance",
+    "ExecutableProviderAdapter",
     "FallbackAttempt",
     "FileDestination",
+    "FormatCandidate",
+    "FormatInspection",
     "FormatRef",
+    "FormatRegistry",
+    "FormatSelection",
     "GateNode",
     "GroupMode",
     "GroupNode",
@@ -38,6 +46,7 @@ PUBLIC_EXPORTS = {
     "ImportNode",
     "ImportOutcome",
     "ImportedOccurrence",
+    "Inspection",
     "JsonSchemaValidator",
     "JsonTextImporter",
     "Occurrence",
@@ -50,7 +59,9 @@ PUBLIC_EXPORTS = {
     "PipelineResult",
     "PlanBuilder",
     "PlanDefinitionError",
+    "PolicyResourceFetcher",
     "ProcessingPlan",
+    "ProfileCompiler",
     "RelaxNgBinding",
     "RelaxNgValidator",
     "Remediation",
@@ -59,6 +70,12 @@ PUBLIC_EXPORTS = {
     "ResourceFormatError",
     "ResourceLimitError",
     "ResourceUriError",
+    "RouteCandidate",
+    "RoutePlanner",
+    "RoutePlanningError",
+    "RoutePreferences",
+    "RouteSet",
+    "RouteStep",
     "RunProvenance",
     "SchematronValidator",
     "SectionProvenance",
@@ -83,6 +100,7 @@ PUBLIC_EXPORTS = {
     "XmlFileSink",
     "XsdBinding",
     "XsdValidator",
+    "XsltProvider",
 }
 PUBLIC_MODULES = (
     "pyxsd.pipeline",
@@ -182,14 +200,58 @@ def test_module_docstrings_publish_as_rst():
 
 def test_supported_namespaces_expose_no_future_stubs():
     forbidden = re.compile(r"catalog|nvdl|association|route|provider|cli|mcp", re.IGNORECASE)
+    # Importing the implemented seam sets a submodule attribute on its package.
+    # It is not an export from the pipeline facade.
+    provider_module = import_module("pyxsd.pipeline.providers")
+    assert pipeline.providers is provider_module
+    routes_module = import_module("pyxsd.pipeline.routes")
+    assert pipeline.routes is routes_module
+    # The D6 route and provider seams are implemented, not future stubs.
+    implemented_exports = {
+        name
+        for name in PUBLIC_EXPORTS
+        if forbidden.search(name)
+        and name
+        in {
+            "AssociationPlanCompiler",
+            "ExecutableProviderAdapter",
+            "PolicyResourceFetcher",
+            "RouteCandidate",
+            "RoutePlanner",
+            "RoutePlanningError",
+            "RoutePreferences",
+            "RouteSet",
+            "RouteStep",
+            "XsltProvider",
+        }
+    }
     namespaces = [*map(import_module, PUBLIC_MODULES), pipeline.Pipeline]
     for namespace in namespaces:
         assert not {
-            name for name in dir(namespace) if not name.startswith("_") and forbidden.search(name)
+            name
+            for name in dir(namespace)
+            if not name.startswith("_")
+            and forbidden.search(name)
+            and name not in implemented_exports
+            and (namespace is not pipeline or name not in ("providers", "routes"))
+            and (namespace is not pipeline.Pipeline or name not in ("routes", "run_route"))
         }
-    assert not {name for name in PUBLIC_EXPORTS if forbidden.search(name)}
+    assert not {
+        name
+        for name in PUBLIC_EXPORTS
+        if forbidden.search(name) and name not in implemented_exports
+    }
     assert {
         name
         for name, member in inspect.getmembers(pipeline.Pipeline, inspect.isfunction)
         if name == "__init__" or not name.startswith("_")
-    } == {"__init__", "builder", "compile", "run"}
+    } == {
+        "__init__",
+        "builder",
+        "compile",
+        "inspect",
+        "routes",
+        "run",
+        "run_route",
+        "run_transforms",
+    }

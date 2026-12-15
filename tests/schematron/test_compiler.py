@@ -427,6 +427,112 @@ def test_top_level_xsl_function_reaches_the_host() -> None:
     assert isinstance(compiled.patterns[0].rules[0].checks[0].test, HostedExpression)
 
 
+def test_host_prefix_may_be_redeclared_for_the_host_uri() -> None:
+    body = """
+      <s:ns prefix="xs" uri="http://www.w3.org/2001/XMLSchema"/>
+      <s:pattern>
+        <s:rule context="/">
+          <s:assert test="xs:integer('1') = 1">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    assert isinstance(compiled.patterns[0].rules[0].checks[0].test, HostedExpression)
+
+
+def test_sch_ns_prefix_is_available_to_embedded_xsl_function() -> None:
+    body = """
+      <xsl:function name="xr:check" as="xs:boolean">
+        <xsl:param name="value" as="xs:string"/>
+        <xsl:sequence select="$value != ''"/>
+      </xsl:function>
+      <s:ns prefix="xr" uri="xrechnung"/>
+      <s:pattern>
+        <s:rule context="/">
+          <s:assert test="xr:check('x')">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    compiled = _compile(body, attrs='queryBinding="xslt2"')
+
+    assert isinstance(compiled.patterns[0].rules[0].checks[0].test, HostedExpression)
+
+
+def test_rule_less_pattern_lets_reach_embedded_xsl_function() -> None:
+    body = """
+      <s:pattern id="variables">
+        <s:title>Global variables</s:title>
+        <s:let name="GREETING" value="'hello'" as="xs:string"/>
+        <s:let name="OTHER" value="'other'"/>
+        <s:let name="TEXTONLY">text only</s:let>
+      </s:pattern>
+      <xsl:function name="xr:greet" as="xs:string">
+        <xsl:sequence select="$GREETING"/>
+      </xsl:function>
+      <s:ns prefix="xr" uri="xrechnung"/>
+      <s:pattern>
+        <s:rule context="/">
+          <s:assert test="xr:greet() = 'hello'">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    schema = SchematronSchema.compile(io.StringIO(_document(body, attrs='queryBinding="xslt2"')))
+
+    assert schema.validate(b"<root/>").is_valid
+
+
+def test_rule_less_pattern_let_may_reference_a_schema_scope_let() -> None:
+    body = """
+      <s:let name="BASE" value="'a'"/>
+      <s:pattern id="variables">
+        <s:let name="DERIVED" value="concat($BASE, 'b')"/>
+      </s:pattern>
+      <xsl:function name="xr:derived" as="xs:string">
+        <xsl:sequence select="$DERIVED"/>
+      </xsl:function>
+      <s:ns prefix="xr" uri="xrechnung"/>
+      <s:pattern>
+        <s:rule context="/">
+          <s:assert test="xr:derived() = 'ab'">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    schema = SchematronSchema.compile(io.StringIO(_document(body, attrs='queryBinding="xslt2"')))
+
+    assert schema.validate(b"<root/>").is_valid
+
+
+def test_conflicting_rule_less_pattern_lets_are_not_hoisted() -> None:
+    body = """
+      <s:pattern id="variables-a">
+        <s:let name="GREETING" value="'hello'"/>
+      </s:pattern>
+      <s:pattern id="variables-b">
+        <s:let name="GREETING" value="'bye'"/>
+      </s:pattern>
+      <s:pattern id="variables-c">
+        <s:let name="GREETING" value="'hello'"/>
+      </s:pattern>
+      <xsl:function name="xr:greet" as="xs:string">
+        <xsl:sequence select="$GREETING"/>
+      </xsl:function>
+      <s:ns prefix="xr" uri="xrechnung"/>
+      <s:pattern>
+        <s:rule context="/">
+          <s:assert test="xr:greet() = 'hello'">ok</s:assert>
+        </s:rule>
+      </s:pattern>
+    """
+
+    with pytest.raises(SchematronCompileError, match="invalid top-level XSLT declaration"):
+        _compile(body, attrs='queryBinding="xslt2"')
+
+
 def test_unsupported_top_level_xsl_declaration_reports_its_origin() -> None:
     body = """
       <xsl:attribute-set name="out"/>

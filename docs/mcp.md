@@ -13,15 +13,23 @@ XPath queries, preview schema-aware XSLT, run trusted Python transforms,
 convert document data, compare schemas, export records, and read retained
 outputs.
 
-MCP does not expose coordinated processing plans; its transform previews use
-the legacy step model. Use the {doc}`pyxsd.pipeline Python API <pipelines>` to
-run coordinated plans.
+MCP also exposes coordinated processing through dedicated pipeline tools:
+inspect a workspace document, list catalog records and provider probes,
+enumerate typed routes, compile a plan, and run one selected route or an
+exact ordered transform chain. Those tools rebuild the plan inside a clean
+worker from canonical workspace inputs and verify the route ID there; they
+are distinct from the legacy transform-preview recipes below, which keep
+their own specs and trust requirements. Use the
+{doc}`pyxsd.pipeline Python API <pipelines>` for every other coordinated
+plan shape.
 
 The server is **stdio-only** and runs beside the MCP client. The trusted-local
-execution backend is disabled by default; XSLT previews run in a clean worker
-without it, while Python and pipeline previews require explicit opt-in. No
-preview path is a security sandbox, and workers run with the launching user's
-privileges. See {doc}`mcp-deployment` for the worker boundary.
+execution backend is disabled by default; XSLT previews and built-in-only
+pipeline runs execute in a clean worker without it, while Python and
+legacy pipeline previews — and pipeline routes that need an external
+provider — require explicit opt-in. No preview path is a security sandbox,
+and workers run with the launching user's privileges. See
+{doc}`mcp-deployment` for the worker boundary.
 
 ## Install and launch
 
@@ -55,6 +63,7 @@ pyxsd-mcp
 The equivalent isolated launch is `uvx --from 'pyxsd[mcp-all]' pyxsd-mcp`.
 Arrow preview and export still run in clean workers; installing `mcp-all`
 does not enable trusted-local transforms.
+
 Native XML and JSON processing needs no integration extra. The Python
 {doc}`schemaless-data` API documents schema-free loading and JSON projection;
 it is not a separate set of native JSON MCP tools.
@@ -92,6 +101,20 @@ PYXSD_MCP_EXECUTION_BACKEND=disabled pyxsd-mcp
 Use that explicit `disabled` form when a wrapper or shell profile has already
 exported `trusted-local` but a particular server must not run supplied Python.
 See {doc}`mcp-deployment` for the trust boundary.
+
+Trusted installed providers receive no process environment by default beyond
+the curated `PATH`. Grant selected variables at launch with the repeatable
+`--provider-env PROVIDER_ID=NAME` option: `PROVIDER_ID` is a canonical
+provider record installed through a trusted catalog entry point, and `NAME` is
+a variable in the server's launch environment. Repeat the option for the same
+provider to grant it several variables; each variable may be granted only once
+per provider. The inherited value is bound to
+that installed provider record and delivered only as that provider's slice to
+trusted pipeline execution; other providers, clean workers, and legacy
+transform spawns receive none of it. Workspace catalog records cannot create or
+rebind a grant, and tool requests have no environment field. A variable absent
+from the server environment is not forwarded. See {doc}`providers` for provider
+configuration semantics.
 
 Resource limits are separate from execution and are **disabled by default**:
 file sizes, XML depth and element counts, corpus sizes, IPC/result sizes,
@@ -357,9 +380,69 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 | `pyxsd_export_records` | Writes Parquet or a manifested dataset as retained, digest-verified outputs. |
 | `pyxsd_compare_schemas` | Diffs two schemas and validates an explicit corpus or a bounded `corpus_glob` selection under both. |
 | `pyxsd_preview_transform` | Runs a clean XSLT preview or a trusted-local Python/pipeline transform, independently validates the candidate, and retains candidate/report/diff outputs. |
+| `pyxsd_catalog_records` | Lists or shows catalog records from installed and workspace catalogs, filtered by kind, with canonical record projections. |
+| `pyxsd_catalog_fetch` | Explicitly fetches named catalog resources into the verified cache; an open-world operation. |
+| `pyxsd_catalog_verify` | Verifies named catalog resources offline against their pins. |
+| `pyxsd_catalog_lock` | Creates, verifies, or updates a catalog lock as a retained workspace artifact. |
+| `pyxsd_providers` | Lists provider records with lazy probes, or shows one provider probe and its remediation. |
+| `pyxsd_pipeline_inspect` | Inspects a workspace document's format candidates and associations without executing it. |
+| `pyxsd_pipeline_routes` | Enumerates ranked available and blocked typed routes to an explicit target format. |
+| `pyxsd_pipeline_compile` | Compiles a catalog profile or association program from workspace inputs into a described plan. |
+| `pyxsd_pipeline_run` | Runs one selected route or one exact ordered transform chain and retains each output as an artifact. |
 | `pyxsd_list_artifacts` | Lists retained outputs in stable creation order with an opaque cursor. |
 | `pyxsd_read_artifact` | Returns bytes from an offset as base64 with digest, media type, and local path; omitted `length` uses the configured read default when limits are enabled and reads through EOF otherwise. |
 | `pyxsd_delete_artifact` | Explicitly deletes one retained output; repeating the call is harmless. |
+
+## Catalog, provider, and pipeline tools
+
+The D6 tools read documents from the session workspace and catalog records
+from installed catalog entry points merged with optional catalog manifests
+captured in the workspace, and refer to records by canonical catalog ID.
+Both the coordinator and the pipeline worker discover `pyxsd.catalog` entry
+points and apply the same merge behavior, so an installed catalog distribution
+is available without uploading manifests. Record refs are validated against
+that combined catalog, never against the server's working directory.
+Uploaded manifests supplement the installed records; two sources that define
+the same canonical ID are rejected as a conflict. Installed package resources
+stay package-backed. Attached workspace manifests must use relative resource
+paths; absolute record paths in a workspace manifest are rejected. A
+source format must be selected explicitly (`--format`-equivalent refs are
+catalog IDs or explicit format values in the request), and a run selects
+exactly one of `route_id` or the ordered `transform_ids` list — the same
+explicit choices as the CLI in {doc}`pipelines`. Set `formula` to list routes
+for one catalog contract, or add `implementation` to consider only that chain.
+
+Make the catalog and any required adapters available to the server. For an
+isolated `uvx` launch, add the catalog distribution with `--with`, including
+the extras required by the chosen mode; the base distribution provides its
+records through the `pyxsd.catalog` entry point, and trusted execution loads
+adapter entry points from the same launch environment. A blocked route reports
+missing setup in the execution environment.
+
+Inspection, record listing, provider probes, route enumeration, compile,
+and verification are read-only. `pyxsd_catalog_fetch` is the explicit
+open-world operation that may write the verified cache, and
+`pyxsd_catalog_lock` writes only a retained lock artifact.
+`pyxsd_pipeline_run` is the output-producing tool: each named output is
+captured in scoped worker space, digest-checked, and retained as an output
+artifact in the store, readable back byte-for-byte with
+`pyxsd_read_artifact` and removable with `pyxsd_delete_artifact`. No tool
+accepts an arbitrary host path, a command line, or Python source for a
+pipeline run.
+
+Built-in routes (the XSLT provider) run in the clean worker at any
+execution backend. A route that needs an external provider is listed and
+inspectable, but with the backend disabled it returns `route-blocked` with
+remediation and retains no artifact; with `--execution-backend
+trusted-local` the same route ID runs in the trusted subprocess and its
+output is captured with the same digest and confinement checks. Launch
+trusted-local only for providers you trust (see {doc}`providers`). Grant
+selected server environment variables to specific installed providers with the
+repeatable `--provider-env PROVIDER_ID=NAME` launch option; the trusted
+pipeline frame carries only those per-provider slices, not the global process
+environment. Workspace manifests cannot add or change a grant, and clean
+workers never receive provider slices. Set executable or runner paths in the
+server's launch environment as directed by the provider's setup instructions.
 
 ## Artifacts
 

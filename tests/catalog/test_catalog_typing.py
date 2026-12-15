@@ -8,11 +8,17 @@ ROOT = Path(__file__).resolve().parents[2]
 VALID = """\
 from collections import UserList
 from collections.abc import Mapping
-from typing import assert_type
+from typing import Literal, assert_type
 
 from pyxsd.catalog import (
-    ActionSpec, ActionValue, CatalogRef, FileCatalogSource, FormatRecord, NativeScalar,
-    NativeValue, ProfileRecord, ProviderRecord, ResourceRecord, SchemaRecord, TransformRecord,
+    ActionSpec, ActionValue, BundleReport, Catalog, CatalogId, CatalogRef,
+    CatalogResourcePolicy, FileCatalogSource, FormatRecord,
+    FormulaPreflight, FormulaRecord,
+    ImplementationMode, ImplementationRecord, NativeScalar, NativeValue, ProfileRecord,
+    ProviderRecord, ReleaseAsset, ReleaseIndex, RequirementRecord, ResolvedFormula,
+    ResourceRecord, SchemaRecord, SetupCandidate,
+    SetupInstruction, SetupMode, SetupProvider, SetupReport, TransformRecord,
+    VerifiedResourceStore, install_bundle, load_release_index, release_url,
 )
 
 resource = ResourceRecord("demo", "file", "1", path="file.xml", sha256="a" * 64,
@@ -47,6 +53,55 @@ provider = ProviderRecord("demo", "renderer", "1", kind="python", distribution="
                           requirements=[{"kind": "python", "distribution": "renderer"}],
                           settings={"flags": [True]})
 assert_type(provider.requirements, tuple[Mapping[str, NativeScalar], ...])
+formula = FormulaRecord("demo", "to-foo", "1", input="format/doc", output="format/html",
+                        profile="profile/doc", resources={"stylesheet": "resource/css"},
+                        required_bindings=["model"], guarantees=["lossless"],
+                        requirements=["requirement/engine"])
+assert_type(formula.profile, CatalogRef | None)
+assert_type(formula.resources, Mapping[str, CatalogRef])
+assert_type(formula.requirements, tuple[CatalogRef, ...])
+mode = ImplementationMode("cli", ["catalog:demo/requirement/engine@1"])
+assert_type(mode.transport, Literal["in-process", "cli", "runner", "http"])
+assert_type(mode.requirements, tuple[CatalogRef, ...])
+implementation = ImplementationRecord("demo", "impl", "1", formula="formula/to-foo",
+                                      steps=["transform/a"], modes=[mode])
+assert_type(implementation.steps, tuple[CatalogRef, ...])
+assert_type(implementation.modes, tuple[ImplementationMode, ...])
+requirement = RequirementRecord("demo", "engine", "1", layer="python", kind="extra",
+                                requires={"distribution": "demo", "extra": "render"},
+                                setup={"summary": "Install", "channels": {"apt": "apt install"}})
+assert_type(requirement.requires, Mapping[str, NativeValue])
+assert_type(requirement.setup, Mapping[str, NativeValue])
+asset = ReleaseAsset("demo.tar.zst", "a" * 64, 42)
+assert_type(asset.name, str)
+assert_type(asset.sha256, str)
+assert_type(asset.size, int)
+index = ReleaseIndex(1, "v1", "https://example.invalid/releases",
+                     {"catalog:demo/formula/to-foo@1": asset})
+assert_type(index.version, int)
+assert_type(index.assets, Mapping[str, ReleaseAsset])
+assert_type(load_release_index(formula), ReleaseIndex | None)
+assert_type(release_url(index, "catalog:demo/formula/to-foo@1"), str)
+assert_type(release_url(index, CatalogId.parse("catalog:demo/formula/to-foo@1")), str)
+
+def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
+    preflight = FormulaPreflight(catalog, store, platform="linux", search_paths=("/tools",))
+    report = preflight.describe(formula)
+    assert_type(report, SetupReport)
+    assert_type(report.candidates, tuple[SetupCandidate, ...])
+    assert_type(report.providers, tuple[SetupProvider, ...])
+    assert_type(report.modes, tuple[SetupMode, ...])
+    assert_type(report.candidates[0].instructions, tuple[SetupInstruction, ...])
+    assert_type(report.providers[0].state,
+                Literal["declared", "available", "missing", "incompatible", "unverified"])
+    assert_type(report.modes[0].state, Literal["declared", "available", "blocked"])
+    assert_type(preflight.check(formula, implementation=implementation, transport="cli"), SetupReport)
+
+def install(catalog: Catalog, store: VerifiedResourceStore,
+            policy: CatalogResourcePolicy, resolved: ResolvedFormula) -> None:
+    assert_type(
+        install_bundle(resolved, catalog=catalog, store=store, policy=policy), BundleReport
+    )
 """
 
 INVALID = """\

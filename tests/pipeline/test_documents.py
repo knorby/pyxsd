@@ -61,6 +61,15 @@ _ADAPTER_MODULES = {
     "pyxsd.xml_policy",
     "pyxsd.xsd_data_types",
 }
+_RESULT_MODULES = _ADAPTER_MODULES | {
+    "pyxsd.catalog",
+    "pyxsd.catalog.errors",
+    "pyxsd.catalog.ids",
+    "pyxsd.pipeline.errors",
+    "pyxsd.pipeline.results",
+    "pyxsd.providers",
+    "pyxsd.providers.base",
+}
 
 
 def test_public_xdm_type_hints_resolve_to_runtime_classes():
@@ -489,6 +498,17 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     "ActionResult", "ActionStatus", "FallbackAttempt", "PipelineResult",
                     "RunProvenance", "OutputArtifact",
                 }
+                formats = {
+                    "DetectionEvidence", "FormatCandidate", "FormatInspection",
+                    "FormatRegistry", "FormatSelection", "Inspection",
+                }
+                actions = {"ActionAdapterRegistry", "AssociationPlanCompiler", "ProfileCompiler"}
+                routes_exports = {
+                    "RouteCandidate", "RoutePlanner", "RoutePlanningError",
+                    "RoutePreferences", "RouteSet", "RouteStep",
+                }
+                provider_seam = {"ExecutableProviderAdapter", "PolicyResourceFetcher"}
+                xslt_exports = {"XsltProvider"}
                 plans = {
                     "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
                     "GroupNode", "ImportNode", "PlanBuilder", "ProcessingPlan",
@@ -506,7 +526,11 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     "XsdBinding", "RelaxNgBinding", "JsonSchemaValidator", "JsonTextImporter",
                 }
                 sinks = {"Destination", "FileDestination", "SinkReceipt", "XmlFileSink", "BinaryFileSink"}
-                exports = values | documents | resources | errors | plans | selectors | adapters | native | results | sinks | {"Pipeline"}
+                exports = (
+                    values | documents | resources | errors | plans | selectors | adapters
+                    | native | results | sinks | formats | actions | routes_exports
+                    | provider_seam | xslt_exports | {"Pipeline"}
+                )
                 assert set(pipeline.__all__) == exports
                 assert len(pipeline.__all__) == len(exports)
                 for name in values:
@@ -585,6 +609,15 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 for name in sinks:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.sinks"
                 assert pipeline.Pipeline.__module__ == "pyxsd.pipeline.facade"
+                for name in formats:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.formats"
+                for name in actions:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.actions"
+                for name in routes_exports:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.routes"
+                for name in provider_seam:
+                    assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.providers"
+                assert pipeline.XsltProvider.__module__ == "pyxsd.pipeline.xslt"
                 """
             ),
             *sorted((_ADAPTER_MODULES | _NATIVE_MODULES) - {"pyxsd.pipeline.values"}),
@@ -606,12 +639,12 @@ def test_pipeline_import_only_loads_the_package_until_access():
         ("CapabilityUnavailable", _ERROR_MODULES),
         ("Remediation", _ERROR_MODULES),
         ("PipelineExecutionError", _ERROR_MODULES),
-        ("ActionResult", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
-        ("ActionStatus", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
-        ("FallbackAttempt", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
-        ("PipelineResult", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
-        ("RunProvenance", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
-        ("OutputArtifact", _ADAPTER_MODULES | {"pyxsd.pipeline.results"}),
+        ("ActionResult", _RESULT_MODULES),
+        ("ActionStatus", _RESULT_MODULES),
+        ("FallbackAttempt", _RESULT_MODULES),
+        ("PipelineResult", _RESULT_MODULES),
+        ("RunProvenance", _RESULT_MODULES),
+        ("OutputArtifact", _RESULT_MODULES),
         ("TransformInput", _ADAPTER_MODULES),
         ("TransformAdapter", _ADAPTER_MODULES),
         ("CallableTransform", _ADAPTER_MODULES),

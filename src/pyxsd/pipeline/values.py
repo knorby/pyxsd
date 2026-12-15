@@ -31,9 +31,9 @@ def _require_integer(value: int, field_name: str) -> None:
 class FormatRef:
     """The runtime format of a pipeline document.
 
-    The media type is required, stripped, and lowercased. Optional format
-    qualifiers preserve their spelling. Non-string text raises :exc:`TypeError`;
-    blank text raises :exc:`ValueError`.
+    The required media type and optional representation are stripped and
+    lowercased. The other optional format qualifiers preserve their spelling.
+    Non-string text raises :exc:`TypeError`; blank text raises :exc:`ValueError`.
     """
 
     media_type: str
@@ -41,6 +41,7 @@ class FormatRef:
     version: str | None = None
     packaging: str | None = "single"
     catalog_id: str | None = None
+    representation: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.media_type, str):
@@ -50,7 +51,7 @@ class FormatRef:
             raise ValueError("media_type must not be blank")
         object.__setattr__(self, "media_type", media_type)
 
-        for name in ("profile", "version", "packaging", "catalog_id"):
+        for name in ("profile", "version", "packaging", "catalog_id", "representation"):
             value = getattr(self, name)
             if value is None:
                 continue
@@ -59,6 +60,8 @@ class FormatRef:
             value = str.__str__(value)
             if not value.strip():
                 raise ValueError(f"{name} must not be blank")
+            if name == "representation":
+                value = value.strip().lower()
             object.__setattr__(self, name, value)
 
 

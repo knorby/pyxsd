@@ -112,7 +112,10 @@ makes validation errors fail the command; a bare run does not write XML.
   Completed validations produce native reports, SVRL, or JSON.
 - [Coordinate processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   check one document with several validators, pass named bindings to gated
-  transforms, and write through explicit sinks.
+  transforms, inspect and select a source format explicitly, enumerate
+  ranked typed routes to a target, run one selected route or an exact
+  ordered transform chain, and write through explicit sinks — from Python,
+  the `pyxsd pipeline` CLI, or the MCP pipeline tools.
 - [Discover document associations](https://pyxsd.knorby.com/associations.html):
   inspect a document's `xml-model`, XSD instance-hint, stylesheet, and OASIS
   catalog associations without resolving them, then compile an immutable,
@@ -124,13 +127,13 @@ makes validation errors fail the command; a bare run does not write XML.
   validate every candidate with XSD, RELAX NG, Schematron, predefined, or
   nested NVDL schemas while the original document stays authoritative.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
-  schemas, formats, profiles, transforms, providers, and resources in native
-  TOML, apply exact overrides and structural overlays, and reuse verified
-  offline resources behind portable locks.
+  formats, validation profiles, and conversion formulas in TOML. Compare
+  implementations of the same formula and reuse verified resources offline
+  with portable locks. See the [official catalog README](catalog/README.md)
+  for the records and adapters that distribution ships.
 - [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
   provider entry points lazily, inspect declared and observed capabilities, and
-  read remediation for absent or broken adapters. No provider is installed and
-  no document is executed.
+  read remediation for absent or broken adapters.
 - [Run schema-aware XSLT](https://pyxsd.knorby.com/xslt.html): compile XSLT
   1.0/2.0/3.0 stylesheets, use XSD types and `xsl:import-schema`, validate
   XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or
@@ -166,7 +169,8 @@ pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0,
 standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings, and
 Python-native XSLT 1.0/2.0/3.0 with schema-aware XSLT 2.0 and 3.0 profiles.
 [Processing pipelines](https://pyxsd.knorby.com/pipelines.html) combine validators
-and transforms in one Python plan.
+and transforms in one Python plan, with typed routes to explicit targets
+across XSD, RELAX NG, Schematron, NVDL, and JSON Schema documents.
 The XSLT capability matrix identifies the measured profiles and selected-case
 results; streaming is outside the declared profiles. Schematron support is
 standalone and evidence-backed for the documented XSLT query-binding profiles;

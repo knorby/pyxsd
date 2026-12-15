@@ -4,22 +4,43 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Declare catalog records in native TOML, resolve exact overrides and structural overlays, and reuse verified offline resources through portable locks.
+   :description: Load versioned formats, profiles, and formulas, and reuse verified offline resources with locks and bundles.
 ```
 
-## What catalogs enable
+A pyxsd catalog describes how to recognize and validate a document format,
+what a conversion promises, and which implementations can deliver that result.
+Share these definitions across projects, lock the records and resources you
+select, and reuse verified content offline.
 
-A catalog declares resources, schemas, formats, profiles, transforms, and
-providers once, then resolves them deterministically for validation, binding,
-and processing workflows. Verified bytes are reused offline from a
-content-addressed cache, and a portable lock records the selected manifest and
-resource identity so a later run can prove it read the same inputs without
-contacting the network. The lock also lets a caller browse the verified members
-of an archive without a second cache implementation.
+## How catalog records fit together
 
-Catalogs are declarative. A manifest supplies records and integrity pins; it
-does not contain executable content, does not fetch automatically, and does not
-install software.
+A **format** describes a document or artifact: its representation, how to
+recognize it (for example, by media type or XML root name), and any
+associated schemas or profiles. A **schema** identifies validation rules and
+their language. A **profile** can combine schema checks and produce named
+bindings for later steps.
+
+A **formula** names the input and output formats and declares what the
+conversion must guarantee. It can also name a profile, require bindings, and
+give names to resources such as stylesheets or templates. Two conversions
+that produce the same file type can have different contracts.
+
+An **implementation** names the formula it implements and supplies an
+ordered chain. Each step is a transform or a reference to another formula's
+implementation. A **transform** names a **provider** and the capability it
+needs. An independent catalog can add an implementation under its own
+versioned ID without editing the formula.
+
+Resolving a formula checks that each chain connects its formats and declares
+its guarantees. This step needs no installed provider. When planning a
+route for a formula, pyxsd uses the declared chains and checks which
+execution modes are available.
+
+A **requirement** describes a prerequisite, such as a verified resource,
+an installed Python distribution, or a system executable. A formula can
+declare prerequisites shared by all its implementations. An implementation
+can declare different prerequisites for each of its execution modes. The
+setup report tells the operator what is missing and how to provision it.
 
 ## Declare records in native TOML
 
@@ -54,31 +75,32 @@ actions = [
   { id = "check", kind = "validate", schema = "schema/invoice@1" },
 ]
 
-[transforms.render]
+[transforms.normalize]
 revision = "1"
 input = "format/invoice@1"
 output = "format/invoice@1"
-provider = "provider/render@1"
-capability = "render-invoice"
+provider = "provider/normalize@1"
+capability = "normalize-xml"
 
-[providers.render]
+[providers.normalize]
 revision = "1"
 kind = "python"
-distribution = "example-renderer"
-entry_point = "render"
-capabilities = ["render-invoice"]
+distribution = "example-normalizer"
+entry_point = "normalize"
+capabilities = ["normalize-xml"]
 
 [aliases]
 "schema/legacy" = "schema/invoice@1"
 ```
 
-The six record types are `ResourceRecord`, `SchemaRecord`, `FormatRecord`,
+The six version-1 record types are `ResourceRecord`, `SchemaRecord`, `FormatRecord`,
 `ProfileRecord`, `TransformRecord`, and `ProviderRecord`. Each concrete record
 carries its namespace, name, and revision, and `CatalogRecord` exposes its
 `id`, `description`, `provenance`, and immutable extension data.
 
-`catalog_version` must be `1`. Unknown ordinary keys fail with the exact RFC
-6901 pointer and the expected keys. Optional extension data lives under
+Catalog version `2` also supports formulas, implementations, and setup
+requirements. Unknown ordinary keys fail with the exact RFC 6901 pointer and
+the expected keys. Optional extension data lives under
 `[extensions.<namespace>]`; `required_extensions` may name extensions the reader
 must support, and unsupported optional extension data is preserved without
 affecting core semantics.
@@ -86,6 +108,35 @@ affecting core semantics.
 Canonical IDs use the form
 `catalog:<namespace>/<kind>/<name>@<record-revision>`. Record revisions version
 the catalog contract, not an installed provider release.
+
+## Inspect formula setup
+
+`catalog info` shows a version-2 formula's declared setup without probing the
+environment. Run `catalog check` in the environment that will execute the
+formula to check local data, installed Python distributions, and system tools.
+Use `--implementation REF` and `--transport` to narrow the report.
+
+```bash
+pyxsd catalog info catalog:demo/formula/bar-to-foo@1 --catalog tests/catalog/fixtures/formulas
+pyxsd catalog check catalog:demo/formula/bar-to-foo@1 --catalog tests/catalog/fixtures/formulas --transport cli --json
+```
+
+Both commands exit successfully when setup is missing. Read each mode's state
+to see which implementations are usable. The check is offline and performs no
+installation or conversion.
+
+The same report is available in Python:
+
+```python
+from pyxsd.catalog import Catalog, FileCatalogSource, FormulaPreflight
+from pyxsd.catalog import ResourceCache, VerifiedResourceStore
+from pyxsd.providers import ProviderRegistry
+
+catalog = Catalog.load([FileCatalogSource("tests/catalog/fixtures/formulas")])
+store = VerifiedResourceStore(ResourceCache(".pyxsd-cache"))
+preflight = FormulaPreflight(catalog, store, providers=ProviderRegistry(catalog=catalog))
+report = preflight.check("catalog:demo/formula/bar-to-foo@1", transport="cli")
+```
 
 ## Load explicit and installed sources
 
@@ -155,21 +206,80 @@ a resource container with POSIX entry names, duplicate and traversal rejection,
 and scoped extraction. ZIP support is not DOCX, EPUB, or TAR semantics, and
 executable permission bits are stripped.
 
+## Bundle verified content offline
+
+`build_bundle` writes one resolved formula's declared content closure —
+every resource its implementations reach — as a deterministic
+`.tar.zst` bundle containing only verified cache bytes: complete upstream
+archives (so relative includes still resolve offline), shared bytes stored
+once by digest, a canonical `bundle.json` index, a deterministic `NOTICE`,
+and upstream license members. `import_bundle` streams the bundle through
+bounded Zstandard decoding, verifies the whole input against the trusted
+catalog records (and an optional `CatalogLock`), and only then publishes
+each object through the verified store, so a bad bundle publishes nothing
+new and a repeat import reports what was already present. Bundles carry
+content only — never code, installers, or runtime environments — and both
+operations are offline. The Zstandard codec comes from the standard
+library on Python 3.14+ and from the optional `pyxsd[bundles]` extra
+(`backports.zstd`) on Python 3.11–3.13; setup checks report it as a
+`bundle` data requirement.
+
+An installed catalog package can also name one exact release asset per
+formula in its shipped `release.json` index — one exact tag, one HTTPS
+origin, and a pinned digest and size. `install_bundle` downloads only that
+asset through the caller's authorized resource policy, verifies its digest,
+size, and same-origin final URL, and imports it through the same offline
+verification; it never resolves a floating `latest` reference and never
+runs an installer. `catalog install` is the explicit CLI form and requires
+`--allow-network`; a catalog without a release index reports the local
+import and fetch commands instead. The tag selects the asset for the
+installed catalog release and does not replace catalog resource locks or
+the bundle's own digest checks.
+
 ## Lock manifest and resource identity
 
-`CatalogLock` is deterministic, sorted, UTF-8 JSON with lock format `1`. For
-each contributing manifest, the lock records its source identity, revision, and
-exact SHA-256. For an archive it records the selected entry and the verified
-member SHA-256, and for a direct resource the expected content digest. A
-distribution version is informational provenance and never makes a lock stale
-by itself.
+`CatalogLock` is deterministic, sorted, UTF-8 JSON. A lock for a formula
+selection is written with lock version `2`: it records the formula, the
+locked implementation (or no implementation, meaning the formula's full
+declared closure), the resolved closure's records, its `resource_refs`
+(each formula resource binding and the resource record it resolves to), and
+its resolved `steps` order, together with the manifest, alias, and resource
+identities below. A lock for a profile selection is written with lock
+version `1` and records the profile and overlay instead. Version-`1` locks
+remain readable and re-emit byte for byte; the reader accepts both versions
+and rejects any other. For each contributing manifest, the lock records its
+source identity, revision, and exact SHA-256. For an archive it records the
+selected entry and the verified member SHA-256, and for a direct resource
+the expected content digest. A distribution version is informational
+provenance and never makes a lock stale by itself.
 
 The lock stores no provider release pin; observed provider versions are
-diagnostics and are never inputs to a lock. `CatalogLock.verify` checks the
-normative manifest, alias, record, overlay, and resource identity and stops at
-the first mismatch. `CatalogLock.resolve` never falls back to a new alias or
-manifest after a mismatch. `CatalogLock.update` is a separate deliberate
-operation with before and after provenance.
+diagnostics and are never inputs to a lock. Neither version contains a
+provider release, an executable path, or environment data, so changing an
+installed provider version never makes a lock stale by itself.
+`CatalogLock.verify` checks the normative manifest, alias, record, overlay,
+formula, implementation, resource, and step identity and stops at the first
+mismatch; a version-`2` lock also re-resolves its formula selection and
+checks that the locked implementation still implements it and that the
+locked records, resource refs, and step order still match.
+`CatalogLock.resolve` never falls back to a new alias or manifest after a
+mismatch. `CatalogLock.update` is a separate deliberate operation with
+before and after provenance.
+
+The CLI forms of these operations are:
+
+```sh
+pyxsd catalog list --catalog catalog.toml --kind format
+pyxsd catalog show catalog:example/format/invoice@1 --catalog catalog.toml
+pyxsd catalog fetch catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog verify catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock create example.lock catalog:example/profile/invoice@1 catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cache
+pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
+pyxsd catalog bundle build catalog:example/formula/normalize@1 --output normalize.tar.zst --catalog catalog.toml --cache-root .cache
+pyxsd catalog import normalize.tar.zst --catalog catalog.toml --cache-root .cache
+pyxsd catalog install catalog:example/formula/normalize@1 --catalog catalog.toml --cache-root .cache --allow-network
+```
 
 A digest proves integrity, not publisher trust: it identifies the bytes the
 catalog expects, and the caller remains responsible for deciding whether that
@@ -211,14 +321,13 @@ a package anchor and a nonblank package-relative path, and rejects a leading
 encrypted archive members are also rejected. Installed code that supplies a
 source is trusted machine code; the manifests it offers remain declarative.
 
-## The `pyxsd-catalog` distribution
+## Build the official catalog
 
-`pyxsd-catalog` is a separate declarative distribution. It contains no engine,
-provider, or domain code and no upstream archives. Its `official` entry point
-loads the `pyxsd_catalog.manifests` package, and every immediate `*.toml`
-resource of that package is a manifest. The manifest `catalog_version` and
-`manifest_revision` are the contract; the distribution version is informational
-provenance and never makes a lock stale.
+The separate `pyxsd-catalog` distribution registers the
+`pyxsd_catalog.manifests` package under the `official` catalog entry point.
+Its package also registers provider factories independently of the manifests.
+See the [official catalog README](https://github.com/knorby/pyxsd/tree/develop/catalog#readme)
+for the collection's contents.
 
 Build it locally from the repository without reaching the network:
 

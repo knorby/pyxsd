@@ -1,0 +1,1368 @@
+"""Typed route graph, availability, and ranking over catalog transforms.
+
+Planning is inspection-only: provider probes may run, but planning executes
+no transforms and fetches no resources.
+Profile and association graphs are compiled in draft form (no schema reads)
+so a candidate plan can be built for every route, including blocked ones.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from tempfile import gettempdir
+from typing import Literal, cast
+
+from pyxsd.associations import HintMode
+from pyxsd.associations.model import AssociationProgram, AssociationValidation, StylesheetCandidate
+from pyxsd.catalog.cache import ResourceCache
+from pyxsd.catalog.errors import CatalogError, CatalogIdentityError
+from pyxsd.catalog.formulas import _target
+from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
+from pyxsd.catalog.overlays import ProfileOverlay, ResolvedProfile
+from pyxsd.catalog.policy import CatalogResourcePolicy
+from pyxsd.catalog.records import (
+    FormatRecord,
+    ProfileRecord,
+    ProviderRecord,
+    ResourceRecord,
+    TransformRecord,
+)
+from pyxsd.catalog.resources import VerifiedResourceStore
+from pyxsd.exceptions import PyXSDError
+from pyxsd.pipeline._formula_setup import _formula_route_key, _FormulaChain
+from pyxsd.pipeline.actions import ActionAdapterRegistry, ProfileCompiler, _DraftAdapter, _flatten
+from pyxsd.pipeline.documents import PipelineDocument
+from pyxsd.pipeline.errors import PlanDefinitionError, Remediation
+from pyxsd.pipeline.formats import _ASSOCIATION_TARGETS, FormatCandidate, FormatSelection
+from pyxsd.pipeline.plans import (
+    BindNode,
+    GateNode,
+    GroupNode,
+    PlanNode,
+    ProcessingPlan,
+    SinkNode,
+    TransformNode,
+    ValidateNode,
+    _auto_actions,
+    _members_and_owners,
+)
+from pyxsd.pipeline.providers import ProviderExecutionContext, ProviderTransform
+from pyxsd.pipeline.values import FormatRef
+from pyxsd.providers.base import ProviderProbe
+from pyxsd.providers.registry import ProviderRegistry
+from pyxsd.remote import RemoteResourcePolicy
+
+__all__ = [
+    "RouteCandidate",
+    "RoutePlanner",
+    "RoutePlanningError",
+    "RoutePreferences",
+    "RouteSet",
+    "RouteStep",
+]
+
+_FIDELITY_RANKS = {"lossless": 4, "faithful": 3, "rendering": 2, "lossy": 1}
+_GENERIC_XML = FormatRef("application/xml", representation="xdm-document")
+_XSLT_CAPABILITY = "transform.xslt"
+
+
+def _budget(value: object, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _record_format(record: FormatRecord) -> FormatRef:
+    return FormatRef(
+        record.media_type or "application/octet-stream",
+        catalog_id=str(record.id),
+        representation=record.representation,
+    )
+
+
+def _compatible(left: FormatRef, right: FormatRef) -> bool:
+    """Catalog identity decides when both sides carry one; otherwise every
+    runtime field must match. Media type alone never establishes compatibility."""
+    if left.catalog_id is not None and right.catalog_id is not None:
+        return left.catalog_id == right.catalog_id
+    return (
+        left.representation == right.representation
+        and left.media_type == right.media_type
+        and left.profile == right.profile
+        and left.version == right.version
+        and left.packaging == right.packaging
+    )
+
+
+def _format_key(format: FormatRef) -> tuple:
+    if format.catalog_id is not None:
+        return ("catalog", format.catalog_id)
+    return (
+        "fields",
+        format.media_type,
+        format.profile,
+        format.version,
+        format.packaging,
+        format.representation,
+    )
+
+
+def _as_format(value: object) -> FormatRef:
+    if isinstance(value, FormatRef):
+        return value
+    if isinstance(value, FormatSelection):
+        return value.candidate.format
+    if isinstance(value, FormatCandidate):
+        return value.format
+    raise TypeError("format must be a FormatRef, FormatCandidate, or FormatSelection")
+
+
+def _unique(used: set[str], name: str) -> str:
+    while name in used:
+        name = f"_{name}"
+    used.add(name)
+    return name
+
+
+def _evidence(item: AssociationValidation | StylesheetCandidate, name: str) -> str | None:
+    return getattr(item.provenance, name, None)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutePreferences:
+    """Caller ranking and budget preferences for route enumeration.
+
+    ``preferred_transforms`` and ``preferred_providers`` name catalog IDs or
+    canonical ID strings. ``accepted_loss`` holds declared loss tags the
+    caller accepts. Budgets must be non-negative integers; ``max_cost`` may
+    be ``None`` for no cost limit.
+
+    :raises ValueError: A budget is not a non-negative integer.
+    """
+
+    preferred_transforms: tuple[str, ...] = ()
+    preferred_providers: tuple[str, ...] = ()
+    accepted_loss: frozenset[str] = frozenset()
+    max_cost: int | None = None
+    max_steps: int = 8
+    max_routes: int = 32
+    max_expansions: int = 10000
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "preferred_transforms", tuple(str(item) for item in self.preferred_transforms)
+        )
+        object.__setattr__(
+            self, "preferred_providers", tuple(str(item) for item in self.preferred_providers)
+        )
+        object.__setattr__(
+            self, "accepted_loss", frozenset(str(item) for item in self.accepted_loss)
+        )
+        if self.max_cost is not None:
+            object.__setattr__(self, "max_cost", _budget(self.max_cost, "max_cost"))
+        object.__setattr__(self, "max_steps", _budget(self.max_steps, "max_steps"))
+        object.__setattr__(self, "max_routes", _budget(self.max_routes, "max_routes"))
+        object.__setattr__(self, "max_expansions", _budget(self.max_expansions, "max_expansions"))
+
+
+@dataclass(frozen=True, slots=True)
+class RouteStep:
+    """One typed transform edge in a route."""
+
+    transform_id: CatalogId
+    provider_id: CatalogId
+    input_format: FormatRef
+    output_format: FormatRef
+    capability: str
+    fidelity: str
+    loss: tuple[str, ...] = ()
+    cost: int = 1
+    required_bindings: tuple[str, ...] = ()
+    required_views: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "loss", tuple(self.loss))
+        object.__setattr__(self, "required_bindings", tuple(self.required_bindings))
+        object.__setattr__(self, "required_views", tuple(self.required_views))
+
+
+@dataclass(frozen=True, slots=True)
+class RouteCandidate:
+    """A compiled route with its probes and blocking reasons, if any.
+
+    ``fidelity_rank`` is the minimum step rank (lossless 4 through lossy 1;
+    unspecified fidelity ranks 0). ``loss`` is the sorted union of declared
+    step loss tags and ``total_cost`` the summed step costs.
+    A formula candidate records its formula and implementation IDs and
+    the transport selected by preflight, if one represents the chain.
+    """
+
+    id: str
+    status: Literal["available", "blocked"]
+    plan: ProcessingPlan
+    steps: tuple[RouteStep, ...]
+    gates: tuple[str, ...] = ()
+    probes: tuple[ProviderProbe, ...] = ()
+    remediation: tuple[Remediation, ...] = ()
+    fidelity_rank: int = 0
+    loss: tuple[str, ...] = ()
+    total_cost: int = 0
+    formula_id: str | None = None
+    implementation_id: str | None = None
+    transport: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "steps", tuple(self.steps))
+        object.__setattr__(self, "gates", tuple(self.gates))
+        object.__setattr__(self, "probes", tuple(self.probes))
+        object.__setattr__(self, "remediation", tuple(self.remediation))
+        object.__setattr__(self, "loss", tuple(self.loss))
+
+
+@dataclass(frozen=True, slots=True)
+class RouteSet:
+    """Ranked available routes followed by blocked routes, with omitted counts."""
+
+    available: tuple[RouteCandidate, ...] = ()
+    blocked: tuple[RouteCandidate, ...] = ()
+    omitted_available: int = 0
+    omitted_blocked: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "available", tuple(self.available))
+        object.__setattr__(self, "blocked", tuple(self.blocked))
+
+
+class RoutePlanningError(PyXSDError):
+    """Route planning failed with a stable code and optional remediation."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str | None = None,
+        *,
+        remediation: Remediation | None = None,
+        _requires_trusted: bool = False,
+    ) -> None:
+        self.code = code
+        self.remediation = remediation
+        self._requires_trusted = _requires_trusted
+        super().__init__(code if message is None else message)
+
+
+@dataclass(frozen=True, slots=True)
+class _Edge:
+    transform_id: CatalogId
+    provider_id: CatalogId
+    record: TransformRecord
+    input_format: FormatRef
+    output_format: FormatRef
+    capability: str
+    fidelity: str
+    fidelity_rank: int
+    loss: tuple[str, ...]
+    cost: int
+    required_bindings: tuple[str, ...]
+    required_views: tuple[str, ...]
+    require_valid: bool | str
+    stylesheet: StylesheetCandidate | None = None
+    synthetic: StylesheetCandidate | None = None
+    disabled: bool = False
+    provider_record: ProviderRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Context:
+    document: PipelineDocument
+    source: FormatRef
+    profile: ResolvedProfile | None
+    program: AssociationProgram | None
+    base_nodes: dict[str, PlanNode]
+    bindings: dict[str, str]
+    views: dict[str, str]
+    optional_views: frozenset[str]
+    base_error: Remediation | None
+    probes: dict[CatalogId, ProviderProbe]
+
+
+def _fidelity(record: TransformRecord) -> tuple[str, int]:
+    if record.fidelity is None:
+        return "unspecified", 0
+    rank = _FIDELITY_RANKS.get(record.fidelity)
+    if rank is None:
+        raise RoutePlanningError(
+            "route-definition-invalid",
+            f"transform {record.id} declares unknown fidelity {record.fidelity!r}",
+        )
+    return record.fidelity, rank
+
+
+def _cost(record: TransformRecord) -> int:
+    if record.cost is None:
+        return 1
+    if type(record.cost) is not int:
+        raise RoutePlanningError(
+            "route-definition-invalid",
+            f"transform {record.id} cost must be a non-negative integer",
+        )
+    return record.cost
+
+
+def _loss_tags(record: TransformRecord) -> tuple[str, ...]:
+    if record.loss is None:
+        return ()
+    return tuple(sorted({tag.strip() for tag in record.loss.split(",") if tag.strip()}))
+
+
+def _required_views(record: TransformRecord) -> tuple[str, ...]:
+    raw = record.settings.get("required_views", ())
+    if not isinstance(raw, tuple) or not all(isinstance(view, str) and view for view in raw):
+        raise RoutePlanningError(
+            "route-definition-invalid",
+            f"transform {record.id} required_views must be a list of names",
+        )
+    return cast("tuple[str, ...]", tuple(raw))
+
+
+def _require_valid(record: TransformRecord) -> bool | str:
+    raw = record.settings.get("require_valid", True)
+    if type(raw) is bool:
+        return raw
+    if isinstance(raw, str) and raw:
+        return raw
+    raise RoutePlanningError(
+        "route-definition-invalid",
+        f"transform {record.id} require_valid must be a boolean or an action ID",
+    )
+
+
+def _rank(candidate: RouteCandidate, preferences: RoutePreferences) -> tuple:
+    if preferences.preferred_transforms or preferences.preferred_providers:
+        transforms = set(preferences.preferred_transforms)
+        providers = set(preferences.preferred_providers)
+        outside = sum(
+            1
+            for step in candidate.steps
+            if str(step.transform_id) not in transforms and str(step.provider_id) not in providers
+        )
+    else:
+        outside = 0
+    return (
+        outside,
+        -candidate.fidelity_rank,
+        len(candidate.loss),
+        candidate.total_cost,
+        len(candidate.steps),
+        candidate.id,
+    )
+
+
+def _ranked_routes(candidates: Sequence[RouteCandidate], prefs: RoutePreferences) -> RouteSet:
+    available = sorted(
+        (candidate for candidate in candidates if candidate.status == "available"),
+        key=lambda candidate: _rank(candidate, prefs),
+    )
+    blocked = sorted(
+        (candidate for candidate in candidates if candidate.status == "blocked"),
+        key=lambda candidate: _rank(candidate, prefs),
+    )
+    kept_available = available[: prefs.max_routes]
+    kept_blocked = blocked[: prefs.max_routes - len(kept_available)]
+    return RouteSet(
+        tuple(kept_available),
+        tuple(kept_blocked),
+        len(available) - len(kept_available),
+        len(blocked) - len(kept_blocked),
+    )
+
+
+def _prune(nodes: dict[str, PlanNode], terminal: str) -> dict[str, PlanNode]:
+    seen: set[str] = set()
+    pending = [terminal]
+    while pending:
+        node_id = pending.pop()
+        if node_id in seen or node_id not in nodes:
+            continue
+        seen.add(node_id)
+        pending.extend(nodes[node_id].dependencies)
+    return {node_id: nodes[node_id] for node_id in seen}
+
+
+def _dedupe(items: Sequence[Remediation]) -> tuple[Remediation, ...]:
+    result: list[Remediation] = []
+    for item in items:
+        if item not in result:
+            result.append(item)
+    return tuple(result)
+
+
+class RoutePlanner:
+    """Enumerate and verify typed routes over a catalog's transform graph.
+
+    The catalog, provider registry, and resource policy are retained by
+    identity. Planning probes providers but never executes transforms,
+    fetches resources, or substitutes a provider or transform.
+    """
+
+    def __init__(
+        self,
+        catalog,
+        *,
+        providers: ProviderRegistry | None = None,
+        resource_policy: CatalogResourcePolicy | None = None,
+        actions: ActionAdapterRegistry | None = None,
+    ) -> None:
+        self.catalog = catalog
+        self.providers = ProviderRegistry(catalog=catalog) if providers is None else providers
+        self.resource_policy = (
+            CatalogResourcePolicy(
+                catalog,
+                RemoteResourcePolicy(),
+                store=VerifiedResourceStore(
+                    ResourceCache(Path(gettempdir()) / "pyxsd-pipeline-route-cache")
+                ),
+            )
+            if resource_policy is None
+            else resource_policy
+        )
+        self.actions = ActionAdapterRegistry() if actions is None else actions
+
+    def routes(
+        self,
+        document: PipelineDocument,
+        target,
+        *,
+        source,
+        profile=None,
+        preferences: RoutePreferences | None = None,
+        association_program: AssociationProgram | None = None,
+        association_settings=None,
+    ) -> RouteSet:
+        """Enumerate ranked available and blocked routes from ``source`` to ``target``.
+
+        ``source`` is an explicit format selection value. ``profile`` is a
+        resolved profile or profile record. An ``association_settings``
+        argument without a compiled ``association_program`` is accepted only
+        with hints off.
+
+        :raises RoutePlanningError: The search budget was exhausted, settings
+            require a compiled association program, or a transform record is
+            invalid.
+        """
+        prefs = RoutePreferences() if preferences is None else preferences
+        self._require_program(association_program, association_settings)
+        context = self._context(document, _as_format(source), profile, association_program)
+        target_format = _as_format(target)
+        records, matches, synthetic = self._lazy(context)
+        found = self._search(context, records, matches, synthetic, target_format, prefs)
+        candidates = [
+            self._candidate(
+                context, path, target_format, prefs, "route-definition-invalid", mismatch
+            )
+            for path, mismatch in found
+        ]
+        return _ranked_routes(candidates, prefs)
+
+    def _formula_candidate(
+        self,
+        document: PipelineDocument,
+        target: FormatRef,
+        source: FormatRef,
+        profile: ResolvedProfile | None,
+        program: AssociationProgram | None,
+        chain: _FormulaChain,
+        preferences: RoutePreferences,
+    ) -> RouteCandidate:
+        context = self._context(document, source, profile, program)
+        # Reuse associated stylesheets only to annotate steps in the authored
+        # chain; document hints cannot introduce another transform here.
+        matches, _ = self._matches(context, self._transform_records())
+        edges = tuple(
+            self._catalog_edge(step.record, matches.get(str(step.record.id)))
+            for step in chain.steps
+        )
+        required = {
+            binding
+            for owner in chain.owners
+            for binding in chain.resolved._nodes[owner].formula.required_bindings
+        }
+        candidate = self._candidate(
+            context,
+            edges,
+            target,
+            preferences,
+            "route-definition-invalid",
+            False,
+            formula=chain,
+            required_bindings=tuple(sorted(required)),
+        )
+        issues = list(candidate.remediation)
+        for identity in chain.owners:
+            node = chain.resolved._nodes[identity]
+            declared = node.formula.profile
+            if declared is None:
+                continue
+            required_profile = _target(self.catalog, declared).id
+            if (
+                context.profile is None
+                or context.profile.base_id != required_profile
+                or identity in chain.after_input
+            ):
+                issues.append(
+                    Remediation(
+                        f"{node.formula.id} requires profile {required_profile} on its input. "
+                        "Use the formula's profile or run the nested formula separately "
+                        "with its own profile."
+                    )
+                )
+        return replace(
+            candidate, status="blocked" if issues else "available", remediation=tuple(issues)
+        )
+
+    def exact(
+        self,
+        transforms,
+        *,
+        source,
+        document: PipelineDocument,
+        profile=None,
+        preferences: RoutePreferences | None = None,
+        association_program: AssociationProgram | None = None,
+        association_settings=None,
+    ) -> RouteCandidate:
+        """Verify one caller-named ordered transform chain without searching.
+
+        Only the named edges are produced, with the same gates and probes as
+        generic planning. An unavailable provider yields a blocked candidate;
+        no alternative transform is substituted.
+
+        :raises RoutePlanningError: With code ``transform-chain-invalid``
+            when the chain is empty, unresolvable, misordered, has
+            incompatible formats, or lacks a required binding or view.
+        """
+        prefs = RoutePreferences() if preferences is None else preferences
+        self._require_program(association_program, association_settings)
+        supplied = tuple(transforms)
+        if not supplied:
+            raise RoutePlanningError(
+                "transform-chain-invalid", "exact route requires at least one transform"
+            )
+        identities = tuple(self._transform_identity(item) for item in supplied)
+        source_format = _as_format(source)
+        context = self._context(document, source_format, profile, association_program)
+        if context.base_error is not None:
+            raise RoutePlanningError("transform-chain-invalid", context.base_error.summary)
+        by_id = {
+            str(edge.transform_id): edge
+            for edge in self._edges(context, frozenset(map(str, identities)))
+        }
+        edges: list[_Edge] = []
+        for identity in identities:
+            edge = by_id.get(str(identity))
+            if edge is None:
+                raise RoutePlanningError(
+                    "transform-chain-invalid",
+                    f"cannot resolve transform {identity} in the catalog",
+                )
+            edges.append(edge)
+        current = source_format
+        for edge in edges:
+            if not _compatible(current, edge.input_format):
+                raise RoutePlanningError(
+                    "transform-chain-invalid",
+                    f"transform {edge.transform_id} input format {edge.input_format.media_type}"
+                    f" does not match current format {current.media_type}",
+                )
+            missing_bindings = [
+                name
+                for name in edge.required_bindings
+                if context.bindings.get(name) not in context.base_nodes
+            ]
+            missing_views = [
+                name
+                for name in edge.required_views
+                if context.views.get(name) not in context.base_nodes
+            ]
+            if missing_bindings or missing_views:
+                parts = []
+                if missing_bindings:
+                    parts.append("binding " + ", ".join(missing_bindings))
+                if missing_views:
+                    parts.append("view " + ", ".join(missing_views))
+                raise RoutePlanningError(
+                    "transform-chain-invalid",
+                    f"transform {edge.transform_id} requires missing " + " and ".join(parts),
+                )
+            current = edge.output_format
+        return self._candidate(
+            context, tuple(edges), current, prefs, "transform-chain-invalid", False
+        )
+
+    @staticmethod
+    def _require_program(program, settings) -> None:
+        if program is None and settings is not None and settings.hints is not HintMode.OFF:
+            raise RoutePlanningError(
+                "association-program-required",
+                remediation=Remediation(
+                    "Compile associations with AssociationCompiler and pass "
+                    "association_program=... to route planning."
+                ),
+            )
+
+    @staticmethod
+    def _transform_identity(value) -> CatalogId:
+        if isinstance(value, CatalogId):
+            return value
+        if isinstance(value, CatalogRef):
+            try:
+                return value.to_id()
+            except CatalogIdentityError as exc:
+                raise RoutePlanningError(
+                    "transform-chain-invalid",
+                    f"cannot resolve unversioned transform reference {value!s}",
+                ) from exc
+        if isinstance(value, str):
+            try:
+                return CatalogId.parse(value)
+            except CatalogError as exc:
+                raise RoutePlanningError(
+                    "transform-chain-invalid", f"cannot resolve transform {value!r}"
+                ) from exc
+        raise TypeError("transforms must be catalog IDs, references, or canonical ID strings")
+
+    @staticmethod
+    def _resolve_profile(value) -> ResolvedProfile | None:
+        if value is None:
+            return None
+        if isinstance(value, ResolvedProfile):
+            return value
+        if isinstance(value, ProfileRecord):
+            return ProfileOverlay(str(value.id), (), overlay_id="route").apply(value)
+        raise TypeError("profile must be a ResolvedProfile or ProfileRecord")
+
+    def _profile_mismatch(self, profile: ResolvedProfile, source: FormatRef) -> Remediation | None:
+        reference = profile.profile.source_format
+        try:
+            record = cast(FormatRecord, self.catalog.resolve(reference))
+        except (CatalogError, KeyError):
+            return Remediation(f"profile input format {reference!s} cannot be resolved")
+        if source.catalog_id is not None and str(record.id) != source.catalog_id:
+            return Remediation(
+                f"profile input format {record.id} does not match selected source "
+                f"format {source.catalog_id}"
+            )
+        if source.representation is not None and source.representation != record.representation:
+            return Remediation(
+                f"profile input format {record.id} representation {record.representation} "
+                f"does not match selected source representation {source.representation}"
+            )
+        return None
+
+    def _context(
+        self, document, source: FormatRef, profile, program: AssociationProgram | None
+    ) -> _Context:
+        effective = profile
+        if program is not None and program.profile is not None:
+            effective = program.profile
+        resolved = self._resolve_profile(effective)
+        base_nodes: dict[str, PlanNode] = {}
+        bindings: dict[str, str] = {}
+        views: dict[str, str] = {}
+        optional: set[str] = set()
+        base_error: Remediation | None = None
+        if resolved is not None:
+            base_error = self._profile_mismatch(resolved, source)
+            try:
+                plan = ProfileCompiler(
+                    resource_policy=self.resource_policy, actions=self.actions
+                ).compile(resolved, document=document, materialize=False)
+                base_nodes.update(plan.nodes)
+                # The synthetic aggregate terminal only exists to give a
+                # standalone profile plan one root. When it groups a bind
+                # with independent validations, keeping it would own the
+                # bind (and the validations) against the external transform
+                # that consumes them; route transforms gate on the
+                # validations and bind directly instead.
+                terminal = plan.nodes.get(plan.terminal)
+                if (
+                    plan.terminal not in _flatten(resolved.actions)
+                    and isinstance(terminal, GroupNode)
+                    and any(
+                        isinstance(plan.nodes.get(child), BindNode) for child in terminal.children
+                    )
+                ):
+                    base_nodes.pop(plan.terminal, None)
+            except PlanDefinitionError as exc:
+                if base_error is None:
+                    base_error = Remediation(str(exc))
+                base_nodes = {}
+            for action in _flatten(resolved.actions).values():
+                if action.kind == "bind":
+                    bindings[str(action.values.get("name", action.id))] = action.id
+                elif action.kind == "validate":
+                    views[action.id] = action.id
+                    if action.values.get("required") is False:
+                        optional.add(action.id)
+        if program is not None:
+            for validation in program.validations:
+                if validation.id in base_nodes:
+                    raise RoutePlanningError(
+                        "route-definition-invalid",
+                        f"association action ID {validation.id!r} collides with the profile",
+                    )
+                base_nodes[validation.id] = ValidateNode(validation.id, "input", _DraftAdapter())
+                views[validation.id] = validation.id
+        base_nodes = {
+            node_id: node for node_id, node in base_nodes.items() if not isinstance(node, SinkNode)
+        }
+        return _Context(
+            document,
+            source,
+            resolved,
+            program,
+            base_nodes,
+            bindings,
+            views,
+            frozenset(optional),
+            base_error,
+            {},
+        )
+
+    def _transform_records(self) -> list[TransformRecord]:
+        records = [
+            record
+            for record in self.catalog.records.values()
+            if isinstance(record, TransformRecord)
+        ]
+        records.sort(key=lambda record: str(record.id))
+        return records
+
+    def _matching_record(
+        self, candidate: StylesheetCandidate, records: list[TransformRecord]
+    ) -> TransformRecord | None:
+        record_id = _evidence(candidate, "record_id")
+        digest = candidate.content_sha256 or _evidence(candidate, "content_sha256")
+        resolved = candidate.resolved_uri.partition("#")[0]
+        for record in records:
+            reference = record.settings.get("stylesheet")
+            if not isinstance(reference, str):
+                continue
+            try:
+                resource = self.catalog.resolve(CatalogRef.parse(reference, record.namespace))
+            except (CatalogError, KeyError):
+                continue
+            if not isinstance(resource, ResourceRecord):
+                continue
+            if record_id is not None and str(resource.id) == record_id:
+                return record
+            if digest is not None and resource.sha256 == digest and resource.url == resolved:
+                return record
+        return None
+
+    def _catalog_edge(
+        self, record: TransformRecord, stylesheet: StylesheetCandidate | None
+    ) -> _Edge:
+        fidelity, rank = _fidelity(record)
+        provider = cast(ProviderRecord, self.catalog.resolve(record.provider))
+        return _Edge(
+            record.id,
+            provider.id,
+            record,
+            _record_format(cast(FormatRecord, self.catalog.resolve(record.input))),
+            _record_format(cast(FormatRecord, self.catalog.resolve(record.output))),
+            record.capability,
+            fidelity,
+            rank,
+            _loss_tags(record),
+            _cost(record),
+            tuple(record.required_bindings),
+            _required_views(record),
+            _require_valid(record),
+            stylesheet=stylesheet,
+            provider_record=provider,
+        )
+
+    def _xslt_provider_record(self) -> ProviderRecord | None:
+        records = [
+            record
+            for record in self.catalog.records.values()
+            if isinstance(record, ProviderRecord) and _XSLT_CAPABILITY in record.capabilities
+        ]
+        records.sort(key=lambda record: str(record.id))
+        return records[0] if records else None
+
+    def _synthetic_edge(
+        self,
+        candidate: StylesheetCandidate,
+        provider: ProviderRecord | None,
+        source: FormatRef,
+    ) -> _Edge:
+        if provider is not None:
+            namespace = provider.namespace
+            provider_id = provider.id
+        else:
+            namespace = "pyxsd"
+            provider_id = CatalogId("pyxsd", CatalogKind.PROVIDER, "xslt", "1")
+        record = TransformRecord(
+            namespace,
+            candidate.id,
+            "1",
+            input=CatalogRef(namespace, CatalogKind.FORMAT, "source", "1"),
+            output=CatalogRef(namespace, CatalogKind.FORMAT, "xml", "1"),
+            provider=CatalogRef(
+                provider_id.namespace,
+                CatalogKind.PROVIDER,
+                provider_id.name,
+                provider_id.revision,
+            ),
+            capability=_XSLT_CAPABILITY,
+        )
+        return _Edge(
+            record.id,
+            provider_id,
+            record,
+            source,
+            _GENERIC_XML,
+            _XSLT_CAPABILITY,
+            "unspecified",
+            0,
+            (),
+            1,
+            (),
+            (),
+            True,
+            stylesheet=candidate,
+            synthetic=candidate,
+            disabled=not candidate.enabled,
+            provider_record=provider,
+        )
+
+    def _matches(
+        self, context: _Context, records: list[TransformRecord]
+    ) -> tuple[dict[str, StylesheetCandidate], set[str]]:
+        matches: dict[str, StylesheetCandidate] = {}
+        matched_candidates: set[str] = set()
+        if context.program is not None:
+            for candidate in context.program.stylesheets:
+                if not candidate.enabled:
+                    continue
+                record = self._matching_record(candidate, records)
+                if record is not None:
+                    matches[str(record.id)] = candidate
+                    matched_candidates.add(candidate.id)
+        return matches, matched_candidates
+
+    def _lazy(
+        self, context: _Context
+    ) -> tuple[list[TransformRecord], dict[str, StylesheetCandidate], list[_Edge]]:
+        """Records plus matches and synthetic edges, without validating records.
+
+        Catalog edges are built only when search reaches a compatible state,
+        so a malformed record this source cannot reach does not fail planning.
+        """
+        records = self._transform_records()
+        matches, matched_candidates = self._matches(context, records)
+        synthetic: list[_Edge] = []
+        if context.program is not None:
+            provider = self._xslt_provider_record()
+            for candidate in context.program.stylesheets:
+                if candidate.enabled and candidate.id in matched_candidates:
+                    continue
+                synthetic.append(self._synthetic_edge(candidate, provider, context.source))
+        return records, matches, synthetic
+
+    def _edges(self, context: _Context, wanted: frozenset[str]) -> list[_Edge]:
+        # Exact resolution mirrors generic planning: wanted catalog records
+        # plus any wanted synthetic stylesheet edges from the same program,
+        # so a synthetic transform ID returned by routes() replays exactly.
+        records, matches, synthetic = self._lazy(context)
+        catalog = [
+            self._catalog_edge(record, matches.get(str(record.id)))
+            for record in records
+            if str(record.id) in wanted
+        ]
+        return [*catalog, *(edge for edge in synthetic if str(edge.transform_id) in wanted)]
+
+    def _search(
+        self,
+        context: _Context,
+        records: list[TransformRecord],
+        matches: dict[str, StylesheetCandidate],
+        synthetic: list[_Edge],
+        target: FormatRef,
+        preferences: RoutePreferences,
+    ) -> list[tuple[tuple[_Edge, ...], bool]]:
+        def state_of(format: FormatRef, ports: tuple) -> tuple:
+            return (_format_key(format), format, ports[0], ports[1])
+
+        items: list[TransformRecord | _Edge] = [*records, *synthetic]
+        inputs: dict[str, FormatRef] = {}
+        built: dict[str, _Edge] = {}
+
+        def materialize(item: TransformRecord | _Edge, state_format: FormatRef) -> _Edge | None:
+            # Only a compatible item is built and validated; an unreachable
+            # malformed record never reaches _catalog_edge.
+            if isinstance(item, _Edge):
+                return item if _compatible(state_format, item.input_format) else None
+            key = str(item.id)
+            input_format = inputs.get(key)
+            if input_format is None:
+                input_format = _record_format(cast(FormatRecord, self.catalog.resolve(item.input)))
+                inputs[key] = input_format
+            if not _compatible(state_format, input_format):
+                return None
+            edge = built.get(key)
+            if edge is None:
+                edge = self._catalog_edge(item, matches.get(key))
+                built[key] = edge
+            return edge
+
+        initial_ports = (frozenset(context.bindings), frozenset(context.views))
+        initial = state_of(context.source, initial_ports)
+        found: list[tuple[tuple[_Edge, ...], bool]] = []
+        expansions = 0
+        # Path states are keyed by canonical format identity, so a selected
+        # FormatRef and the record-derived format for the same catalog format
+        # suppress each other as repeats.
+        path_states = [(initial[0], initial[2], initial[3])]
+        stack: list[tuple[tuple, tuple[_Edge, ...], int]] = [(initial, (), 0)]
+        while stack:
+            state, path, index = stack[-1]
+            if index >= len(items):
+                stack.pop()
+                path_states.pop()
+                continue
+            stack[-1] = (state, path, index + 1)
+            edge = materialize(items[index], state[1])
+            if edge is None:
+                continue
+            expansions += 1
+            if expansions > preferences.max_expansions:
+                raise RoutePlanningError(
+                    "route-search-limit",
+                    f"route search exceeded max_expansions={preferences.max_expansions}; "
+                    "narrow the source, target, or provider set or raise the budget",
+                    remediation=Remediation(
+                        "Raise max_expansions or narrow the source, target, or provider set.",
+                        configuration_keys=("max_expansions",),
+                    ),
+                )
+            if edge.disabled:
+                found.append(((*path, edge), False))
+                continue
+            next_state = state_of(edge.output_format, (state[2], state[3]))
+            key = (next_state[0], next_state[2], next_state[3])
+            if key in path_states:
+                continue
+            new_path = (*path, edge)
+            if _compatible(next_state[1], target):
+                found.append((new_path, False))
+                continue
+            if edge.synthetic is not None:
+                found.append((new_path, True))
+            stack.append((next_state, new_path, 0))
+            path_states.append(key)
+        return found
+
+    def _gates(
+        self,
+        edge: _Edge,
+        source_node: str,
+        step_id: str,
+        nodes: dict[str, PlanNode],
+        used: set[str],
+        context: _Context,
+        invalid_code: str,
+        *,
+        formula_input: bool = False,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        policy = edge.require_valid
+        if policy is False and not formula_input:
+            return (), ()
+        owned = {member for member, _ in _members_and_owners(nodes)}
+        actions: list[str] = []
+        if policy is True or formula_input:
+            actions.extend(
+                action
+                for action in _auto_actions(source_node, nodes, owned)
+                if action not in context.optional_views
+            )
+        if isinstance(policy, str):
+            if policy in owned or not isinstance(nodes.get(policy), (ValidateNode, GroupNode)):
+                raise RoutePlanningError(
+                    invalid_code,
+                    f"transform {edge.transform_id} require_valid action {policy!r} is not an "
+                    "available validation or group",
+                )
+            if policy not in actions:
+                actions.append(policy)
+        gate_ids = []
+        for action in actions:
+            gate_id = _unique(used, f"{step_id}.gate.{action}")
+            nodes[gate_id] = GateNode(gate_id, action)
+            gate_ids.append(gate_id)
+        return tuple(gate_ids), tuple(actions)
+
+    def _probe(self, context: _Context, edge: _Edge) -> ProviderProbe | None:
+        if edge.provider_record is None:
+            return None
+        probe = context.probes.get(edge.provider_id)
+        if probe is None:
+            probe = self.providers.probe(edge.provider_id)
+            context.probes[edge.provider_id] = probe
+        return probe
+
+    def _candidate(
+        self,
+        context: _Context,
+        path: tuple[_Edge, ...],
+        target: FormatRef,
+        preferences: RoutePreferences,
+        invalid_code: str,
+        target_mismatch: bool,
+        *,
+        formula: _FormulaChain | None = None,
+        required_bindings: tuple[str, ...] = (),
+    ) -> RouteCandidate:
+        nodes: dict[str, PlanNode] = dict(context.base_nodes)
+        used = set(nodes)
+        steps: list[RouteStep] = []
+        probes: list[ProviderProbe] = []
+        seen_providers: set[CatalogId] = set()
+        step_probes: list[ProviderProbe | None] = []
+        gate_nodes: list[str] = []
+        gate_actions: list[str] = []
+        missing_bindings: list[str] = []
+        missing_views: list[str] = []
+        source_node = "input"
+        current = context.source
+        for index, edge in enumerate(path):
+            step_id = _unique(used, f"route.transform.{index}")
+            binding_nodes: list[str] = []
+            bindings = (
+                (*required_bindings, *edge.required_bindings)
+                if index == 0
+                else edge.required_bindings
+            )
+            for name in bindings:
+                node_id = context.bindings.get(name)
+                if node_id is None or node_id not in nodes:
+                    missing_bindings.append(name)
+                elif node_id not in binding_nodes:
+                    binding_nodes.append(node_id)
+            view_nodes: list[str] = []
+            for name in edge.required_views:
+                node_id = context.views.get(name)
+                if node_id is None or node_id not in nodes:
+                    missing_views.append(name)
+                elif node_id not in view_nodes:
+                    view_nodes.append(node_id)
+            gates, actions = self._gates(
+                edge,
+                source_node,
+                step_id,
+                nodes,
+                used,
+                context,
+                invalid_code,
+                formula_input=(
+                    index == 0
+                    and formula is not None
+                    and formula.input_profile(self.catalog) is not None
+                ),
+            )
+            gate_nodes.extend(gates)
+            gate_actions.extend(actions)
+            probe = self._probe(context, edge) if formula is None else None
+            step_probes.append(probe)
+            if probe is not None and edge.provider_id not in seen_providers:
+                seen_providers.add(edge.provider_id)
+                probes.append(probe)
+            adapter = ProviderTransform(
+                self.providers,
+                edge.record,
+                execution_context=ProviderExecutionContext(
+                    resource_policy=self.resource_policy,
+                    output_format=edge.output_format,
+                    stylesheet=edge.stylesheet,
+                ),
+            )
+            nodes[step_id] = TransformNode(
+                step_id,
+                source_node,
+                adapter,
+                gates=gates,
+                bindings=tuple(binding_nodes),
+                views=tuple(view_nodes),
+            )
+            steps.append(
+                RouteStep(
+                    edge.transform_id,
+                    edge.provider_id,
+                    current,
+                    edge.output_format,
+                    edge.capability,
+                    edge.fidelity,
+                    edge.loss,
+                    edge.cost,
+                    edge.required_bindings,
+                    edge.required_views,
+                )
+            )
+            current = edge.output_format
+            source_node = step_id
+        plan = ProcessingPlan(_prune(nodes, source_node), source_node)
+        loss = tuple(sorted({tag for step in steps for tag in step.loss}))
+        remediations: list[Remediation] = []
+        for edge in path:
+            if edge.disabled and edge.synthetic is not None:
+                remediations.append(self._disabled_remediation(edge.synthetic))
+        if target_mismatch:
+            candidate = cast(StylesheetCandidate, path[-1].synthetic)
+            remediations.append(
+                Remediation(
+                    f"stylesheet candidate {candidate.id} produces generic application/xml, "
+                    f"which does not establish target {_format_key(target)}",
+                    capabilities=(_XSLT_CAPABILITY,),
+                )
+            )
+        if context.base_error is not None:
+            remediations.append(context.base_error)
+        if missing_bindings or missing_views:
+            parts = []
+            if missing_bindings:
+                parts.append(
+                    "missing required bindings: " + ", ".join(sorted(set(missing_bindings)))
+                )
+            if missing_views:
+                parts.append("missing required views: " + ", ".join(sorted(set(missing_views))))
+            remediations.append(Remediation("; ".join(parts)))
+        probed_edges = () if formula is not None else zip(path, step_probes, strict=True)
+        for edge, probe in probed_edges:
+            if edge.provider_record is None:
+                candidate = cast(StylesheetCandidate, edge.synthetic)
+                remediations.append(
+                    Remediation(
+                        f"no catalog provider declares capability {_XSLT_CAPABILITY!r} "
+                        f"for stylesheet candidate {candidate.id}",
+                        capabilities=(_XSLT_CAPABILITY,),
+                    )
+                )
+            else:
+                available_probe = cast(ProviderProbe, probe)
+                if not available_probe.available:
+                    remediations.append(cast(Remediation, available_probe.remediation))
+                elif edge.capability not in available_probe.capabilities:
+                    remediations.append(
+                        Remediation(
+                            f"Provider {edge.provider_id} does not provide "
+                            f"{edge.capability!r}; select a provider that supports this capability.",
+                            adapter_id=str(edge.provider_id),
+                            capabilities=(edge.capability,),
+                        )
+                    )
+        unaccepted = sorted(set(loss) - preferences.accepted_loss)
+        if unaccepted:
+            remediations.append(
+                Remediation("route declares unaccepted loss: " + ", ".join(unaccepted))
+            )
+        if len(steps) > preferences.max_steps:
+            remediations.append(
+                Remediation(
+                    f"route has {len(steps)} steps, exceeding max_steps={preferences.max_steps}",
+                    configuration_keys=("max_steps",),
+                )
+            )
+        if (
+            preferences.max_cost is not None
+            and sum(step.cost for step in steps) > preferences.max_cost
+        ):
+            remediations.append(
+                Remediation(
+                    f"route cost exceeds max_cost={preferences.max_cost}",
+                    configuration_keys=("max_cost",),
+                )
+            )
+        remediation = _dedupe(remediations)
+        candidate_id = self._route_id(context, path, gate_actions, target, formula=formula)
+        return RouteCandidate(
+            candidate_id,
+            "blocked" if remediation else "available",
+            plan,
+            tuple(steps),
+            tuple(gate_nodes),
+            tuple(probes),
+            remediation,
+            min(edge.fidelity_rank for edge in path),
+            loss,
+            sum(step.cost for step in steps),
+            formula_id=None if formula is None else formula.selection[0],
+            implementation_id=None if formula is None else formula.selection[1],
+        )
+
+    @staticmethod
+    def _disabled_remediation(candidate: StylesheetCandidate) -> Remediation:
+        kind = "fragment-only" if candidate.association.href.startswith("#") else "disabled"
+        reason = candidate.unsupported_reason or "candidate is not enabled"
+        return Remediation(
+            f"{candidate.id}: stylesheet candidate is {kind} ({reason}); "
+            "it will not be fetched or executed",
+            capabilities=(_XSLT_CAPABILITY,),
+        )
+
+    def route_identity(
+        self,
+        document: PipelineDocument,
+        *,
+        profile=None,
+        association_program: AssociationProgram | None = None,
+        steps: Sequence[RouteStep] = (),
+        gate_actions: Sequence[str] = (),
+        target,
+        _formula: _FormulaChain | None = None,
+    ) -> str:
+        """Recompute a route ID from its claimed identity inputs.
+
+        The document supplies the source identity, digest, base URI, and
+        association processing instructions. When it carries a resource
+        package, identity also covers every package member's logical URI,
+        digest, and declared media type, sorted by logical URI so admission
+        order does not change the ID; inputs without a package omit that
+        component. ``profile`` is a resolved profile or profile record,
+        ``steps`` the ordered route steps, and ``target`` the selected format.
+        Provider availability and observed versions never enter the identity,
+        so a recomputation over the same inputs yields the planning-time ID.
+
+        :raises RoutePlanningError: A transform record is invalid.
+        :raises TypeError: ``profile`` or ``target`` has an unsupported type.
+        """
+        resolved = self._resolve_profile(profile)
+        transforms: list[tuple[CatalogId, CatalogId, StylesheetCandidate | None]] = []
+        for step in steps:
+            synthetic = None
+            if association_program is not None:
+                try:
+                    self.catalog.get(step.transform_id)
+                except (CatalogError, KeyError):
+                    synthetic = next(
+                        (
+                            candidate
+                            for candidate in association_program.stylesheets
+                            if candidate.id == step.transform_id.name
+                        ),
+                        None,
+                    )
+            transforms.append((step.transform_id, step.provider_id, synthetic))
+        return self._identity(
+            document,
+            resolved,
+            association_program,
+            transforms,
+            list(gate_actions),
+            target,
+            formula=_formula,
+        )
+
+    def _route_id(
+        self,
+        context: _Context,
+        path: tuple[_Edge, ...],
+        gate_actions: list[str],
+        target: FormatRef,
+        *,
+        formula: _FormulaChain | None = None,
+    ) -> str:
+        transforms = [(edge.transform_id, edge.provider_id, edge.synthetic) for edge in path]
+        return self._identity(
+            context.document,
+            context.profile,
+            context.program,
+            transforms,
+            gate_actions,
+            target,
+            formula=formula,
+        )
+
+    def _identity(
+        self,
+        document: PipelineDocument,
+        profile: ResolvedProfile | None,
+        program: AssociationProgram | None,
+        transforms: list[tuple[CatalogId, CatalogId, StylesheetCandidate | None]],
+        gate_actions: Sequence[str],
+        target,
+        *,
+        formula: _FormulaChain | None = None,
+    ) -> str:
+        source = document.provenance.source
+        payload: dict[str, object] = {
+            "source_id": source.source_id,
+            "source_sha256": source.sha256,
+            "base_uri": source.base_uri,
+            "pis": self._pis(document),
+            "profile": (
+                [str(profile.base_id), profile.overlay_sha256] if profile is not None else None
+            ),
+            "validations": [
+                [
+                    item.id,
+                    item.resolved_uri,
+                    _evidence(item, "final_uri"),
+                    _evidence(item, "content_sha256"),
+                    _evidence(item, "record_id"),
+                ]
+                for item in (program.validations if program is not None else ())
+            ],
+            "stylesheets": [
+                [
+                    item.id,
+                    item.resolved_uri,
+                    item.content_sha256,
+                    _evidence(item, "final_uri"),
+                    _evidence(item, "content_sha256"),
+                    _evidence(item, "record_id"),
+                    item.enabled,
+                ]
+                for item in (program.stylesheets if program is not None else ())
+            ],
+            "transforms": [
+                [
+                    str(transform_id),
+                    str(provider_id),
+                    synthetic.id if synthetic is not None else None,
+                    synthetic.resolved_uri if synthetic is not None else None,
+                    _evidence(synthetic, "content_sha256") if synthetic is not None else None,
+                ]
+                for transform_id, provider_id, synthetic in transforms
+            ],
+            "gates": list(gate_actions),
+            "target": _format_key(_as_format(target)),
+        }
+        if document.resources is not None:
+            members = sorted(document.resources.resources, key=lambda member: member.uri)
+            payload["package_members"] = [
+                [member.uri, member.sha256, member.media_type] for member in members
+            ]
+        if formula is not None:
+            payload["formula"] = formula.identity()
+        encoded = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8", errors="surrogatepass")
+        prefix = "route-" if formula is None else _formula_route_key(formula.root.id)
+        return f"{prefix}{hashlib.sha256(encoded).hexdigest()}"
+
+    @staticmethod
+    def _pis(document: PipelineDocument) -> list[list[str]]:
+        try:
+            node = document.tree
+        except TypeError:
+            return []
+        return [
+            [child.target, child.string_value]
+            for child in node.document.descendants
+            if child.target in _ASSOCIATION_TARGETS
+        ]
