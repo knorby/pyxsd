@@ -461,7 +461,11 @@ def test_runner_mode_is_blocked_when_only_in_process_provider_is_available(
     assert _modes(report)[(DIRECT, "in-process")] == "available"
     runner = _candidate(report, "runner")
     assert runner.state == "available"
-    assert [item.command for item in runner.instructions] == ["Set up the runner."]
+    assert runner.instructions[0].command == "Set up the runner."
+    assert any(
+        "runner is unavailable under the resource policy" in item.command
+        for item in runner.instructions
+    )
     assert _modes(preflight.check(FORMULA, transport="runner")) == {
         (ALTERNATIVE, "runner"): "blocked"
     }
@@ -516,6 +520,68 @@ def test_prepared_runner_mode_uses_configured_provider_context(
     assert contexts and contexts[0].paths["runner"] == "ready"
     assert _modes(report)[(ALTERNATIVE, "runner")] == "available"
     assert _modes(report)[(DIRECT, "in-process")] == "blocked"
+
+
+def test_transport_check_error_is_reported_in_provider_evidence(
+    tmp_path, store, catalog_text, monkeypatch
+):
+    catalog = _write_catalog(tmp_path, catalog_text)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
+
+    def broken(transport, policy):
+        raise RuntimeError("broken transport check")
+
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available, supports=broken),
+    )
+    report = preflight.check(FORMULA, implementation=DIRECT, transport="in-process")
+    assert _modes(report) == {(DIRECT, "in-process"): "blocked"}
+    provider = report.providers[0]
+    assert provider.state == "available"
+    assert "could not check in-process: broken transport check" in provider.evidence
+    assert "in-process is unavailable under the resource policy" in provider.evidence
+    assert [item.command for item in provider.instructions] == [
+        f"{PROVIDER} could not check in-process: broken transport check",
+        "in-process is unavailable under the resource policy for "
+        f"{PROVIDER}. Configure a provider that supports this transport "
+        "under the current policy.",
+    ]
+
+
+def test_missing_transform_capability_blocks_provider_and_mode(
+    tmp_path, store, catalog_text, monkeypatch
+):
+    catalog = _write_catalog(
+        tmp_path,
+        catalog_text.replace('capabilities = ["convert", "render"]', 'capabilities = ["render"]'),
+    )
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
+
+    def render_only(context):
+        return ProviderProbe(
+            context.provider_id,
+            True,
+            frozenset({"render"}),
+            "Demo runtime",
+            "2.1",
+            {"runtime": "test runtime"},
+            None,
+        )
+
+    preflight = api.FormulaPreflight(catalog, store, providers=_providers(catalog, render_only))
+    report = preflight.check(FORMULA, implementation=DIRECT, transport="in-process")
+    assert _modes(report) == {(DIRECT, "in-process"): "blocked"}
+    provider = report.providers[0]
+    message = f"Provider {PROVIDER} does not provide 'convert'."
+    assert provider.state == "incompatible"
+    assert message in provider.evidence
+    assert [item.command for item in provider.instructions] == [message]
+    candidate = _candidate(report, "direct-python")
+    assert candidate.state == "incompatible"
+    assert message in candidate.evidence
+    assert message in [item.command for item in candidate.instructions]
 
 
 @pytest.mark.parametrize(

@@ -569,6 +569,7 @@ class FormulaPreflight:
         mode_bases: dict[CatalogId, frozenset[_CandidateKey]] = {}
         mode_keys: dict[tuple[CatalogId, int], frozenset[_CandidateKey]] = {}
         keys_for_report: Iterable[_CandidateKey]
+        provider_notes: dict[str, list[str]] = {}
         if describe:
             outcomes: Mapping[_CandidateKey, _Outcome] = {}
             ordered_keys = sorted(declarations, key=_CandidateKey.sort_key)
@@ -598,6 +599,18 @@ class FormulaPreflight:
                 if not snapshots:
                     return True
                 unsupported, errors = _transport_failures(snapshots, mode_transport, self._policy)
+                for checked_id, error in errors:
+                    provider_notes.setdefault(checked_id, []).append(
+                        f"{checked_id} could not check {mode_transport}: {error}"
+                    )
+                if unsupported:
+                    message = (
+                        f"{mode_transport} is unavailable under the resource policy for "
+                        f"{', '.join(unsupported)}. Configure a provider that supports this "
+                        "transport under the current policy."
+                    )
+                    for unsupported_id in unsupported:
+                        provider_notes.setdefault(unsupported_id, []).append(message)
                 return not unsupported and not errors
 
             reported_ids = {selection.implementation for selection in reported_modes}
@@ -709,6 +722,33 @@ class FormulaPreflight:
                 keys_for_report = explicit
             ordered_keys = sorted(keys_for_report, key=_CandidateKey.sort_key)
             outcomes = {key: outcome(key) for key in ordered_keys}
+
+        if provider_notes:
+            provider_ids = {str(identity): identity for identity in probes}
+            for provider_id, notes in provider_notes.items():
+                identity = provider_ids[provider_id]
+                evidence = probes[identity]
+                report = evidence.report
+                unique_notes = tuple(dict.fromkeys(notes))
+                evidence_text = "; ".join(filter(None, (report.evidence, *unique_notes))) or None
+                instructions = tuple(
+                    dict.fromkeys(
+                        (
+                            *report.instructions,
+                            *(SetupInstruction(None, note) for note in unique_notes),
+                        )
+                    )
+                )
+                probes[identity] = _ProviderEvidence(
+                    SetupProvider(
+                        report.provider_id,
+                        report.state,
+                        evidence_text,
+                        instructions,
+                    ),
+                    evidence.details,
+                    evidence.snapshots,
+                )
 
         candidates = tuple(
             dict.fromkeys(
@@ -879,13 +919,31 @@ class FormulaPreflight:
             part for part in (probe.observed_name, probe.observed_version) if part
         )
         evidence_parts = [observed_text] if observed_text else []
+        missing_messages: list[str] = []
+        missing_instructions: list[SetupInstruction] = []
+        for capability, (observed, _context, adapter) in sorted(snapshots.items()):
+            if observed.available and adapter is None:
+                remediation = observed.remediation
+                message = (
+                    remediation.summary
+                    if remediation is not None
+                    else f"Provider {identity} does not provide {capability!r}."
+                )
+                missing_messages.append(message)
+                missing_instructions.extend(_remediation_instructions(remediation))
+                missing_instructions.append(SetupInstruction(None, message))
         state: SetupState = "available"
         if not probe.available:
             state = "missing" if probe.details.get("reason") in _ABSENT else "incompatible"
             assert probe.remediation is not None  # ProviderProbe requires remediation on failure.
             evidence_parts.append(probe.remediation.summary)
             evidence_parts.extend(f"{key}: {value}" for key, value in sorted(probe.details.items()))
-        instructions = tuple(dict.fromkeys(_remediation_instructions(probe.remediation)))
+        elif missing_messages:
+            state = "incompatible"
+            evidence_parts.extend(missing_messages)
+        instructions = tuple(
+            dict.fromkeys((*_remediation_instructions(probe.remediation), *missing_instructions))
+        )
         return _ProviderEvidence(
             SetupProvider(identity, state, "; ".join(evidence_parts) or None, instructions),
             probe.details,
