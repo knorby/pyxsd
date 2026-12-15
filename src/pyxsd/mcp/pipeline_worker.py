@@ -29,6 +29,7 @@ from xml.etree import ElementTree as ET
 
 from pydantic import JsonValue
 from pyxsd.remote import RemoteResourcePolicy
+from pyxsd.validation import ValidationReport
 
 from .captures import InputCapture, InputPolicyError, InputResourcePolicy
 from .catalog_guard import check_workspace_catalog, is_installed_provider_record
@@ -153,6 +154,10 @@ class _GrantedPolicy(RemoteResourcePolicy):
     def authorize(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> str:
         self._capture.read(source, base=base, purpose=purpose)
         return source
+
+    def new_report(self) -> ValidationReport:
+        """Carry the capture policy's configured diagnostic retention budgets."""
+        return self._capture.new_report()
 
     def _chain_authorizer(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> Any:
         def authorize(chains: tuple[tuple[str, ...], ...]) -> None:

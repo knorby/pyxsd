@@ -260,7 +260,7 @@ class PipelineService:
         *,
         outputs: OutputStore,
         execution_backend: str = "disabled",
-        provider_env: Mapping[str, str] | None = None,
+        provider_env: Mapping[str, Iterable[str]] | None = None,
     ) -> None:
         self.inputs, self.pool, self.outputs = inputs, pool, outputs
         self.limits = pool.limits
@@ -268,7 +268,9 @@ class PipelineService:
         self.staging = outputs.storage.scratch / "pipeline-staging"
         self.staging.mkdir(mode=0o700, exist_ok=True)
         self.execution_backend = execution_backend
-        self.provider_env = dict(provider_env or {})
+        self.provider_env = {
+            provider_id: tuple(env_names) for provider_id, env_names in (provider_env or {}).items()
+        }
         # Trusted-local is the only path for external providers; the clean
         # worker alone serves built-in-only runs when this stays None.
         self.trusted_execution = (
@@ -503,18 +505,19 @@ class PipelineService:
             return ()
         slices: list[ProviderEnvironmentSlice] = []
         for provider_id in sorted(self.provider_env):
-            env_name = self.provider_env[provider_id]
+            env_names = self.provider_env[provider_id]
             record = catalog.records.get(CatalogId.parse(provider_id))
             if not is_installed_provider_record(record):
                 continue
-            if env_name not in os.environ:
+            granted = {name: os.environ[name] for name in env_names if name in os.environ}
+            if not granted:
                 continue
             slices.append(
                 ProviderEnvironmentSlice(
                     provider_id=str(record.id),
                     distribution=record.distribution,
                     entry_point=record.entry_point,
-                    environment={env_name: os.environ[env_name]},
+                    environment=granted,
                 )
             )
         return tuple(slices)

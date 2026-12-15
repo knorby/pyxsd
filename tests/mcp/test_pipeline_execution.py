@@ -1340,16 +1340,22 @@ def test_trusted_provider_receives_only_its_operator_configured_environment(
     from pyxsd.mcp.workers import capture_to_wire
 
     monkeypatch.setenv("FIXTURE_CONFIGURED_SETTING", "configured-secret-value")
+    monkeypatch.setenv("FIXTURE_SECOND_SETTING", "second-secret-value")
     monkeypatch.setenv("FIXTURE_OTHER_SETTING", "other-secret-value")
     monkeypatch.setenv("FIXTURE_RECORD_SETTING", "workspace-secret-value")
     _FIXTURE_OBSERVED.clear()
     _fixture_installed_catalog(tmp_path, monkeypatch)
 
-    # Startup accepts repeatable grants and rejects malformed ones.
+    # Startup accepts repeatable grants for one provider and rejects malformed ones.
     from pyxsd.mcp import __main__ as entrypoint
 
-    parsed = entrypoint._parse_provider_env([f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING"])
-    assert parsed == {FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING"}
+    parsed = entrypoint._parse_provider_env(
+        [
+            f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING",
+            f"{FIXTURE_CONFIGURED}=FIXTURE_SECOND_SETTING",
+        ]
+    )
+    assert parsed == {FIXTURE_CONFIGURED: ("FIXTURE_CONFIGURED_SETTING", "FIXTURE_SECOND_SETTING")}
     seen_settings = []
     monkeypatch.setattr("pyxsd.mcp.server.run", seen_settings.append)
     assert (
@@ -1359,14 +1365,19 @@ def test_trusted_provider_receives_only_its_operator_configured_environment(
                 str(tmp_path / "state"),
                 "--provider-env",
                 f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING",
+                "--provider-env",
+                f"{FIXTURE_CONFIGURED}=FIXTURE_SECOND_SETTING",
             ]
         )
         == 0
     )
-    assert seen_settings[-1].provider_env == {FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING"}
+    assert seen_settings[-1].provider_env == {
+        FIXTURE_CONFIGURED: ("FIXTURE_CONFIGURED_SETTING", "FIXTURE_SECOND_SETTING")
+    }
     for bad_settings in (
-        {"catalog:fixture/format/source@1": "FIXTURE_CONFIGURED_SETTING"},
-        {FIXTURE_CONFIGURED: "bad-name"},
+        {"catalog:fixture/format/source@1": ("FIXTURE_CONFIGURED_SETTING",)},
+        {FIXTURE_CONFIGURED: ("bad-name",)},
+        {FIXTURE_CONFIGURED: ("FIXTURE_CONFIGURED_SETTING", "FIXTURE_CONFIGURED_SETTING")},
     ):
         with pytest.raises(ValidationError):
             Settings(state_dir=tmp_path / "state", provider_env=bad_settings)
@@ -1386,13 +1397,13 @@ def test_trusted_provider_receives_only_its_operator_configured_environment(
                 "--provider-env",
                 f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING",
                 "--provider-env",
-                f"{FIXTURE_CONFIGURED}=FIXTURE_OTHER_SETTING",
+                f"{FIXTURE_CONFIGURED}=FIXTURE_CONFIGURED_SETTING",
             ]
         )
     assert "more than once" in capsys.readouterr().err
 
     # Worker-side slice construction: only the installed configured provider
-    # receives its own key, and the clean worker receives no slices.
+    # receives its own keys, and the clean worker receives no slices.
     from pyxsd.mcp.captures import CaptureFile, InputCapture
 
     capture_root = tmp_path / "capture"
@@ -1429,7 +1440,10 @@ def test_trusted_provider_receives_only_its_operator_configured_environment(
                 provider_id=FIXTURE_CONFIGURED,
                 distribution="fixture-catalog",
                 entry_point="configured",
-                environment={"FIXTURE_CONFIGURED_SETTING": "configured-secret-value"},
+                environment={
+                    "FIXTURE_CONFIGURED_SETTING": "configured-secret-value",
+                    "FIXTURE_SECOND_SETTING": "second-secret-value",
+                },
             ),
             ProviderEnvironmentSlice(
                 provider_id=FIXTURE_OTHER,
@@ -1441,9 +1455,11 @@ def test_trusted_provider_receives_only_its_operator_configured_environment(
     )
     slices = trusted_scene.pipeline._providers._environment
     assert slices[FIXTURE_CONFIGURED]["FIXTURE_CONFIGURED_SETTING"] == "configured-secret-value"
+    assert slices[FIXTURE_CONFIGURED]["FIXTURE_SECOND_SETTING"] == "second-secret-value"
     assert "FIXTURE_OTHER_SETTING" not in slices[FIXTURE_CONFIGURED]
     assert slices[FIXTURE_OTHER]["FIXTURE_OTHER_SETTING"] == "other-secret-value"
     assert "FIXTURE_CONFIGURED_SETTING" not in slices[FIXTURE_OTHER]
+    assert "FIXTURE_SECOND_SETTING" not in slices[FIXTURE_OTHER]
     assert slices[FIXTURE_CONFIGURED]["PATH"] and slices[FIXTURE_OTHER]["PATH"]
     clean_scene = _build_scene(operation, Limits())
     assert dict(clean_scene.pipeline._providers._environment) == {}
@@ -1471,7 +1487,7 @@ capabilities = ["convert"]
     )
     workspace_catalog = Catalog.load([FileCatalogSource(workspace_manifest)])
     coordinator = object.__new__(PipelineService)
-    coordinator.provider_env = {"catalog:workspace/provider/granted@1": "FIXTURE_RECORD_SETTING"}
+    coordinator.provider_env = {"catalog:workspace/provider/granted@1": ("FIXTURE_RECORD_SETTING",)}
     assert coordinator._provider_environment_slices(workspace_catalog) == ()
     workspace_capture_root = tmp_path / "workspace-capture"
     workspace_capture_root.mkdir()
@@ -1564,25 +1580,26 @@ capabilities = ["convert"]
         )
     assert "PATH" not in no_path_scene.pipeline._providers._environment[FIXTURE_CONFIGURED]
     coordinator.provider_env = {
-        FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING",
-        FIXTURE_OTHER: "FIXTURE_MISSING_SETTING",
-        "catalog:missing/provider/unknown@1": "FIXTURE_CONFIGURED_SETTING",
+        FIXTURE_CONFIGURED: ("FIXTURE_CONFIGURED_SETTING", "FIXTURE_SECOND_SETTING"),
+        FIXTURE_OTHER: ("FIXTURE_MISSING_SETTING",),
+        "catalog:missing/provider/unknown@1": ("FIXTURE_CONFIGURED_SETTING",),
     }
     resolved_slices = coordinator._provider_environment_slices(trusted_scene.catalog)
     assert [item.provider_id for item in resolved_slices] == [FIXTURE_CONFIGURED]
     assert resolved_slices[0].environment == {
-        "FIXTURE_CONFIGURED_SETTING": "configured-secret-value"
+        "FIXTURE_CONFIGURED_SETTING": "configured-secret-value",
+        "FIXTURE_SECOND_SETTING": "second-secret-value",
     }
 
-    # Full MCP run: the configured installed provider sees its key, the clean
-    # worker receives no slices, and the secret values never reach tool output.
+    # Full MCP run: the configured installed provider sees its keys, the other
+    # provider and clean worker receive none, and secrets never reach tool output.
     async def scenario():
         async with connected(
             tmp_path / "server",
             execution_backend="trusted-local",
             provider_env={
-                FIXTURE_CONFIGURED: "FIXTURE_CONFIGURED_SETTING",
-                FIXTURE_OTHER: "FIXTURE_OTHER_SETTING",
+                FIXTURE_CONFIGURED: ("FIXTURE_CONFIGURED_SETTING", "FIXTURE_SECOND_SETTING"),
+                FIXTURE_OTHER: ("FIXTURE_OTHER_SETTING",),
             },
         ) as (client, services):
             services.pipeline.pool = _InProcessCleanPool(services.pipeline.limits)
@@ -1608,14 +1625,22 @@ capabilities = ["convert"]
             assert result.is_error is False, result.structured_content
             observed = _FIXTURE_OBSERVED["transform"]["environment"]
             assert observed["FIXTURE_CONFIGURED_SETTING"] == "configured-secret-value"
+            assert observed["FIXTURE_SECOND_SETTING"] == "second-secret-value"
             assert "FIXTURE_OTHER_SETTING" not in observed
+            all_grants = trusted.calls[-1]["provider_environment"]
+            granted = {item.provider_id: item.environment for item in all_grants}
+            assert granted[FIXTURE_CONFIGURED] == {
+                "FIXTURE_CONFIGURED_SETTING": "configured-secret-value",
+                "FIXTURE_SECOND_SETTING": "second-secret-value",
+            }
+            assert granted[FIXTURE_OTHER] == {"FIXTURE_OTHER_SETTING": "other-secret-value"}
             assert all(
                 environment == {} for environment in services.pipeline.pool.clean_environment_slices
             )
-            assert trusted.calls[-1]["provider_environment"]
             output = json.dumps(structured(result))
             for value in (
                 "configured-secret-value",
+                "second-secret-value",
                 "other-secret-value",
                 "workspace-secret-value",
             ):
@@ -1660,6 +1685,7 @@ capabilities = ["convert"]
     anyio.run(lambda: runtime._spawn(b"frame\n", deadline=None, cwd=str(tmp_path)))
     environment = captured["env"]
     assert "FIXTURE_CONFIGURED_SETTING" not in environment
+    assert "FIXTURE_SECOND_SETTING" not in environment
     assert "FIXTURE_OTHER_SETTING" not in environment
     assert "PATH" in environment
 

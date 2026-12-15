@@ -459,9 +459,13 @@ target/content pair (the full association processing-instruction
 target/content, even for ignored or malformed instructions), resolved
 validation and stylesheet URIs, digests, and record IDs, the authoritative
 profile selection, the association mode and selection, the ordered
-transform IDs, the required gates, and the target format. Provider
-availability or an observed provider version does not change the route ID;
-capability is rechecked at execution instead.
+transform IDs, the required gates, and the target format. When the document
+carries a resource package, identity also includes canonical package-member
+metadata: every member's logical URI, digest, and declared media type, sorted
+by logical URI so admission order does not affect the ID. Inputs without a
+package omit that component. Provider availability or an observed provider
+version does not change the route ID; capability is rechecked at execution
+instead.
 
 ## References
 

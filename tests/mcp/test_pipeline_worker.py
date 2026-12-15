@@ -256,6 +256,27 @@ def test_real_worker_inspect_routes_and_compile(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["capture"]
 
 
+def test_worker_catalog_policy_keeps_diagnostic_retention_budgets(tmp_path):
+    from pyxsd.mcp.pipeline_worker import _build_scene
+
+    scene = make_scene(tmp_path)
+    operation = make_operation(scene, make_config(scene), "inspect")
+    built = _build_scene(
+        operation,
+        Limits(enforced=True, collected_issues=1, message_bytes=8),
+    )
+    report = built.catalog_policy.new_report()
+    report.add_error("first diagnostic message", code="first")
+    report.add_error("second diagnostic message", code="second")
+    # The granted wrapper carries the capture policy's report budgets, so
+    # details are retained only up to the configured limits while counts stay
+    # complete.
+    assert report.error_count == 2
+    assert len(report) == 1
+    assert report.suppressed_count == 1
+    assert report.issues[0].message == "first..."
+
+
 def test_real_worker_run_route_writes_only_scoped_output(tmp_path):
     scene = make_scene(tmp_path)
     out_dir = scoped(tmp_path)

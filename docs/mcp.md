@@ -106,7 +106,9 @@ Trusted installed providers receive no process environment by default beyond
 the curated `PATH`. Grant selected variables at launch with the repeatable
 `--provider-env PROVIDER_ID=NAME` option: `PROVIDER_ID` is a canonical
 provider record installed through a trusted catalog entry point, and `NAME` is
-a variable in the server's launch environment. The inherited value is bound to
+a variable in the server's launch environment. Repeat the option for the same
+provider to grant it several variables; each variable may be granted only once
+per provider. The inherited value is bound to
 that installed provider record and delivered only as that provider's slice to
 trusted pipeline execution; other providers, clean workers, and legacy
 transform spawns receive none of it. Workspace catalog records cannot create or

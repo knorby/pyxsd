@@ -37,19 +37,20 @@ def _resolve_execution_backend(
     return cast(Literal["disabled", "trusted-local"], value)
 
 
-def _parse_provider_env(values: Sequence[str]) -> dict[str, str]:
+def _parse_provider_env(values: Sequence[str]) -> dict[str, tuple[str, ...]]:
     from .config import validate_provider_env_entry
 
-    selected: dict[str, str] = {}
+    selected: dict[str, list[str]] = {}
     for raw in values:
         provider_id, separator, env_name = raw.partition("=")
         if not separator or not provider_id or not env_name:
             raise ValueError("--provider-env requires PROVIDER_ID=NAME")
-        if provider_id in selected:
-            raise ValueError(f"--provider-env specifies {provider_id} more than once")
         validate_provider_env_entry(provider_id, env_name)
-        selected[provider_id] = env_name
-    return selected
+        env_names = selected.setdefault(provider_id, [])
+        if env_name in env_names:
+            raise ValueError(f"--provider-env grants {env_name} to {provider_id} more than once")
+        env_names.append(env_name)
+    return {provider_id: tuple(env_names) for provider_id, env_names in selected.items()}
 
 
 def _parse_limit_override(raw: str, fields: Sequence[str]) -> tuple[str, int]:
@@ -151,7 +152,7 @@ def _parser() -> argparse.ArgumentParser:
         metavar="PROVIDER_ID=NAME",
         help=(
             "Forward one server environment variable to a trusted installed provider "
-            "as its configuration (repeatable)"
+            "as its configuration (repeatable per provider)"
         ),
     )
     parser.add_argument("--version", action="store_true", help="Print pyxsd version and exit")

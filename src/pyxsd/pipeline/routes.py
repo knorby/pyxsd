@@ -1228,11 +1228,14 @@ class RoutePlanner:
         """Recompute a route ID from its claimed identity inputs.
 
         The document supplies the source identity, digest, base URI, and
-        association processing instructions. ``profile`` is a resolved
-        profile or profile record, ``steps`` the ordered route steps, and
-        ``target`` the selected format. Provider availability and observed
-        versions never enter the identity, so a recomputation over the same
-        inputs yields the planning-time ID.
+        association processing instructions. When it carries a resource
+        package, identity also covers every package member's logical URI,
+        digest, and declared media type, sorted by logical URI so admission
+        order does not change the ID; inputs without a package omit that
+        component. ``profile`` is a resolved profile or profile record,
+        ``steps`` the ordered route steps, and ``target`` the selected format.
+        Provider availability and observed versions never enter the identity,
+        so a recomputation over the same inputs yields the planning-time ID.
 
         :raises RoutePlanningError: A transform record is invalid.
         :raises TypeError: ``profile`` or ``target`` has an unsupported type.

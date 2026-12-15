@@ -142,13 +142,16 @@ class Settings(WireModel):
     enabled_groups: set[str] = Field(default_factory=lambda: {"exploration", "workspaces"})
     pydantic: bool = True
     arrow: Literal["auto", "enabled", "disabled"] = "auto"
-    provider_env: dict[str, str] = Field(default_factory=dict)
+    provider_env: dict[str, tuple[str, ...]] = Field(default_factory=dict)
 
     @field_validator("provider_env")
     @classmethod
-    def validate_provider_env(cls, value: dict[str, str]) -> dict[str, str]:
-        for provider_id, env_name in value.items():
-            validate_provider_env_entry(provider_id, env_name)
+    def validate_provider_env(cls, value: dict[str, tuple[str, ...]]) -> dict[str, tuple[str, ...]]:
+        for provider_id, env_names in value.items():
+            for env_name in env_names:
+                validate_provider_env_entry(provider_id, env_name)
+            if len(set(env_names)) != len(env_names):
+                raise ValueError("provider-env must not repeat a variable for one provider")
         return value
 
     @model_validator(mode="after")

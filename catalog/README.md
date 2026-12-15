@@ -41,7 +41,9 @@ MCP forwards provider settings only when the operator grants each environment
 variable to a canonical installed provider record with the repeatable
 `--provider-env PROVIDER_ID=NAME` server option. `NAME` is read from the
 server's launch environment and delivered only to that provider in trusted
-pipeline execution; clean workers and other providers do not receive it.
+pipeline execution; clean workers and other providers do not receive it. Repeat
+the option for the same `PROVIDER_ID` to grant that provider several variables;
+each variable may be granted only once per provider.
 
 The catalog providers use these settings:
 
@@ -59,6 +61,16 @@ PYXSD_RUNNER_PYTHON=/path/to/prepared/python \
 pyxsd-mcp --execution-backend trusted-local \
   --provider-env catalog:pyxsd.official/provider/weasyprint@adapter-1=PYXSD_RUNNER_PYTHON \
   --provider-env catalog:pyxsd.official/provider/xrechnung-reportlab@adapter-1=PYXSD_RUNNER_PYTHON
+```
+
+The WeasyPrint CLI transport can receive several settings at once:
+
+```bash
+PYXSD_WEASYPRINT_CLI=/path/to/weasyprint-wrapper \
+PYXSD_WEASYPRINT_SANDBOX_PROFILE=/path/to/profile.sb \
+pyxsd-mcp --execution-backend trusted-local \
+  --provider-env catalog:pyxsd.official/provider/weasyprint@adapter-1=PYXSD_WEASYPRINT_CLI \
+  --provider-env catalog:pyxsd.official/provider/weasyprint@adapter-1=PYXSD_WEASYPRINT_SANDBOX_PROFILE
 ```
 
 In-process rendering uses the extras installed in the MCP launch environment,
