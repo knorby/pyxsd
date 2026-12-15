@@ -37,7 +37,7 @@ from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.resources import ResolvedResource
 from pyxsd.catalog.settings import FetchMode
 from pyxsd.pipeline.errors import Remediation
-from pyxsd.pipeline.providers import _ProviderSnapshot, _supports_transport
+from pyxsd.pipeline.providers import _ProviderSnapshot, _transport_failures
 from pyxsd.providers.base import ProviderProbe
 from pyxsd.providers.registry import ProviderRegistry
 from pyxsd.resource_policy import ResourcePolicyError
@@ -322,22 +322,14 @@ def _mode(
         failures.extend(blocked)
         if blocked and not requirements_need_trusted:
             continue
-        unsupported = []
-        for probe, context, adapter in snapshots:
-            try:
-                supported = _supports_transport(adapter, transport, check.policy, context)
-            except Exception as error:
-                failures.append(
-                    Remediation(f"{probe.provider_id} could not check {transport}: {error}")
-                )
-                supported = False
-            if not supported:
-                unsupported.append(str(probe.provider_id))
+        unsupported, check_errors = _transport_failures(snapshots, transport, check.policy)
+        for provider_id, error in check_errors:
+            failures.append(Remediation(f"{provider_id} could not check {transport}: {error}"))
         if unsupported:
             failures.append(
                 Remediation(
                     f"{transport} is unavailable under the resource policy for "
-                    f"{', '.join(dict.fromkeys(unsupported))}. "
+                    f"{', '.join(unsupported)}. "
                     "Configure a provider that supports this transport under the current policy."
                 )
             )

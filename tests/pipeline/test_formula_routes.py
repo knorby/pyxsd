@@ -188,6 +188,52 @@ def routes(scene, **kwargs):
     return scene.pipeline.routes(scene.document, scene.target, source=scene.source, **kwargs)
 
 
+RUNNER_IMPLEMENTATION = ref("implementation", "bar-to-foo-runner")
+RUNNER_CATALOG = (
+    CATALOG
+    + """
+[implementations.bar-to-foo-runner]
+revision = "1"
+formula = "formula/bar-to-foo@1"
+steps = ["transform/alternate@1"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  { transport = "runner" },
+  { transport = "in-process" },
+]
+"""
+)
+
+
+class RunnerConverter(Converter):
+    def __init__(self, calls, *, installed):
+        super().__init__(calls, in_process=installed)
+        self.installed = installed
+
+    @staticmethod
+    def _runner_ready(context):
+        return context is not None and context.paths.get("runner") == "configured"
+
+    def probe(self, context):
+        ready = self.installed or self._runner_ready(context)
+        return ProviderProbe(
+            context.provider_id,
+            ready,
+            frozenset({"convert", "render"}),
+            "test",
+            "1",
+            {},
+            None if ready else Remediation("Configure the prepared runner."),
+        )
+
+    def supports_transport(self, transport, policy, context=None):
+        if transport == "runner":
+            return self._runner_ready(context)
+        if transport == "in-process":
+            return self.installed
+        return False
+
+
 def load_manifest(scene, tmp_path, text):
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(text, encoding="utf-8")
@@ -808,6 +854,32 @@ def test_cli_selects_alternate_and_reports_actual_transport(
             assert f"transport: {expected_transport}" in text
     assert [call[:2] for call in calls] == expected_steps
     assert (tmp_path / "foo.xml").is_file()
+
+
+def test_runner_mode_route_planner_skips_unsupported_transport(scene, tmp_path):
+    load_manifest(scene, tmp_path, RUNNER_CATALOG)
+    (selected,) = routes(scene, formula=FORMULA, implementation=RUNNER_IMPLEMENTATION).available
+    assert selected.transport == "in-process"
+    result = scene.pipeline.run_route(selected, scene.document)
+    assert result.provenance.transport == "in-process"
+    assert [call[1] for call in scene.calls] == ["in-process"]
+
+
+def test_prepared_runner_route_uses_configured_provider_context(scene, tmp_path):
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(RUNNER_CATALOG, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    converter = RunnerConverter(scene.calls, installed=False)
+    provider_record = catalog.get(ref("provider", "demo"))
+    providers = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
+    providers.configure(provider_record, paths={"runner": "configured"})
+    providers.register(provider_record, lambda: converter)
+    scene.pipeline = Pipeline(catalog=catalog, providers=providers)
+    (selected,) = routes(scene, formula=FORMULA, implementation=RUNNER_IMPLEMENTATION).available
+    assert selected.transport == "runner"
+    result = scene.pipeline.run_route(selected, scene.document)
+    assert result.provenance.transport == "runner"
+    assert [call[1] for call in scene.calls] == ["runner"]
 
 
 def test_nested_formula_uses_the_authored_chain_and_each_steps_transport(

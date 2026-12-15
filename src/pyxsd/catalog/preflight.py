@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.machinery import ModuleSpec, PathFinder
 from typing import TYPE_CHECKING, Literal, NamedTuple, TypeVar, cast
 
@@ -22,8 +22,8 @@ from packaging.version import InvalidVersion, Version
 
 from pyxsd.catalog.bundles import _bundle_codec_status
 from pyxsd.catalog.errors import (
+    CatalogError,
     CatalogIdentityError,
-    ProviderProbeError,
     ResourceUnavailable,
     ResourceVerificationError,
 )
@@ -52,12 +52,14 @@ from pyxsd.catalog.settings import FetchMode
 from pyxsd.resource_policy import ResourcePolicyError
 
 if TYPE_CHECKING:
-    from pyxsd.catalog.formulas import ResolvedFormula
+    from pyxsd.catalog.formulas import ResolvedFormula, _Node
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.settings import CatalogSettings
     from pyxsd.pipeline.errors import Remediation
+    from pyxsd.pipeline.providers import ExecutableProviderAdapter
+    from pyxsd.providers.base import ProviderContext, ProviderProbe
     from pyxsd.providers.registry import ProviderRegistry
 
 __all__ = [
@@ -322,10 +324,14 @@ def _remediation_instructions(remediation: Remediation | None) -> tuple[SetupIns
     )
 
 
+_TransportRuntime = tuple["ProviderProbe", "ProviderContext", "ExecutableProviderAdapter | None"]
+
+
 @dataclass(frozen=True, slots=True)
 class _ProviderEvidence:
     report: SetupProvider
     details: Mapping[str, str]
+    snapshots: Mapping[str, _TransportRuntime] = field(default_factory=dict)
 
 
 class _CandidateKey(NamedTuple):
@@ -341,8 +347,9 @@ class _CandidateKey(NamedTuple):
 @dataclass(frozen=True, slots=True)
 class _ModeSelection:
     implementation: CatalogId
+    index: int
     transport: str
-    requirements: frozenset[_CandidateKey]
+    direct: frozenset[_CandidateKey]
 
 
 def _scope(
@@ -456,11 +463,12 @@ class FormulaPreflight:
         selected = _scope(catalog, resolved, implementation)
         declarations: dict[_CandidateKey, RequirementRecord] = {}
         provider_records: dict[CatalogId, ProviderRecord] = {}
-        reachable: dict[CatalogId, set[CatalogId]] = {}
-        dependencies: dict[CatalogId, set[_CandidateKey]] = {}
-        uses_providers: dict[_CandidateKey, set[CatalogId]] = {}
-        modes: list[_ModeSelection] = []
-
+        provider_capabilities: dict[CatalogId, set[str]] = {}
+        children: dict[CatalogId, tuple[CatalogId, ...]] = {}
+        direct_steps: dict[CatalogId, tuple[tuple[CatalogId, str], ...]] = {}
+        formula_keys: dict[CatalogId, frozenset[_CandidateKey]] = {}
+        modes_by_implementation: dict[CatalogId, list[_ModeSelection]] = {}
+        ordered_nodes: list[tuple[CatalogId, _Node]] = []
         shared: set[_CandidateKey] = set()
         formula = resolved.formula
         for ref in formula.requirements:
@@ -469,63 +477,239 @@ class FormulaPreflight:
             declarations[key] = resolved.requirements[key.requirement]
             shared.add(key)
 
-        # The resolver orders nodes children first, so each parent can reuse
-        # its children's requirements and providers without walking them again.
+        # The resolver orders nodes children first so the declaration graph is
+        # complete before any mode or provider comparison.
         for identity, node in resolved._nodes.items():
             if identity not in selected:
                 continue
-            providers = reachable[identity] = set()
-            inherited = set(shared)
+            ordered_nodes.append((identity, node))
+            direct: list[tuple[CatalogId, str]] = []
+            nested: list[CatalogId] = []
             for step in node.steps:
                 if isinstance(step, TransformRecord):
                     provider = cast(ProviderRecord, _target(catalog, step.provider))
                     provider_records[provider.id] = provider
-                    providers.add(provider.id)
+                    provider_capabilities.setdefault(provider.id, set()).add(step.capability)
+                    direct.append((provider.id, step.capability))
                 else:
-                    providers.update(reachable[step.id])
-                    inherited.update(dependencies[step.id])
+                    nested.append(step.id)
+            direct_steps[identity] = tuple(direct)
+            children[identity] = tuple(nested)
+            node_formula_keys: set[_CandidateKey] = set()
             for ref in node.formula.requirements:
                 record = _requirement(catalog, ref)
                 key = _CandidateKey(None, None, str(record.id), node.formula.id)
                 declarations.setdefault(key, record)
-                inherited.add(key)
-                uses_providers.setdefault(key, set()).update(providers)
-            dependencies[identity] = inherited.copy()
-            for mode, records in zip(
-                node.implementation.modes, node.mode_requirements, strict=True
+                node_formula_keys.add(key)
+            formula_keys[identity] = frozenset(node_formula_keys)
+            selections: list[_ModeSelection] = []
+            for mode_index, (mode, records) in enumerate(
+                zip(node.implementation.modes, node.mode_requirements, strict=True)
             ):
-                direct: set[_CandidateKey] = set()
+                direct_keys: set[_CandidateKey] = set()
                 for record in records:
                     key = _CandidateKey(
                         str(identity), mode.transport, str(record.id), node.formula.id
                     )
                     declarations[key] = resolved.requirements.get(key.requirement, record)
-                    uses_providers[key] = providers
-                    direct.add(key)
-                dependencies[identity].update(direct)
-                if transport is None or transport == mode.transport:
-                    requirements = frozenset(inherited | direct)
-                    modes.append(_ModeSelection(identity, mode.transport, requirements))
-        if transport is not None and not modes:
+                    direct_keys.add(key)
+                selections.append(
+                    _ModeSelection(identity, mode_index, mode.transport, frozenset(direct_keys))
+                )
+            modes_by_implementation[identity] = selections
+
+        mode_infos = {
+            identity: tuple(selections) for identity, selections in modes_by_implementation.items()
+        }
+        reported_modes = [
+            selection
+            for identity, _ in ordered_nodes
+            for selection in mode_infos[identity]
+            if transport is None or selection.transport == transport
+        ]
+        if transport is not None and not reported_modes:
             raise ValueError(f"no mode in scope declares transport {transport!r}")
 
-        for key in shared:
-            uses_providers[key] = set(provider_records)
-        keys = (
-            declarations.keys()
-            if transport is None
-            else shared.union(*(mode.requirements for mode in modes))
-        )
-        ordered_keys = sorted(keys, key=_CandidateKey.sort_key)
-        outcomes = (
-            {}
-            if describe
-            else {key: self._check_local(declarations[key], key.formula) for key in ordered_keys}
-        )
+        declared_inherited: dict[CatalogId, frozenset[_CandidateKey]] = {}
+        subtree_shared: dict[CatalogId, frozenset[_CandidateKey]] = {}
+        reachable: dict[CatalogId, frozenset[CatalogId]] = {}
+        for identity, _node in ordered_nodes:
+            inherited = set(shared) | set(formula_keys[identity])
+            subtree = set(formula_keys[identity])
+            providers = {provider_id for provider_id, _ in direct_steps[identity]}
+            for child in children[identity]:
+                inherited.update(declared_inherited[child])
+                for child_mode in mode_infos[child]:
+                    inherited.update(child_mode.direct)
+                subtree.update(subtree_shared[child])
+                providers.update(reachable[child])
+            declared_inherited[identity] = frozenset(inherited)
+            subtree_shared[identity] = frozenset(subtree)
+            reachable[identity] = frozenset(providers)
+
         probes = {
-            identity: self._probe(provider_records[identity], describe=describe)
+            identity: self._probe(
+                provider_records[identity],
+                describe=describe,
+                capabilities=provider_capabilities[identity],
+            )
             for identity in sorted(provider_records, key=str)
         }
+        uses_providers: dict[_CandidateKey, set[CatalogId]] = {}
+        for identity, _node in ordered_nodes:
+            for key in formula_keys[identity]:
+                uses_providers.setdefault(key, set()).update(reachable[identity])
+            for selection in mode_infos[identity]:
+                for key in selection.direct:
+                    uses_providers[key] = set(reachable[identity])
+        for key in shared:
+            uses_providers[key] = set(provider_records)
+
+        mode_ready: dict[tuple[CatalogId, int], bool] = {}
+        mode_bases: dict[CatalogId, frozenset[_CandidateKey]] = {}
+        mode_keys: dict[tuple[CatalogId, int], frozenset[_CandidateKey]] = {}
+        keys_for_report: Iterable[_CandidateKey]
+        if describe:
+            outcomes: Mapping[_CandidateKey, _Outcome] = {}
+            ordered_keys = sorted(declarations, key=_CandidateKey.sort_key)
+        else:
+            outcome_cache: dict[_CandidateKey, _Outcome] = {}
+
+            def outcome(key: _CandidateKey) -> _Outcome:
+                if key not in outcome_cache:
+                    outcome_cache[key] = self._check_local(declarations[key], key.formula)
+                return outcome_cache[key]
+
+            def available(keys: Iterable[_CandidateKey]) -> bool:
+                return all(outcome(key)[0] == "available" for key in keys)
+
+            def transport_ok(identity: CatalogId, mode_transport: str) -> bool:
+                from pyxsd.pipeline.providers import _transport_failures
+
+                snapshots: list[_TransportRuntime] = []
+                for provider_id, capability in direct_steps[identity]:
+                    runtime = probes[provider_id].snapshots.get(capability)
+                    if runtime is None:
+                        return False
+                    probe, context, adapter = runtime
+                    if not probe.available or adapter is None:
+                        return False
+                    snapshots.append((probe, context, adapter))
+                if not snapshots:
+                    return True
+                unsupported, errors = _transport_failures(snapshots, mode_transport, self._policy)
+                return not unsupported and not errors
+
+            reported_ids = {selection.implementation for selection in reported_modes}
+            if transport is None:
+                needed_nodes = set(selected)
+            else:
+                needed_nodes = set(reported_ids)
+                frontier = set(reported_ids)
+                while frontier:
+                    next_frontier: set[CatalogId] = set()
+                    for identity in frontier:
+                        next_frontier.update(children[identity])
+                    frontier = next_frontier - needed_nodes
+                    needed_nodes.update(next_frontier)
+
+            selected_modes: dict[CatalogId, int | None] = {}
+            selected_delegated: dict[CatalogId, frozenset[_CandidateKey] | None] = {}
+            delegated_options: dict[
+                CatalogId, tuple[tuple[str, frozenset[_CandidateKey]], ...]
+            ] = {}
+            node_usable: dict[CatalogId, bool] = {}
+            for identity, _node in ordered_nodes:
+                if identity not in needed_nodes:
+                    continue
+                shared_ok = available(shared) and available(subtree_shared[identity])
+                children_ok = all(node_usable[child] for child in children[identity])
+                infos = mode_infos[identity]
+                assessed = (
+                    tuple(selection for selection in infos if selection.transport == transport)
+                    if transport is not None and identity in reported_ids
+                    else infos
+                )
+                for selection in assessed:
+                    mode_ready[(identity, selection.index)] = (
+                        shared_ok
+                        and available(selection.direct)
+                        and transport_ok(identity, selection.transport)
+                        and children_ok
+                    )
+                if infos:
+                    index = next(
+                        (
+                            selection.index
+                            for selection in assessed
+                            if mode_ready[(identity, selection.index)]
+                        ),
+                        None,
+                    )
+                    selected_modes[identity] = index
+                    node_usable[identity] = index is not None
+                elif not direct_steps[identity]:
+                    node_usable[identity] = shared_ok and children_ok
+                else:
+                    options: dict[str, frozenset[_CandidateKey]] = {}
+                    pending = list(reversed(children[identity]))
+                    while pending:
+                        child = pending.pop()
+                        for child_selection in mode_infos[child]:
+                            options.setdefault(child_selection.transport, child_selection.direct)
+                        pending.extend(reversed(children[child]))
+                    delegated_options[identity] = tuple(options.items())
+                    chosen: frozenset[_CandidateKey] | None = None
+                    for option_transport, option_keys in delegated_options[identity]:
+                        if available(option_keys) and transport_ok(identity, option_transport):
+                            chosen = option_keys
+                            break
+                    selected_delegated[identity] = chosen
+                    node_usable[identity] = shared_ok and children_ok and chosen is not None
+
+            node_keys: dict[CatalogId, frozenset[_CandidateKey]] = {}
+            for identity, _node in ordered_nodes:
+                if identity not in needed_nodes:
+                    continue
+                base = set(shared) | set(formula_keys[identity])
+                for child in children[identity]:
+                    base.update(node_keys[child])
+                mode_bases[identity] = frozenset(base)
+                infos = mode_infos[identity]
+                if infos:
+                    selected_index = selected_modes[identity]
+                    keys = set(base)
+                    if selected_index is None:
+                        for selection in infos:
+                            keys.update(selection.direct)
+                    else:
+                        keys.update(infos[selected_index].direct)
+                elif direct_steps[identity]:
+                    keys = set(base)
+                    chosen = selected_delegated.get(identity)
+                    if chosen is not None:
+                        keys.update(chosen)
+                    else:
+                        for _, option_keys in delegated_options[identity]:
+                            keys.update(option_keys)
+                else:
+                    keys = set(base)
+                node_keys[identity] = frozenset(keys)
+            for identity, infos in mode_infos.items():
+                if identity not in mode_bases:
+                    continue
+                for selection in infos:
+                    mode_keys[(identity, selection.index)] = mode_bases[identity] | selection.direct
+            if transport is None:
+                keys_for_report = declarations.keys()
+            else:
+                explicit = set(shared)
+                for selection in reported_modes:
+                    explicit.update(mode_keys[(selection.implementation, selection.index)])
+                keys_for_report = explicit
+            ordered_keys = sorted(keys_for_report, key=_CandidateKey.sort_key)
+            outcomes = {key: outcome(key) for key in ordered_keys}
+
         candidates = tuple(
             dict.fromkeys(
                 self._candidate(
@@ -542,22 +726,23 @@ class FormulaPreflight:
             )
         )
         setup_modes: list[SetupMode] = []
-        for selection in modes:
-            state: _ModeState = "declared"
-            if not describe:
-                ready = all(
-                    outcomes[key][0] == "available" for key in selection.requirements
-                ) and all(
-                    probes[identity].report.state == "available"
-                    for identity in reachable[selection.implementation]
+        for selection in reported_modes:
+            if describe:
+                state: _ModeState = "declared"
+                requirement_keys = declared_inherited[selection.implementation] | selection.direct
+            else:
+                state = (
+                    "available"
+                    if mode_ready[(selection.implementation, selection.index)]
+                    else "blocked"
                 )
-                state = "available" if ready else "blocked"
+                requirement_keys = mode_keys[(selection.implementation, selection.index)]
             setup_modes.append(
                 SetupMode(
                     str(selection.implementation),
                     selection.transport,
                     state,
-                    tuple(sorted({key.requirement for key in selection.requirements})),
+                    tuple(sorted({key.requirement for key in requirement_keys})),
                 )
             )
         profile = resolved.profile
@@ -662,7 +847,13 @@ class FormulaPreflight:
             )
         return instructions
 
-    def _probe(self, record: ProviderRecord, *, describe: bool) -> _ProviderEvidence:
+    def _probe(
+        self,
+        record: ProviderRecord,
+        *,
+        describe: bool,
+        capabilities: Iterable[str],
+    ) -> _ProviderEvidence:
         identity = str(record.id)
         if describe:
             return _ProviderEvidence(SetupProvider(identity, "declared", None, ()), {})
@@ -670,15 +861,24 @@ class FormulaPreflight:
             return _ProviderEvidence(
                 SetupProvider(identity, "unverified", "no provider registry", ()), {}
             )
+        snapshots: dict[str, _TransportRuntime] = {}
+        observed_probes: list[ProviderProbe] = []
         try:
-            probe = self._providers.probe(record)
-        except ProviderProbeError as error:
-            instructions = tuple(dict.fromkeys(_remediation_instructions(error.remediation)))
+            for capability in sorted(capabilities):
+                observed, context, adapter = self._providers._execution_snapshot(record, capability)
+                snapshots[capability] = (observed, context, adapter)
+                observed_probes.append(observed)
+        except CatalogError as error:
+            remediation = cast("Remediation | None", getattr(error, "remediation", None))
+            instructions = tuple(dict.fromkeys(_remediation_instructions(remediation)))
             return _ProviderEvidence(
                 SetupProvider(identity, "incompatible", str(error), instructions), {}
             )
-        observed = " ".join(part for part in (probe.observed_name, probe.observed_version) if part)
-        evidence_parts = [observed] if observed else []
+        probe = observed_probes[0]
+        observed_text = " ".join(
+            part for part in (probe.observed_name, probe.observed_version) if part
+        )
+        evidence_parts = [observed_text] if observed_text else []
         state: SetupState = "available"
         if not probe.available:
             state = "missing" if probe.details.get("reason") in _ABSENT else "incompatible"
@@ -689,6 +889,7 @@ class FormulaPreflight:
         return _ProviderEvidence(
             SetupProvider(identity, state, "; ".join(evidence_parts) or None, instructions),
             probe.details,
+            snapshots,
         )
 
     def _check_local(self, record: RequirementRecord, formula: CatalogId) -> _Outcome:

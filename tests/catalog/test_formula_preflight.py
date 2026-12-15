@@ -127,11 +127,13 @@ def _modes(report):
     return {(mode.implementation_id, mode.transport): mode.state for mode in report.modes}
 
 
-def _providers(catalog, callback):
+def _providers(catalog, callback, *, supports=None):
     registry = ProviderRegistry(catalog=catalog, entry_points=lambda: ())
+    support = supports or (lambda transport, policy: True)
 
     class Adapter:
         probe = staticmethod(callback)
+        supports_transport = staticmethod(support)
         transform = staticmethod(_forbidden)
 
     registry.register(catalog.resolve(PROVIDER), Adapter)
@@ -434,6 +436,88 @@ def test_runner_spec_does_not_import_parent_or_runner(tmp_path, store, catalog_t
     assert _candidate(preflight.check(FORMULA, transport="runner"), "runner").state == "available"
 
 
+def test_runner_mode_is_blocked_when_only_in_process_provider_is_available(
+    tmp_path, store, catalog_text, monkeypatch
+):
+    catalog = _write_catalog(tmp_path, catalog_text)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    package = tmp_path / "preflight_demo"
+    package.mkdir()
+    (package / "worker.py").touch()
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
+    providers = _providers(
+        catalog,
+        _available,
+        supports=lambda transport, policy: transport == "in-process",
+    )
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=providers, environment={"DEMO_URL": "configured"}
+    )
+    report = preflight.check(FORMULA)
+    assert [item.provider_id for item in report.providers] == [PROVIDER]
+    assert report.providers[0].state == "available"
+    assert _modes(report)[(ALTERNATIVE, "runner")] == "blocked"
+    assert _modes(report)[(DIRECT, "in-process")] == "available"
+    runner = _candidate(report, "runner")
+    assert runner.state == "available"
+    assert [item.command for item in runner.instructions] == ["Set up the runner."]
+    assert _modes(preflight.check(FORMULA, transport="runner")) == {
+        (ALTERNATIVE, "runner"): "blocked"
+    }
+
+
+def test_prepared_runner_mode_uses_configured_provider_context(
+    tmp_path, store, catalog_text, monkeypatch
+):
+    catalog = _write_catalog(tmp_path, catalog_text)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    package = tmp_path / "preflight_demo"
+    package.mkdir()
+    (package / "worker.py").touch()
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
+    contexts = []
+
+    class RunnerAdapter:
+        def probe(self, context):
+            contexts.append(context)
+            ready = context.paths.get("runner") == "ready"
+            return ProviderProbe(
+                context.provider_id,
+                ready,
+                frozenset({"render", "convert"}),
+                "Runner runtime",
+                None,
+                {},
+                None if ready else Remediation("Prepare the runner."),
+            )
+
+        def supports_transport(self, transport, policy, context=None):
+            return (
+                transport == "runner"
+                and context is not None
+                and context.paths.get("runner") == "ready"
+            )
+
+        transform = staticmethod(_forbidden)
+
+    record = catalog.resolve(PROVIDER)
+    providers = ProviderRegistry(
+        catalog=catalog,
+        entry_points=lambda: (),
+        paths={str(record.id): {"runner": "ready"}},
+    )
+    providers.register(record, RunnerAdapter)
+    report = api.FormulaPreflight(
+        catalog, store, providers=providers, environment={"DEMO_URL": "configured"}
+    ).check(FORMULA)
+    assert report.providers[0].state == "available"
+    assert contexts and contexts[0].paths["runner"] == "ready"
+    assert _modes(report)[(ALTERNATIVE, "runner")] == "available"
+    assert _modes(report)[(DIRECT, "in-process")] == "blocked"
+
+
 @pytest.mark.parametrize(
     ("spec", "state"), [(None, "missing"), (ValueError("invalid module spec"), "incompatible")]
 )
@@ -662,6 +746,129 @@ guarantees = ["keeps-bar-ids", "keeps-values"]
     }
 
 
+def test_nested_formula_uses_eligible_mode_when_alternative_is_unavailable(
+    tmp_path, store, monkeypatch
+):
+    nested = """
+[requirements.child-runner]
+revision = "1"
+layer = "python"
+kind = "runner"
+requires = { distribution = "demo-tools", extra = "child", module = "missing_runner.worker", protocol = "1" }
+setup = { summary = "Prepare the unavailable child runner." }
+
+[requirements.child-http]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "CHILD_READY" }
+setup = { summary = "Configure the child service." }
+
+[formulas.nested]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+required_bindings = ["bar"]
+
+[implementations.child]
+revision = "1"
+formula = "formula/nested@1"
+steps = ["transform/bar-to-foo-direct@1"]
+modes = [
+  { transport = "runner", requirements = ["requirement/child-runner@1"] },
+  { transport = "http", requirements = ["requirement/child-http@1"] },
+]
+"""
+    catalog = _write_catalog(
+        tmp_path,
+        BASE.replace(
+            'steps = ["transform/bar-to-foo-direct@1"]', 'steps = ["implementation/child@1"]', 1
+        )
+        + nested,
+    )
+    child = ref("implementation", "child")
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
+    providers = _providers(
+        catalog,
+        _available,
+        supports=lambda transport, policy: transport in {"in-process", "http"},
+    )
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=providers, environment={"CHILD_READY": "yes"}
+    )
+    report = preflight.check(FORMULA, implementation=DIRECT)
+    assert _modes(report)[(child, "runner")] == "blocked"
+    assert _modes(report)[(child, "http")] == "available"
+    assert _modes(report)[(DIRECT, "in-process")] == "available"
+    assert _candidate(report, "child-runner").state == "missing"
+    explicit = preflight.check(FORMULA, implementation=DIRECT, transport="in-process")
+    assert _modes(explicit) == {(DIRECT, "in-process"): "available"}
+    assert ref("requirement", "child-runner") not in explicit.modes[0].requirement_ids
+
+
+def test_nested_formula_delegated_and_composed_modes(tmp_path, store, monkeypatch):
+    extension = """
+[requirements.child-http]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "CHILD_READY" }
+setup = { summary = "Configure the child service." }
+
+[transforms.pass]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[formulas.nested]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+required_bindings = ["bar"]
+
+[implementations.child]
+revision = "1"
+formula = "formula/nested@1"
+steps = ["transform/bar-to-foo-direct@1"]
+modes = [{ transport = "http", requirements = ["requirement/child-http@1"] }]
+
+[implementations.delegated]
+revision = "1"
+formula = "formula/bar-to-foo@1"
+steps = ["transform/pass@1", "implementation/child@1"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+
+[implementations.composed]
+revision = "1"
+formula = "formula/bar-to-foo@1"
+steps = ["implementation/child@1"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+"""
+    catalog = _write_catalog(tmp_path, BASE + extension)
+    child = ref("implementation", "child")
+    delegated = ref("implementation", "delegated")
+    composed = ref("implementation", "composed")
+    providers = _providers(
+        catalog,
+        _available,
+        supports=lambda transport, policy: transport in {"in-process", "http"},
+    )
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=providers, environment={"CHILD_READY": "yes"}
+    )
+    assert _modes(preflight.check(FORMULA, implementation=delegated)) == {
+        (child, "http"): "available"
+    }
+    assert _modes(preflight.check(FORMULA, implementation=composed)) == {
+        (child, "http"): "available"
+    }
+    missing = api.FormulaPreflight(catalog, store, providers=providers, environment={})
+    assert _modes(missing.check(FORMULA, implementation=delegated)) == {(child, "http"): "blocked"}
+
+
 def test_nested_bundle_cycle_only_blocks_modes_that_nest_it(tmp_path, store, monkeypatch):
     nested = """
 [requirements.bundle]
@@ -768,6 +975,7 @@ capability = "convert"
                 context.provider_id, True, frozenset({"render", "convert"}), None, None, {}, None
             )
 
+        supports_transport = staticmethod(lambda transport, policy: True)
         transform = staticmethod(_forbidden)
 
     independent = ref("provider", "independent")

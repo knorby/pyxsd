@@ -1519,13 +1519,25 @@ def test_catalog_check_text_reports_provider_guidance_and_all_available(
     output = capsys.readouterr().out
     assert "install the distribution" in output
     assert "all requirements available" not in output
-    monkeypatch.setattr(
-        ProviderRegistry,
-        "probe",
-        lambda self, record: ProviderProbe(
-            record.id, True, frozenset({"convert", "render"}), None, None, {}, None
-        ),
-    )
+
+    class Available:
+        def probe(self, context):
+            return ProviderProbe(
+                context.provider_id, True, frozenset({"convert", "render"}), None, None, {}, None
+            )
+
+        def supports_transport(self, transport, policy):
+            return True
+
+        def transform(self, record, *, resources, context):
+            raise AssertionError("catalog check ran a transform")
+
+    def available_registry(catalog, settings):
+        registry = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: ())
+        registry.register(catalog.resolve("catalog:demo/provider/demo@1"), Available)
+        return registry
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", available_registry)
     assert cli(argv) == 0
     assert "all requirements available" in capsys.readouterr().out
     (workspace.root / "other.toml").write_text(OTHER_FORMULA, encoding="utf-8")
@@ -1538,6 +1550,112 @@ def test_catalog_check_text_reports_provider_guidance_and_all_available(
         == 0
     )
     assert "all requirements available" in capsys.readouterr().out
+
+
+RUNNER_IMPLEMENTATION_ID = "catalog:demo/implementation/bar-to-foo-runner@1"
+RUNNER_MANIFEST = """
+catalog_version = 2
+namespace = "demo"
+manifest_revision = "1"
+
+[implementations.bar-to-foo-runner]
+revision = "1"
+formula = "formula/bar-to-foo@1"
+steps = ["transform/bar-to-foo-direct@1"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  { transport = "runner" },
+  { transport = "in-process" },
+]
+"""
+RUNNER_XML = '<bar xmlns="urn:demo:bar"><id>one</id><value>2</value></bar>'
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["in-process-only", "prepared-runner"])
+def test_runner_mode_cli_check_and_route_listing_agree(
+    cli, tmp_path, capsys, monkeypatch, configured
+):
+    workspace = formula_workspace(tmp_path)
+    (workspace.root / "runner.toml").write_text(RUNNER_MANIFEST, encoding="utf-8")
+    (workspace.root / "input.xml").write_text(RUNNER_XML, encoding="utf-8")
+
+    class RunnerProvider:
+        def probe(self, context):
+            ready = not configured or context.paths.get("runner") == "configured"
+            return ProviderProbe(
+                context.provider_id,
+                ready,
+                frozenset({"convert", "render"}),
+                "Runner fixture",
+                "1",
+                {},
+                None if ready else Remediation("Configure the prepared runner."),
+            )
+
+        def supports_transport(self, transport, policy, context=None):
+            if transport == "runner":
+                return (
+                    configured
+                    and context is not None
+                    and context.paths.get("runner") == "configured"
+                )
+            if transport == "in-process":
+                return not configured
+            return False
+
+        def transform(self, record, *, resources, context):
+            raise AssertionError("route listing ran a transform")
+
+    def make_registry(catalog, settings):
+        registry = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: ())
+        record = catalog.resolve("catalog:demo/provider/demo@1")
+        if configured:
+            registry.configure(record, paths={"runner": "configured"})
+        registry.register(record, RunnerProvider)
+        return registry
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", make_registry)
+    check = [
+        "catalog",
+        "check",
+        FORMULA_ID,
+        *formula_args(workspace),
+        "--implementation",
+        RUNNER_IMPLEMENTATION_ID,
+        "--json",
+    ]
+    assert cli(check) == 0
+    report = read_stdout_json(capsys)
+    assert [item["state"] for item in report["providers"]] == ["available"]
+    assert {item["transport"]: item["state"] for item in report["modes"]} == {
+        "runner": "available" if configured else "blocked",
+        "in-process": "blocked" if configured else "available",
+    }
+    assert cli([*check[:-1], "--transport", "runner", "--json"]) == 0
+    runner_report = read_stdout_json(capsys)
+    assert [(item["transport"], item["state"]) for item in runner_report["modes"]] == [
+        ("runner", "available" if configured else "blocked")
+    ]
+    routes = [
+        "pipeline",
+        "routes",
+        str(workspace.root / "input.xml"),
+        *formula_args(workspace),
+        "--format",
+        "catalog:demo/format/bar-xml@1",
+        "--to",
+        "catalog:demo/format/foo@1",
+        "--formula",
+        FORMULA_ID,
+        "--implementation",
+        RUNNER_IMPLEMENTATION_ID,
+        "--json",
+    ]
+    assert cli(routes) == 0
+    listing = read_stdout_json(capsys)
+    assert [route["transport"] for route in listing["available"]] == [
+        "runner" if configured else "in-process"
+    ]
 
 
 def create_lock(tmp_path, workspace, selection, *options):

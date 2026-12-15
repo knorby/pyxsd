@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
@@ -101,9 +101,9 @@ class ExecutableProviderAdapter(ProviderAdapter, Protocol):
 
 
 def _supports_transport(
-    adapter: ExecutableProviderAdapter,
+    adapter: ExecutableProviderAdapter | None,
     transport: str,
-    policy: ResourcePolicy,
+    policy: ResourcePolicy | None,
     context: ProviderContext | None = None,
 ) -> bool:
     """Ask *adapter* about *transport*, passing *context* only when accepted."""
@@ -133,6 +133,28 @@ def _supports_transport(
 
 
 _ProviderSnapshot = tuple["ProviderProbe", "ProviderContext", ExecutableProviderAdapter]
+_TransportSnapshot = tuple[
+    "ProviderProbe", "ProviderContext | None", "ExecutableProviderAdapter | None"
+]
+
+
+def _transport_failures(
+    snapshots: Iterable[_TransportSnapshot],
+    transport: str,
+    policy: ResourcePolicy | None,
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Return unsupported provider IDs and capability-check errors for *transport*."""
+    unsupported: list[str] = []
+    errors: list[tuple[str, str]] = []
+    for probe, context, adapter in snapshots:
+        try:
+            supported = _supports_transport(adapter, transport, policy, context)
+        except Exception as error:
+            errors.append((str(probe.provider_id), str(error)))
+            supported = False
+        if not supported:
+            unsupported.append(str(probe.provider_id))
+    return tuple(dict.fromkeys(unsupported)), tuple(dict.fromkeys(errors))
 
 
 @dataclass(frozen=True, slots=True)
