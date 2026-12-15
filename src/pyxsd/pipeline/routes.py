@@ -1339,6 +1339,11 @@ class RoutePlanner:
             "gates": list(gate_actions),
             "target": _format_key(_as_format(target)),
         }
+        if document.resources is not None:
+            members = sorted(document.resources.resources, key=lambda member: member.uri)
+            payload["package_members"] = [
+                [member.uri, member.sha256, member.media_type] for member in members
+            ]
         if formula is not None:
             payload["formula"] = formula.identity()
         encoded = json.dumps(

@@ -207,6 +207,66 @@ def test_formula_route_artifact_through_trusted_worker(tmp_path, monkeypatch):
     anyio.run(scenario)
 
 
+def test_mcp_replay_rejects_changed_package_asset(tmp_path, monkeypatch):
+    calls: Calls = []
+    converter = Converter(calls)
+    point = Point(entry_point("demo:provider", f"{__name__}:converter"), lambda: converter)
+    monkeypatch.setattr(
+        "pyxsd.providers.registry.importlib.metadata.entry_points",
+        lambda *, group: (point,) if group == "pyxsd.providers" else (),
+    )
+    monkeypatch.setenv(ENABLE_CLI, "test")
+
+    async def scenario():
+        async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
+            trusted = _InProcessTrusted(services.pipeline.limits)
+            services.pipeline.trusted_execution = trusted
+            workspace = await create_workspace(client)
+            files = formula_files()
+            files["catalog.toml"] = (
+                files["catalog.toml"]
+                .replace(
+                    'root_local_names = ["bar"]',
+                    'root_local_names = ["bar"]\npackage_members = ["style.css"]',
+                )
+                .replace(', requirements = ["requirement/alternate-enabled@1"]', "")
+            )
+            files["style.css"] = "body { color: #111111; }\n"
+            await upload_files(client, workspace, files)
+            common = {
+                "workspace_id": workspace,
+                "document": {"path": "input.xml"},
+                "catalog_manifests": [{"path": "catalog.toml"}],
+                "source_format": BAR,
+                "target_format": FOO,
+            }
+            result, listed = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                {**common, "formula": FORMULA, "implementation": DIRECT},
+            )
+            assert not result.is_error, listed
+            routes = listed["data"]["routes"]
+            (candidate,) = [
+                item
+                for item in (*routes["available"], *routes["blocked"])
+                if item["implementation_id"] == DIRECT
+            ]
+
+            await upload_files(client, workspace, {"style.css": "body { color: #222222; }\n"})
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                {**common, "route_id": candidate["id"], "outputs": ["foo.xml"]},
+            )
+            assert result.is_error
+            assert payload["data"]["fault"]["code"] == "route-unknown"
+            assert not trusted.calls and not calls
+            assert not point.load.arguments
+
+    anyio.run(scenario)
+
+
 def test_known_mode_resource_block_prevents_trusted_handoff(tmp_path):
     files = formula_files()
     files["catalog.toml"] = (

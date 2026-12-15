@@ -21,7 +21,9 @@ from pyxsd.pipeline import (
     Pipeline,
     PipelineDocument,
     PipelineExecutionError,
+    PipelineResource,
     Remediation,
+    ResourceBag,
     RoutePreferences,
     RunProvenance,
     SourceRef,
@@ -635,6 +637,40 @@ def test_invalid_formula_selections_are_refused(scene, selectors):
         routes(scene, **selectors)
     assert error.value.code == "formula-selection-invalid"
     assert not scene.calls
+
+
+def test_route_identity_binds_package_members(scene):
+    origin = scene.document.provenance.source
+
+    def member(uri, data, media_type="text/plain"):
+        return PipelineResource.from_bytes(uri, data, media_type=media_type, origin=origin)
+
+    def identity(members):
+        document = PipelineDocument(
+            scene.document.xdm,
+            scene.document.format,
+            provenance=scene.document.provenance,
+            resources=ResourceBag(members),
+        )
+        (selected,) = scene.pipeline.routes(
+            document,
+            scene.target,
+            source=scene.source,
+            formula=FORMULA,
+            implementation=DIRECT,
+        ).available
+        return selected.id
+
+    first = member("styles/a.css", b"a{}", media_type="text/css")
+    second = member("styles/b.css", b"b{}", media_type="text/css")
+    baseline = identity((first, second))
+    assert baseline == identity((second, first))
+    assert (
+        identity((member("styles/a.css", b"a{color:red}", media_type="text/css"), second))
+        != baseline
+    )
+    assert identity((first,)) != baseline
+    assert identity((member("styles/a.css", b"a{}", media_type="text/plain"), second)) != baseline
 
 
 def test_formula_candidate_identity_does_not_accept_substituted_implementation(scene):
