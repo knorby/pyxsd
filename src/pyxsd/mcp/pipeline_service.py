@@ -25,7 +25,7 @@ import anyio
 from pydantic import Field, JsonValue, ValidationError
 
 from .captures import InputCapture
-from .catalog_guard import check_workspace_catalog
+from .catalog_guard import check_workspace_catalog, is_installed_provider_record
 from .contracts import ArtifactRef, FileRef, Nonempty, Page, PageResult, ToolEnvelope, WireModel
 from .errors import ToolError
 from .execution import ProviderEnvironmentSlice, TrustedLocalExecution, capture_pipeline_output
@@ -496,26 +496,6 @@ class PipelineService:
             verified.append(entry)
         return CatalogCacheGrant(root=str(root), entries=tuple(verified))
 
-    @staticmethod
-    def _installed_provider(record: Any) -> bool:
-        from pyxsd.catalog.records import ProviderRecord
-
-        if not isinstance(record, ProviderRecord):
-            return False
-        provenance = record.provenance
-        if (
-            provenance is None
-            or provenance.package is None
-            or provenance.distribution is None
-            or provenance.entry_point is None
-            or provenance.manifest_path is None
-        ):
-            return False
-        return provenance.source_id == (
-            f"installed:{provenance.distribution}:{provenance.entry_point}:"
-            f"{provenance.manifest_path}"
-        )
-
     def _provider_environment_slices(self, catalog: Any) -> tuple[ProviderEnvironmentSlice, ...]:
         from pyxsd.catalog.ids import CatalogId
 
@@ -525,7 +505,7 @@ class PipelineService:
         for provider_id in sorted(self.provider_env):
             env_name = self.provider_env[provider_id]
             record = catalog.records.get(CatalogId.parse(provider_id))
-            if not self._installed_provider(record):
+            if not is_installed_provider_record(record):
                 continue
             if env_name not in os.environ:
                 continue

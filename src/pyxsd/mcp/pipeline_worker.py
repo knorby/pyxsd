@@ -31,7 +31,7 @@ from pydantic import JsonValue
 from pyxsd.remote import RemoteResourcePolicy
 
 from .captures import InputCapture, InputPolicyError, InputResourcePolicy
-from .catalog_guard import check_workspace_catalog
+from .catalog_guard import check_workspace_catalog, is_installed_provider_record
 from .config import Limits
 from .errors import ToolError
 from .pipeline_contracts import (
@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from pyxsd.catalog.ids import CatalogRef
     from pyxsd.catalog.overlays import ResolvedProfile
     from pyxsd.catalog.policy import CatalogResourcePolicy
-    from pyxsd.catalog.records import ProviderRecord
     from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.sources import ManifestOffer, ManifestStream
@@ -397,21 +396,6 @@ def _load_document(
     )
 
 
-def _installed_provider(record: ProviderRecord) -> bool:
-    provenance = record.provenance
-    if (
-        provenance is None
-        or provenance.package is None
-        or provenance.distribution is None
-        or provenance.entry_point is None
-        or provenance.manifest_path is None
-    ):
-        return False
-    return provenance.source_id == (
-        f"installed:{provenance.distribution}:{provenance.entry_point}:{provenance.manifest_path}"
-    )
-
-
 def _build_scene(
     operation: PipelineOperation,
     limits: Limits,
@@ -505,7 +489,7 @@ def _build_scene(
             if not isinstance(record, ProviderRecord):
                 continue
             provider_grant = grants.get(str(record.id))
-            if provider_grant is None or not _installed_provider(record):
+            if provider_grant is None or not is_installed_provider_record(record):
                 continue
             if (
                 record.distribution != provider_grant.distribution

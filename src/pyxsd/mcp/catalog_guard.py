@@ -19,7 +19,33 @@ from .errors import ToolError
 if TYPE_CHECKING:
     from pyxsd.catalog.registry import Catalog
 
-__all__ = ["check_workspace_catalog"]
+__all__ = ["check_workspace_catalog", "is_installed_provider_record"]
+
+
+def is_installed_provider_record(record: object) -> bool:
+    """Return whether *record* is a provider from a trusted installed catalog.
+
+    Only package-backed installed catalog manifests establish the provenance
+    identity ``installed:<distribution>:<entry_point>:<manifest_path>``.
+    Workspace manifest records and records without that evidence are not
+    trusted operator grants.
+    """
+    from pyxsd.catalog.records import ProviderRecord
+
+    if not isinstance(record, ProviderRecord):
+        return False
+    provenance = record.provenance
+    if (
+        provenance is None
+        or provenance.package is None
+        or provenance.distribution is None
+        or provenance.entry_point is None
+        or provenance.manifest_path is None
+    ):
+        return False
+    return provenance.source_id == (
+        f"installed:{provenance.distribution}:{provenance.entry_point}:{provenance.manifest_path}"
+    )
 
 
 def check_workspace_catalog(catalog: "Catalog", workspace_sources: Iterable[str]) -> None:
