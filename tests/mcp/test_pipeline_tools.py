@@ -53,6 +53,15 @@ REMOTE_URL = "https://example.test/remote.xsd"
 UBL_ID = "catalog:demo/format/ubl@1"
 XHTML_ID = "catalog:demo/format/xhtml@1"
 PDF_ID = "catalog:demo/format/pdf@1"
+OFFICIAL_FORMULA_ID = "catalog:pyxsd.official/formula/xhtml-pdf@1"
+OFFICIAL_SOURCE_FORMAT = "catalog:pyxsd.official/format/xhtml-package@1"
+OFFICIAL_PDF_FORMAT = "catalog:pyxsd.official/format/pdf@1"
+OFFICIAL_IMPLEMENTATION_ID = "catalog:pyxsd.official/implementation/xhtml-pdf-weasyprint@adapter-1"
+OFFICIAL_TRANSFORM_ID = "catalog:pyxsd.official/transform/xhtml-pdf@1"
+OFFICIAL_XHTML = (
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Invoice</title></head>'
+    "<body><p>Amount due</p></body></html>"
+)
 PROFILE_ID = "catalog:demo/profile/invoice@1"
 SCHEMA_ID = "catalog:demo/schema/invoice@1"
 SCHEMA_RES = "catalog:demo/resource/schema@1"
@@ -196,6 +205,13 @@ async def upload_files(client, workspace, files):
     return structured(result)
 
 
+@pytest.fixture
+def no_installed_catalog(monkeypatch):
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: ())
+
+
 def catalog_args(workspace):
     return {"workspace_id": workspace, "catalog_manifests": [{"path": "catalog.toml"}]}
 
@@ -287,7 +303,7 @@ def test_registration_annotations_and_strict_schemas(tmp_path):
     anyio.run(scenario)
 
 
-def test_catalog_records_providers_and_pagination(tmp_path):
+def test_catalog_records_providers_and_pagination(tmp_path, no_installed_catalog):
     async def scenario():
         async with connected(tmp_path, limits=Limits(enforced=True)) as (client, _services):
             workspace = await create_workspace(client)
@@ -382,7 +398,155 @@ def test_catalog_records_providers_and_pagination(tmp_path):
     anyio.run(scenario)
 
 
-def test_catalog_fetch_verify_and_network_gate(tmp_path):
+def test_mcp_discovers_installed_catalog_without_uploaded_manifests(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            result, shown = await call(
+                client,
+                "pyxsd_catalog_records",
+                {
+                    "workspace_id": workspace,
+                    "action": "show",
+                    "ref": OFFICIAL_FORMULA_ID,
+                },
+            )
+            assert result.is_error is False, shown
+            assert shown["data"]["record"]["id"] == OFFICIAL_FORMULA_ID
+            assert shown["data"]["record"]["kind"] == "formula"
+            result, listed = await call(
+                client,
+                "pyxsd_catalog_records",
+                {"workspace_id": workspace, "action": "list", "kind": "formula"},
+            )
+            assert result.is_error is False, listed
+            assert OFFICIAL_FORMULA_ID in {record["id"] for record in listed["data"]["records"]}
+
+            await upload_files(client, workspace, {"invoice.xhtml": OFFICIAL_XHTML})
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "invoice.xhtml"},
+                    "source_format": OFFICIAL_SOURCE_FORMAT,
+                    "target_format": OFFICIAL_PDF_FORMAT,
+                    "formula": OFFICIAL_FORMULA_ID,
+                },
+            )
+            assert result.is_error is False, payload
+            candidates = (
+                payload["data"]["routes"]["available"] + payload["data"]["routes"]["blocked"]
+            )
+            (candidate,) = [
+                item
+                for item in candidates
+                if item["implementation_id"] == OFFICIAL_IMPLEMENTATION_ID
+            ]
+            assert candidate["status"] == "blocked"
+            assert candidate["formula_id"] == OFFICIAL_FORMULA_ID
+            (step,) = candidate["steps"]
+            assert step["transform_id"] == OFFICIAL_TRANSFORM_ID
+            assert step["input_format"]["catalog_id"] == OFFICIAL_SOURCE_FORMAT
+            assert step["output_format"]["catalog_id"] == OFFICIAL_PDF_FORMAT
+
+    anyio.run(scenario)
+
+
+def test_mcp_workspace_only_without_installed_catalog(tmp_path, no_installed_catalog):
+    from tests.mcp.test_pipeline_worker import direct, make_config, make_operation, make_scene
+
+    from pyxsd.mcp.pipeline_worker import _build_scene
+
+    scene = make_scene(tmp_path / "worker")
+    config = make_config(scene, source_format=UBL_ID, target_format=XHTML_ID)
+    operation = make_operation(scene, config, "routes")
+    built = _build_scene(operation, Limits(enforced=True, workers=1))
+    assert {str(record_id) for record_id in built.catalog.records} == {
+        "catalog:demo/format/ubl@1",
+        "catalog:demo/format/xhtml@1",
+        "catalog:demo/format/pdf@1",
+        "catalog:demo/provider/xslt@1",
+        "catalog:demo/provider/main@1",
+        "catalog:demo/resource/schema@1",
+        "catalog:demo/resource/view@1",
+        "catalog:demo/schema/invoice@1",
+        "catalog:demo/profile/invoice@1",
+        "catalog:demo/transform/to-xhtml@1",
+        "catalog:demo/transform/to-pdf-via-main@1",
+    }
+    routed = direct(operation)
+    assert routed["routes"]["available"][0]["steps"][0]["transform_id"] == TO_XHTML_ID
+
+    async def scenario():
+        async with connected(tmp_path / "server") as (client, _services):
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, base_files())
+            result, listed = await call(
+                client,
+                "pyxsd_catalog_records",
+                {**catalog_args(workspace), "action": "list"},
+            )
+            assert result.is_error is False, listed
+            assert listed["data"]["total"] == 12
+            assert all(
+                record["id"].startswith("catalog:demo/") for record in listed["data"]["records"]
+            )
+
+    anyio.run(scenario)
+
+
+def test_mcp_rejects_duplicate_catalog_id_across_sources(tmp_path):
+    duplicate = (
+        'catalog_version = 1\nnamespace = "pyxsd.official"\nmanifest_revision = "1"\n'
+        '[formats.pdf]\nrevision = "1"\nrepresentation = "binary"\n'
+        'media_type = "application/pdf"\n'
+    )
+
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            await upload_files(
+                client,
+                workspace,
+                {"duplicate.toml": duplicate, "invoice.xml": VALID},
+            )
+            result = await client.call_tool(
+                "pyxsd_catalog_records",
+                {
+                    "workspace_id": workspace,
+                    "catalog_manifests": [{"path": "duplicate.toml"}],
+                    "action": "list",
+                },
+            )
+            assert result.is_error is True
+            fault = structured(result)["data"]["fault"]
+            assert fault["code"] == "operational-error"
+            assert fault["details"]["error"]["detail_code"] == "CatalogConflict"
+            assert "catalog:pyxsd.official/format/pdf@1" in fault["message"]
+            assert "duplicate.toml" in fault["message"]
+            assert "installed:pyxsd-catalog:official:formats.toml" in fault["message"]
+
+            routed = await client.call_tool(
+                "pyxsd_pipeline_routes",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "invoice.xml"},
+                    "catalog_manifests": [{"path": "duplicate.toml"}],
+                    "source_format": UBL_ID,
+                    "target_format": XHTML_ID,
+                },
+            )
+            assert routed.is_error is True
+            route_fault = structured(routed)["data"]["fault"]
+            assert route_fault["code"] == "operational-error"
+            assert route_fault["details"]["error"]["detail_code"] == "CatalogConflict"
+            assert "catalog:pyxsd.official/format/pdf@1" in route_fault["message"]
+
+    anyio.run(scenario)
+
+
+def test_catalog_fetch_verify_and_network_gate(tmp_path, no_installed_catalog):
     async def scenario():
         async with connected(tmp_path) as (client, services):
             workspace = await create_workspace(client)

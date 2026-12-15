@@ -371,8 +371,8 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
                     base_directory=str((capture.root / ref.path).parent),
                 )
             )
-    catalog = Catalog.load([_BytesSource(offers)])
-    check_workspace_catalog(catalog)
+    catalog = Catalog.discover(sources=[_BytesSource(offers)])
+    check_workspace_catalog(catalog, [offer.source_id for offer in offers])
     cache = object.__new__(ResourceCache)
     object.__setattr__(cache, "root", capture.root / ".pyxsd-cache")
     store = VerifiedResourceStore(cache)

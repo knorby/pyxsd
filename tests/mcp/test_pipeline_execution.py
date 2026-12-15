@@ -231,8 +231,7 @@ def fake_pdf_entry_point(monkeypatch):
     point = Point(entry_point("demo-pdf", f"{__name__}:FakePdfProvider"), FakePdfProvider)
 
     def installed_entry_points(*, group):
-        assert group == "pyxsd.providers"
-        return (point,)
+        return (point,) if group == "pyxsd.providers" else ()
 
     monkeypatch.setattr(
         "pyxsd.providers.registry.importlib.metadata.entry_points", installed_entry_points

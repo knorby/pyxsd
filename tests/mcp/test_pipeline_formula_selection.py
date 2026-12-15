@@ -40,7 +40,7 @@ def test_clean_formula_route_blocks_trusted_adapter_without_loading(tmp_path, mo
     point = Point(entry_point("demo:provider", f"{__name__}:forbidden"), forbidden)
     monkeypatch.setattr(
         "pyxsd.providers.registry.importlib.metadata.entry_points",
-        lambda **_: (point,),
+        lambda *, group: (point,) if group == "pyxsd.providers" else (),
     )
     for name, text in formula_files().items():
         (tmp_path / name).write_text(text, encoding="utf-8")
@@ -133,7 +133,8 @@ def test_formula_route_artifact_through_trusted_worker(tmp_path, monkeypatch):
     converter = Converter(calls)
     point = Point(entry_point("demo:provider", f"{__name__}:converter"), lambda: converter)
     monkeypatch.setattr(
-        "pyxsd.providers.registry.importlib.metadata.entry_points", lambda **_: (point,)
+        "pyxsd.providers.registry.importlib.metadata.entry_points",
+        lambda *, group: (point,) if group == "pyxsd.providers" else (),
     )
     monkeypatch.setenv(ENABLE_CLI, "test")
 

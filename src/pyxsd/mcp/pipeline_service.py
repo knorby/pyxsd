@@ -71,7 +71,10 @@ _MAX_REFS = 32
 CatalogRefId = Annotated[
     str,
     Field(
-        pattern=rf"^catalog:{_TOKEN}/(?:resource|schema|format|profile|transform|provider)/{_TOKEN}@{_TOKEN}$",
+        pattern=(
+            rf"^catalog:{_TOKEN}/(?:resource|schema|format|profile|transform|provider"
+            rf"|formula|implementation|requirement)/{_TOKEN}@{_TOKEN}$"
+        ),
         max_length=256,
     ),
 ]
@@ -83,7 +86,17 @@ ProviderCatalogId = Annotated[
     ),
 ]
 HintModeValue = Literal["off", "inspect", "additive", "document"]
-CatalogKindValue = Literal["resource", "schema", "format", "profile", "transform", "provider"]
+CatalogKindValue = Literal[
+    "resource",
+    "schema",
+    "format",
+    "profile",
+    "transform",
+    "provider",
+    "formula",
+    "implementation",
+    "requirement",
+]
 
 
 class _CatalogRequest(WireModel):
@@ -330,8 +343,8 @@ class PipelineService:
                         base_directory=str((capture.root / ref.path).parent),
                     )
                 )
-        catalog = Catalog.load([_BytesSource(offers)])
-        check_workspace_catalog(catalog)
+        catalog = Catalog.discover(sources=[_BytesSource(offers)])
+        check_workspace_catalog(catalog, [offer.source_id for offer in offers])
         return catalog
 
     def _store(self) -> Any:

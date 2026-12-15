@@ -69,9 +69,10 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
         ) -> types.CallToolResult:
             """List catalog records or show one canonical record.
 
-            Reads the manifests uploaded to the workspace, filters by kind
-            when given, and pages list replies with page.next_cursor. A
-            show reply carries the same record projection as the CLI.
+            Reads installed catalog records and manifests uploaded to the
+            workspace, filters by kind when given, and pages list replies with
+            page.next_cursor. A show reply carries the same record projection
+            as the CLI.
             """
 
             async def operation() -> ToolEnvelope:

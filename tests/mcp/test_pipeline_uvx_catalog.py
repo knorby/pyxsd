@@ -7,8 +7,9 @@ test. Each scenario runs the documented console script
 ``formula/xhtml-pdf@1`` route with a small XHTML package whose stylesheet
 lives at ``styles/invoice.css``. The scenarios differ only in the catalog
 extra installed into the isolated executor environment and in the executor
-configuration keys; the workspace manifests are extracted from the built
-catalog wheel, so every scenario sees identical catalog content.
+configuration keys; the catalog wheel is installed beside pyxsd, so every
+scenario exercises the discovered installed catalog with only the document
+package files in the workspace.
 
 The matrix fails (never skips) when ``uvx`` is missing or when the test
 interpreter lacks the prepared-runner prerequisites: this is the
@@ -25,7 +26,6 @@ import re
 import shutil
 import subprocess
 import sys
-import zipfile
 import zlib
 from pathlib import Path
 
@@ -171,24 +171,6 @@ def cli_wrapper(tmp_path_factory):
     return wrapper
 
 
-def _catalog_files(catalog_wheel: Path) -> tuple[dict[str, str], list[str]]:
-    files: dict[str, str] = {}
-    manifests: list[str] = []
-    with zipfile.ZipFile(catalog_wheel) as archive:
-        for name in archive.namelist():
-            if not name.startswith("pyxsd_catalog/manifests/"):
-                continue
-            relative = name.removeprefix("pyxsd_catalog/manifests/")
-            if not relative:
-                continue
-            workspace_path = f"catalogs/{relative}"
-            files[workspace_path] = archive.read(name).decode("utf-8")
-            if relative.endswith(".toml"):
-                manifests.append(workspace_path)
-    assert manifests, "catalog wheel carries no manifests"
-    return files, sorted(manifests)
-
-
 def _filtered_path(prefix: str = "") -> str:
     """PATH without any directory providing a ``weasyprint`` executable."""
     entries = []
@@ -251,9 +233,8 @@ def _parameters(uvx_path, wheels, uv_cache_dir, *, extra, backend, env_extra, cw
     return StdioServerParameters(command=uvx_path, args=args, env=env, cwd=str(cwd))
 
 
-async def _workspace(client, catalog_wheel, *, xhtml=XHTML, with_css=True):
-    files, manifests = _catalog_files(catalog_wheel)
-    files["invoice.xhtml"] = xhtml
+async def _workspace(client, *, xhtml=XHTML, with_css=True):
+    files = {"invoice.xhtml": xhtml}
     if with_css:
         files["styles/invoice.css"] = CSS
     created = await client.call_tool("pyxsd_manage_workspace", {"action": "create"})
@@ -263,14 +244,13 @@ async def _workspace(client, catalog_wheel, *, xhtml=XHTML, with_css=True):
         {"workspace_id": workspace, "files": [{"path": p, "text": t} for p, t in files.items()]},
     )
     assert saved.is_error is False, saved
-    return workspace, manifests
+    return workspace
 
 
-def _common(workspace, manifests):
+def _common(workspace):
     return {
         "workspace_id": workspace,
         "document": {"path": "invoice.xhtml"},
-        "catalog_manifests": [{"path": name} for name in manifests],
         "source_format": SOURCE_FORMAT,
         "target_format": PDF_FORMAT,
         "formula": FORMULA,
@@ -336,14 +316,14 @@ def test_uvx_base_catalog_backend_disabled_blocks_without_install(
             with anyio.fail_after(300):
                 await client.initialize()
                 before_cache = _snapshot(uv_cache_dir, exclude_pycache=True)
-                workspace, manifests = await _workspace(client, wheels[1])
-                routes = await _routes(client, _common(workspace, manifests))
+                workspace = await _workspace(client)
+                routes = await _routes(client, _common(workspace))
                 candidate = _blocked(routes)
                 assert routes["available"] == []
                 assert [s["transform_id"] for s in candidate["steps"]] == [TRANSFORM]
                 (remediation,) = candidate["remediation"]
                 assert "pyxsd-catalog" in remediation["summary"]
-                run = await _run(client, _common(workspace, manifests), candidate["id"])
+                run = await _run(client, _common(workspace), candidate["id"])
                 assert run.is_error
                 assert run.structured_content["artifacts"] == []
                 fault = run.structured_content["data"]["fault"]
@@ -379,11 +359,11 @@ def test_uvx_base_catalog_trusted_local_refuses_external_route(
             with anyio.fail_after(300):
                 await client.initialize()
                 before_cache = _snapshot(uv_cache_dir, exclude_pycache=True)
-                workspace, manifests = await _workspace(client, wheels[1])
-                routes = await _routes(client, _common(workspace, manifests))
+                workspace = await _workspace(client)
+                routes = await _routes(client, _common(workspace))
                 candidate = _blocked(routes)
                 assert routes["available"] == []
-                run = await _run(client, _common(workspace, manifests), candidate["id"])
+                run = await _run(client, _common(workspace), candidate["id"])
                 assert run.is_error
                 assert run.structured_content["artifacts"] == []
                 fault = run.structured_content["data"]["fault"]
@@ -449,10 +429,10 @@ def test_uvx_weasyprint_extra_trusted_local_in_process_pdf(
             with anyio.fail_after(300):
                 await client.initialize()
                 before_cache = _snapshot(uv_cache_dir, exclude_pycache=True)
-                workspace, manifests = await _workspace(client, wheels[1])
-                routes = await _routes(client, _common(workspace, manifests))
+                workspace = await _workspace(client)
+                routes = await _routes(client, _common(workspace))
                 candidate = _blocked(routes)
-                run = await _run(client, _common(workspace, manifests), candidate["id"])
+                run = await _run(client, _common(workspace), candidate["id"])
                 assert run.is_error is False, run.structured_content
                 provenance = run.structured_content["data"]["result"]["provenance"]
                 assert provenance["transport"] == "in-process"
@@ -465,11 +445,9 @@ def test_uvx_weasyprint_extra_trusted_local_in_process_pdf(
                 assert _pdf_css_applied(content)
                 # A package whose declared CSS member is absent fails closed
                 # with no partial artifact.
-                bare, bare_manifests = await _workspace(client, wheels[1], with_css=False)
-                bare_routes = await _routes(client, _common(bare, bare_manifests))
-                bare_run = await _run(
-                    client, _common(bare, bare_manifests), _blocked(bare_routes)["id"]
-                )
+                bare = await _workspace(client, with_css=False)
+                bare_routes = await _routes(client, _common(bare))
+                bare_run = await _run(client, _common(bare), _blocked(bare_routes)["id"])
                 assert bare_run.is_error
                 assert bare_run.structured_content["artifacts"] == []
                 assert _snapshot(uv_cache_dir, exclude_pycache=True) == before_cache
@@ -512,10 +490,10 @@ def test_uvx_separate_cli_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_dir
             with anyio.fail_after(300):
                 await client.initialize()
                 before_cache = _snapshot(uv_cache_dir, exclude_pycache=True)
-                workspace, manifests = await _workspace(client, wheels[1])
-                routes = await _routes(client, _common(workspace, manifests))
+                workspace = await _workspace(client)
+                routes = await _routes(client, _common(workspace))
                 candidate = _blocked(routes)
-                run = await _run(client, _common(workspace, manifests), candidate["id"])
+                run = await _run(client, _common(workspace), candidate["id"])
                 assert run.is_error is False, run.structured_content
                 provenance = run.structured_content["data"]["result"]["provenance"]
                 assert provenance["transport"] == "cli"
@@ -530,13 +508,9 @@ def test_uvx_separate_cli_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_dir
                 assert _pdf_css_applied(content)
                 # A remote stylesheet is denied by the confinement profile:
                 # the conversion fails with no partial artifact.
-                remote, remote_manifests = await _workspace(
-                    client, wheels[1], xhtml=XHTML_REMOTE_CSS
-                )
-                remote_routes = await _routes(client, _common(remote, remote_manifests))
-                remote_run = await _run(
-                    client, _common(remote, remote_manifests), _blocked(remote_routes)["id"]
-                )
+                remote = await _workspace(client, xhtml=XHTML_REMOTE_CSS)
+                remote_routes = await _routes(client, _common(remote))
+                remote_run = await _run(client, _common(remote), _blocked(remote_routes)["id"])
                 assert remote_run.is_error
                 assert remote_run.structured_content["artifacts"] == []
                 assert _snapshot(uv_cache_dir, exclude_pycache=True) == before_cache
@@ -588,10 +562,10 @@ def test_uvx_prepared_runner_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_
             with anyio.fail_after(300):
                 await client.initialize()
                 before_cache = _snapshot(uv_cache_dir, exclude_pycache=True)
-                workspace, manifests = await _workspace(client, wheels[1])
-                routes = await _routes(client, _common(workspace, manifests))
+                workspace = await _workspace(client)
+                routes = await _routes(client, _common(workspace))
                 candidate = _blocked(routes)
-                run = await _run(client, _common(workspace, manifests), candidate["id"])
+                run = await _run(client, _common(workspace), candidate["id"])
                 assert run.is_error is False, run.structured_content
                 provenance = run.structured_content["data"]["result"]["provenance"]
                 assert provenance["transport"] == "runner"
@@ -603,13 +577,9 @@ def test_uvx_prepared_runner_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_
                 _artifact, content = await _read_pdf(client, run)
                 assert _pdf_css_applied(content)
                 # A runner conversion failure publishes no partial artifact.
-                missing, missing_manifests = await _workspace(
-                    client, wheels[1], xhtml=XHTML_MISSING_CSS, with_css=False
-                )
-                missing_routes = await _routes(client, _common(missing, missing_manifests))
-                missing_run = await _run(
-                    client, _common(missing, missing_manifests), _blocked(missing_routes)["id"]
-                )
+                missing = await _workspace(client, xhtml=XHTML_MISSING_CSS, with_css=False)
+                missing_routes = await _routes(client, _common(missing))
+                missing_run = await _run(client, _common(missing), _blocked(missing_routes)["id"])
                 assert missing_run.is_error
                 assert missing_run.structured_content["artifacts"] == []
                 assert _snapshot(uv_cache_dir, exclude_pycache=True) == before_cache
@@ -740,7 +710,7 @@ def test_worker_trusted_registry_receives_executor_environment(tmp_path, monkeyp
     operation = make_operation(scene, config, "routes")
     built = _build_scene(operation, Limits(enforced=True, workers=1), trusted=True)
     slices = built.pipeline._providers._environment
-    (environment,) = slices.values()
+    environment = slices["catalog:demo/provider/weasyprint@1"]
     assert environment["PYXSD_RUNNER_PYTHON"] == "/prepared/python"
     assert environment["PYXSD_WEASYPRINT_CLI"] == "/prepared/weasyprint"
     assert environment["PYXSD_WEASYPRINT_SANDBOX_PROFILE"] == "/prepared/profile.sb"

@@ -366,7 +366,7 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 | `pyxsd_export_records` | Writes Parquet or a manifested dataset as retained, digest-verified outputs. |
 | `pyxsd_compare_schemas` | Diffs two schemas and validates an explicit corpus or a bounded `corpus_glob` selection under both. |
 | `pyxsd_preview_transform` | Runs a clean XSLT preview or a trusted-local Python/pipeline transform, independently validates the candidate, and retains candidate/report/diff outputs. |
-| `pyxsd_catalog_records` | Lists or shows catalog records from workspace catalog manifests, filtered by kind, with canonical record projections. |
+| `pyxsd_catalog_records` | Lists or shows catalog records from installed and workspace catalogs, filtered by kind, with canonical record projections. |
 | `pyxsd_catalog_fetch` | Explicitly fetches named catalog resources into the verified cache; an open-world operation. |
 | `pyxsd_catalog_verify` | Verifies named catalog resources offline against their pins. |
 | `pyxsd_catalog_lock` | Creates, verifies, or updates a catalog lock as a retained workspace artifact. |
@@ -381,12 +381,17 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 
 ## Catalog, provider, and pipeline tools
 
-The D6 tools read catalog manifests and documents from the session
-workspace and refer to records by canonical catalog ID. Upload the
-manifests with `pyxsd_put_files` first; record refs are validated against
-those uploaded manifests, never against the server's working directory.
-Attached workspace manifests must use relative resource paths; absolute
-record paths are rejected. A
+The D6 tools read documents from the session workspace and catalog records
+from installed catalog entry points merged with optional catalog manifests
+captured in the workspace, and refer to records by canonical catalog ID.
+Both the coordinator and the pipeline worker discover `pyxsd.catalog` entry
+points and apply the same merge behavior, so an installed catalog distribution
+is available without uploading manifests. Record refs are validated against
+that combined catalog, never against the server's working directory.
+Uploaded manifests supplement the installed records; two sources that define
+the same canonical ID are rejected as a conflict. Installed package resources
+stay package-backed. Attached workspace manifests must use relative resource
+paths; absolute record paths in a workspace manifest are rejected. A
 source format must be selected explicitly (`--format`-equivalent refs are
 catalog IDs or explicit format values in the request), and a run selects
 exactly one of `route_id` or the ordered `transform_ids` list — the same
@@ -395,8 +400,10 @@ for one catalog contract, or add `implementation` to consider only that chain.
 
 Make the catalog and any required adapters available to the server. For an
 isolated `uvx` launch, add the catalog distribution with `--with`, including
-the extras required by the chosen mode. A blocked route reports missing
-setup in the execution environment.
+the extras required by the chosen mode; the base distribution provides its
+records through the `pyxsd.catalog` entry point, and trusted execution loads
+adapter entry points from the same launch environment. A blocked route reports
+missing setup in the execution environment.
 
 Inspection, record listing, provider probes, route enumeration, compile,
 and verification are read-only. `pyxsd_catalog_fetch` is the explicit

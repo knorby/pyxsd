@@ -4,11 +4,13 @@ Workspace manifests are untrusted captured content. D3 permits an absolute
 ``ResourceRecord.path`` and resolves it in place, which would let a manifest
 name a host file outside the operation capture. Workspace catalogs must
 stay relocatable instead: every local resource path has to be relative to
-its manifest. Relative paths keep D3's existing manifest-base containment;
-absolute record URLs are already HTTPS-only by D3 construction, so no URL
-branch belongs here.
+its manifest. Installed catalog packages are operator-supplied sources, not
+workspace files, so their records are exempt from this restriction. Relative
+paths keep D3's existing manifest-base containment; absolute record URLs are
+already HTTPS-only by D3 construction, so no URL branch belongs here.
 """
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -20,20 +22,26 @@ if TYPE_CHECKING:
 __all__ = ["check_workspace_catalog"]
 
 
-def check_workspace_catalog(catalog: "Catalog") -> None:
-    """Reject absolute local resource paths in a workspace-built catalog.
+def check_workspace_catalog(catalog: "Catalog", workspace_sources: Iterable[str]) -> None:
+    """Reject absolute local resource paths from workspace manifests.
 
-    :raises ToolError: ``invalid_argument`` naming the first record (in
-        catalog order) whose local path is absolute, before any resource
+    ``workspace_sources`` holds the manifest source IDs supplied by the
+    operation capture. Records from installed catalog packages keep their
+    package-backed paths and are not treated as workspace files.
+
+    :raises ToolError: ``invalid_argument`` naming the first workspace record
+        (in catalog order) whose local path is absolute, before any resource
         policy, store, or fetch read can use it.
     """
     from pyxsd.catalog.records import ResourceRecord
 
+    workspace = frozenset(workspace_sources)
     for record in catalog.records.values():
         if (
             isinstance(record, ResourceRecord)
             and record.path is not None
             and Path(record.path).is_absolute()
+            and getattr(record.provenance, "source_id", None) in workspace
         ):
             raise ToolError(
                 "invalid_argument",
