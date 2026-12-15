@@ -37,7 +37,13 @@ from .transforms import (
     normalize_transform,
     resolve_sources,
 )
-from .worker_protocol import CaptureMessage, WorkerReply, decode_frame, encode_frame
+from .worker_protocol import (
+    CaptureMessage,
+    CatalogCacheGrant,
+    WorkerReply,
+    decode_frame,
+    encode_frame,
+)
 from .workers import WORKER_BOOTSTRAP, capture_to_wire
 
 
@@ -71,6 +77,7 @@ class PipelineExecutionRequest(WireModel):
     outputs: Annotated[tuple[OutputName, ...], Field(min_length=1, max_length=8)]
     output_directory: Annotated[Nonempty, Field(max_length=2048)]
     limits: Limits
+    catalog_grant: CatalogCacheGrant | None = None
 
     @model_validator(mode="after")
     def run_shape(self) -> "PipelineExecutionRequest":
@@ -380,6 +387,7 @@ class TrustedLocalExecution:
         transform_ids: tuple[TransformCatalogId, ...] = (),
         outputs: tuple[OutputName, ...],
         deadline: float | None,
+        catalog_grant: CatalogCacheGrant | None = None,
     ) -> PipelineRunCapture:
         """Run one selected route or exact transform chain in a scoped worker.
 
@@ -412,6 +420,7 @@ class TrustedLocalExecution:
                     outputs=outputs,
                     output_directory=directory,
                     limits=self.limits,
+                    catalog_grant=catalog_grant,
                 )
                 frame = encode_frame(request, max_bytes=self.limits.request_bytes)
                 output, returncode = await self._spawn(frame, deadline=deadline, cwd=directory)

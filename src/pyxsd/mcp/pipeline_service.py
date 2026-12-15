@@ -16,7 +16,7 @@ import tempfile
 import time
 from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
@@ -44,7 +44,7 @@ from .pipeline_contracts import (
     TransformCatalogId,
 )
 from .safe_io import SafeDirectory
-from .worker_protocol import PipelineOperation
+from .worker_protocol import CatalogCacheGrant, PipelineOperation
 from .workers import WorkerPool, capture_to_wire
 
 __all__ = [
@@ -275,6 +275,8 @@ class PipelineService:
             else None
         )
         self.cache_root = self.staging / "catalog-cache"
+        self.grant_root = self.staging / "catalog-grants"
+        self.grant_root.mkdir(mode=0o700, exist_ok=True)
         # Transport/resolver seams for the explicit-fetch remote policy.
         # Tests substitute a fake transport; production uses the stdlib
         # HTTPS transport and system resolver.
@@ -402,6 +404,110 @@ class PipelineService:
         for view in views:
             view.read_bytes()
         return views
+
+    def _stage_grant(self, catalog: Any, root: Path) -> CatalogCacheGrant:
+        from pyxsd.catalog.cache import ResourceCache
+        from pyxsd.catalog.errors import CatalogError
+        from pyxsd.catalog.fetch import _resolve_record
+        from pyxsd.catalog.records import ResourceRecord
+        from pyxsd.catalog.resources import VerifiedResourceStore
+        from pyxsd.resource_policy import ResourcePolicyError
+
+        from .worker_protocol import CatalogCacheEntry, CatalogCacheOrigin
+
+        store = self._store()
+        policy = self._catalog_policy(catalog, store, allow_network=False)
+        staged: dict[str, bytes] = {}
+        expected_origins: dict[str, set[tuple[tuple[str, ...], str | None]]] = {}
+        candidates: list[CatalogCacheEntry] = []
+        for record in sorted(catalog.records.values(), key=lambda item: str(item.id)):
+            if not isinstance(record, ResourceRecord) or record.url is None:
+                continue
+            source_record = (
+                record
+                if record.archive_entry is None
+                else replace(record, archive_entry=None, entry_sha256=None)
+            )
+            try:
+                view = _resolve_record(
+                    policy,
+                    source_record,
+                    base=None,
+                    purpose="schema",
+                    refresh=False,
+                    allow_network=False,
+                )
+                content = view.read_bytes()
+            except (CatalogError, ResourcePolicyError):
+                continue
+            origins = tuple((tuple(origin.chain), origin.source_id) for origin in view.origins)
+            staged[record.sha256] = content
+            expected_origins.setdefault(record.sha256, set()).update(origins)
+            candidates.append(
+                CatalogCacheEntry(
+                    record_id=str(record.id),
+                    source_digest=record.sha256,
+                    origins=tuple(
+                        CatalogCacheOrigin(chain=chain, source_id=source_id)
+                        for chain, source_id in origins
+                    ),
+                    staged=f"objects/sha256/{record.sha256}",
+                )
+            )
+        for directory in ("objects/sha256", "members", "metadata", "locks"):
+            (root / directory).mkdir(mode=0o700, parents=True, exist_ok=True)
+        for digest, content in staged.items():
+            (root / "objects" / "sha256" / digest).write_bytes(content)
+            sorted_origins = sorted(
+                expected_origins[digest], key=lambda item: (item[1] or "", item[0])
+            )
+            encoded = {
+                "format": 1,
+                "origins": [
+                    {"chain": list(chain), "source_id": source_id}
+                    for chain, source_id in sorted_origins
+                ],
+                "entries": {},
+            }
+            (root / "metadata" / f"{digest}.json").write_text(
+                json.dumps(encoded, sort_keys=True), encoding="utf-8"
+            )
+        cache = object.__new__(ResourceCache)
+        object.__setattr__(cache, "root", root)
+        staged_store = VerifiedResourceStore(cache)
+        staged_policy = self._catalog_policy(catalog, staged_store, allow_network=False)
+        verified: list[CatalogCacheEntry] = []
+        for entry in candidates:
+            record = catalog.resolve(entry.record_id)
+            try:
+                view = _resolve_record(
+                    staged_policy,
+                    record,
+                    base=None,
+                    purpose="schema",
+                    refresh=False,
+                    allow_network=False,
+                )
+                view.read_bytes()
+            except (CatalogError, ResourcePolicyError):
+                continue
+            verified.append(entry)
+        return CatalogCacheGrant(root=str(root), entries=tuple(verified))
+
+    @asynccontextmanager
+    async def _catalog_grant(
+        self, capture: InputCapture, config: PipelineConfig
+    ) -> AsyncIterator[CatalogCacheGrant]:
+        try:
+            catalog = await anyio.to_thread.run_sync(
+                self._build_catalog, capture, config.catalog_manifests
+            )
+        except BaseException as exc:
+            raise _fault(exc) from exc
+        with tempfile.TemporaryDirectory(prefix="catalog-grant-", dir=self.grant_root) as directory:
+            root = Path(directory).resolve()
+            grant = await anyio.to_thread.run_sync(self._stage_grant, catalog, root)
+            yield grant
 
     def _records_sync(
         self, capture: InputCapture, request: CatalogRecordsRequest
@@ -781,7 +887,10 @@ class PipelineService:
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
-            result = await self._worker(capture, config, "inspect", provenance)
+            async with self._catalog_grant(capture, config) as grant:
+                result = await self._worker(
+                    capture, config, "inspect", provenance, catalog_grant=grant
+                )
             return ToolEnvelope(
                 data={"inspection": self._worker_data(result, "inspection")},
                 provenance=provenance,
@@ -791,7 +900,10 @@ class PipelineService:
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
-            result = await self._worker(capture, config, "routes", provenance)
+            async with self._catalog_grant(capture, config) as grant:
+                result = await self._worker(
+                    capture, config, "routes", provenance, catalog_grant=grant
+                )
             return ToolEnvelope(
                 data={"routes": self._worker_data(result, "routes")},
                 provenance=provenance,
@@ -801,7 +913,10 @@ class PipelineService:
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
-            result = await self._worker(capture, config, "compile", provenance)
+            async with self._catalog_grant(capture, config) as grant:
+                result = await self._worker(
+                    capture, config, "compile", provenance, catalog_grant=grant
+                )
             return ToolEnvelope(
                 data={"plan": self._worker_data(result, "plan")},
                 provenance=provenance,
@@ -865,64 +980,69 @@ class PipelineService:
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
-            try:
-                with tempfile.TemporaryDirectory(
-                    prefix="pipeline-run-", dir=self.staging
-                ) as directory:
-                    root = Path(directory)
-                    result = await self._worker(
+            async with self._catalog_grant(capture, config) as grant:
+                try:
+                    with tempfile.TemporaryDirectory(
+                        prefix="pipeline-run-", dir=self.staging
+                    ) as directory:
+                        root = Path(directory)
+                        result = await self._worker(
+                            capture,
+                            config,
+                            "run",
+                            provenance,
+                            route_id=request.route_id,
+                            transform_ids=request.transform_ids,
+                            outputs=request.outputs,
+                            output_directory=str(root),
+                            catalog_grant=grant,
+                        )
+                        result_data = result.get("result")
+                        outputs_raw = result.get("outputs")
+                        if not isinstance(result_data, dict) or not isinstance(outputs_raw, list):
+                            raise ToolError(
+                                "ipc_protocol", "Worker returned malformed pipeline data"
+                            )
+                        try:
+                            refs = [PipelineOutputRef.model_validate(item) for item in outputs_raw]
+                        except ValidationError as exc:
+                            raise ToolError(
+                                "ipc_protocol", "Worker returned malformed pipeline output metadata"
+                            ) from exc
+                        payloads = await anyio.to_thread.run_sync(self._read_outputs, root, refs)
+                        return await self._run_envelope(result_data, refs, payloads, provenance)
+                except ToolError as exc:
+                    from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
+
+                    # A route blocked only because it needs an external provider
+                    # reruns through trusted-local execution; every other fault
+                    # (and a disabled backend) keeps the clean worker's verdict,
+                    # including its route ID and remediation.
+                    if (
+                        exc.fault.code != "route-blocked"
+                        or self.execution_backend != "trusted-local"
+                        or self.trusted_execution is None
+                        or (
+                            request.route_id is not None
+                            and request.route_id.startswith(_FORMULA_ROUTE_PREFIX)
+                            and not (exc.fault.details or {}).get("requires_trusted")
+                        )
+                    ):
+                        raise
+                    seconds = self.limits.transform_seconds
+                    deadline = None if seconds is None else time.monotonic() + seconds
+                    captured = await self.trusted_execution.run_pipeline(
                         capture,
                         config,
-                        "run",
-                        provenance,
                         route_id=request.route_id,
                         transform_ids=request.transform_ids,
                         outputs=request.outputs,
-                        output_directory=str(root),
+                        deadline=deadline,
+                        catalog_grant=grant,
                     )
-                    result_data = result.get("result")
-                    outputs_raw = result.get("outputs")
-                    if not isinstance(result_data, dict) or not isinstance(outputs_raw, list):
-                        raise ToolError("ipc_protocol", "Worker returned malformed pipeline data")
-                    try:
-                        refs = [PipelineOutputRef.model_validate(item) for item in outputs_raw]
-                    except ValidationError as exc:
-                        raise ToolError(
-                            "ipc_protocol", "Worker returned malformed pipeline output metadata"
-                        ) from exc
-                    payloads = await anyio.to_thread.run_sync(self._read_outputs, root, refs)
-                    return await self._run_envelope(result_data, refs, payloads, provenance)
-            except ToolError as exc:
-                from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
-
-                # A route blocked only because it needs an external provider
-                # reruns through trusted-local execution; every other fault
-                # (and a disabled backend) keeps the clean worker's verdict,
-                # including its route ID and remediation.
-                if (
-                    exc.fault.code != "route-blocked"
-                    or self.execution_backend != "trusted-local"
-                    or self.trusted_execution is None
-                    or (
-                        request.route_id is not None
-                        and request.route_id.startswith(_FORMULA_ROUTE_PREFIX)
-                        and not (exc.fault.details or {}).get("requires_trusted")
+                    return await self._run_envelope(
+                        captured.result,
+                        [item.ref for item in captured.outputs],
+                        [item.content for item in captured.outputs],
+                        provenance,
                     )
-                ):
-                    raise
-                seconds = self.limits.transform_seconds
-                deadline = None if seconds is None else time.monotonic() + seconds
-                captured = await self.trusted_execution.run_pipeline(
-                    capture,
-                    config,
-                    route_id=request.route_id,
-                    transform_ids=request.transform_ids,
-                    outputs=request.outputs,
-                    deadline=deadline,
-                )
-                return await self._run_envelope(
-                    captured.result,
-                    [item.ref for item in captured.outputs],
-                    [item.content for item in captured.outputs],
-                    provenance,
-                )

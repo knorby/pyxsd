@@ -24,6 +24,8 @@ from tests.mcp.test_pipeline_tools import (
     XHTML_ID,
     XSD,
     XSLT,
+    FakeTransport,
+    cache_snapshot,
     call,
     pipeline_args,
     sha,
@@ -44,6 +46,33 @@ PDF_ID = "catalog:demo/format/pdf@1"
 TO_XHTML_ID = "catalog:demo/transform/to-xhtml@1"
 TO_PDF_ID = "catalog:demo/transform/to-pdf@1"
 PDF_PROVIDER = "catalog:demo/provider/demo-pdf@1"
+GRANT_REMOTE_URL = "https://example.test/remote.xsd"
+GRANT_REMOTE_RES = "catalog:demo/resource/remote@1"
+GRANT_REMOTE_PROFILE = "catalog:demo/profile/invoice-remote@1"
+
+
+def remote_manifest_text():
+    return (
+        manifest_text()
+        + f"""
+[resources.remote]
+revision = "1"
+url = "{GRANT_REMOTE_URL}"
+media_type = "application/xml"
+sha256 = "{sha(XSD)}"
+
+[schemas.remote-invoice]
+revision = "1"
+language = "xsd"
+resource = "resource/remote@1"
+
+[profiles.invoice-remote]
+revision = "1"
+source_format = "format/ubl@1"
+actions = [{{id = "check-remote", kind = "validate", schema = "schema/remote-invoice@1"}}]
+"""
+    )
+
 
 FAKE_CALLS: list[str] = []
 FAKE_STATE: dict[str, object] = {"error": None}
@@ -171,10 +200,23 @@ class _InProcessTrusted:
         self._limits = limits
 
     async def run_pipeline(
-        self, capture, config, *, route_id=None, transform_ids=(), outputs, deadline
+        self,
+        capture,
+        config,
+        *,
+        route_id=None,
+        transform_ids=(),
+        outputs,
+        deadline,
+        catalog_grant=None,
     ):
         self.calls.append(
-            {"route_id": route_id, "transform_ids": tuple(transform_ids), "outputs": tuple(outputs)}
+            {
+                "route_id": route_id,
+                "transform_ids": tuple(transform_ids),
+                "outputs": tuple(outputs),
+                "catalog_grant": catalog_grant,
+            }
         )
         from pyxsd.mcp.execution import (
             CapturedPipelineOutput,
@@ -198,6 +240,7 @@ class _InProcessTrusted:
                 outputs=tuple(outputs),
                 output_directory=directory,
                 limits=self._limits if self._limits is not None else _limits(),
+                catalog_grant=catalog_grant,
             )
             payload = execute_pipeline_request(request)
             directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -539,6 +582,80 @@ def test_destination_preflight_and_no_arbitrary_host_destination(tmp_path, fake_
     anyio.run(scenario)
 
 
+def test_catalog_cache_grant_clean_to_trusted_replay(tmp_path, fake_pdf_entry_point):
+    async def scenario():
+        async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
+            fake = _InProcessTrusted(services.pipeline.limits)
+            services.pipeline.trusted_execution = fake
+            workspace = await create_workspace(client)
+            files = pdf_files()
+            files["catalog.toml"] = remote_manifest_text()
+            await upload_files(client, workspace, files)
+            transport = FakeTransport(XSD.encode())
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = lambda host, port: ["93.184.216.34"]
+            fetched = await client.call_tool(
+                "pyxsd_catalog_fetch",
+                {
+                    "workspace_id": workspace,
+                    "catalog_manifests": [{"path": "catalog.toml"}],
+                    "refs": [GRANT_REMOTE_RES],
+                    "allow_network": True,
+                },
+            )
+            assert fetched.is_error is False
+            before = cache_snapshot(services.pipeline.cache_root)
+            clean_grants = []
+            original = services.pipeline.pool.run
+
+            async def capture(operation, *, deadline):
+                if operation.action == "run":
+                    clean_grants.append(operation.catalog_grant)
+                return await original(operation, deadline=deadline)
+
+            services.pipeline.pool.run = capture
+            result, routes = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=PDF_ID,
+                    profile=GRANT_REMOTE_PROFILE,
+                ),
+            )
+            assert result.is_error is False, routes
+            blocked = routes["data"]["routes"]["blocked"]
+            assert blocked
+            result, ran = await call(
+                client,
+                "pyxsd_pipeline_run",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=PDF_ID,
+                    profile=GRANT_REMOTE_PROFILE,
+                    route_id=blocked[0]["id"],
+                    outputs=["result.pdf"],
+                ),
+            )
+            assert result.is_error is False, ran
+            assert ran["data"]["result"]["validity"] == "valid"
+            data = await services.outputs.read(
+                ran["artifacts"][0]["id"], offset=0, length=ran["artifacts"][0]["size"]
+            )
+            assert data == b"%PDF-fake"
+            assert transport.requests == [GRANT_REMOTE_URL]
+            assert cache_snapshot(services.pipeline.cache_root) == before
+            assert len(clean_grants) == 1 and clean_grants[0] is not None
+            trusted_grant = fake.calls[-1]["catalog_grant"]
+            assert trusted_grant is not None
+            assert trusted_grant == clean_grants[0]
+            assert [entry.record_id for entry in trusted_grant.entries] == [GRANT_REMOTE_RES]
+
+    anyio.run(scenario)
+
+
 def test_run_pipeline_subprocess_executes_builtin_route(tmp_path):
     async def scenario():
         async with connected(tmp_path, execution_backend="trusted-local") as (_client, services):
@@ -574,6 +691,58 @@ def test_run_pipeline_subprocess_executes_builtin_route(tmp_path):
             assert ref.name == "result.xml"
             assert ref.digest == hashlib.sha256(captured.outputs[0].content).hexdigest()
             assert captured.result["provenance"]["route_id"]
+
+    anyio.run(scenario)
+
+
+def test_run_pipeline_subprocess_uses_fetched_schema_grant(tmp_path):
+    async def scenario():
+        async with connected(tmp_path, execution_backend="trusted-local") as (client, services):
+            from pyxsd.mcp.execution import TrustedLocalExecution
+            from pyxsd.mcp.pipeline_contracts import PipelineConfig
+
+            workspace = await create_workspace(client)
+            files = pdf_files()
+            files["catalog.toml"] = remote_manifest_text()
+            await upload_files(client, workspace, files)
+            transport = FakeTransport(XSD.encode())
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = lambda host, port: ["93.184.216.34"]
+            fetched = await client.call_tool(
+                "pyxsd_catalog_fetch",
+                {
+                    "workspace_id": workspace,
+                    "catalog_manifests": [{"path": "catalog.toml"}],
+                    "refs": [GRANT_REMOTE_RES],
+                    "allow_network": True,
+                },
+            )
+            assert fetched.is_error is False
+            refs = (FileRef(path="invoice.xml"), FileRef(path="catalog.toml"))
+            async with services.inputs.operation_capture(workspace, refs) as capture:
+                digest = next(i.digest for i in capture.files if i.path == "invoice.xml")
+                config = PipelineConfig(
+                    document=FileRef(path="invoice.xml"),
+                    document_digest=digest,
+                    catalog_manifests=(FileRef(path="catalog.toml"),),
+                    source_format=UBL_ID,
+                    target_format=XHTML_ID,
+                    profile=GRANT_REMOTE_PROFILE,
+                )
+                runtime = TrustedLocalExecution(tmp_path / "trusted", services.pipeline.limits)
+                async with services.pipeline._catalog_grant(capture, config) as grant:
+                    assert grant.entries
+                    captured = await runtime.run_pipeline(
+                        capture,
+                        config,
+                        transform_ids=(TO_XHTML_ID,),
+                        outputs=("result.xml",),
+                        deadline=time.monotonic() + 30,
+                        catalog_grant=grant,
+                    )
+            assert captured.result["validity"] == "valid"
+            assert b"<html" in captured.outputs[0].content
+            assert transport.requests == [GRANT_REMOTE_URL]
 
     anyio.run(scenario)
 

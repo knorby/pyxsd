@@ -25,8 +25,10 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin, urlsplit
 from urllib.request import url2pathname
+from xml.etree import ElementTree as ET
 
 from pydantic import JsonValue
+from pyxsd.remote import RemoteResourcePolicy
 
 from .captures import InputCapture, InputPolicyError, InputResourcePolicy
 from .catalog_guard import check_workspace_catalog
@@ -39,7 +41,7 @@ from .pipeline_contracts import (
     validate_output_name,
 )
 from .safe_io import SafeDirectory
-from .worker_protocol import PipelineOperation
+from .worker_protocol import CatalogCacheGrant, PipelineOperation
 from .workers import capture_from_wire
 
 if TYPE_CHECKING:
@@ -50,12 +52,13 @@ if TYPE_CHECKING:
     from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.sources import ManifestOffer, ManifestStream
+    from pyxsd.namespaces import NamespaceContext
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.facade import Pipeline
     from pyxsd.pipeline.formats import FormatSelection
     from pyxsd.pipeline.presentation import SurfaceLimits
     from pyxsd.pipeline.values import FormatRef
-    from pyxsd.resource_policy import ResourceData
+    from pyxsd.resource_policy import ResourceData, ResourcePurpose
 
 __all__ = ["execute_pipeline"]
 
@@ -125,6 +128,80 @@ class _CapturePolicy(InputResourcePolicy):
             return None
         relative = normalized[len(prefix) :].replace(os.sep, "/")
         return relative if relative in self._files else None
+
+
+def _grant_unavailable(url: str) -> Exception:
+    from pyxsd.catalog.errors import ResourceUnavailable
+    from pyxsd.pipeline.errors import Remediation
+
+    summary = (
+        f"the catalog resource {url} is not in the verified cache; "
+        "run pyxsd_catalog_fetch with allow_network to retrieve it deliberately"
+    )
+    return ResourceUnavailable(summary, remediation=Remediation(summary))
+
+
+class _GrantedPolicy(RemoteResourcePolicy):
+    """Capture policy reads plus operation-scoped verified cache origins."""
+
+    def __init__(
+        self,
+        capture_policy: _CapturePolicy,
+        allowed_origins: dict[str, frozenset[tuple[str, ...]]],
+    ) -> None:
+        super().__init__()
+        self._capture = capture_policy
+        self._allowed_origins = allowed_origins
+
+    def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
+        return self._capture.read(source, base=base, purpose=purpose)
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> ET.Element:
+        return self._capture.parse(data, context)
+
+    def authorize(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> str:
+        self._capture.read(source, base=base, purpose=purpose)
+        return source
+
+    def _chain_authorizer(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> Any:
+        def authorize(chains: tuple[tuple[str, ...], ...]) -> None:
+            allowed = self._allowed_origins.get(source)
+            if not allowed or any(chain not in allowed for chain in chains):
+                raise _grant_unavailable(source)
+
+        return authorize
+
+
+def _granted_origins(
+    grant: CatalogCacheGrant, catalog: Catalog, cache: Any
+) -> dict[str, frozenset[tuple[str, ...]]]:
+    from pyxsd.catalog.ids import CatalogId
+    from pyxsd.catalog.records import ResourceRecord
+
+    expected: dict[str, set[tuple[tuple[str, ...], str | None]]] = {}
+    entries: dict[str, list[tuple[str, frozenset[tuple[str, ...]]]]] = {}
+    for entry in grant.entries:
+        record = catalog.records.get(CatalogId.parse(entry.record_id))
+        if not isinstance(record, ResourceRecord) or record.url is None:
+            continue
+        if record.sha256 != entry.source_digest:
+            continue
+        if any(origin.chain[0] != record.url for origin in entry.origins):
+            continue
+        origin_set = {(tuple(origin.chain), origin.source_id) for origin in entry.origins}
+        expected.setdefault(record.sha256, set()).update(origin_set)
+        entries.setdefault(record.sha256, []).append(
+            (record.url, frozenset(chain for chain, _ in origin_set))
+        )
+    allowed: dict[str, set[tuple[str, ...]]] = {}
+    for digest, items in entries.items():
+        metadata = cache._read_metadata(digest)
+        authorized = expected[digest] <= set(metadata._sorted_origins())
+        for url, chains in items:
+            target = allowed.setdefault(url, set())
+            if authorized:
+                target.update(chains)
+    return {url: frozenset(chains) for url, chains in allowed.items()}
 
 
 class _BytesSource:
@@ -211,9 +288,21 @@ def _to_fault(error: BaseException, limits: Limits) -> ToolError:
             _bounded_message(str(error) or "resource not found", limits),
             details={"code": "not_found"},
         )
+    from pyxsd.catalog.errors import ResourceUnavailable
+    from pyxsd.pipeline.errors import Remediation
     from pyxsd.pipeline.routes import RoutePlanningError
     from pyxsd.resource_policy import ResourcePolicyError
 
+    if isinstance(error, ResourceUnavailable):
+        summary = str(error)
+        if "pyxsd_catalog_fetch" not in summary:
+            summary = (
+                f"{summary}. Run pyxsd_catalog_fetch with allow_network to retrieve it deliberately"
+            )
+        replacement = ResourceUnavailable(summary, remediation=Remediation(summary))
+        payload = _error_payload(replacement, limits)
+        message = _bounded_message(summary, limits)
+        return ToolError("resource-denied", message, details={"error": payload})
     if isinstance(error, ResourcePolicyError):
         return ToolError(
             "resource_denied",
@@ -374,11 +463,17 @@ def _build_scene(operation: PipelineOperation, limits: Limits, *, trusted: bool 
     catalog = Catalog.discover(sources=[_BytesSource(offers)])
     check_workspace_catalog(catalog, [offer.source_id for offer in offers])
     cache = object.__new__(ResourceCache)
-    object.__setattr__(cache, "root", capture.root / ".pyxsd-cache")
+    grant = operation.catalog_grant
+    if grant is None:
+        object.__setattr__(cache, "root", capture.root / ".pyxsd-cache")
+        origins: dict[str, frozenset[tuple[str, ...]]] = {}
+    else:
+        object.__setattr__(cache, "root", Path(grant.root))
+        origins = _granted_origins(grant, catalog, cache)
     store = VerifiedResourceStore(cache)
     policy = _CapturePolicy(capture, limits)
     catalog_policy = CatalogResourcePolicy(
-        catalog, policy, store=store, fetch_mode=FetchMode.OFFLINE
+        catalog, _GrantedPolicy(policy, origins), store=store, fetch_mode=FetchMode.OFFLINE
     )
     environment_slices = None
     if trusted:

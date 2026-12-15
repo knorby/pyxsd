@@ -45,6 +45,47 @@ class CaptureMessage(WireModel):
     files: tuple[CaptureFileMessage, ...]
 
 
+class CatalogCacheOrigin(WireModel):
+    """Authorized retrieval origin chain for one staged verified object."""
+
+    chain: Annotated[
+        tuple[Annotated[Nonempty, Field(max_length=2048)], ...],
+        Field(min_length=1, max_length=16),
+    ]
+    source_id: Annotated[Nonempty, Field(max_length=2048)] | None = None
+
+
+class CatalogCacheEntry(WireModel):
+    """One verified catalog source object admitted to operation staging."""
+
+    record_id: Annotated[
+        str,
+        Field(
+            pattern=(
+                r"^catalog:[A-Za-z0-9][A-Za-z0-9._-]*/resource/"
+                r"[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$"
+            ),
+            max_length=256,
+        ),
+    ]
+    source_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    origins: Annotated[tuple[CatalogCacheOrigin, ...], Field(min_length=1, max_length=32)]
+    staged: Annotated[Nonempty, Field(max_length=256)]
+
+    @model_validator(mode="after")
+    def staged_reference(self) -> "CatalogCacheEntry":
+        if self.staged != f"objects/sha256/{self.source_digest}":
+            raise ValueError("staged catalog cache reference must name its source digest")
+        return self
+
+
+class CatalogCacheGrant(WireModel):
+    """Operation-scoped verified cache bytes staged outside the live cache."""
+
+    root: Annotated[Nonempty, Field(max_length=2048)]
+    entries: Annotated[tuple[CatalogCacheEntry, ...], Field(max_length=1024)] = ()
+
+
 class WorkerConfig(WireModel):
     request_id: Literal["bootstrap"] = "bootstrap"
     role: Literal["clean", "execution"]
@@ -84,6 +125,7 @@ class PipelineOperation(Operation):
     transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
     outputs: Annotated[tuple[OutputName, ...], Field(max_length=8)] = ()
     output_directory: Annotated[Nonempty, Field(max_length=2048)] | None = None
+    catalog_grant: CatalogCacheGrant | None = None
 
     @model_validator(mode="after")
     def action_shape(self) -> "PipelineOperation":

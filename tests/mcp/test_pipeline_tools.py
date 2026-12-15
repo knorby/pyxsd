@@ -178,6 +178,27 @@ capability = "convert"
     )
 
 
+REMOTE_PROFILE_ID = "catalog:demo/profile/invoice-remote@1"
+REMOTE_SCHEMA_ID = "catalog:demo/schema/remote-invoice@1"
+
+
+def remote_schema_manifest():
+    return (
+        manifest_text()
+        + """
+[schemas.remote-invoice]
+revision = "1"
+language = "xsd"
+resource = "resource/remote@1"
+
+[profiles.invoice-remote]
+revision = "1"
+source_format = "format/ubl@1"
+actions = [{id = "check-remote", kind = "validate", schema = "schema/remote-invoice@1"}]
+"""
+    )
+
+
 def base_files(document=VALID):
     return {
         "catalog.toml": manifest_text(),
@@ -185,6 +206,19 @@ def base_files(document=VALID):
         "invoice.xsd": XSD,
         "view.xsl": XSLT,
         "hint.xsd": XSD,
+    }
+
+
+def cache_snapshot(root):
+    """Record every shared-cache file's content and modification state."""
+    return {
+        str(path.relative_to(root)): (
+            path.stat().st_size,
+            path.stat().st_mtime_ns,
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
     }
 
 
@@ -604,6 +638,499 @@ def test_catalog_fetch_verify_and_network_gate(tmp_path, no_installed_catalog):
             )
             assert missing_file.is_error is True
             assert structured(missing_file)["data"]["fault"]["code"] == "not_found"
+
+    anyio.run(scenario)
+
+
+def test_pipeline_compile_and_run_use_fetched_catalog_schema_offline(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = remote_schema_manifest()
+            await upload_files(client, workspace, files)
+            args = catalog_args(workspace)
+            transport = FakeTransport(XSD.encode())
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = lambda host, port: ["93.184.216.34"]
+
+            _r, fetched = await call(
+                client,
+                "pyxsd_catalog_fetch",
+                {**args, "refs": [REMOTE_RES], "allow_network": True},
+            )
+            assert fetched["data"]["fetched"][0]["sha256"] == sha(XSD)
+            _r, verified = await call(
+                client,
+                "pyxsd_catalog_verify",
+                {**args, "refs": [REMOTE_RES, REMOTE_SCHEMA_ID]},
+            )
+            assert [entry["sha256"] for entry in verified["data"]["verified"]] == [
+                sha(XSD),
+                sha(XSD),
+            ]
+            assert transport.requests == [REMOTE_URL]
+            before = cache_snapshot(services.pipeline.cache_root)
+
+            result, compiled = await call(
+                client,
+                "pyxsd_pipeline_compile",
+                pipeline_args(workspace, profile=REMOTE_PROFILE_ID),
+            )
+            assert result.is_error is False, compiled
+            assert "check-remote" in {node["id"] for node in compiled["data"]["plan"]["nodes"]}
+
+            result, routes = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=XHTML_ID,
+                    profile=REMOTE_PROFILE_ID,
+                ),
+            )
+            assert result.is_error is False, routes
+            route = routes["data"]["routes"]["available"][0]
+            assert [step["transform_id"] for step in route["steps"]] == [TO_XHTML_ID]
+
+            result, ran = await call(
+                client,
+                "pyxsd_pipeline_run",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=XHTML_ID,
+                    profile=REMOTE_PROFILE_ID,
+                    route_id=route["id"],
+                    outputs=["result.xml"],
+                ),
+            )
+            assert result.is_error is False, ran
+            assert ran["data"]["result"]["validity"] == "valid"
+            data = await services.outputs.read(
+                ran["artifacts"][0]["id"], offset=0, length=ran["artifacts"][0]["size"]
+            )
+            assert b"<html" in data and b"invoice" in data
+            assert transport.requests == [REMOTE_URL]
+            assert cache_snapshot(services.pipeline.cache_root) == before
+
+    anyio.run(scenario)
+
+
+def _tamper_shared_metadata(services, *, case):
+    digest = sha(XSD)
+    metadata = services.pipeline.cache_root / "metadata" / f"{digest}.json"
+    if case == "missing-origins":
+        encoded = json.loads(metadata.read_text(encoding="utf-8"))
+        encoded["origins"] = []
+    elif case == "cross-origin":
+        encoded = json.loads(metadata.read_text(encoding="utf-8"))
+        encoded["origins"] = [
+            {
+                "chain": [REMOTE_URL, REMOTE_URL, "https://other.test/remote.xsd"],
+                "source_id": "catalog.toml",
+            }
+        ]
+    else:
+        raise AssertionError(case)
+    metadata.write_text(json.dumps(encoded, sort_keys=True), encoding="utf-8")
+
+
+def test_catalog_cache_grant_changed_digest_rejected(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = remote_schema_manifest()
+            await upload_files(client, workspace, files)
+            transport = FakeTransport(XSD.encode())
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = lambda host, port: ["93.184.216.34"]
+            result = await client.call_tool(
+                "pyxsd_catalog_fetch",
+                {**catalog_args(workspace), "refs": [REMOTE_RES], "allow_network": True},
+            )
+            assert result.is_error is False
+            before = cache_snapshot(services.pipeline.cache_root)
+            original = services.pipeline.pool.run
+
+            async def tampered(operation, *, deadline):
+                grant = operation.catalog_grant
+                assert grant is not None and grant.entries
+                staged = Path(grant.root) / grant.entries[0].staged
+                staged.write_bytes(XSD.encode() + b"<!-- changed -->")
+                return await original(operation, deadline=deadline)
+
+            services.pipeline.pool.run = tampered
+            compiled = await client.call_tool(
+                "pyxsd_pipeline_compile", pipeline_args(workspace, profile=REMOTE_PROFILE_ID)
+            )
+            assert compiled.is_error is True
+            fault = structured(compiled)["data"]["fault"]
+            assert fault["code"] == "resource-changed"
+            assert transport.requests == [REMOTE_URL]
+            assert cache_snapshot(services.pipeline.cache_root) == before
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("case", ["missing", "mismatched"])
+def test_catalog_cache_grant_origin_mismatch_rejected(tmp_path, case):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = remote_schema_manifest()
+            await upload_files(client, workspace, files)
+            transport = FakeTransport(XSD.encode())
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = lambda host, port: ["93.184.216.34"]
+            result = await client.call_tool(
+                "pyxsd_catalog_fetch",
+                {**catalog_args(workspace), "refs": [REMOTE_RES], "allow_network": True},
+            )
+            assert result.is_error is False
+            before = cache_snapshot(services.pipeline.cache_root)
+            original = services.pipeline.pool.run
+
+            async def tampered(operation, *, deadline):
+                grant = operation.catalog_grant
+                assert grant is not None and grant.entries
+                metadata = Path(grant.root) / "metadata" / f"{sha(XSD)}.json"
+                encoded = json.loads(metadata.read_text(encoding="utf-8"))
+                if case == "missing":
+                    encoded["origins"] = []
+                else:
+                    encoded["origins"].append(
+                        {
+                            "chain": [
+                                REMOTE_URL,
+                                REMOTE_URL,
+                                "https://example.test/other.xsd",
+                            ],
+                            "source_id": None,
+                        }
+                    )
+                metadata.write_text(json.dumps(encoded, sort_keys=True), encoding="utf-8")
+                return await original(operation, deadline=deadline)
+
+            services.pipeline.pool.run = tampered
+            compiled = await client.call_tool(
+                "pyxsd_pipeline_compile", pipeline_args(workspace, profile=REMOTE_PROFILE_ID)
+            )
+            assert compiled.is_error is True
+            fault = structured(compiled)["data"]["fault"]
+            assert fault["code"] == "resource-denied"
+            remediation = fault["details"]["error"]["remediation"]["summary"]
+            assert remediation
+            assert "pyxsd_catalog_fetch" in fault["message"]
+            assert transport.requests == [REMOTE_URL]
+            assert cache_snapshot(services.pipeline.cache_root) == before
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("case", ["missing-origins", "cross-origin"])
+def test_catalog_cache_grant_shared_origin_denied(tmp_path, case):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = remote_schema_manifest()
+            await upload_files(client, workspace, files)
+            transport = FakeTransport(XSD.encode())
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = lambda host, port: ["93.184.216.34"]
+            result = await client.call_tool(
+                "pyxsd_catalog_fetch",
+                {**catalog_args(workspace), "refs": [REMOTE_RES], "allow_network": True},
+            )
+            assert result.is_error is False
+            _tamper_shared_metadata(services, case=case)
+            before = cache_snapshot(services.pipeline.cache_root)
+            compiled = await client.call_tool(
+                "pyxsd_pipeline_compile", pipeline_args(workspace, profile=REMOTE_PROFILE_ID)
+            )
+            assert compiled.is_error is True
+            fault = structured(compiled)["data"]["fault"]
+            assert fault["code"] == "resource-denied"
+            assert fault["details"]["error"]["remediation"]["summary"]
+            assert transport.requests == [REMOTE_URL]
+            assert cache_snapshot(services.pipeline.cache_root) == before
+
+    anyio.run(scenario)
+
+
+def test_catalog_cache_grant_archive_include_offline(tmp_path):
+    import zipfile
+
+    archive_url = "https://example.test/archive.zip"
+    archive_res = "catalog:demo/resource/remote-archive@1"
+    schema_id = "catalog:demo/schema/remote-archive@1"
+    profile_id = "catalog:demo/profile/invoice-archive@1"
+    main = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:include schemaLocation="b.xsd"/></xs:schema>'
+    )
+    import io
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("dir/main.xsd", main)
+        archive.writestr("dir/b.xsd", XSD)
+    archive_bytes = stream.getvalue()
+    manifest = (
+        manifest_text()
+        + f"""
+[resources.remote-archive]
+revision = "1"
+url = "{archive_url}"
+media_type = "application/zip"
+sha256 = "{hashlib.sha256(archive_bytes).hexdigest()}"
+archive_entry = "dir/main.xsd"
+entry_sha256 = "{hashlib.sha256(main).hexdigest()}"
+
+[schemas.remote-archive]
+revision = "1"
+language = "xsd"
+resource = "resource/remote-archive@1"
+
+[profiles.invoice-archive]
+revision = "1"
+source_format = "format/ubl@1"
+actions = [{{id = "check-archive", kind = "validate", schema = "schema/remote-archive@1"}}]
+"""
+    )
+
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = manifest
+            await upload_files(client, workspace, files)
+            transport = FakeTransport(archive_bytes)
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = lambda host, port: ["93.184.216.34"]
+            result = await client.call_tool(
+                "pyxsd_catalog_fetch",
+                {
+                    **catalog_args(workspace),
+                    "refs": [archive_res],
+                    "allow_network": True,
+                },
+            )
+            assert result.is_error is False
+            result, verified = await call(
+                client,
+                "pyxsd_catalog_verify",
+                {**catalog_args(workspace), "refs": [archive_res, schema_id]},
+            )
+            assert result.is_error is False, verified
+            before = cache_snapshot(services.pipeline.cache_root)
+            result, compiled = await call(
+                client,
+                "pyxsd_pipeline_compile",
+                pipeline_args(workspace, profile=profile_id),
+            )
+            assert result.is_error is False, compiled
+            assert "check-archive" in {node["id"] for node in compiled["data"]["plan"]["nodes"]}
+            result, routes = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=XHTML_ID,
+                    profile=profile_id,
+                ),
+            )
+            assert result.is_error is False, routes
+            route = routes["data"]["routes"]["available"][0]
+            result, ran = await call(
+                client,
+                "pyxsd_pipeline_run",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=XHTML_ID,
+                    profile=profile_id,
+                    route_id=route["id"],
+                    outputs=["result.xml"],
+                ),
+            )
+            assert result.is_error is False, ran
+            assert ran["data"]["result"]["validity"] == "valid"
+            assert transport.requests == [archive_url]
+            assert cache_snapshot(services.pipeline.cache_root) == before
+
+    anyio.run(scenario)
+
+
+def test_catalog_cache_grant_rejects_unmatched_entries(tmp_path):
+    from tests.mcp.test_pipeline_worker import direct, make_config, make_operation, make_scene
+
+    from pydantic import ValidationError
+    from pyxsd.mcp.worker_protocol import (
+        CatalogCacheEntry,
+        CatalogCacheGrant,
+        CatalogCacheOrigin,
+    )
+
+    scene = make_scene(
+        tmp_path / "worker", files={"catalog.toml": remote_schema_manifest().encode()}
+    )
+    config = make_config(scene, profile=REMOTE_PROFILE_ID)
+    origin = CatalogCacheOrigin(chain=(REMOTE_URL, REMOTE_URL), source_id="catalog.toml")
+    digest = sha(XSD)
+
+    def entry(record_id=REMOTE_RES, source_digest=digest, origins=(origin,)):
+        return CatalogCacheEntry(
+            record_id=record_id,
+            source_digest=source_digest,
+            origins=origins,
+            staged=f"objects/sha256/{source_digest}",
+        )
+
+    root = tmp_path / "grant"
+    root.mkdir()
+    cases = [
+        entry(record_id="catalog:demo/resource/absent@1"),
+        entry(record_id=SCHEMA_RES),
+        entry(source_digest="0" * 64),
+        entry(
+            origins=(
+                CatalogCacheOrigin(
+                    chain=("https://other.test/remote.xsd", "https://other.test/remote.xsd"),
+                    source_id="catalog.toml",
+                ),
+            )
+        ),
+        entry(),
+    ]
+    for item in cases:
+        operation = make_operation(
+            scene,
+            config,
+            "compile",
+            catalog_grant=CatalogCacheGrant(root=str(root), entries=(item,)),
+        )
+        with pytest.raises(ToolError) as raised:
+            direct(operation)
+        assert raised.value.fault.code == "resource-denied"
+
+    mismatch = tmp_path / "mismatch"
+    (mismatch / "metadata").mkdir(parents=True)
+    (mismatch / "objects" / "sha256").mkdir(parents=True)
+    (mismatch / "objects" / "sha256" / digest).write_bytes(XSD.encode())
+    (mismatch / "metadata" / f"{digest}.json").write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "origins": [
+                    {
+                        "chain": [REMOTE_URL, REMOTE_URL],
+                        "source_id": "other.toml",
+                    }
+                ],
+                "entries": {},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    operation = make_operation(
+        scene,
+        config,
+        "compile",
+        catalog_grant=CatalogCacheGrant(root=str(mismatch), entries=(entry(),)),
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    assert raised.value.fault.code == "resource-denied"
+    assert "pyxsd_catalog_fetch" in raised.value.fault.message
+
+    with pytest.raises(ValidationError):
+        CatalogCacheEntry(
+            record_id=REMOTE_RES,
+            source_digest=digest,
+            origins=(origin,),
+            staged="elsewhere",
+        )
+
+
+def test_catalog_cache_grant_archive_member_pin_mismatch_rejected(tmp_path):
+    import io
+    import zipfile
+
+    archive_url = "https://example.test/archive.zip"
+    profile_id = "catalog:demo/profile/invoice-archive@1"
+    main = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:include schemaLocation="b.xsd"/></xs:schema>'
+    )
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("dir/main.xsd", main)
+        archive.writestr("dir/b.xsd", XSD)
+    archive_bytes = stream.getvalue()
+    digest = hashlib.sha256(archive_bytes).hexdigest()
+    manifest = (
+        manifest_text()
+        + f"""
+[resources.remote-archive]
+revision = "1"
+url = "{archive_url}"
+media_type = "application/zip"
+sha256 = "{digest}"
+archive_entry = "dir/main.xsd"
+entry_sha256 = "{"0" * 64}"
+
+[schemas.remote-archive]
+revision = "1"
+language = "xsd"
+resource = "resource/remote-archive@1"
+
+[profiles.invoice-archive]
+revision = "1"
+source_format = "format/ubl@1"
+actions = [{{id = "check-archive", kind = "validate", schema = "schema/remote-archive@1"}}]
+"""
+    )
+
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = manifest
+            await upload_files(client, workspace, files)
+            cache = services.pipeline.cache_root
+            (cache / "objects" / "sha256").mkdir(parents=True)
+            (cache / "metadata").mkdir(parents=True)
+            (cache / "objects" / "sha256" / digest).write_bytes(archive_bytes)
+            (cache / "metadata" / f"{digest}.json").write_text(
+                json.dumps(
+                    {
+                        "format": 1,
+                        "origins": [
+                            {"chain": [archive_url, archive_url], "source_id": "catalog.toml"}
+                        ],
+                        "entries": {},
+                    },
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            before = cache_snapshot(cache)
+            result = await client.call_tool(
+                "pyxsd_pipeline_compile",
+                pipeline_args(workspace, profile=profile_id),
+            )
+            assert result.is_error is True
+            fault = structured(result)["data"]["fault"]
+            assert fault["code"] == "resource-denied"
+            assert "pyxsd_catalog_fetch" in fault["message"]
+            assert cache_snapshot(cache) == before
 
     anyio.run(scenario)
 

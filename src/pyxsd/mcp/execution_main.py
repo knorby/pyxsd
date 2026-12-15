@@ -230,6 +230,7 @@ def execute_pipeline_request(request: PipelineExecutionRequest) -> dict[str, Any
         transform_ids=request.transform_ids,
         outputs=request.outputs,
         output_directory=request.output_directory,
+        catalog_grant=request.catalog_grant,
     )
     return execute_pipeline(operation, request.limits, trusted=True)
 
