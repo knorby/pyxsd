@@ -13,10 +13,12 @@ from pathlib import Path
 
 import pytest
 from examples.xrechnung.common.schemas import compile_schema
-from examples.xrechnung.common.sources import cache_path
+from examples.xrechnung.common.sources import resource, samples
 from examples.xrechnung.render_html import (
     default_output,
+    default_sample,
     invoice_facts,
+    load_invoice,
     money,
     percent,
     render_html,
@@ -514,24 +516,20 @@ def test_render_pdf_writes_a_pdf(synthetic_document, tmp_path):
     assert len(data) > 1000
 
 
-# --- Pinned XRechnung corpus (gitignored cache; skipped when absent) ---
-
-SAMPLE_SETUP = (
-    "run: uv run python examples/xrechnung/download_sources.py --only ubl-schema --only ubl-data"
-)
-SCHEMA_ENTRY = cache_path("ubl-schema")
-SAMPLES_ROOT = cache_path("ubl-data").parent
-UBL_SAMPLES = sorted(SAMPLES_ROOT.rglob("*INVOICE_ubl.xml")) if SAMPLES_ROOT.is_dir() else []
-PRIMARY_SAMPLE = next((path for path in UBL_SAMPLES if path.name.startswith("01.01a")), None)
-
-requires_corpus = pytest.mark.skipif(
-    not UBL_SAMPLES or not SCHEMA_ENTRY.is_file(), reason=SAMPLE_SETUP
-)
+# --- Pinned XRechnung corpus (verified catalog cache; skipped when absent) ---
 
 
-@requires_corpus
-def test_primary_xrechnung_invoice_parses_and_renders():
-    document = compile_schema().parse(PRIMARY_SAMPLE)
+@pytest.fixture(scope="module")
+def primary_sample():
+    try:
+        resource("ubl-schema")
+        return default_sample()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+
+
+def test_primary_xrechnung_invoice_parses_and_renders(primary_sample):
+    document = load_invoice(primary_sample)
     assert document.report.error_count == 0, document.report
     facts = invoice_facts(document)
     # Read once from cac:LegalMonetaryTotal/cbc:PayableAmount in the pinned
@@ -547,35 +545,35 @@ def test_primary_xrechnung_invoice_parses_and_renders():
     assert "Geschäftsbedingungen" in html
 
 
-@requires_corpus
-def test_pinned_xrechnung_corpus_parses_cleanly():
-    assert len(UBL_SAMPLES) == 39, (
-        f"the pinned KoSIT v2026-08-31 suite has 39 UBL invoices, found {len(UBL_SAMPLES)}"
-    )
+def test_pinned_xrechnung_corpus_parses_cleanly(primary_sample):
+    invoices = samples("ubl-data")
+    assert len(invoices) == 39
     schema = compile_schema()
     failures = []
-    for path in UBL_SAMPLES:
-        document = schema.parse(path)
+    for invoice in invoices:
+        with invoice.materialize() as path:
+            document = schema.parse(path)
         if document.report.has_errors:
-            failures.append(f"{path.relative_to(SAMPLES_ROOT)} ({document.report.error_count})")
-    if failures:
-        pytest.skip(
-            f"known finding: {len(failures)} of {len(UBL_SAMPLES)} invoices fail the "
-            "UBL 2.3 XSD: " + ", ".join(failures)
-        )
+            failures.append(f"{invoice.archive_entry} ({document.report.error_count})")
+    assert not failures, failures
 
 
-@requires_corpus
-def test_render_pdf_writes_the_primary_invoice(tmp_path):
+def test_render_pdf_writes_the_primary_invoice(primary_sample, tmp_path):
     pytest.importorskip("pyxsd_catalog.adapters.xrechnung_reportlab")
     pytest.importorskip("reportlab")
     from examples.xrechnung.render_pdf import render_pdf
 
-    document = compile_schema().parse(PRIMARY_SAMPLE)
+    document = load_invoice(primary_sample)
     dest = render_pdf(document, tmp_path / "primary.pdf")
     data = dest.read_bytes()
     assert data.startswith(b"%PDF")
     assert len(data) > 1024
+
+
+def test_load_invoice_preserves_explicit_path_input(primary_sample, tmp_path):
+    path = tmp_path / "custom.xml"
+    path.write_bytes(primary_sample.read_bytes())
+    assert invoice_facts(load_invoice(path))["totals"]["payable"] == "336.9"
 
 
 def test_single_schema_family_rejects_variants():

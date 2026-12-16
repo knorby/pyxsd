@@ -21,13 +21,14 @@ from decimal import Decimal
 from pathlib import Path
 
 from pyxsd import Document
+from pyxsd.catalog import ResolvedResource
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from examples.xrechnung.common.render import esc
 from examples.xrechnung.common.schemas import compile_schema
-from examples.xrechnung.common.sources import SETUP_HINT, require_cache
+from examples.xrechnung.common.sources import resource
 
 CBC = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
 CAC = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
@@ -481,18 +482,18 @@ def render_html(document: Document) -> str:
     )
 
 
-def load_invoice(source: Path) -> Document:
+def load_invoice(source: Path | ResolvedResource) -> Document:
     """Compile the pinned UBL schema (once per process) and parse *source*."""
-    return compile_schema().parse(source)
+    schema = compile_schema()
+    if isinstance(source, ResolvedResource):
+        with source.materialize() as path:
+            return schema.parse(path)
+    return schema.parse(source)
 
 
-def default_sample() -> Path:
-    """Locate the canonical pinned XRechnung invoice inside the cache."""
-    base = require_cache("ubl-data").parent
-    matches = sorted(base.rglob(DEFAULT_SAMPLE))
-    if not matches:
-        raise FileNotFoundError(f"missing {DEFAULT_SAMPLE} in {base}; run: {SETUP_HINT}")
-    return matches[0]
+def default_sample() -> ResolvedResource:
+    """Return the canonical pinned XRechnung invoice as a verified resource."""
+    return resource("ubl-data")
 
 
 def default_output(filename: str) -> Path:

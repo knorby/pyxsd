@@ -13,12 +13,11 @@ produces diagnostics instead of a blank page.
 From the repository root:
 
 ```sh
-# 1. Verify/install the pinned schema and sample corpus.
-#    (Repeating this command verifies the cache without network access.)
-uv run python examples/xrechnung/download_sources.py --only ubl-schema --only ubl-data
+# 1. Fetch the pinned schema and sample corpus into the verified catalog cache.
+uv run --with ./catalog python examples/xrechnung/download_sources.py --only ubl-schema --only ubl-data
 
 # 2. HTML invoice -> examples/xrechnung/out/invoice.html
-uv run python examples/xrechnung/render_html.py
+uv run --with ./catalog python examples/xrechnung/render_html.py
 
 # 3. PDF invoice (optional extra) -> examples/xrechnung/out/invoice.pdf
 uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py
@@ -27,14 +26,13 @@ uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py
 Both scripts accept any UBL invoice and an explicit destination:
 
 ```sh
-uv run python examples/xrechnung/render_html.py path/to/invoice.xml --out out/custom.html
+uv run --with ./catalog python examples/xrechnung/render_html.py path/to/invoice.xml --out out/custom.html
 uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py path/to/invoice.xml --out out/custom.pdf
 ```
 
-Without an input argument the HTML renderer picks the first file of the
-pinned KoSIT XRechnung suite
-(`.cache/ubl-data/.../01.01a-INVOICE_ubl.xml`). HTML rendering needs only
-pyxsd; the PDF path needs the `examples-xrechnung` group. Compiling UBL 2.3
+Without an input argument both renderers use `01.01a-INVOICE_ubl.xml`, the
+catalog's pinned KoSIT test-suite member. The HTML command uses the base
+catalog; PDF rendering needs the `examples-xrechnung` group. Compiling UBL 2.3
 prints a handful of harmless descriptor-collision notices
 (`element descriptor for 'Condition' was bound as 'Condition|2'`): they come
 from the xmldsig/XAdES schemas that the UBL extension wildcard pulls in.
@@ -75,9 +73,10 @@ uv run --group examples-xrechnung pytest tests/test_xrechnung_examples.py \
 ## What the example shows
 
 **One schema, real CIUS documents.** The pinned entry point is
-`maindoc/UBL-Invoice-2.3.xsd`; the whole import closure is local and
-relative, so compilation is offline. XRechnung 3.0 UBL invoices are authored
-for UBL 2.1, but the Invoice namespace is version-neutral
+`xsd/maindoc/UBL-Invoice-2.3.xsd`. The catalog materializes the verified UBL
+archive while the schema compiles, preserving relative imports and upstream
+bytes. The temporary paths expire after compilation. XRechnung 3.0 UBL
+invoices are authored for UBL 2.1, but the Invoice namespace is version-neutral
 (`...:Invoice-2`) and 2.3 accepts them unchanged: all 39 files in the
 pinned KoSIT suite parse with zero errors.
 
@@ -131,9 +130,9 @@ elements, order, cardinality, lexical datatypes — not that the invoice is a
 legal XRechnung. Documents that fail XRechnung rule validation routinely
 pass the XSD, and a CIUS can only narrow, never widen, the schema.
 
-For rule validation use KoSIT's validator with
-[`validator-configuration-xrechnung`](https://github.com/itplr-kosit/validator-configuration-xrechnung);
-pyxsd does not implement Schematron.
+The official catalog's XRechnung profile runs the EN 16931 and XRechnung
+Schematron rules. Use [KoSIT's validator configuration](https://github.com/itplr-kosit/validator-configuration-xrechnung)
+when you need KoSIT's scenario selection and aggregate report.
 
 ## Limits
 
@@ -149,13 +148,14 @@ pyxsd does not implement Schematron.
 
 ## Sources and attribution
 
-Schema and sample provenance, revisions, and SHA-256 digests are pinned in
-[`sources.toml`](sources.toml). License terms and the verbatim OASIS
-redistribution notice are quoted in [`SOURCES.md`](SOURCES.md):
+[`sources.toml`](sources.toml) selects the catalog's exact schema and sample
+resources. The catalog pins their provenance, revisions, and SHA-256 digests.
+License terms and the OASIS redistribution notice are in [`SOURCES.md`](SOURCES.md):
 
 - OASIS UBL 2.3 XSDs — OASIS copyright; unmodified redistribution is
   permitted with the notice retained.
 - KoSIT XRechnung test suite (`v2026-08-31`) — Apache-2.0 sample data.
 
-Neither the schema nor the sample corpus is committed; both live in the
-gitignored `.cache/`.
+Running `download_sources.py` without `--only` also fetches the EN 16931 and
+XRechnung Schematron resources. Repeat the command to verify and reuse cached
+bytes offline, or pass `--force` to retrieve them again.

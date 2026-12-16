@@ -18,14 +18,15 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
+from pyxsd.catalog import ResourceVerificationError
+
 from .common.schemas import compile_schema
-from .common.sources import CACHE_ROOT, SETUP_HINT
-from .render_html import invoice_facts, render_html
+from .common.sources import SETUP_HINT
+from .render_html import default_sample, invoice_facts, render_html
 
 MAX_XML_BYTES = 8 * 1024 * 1024
 HTML_TYPE = "text/html"
 PDF_TYPE = "application/pdf"
-INVOICE_NAME = "01.01a-INVOICE_ubl.xml"
 
 
 def _render_pdf(document: Any, destination: Path) -> Path:
@@ -35,11 +36,9 @@ def _render_pdf(document: Any, destination: Path) -> Path:
 
 
 def _default_samples() -> dict[str, dict]:
-    data_root = CACHE_ROOT / "ubl-data"
-    invoice = next(iter(sorted(data_root.rglob(INVOICE_NAME))), data_root / INVOICE_NAME)
     return {
         "01.01a-INVOICE_ubl": {
-            "path": invoice,
+            "resource": default_sample,
             "renderer": render_html,
             "media_type": HTML_TYPE,
             "note": "XRechnung invoice; XSD validation is not Schematron validation",
@@ -139,7 +138,7 @@ def _validate(application: FastAPI, data: bytes) -> dict:
             if result["valid"]:
                 result["facts"] = application.state.facts(document)
             return result
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ResourceVerificationError) as exc:
         raise _unavailable() from exc
     except (PyXSDError, ValueError, LookupError, ParseError, DefusedXmlException) as exc:
         return _diagnostic(exc)
@@ -236,14 +235,17 @@ def create_app(
             if output is None:
                 raise HTTPException(400, "Unknown output format")
         try:
-            with Path(spec["path"]).open("rb") as source:
-                data = source.read(MAX_XML_BYTES + 1)
+            if "path" in spec:
+                with Path(spec["path"]).open("rb") as source:
+                    data = source.read(MAX_XML_BYTES + 1)
+            else:
+                data = spec["resource"]().read_bytes()
             if len(data) > MAX_XML_BYTES:
                 raise HTTPException(413, "XML exceeds the 8 MB limit")
             with application.state.schema_lock:
                 document = _schema(application).parse(BytesIO(data))
                 return _artifact(document, output)
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ResourceVerificationError) as exc:
             raise _unavailable() from exc
         except ImportError as exc:
             raise HTTPException(503, "Install the examples-xrechnung group") from exc

@@ -8,7 +8,8 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx2" if find_spec("httpx2") else "httpx")
 TestClient = pytest.importorskip("fastapi.testclient").TestClient
 
-from examples.xrechnung.common.sources import CACHE_ROOT, SETUP_HINT  # noqa: E402
+from examples.xrechnung.common.sources import resource  # noqa: E402
+from examples.xrechnung.render_html import default_sample  # noqa: E402
 from examples.xrechnung.server import create_app  # noqa: E402
 
 from pyxsd import Schema  # noqa: E402
@@ -16,7 +17,15 @@ from pyxsd import Schema  # noqa: E402
 XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 <xs:element name="item" type="xs:integer"/></xs:schema>"""
 SVG = '<svg xmlns="http://www.w3.org/2000/svg"><text>one</text></svg>'
-INVOICES = sorted((CACHE_ROOT / "ubl-data").rglob("01.01a-INVOICE_ubl.xml"))
+
+
+@pytest.fixture(scope="module")
+def primary_sample():
+    try:
+        resource("ubl-schema")
+        return default_sample()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
 
 
 @pytest.fixture
@@ -269,7 +278,8 @@ def test_missing_sources_have_sanitized_setup_response(tmp_path):
         validate = client.post("/validate", content=b"<item>3</item>")
     for response in (render, validate):
         assert response.status_code == 503
-        assert "examples/xrechnung/download_sources.py" in response.text
+        assert "pyxsd catalog fetch" in response.text
+        assert "catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15" in response.text
         assert secret not in response.text
 
 
@@ -307,11 +317,7 @@ def test_facts_report_validation_failure_without_traceback(isolated):
     assert response.json()["issues"][0]["code"] == "domain-constraint"
 
 
-@pytest.mark.skipif(
-    not INVOICES or not (CACHE_ROOT / "ubl-schemas/maindoc/UBL-Invoice-2.3.xsd").is_file(),
-    reason=SETUP_HINT,
-)
-def test_real_invoice_render_and_validate():
+def test_real_invoice_render_and_validate(primary_sample):
     with TestClient(create_app()) as client:
         response = client.get("/render/01.01a-INVOICE_ubl")
         assert response.status_code == 200
@@ -320,16 +326,12 @@ def test_real_invoice_render_and_validate():
         assert "336.90" in response.text
         assert "pyxsd" not in response.text.lower()
         assert "<!--" not in response.text
-        result = client.post("/validate", content=INVOICES[0].read_bytes()).json()
+        result = client.post("/validate", content=primary_sample.read_bytes()).json()
     assert result["valid"]
     assert result["facts"] == {"payable": "336.9"}
 
 
-@pytest.mark.skipif(
-    not INVOICES or not (CACHE_ROOT / "ubl-schemas/maindoc/UBL-Invoice-2.3.xsd").is_file(),
-    reason=SETUP_HINT,
-)
-def test_real_invoice_pdf():
+def test_real_invoice_pdf(primary_sample):
     pytest.importorskip("reportlab")
     with TestClient(create_app()) as client:
         response = client.get("/render/01.01a-INVOICE_ubl?format=pdf")
