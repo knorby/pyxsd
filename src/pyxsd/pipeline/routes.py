@@ -677,6 +677,7 @@ class RoutePlanner:
         if program is not None and program.profile is not None:
             effective = program.profile
         resolved = self._resolve_profile(effective)
+        profile_actions = _flatten(resolved.actions) if resolved is not None else {}
         base_nodes: dict[str, PlanNode] = {}
         bindings: dict[str, str] = {}
         views: dict[str, str] = {}
@@ -701,7 +702,7 @@ class RoutePlanner:
                 # targets of a trailing profile gate.
                 terminal = plan.nodes.get(plan.terminal)
                 if (
-                    plan.terminal not in _flatten(resolved.actions)
+                    plan.terminal not in profile_actions
                     and isinstance(terminal, GroupNode)
                     and (
                         trailing_gates
@@ -716,7 +717,7 @@ class RoutePlanner:
                 if base_error is None:
                     base_error = Remediation(str(exc))
                 base_nodes = {}
-            for action in _flatten(resolved.actions).values():
+            for action in profile_actions.values():
                 if action.kind == "bind":
                     bindings[str(action.values.get("name", action.id))] = action.id
                 elif action.kind == "validate":
@@ -725,7 +726,7 @@ class RoutePlanner:
                         optional.add(action.id)
         if program is not None:
             for validation in program.validations:
-                if validation.id in base_nodes:
+                if validation.id in base_nodes or validation.id in profile_actions:
                     raise RoutePlanningError(
                         "route-definition-invalid",
                         f"association action ID {validation.id!r} collides with the profile",
@@ -1001,9 +1002,8 @@ class RoutePlanner:
         if policy is False and not formula_input:
             return (), ()
         owned = {member for member, _ in _members_and_owners(nodes)}
+        gates: dict[str, str] = {}
         if formula_input and context.trailing_gates:
-            gates: list[str] = []
-            targets: list[str] = []
             for gate in context.trailing_gates:
                 try:
                     requirements = _gate_requirements(gate)
@@ -1018,20 +1018,12 @@ class RoutePlanner:
                             f"profile gate {gate.id!r} requires {target!r}, which is not an "
                             "available validation or group",
                         )
-                    if target in targets:
-                        continue
-                    gate_id = name if name == gate.id and name not in nodes else _unique(used, name)
-                    nodes[gate_id] = GateNode(gate_id, target)
-                    gates.append(gate_id)
-                    targets.append(target)
-            return tuple(gates), tuple(targets)
-        actions: list[str] = []
-        if policy is True or formula_input:
-            actions.extend(
-                action
-                for action in _auto_actions(source_node, nodes, owned)
-                if action not in context.optional_views
-            )
+                    if target not in gates:
+                        gates[target] = name if name == gate.id else _unique(used, name)
+        elif policy is True or formula_input:
+            for action in _auto_actions(source_node, nodes, owned):
+                if action not in context.optional_views:
+                    gates[action] = _unique(used, f"{step_id}.gate.{action}")
         if isinstance(policy, str):
             if policy in owned or not isinstance(nodes.get(policy), (ValidateNode, GroupNode)):
                 raise RoutePlanningError(
@@ -1039,14 +1031,11 @@ class RoutePlanner:
                     f"transform {edge.transform_id} require_valid action {policy!r} is not an "
                     "available validation or group",
                 )
-            if policy not in actions:
-                actions.append(policy)
-        gate_ids = []
-        for action in actions:
-            gate_id = _unique(used, f"{step_id}.gate.{action}")
+            if policy not in gates:
+                gates[policy] = _unique(used, f"{step_id}.gate.{policy}")
+        for action, gate_id in gates.items():
             nodes[gate_id] = GateNode(gate_id, action)
-            gate_ids.append(gate_id)
-        return tuple(gate_ids), tuple(actions)
+        return tuple(gates.values()), tuple(gates)
 
     def _probe(self, context: _Context, edge: _Edge) -> ProviderProbe | None:
         if edge.provider_record is None:

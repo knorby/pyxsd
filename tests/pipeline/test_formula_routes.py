@@ -12,7 +12,7 @@ import pytest
 from tests.catalog.test_formula_records import BASE, DIRECT, FIXTURES, FORMULA, ref
 
 from pyxsd import pipeline_cli
-from pyxsd.associations import AssociationSettings, HintMode
+from pyxsd.associations import AssociationCompiler, AssociationSettings, HintMode
 from pyxsd.catalog import Catalog, CatalogDefinitionError, CatalogResourcePolicy, FileCatalogSource
 from pyxsd.pipeline import (
     DocumentProvenance,
@@ -415,7 +415,10 @@ def test_named_validation_already_selected_by_input_gates_runs_once(scene, tmp_p
 PROFILE_BIND = '{ id = "bind-bar", kind = "bind", from = "check-bar", name = "bar" },'
 
 
-def test_trailing_profile_gate_replaces_implicit_formula_input_gates(scene, tmp_path):
+@pytest.mark.parametrize("require_valid", ["true", "false", '"check-bar"'])
+def test_trailing_profile_gate_replaces_implicit_formula_input_gates(
+    scene, tmp_path, require_valid
+):
     load_manifest(
         scene,
         tmp_path,
@@ -427,6 +430,9 @@ def test_trailing_profile_gate_replaces_implicit_formula_input_gates(scene, tmp_
   { id = "unselected", kind = "validate", schema = "schema/bar-schema@1" },
   { id = "ready", kind = "gate", require = ["other-check", "check-bar"] },
   { id = "extra", kind = "gate", require = ["check-bar"] },""",
+        ).replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            f'settings = {{ stylesheet = "resource/stylesheet@1", require_valid = {require_valid} }}',
         ),
     )
     (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
@@ -445,6 +451,50 @@ def test_trailing_profile_gate_replaces_implicit_formula_input_gates(scene, tmp_
     assert result.validity.value == "valid"
     assert len(result.native_reports["check-bar"]) == 1
     assert len(scene.calls) == 1
+
+
+def test_explicit_transform_gate_blocks_beside_trailing_profile_gate(scene, tmp_path):
+    schema = (tmp_path / "bar.xsd").read_bytes().replace(b"xs:decimal", b"xs:boolean")
+    (tmp_path / "other.xsd").write_bytes(schema)
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "other-check", kind = "validate", schema = "schema/other@1" },
+  { id = "ready", kind = "gate", require = ["check-bar"] },""",
+        ).replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "other-check" }',
+        )
+        + f"""
+[resources.other]
+revision = "1"
+path = "other.xsd"
+sha256 = "{sha256(schema).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.other]
+revision = "1"
+language = "xsd"
+resource = "resource/other@1"
+""",
+    )
+    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+    transform = candidate.plan.nodes[candidate.plan.terminal]
+    assert isinstance(transform, TransformNode)
+    assert transform.gates == candidate.gates == ("ready", "route.transform.0.gate.other-check")
+    assert [
+        node.action for node in candidate.plan.nodes.values() if isinstance(node, GateNode)
+    ] == ["check-bar", "other-check"]
+    result = scene.pipeline.run_route(candidate, scene.document)
+    assert result.validity.value == "invalid"
+    assert result.actions["check-bar"].validity.value == "valid"
+    assert result.actions["other-check"].validity.value == "invalid"
+    assert result.actions[transform.id].status.value == "blocked"
+    assert not scene.calls
 
 
 def test_trailing_profile_gate_can_reference_a_group_and_an_independent_validation(scene, tmp_path):
@@ -477,6 +527,7 @@ def test_trailing_profile_gate_can_reference_a_group_and_an_independent_validati
     [
         ('["absent"]', "available validation or group"),
         ('["bind-bar"]', "available validation or group"),
+        ('["nested"]', "available validation or group"),
         ("[]", "at least one name"),
     ],
 )
@@ -486,12 +537,55 @@ def test_trailing_profile_gate_rejects_invalid_requirements(scene, tmp_path, req
         tmp_path,
         CATALOG.replace(
             PROFILE_BIND,
-            PROFILE_BIND + f'\n  {{ id = "ready", kind = "gate", require = {require} }},',
+            PROFILE_BIND
+            + f"""
+  {{ id = "checks", kind = "group", actions = [
+    {{ id = "nested", kind = "validate", schema = "schema/bar-schema@1" }},
+  ] }},
+  {{ id = "ready", kind = "gate", require = {require} }},""",
         ),
     )
     with pytest.raises(RoutePlanningError, match=message):
         routes(scene, formula=FORMULA, implementation=DIRECT)
     assert not scene.calls
+
+
+@pytest.mark.parametrize("gate_id", ["ready", "association-0001"])
+def test_trailing_profile_gate_does_not_share_id_with_an_association(scene, tmp_path, gate_id):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND + f'\n  {{ id = "{gate_id}", kind = "gate", require = ["check-bar"] }},',
+        ),
+    )
+    xml = (
+        '<?xml-model href="bar.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>' + XML
+    ).encode()
+    scene.document = PipelineDocument(
+        (XdmDocument.parse(xml),),
+        SOURCE,
+        provenance=DocumentProvenance(
+            SourceRef(str(tmp_path / "input.xml"), base_uri=(tmp_path / "input.xml").as_uri())
+        ),
+    )
+    program = AssociationCompiler(resource_policy=RemoteResourcePolicy()).compile(
+        scene.document, settings=AssociationSettings(hints=HintMode.DOCUMENT)
+    )
+    assert [validation.id for validation in program.validations] == ["association-0001"]
+
+    if gate_id == "association-0001":
+        with pytest.raises(
+            RoutePlanningError, match=r"association-0001.*collides with the profile"
+        ):
+            routes(scene, formula=FORMULA, implementation=DIRECT, association_program=program)
+    else:
+        (candidate,) = routes(
+            scene, formula=FORMULA, implementation=DIRECT, association_program=program
+        ).available
+        assert candidate.gates == ("ready",)
+        assert "association-0001" not in candidate.plan.nodes
 
 
 def test_formula_route_accepts_an_inspection_program_with_the_input_profile(scene):
