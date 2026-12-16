@@ -153,13 +153,23 @@ def _ensure_cache_dirs(root: Path) -> None:
         (root / directory).mkdir(parents=True, exist_ok=True)
 
 
-def _make_policy(allow_network: bool):
+def _make_policy(
+    allow_network: bool,
+    *,
+    response_bytes: int | None = None,
+    allowed_origins: tuple[str, ...] = (),
+):
     """Build the underlying resource policy for one invocation."""
-    from pyxsd.remote import RemoteResourcePolicy
+    from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
 
+    limits = (
+        RemoteLimits() if response_bytes is None else RemoteLimits(response_bytes=response_bytes)
+    )
     return RemoteResourcePolicy(
         allow_remote_hints=allow_network,
         allow_local_remote=allow_network,
+        allowed_origins=allowed_origins,
+        limits=limits,
     )
 
 
@@ -245,7 +255,11 @@ class _Context:
 
     def underlying(self):
         if self._underlying is None:
-            self._underlying = _make_policy(bool(self.args.allow_network))
+            self._underlying = _make_policy(
+                bool(self.args.allow_network),
+                response_bytes=self.args.max_response_bytes,
+                allowed_origins=tuple(self.args.allow_origins or ()),
+            )
         return self._underlying
 
     def catalog_policy(self):
@@ -286,28 +300,37 @@ def _emit(payload: object) -> None:
 _LIMIT_OPTIONS = {
     "source_bytes": ("--max-source-bytes", "source byte"),
     "member_bytes": ("--max-member-bytes", "ZIP member byte"),
+    "response_bytes": ("--max-response-bytes", "remote response byte"),
 }
+_ORIGIN_HINT = "Pass --allow-origin ORIGIN to authorize the cross-origin target."
 
 
 def _budget_hint(exc: BaseException) -> str:
     """Name the CLI option that raises a budget named by the error chain."""
-    found: dict[str, str] = {}
+    found: set[str] = set()
+    authorize_origin = False
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         remediation = getattr(current, "remediation", None)
         for key in getattr(remediation, "configuration_keys", ()) or ():
-            option = _LIMIT_OPTIONS.get(key)
-            if option is not None:
-                found.setdefault(option[0], option[1])
+            if key == "allowed_origins":
+                authorize_origin = True
+            elif key in _LIMIT_OPTIONS:
+                found.add(key)
         cause = getattr(current, "cause", None)
         if not isinstance(cause, BaseException):
             cause = current.__cause__
         current = cause if isinstance(cause, BaseException) else None
-    return " ".join(
-        f"Pass {option} BYTES to raise the {label} budget." for option, label in found.items()
-    )
+    sentences = [
+        f"Pass {option} BYTES to raise the {label} budget."
+        for key, (option, label) in _LIMIT_OPTIONS.items()
+        if key in found
+    ]
+    if authorize_origin:
+        sentences.append(_ORIGIN_HINT)
+    return " ".join(sentences)
 
 
 def _error_payload(exc: BaseException) -> dict[str, Any]:
@@ -1348,6 +1371,24 @@ def _add_pipeline_hints(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _validate_remote_options(args: argparse.Namespace) -> None:
+    """Reject malformed remote-origin and response-budget values as usage errors."""
+    from pyxsd.remote import RemoteLimits, _allowed_origin
+
+    if args.max_response_bytes is not None:
+        ceiling = RemoteLimits().closure_bytes
+        if args.max_response_bytes > ceiling:
+            raise _UsageError(
+                f"--max-response-bytes {args.max_response_bytes} exceeds the remote "
+                f"closure budget of {ceiling} bytes"
+            )
+    for origin in args.allow_origins or ():
+        try:
+            _allowed_origin(origin)
+        except ValueError as error:
+            raise _UsageError(f"--allow-origin: {error}") from error
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parent = _Parser(add_help=False, allow_abbrev=False)
     parent.add_argument(
@@ -1370,6 +1411,22 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_positive_bytes,
         metavar="BYTES",
         help="Maximum bytes in one ZIP member; positive integer (default: library limit)",
+    )
+    parent.add_argument(
+        "--max-response-bytes",
+        type=_positive_bytes,
+        dest="max_response_bytes",
+        default=None,
+        metavar="BYTES",
+        help="Remote response byte budget for one downloaded resource",
+    )
+    parent.add_argument(
+        "--allow-origin",
+        action="append",
+        dest="allow_origins",
+        default=None,
+        metavar="ORIGIN",
+        help="Authorize cross-origin remote retrieval to ORIGIN (repeatable)",
     )
     parent.add_argument("--group", metavar="GROUP", help="Association group selection")
     parent.add_argument("--base-uri", metavar="URI", help="Document base URI override")
@@ -1598,6 +1655,7 @@ def main(argv: Sequence[str]) -> int:
     parser = _build_parser()
     try:
         args = parser.parse_args(arguments)
+        _validate_remote_options(args)
     except SystemExit as error:
         return int(error.code) if isinstance(error.code, int) else 0
     except _UsageError as error:

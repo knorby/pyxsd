@@ -283,10 +283,12 @@ def test_authorized_chains_check_first_url_and_every_origin_without_io():
     policy = remote_policy(transport, resolver=resolver, limits=RemoteLimits(redirects=1))
     with pytest.raises(ResourcePolicyError, match=f"{MID}.*{ROOT}"):
         policy._authorize_chains(ROOT, base=None, purpose="schema", chains=((MID, FINAL),))
-    with pytest.raises(ResourcePolicyError, match=f"redirect to '{OTHER}' is cross-origin"):
+    with pytest.raises(ResourcePolicyError, match="cross-origin") as caught:
         policy._authorize_chains(
             ROOT, base=None, purpose="schema", chains=((ROOT, FINAL), (ROOT, OTHER))
         )
+    assert caught.value.remediation is not None
+    assert caught.value.remediation.configuration_keys == ("allowed_origins",)
     policy._authorize_chains(ROOT, base=None, purpose="schema", chains=((ROOT, MID, TYPES, FINAL),))
     assert policy._standalone.resources == {FINAL}
     assert policy._standalone.redirects == 0
@@ -467,8 +469,10 @@ def test_cross_origin_dependency_is_denied_before_a_second_fetch() -> None:
     root = xsd(f'<xs:include schemaLocation="{OTHER}"/><xs:element name="root" type="Number"/>')
     transport = FakeTransport({ROOT: response(ROOT, root), OTHER: response(OTHER, TYPES_DOC)})
     policy = remote_policy(transport)
-    with pytest.raises(ResourcePolicyError, match="cross-origin"):
+    with pytest.raises(ResourcePolicyError, match="cross-origin") as caught:
         pyxsd.compile(ROOT, resource_policy=policy)
+    assert caught.value.remediation is not None
+    assert caught.value.remediation.configuration_keys == ("allowed_origins",)
     assert transport.requests == [ROOT]
 
 
@@ -820,8 +824,10 @@ def test_a_same_origin_redirect_is_followed_and_canonicalized() -> None:
 def test_a_cross_origin_redirect_is_denied_before_the_next_fetch() -> None:
     transport = FakeTransport({ROOT: response(ROOT, "", status=301, headers={"Location": OTHER})})
     policy = remote_policy(transport)
-    with pytest.raises(ResourcePolicyError, match=r"redirect.*cross-origin"):
+    with pytest.raises(ResourcePolicyError, match=r"redirect.*cross-origin") as caught:
         policy.read(ROOT, base=None, purpose="schema")
+    assert caught.value.remediation is not None
+    assert caught.value.remediation.configuration_keys == ("allowed_origins",)
     assert transport.requests == [ROOT]
 
 
@@ -952,8 +958,10 @@ def test_the_per_response_byte_budget_is_enforced() -> None:
     transport = FakeTransport({ROOT: response(ROOT, SIMPLE_DOC)})
     limits = RemoteLimits(response_bytes=len(SIMPLE_DOC) - 1, closure_bytes=len(SIMPLE_DOC))
     policy = remote_policy(transport, limits=limits)
-    with pytest.raises(ResourcePolicyError, match="response_bytes"):
+    with pytest.raises(ResourcePolicyError, match="response_bytes") as caught:
         policy.read(ROOT, base=None, purpose="schema")
+    assert caught.value.remediation is not None
+    assert caught.value.remediation.configuration_keys == ("response_bytes",)
 
 
 def test_the_closure_byte_budget_spans_resources() -> None:

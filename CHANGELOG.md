@@ -22,8 +22,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   to implementations of its declared contract. A trailing gate in a formula's
   input profile declares the checks required before its first transform. The
   CLI accepts explicit `--max-source-bytes` and `--max-member-bytes` overrides
-  for verified resource budgets. MCP runs built-in XSLT in clean workers and
-  external providers under trusted-local execution.
+  for verified resource budgets, plus explicit `--max-response-bytes`
+  budgets and repeatable `--allow-origin` origins for remote retrieval. MCP
+  runs built-in XSLT in clean workers and external providers under
+  trusted-local execution.
 - [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and

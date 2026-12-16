@@ -173,6 +173,8 @@ def test_family_cache_root_follows_catalog_settings(monkeypatch, tmp_path):
         allow_network=False,
         max_source_bytes=None,
         max_member_bytes=None,
+        max_response_bytes=None,
+        allow_origins=None,
     )
     context = pipeline_cli._Context(args)
     assert sources.cache_root() == context.store().cache.root

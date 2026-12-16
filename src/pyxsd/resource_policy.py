@@ -18,6 +18,7 @@ from xml.etree import ElementTree as ET
 from pyxsd.exceptions import PyXSDError
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.namespaces import NamespaceContext
+from pyxsd.pipeline.errors import Remediation
 from pyxsd.validation import ValidationReport
 
 if TYPE_CHECKING:
@@ -52,7 +53,17 @@ def validate_purpose(purpose: str) -> ResourcePurpose:
 
 
 class ResourcePolicyError(PyXSDError):
-    """A resource/parser policy refused input; never a missing-resource hint."""
+    """A resource/parser policy refused input; never a missing-resource hint.
+
+    Optional ``remediation`` must be an exact :class:`~pyxsd.pipeline.Remediation`
+    or this constructor raises :exc:`TypeError`.
+    """
+
+    def __init__(self, message: str, *, remediation: Remediation | None = None) -> None:
+        super().__init__(message)
+        if remediation is not None and type(remediation) is not Remediation:
+            raise TypeError("remediation must be a Remediation or None")
+        self.remediation = remediation
 
 
 @dataclass(frozen=True)

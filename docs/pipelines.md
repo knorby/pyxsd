@@ -399,6 +399,14 @@ non-integer value is a usage error (exit 2). When a resource is refused for
 exceeding these budgets, the error remediation names the option that raises
 that budget.
 
+Remote retrieval accepts `--max-response-bytes BYTES` (default 16 MiB; it
+must not exceed the remote closure budget of 134,217,728 bytes) and a
+repeatable `--allow-origin ORIGIN` value, a bare `https://host[:port]` origin.
+These options are the explicit way to raise the per-response byte budget and
+to authorize cross-origin redirect hops and remote dependencies during
+`--allow-network` retrieval. A cross-origin refusal's remediation names
+`--allow-origin`.
+
 `--hints off|inspect|additive|document` selects the association mode for
 routes, run, and compile (inspect defaults to `inspect`; routes and run
 default to `off`). `--allow-document-catalogs` is honored only with

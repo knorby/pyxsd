@@ -64,7 +64,7 @@ from pyxsd.catalog import (
 from pyxsd.catalog import bundles as bundle_module
 from pyxsd.catalog import release as release_module
 from pyxsd.providers import ProviderRegistry
-from pyxsd.remote import RemoteResourcePolicy
+from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 
 ORIGIN = "https://a.example/releases"
@@ -904,9 +904,18 @@ def test_cli_install_json_and_text(tmp_path, catalog, store, monkeypatch, capsys
     transport = Transport({RELEASE_URL: response(RELEASE_URL, bundle)})
     network_calls = []
 
-    def make_policy(allow_network):
+    def make_policy(allow_network, *, response_bytes=None, allowed_origins=()):
         network_calls.append(allow_network)
-        return RemoteResourcePolicy(transport=transport, resolver=Resolver())
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=Resolver(),
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
+        )
 
     monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
     monkeypatch.setattr(pipeline_cli._Context, "catalog", lambda self: pkg_catalog)
@@ -959,11 +968,20 @@ def test_cli_install_local_catalog_guidance_is_operational(
     tmp_path, catalog, store, monkeypatch, capsys
 ):
     transport = Transport({})
-    monkeypatch.setattr(
-        pipeline_cli,
-        "_make_policy",
-        lambda allow_network: RemoteResourcePolicy(transport=transport, resolver=Resolver()),
-    )
+
+    def make_policy(allow_network, *, response_bytes=None, allowed_origins=()):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=Resolver(),
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
     monkeypatch.setattr(pipeline_cli._Context, "catalog", lambda self: catalog)
     cache = tmp_path / "cache"
     code = run_cli(
@@ -1019,11 +1037,20 @@ def test_catalog_check_suggests_install_without_calling_it(
 
     monkeypatch.setattr(bundle_module, "install_bundle", forbidden_install)
     transport = Transport({})
-    monkeypatch.setattr(
-        pipeline_cli,
-        "_make_policy",
-        lambda allow_network: RemoteResourcePolicy(transport=transport, resolver=Resolver()),
-    )
+
+    def make_policy(allow_network, *, response_bytes=None, allowed_origins=()):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=Resolver(),
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
     monkeypatch.setattr(
         pipeline_cli,
         "_make_provider_registry",
