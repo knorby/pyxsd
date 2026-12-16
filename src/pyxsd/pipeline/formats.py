@@ -219,6 +219,16 @@ def _association_evidence(report: AssociationReport) -> Iterable[DetectionEviden
             yield DetectionEvidence("association", association.content, 0, association.target)
 
 
+def _zip_members(binary: bytes) -> frozenset[str]:
+    from pyxsd.formats.package import PackageContents, PackageError, PackageLimitError
+
+    try:
+        package = PackageContents.from_bytes(binary)
+    except (PackageError, PackageLimitError):
+        return frozenset()
+    return frozenset(entry.name for entry in package.entries)
+
+
 def _observations(
     record: FormatRecord,
     media: str,
@@ -327,6 +337,7 @@ class FormatRegistry:
         root = node.root_element if isinstance(node, XdmDocument) else node
         representations = {representation}
         members: frozenset[str] = frozenset()
+        zip_members: frozenset[str] | None = None
         if document.resources is not None:
             members = frozenset(resource.uri for resource in document.resources.resources)
             representations.add("resource-package")
@@ -336,6 +347,18 @@ class FormatRegistry:
             if record.representation not in representations:
                 continue
             evidence = list(_observations(record, media, source_path, root, binary, members))
+            if (
+                record.package_members
+                and binary is not None
+                and binary.startswith(_MAGIC_PREFIXES["application/zip"])
+            ):
+                if zip_members is None:
+                    zip_members = _zip_members(binary)
+                if zip_members.issuperset(record.package_members):
+                    evidence.extend(
+                        DetectionEvidence("package-member", member, 40, "zip-central-directory")
+                        for member in record.package_members
+                    )
             record_id = record.id
             probe = self._probes.get(record_id)
             if probe is not None:
