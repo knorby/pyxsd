@@ -159,8 +159,8 @@ def test_catalog_project_declares_exact_extras_and_entry_points():
     assert project["dependencies"] == []
     assert project["optional-dependencies"] == {
         "reportlab": ["reportlab>=4,<5"],
-        "weasyprint": ["weasyprint>=62,<70"],
-        "xrechnung": ["reportlab>=4,<5", "weasyprint>=62,<70"],
+        "weasyprint": ["weasyprint>=70,<71"],
+        "xrechnung": ["reportlab>=4,<5", "weasyprint>=70,<71"],
     }
     assert project["license"] == "BSD-3-Clause"
     assert project["entry-points"]["pyxsd.catalog"] == {"official": "pyxsd_catalog.manifests"}

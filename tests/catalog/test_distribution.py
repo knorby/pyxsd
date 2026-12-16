@@ -125,8 +125,8 @@ def test_project_declares_a_dependency_free_catalog_distribution():
     assert project["dependencies"] == []
     assert project["optional-dependencies"] == {
         "reportlab": ["reportlab>=4,<5"],
-        "weasyprint": ["weasyprint>=62,<70"],
-        "xrechnung": ["reportlab>=4,<5", "weasyprint>=62,<70"],
+        "weasyprint": ["weasyprint>=70,<71"],
+        "xrechnung": ["reportlab>=4,<5", "weasyprint>=70,<71"],
     }
     assert project["license"] == "BSD-3-Clause"
     assert project["license-files"] == ["LICENSE"]
@@ -304,9 +304,9 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         assert metadata.get_all("License-File") == ["LICENSE"]
         assert metadata.get_all("Requires-Dist") == [
             "reportlab<5,>=4; extra == 'reportlab'",
-            "weasyprint<70,>=62; extra == 'weasyprint'",
+            "weasyprint<71,>=70; extra == 'weasyprint'",
             "reportlab<5,>=4; extra == 'xrechnung'",
-            "weasyprint<70,>=62; extra == 'xrechnung'",
+            "weasyprint<71,>=70; extra == 'xrechnung'",
         ]
         assert metadata.get_all("Provides-Extra") == ["reportlab", "weasyprint", "xrechnung"]
 

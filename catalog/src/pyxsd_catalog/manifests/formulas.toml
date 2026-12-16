@@ -55,7 +55,7 @@ setup = { summary = "Prepare a Python environment with the WeasyPrint extra for 
 revision = "1"
 layer = "non-python"
 kind = "executable"
-requires = { executable = "weasyprint", version = ">=62" }
+requires = { executable = "weasyprint", version = ">=70,<71" }
 setup = { summary = "Install the WeasyPrint CLI where the executor can find it; a confinement profile is required before it can be used.", package = "weasyprint", channels = { homebrew = "brew install weasyprint", apt = "apt-get install weasyprint", manual = "https://doc.courtbouillon.org/weasyprint/stable/first_steps.html" } }
 
 [formulas.xhtml-pdf]

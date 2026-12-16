@@ -447,7 +447,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         "weasyprint-cli": (
             "non-python",
             "executable",
-            {"executable": "weasyprint", "version": ">=62"},
+            {"executable": "weasyprint", "version": ">=70,<71"},
         ),
     }
     for name, (layer, kind, requires) in requirements.items():
