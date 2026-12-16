@@ -135,7 +135,6 @@ def _packaged_catalog(catalog: Catalog, assets: SimpleNamespace) -> SimpleNamesp
         resolver=XmlCatalogResolver(parsed),
         data=data,
         source=view.source,
-        view=view,
     )
 
 
