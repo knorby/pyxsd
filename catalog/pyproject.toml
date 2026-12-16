@@ -33,6 +33,7 @@ official = "pyxsd_catalog.manifests"
 
 [project.entry-points."pyxsd.providers"]
 html5lib = "pyxsd_catalog.adapters.html5lib:provider"
+pandoc = "pyxsd_catalog.adapters.pandoc:provider"
 xhtml-resources = "pyxsd_catalog.adapters.xhtml:provider"
 weasyprint = "pyxsd_catalog.adapters.weasyprint:provider"
 xrechnung-reportlab = "pyxsd_catalog.adapters.xrechnung_reportlab:provider"

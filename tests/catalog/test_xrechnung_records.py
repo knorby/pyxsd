@@ -48,6 +48,7 @@ MANIFEST_FILES = (
     "formats.toml",
     "formulas.toml",
     "html5lib.toml",
+    "pandoc.toml",
     "profiles.toml",
     "providers.toml",
     "transforms.toml",
@@ -58,6 +59,7 @@ CSS_ACCENT = "#b00020"
 ADAPTER_MODULES = (
     "pyxsd_catalog.adapters",
     "pyxsd_catalog.adapters.html5lib",
+    "pyxsd_catalog.adapters.pandoc",
     "pyxsd_catalog.adapters.xhtml",
     "pyxsd_catalog.adapters.weasyprint",
     "pyxsd_catalog.adapters.xrechnung_reportlab",
@@ -168,6 +170,7 @@ EXPECTED_RECORDS = {
     cid("format", "xhtml"),
     cid("format", "xhtml-package"),
     cid("format", "html"),
+    cid("format", "pandoc-ast"),
     cid("format", "pdf"),
     cid("schema", "ubl-invoice-2.3"),
     cid("schema", "en16931-ubl-1.3.16"),
@@ -175,6 +178,7 @@ EXPECTED_RECORDS = {
     cid("profile", "xrechnung-invoice"),
     cid("provider", "xslt", "builtin-1"),
     cid("provider", "html5lib", "adapter-1"),
+    cid("provider", "pandoc", "adapter-1"),
     cid("provider", "xhtml-resources", "formula-1"),
     cid("provider", "weasyprint", "adapter-1"),
     cid("provider", "xrechnung-reportlab", "adapter-1"),
@@ -186,6 +190,7 @@ EXPECTED_RECORDS = {
     cid("requirement", "en16931-validation"),
     cid("requirement", "xrechnung-validation"),
     cid("requirement", "html5lib-python"),
+    cid("requirement", "pandoc"),
     cid("requirement", "reportlab-python"),
     cid("requirement", "weasyprint-python"),
     cid("requirement", "reportlab-runner"),
@@ -345,6 +350,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             "html5lib",
             ["parse.html5.xdm"],
         ),
+        "pandoc": ("adapter-1", "pyxsd-catalog", "pandoc", ["transform.pandoc"]),
         "xhtml-resources": (
             "formula-1",
             "pyxsd-catalog",
@@ -439,6 +445,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             "extra",
             {"distribution": "pyxsd-catalog", "extra": "html5lib"},
         ),
+        "pandoc": ("non-python", "executable", {"executable": "pandoc", "version": ">=3"}),
         "reportlab-python": (
             "python",
             "extra",
@@ -487,6 +494,18 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert isinstance(html5lib_requirement, RequirementRecord)
     assert html5lib_requirement.setup["extra"] == "html5lib"
     assert "pyxsd-catalog[html5lib]" in html5lib_requirement.setup["uvx"]
+    pandoc_requirement = get(catalog, cid("requirement", "pandoc"))
+    assert isinstance(pandoc_requirement, RequirementRecord)
+    assert pandoc_requirement.setup["package"] == "pandoc"
+    assert dict(pandoc_requirement.setup["channels"]) == {
+        "homebrew": "brew install pandoc",
+        "apt": "apt-get install pandoc",
+        "manual": "https://pandoc.org/installing.html",
+    }
+    pandoc_ast = get(catalog, cid("format", "pandoc-ast"))
+    assert isinstance(pandoc_ast, FormatRecord)
+    assert pandoc_ast.media_type == "application/vnd.pandoc.ast+json"
+    assert pandoc_ast.representation == "xdm-map"
 
 
 def test_xrechnung_profile_declares_invoice_valid_gate(official_catalog):

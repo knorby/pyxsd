@@ -1,0 +1,539 @@
+"""Exercise the Pandoc CLI contract with a real, deterministic subprocess."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import sys
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from tests.providers.provider_fakes import catalog_for
+
+from pyxsd.catalog import CatalogId, ProviderRecord, TransformRecord
+from pyxsd.pipeline import (
+    AdapterContext,
+    AdapterExecutionError,
+    CapabilityUnavailable,
+    DocumentProvenance,
+    FormatRef,
+    PipelineDocument,
+    SourceRef,
+    TransformAdapter,
+    TransformInput,
+)
+from pyxsd.pipeline.providers import ProviderExecutionContext
+from pyxsd.providers import ProviderContext, ProviderRegistry
+from pyxsd.schemaless import from_json
+from pyxsd.schemaless.json_xdm import xdm_to_native
+from pyxsd.xdm import as_xdm
+from pyxsd.xdm.nodes import XdmDocument
+from pyxsd.xsd_data_types import Base64Binary
+
+CATALOG_SRC = Path(__file__).resolve().parents[2] / "catalog" / "src"
+pytestmark = pytest.mark.skipif(not CATALOG_SRC.is_dir(), reason="catalog/ is not present")
+PROVIDER_ID = "catalog:pyxsd.official/provider/pandoc@adapter-1"
+AST_ID = "catalog:pyxsd.official/format/pandoc-ast@1"
+CAPABILITY = "transform.pandoc"
+MARKDOWN = FormatRef("text/markdown", representation="xdm-sequence")
+AST_FORMAT = FormatRef(
+    "application/vnd.pandoc.ast+json", catalog_id=AST_ID, representation="xdm-map"
+)
+XHTML = FormatRef("application/xhtml+xml", representation="xdm-document")
+DOCX = FormatRef(
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    representation="binary",
+)
+AST = {"pandoc-api-version": [1, 23], "meta": {}, "blocks": []}
+AST_BYTES = json.dumps(AST).encode()
+IMPORT = {"from": "markdown", "to": "json"}
+EXPORT = {"from": "json", "to": "html"}
+
+
+@pytest.fixture
+def pandoc_module(monkeypatch):
+    monkeypatch.syspath_prepend(str(CATALOG_SRC))
+    return importlib.import_module("pyxsd_catalog.adapters.pandoc")
+
+
+@pytest.fixture
+def fake_pandoc(tmp_path, monkeypatch):
+    executable = tmp_path / "pandoc"
+    config = tmp_path / "responses.json"
+    log = tmp_path / "calls.jsonl"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        f"with open({str(config)!r}, encoding='utf-8') as stream:\n"
+        "    config = json.load(stream)\n"
+        "args = sys.argv[1:]\n"
+        "response = config.get(args[0], config.get('conversion', {}))\n"
+        "data = sys.stdin.buffer.read()\n"
+        f"with open({str(log)!r}, 'a', encoding='utf-8') as stream:\n"
+        "    stream.write(json.dumps([args, data.hex(), os.getcwd(), os.listdir()]) + '\\n')\n"
+        "time.sleep(response.get('delay', 0))\n"
+        "sys.stdout.buffer.write(bytes.fromhex(response.get('stdout', '')))\n"
+        "sys.stderr.buffer.write(bytes.fromhex(response.get('stderr', '')))\n"
+        "sys.exit(response.get('status', 0))\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    def respond(**overrides):
+        responses = {
+            "--version": {"stdout": b"pandoc 3.14\nFeatures: +lua\n".hex()},
+            "--list-input-formats": {"stdout": b"markdown\nhtml\ndocx\njson\n".hex()},
+            "--list-output-formats": {"stdout": b"json\nhtml\ndocx\npdf\nchunkedhtml\n".hex()},
+            "conversion": {"stdout": AST_BYTES.hex()},
+        }
+        responses.update(overrides)
+        config.write_text(json.dumps(responses), encoding="utf-8")
+
+    def calls():
+        return (
+            [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            if (log.exists())
+            else []
+        )
+
+    respond()
+    return SimpleNamespace(executable=executable, respond=respond, calls=calls)
+
+
+def probe_context(paths=None, *, timeout=10.0, environment=None):
+    return ProviderContext(
+        CatalogId.parse(PROVIDER_ID), paths or {}, (), environment or {}, timeout, "test"
+    )
+
+
+def transform_record(settings, *, exporting=False):
+    return TransformRecord(
+        "pyxsd.official",
+        "convert",
+        "1",
+        input="format/pandoc-ast@1" if exporting else "format/markdown@1",
+        output="format/converted@1" if exporting else "format/pandoc-ast@1",
+        provider=PROVIDER_ID,
+        capability=CAPABILITY,
+        settings=settings,
+    )
+
+
+def build(module, settings, target=AST_FORMAT, *, exporting=False, **context):
+    return module.PandocProvider().transform(
+        transform_record(settings, exporting=exporting),
+        resources={},
+        context=ProviderExecutionContext(output_format=target, **{"transport": "cli", **context}),
+    )
+
+
+def document(xdm, format=MARKDOWN):
+    return PipelineDocument(xdm, format, provenance=DocumentProvenance(SourceRef("source")))
+
+
+def convert(adapter, document):
+    assert isinstance(adapter, TransformAdapter)
+    return adapter.transform(TransformInput(document, {}, {}), AdapterContext("convert"))
+
+
+def test_registry_caches_probe_and_reports_only_observed_capability(pandoc_module, fake_pandoc):
+    record = ProviderRecord(
+        "pyxsd.official",
+        "pandoc",
+        "adapter-1",
+        kind="python",
+        distribution="pyxsd-catalog",
+        entry_point="pandoc",
+        capabilities=(CAPABILITY,),
+    )
+    registry = ProviderRegistry(
+        catalog=catalog_for(record),
+        entry_points=lambda: (),
+        paths={PROVIDER_ID: {"pandoc": str(fake_pandoc.executable)}},
+    )
+    registry.register(record, pandoc_module.provider)
+    probe = registry.probe(record)
+    assert probe.available
+    assert probe.capabilities == frozenset({CAPABILITY})
+    assert (probe.observed_name, probe.observed_version) == ("pandoc", "3.14")
+    assert probe.details["input_formats"] == "markdown\nhtml\ndocx\njson"
+    assert probe.details["output_formats"] == "json\nhtml\ndocx\npdf\nchunkedhtml"
+    assert registry.probe(record) is probe
+    assert [call[0] for call in fake_pandoc.calls()] == [
+        ["--version"],
+        ["--list-input-formats"],
+        ["--list-output-formats"],
+    ]
+    registry.configure(record.id, paths={"pandoc": str(fake_pandoc.executable) + "-missing"})
+    assert not registry.probe(record).available
+
+
+@pytest.mark.parametrize(
+    ("command", "response", "message"),
+    [
+        ("--version", {"stdout": b"pandoc 2.19\n".hex()}, "Pandoc 3"),
+        ("--version", {"stdout": b"unrecognized\n".hex()}, "version"),
+        ("--version", {"stdout": b"\xff".hex()}, "UTF-8"),
+        ("--list-input-formats", {"stdout": b"".hex()}, "formats"),
+        ("--list-output-formats", {"status": 7, "stderr": b"failed".hex()}, "status 7"),
+        ("--version", {"stdout": (b"x" * 65537).hex()}, "stdout"),
+    ],
+)
+def test_failed_probe_has_remediation(pandoc_module, fake_pandoc, command, response, message):
+    fake_pandoc.respond(**{command: response})
+    probe = pandoc_module.provider().probe(probe_context())
+    assert not probe.available
+    assert not probe.capabilities
+    assert message in probe.details["error"]
+    assert "Install Pandoc 3" in probe.remediation.summary
+
+
+def test_probe_does_not_start_without_time_budget(pandoc_module, fake_pandoc):
+    probe = pandoc_module.provider().probe(probe_context(timeout=0.01))
+    assert not probe.available
+    assert "time budget" in probe.details["error"]
+    assert fake_pandoc.calls() == []
+
+
+def test_probe_refuses_platform_without_bounded_process_support(
+    pandoc_module, fake_pandoc, monkeypatch
+):
+    monkeypatch.setattr(pandoc_module, "os", SimpleNamespace(name="nt"))
+    provider = pandoc_module.provider()
+    assert not provider.supports_transport("cli", None)
+    probe = provider.probe(probe_context())
+    assert not probe.available
+    assert "requires POSIX" in probe.details["error"]
+    assert fake_pandoc.calls() == []
+
+
+def test_import_argv_stdin_version_and_isolation(pandoc_module, fake_pandoc):
+    source = document(as_xdm("# Café\n--filter=ignore"))
+    settings = {**IMPORT, "standalone": True, "extensions": ["+smart", "-raw_html"]}
+    adapter = build(pandoc_module, settings)
+    assert isinstance(adapter, pandoc_module.PandocImportAdapter)
+    one = convert(adapter, source)
+    two = convert(adapter, source)
+    assert one.format == replace(AST_FORMAT, version="1.23") == two.format
+    assert one.provenance.parents == (source.provenance,)
+    assert one.provenance.action_id == "convert"
+    assert xdm_to_native(one.xdm) == AST
+    conversions = [call for call in fake_pandoc.calls() if call[0][0] == "--sandbox"]
+    assert len(conversions) == 2
+    for args, stdin, cwd, files in conversions:
+        assert args == [
+            "--sandbox",
+            "--from=markdown+smart-raw_html",
+            "--to=json",
+            "-o",
+            "-",
+            "--standalone",
+        ]
+        assert bytes.fromhex(stdin) == "# Café\n--filter=ignore".encode()
+        assert files == []
+        assert not Path(cwd).exists()
+    assert conversions[0][2] != conversions[1][2]
+
+
+@pytest.mark.parametrize(
+    ("xdm", "message"),
+    [
+        ((), "requires one"),
+        (as_xdm(42), "requires one"),
+        (XdmDocument.parse(b"<p><!--comment--></p>").root_element.children, "requires one"),
+        (as_xdm("\ud800"), "could not encode"),
+    ],
+)
+def test_import_rejects_incompatible_source_before_any_process(
+    pandoc_module, fake_pandoc, xdm, message
+):
+    with pytest.raises(AdapterExecutionError, match=message):
+        convert(build(pandoc_module, IMPORT), document(xdm))
+    assert fake_pandoc.calls() == []
+
+
+def test_import_uses_canonical_ast_format_without_runtime_target(pandoc_module, fake_pandoc):
+    result = convert(build(pandoc_module, IMPORT, target=None), document(as_xdm("source")))
+    assert result.format == replace(pandoc_module.PANDOC_AST_FORMAT, version="1.23")
+    assert result.format.representation == "xdm-map"
+    assert result.format.media_type == AST_FORMAT.media_type
+
+
+@pytest.mark.parametrize("source_kind", ["binary", "text-node", "element"])
+def test_import_accepts_native_source_payloads(pandoc_module, fake_pandoc, source_kind):
+    root = XdmDocument.parse(b"<p>hello</p>").root_element
+    inputs = {
+        "binary": ("docx", as_xdm(b"PK\x00\xff"), b"PK\x00\xff"),
+        "text-node": ("markdown", root.children, b"hello"),
+        "element": ("html", (root,), b"<p>hello</p>"),
+    }
+    reader, xdm, expected = inputs[source_kind]
+    convert(build(pandoc_module, {"from": reader, "to": "json"}), document(xdm))
+    assert bytes.fromhex(fake_pandoc.calls()[-1][1]) == expected
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"to": "json"},
+        {"from": "markdown"},
+        *(
+            {**IMPORT, key: "unsafe"}
+            for key in (
+                "filter",
+                "lua-filter",
+                "template",
+                "defaults",
+                "include-in-header",
+                "include-before-body",
+                "include-after-body",
+                "extract-media",
+                "resource-path",
+                "no-check-certificate",
+                "pdf-engine",
+                "url",
+                "args",
+            )
+        ),
+        {**IMPORT, "from": "https://example.test/source"},
+        {**IMPORT, "from": "markdown;another-command"},
+        {**IMPORT, "to": "./writer.lua"},
+        {**IMPORT, "from": "markdown+raw_html"},
+        {**IMPORT, "to": "pdf"},
+        {**IMPORT, "standalone": 1},
+        {**IMPORT, "extensions": "+smart"},
+        {**IMPORT, "extensions": ["--filter", "+valid argument"]},
+        {**IMPORT, "extensions": [1]},
+        {**IMPORT, "limits": 2},
+        {**IMPORT, "limits": {"unknown": 2}},
+        {**IMPORT, "limits": {"max_stdin_bytes": 0}},
+    ],
+)
+def test_rejects_non_allowlisted_settings_before_any_process(pandoc_module, fake_pandoc, settings):
+    with pytest.raises(AdapterExecutionError, match="Pandoc"):
+        build(pandoc_module, settings)
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "target"),
+    [
+        ({"from": "markdown", "to": "html"}, XHTML),
+        ({"from": "json", "to": "json"}, AST_FORMAT),
+        (EXPORT, AST_FORMAT),
+        (IMPORT, replace(AST_FORMAT, representation="binary")),
+        (IMPORT, XHTML),
+        (EXPORT, FormatRef("application/pdf", representation="binary")),
+        (EXPORT, replace(XHTML, representation="resource-package")),
+        (EXPORT, None),
+        ({"from": "json", "to": "chunkedhtml"}, XHTML),
+    ],
+)
+def test_rejects_incompatible_ports_before_any_process(
+    pandoc_module, fake_pandoc, settings, target
+):
+    with pytest.raises(AdapterExecutionError, match="Pandoc"):
+        build(pandoc_module, settings, target)
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize("transport", [None, "in-process", "runner", "service"])
+def test_only_cli_transport_is_supported(pandoc_module, fake_pandoc, transport):
+    provider = pandoc_module.provider()
+    assert provider.supports_transport("cli", None)
+    assert provider.supports_transport("cli", None, probe_context())
+    assert not provider.supports_transport(transport, None)
+    with pytest.raises(CapabilityUnavailable, match="cli"):
+        build(pandoc_module, IMPORT, transport=transport)
+    assert fake_pandoc.calls() == []
+
+
+def test_explicit_executable_override_never_falls_back(pandoc_module, fake_pandoc):
+    paths = {"pandoc": "pandoc"}  # An override is a file path, not a search command.
+    provider = pandoc_module.provider()
+    assert not provider.probe(probe_context(paths)).available
+    assert not provider.supports_transport("cli", None, probe_context(paths))
+    with pytest.raises(CapabilityUnavailable, match="absolute executable path"):
+        build(pandoc_module, IMPORT, paths=paths)
+    assert fake_pandoc.calls() == []
+
+
+def test_executable_lost_after_adapter_preparation(pandoc_module, fake_pandoc):
+    adapter = build(pandoc_module, IMPORT)
+    fake_pandoc.executable.chmod(0o644)
+    with pytest.raises(CapabilityUnavailable, match="not executable") as caught:
+        convert(adapter, document(as_xdm("hello")))
+    assert caught.value.remediation is not None
+    assert isinstance(caught.value.__cause__, AdapterExecutionError)
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "target", "message"),
+    [
+        ({"from": "rst", "to": "json"}, AST_FORMAT, "reader 'rst'"),
+        ({"from": "json", "to": "rst"}, XHTML, "writer 'rst'"),
+    ],
+)
+def test_requires_observed_reader_and_writer(pandoc_module, fake_pandoc, settings, target, message):
+    source = document(as_xdm("hello")) if target == AST_FORMAT else ast_document()
+    with pytest.raises(CapabilityUnavailable, match=message):
+        convert(build(pandoc_module, settings, target), source)
+    assert len(fake_pandoc.calls()) == 3
+    assert all("--sandbox" not in call[0] for call in fake_pandoc.calls())
+
+
+@pytest.mark.parametrize(
+    ("response", "limits", "message"),
+    [
+        ({"status": 9, "stderr": b"cannot convert\xff".hex()}, {}, "status 9.*cannot convert"),
+        ({"delay": 5}, {"max_time_seconds": 0.2}, "timeout"),
+        ({"stdout": (b"x" * 16384).hex()}, {"max_stdout_bytes": 8}, "stdout"),
+        ({"stderr": (b"x" * 16384).hex()}, {"max_stderr_bytes": 8}, "stderr"),
+    ],
+)
+def test_execution_failure_is_operational(pandoc_module, fake_pandoc, response, limits, message):
+    fake_pandoc.respond(conversion=response)
+    with pytest.raises(AdapterExecutionError, match=message) as caught:
+        convert(build(pandoc_module, {**IMPORT, "limits": limits}), document(as_xdm("hello")))
+    assert caught.value.reason == "conversion"
+    assert not hasattr(caught.value, "report")
+    assert len([call for call in fake_pandoc.calls() if "--sandbox" in call[0]]) <= 1
+
+
+def test_stdin_budget_applies_before_probe_or_conversion(pandoc_module, fake_pandoc):
+    with pytest.raises(AdapterExecutionError, match=r"stdin.*2"):
+        convert(
+            build(
+                pandoc_module,
+                {**IMPORT, "limits": {"max_stdin_bytes": 3}},
+                budgets={"max_stdin_bytes": 2, "unrelated": 0},
+            ),
+            document(as_xdm("é!")),
+        )
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error", "message"),
+    [
+        ("max_stdin_bytes", True, TypeError, "max_stdin_bytes"),
+        ("max_stdin_bytes", 0, ValueError, "max_stdin_bytes"),
+        ("max_stdout_bytes", -1, ValueError, "max_stdout_bytes"),
+        ("max_stderr_bytes", 0.1, TypeError, "max_stderr_bytes"),
+        ("max_time_seconds", 0, ValueError, "timeout_seconds"),
+        ("max_time_seconds", float("inf"), ValueError, "timeout_seconds"),
+    ],
+)
+def test_limits_validate_all_fields(pandoc_module, field, value, error, message):
+    with pytest.raises(error, match=message):
+        pandoc_module.PandocLimits(**{field: value})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{",
+        b"\xff",
+        b"[]",
+        b"{}",
+        b'{"pandoc-api-version": [1, 23], "x": NaN}',
+        b'{"pandoc-api-version": [1], "pandoc-api-version": [2]}',
+        *(
+            json.dumps({**AST, "pandoc-api-version": value}).encode()
+            for value in ([], [True], [-1], [1.0], "1.23")
+        ),
+        json.dumps({**AST, "meta": []}).encode(),
+        json.dumps({**AST, "blocks": {}}).encode(),
+    ],
+)
+def test_import_rejects_malformed_ast(pandoc_module, fake_pandoc, payload):
+    fake_pandoc.respond(conversion={"stdout": payload.hex()})
+    with pytest.raises(AdapterExecutionError, match="Pandoc AST") as caught:
+        convert(build(pandoc_module, IMPORT), document(as_xdm("hello")))
+    assert caught.value.reason == "conversion"
+
+
+def test_import_rejects_declared_api_version_mismatch(pandoc_module, fake_pandoc):
+    with pytest.raises(AdapterExecutionError, match=r"1\.23.*2\.0"):
+        convert(
+            build(pandoc_module, IMPORT, replace(AST_FORMAT, version="2.0")),
+            document(as_xdm("hello")),
+        )
+
+
+def ast_document(version="1.23", payload=AST_BYTES):
+    return document(from_json(payload).to_xdm(), replace(AST_FORMAT, version=version))
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_export_uses_native_json_and_declared_payload_type(pandoc_module, fake_pandoc, binary):
+    writer, target, output = (
+        ("docx", DOCX, b"PK\x00\xff")
+        if binary
+        else (
+            "html",
+            XHTML,
+            "<p>Café</p>".encode(),
+        )
+    )
+    fake_pandoc.respond(conversion={"stdout": output.hex()})
+    adapter = build(
+        pandoc_module,
+        {**EXPORT, "to": writer, "extensions": ["-smart"]},
+        target,
+        exporting=True,
+    )
+    assert isinstance(adapter, pandoc_module.PandocExportAdapter)
+    source = ast_document()
+    converted = convert(adapter, source)
+    assert converted.format == target
+    assert converted.provenance.parents == (source.provenance,)
+    (item,) = converted.xdm
+    if binary:
+        assert isinstance(item.value, Base64Binary)
+        assert item.value.to_bytes() == output
+    else:
+        assert item.value == output.decode()
+    args, stdin, *_ = fake_pandoc.calls()[-1]
+    assert args == ["--sandbox", "--from=json", f"--to={writer}-smart", "-o", "-"]
+    assert json.loads(bytes.fromhex(stdin)) == AST
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (lambda: ast_document("2.0"), r"1\.23.*2\.0"),
+        (lambda: ast_document(payload=b"{}"), "Pandoc AST"),
+        (lambda: document((XdmDocument.parse(b"<a/>"),), AST_FORMAT), "Pandoc AST"),
+        (lambda: document(as_xdm("hello")), "Pandoc AST"),
+    ],
+)
+def test_export_rejects_bad_input_before_any_process(pandoc_module, fake_pandoc, source, message):
+    with pytest.raises(AdapterExecutionError, match=message):
+        convert(build(pandoc_module, EXPORT, XHTML, exporting=True), source())
+    assert fake_pandoc.calls() == []
+
+
+def test_export_rejects_non_utf8_text_result(pandoc_module, fake_pandoc):
+    fake_pandoc.respond(conversion={"stdout": b"\xff".hex()})
+    with pytest.raises(AdapterExecutionError, match="UTF-8"):
+        convert(build(pandoc_module, EXPORT, XHTML, exporting=True), ast_document(version=None))
+
+
+def test_real_pandoc_round_trip(pandoc_module):
+    probe = pandoc_module.provider().probe(probe_context())
+    if not probe.available:
+        message = f"{probe.remediation.summary} {probe.details['error']}"
+        if os.environ.get("PYXSD_REQUIRE_PANDOC") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
+    ast = convert(build(pandoc_module, IMPORT), document(as_xdm("# Café")))
+    rendered = convert(build(pandoc_module, EXPORT, XHTML, exporting=True), ast)
+    assert ast.format.version
+    assert "Café</h1>" in rendered.xdm[0].value

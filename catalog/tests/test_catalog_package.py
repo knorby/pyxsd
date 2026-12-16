@@ -19,6 +19,7 @@ from pyxsd.catalog import Catalog
 NS = "catalog:pyxsd.official"
 PROVIDER_ENTRY_POINTS = {
     "html5lib": "pyxsd_catalog.adapters.html5lib:provider",
+    "pandoc": "pyxsd_catalog.adapters.pandoc:provider",
     "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
     "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
     "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
@@ -67,6 +68,8 @@ def test_discover_loads_official_records_and_sentinel():
     assert f"{NS}/profile/xrechnung-invoice@1" in record_ids
     assert f"{NS}/format/html@1" in record_ids
     assert f"{NS}/requirement/html5lib-python@1" in record_ids
+    assert f"{NS}/format/pandoc-ast@1" in record_ids
+    assert f"{NS}/requirement/pandoc@1" in record_ids
     for name in PROVIDER_ENTRY_POINTS:
         assert any(
             str(record_id).startswith(f"{NS}/provider/{name}@") for record_id in record_ids

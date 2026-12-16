@@ -170,6 +170,7 @@ def test_catalog_project_declares_exact_extras_and_entry_points():
     assert project["entry-points"]["pyxsd.catalog"] == {"official": "pyxsd_catalog.manifests"}
     assert project["entry-points"]["pyxsd.providers"] == {
         "html5lib": "pyxsd_catalog.adapters.html5lib:provider",
+        "pandoc": "pyxsd_catalog.adapters.pandoc:provider",
         "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
         "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
         "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
@@ -178,8 +179,11 @@ def test_catalog_project_declares_exact_extras_and_entry_points():
         manifest = tomllib.load(stream)
     with (CATALOG_SRC / "pyxsd_catalog/manifests/html5lib.toml").open("rb") as stream:
         html5lib_manifest = tomllib.load(stream)
+    with (CATALOG_SRC / "pyxsd_catalog/manifests/pandoc.toml").open("rb") as stream:
+        pandoc_manifest = tomllib.load(stream)
     assert manifest["providers"]["xslt"]["entry_point"] == "pyxsd.pipeline.xslt:XsltProvider"
     assert html5lib_manifest["providers"]["html5lib"]["entry_point"] == "html5lib"
+    assert pandoc_manifest["providers"]["pandoc"]["entry_point"] == "pandoc"
     assert manifest["providers"]["xhtml-resources"]["entry_point"] == "xhtml-resources"
     assert manifest["providers"]["weasyprint"]["entry_point"] == "weasyprint"
     assert manifest["providers"]["xrechnung-reportlab"]["entry_point"] == "xrechnung-reportlab"
