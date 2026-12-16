@@ -62,6 +62,16 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   TOML, project explicitly into XML or JSON, and validate the projected JSON
   against Draft 2020-12.
 
+### Changed
+
+- Refreshed runtime, optional-integration, documentation, and CI tooling
+  dependencies to current allowed resolutions, including PyArrow 26, Pydantic
+  2.14, MCP 2.3, mypy 2.5.0, Ruff 0.17.7, pytest 9.2.0, and Sphinx 9.x. The
+  catalog's `weasyprint` and `xrechnung` extras now require WeasyPrint 70 and
+  ReportLab 5, closing the reported WeasyPrint advisories. Both `uv.lock` and
+  `catalog/uv.lock` are tracked, CI verifies both lockfiles and runs locked
+  installs, and external GitHub Actions are pinned to immutable commit SHAs.
+
 ## [1.5.0] - 2026-12-04
 
 ### Added

@@ -78,6 +78,27 @@ every hook without installing the git hooks:
 `uv run pre-commit run --all-files`.
 Python 3.11 is the floor; CI tests 3.11–3.15.
 
+### Lockfiles and dependency resolution
+
+Both `uv.lock` at the repository root and `catalog/uv.lock` for the separate
+official catalog package are tracked. After changing a dependency in
+`pyproject.toml`, run `uv lock` from the repository root; to move a single
+package, use `uv lock --upgrade-package NAME`. After changing
+`catalog/pyproject.toml`, run `uv lock` inside `catalog/` and refresh the root
+lock as well so its path dependency on the catalog stays current. Verify both
+locks with:
+
+```bash
+uv lock --check
+(cd catalog && uv lock --check)
+```
+
+CI runs these same checks. Locked CI jobs install and run with `--locked`, so a
+stale lockfile fails instead of silently resolving a new version. The
+optional-integration minimum and current jobs build the wheel and resolve clean
+environments outside the lockfiles so the declared floors and latest releases
+stay covered.
+
 ### Optional corpora and validation gates
 
 The default test run skips opt-in oracle and XSTS tests, and downloaded-schema
