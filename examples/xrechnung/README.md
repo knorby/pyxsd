@@ -134,14 +134,18 @@ elements, order, cardinality, lexical datatypes — not that the invoice is a
 legal XRechnung. Documents that fail XRechnung rule validation routinely
 pass the XSD, and a CIUS can only narrow, never widen, the schema.
 
-The official catalog's XRechnung profile runs the EN 16931 and XRechnung
-Schematron rules. Use [KoSIT's validator configuration](https://github.com/itplr-kosit/validator-configuration-xrechnung)
+The official catalog's XRechnung profile and formula run the EN 16931 and
+XRechnung Schematron rules; see the
+[official catalog documentation](../../catalog/README.md). Use
+[KoSIT's validator configuration](https://github.com/itplr-kosit/validator-configuration-xrechnung)
 when you need KoSIT's scenario selection and aggregate report.
 
 ## Limits
 
-- Only the XSD is compiled; Schematron, signature validation, and PDF/A-3
-  packaging are out of scope.
+- These example scripts compile only the XSD and render from it; Schematron
+  validation is provided by the official catalog's XRechnung profile and
+  formula, not by these scripts. Signature validation and PDF/A-3 packaging
+  remain out of scope.
 - `ext:UBLExtensions` and signature fragments are not rendered.
 - CII (`rsm:CrossIndustryInvoice`, ZUGFeRD/Factur-X) is a different document
   model and does not validate against any UBL schema.

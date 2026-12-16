@@ -103,7 +103,11 @@ caveats.
 
 ## Sources and licensing
 
-For the five manifest-based families, see `SOURCES.md` for provenance,
-attribution, and license evidence. Default artifacts go in `out/`.
-DOCX documents its separate fetcher and paths in its README. Keep downloaded
-schemas, sample corpora, and generated artifacts out of version control.
+For CityGML, BPMN, OpenDRIVE, and MusicXML, each family's `sources.py`
+downloader installs from its own pinned `sources.toml` and `.cache/`; see
+`SOURCES.md` for provenance, attribution, and license evidence. XRechnung
+resolves its pinned resources through verified catalog resources; see its
+`SOURCES.md` and the official catalog manifests. Default artifacts go in
+`out/`. DOCX documents its separate fetcher and paths in its README. Keep
+downloaded schemas, sample corpora, and generated artifacts out of version
+control.
