@@ -28,8 +28,8 @@ uv run pytest tests/test_schema_api.py -q  # narrow feedback while editing
 uv run python scripts/test_suite.py core -- -n auto --dist loadfile  # affected suite
 uv run python scripts/test_suite.py all -- -n auto --dist loadfile --cov --cov-branch --cov-report=term-missing  # pre-PR gate
 uv run coverage report --show-missing     # inspect combined pre-PR coverage
-uvx ruff@0.16.6 check .      # lint
-uvx ruff@0.16.6 format --check .
+uvx ruff@0.17.7 check .      # lint
+uvx ruff@0.17.7 format --check .
 uv run mypy src/pyxsd        # type check
 uv run python tests/report_conformance.py  # suite-inspired conformance report
 uv run python -m tests.conformance.run     # real-schema conformance + benchmarks

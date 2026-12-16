@@ -13,8 +13,8 @@
      commands you did not run. -->
 
 - [ ] `uv run python scripts/test_suite.py all -- -n auto --dist loadfile --cov --cov-branch --cov-report=term-missing` passes
-- [ ] `uvx ruff@0.16.6 check .` passes
-- [ ] `uvx ruff@0.16.6 format --check .` passes
+- [ ] `uvx ruff@0.17.7 check .` passes
+- [ ] `uvx ruff@0.17.7 format --check .` passes
 - [ ] `uv run mypy src/pyxsd` passes
 - [ ] `uv run pre-commit run --all-files` passes
 - [ ] Bug fixes include a test that failed before and passes now
