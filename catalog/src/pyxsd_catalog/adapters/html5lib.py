@@ -18,6 +18,7 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 
+from pyxsd.namespaces import XSD_NS
 from pyxsd.pipeline.adapters import AdapterContext, ImportOutcome
 from pyxsd.pipeline.documents import Occurrence, PipelineDocument
 from pyxsd.pipeline.errors import (
@@ -29,7 +30,6 @@ from pyxsd.pipeline.values import DocumentProvenance, FormatRef
 from pyxsd.providers.base import ProviderProbe
 from pyxsd.xdm import XdmAtomic
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
-from pyxsd.xsd_data_types import Base64Binary
 
 if TYPE_CHECKING:
     from pyxsd.providers.base import ProviderContext
@@ -47,6 +47,7 @@ _CAPABILITY = "parse.html5.xdm"
 _ADAPTER_ID = "import.html5.xdm"
 _XHTML_NS = "http://www.w3.org/1999/xhtml"
 _REMEDIATION_SUMMARY = "Install html5lib with the pyxsd-catalog[html5lib] extra."
+_STRING_ATOMIC_TYPES = frozenset((f"{{{XSD_NS}}}string", f"{{{XSD_NS}}}untypedAtomic"))
 
 #: The runtime format of an imported HTML document.
 HTML_FORMAT = FormatRef("text/html", representation="xdm-document")
@@ -131,11 +132,7 @@ def _parser_version(module: Any) -> str:
 
 
 def _html_text(item: Any, context: AdapterContext, adapter_id: str) -> str:
-    if (
-        isinstance(item, XdmAtomic)
-        and isinstance(item.value, str)
-        and not isinstance(item.value, Base64Binary)
-    ):
+    if isinstance(item, XdmAtomic) and item.type_name in _STRING_ATOMIC_TYPES:
         return item.string_value
     if isinstance(item, XdmNode) and item.kind is NodeKind.TEXT:
         return item.string_value
@@ -191,16 +188,139 @@ def _encoding_evidence(module: Any, text: str, tree: ET.Element) -> str:
     return "utf-8"
 
 
-def _parse_html(module: Any, text: str, source_name: str) -> tuple[XdmDocument, HtmlImportReport]:
+def _valid_xml_char(char: str) -> bool:
+    code = ord(char)
+    return (
+        code in (0x9, 0xA, 0xD)
+        or 0x20 <= code <= 0xD7FF
+        or 0xE000 <= code <= 0xFFFD
+        or 0x10000 <= code <= 0x10FFFF
+    )
+
+
+def _xml_text(value: str) -> str:
+    return "".join(char for char in value if _valid_xml_char(char))
+
+
+def _valid_name_start(char: str) -> bool:
+    code = ord(char)
+    return (
+        code == 0x5F
+        or 0x41 <= code <= 0x5A
+        or 0x61 <= code <= 0x7A
+        or 0xC0 <= code <= 0xD6
+        or 0xD8 <= code <= 0xF6
+        or 0xF8 <= code <= 0x2FF
+        or 0x370 <= code <= 0x37D
+        or 0x37F <= code <= 0x1FFF
+        or 0x200C <= code <= 0x200D
+        or 0x2070 <= code <= 0x218F
+        or 0x2C00 <= code <= 0x2FEF
+        or 0x3001 <= code <= 0xD7FF
+        or 0xF900 <= code <= 0xFDCF
+        or 0xFDF0 <= code <= 0xFFFD
+        or 0x10000 <= code <= 0xEFFFF
+    )
+
+
+def _valid_name_char(char: str) -> bool:
+    code = ord(char)
+    return (
+        _valid_name_start(char)
+        or code in (0x2D, 0x2E)
+        or 0x30 <= code <= 0x39
+        or code == 0xB7
+        or 0x300 <= code <= 0x36F
+        or 0x203F <= code <= 0x2040
+    )
+
+
+def _xml_ncname(name: str) -> str:
+    if not name:
+        return "_"
+    cleaned: list[str] = []
+    for index, char in enumerate(name):
+        if index == 0:
+            if _valid_name_start(char):
+                cleaned.append(char)
+            else:
+                cleaned.append("_")
+                if _valid_name_char(char):
+                    cleaned.append(char)
+        elif _valid_name_char(char):
+            cleaned.append(char)
+        else:
+            cleaned.append("_")
+    return "".join(cleaned)
+
+
+def _xml_tag(tag: str) -> str:
+    if tag.startswith("{") and "}" in tag:
+        uri, _, local = tag[1:].partition("}")
+        return f"{{{_xml_text(uri)}}}{_xml_ncname(local)}"
+    return _xml_ncname(tag)
+
+
+def _unique_attribute(attributes: dict[str, str], name: str) -> str:
+    if name not in attributes:
+        return name
+    suffix = 2
+    while f"{name}_{suffix}" in attributes:
+        suffix += 1
+    return f"{name}_{suffix}"
+
+
+def _comment_text(value: str) -> str:
+    text = _xml_text(value)
+    while "--" in text:
+        text = text.replace("--", "- -")
+    if text.endswith("-"):
+        text += " "
+    return text
+
+
+def _sanitize_tree(tree: ET.Element) -> None:
+    stack = [tree]
+    while stack:
+        element = stack.pop()
+        if element.tag is ET.Comment:
+            element.text = _comment_text(element.text or "")
+        else:
+            element.tag = _xml_tag(element.tag)
+            attributes: dict[str, str] = {}
+            for key, value in element.attrib.items():
+                name = _unique_attribute(attributes, _xml_tag(key))
+                attributes[name] = _xml_text(value)
+            element.attrib.clear()
+            element.attrib.update(attributes)
+            if element.text is not None:
+                element.text = _xml_text(element.text)
+        if element.tail is not None:
+            element.tail = _xml_text(element.tail)
+        stack.extend(reversed(list(element)))
+
+
+def _parse_html(
+    module: Any, text: str, source_name: str, adapter_id: str
+) -> tuple[XdmDocument, HtmlImportReport]:
+    original_text = text
     if text.startswith("\ufeff"):
         text = text[1:]
     parser = _make_parser(module)
     tree = parser.parse(text)
     issues = _issues(parser.errors)
-    encoding = _encoding_evidence(module, text, tree)
+    encoding = _encoding_evidence(module, original_text, tree)
     report = HtmlImportReport(_parser_version(module), encoding, issues)
-    xml = ET.tostring(tree, encoding="utf-8")
-    xdm = XdmDocument.parse(xml, source_name=source_name)
+    _sanitize_tree(tree)
+    try:
+        xml = ET.tostring(tree, encoding="utf-8")
+        xdm = XdmDocument.parse(xml, source_name=source_name)
+    except Exception as exc:
+        raise AdapterExecutionError(
+            f"HTML import could not convert the recovered tree to XDM: {exc}",
+            adapter_id=adapter_id,
+            reason="conversion",
+        ) from exc
     return xdm, report
 
 
@@ -208,8 +328,9 @@ def _parse_html(module: Any, text: str, source_name: str) -> tuple[XdmDocument, 
 class HtmlImportAdapter:
     """Import HTML text as an XHTML-namespaced XDM document with html5lib.
 
-    The selected occurrence item must be a text node or an ``xs:string``
-    atomic. The primary document format is
+    The selected occurrence item must be a text node or a genuine
+    ``xs:string``/``xs:untypedAtomic`` string atomic. The primary document
+    format is
     ``FormatRef("text/html", representation="xdm-document")`` and the native
     value is an :class:`HtmlImportReport` containing parser errors and
     encoding evidence. The recovered tree is produced by html5lib's HTML5
@@ -235,7 +356,7 @@ class HtmlImportAdapter:
             raise TypeError("context must be an AdapterContext")
         module = _load_html5lib()
         text = _html_text(occurrence.item, context, self.adapter_id)
-        xdm, report = _parse_html(module, text, occurrence.origin.source.source_id)
+        xdm, report = _parse_html(module, text, occurrence.origin.source.source_id, self.adapter_id)
         provenance = DocumentProvenance(
             occurrence.origin.source,
             (occurrence.origin,),

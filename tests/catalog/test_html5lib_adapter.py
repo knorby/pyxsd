@@ -39,6 +39,7 @@ from pyxsd.pipeline.executor import execute_plan
 from pyxsd.providers import ProviderContext, ProviderRegistry
 from pyxsd.xdm import XdmAtomic, as_xdm
 from pyxsd.xdm.nodes import NodeKind, XdmDocument
+from pyxsd.xsd_data_types import Date, HexBinary, NormalizedString
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CATALOG_SRC = REPO_ROOT / "catalog" / "src"
@@ -216,12 +217,118 @@ def test_report_snapshots_issue_inputs(adapter_module):
         ),
         ("<!DOCTYPE html><p>caf\u00e9", "utf-8"),
         ("\ufeff<!DOCTYPE html><p>caf\u00e9", "utf-8"),
+        (
+            '\ufeff<!DOCTYPE html><html><head><meta charset="windows-1252"></head>'
+            "<body>caf\u00e9</body></html>",
+            "utf-8",
+        ),
     ],
 )
 def test_encoding_declarations_are_reported_and_text_stays_faithful(adapter_module, html, encoding):
     result = _import(adapter_module, html)
     assert result.native.encoding == encoding
     assert "caf\u00e9" in result.document.tree.string_value
+    assert "\ufeff" not in result.document.tree.string_value
+
+
+def test_recovered_tree_sanitizes_xml_illegal_names_comments_and_characters(adapter_module):
+    html = (
+        "<p 1a=x>digits"
+        "<a:b>colon tag</a:b>"
+        '<span a:b=x a_b=y a_b_2=z title="a\x01b">control\x01\x0c'
+        "<b>tail</b>end\x01tail</span>"
+        "<!-- a -- b --><!--end--->"
+    )
+    result = _import(adapter_module, html)
+    root = result.document.tree.root_element
+    elements = {
+        node.local_name: node for node in root.document.descendants if node.kind is NodeKind.ELEMENT
+    }
+    paragraph = elements["p"]
+    assert {attribute.name: attribute.string_value for attribute in paragraph.attributes} == {
+        "_1a": "x"
+    }
+    assert "digits" in paragraph.string_value
+
+    colon_tag = elements["a_b"]
+    assert colon_tag.name == f"{{{XHTML_NS}}}a_b"
+    assert colon_tag.string_value == "colon tag"
+
+    span = elements["span"]
+    assert {attribute.name: attribute.string_value for attribute in span.attributes} == {
+        "a_b": "x",
+        "a_b_2": "y",
+        "a_b_2_2": "z",
+        "title": "ab",
+    }
+    assert span.string_value == "controltailendtail"
+
+    comments = [
+        node.string_value for node in root.document.descendants if node.kind is NodeKind.COMMENT
+    ]
+    assert comments
+    assert all("--" not in comment and not comment.endswith("-") for comment in comments)
+    assert result.native.issues
+    assert any("unexpected-char-in-comment" in issue.message for issue in result.native.issues)
+
+
+def test_xml_name_sanitization_helpers(adapter_module):
+    assert adapter_module._xml_tag("plain-name") == "plain-name"
+    assert adapter_module._xml_tag("{urn:test}ok") == "{urn:test}ok"
+    assert adapter_module._xml_tag("") == "_"
+    assert adapter_module._xml_tag("1bad:name") == "_1bad_name"
+    assert adapter_module._xml_tag("@x") == "_x"
+    assert adapter_module._xml_tag("{urn:test}b@d") == "{urn:test}b_d"
+    assert adapter_module._xml_text("ok\t\n\r") == "ok\t\n\r"
+    assert adapter_module._xml_text("a\x01b\x0cc\ud800d\ufffee") == "abcde"
+    assert adapter_module._comment_text("a--b-") == "a- -b- "
+    assert adapter_module._unique_attribute({}, "a") == "a"
+    assert adapter_module._unique_attribute({"a": "1", "a_2": "2"}, "a") == "a_3"
+
+
+def test_recovered_tree_conversion_failure_is_an_adapter_error(adapter_module, monkeypatch):
+    class BrokenXdm:
+        @staticmethod
+        def parse(*args, **kwargs):
+            raise RuntimeError("XML conversion failed")
+
+    monkeypatch.setattr(adapter_module, "XdmDocument", BrokenXdm)
+    adapter = adapter_module.HtmlImportAdapter("custom.html")
+    with pytest.raises(AdapterExecutionError) as caught:
+        adapter.import_occurrence(
+            _occurrence(as_xdm("<p>conversion failure</p>")[0]), AdapterContext("import")
+        )
+    assert caught.value.reason == "conversion"
+    assert caught.value.adapter_id == "custom.html"
+    assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+def test_html_and_untyped_string_atomics_are_accepted(adapter_module):
+    adapter = adapter_module.HtmlImportAdapter()
+    for item in (XdmAtomic.untyped_atomic("<p>untyped</p>"),):
+        result = adapter.import_occurrence(_occurrence(item), AdapterContext("import"))
+        assert result.document.tree.string_value == "untyped"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param(XdmAtomic.any_uri("https://example.test/page"), id="anyURI"),
+        pytest.param(XdmAtomic.typed(HexBinary("0a"), HexBinary), id="hexBinary"),
+        pytest.param(XdmAtomic.typed(Date("2026-01-01"), Date), id="date"),
+        pytest.param(
+            XdmAtomic.typed(NormalizedString("<p>normalized</p>"), NormalizedString),
+            id="normalizedString",
+        ),
+    ],
+)
+def test_non_string_atomic_types_are_rejected(adapter_module, item):
+    adapter = adapter_module.HtmlImportAdapter()
+    with pytest.raises(AdapterExecutionError) as caught:
+        adapter.import_occurrence(_occurrence(item), AdapterContext("import"))
+    assert caught.value.reason == "shape"
+    assert caught.value.adapter_id == "import.html5.xdm"
+    assert "HTML" in str(caught.value)
 
 
 def test_doctype_never_fetches_or_validates_and_reports_recovery(adapter_module, monkeypatch):
