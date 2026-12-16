@@ -121,6 +121,7 @@ def test_on_demand_source_budget_rejects_the_aggregate_before_publication(tmp_pa
     summary = "the resource exceeds ResourceLimits.source_bytes"
     assert str(caught.value) == summary
     assert caught.value.remediation.summary == summary
+    assert caught.value.remediation.configuration_keys == ("source_bytes",)
     assert_nothing_published(limited, catalog)
     with pytest.raises(ResourceUnavailable):
         CatalogResourcePolicy(catalog, remote, store=limited).read(REF, base=None, purpose="schema")
@@ -135,7 +136,7 @@ def test_bulk_fetch_source_budget_rejects_the_aggregate_before_publication(tmp_p
     policy = CatalogResourcePolicy(catalog, remote, store=limited, fetch_mode=FetchMode.ON_DEMAND)
     with pytest.raises(ResourceVerificationError) as caught:
         catalog.fetch([REF], limited, policy)
-    assert caught.value.remediation.configuration_keys == ()
+    assert caught.value.remediation.configuration_keys == ("source_bytes",)
     assert caught.value.remediation.summary == ("the resource exceeds ResourceLimits.source_bytes")
     assert_nothing_published(limited, catalog)
     assert transport.requests == [ROOT, MID]

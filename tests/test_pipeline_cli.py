@@ -563,6 +563,36 @@ def test_catalog_fetch_remote_with_allow_network_uses_cache_after(
     read_stdout_json(capsys)
 
 
+def test_catalog_fetch_remote_source_budget_names_cli_option(cli, workspace, monkeypatch, capsys):
+    transport = FakeTransport({REMOTE_URL: RemoteResponse(REMOTE_URL, 200, {}, XSD_BYTES)})
+
+    def make_policy(network):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=lambda host, port: ["93.184.216.34"],
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
+    ref = "catalog:demo/resource/remote@1"
+    argv = [
+        "catalog",
+        "fetch",
+        ref,
+        *base_args(workspace),
+        "--allow-network",
+        "--max-source-bytes",
+        "1",
+    ]
+    hint = "Pass --max-source-bytes BYTES to raise the source byte budget."
+    assert cli([*argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert hint in error["remediation"]["summary"]
+    assert cli(argv) == 3
+    assert hint in capsys.readouterr().err
+    assert transport.requests == [REMOTE_URL, REMOTE_URL]
+
+
 def test_catalog_verify_schema_offline(cli, workspace, capsys):
     assert cli(["catalog", "fetch", "catalog:demo/resource/schema@1", *base_args(workspace)]) == 0
     capsys.readouterr()

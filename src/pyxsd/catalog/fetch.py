@@ -104,7 +104,8 @@ def _resolve_record(
             )
     except _SourceBudgetExceeded as exc:
         raise ResourceVerificationError(
-            _SOURCE_BYTES, remediation=Remediation(_SOURCE_BYTES)
+            _SOURCE_BYTES,
+            remediation=Remediation(_SOURCE_BYTES, configuration_keys=("source_bytes",)),
         ) from exc
     except ResourcePolicyError:
         raise
