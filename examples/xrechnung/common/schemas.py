@@ -15,7 +15,7 @@ from pyxsd.binding import BindingPolicy, ParseModes
 
 from .sources import materialize
 
-#: Manifest section that carries this family's schema closure.
+#: Source selection key carrying this family's schema closure.
 SCHEMA_SECTION = "ubl-schema"
 
 #: Binding policy for the closure.

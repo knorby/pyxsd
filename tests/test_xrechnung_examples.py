@@ -2,8 +2,8 @@
 
 The offline half builds a tiny UBL-shaped schema in ``tmp_path`` so the
 facts and HTML renderer stay covered in a clean checkout. The real-schema
-half binds the pinned KoSIT XRechnung corpus and skips when the gitignored
-cache is absent.
+half binds the pinned KoSIT XRechnung corpus from the verified catalog
+cache and skips when it is absent.
 """
 
 from __future__ import annotations
