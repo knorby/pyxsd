@@ -19,9 +19,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   one selected route or an exact ordered transform chain — through Python,
   the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
   identities and remediation. Select a catalog formula to restrict planning
-  to implementations of its declared contract. A trailing gate in a formula's
-  input profile declares the checks required before its first transform. The
-  CLI accepts explicit `--max-source-bytes` and `--max-member-bytes` overrides
+  to implementations of its declared contract. A trailing gate in an input
+  profile declares the checks required before the first transform that
+  consumes the profile's document. The CLI accepts explicit
+  `--max-source-bytes` and `--max-member-bytes` overrides
   for verified resource budgets, plus explicit `--max-response-bytes`
   budgets and repeatable `--allow-origin` origins for remote retrieval. MCP
   runs built-in XSLT in clean workers and external providers under

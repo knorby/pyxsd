@@ -42,6 +42,7 @@ XHTML_PACKAGE_FORMAT = f"{NS}/format/xhtml-package@1"
 XSLT_PROVIDER = f"{NS}/provider/xslt@builtin-1"
 XHTML_RESOURCES_PROVIDER = f"{NS}/provider/xhtml-resources@formula-1"
 WEASYPRINT_PROVIDER = f"{NS}/provider/weasyprint@adapter-1"
+GATE_IDS = ["invoice-valid", "invoice-valid.2", "invoice-valid.3"]
 
 CLI_TIMEOUT = 1500
 _CLOSED_PROXY = "http://127.0.0.1:1"
@@ -293,6 +294,7 @@ def test_cli_direct_and_chained_routes_write_real_pdfs_offline(installed_cli, tm
     direct = _listed_route(installed_cli, installed_cli.sample, DIRECT_IMPLEMENTATION)
     assert [step["transform_id"] for step in direct["steps"]] == [DIRECT_TRANSFORM]
     assert direct["transport"] == "in-process"
+    assert direct["gates"] == GATE_IDS
 
     direct_out = tmp_path / "direct.pdf"
     completed = _run_direct(installed_cli, installed_cli.sample, direct["id"], direct_out)
@@ -324,6 +326,7 @@ def test_cli_direct_and_chained_routes_write_real_pdfs_offline(installed_cli, tm
     assert transforms == [XHTML_TRANSFORM, RESOURCES_TRANSFORM, WEASYPRINT_TRANSFORM]
     assert chained["implementation_id"] == CHAINED_IMPLEMENTATION
     assert chained["transport"] == "in-process"
+    assert chained["gates"] == GATE_IDS
 
     chained_out = tmp_path / "chained.pdf"
     completed = _run_chain(installed_cli, installed_cli.sample, transforms, chained_out)
@@ -411,6 +414,7 @@ def test_cli_invalid_and_operational_failures_create_no_output(installed_cli, as
 
     direct = _listed_route(installed_cli, invalid_path, DIRECT_IMPLEMENTATION)
     chained = _listed_route(installed_cli, invalid_path, CHAINED_IMPLEMENTATION)
+    assert direct["gates"] == chained["gates"] == GATE_IDS
     transforms = [step["transform_id"] for step in chained["steps"]]
 
     destinations = tmp_path / "invalid-destinations"
@@ -435,6 +439,12 @@ def test_cli_invalid_and_operational_failures_create_no_output(installed_cli, as
     payload = _json(completed, completed.stdout)
     assert payload["result"]["validity"] == "invalid"
     assert payload["outputs"] == []
+    chained_actions = {action["node_id"]: action for action in payload["result"]["actions"]}
+    for action in ("ubl-xsd", "en16931", "xrechnung-rules"):
+        assert chained_actions[action]["status"] == "executed", action
+        assert chained_actions[action]["validity"] == actions[action]["validity"], action
+    assert chained_actions["route.transform.0"]["status"] == "blocked"
+    assert "blocked by gate 'invoice-valid.2'" in chained_actions["route.transform.0"]["reason"]
     _assert_directory(destinations, {})
 
     # An existing destination named with --overwrite stays byte-identical

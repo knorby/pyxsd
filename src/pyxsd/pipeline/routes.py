@@ -997,13 +997,15 @@ class RoutePlanner:
         invalid_code: str,
         *,
         formula_input: bool = False,
+        input_step: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         policy = edge.require_valid
-        if policy is False and not formula_input:
+        authored = input_step and bool(context.trailing_gates)
+        if policy is False and not formula_input and not authored:
             return (), ()
         owned = {member for member, _ in _members_and_owners(nodes)}
         gates: dict[str, str] = {}
-        if formula_input and context.trailing_gates:
+        if authored:
             for gate in context.trailing_gates:
                 try:
                     requirements = _gate_requirements(gate)
@@ -1104,6 +1106,7 @@ class RoutePlanner:
                     and formula is not None
                     and formula.input_profile(self.catalog) is not None
                 ),
+                input_step=index == 0,
             )
             gate_nodes.extend(gates)
             gate_actions.extend(actions)
