@@ -95,17 +95,17 @@ def _directory_start(data: bytes, limits: PackageLimits) -> int:
     end = data.rfind(b"PK\x05\x06", max(0, len(data) - _END.size - 65535))
     if end < 0 or end + _END.size > len(data):
         raise PackageError("ZIP end record is missing or truncated")
-    _, disk, central_disk, disk_count, count, size, _, comment = _END.unpack_from(data, end)
+    _, disk, central_disk, disk_count, count, size, start, comment = _END.unpack_from(data, end)
     if end + _END.size + comment != len(data):
         raise PackageError("ZIP end record has an invalid comment length")
 
     locator = end - _ZIP64_LOCATOR.size
     if locator >= 0 and data.startswith(b"PK\x06\x07", locator):
-        _, zip64_disk, _, disks = _ZIP64_LOCATOR.unpack_from(data, locator)
+        _, zip64_disk, zip64_offset, disks = _ZIP64_LOCATOR.unpack_from(data, locator)
         end = locator - _ZIP64_END.size
-        if zip64_disk != 0 or disks != 1 or end < 0:
+        if zip64_disk != 0 or disks != 1 or zip64_offset != end:
             raise PackageError("invalid or split ZIP64 archive")
-        signature, length, _, _, disk, central_disk, disk_count, count, size, _ = (
+        signature, length, _, _, disk, central_disk, disk_count, count, size, start = (
             _ZIP64_END.unpack_from(data, end)
         )
         if signature != b"PK\x06\x06" or length != _ZIP64_END.size - 12:
@@ -113,10 +113,11 @@ def _directory_start(data: bytes, limits: PackageLimits) -> int:
 
     if disk != 0 or central_disk != 0 or disk_count != count:
         raise PackageError("split ZIP archives are not supported")
+    # Preflight must count the same directory the ZIP reader will index.
+    if start + size != end:
+        raise PackageError("ZIP central directory offset or size is inconsistent")
     _check_size(count, limits.max_entries, "max_entries")
-    start = position = end - size
-    if start < 0:
-        raise PackageError("ZIP central directory is outside the archive")
+    position = start
     actual = 0
     while position + _CENTRAL_ENTRY.size <= end:
         signature, name, extra, comment = _CENTRAL_ENTRY.unpack_from(data, position)
@@ -362,6 +363,7 @@ class PackageContents:
 def _index_entries(
     data: bytes, directory_start: int, infos: list[ZipInfo], digest: str, limits: PackageLimits
 ) -> tuple[PackageEntry, ...]:
+    _check_size(len(infos), limits.max_entries, "max_entries")
     upper = directory_start
     local_bounds: dict[int, int] = {}
     for info in sorted(infos, key=lambda entry: entry.header_offset, reverse=True):

@@ -147,6 +147,53 @@ def test_accepts_small_zip64_archives_and_rejects_invalid_zip64_metadata(
         assert_rejected(malformed)
 
 
+def test_rejects_relocated_zip64_directory_before_indexing(monkeypatch, no_extraction):
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile, "ZIP64_LIMIT", 1)
+        data = zip_bytes([("first", b"a"), ("second", b"b"), ("third", b"c")])
+    assert_rejected(data, PackageLimitError, limits=PackageLimits(max_entries=2))
+
+    def no_index(*args, **kwargs):
+        pytest.fail("a displaced ZIP64 end record must be rejected before ZIP indexing")
+
+    monkeypatch.setattr(ZipFile, "__init__", no_index)
+    relocated = b"prefix" + data
+    assert_rejected(relocated, limits=PackageLimits(max_entries=3))
+    assert_rejected(relocated, limits=PackageLimits(max_entries=2))
+
+
+@pytest.mark.parametrize(
+    "zip64,signature,field_offset,fmt",
+    [(False, b"PK\x05\x06", 16, "I"), (True, b"PK\x06\x06", 48, "Q")],
+    ids=["zip", "zip64"],
+)
+def test_preflight_rejects_inconsistent_directory_offsets(
+    zip64, signature, field_offset, fmt, monkeypatch, no_extraction
+):
+    with monkeypatch.context() as patch:
+        if zip64:
+            patch.setattr(zipfile, "ZIP64_LIMIT", 1)
+        data = bytearray(zip_bytes([("part.xml", b"<root/>")]))
+    central = data.index(b"PK\x01\x02")
+    pack_into("<" + fmt, data, data.index(signature) + field_offset, central + 1)
+
+    def no_index(*args, **kwargs):
+        pytest.fail("inconsistent ZIP directory offsets must be rejected before ZIP indexing")
+
+    monkeypatch.setattr(ZipFile, "__init__", no_index)
+    assert_rejected(data)
+
+
+def test_index_rechecks_the_number_of_parsed_entries(monkeypatch, no_extraction):
+    data = zip_bytes([("first", b"a")])
+    larger = zip_bytes([("first", b"a"), ("second", b"b"), ("third", b"c")])
+    with ZipFile(BytesIO(larger)) as archive:
+        infos = archive.infolist()
+    monkeypatch.setattr(ZipFile, "infolist", lambda archive: infos)
+
+    assert_rejected(data, PackageLimitError, limits=PackageLimits(max_entries=2))
+
+
 def test_rejects_bad_utf8_in_central_directory(no_extraction):
     data = change_headers(
         zip_bytes([("file", b"data")]), central=[(8, "H", 0x800), (46, "4s", b"\xffile")]
