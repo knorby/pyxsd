@@ -154,10 +154,24 @@ def _make_policy(allow_network: bool):
 
 
 def _make_provider_registry(catalog, settings):
-    """Build the provider registry for one invocation."""
+    """Build the provider registry for one invocation.
+
+    The built-in XSLT implementation ships inside pyxsd rather than as a
+    ``pyxsd.providers`` entry point, so a catalog record naming it is bound
+    explicitly, as the trusted MCP worker does.
+    """
+    from pyxsd.catalog.records import ProviderRecord
+    from pyxsd.pipeline.xslt import XsltProvider
     from pyxsd.providers.registry import ProviderRegistry
 
-    return ProviderRegistry(catalog=catalog, settings=settings)
+    registry = ProviderRegistry(catalog=catalog, settings=settings)
+    for record in catalog.records.values():
+        if (
+            isinstance(record, ProviderRecord)
+            and record.entry_point == "pyxsd.pipeline.xslt:XsltProvider"
+        ):
+            registry.register(record, XsltProvider)
+    return registry
 
 
 class _Context:
@@ -197,7 +211,7 @@ class _Context:
 
     def store(self):
         if self._store is None:
-            from pyxsd.catalog.cache import ResourceCache
+            from pyxsd.catalog.cache import ResourceCache, ResourceLimits
             from pyxsd.catalog.resources import VerifiedResourceStore
 
             root = (
@@ -211,7 +225,15 @@ class _Context:
             # free (and usable against read-only cache roots).
             cache = object.__new__(ResourceCache)
             object.__setattr__(cache, "root", Path(root).absolute())
-            self._store = VerifiedResourceStore(cache)
+            # The pinned official UBL 2.3 archive is about 67 MiB, above the
+            # generic 64 MiB ResourceLimits default. Pipeline commands read
+            # only verified catalog bytes, so use the catalog proof's
+            # 256 MiB ceiling for the official content.
+            limits = ResourceLimits(
+                source_bytes=256 * 1024 * 1024,
+                member_bytes=256 * 1024 * 1024,
+            )
+            self._store = VerifiedResourceStore(cache, limits)
         return self._store
 
     def ensure_cache_dirs(self) -> None:

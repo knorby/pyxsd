@@ -15,6 +15,7 @@ from pyxsd import pipeline_cli
 from pyxsd.catalog import (
     Catalog,
     CatalogLock,
+    CatalogSettings,
     FileCatalogSource,
     ProviderRecord,
     VerifiedResourceStore,
@@ -569,6 +570,65 @@ def test_catalog_verify_schema_offline(cli, workspace, capsys):
     payload = read_stdout_json(capsys)
     assert payload["verified"][0]["sha256"] == sha256(XSD_BYTES).hexdigest()
     assert payload["verified"][0]["kind"] == "schema"
+
+
+def test_catalog_verify_reads_resources_above_the_generic_default(cli, workspace, capsys):
+    """The CLI store admits a pinned resource larger than the 64 MiB default."""
+    large = workspace.root / "large.bin"
+    digest = sha256()
+    with large.open("wb") as stream:
+        chunk = b"x" * (1024 * 1024)
+        for _ in range(64):
+            stream.write(chunk)
+            digest.update(chunk)
+        stream.write(b"x")
+        digest.update(b"x")
+    workspace.manifest.write_text(
+        workspace.manifest.read_text(encoding="utf-8")
+        + f"""
+[resources.large]
+revision = "1"
+path = "large.bin"
+media_type = "application/octet-stream"
+sha256 = "{digest.hexdigest()}"
+""",
+        encoding="utf-8",
+    )
+    argv = [
+        "catalog",
+        "verify",
+        "catalog:demo/resource/large@1",
+        *base_args(workspace),
+        "--json",
+    ]
+    assert cli(argv) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["verified"][0]["sha256"] == digest.hexdigest()
+
+
+def test_provider_registry_binds_builtin_xslt(tmp_path):
+    """A catalog record naming the bundled XSLT provider resolves to it."""
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        """
+catalog_version = 1
+namespace = "demo"
+manifest_revision = "1"
+
+[providers.xslt]
+revision = "builtin-1"
+kind = "python"
+distribution = "pyxsd"
+entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+capabilities = ["transform.xslt"]
+""",
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(str(manifest))])
+    registry = pipeline_cli._make_provider_registry(catalog, CatalogSettings())
+    probe = registry.probe("catalog:demo/provider/xslt@builtin-1")
+    assert probe.available is True
+    assert "transform.xslt" in probe.capabilities
 
 
 def test_catalog_verify_rejects_allow_network(cli, workspace, capsys):
