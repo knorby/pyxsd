@@ -124,6 +124,7 @@ __all__ = [
     "install_bundle",
     "load_release_index",
     "release_url",
+    "resolve_cache_root",
     "resolve_formula",
     "validate_archive_entry",
 ]
@@ -140,7 +141,7 @@ if TYPE_CHECKING:
         import_bundle,
         install_bundle,
     )
-    from pyxsd.catalog.cache import ResourceCache, ResourceLimits
+    from pyxsd.catalog.cache import ResourceCache, ResourceLimits, resolve_cache_root
     from pyxsd.catalog.errors import (
         CatalogCompatibilityError,
         CatalogConflict,
@@ -272,7 +273,7 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import oasis
 
         return getattr(oasis, name)
-    if name in ("ResourceCache", "ResourceLimits"):
+    if name in ("ResourceCache", "ResourceLimits", "resolve_cache_root"):
         from pyxsd.catalog import cache
 
         return getattr(cache, name)

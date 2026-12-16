@@ -137,6 +137,7 @@ PUBLIC_EXPORTS = frozenset(
         "install_bundle",
         "load_release_index",
         "release_url",
+        "resolve_cache_root",
         "resolve_formula",
         "validate_archive_entry",
     }

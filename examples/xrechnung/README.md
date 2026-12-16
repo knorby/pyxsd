@@ -23,6 +23,10 @@ uv run --with ./catalog python examples/xrechnung/render_html.py
 uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py
 ```
 
+By default the example's source layer resolves the same verified cache
+location as the `pyxsd` CLI. Programmatic callers can select another root
+with `SETTINGS` (`CatalogSettings.cache_root`) or the `CACHE_ROOT` override.
+
 Both scripts accept any UBL invoice and an explicit destination:
 
 ```sh

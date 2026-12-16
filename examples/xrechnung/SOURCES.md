@@ -3,7 +3,9 @@
 The XRechnung examples use the official catalog's verified resources.
 [`sources.toml`](sources.toml) selects the schema and sample records; the
 catalog manifests supply the origin URLs, revisions, digests, and licenses.
-`download_sources.py` fetches the pinned archives into the catalog cache.
+`download_sources.py` fetches the pinned archives into the catalog cache,
+which defaults to the same location as the `pyxsd` CLI cache and can be
+selected through catalog settings or the family `CACHE_ROOT` override.
 Subsequent example runs reuse verified content offline.
 
 ## Attribution and redistribution stance

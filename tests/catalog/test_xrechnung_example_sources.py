@@ -12,7 +12,12 @@ from examples.xrechnung.common import sources
 from examples.xrechnung.common.schemas import compile_schema
 
 from pyxsd import Schema
-from pyxsd.catalog import Catalog, ResolvedResource, ResourceVerificationError
+from pyxsd.catalog import (
+    Catalog,
+    CatalogSettings,
+    ResolvedResource,
+    ResourceVerificationError,
+)
 from pyxsd.remote import HttpClientTransport
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -128,7 +133,7 @@ def test_missing_catalog_names_the_exact_fetch_selection(monkeypatch):
 
 def test_corrupt_cache_names_the_exact_fetch_selection(installed, monkeypatch, tmp_path):
     installed("ubl-data")
-    cache = sources.CACHE_ROOT
+    cache = sources.cache_root()
     digest = sources.resource("ubl-data").source_digest
     metadata = tmp_path / "metadata"
     metadata.mkdir()
@@ -142,6 +147,35 @@ def test_corrupt_cache_names_the_exact_fetch_selection(installed, monkeypatch, t
     assert "pyxsd catalog fetch" in str(raised.value)
     assert SAMPLE_ID in str(raised.value)
     assert "--force --only ubl-data" in str(raised.value)
+
+
+def test_family_cache_root_follows_catalog_settings(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from tests.catalog.test_resource_cache import DATA, allow, record
+
+    from pyxsd import pipeline_cli
+
+    monkeypatch.setattr(sources, "SETTINGS", CatalogSettings(cache_root=str(tmp_path)))
+    monkeypatch.setattr(sources, "CACHE_ROOT", None)
+    assert sources.cache_root() == tmp_path
+    store = sources._store()
+    view = store.put(record(), DATA)
+    assert (tmp_path / "objects" / "sha256" / record().sha256).is_file()
+    replayed = sources._store().cached(record(), authorize=allow)
+    assert replayed is not None
+    assert replayed.read_bytes() == view.read_bytes() == DATA.content
+
+    monkeypatch.setattr(sources, "SETTINGS", CatalogSettings())
+    args = SimpleNamespace(
+        catalog_paths=[],
+        cache_root=None,
+        allow_network=False,
+        max_source_bytes=None,
+        max_member_bytes=None,
+    )
+    context = pipeline_cli._Context(args)
+    assert sources.cache_root() == context.store().cache.root
 
 
 def test_fetch_reuses_all_four_verified_archives(installed):

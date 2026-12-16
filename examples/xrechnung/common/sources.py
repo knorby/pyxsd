@@ -6,12 +6,12 @@ import tomllib
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
-from tempfile import gettempdir
 from typing import cast
 
 from pyxsd.catalog import (
     Catalog,
     CatalogResourcePolicy,
+    CatalogSettings,
     ResolvedArchive,
     ResolvedResource,
     ResourceCache,
@@ -20,6 +20,7 @@ from pyxsd.catalog import (
     ResourceRecord,
     ResourceVerificationError,
     VerifiedResourceStore,
+    resolve_cache_root,
 )
 from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
 
@@ -34,7 +35,10 @@ SOURCE_IDS = {
     "en16931-rules": EN16931_RULES,
     "xrechnung-rules": XRECHNUNG_RULES,
 }
-CACHE_ROOT = Path(gettempdir()) / "pyxsd-pipeline-cache"
+#: Explicit cache-root override for this family; ``None`` follows *SETTINGS*.
+CACHE_ROOT: Path | None = None
+#: Catalog settings the family's store resolves against.
+SETTINGS = CatalogSettings()
 _ARCHIVE_BYTES = 80 * 1024 * 1024  # The UBL 2.3 distribution exceeds 64 MiB.
 
 
@@ -50,9 +54,14 @@ def _setup_hint(*names: str, refresh: bool = False) -> str:
 SETUP_HINT = _setup_hint("ubl-schema", "ubl-data")
 
 
+def cache_root() -> Path:
+    """Return the cache root this family reads and writes."""
+    return resolve_cache_root(SETTINGS, None if CACHE_ROOT is None else str(CACHE_ROOT))
+
+
 def _store() -> VerifiedResourceStore:
     return VerifiedResourceStore(
-        ResourceCache(CACHE_ROOT), ResourceLimits(source_bytes=_ARCHIVE_BYTES)
+        ResourceCache(cache_root()), ResourceLimits(source_bytes=_ARCHIVE_BYTES)
     )
 
 

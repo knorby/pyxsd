@@ -37,8 +37,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   conversions and guarantees; independent implementations declare their
   transform chains and setup requirements. Portable locks pin record
   selections and verified resources, and bundles let you move that content
-  offline. The separate [official catalog](catalog/README.md) ships manifests
-  and provider adapters.
+  offline. `resolve_cache_root` resolves the verified cache location from
+  catalog settings and an explicit override with one shared fallback. The
+  separate [official catalog](catalog/README.md) ships manifests and provider
+  adapters.
 - [Provider capability probes](https://pyxsd.knorby.com/providers.html): discover
   installed provider entry points lazily, inspect declared and observed
   capabilities, and read remediation for absent or broken adapters without

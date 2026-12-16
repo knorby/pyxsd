@@ -33,7 +33,6 @@ from datetime import date, datetime, time
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from tempfile import gettempdir
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -222,20 +221,16 @@ class _Context:
 
     def store(self):
         if self._store is None:
-            from pyxsd.catalog.cache import ResourceCache, ResourceLimits
+            from pyxsd.catalog.cache import ResourceCache, ResourceLimits, resolve_cache_root
             from pyxsd.catalog.resources import VerifiedResourceStore
 
-            root = (
-                self.args.cache_root
-                or self.settings.cache_root
-                or str(Path(gettempdir()) / "pyxsd-pipeline-cache")
-            )
+            root = resolve_cache_root(self.settings, self.args.cache_root)
             # Bypass ResourceCache.__init__ so building the store creates
             # no directories; _ensure_cache_dirs runs at the first actual
             # fetch/store write, keeping read-only commands side-effect
             # free (and usable against read-only cache roots).
             cache = object.__new__(ResourceCache)
-            object.__setattr__(cache, "root", Path(root).absolute())
+            object.__setattr__(cache, "root", root)
             limits = ResourceLimits()
             if self.args.max_source_bytes is not None:
                 limits = replace(limits, source_bytes=self.args.max_source_bytes)
