@@ -22,6 +22,15 @@ _DOCX = FormatRecord(
     extensions=("docx",),
     package_members=("[Content_Types].xml", "_rels/.rels"),
 )
+_EPUB = FormatRecord(
+    namespace="test",
+    name="epub",
+    revision="1",
+    representation="binary",
+    media_type="application/epub+zip",
+    extensions=("epub",),
+    package_members=("META-INF/container.xml", "OEBPS/content.opf"),
+)
 _ZIP = FormatRecord(
     namespace="test",
     name="zip",
@@ -82,6 +91,39 @@ def test_generic_zip_is_not_docx_without_evidence():
     inspection = _inspect(zip_bytes([("ordinary.txt", b"plain")]))
     assert [candidate.record_id for candidate in inspection.candidates] == [_ZIP.id]
     assert inspection.selected is None
+
+
+def test_epub_detection_requires_container_and_package_document_evidence():
+    data = zip_bytes(
+        [
+            ("META-INF/container.xml", b"container"),
+            ("OEBPS/content.opf", b"package"),
+        ]
+    )
+    inspection = _inspect(data, records=(_EPUB, _ZIP))
+    assert inspection.selected is None
+    epub = next(item for item in inspection.candidates if item.record_id == _EPUB.id)
+    assert [(e.code, e.value, e.origin) for e in epub.evidence] == [
+        ("package-member", "META-INF/container.xml", "zip-central-directory"),
+        ("package-member", "OEBPS/content.opf", "zip-central-directory"),
+    ]
+    assert inspection.select(epub.candidate_id).explicit is True
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        zip_bytes([("ordinary.txt", b"plain")]),
+        zip_bytes([("META-INF/container.xml", b"container")]),
+        zip_bytes([("OEBPS/content.opf", b"package")]),
+        b"PK\x03\x04not a ZIP",
+    ],
+)
+def test_epub_extension_alone_does_not_add_container_or_package_evidence(data):
+    inspection = _inspect(data, "book.epub", records=(_EPUB, _ZIP))
+    assert inspection.selected is None
+    epub = next(item for item in inspection.candidates if item.record_id == _EPUB.id)
+    assert [(e.code, e.value) for e in epub.evidence] == [("suffix", "epub")]
 
 
 def test_applicable_records_share_one_package_index(monkeypatch):
