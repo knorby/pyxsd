@@ -23,9 +23,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-reportlab = ["reportlab>=4,<5"]
+reportlab = ["reportlab>=5,<6"]
 weasyprint = ["weasyprint>=70,<71"]
-xrechnung = ["reportlab>=4,<5", "weasyprint>=70,<71"]
+xrechnung = ["reportlab>=5,<6", "weasyprint>=70,<71"]
 
 [project.entry-points."pyxsd.catalog"]
 official = "pyxsd_catalog.manifests"
