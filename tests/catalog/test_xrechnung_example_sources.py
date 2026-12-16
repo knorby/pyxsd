@@ -102,7 +102,19 @@ def test_offline_samples_are_the_39_verified_ubl_invoices(installed):
         assert not compile_schema(fresh=True).parse(path).report.has_errors
 
 
-@pytest.mark.parametrize("relative", ["/invoice.xml", "C:/invoice.xml", "x/../invoice.xml", r"x\i"])
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "/invoice.xml",
+        "C:/invoice.xml",
+        "C:invoice.xml",
+        "../invoice.xml",
+        "x/../../invoice.xml",
+        "x/../invoice.xml",
+        r"x\i",
+        r"\\server\share\invoice.xml",
+    ],
+)
 def test_resolve_sample_rejects_unsafe_paths_before_accessing_cache(relative):
     with pytest.raises(ValueError, match="sample"):
         sources.resolve_sample("ubl-data", relative)

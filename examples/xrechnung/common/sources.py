@@ -129,7 +129,8 @@ def resolve_sample(name: str, relative: str) -> ResolvedResource:
         or a parent segment.
     :raises FileNotFoundError: The source or member is missing.
     """
-    if "\\" in relative or PureWindowsPath(relative).anchor or ".." in relative.split("/"):
+    windows = PureWindowsPath(relative)
+    if "\\" in relative or windows.drive or windows.anchor or ".." in relative.split("/"):
         raise ValueError(f"Unsafe sample path: {relative!r}")
     archive = cast(ResolvedArchive, resource(name).archive)
     try:
