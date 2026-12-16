@@ -61,6 +61,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CATALOG_SRC = REPO_ROOT / "catalog" / "src"
 CATALOG_PROJECT = REPO_ROOT / "catalog"
 ADAPTER_MODULES = (
+    "pyxsd_catalog.adapters.html5lib",
     "pyxsd_catalog.adapters.xrechnung_reportlab",
     "pyxsd_catalog.adapters.weasyprint",
     "pyxsd_catalog.adapters.xhtml",
@@ -87,13 +88,14 @@ DASH = "\u2014"
 
 @pytest.fixture
 def adapters(monkeypatch):
-    """Import the three catalog adapters from ``catalog/src``, then drop them."""
+    """Import the catalog adapters from ``catalog/src``, then drop them."""
     monkeypatch.syspath_prepend(str(CATALOG_SRC))
     importlib.invalidate_caches()
     for name in ADAPTER_MODULES:
         sys.modules.pop(name, None)
     try:
         yield SimpleNamespace(
+            html5lib=importlib.import_module("pyxsd_catalog.adapters.html5lib"),
             reportlab=importlib.import_module("pyxsd_catalog.adapters.xrechnung_reportlab"),
             weasyprint=importlib.import_module("pyxsd_catalog.adapters.weasyprint"),
             xhtml=importlib.import_module("pyxsd_catalog.adapters.xhtml"),
@@ -147,6 +149,7 @@ def test_adapter_modules_import_without_optional_dependencies(adapters):
     adapters.xhtml.provider()
     adapters.weasyprint.provider()
     adapters.reportlab.provider()
+    adapters.html5lib.provider()
     assert "weasyprint" not in sys.modules
     assert "reportlab" not in sys.modules
     assert provider_module is sys.modules["pyxsd_catalog.adapters.weasyprint"]
@@ -158,6 +161,7 @@ def test_catalog_project_declares_exact_extras_and_entry_points():
     project = document["project"]
     assert project["dependencies"] == []
     assert project["optional-dependencies"] == {
+        "html5lib": ["html5lib>=1.1"],
         "reportlab": ["reportlab>=5,<6"],
         "weasyprint": ["weasyprint>=70,<71"],
         "xrechnung": ["reportlab>=5,<6", "weasyprint>=70,<71"],
@@ -165,13 +169,17 @@ def test_catalog_project_declares_exact_extras_and_entry_points():
     assert project["license"] == "BSD-3-Clause"
     assert project["entry-points"]["pyxsd.catalog"] == {"official": "pyxsd_catalog.manifests"}
     assert project["entry-points"]["pyxsd.providers"] == {
+        "html5lib": "pyxsd_catalog.adapters.html5lib:provider",
         "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
         "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
         "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
     }
     with (CATALOG_SRC / "pyxsd_catalog/manifests/providers.toml").open("rb") as stream:
         manifest = tomllib.load(stream)
+    with (CATALOG_SRC / "pyxsd_catalog/manifests/html5lib.toml").open("rb") as stream:
+        html5lib_manifest = tomllib.load(stream)
     assert manifest["providers"]["xslt"]["entry_point"] == "pyxsd.pipeline.xslt:XsltProvider"
+    assert html5lib_manifest["providers"]["html5lib"]["entry_point"] == "html5lib"
     assert manifest["providers"]["xhtml-resources"]["entry_point"] == "xhtml-resources"
     assert manifest["providers"]["weasyprint"]["entry_point"] == "weasyprint"
     assert manifest["providers"]["xrechnung-reportlab"]["entry_point"] == "xrechnung-reportlab"
@@ -330,6 +338,7 @@ def test_provider_entry_points_resolve_through_the_registry(adapters, monkeypatc
     monkeypatch.setattr(adapters.reportlab, "version", lambda name: "4.2.0")
 
     declarations = (
+        ("html5lib", "pyxsd_catalog.adapters.html5lib:provider", "parse.html5.xdm"),
         ("xhtml-resources", "pyxsd_catalog.adapters.xhtml:provider", "compose.xhtml.resources"),
         ("weasyprint", "pyxsd_catalog.adapters.weasyprint:provider", "render.xhtml.pdf"),
         (
@@ -353,11 +362,13 @@ def test_provider_entry_points_resolve_through_the_registry(adapters, monkeypatc
     ]
     registry = ProviderRegistry(catalog=catalog_for(*records), entry_points=lambda: points)
     assert [entry.name for entry in registry.discover()] == [
+        "html5lib",
         "weasyprint",
         "xhtml-resources",
         "xrechnung-reportlab",
     ]
     expected_types = {
+        "html5lib": adapters.html5lib.Html5libProvider,
         "xhtml-resources": adapters.xhtml.XhtmlResourcesProvider,
         "weasyprint": adapters.weasyprint.WeasyPrintProvider,
         "xrechnung-reportlab": adapters.reportlab.ReportLabProvider,
@@ -369,7 +380,8 @@ def test_provider_entry_points_resolve_through_the_registry(adapters, monkeypatc
         adapter = registry.adapter(record)
         assert isinstance(adapter, expected_types[record.name])
         assert callable(adapter.probe)
-        assert callable(adapter.transform)
+        if record.name != "html5lib":
+            assert callable(adapter.transform)
 
 
 # ---------------------------------------------------------------------------

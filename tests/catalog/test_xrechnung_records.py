@@ -47,6 +47,7 @@ MANIFEST_FILES = (
     "core.toml",
     "formats.toml",
     "formulas.toml",
+    "html5lib.toml",
     "profiles.toml",
     "providers.toml",
     "transforms.toml",
@@ -56,9 +57,11 @@ MANIFEST_FILES = (
 CSS_ACCENT = "#b00020"
 ADAPTER_MODULES = (
     "pyxsd_catalog.adapters",
+    "pyxsd_catalog.adapters.html5lib",
     "pyxsd_catalog.adapters.xhtml",
     "pyxsd_catalog.adapters.weasyprint",
     "pyxsd_catalog.adapters.xrechnung_reportlab",
+    "html5lib",
     "reportlab",
     "weasyprint",
 )
@@ -164,12 +167,14 @@ EXPECTED_RECORDS = {
     cid("format", "ubl-invoice"),
     cid("format", "xhtml"),
     cid("format", "xhtml-package"),
+    cid("format", "html"),
     cid("format", "pdf"),
     cid("schema", "ubl-invoice-2.3"),
     cid("schema", "en16931-ubl-1.3.16"),
     cid("schema", "xrechnung-ubl-3.0.2"),
     cid("profile", "xrechnung-invoice"),
     cid("provider", "xslt", "builtin-1"),
+    cid("provider", "html5lib", "adapter-1"),
     cid("provider", "xhtml-resources", "formula-1"),
     cid("provider", "weasyprint", "adapter-1"),
     cid("provider", "xrechnung-reportlab", "adapter-1"),
@@ -180,6 +185,7 @@ EXPECTED_RECORDS = {
     cid("requirement", "ubl-invoice-xsd"),
     cid("requirement", "en16931-validation"),
     cid("requirement", "xrechnung-validation"),
+    cid("requirement", "html5lib-python"),
     cid("requirement", "reportlab-python"),
     cid("requirement", "weasyprint-python"),
     cid("requirement", "reportlab-runner"),
@@ -287,6 +293,14 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert package_format.representation == "resource-package"
     assert package_format.media_type == "application/vnd.pyxsd.xhtml-package"
     assert package_format.package_members == ("invoice.xhtml", "styles/invoice.css")
+    html_format = get(catalog, cid("format", "html"))
+    assert isinstance(html_format, FormatRecord)
+    assert html_format.revision == "1"
+    assert html_format.representation == "xdm-document"
+    assert html_format.media_type == "text/html"
+    assert html_format.extensions == ("html", "htm")
+    assert html_format.root_namespaces == ()
+    assert html_format.root_local_names == ()
     pdf_format = get(catalog, cid("format", "pdf"))
     assert isinstance(pdf_format, FormatRecord)
     assert pdf_format.representation == "binary"
@@ -325,6 +339,12 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
 
     providers = {
         "xslt": ("builtin-1", "pyxsd", "pyxsd.pipeline.xslt:XsltProvider", ["transform.xslt"]),
+        "html5lib": (
+            "adapter-1",
+            "pyxsd-catalog",
+            "html5lib",
+            ["parse.html5.xdm"],
+        ),
         "xhtml-resources": (
             "formula-1",
             "pyxsd-catalog",
@@ -414,6 +434,11 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             "resource",
             {"resource": "resource/xrechnung-ubl-validation@2.6.0"},
         ),
+        "html5lib-python": (
+            "python",
+            "extra",
+            {"distribution": "pyxsd-catalog", "extra": "html5lib"},
+        ),
         "reportlab-python": (
             "python",
             "extra",
@@ -458,6 +483,10 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         assert dict(requirement.requires) == requires
         assert isinstance(requirement.setup["summary"], str)
         assert requirement.setup["summary"] != ""
+    html5lib_requirement = get(catalog, cid("requirement", "html5lib-python"))
+    assert isinstance(html5lib_requirement, RequirementRecord)
+    assert html5lib_requirement.setup["extra"] == "html5lib"
+    assert "pyxsd-catalog[html5lib]" in html5lib_requirement.setup["uvx"]
 
 
 def test_xrechnung_profile_declares_invoice_valid_gate(official_catalog):

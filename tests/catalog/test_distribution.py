@@ -124,6 +124,7 @@ def test_project_declares_a_dependency_free_catalog_distribution():
     assert project["requires-python"] == ">=3.11"
     assert project["dependencies"] == []
     assert project["optional-dependencies"] == {
+        "html5lib": ["html5lib>=1.1"],
         "reportlab": ["reportlab>=5,<6"],
         "weasyprint": ["weasyprint>=70,<71"],
         "xrechnung": ["reportlab>=5,<6", "weasyprint>=70,<71"],
@@ -133,6 +134,7 @@ def test_project_declares_a_dependency_free_catalog_distribution():
     assert project["readme"] == "README.md"
     assert project["entry-points"]["pyxsd.catalog"] == {"official": "pyxsd_catalog.manifests"}
     assert project["entry-points"]["pyxsd.providers"] == {
+        "html5lib": "pyxsd_catalog.adapters.html5lib:provider",
         "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
         "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
         "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
@@ -190,6 +192,7 @@ def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
         "core.toml",
         "formats.toml",
         "formulas.toml",
+        "html5lib.toml",
         "profiles.toml",
         "providers.toml",
         "transforms.toml",
@@ -200,6 +203,15 @@ def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
         f"installed:pyxsd-catalog:official:{name}" for name in manifest_names
     )
     assert "catalog:pyxsd.official/formula/xrechnung-invoice-pdf@1" in {
+        str(record_id) for record_id in catalog.records
+    }
+    assert "catalog:pyxsd.official/format/html@1" in {
+        str(record_id) for record_id in catalog.records
+    }
+    assert "catalog:pyxsd.official/provider/html5lib@adapter-1" in {
+        str(record_id) for record_id in catalog.records
+    }
+    assert "catalog:pyxsd.official/requirement/html5lib-python@1" in {
         str(record_id) for record_id in catalog.records
     }
     assert catalog.aliases == {}
@@ -259,6 +271,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         for member in (
             "pyxsd_catalog/__init__.py",
             "pyxsd_catalog/adapters/__init__.py",
+            "pyxsd_catalog/adapters/html5lib.py",
             "pyxsd_catalog/adapters/xhtml.py",
             "pyxsd_catalog/adapters/weasyprint.py",
             "pyxsd_catalog/adapters/xrechnung_reportlab.py",
@@ -266,6 +279,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "pyxsd_catalog/manifests/core.toml",
             "pyxsd_catalog/manifests/formats.toml",
             "pyxsd_catalog/manifests/formulas.toml",
+            "pyxsd_catalog/manifests/html5lib.toml",
             "pyxsd_catalog/manifests/profiles.toml",
             "pyxsd_catalog/manifests/providers.toml",
             "pyxsd_catalog/manifests/transforms.toml",
@@ -292,6 +306,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         entry_points.read_string(wheel.read(f"{info}/entry_points.txt").decode("utf-8"))
         assert entry_points["pyxsd.catalog"]["official"] == "pyxsd_catalog.manifests"
         assert dict(entry_points["pyxsd.providers"]) == {
+            "html5lib": "pyxsd_catalog.adapters.html5lib:provider",
             "xhtml-resources": "pyxsd_catalog.adapters.xhtml:provider",
             "weasyprint": "pyxsd_catalog.adapters.weasyprint:provider",
             "xrechnung-reportlab": "pyxsd_catalog.adapters.xrechnung_reportlab:provider",
@@ -303,12 +318,18 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         assert metadata["License-Expression"] == "BSD-3-Clause"
         assert metadata.get_all("License-File") == ["LICENSE"]
         assert metadata.get_all("Requires-Dist") == [
+            "html5lib>=1.1; extra == 'html5lib'",
             "reportlab<6,>=5; extra == 'reportlab'",
             "weasyprint<71,>=70; extra == 'weasyprint'",
             "reportlab<6,>=5; extra == 'xrechnung'",
             "weasyprint<71,>=70; extra == 'xrechnung'",
         ]
-        assert metadata.get_all("Provides-Extra") == ["reportlab", "weasyprint", "xrechnung"]
+        assert metadata.get_all("Provides-Extra") == [
+            "html5lib",
+            "reportlab",
+            "weasyprint",
+            "xrechnung",
+        ]
 
     with tarfile.open(sdists[0]) as archive:
         names = [member.name.removeprefix("./") for member in archive.getmembers()]
@@ -321,6 +342,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "LICENSE",
             "src/pyxsd_catalog/__init__.py",
             "src/pyxsd_catalog/adapters/__init__.py",
+            "src/pyxsd_catalog/adapters/html5lib.py",
             "src/pyxsd_catalog/adapters/xhtml.py",
             "src/pyxsd_catalog/adapters/weasyprint.py",
             "src/pyxsd_catalog/adapters/xrechnung_reportlab.py",
@@ -328,6 +350,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "src/pyxsd_catalog/manifests/core.toml",
             "src/pyxsd_catalog/manifests/formats.toml",
             "src/pyxsd_catalog/manifests/formulas.toml",
+            "src/pyxsd_catalog/manifests/html5lib.toml",
             "src/pyxsd_catalog/manifests/profiles.toml",
             "src/pyxsd_catalog/manifests/providers.toml",
             "src/pyxsd_catalog/manifests/transforms.toml",
