@@ -391,6 +391,14 @@ structured error and remediation payloads as MCP. Inspection, listing,
 routes, and compile write no document output; `pipeline run` writes only
 the `--output NAME=PATH` destinations you name.
 
+Every command in this tree accepts `--max-source-bytes BYTES` and
+`--max-member-bytes BYTES`. Each option overrides only the matching
+`ResourceLimits` field for the verified resource store; unset fields keep the
+library defaults. Values must be positive integers, and a non-positive or
+non-integer value is a usage error (exit 2). When a resource is refused for
+exceeding these budgets, the error remediation names the option that raises
+that budget.
+
 `--hints off|inspect|additive|document` selects the association mode for
 routes, run, and compile (inspect defaults to `inspect`; routes and run
 default to `off`). `--allow-document-catalogs` is honored only with

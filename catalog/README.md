@@ -25,6 +25,44 @@ EN 16931, and XRechnung checks to pass. If the invoice fails a required
 check, rendering is blocked and the native validation reports remain
 available.
 
+## Run the XRechnung invoice formula
+
+With the `xrechnung` extra installed and the pinned validation archives in a
+local cache, list and run either PDF implementation with the installed CLI.
+The pinned UBL 2.3 archive is 69,739,001 bytes, larger than the default
+source-byte budget, so `--max-source-bytes 70000000` raises that budget for
+the verified content:
+
+```sh
+pyxsd catalog fetch \
+  catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15 \
+  catalog:pyxsd.official/resource/en16931-ubl-validation@validation-1.3.16 \
+  catalog:pyxsd.official/resource/xrechnung-ubl-validation@2.6.0 \
+  --cache-root .cache --allow-network --max-source-bytes 70000000
+
+pyxsd pipeline routes invoice.xml \
+  --to catalog:pyxsd.official/format/pdf@1 \
+  --format catalog:pyxsd.official/format/ubl-invoice@1 \
+  --profile catalog:pyxsd.official/profile/xrechnung-invoice@1 \
+  --formula catalog:pyxsd.official/formula/xrechnung-invoice-pdf@1 \
+  --implementation catalog:pyxsd.official/implementation/xrechnung-reportlab@1 \
+  --cache-root .cache --offline --max-source-bytes 70000000
+
+pyxsd pipeline run invoice.xml \
+  --to catalog:pyxsd.official/format/pdf@1 \
+  --format catalog:pyxsd.official/format/ubl-invoice@1 \
+  --profile catalog:pyxsd.official/profile/xrechnung-invoice@1 \
+  --formula catalog:pyxsd.official/formula/xrechnung-invoice-pdf@1 \
+  --implementation catalog:pyxsd.official/implementation/xrechnung-reportlab@1 \
+  --route ROUTE_ID \
+  --cache-root .cache --offline --max-source-bytes 70000000 \
+  --output invoice=invoice.pdf
+```
+
+Use the route ID returned by `pipeline routes`. For the chained
+implementation, pass the three transforms from its route listing with
+repeated `--transform`; the same `--max-source-bytes` applies.
+
 ## Entry points
 
 pyxsd discovers the installed manifests through this entry point:

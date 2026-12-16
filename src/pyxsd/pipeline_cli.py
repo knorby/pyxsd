@@ -28,7 +28,7 @@ import math
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict, fields, is_dataclass, replace
 from datetime import date, datetime, time
 from hashlib import sha256
 from io import BytesIO
@@ -114,6 +114,17 @@ class _AmbiguousRoute(Exception):
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise _UsageError(message)
+
+
+def _positive_bytes(text: str) -> int:
+    """Parse a positive base-10 byte count for a CLI budget option."""
+    try:
+        value = int(text, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
 
 
 class _CliCatalogPolicy(CatalogResourcePolicy):
@@ -225,14 +236,11 @@ class _Context:
             # free (and usable against read-only cache roots).
             cache = object.__new__(ResourceCache)
             object.__setattr__(cache, "root", Path(root).absolute())
-            # The pinned official UBL 2.3 archive is about 67 MiB, above the
-            # generic 64 MiB ResourceLimits default. Pipeline commands read
-            # only verified catalog bytes, so use the catalog proof's
-            # 256 MiB ceiling for the official content.
-            limits = ResourceLimits(
-                source_bytes=256 * 1024 * 1024,
-                member_bytes=256 * 1024 * 1024,
-            )
+            limits = ResourceLimits()
+            if self.args.max_source_bytes is not None:
+                limits = replace(limits, source_bytes=self.args.max_source_bytes)
+            if self.args.max_member_bytes is not None:
+                limits = replace(limits, member_bytes=self.args.max_member_bytes)
             self._store = VerifiedResourceStore(cache, limits)
         return self._store
 
@@ -280,11 +288,46 @@ def _emit(payload: object) -> None:
     print(_json_text(payload))
 
 
+_LIMIT_OPTIONS = {
+    "source_bytes": ("--max-source-bytes", "source byte"),
+    "member_bytes": ("--max-member-bytes", "ZIP member byte"),
+}
+
+
+def _budget_hint(exc: BaseException) -> str:
+    """Name the CLI option that raises a budget named by the error chain."""
+    found: dict[str, str] = {}
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        remediation = getattr(current, "remediation", None)
+        for key in getattr(remediation, "configuration_keys", ()) or ():
+            option = _LIMIT_OPTIONS.get(key)
+            if option is not None:
+                found.setdefault(option[0], option[1])
+        cause = getattr(current, "cause", None)
+        if not isinstance(cause, BaseException):
+            cause = current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    return " ".join(
+        f"Pass {option} BYTES to raise the {label} budget." for option, label in found.items()
+    )
+
+
 def _error_payload(exc: BaseException) -> dict[str, Any]:
     payload = asdict(present_error(exc))
     if isinstance(exc, _CliError) and exc.exit_code is not None:
         payload["exit_code"] = exc.exit_code
         payload["operational"] = exc.exit_code == 3
+    hint = _budget_hint(exc)
+    if hint:
+        remediation = payload.get("remediation")
+        if isinstance(remediation, dict):
+            summary = remediation.get("summary", "")
+            remediation["summary"] = f"{summary} {hint}".strip()
+        else:
+            payload["remediation"] = asdict(RemediationDTO(hint))
     return payload
 
 
@@ -1321,6 +1364,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Catalog manifest file or directory; repeatable",
     )
     parent.add_argument("--cache-root", metavar="PATH", help="Verified resource cache root")
+    parent.add_argument(
+        "--max-source-bytes",
+        type=_positive_bytes,
+        metavar="BYTES",
+        help="Maximum source resource bytes; positive integer (default: library limit)",
+    )
+    parent.add_argument(
+        "--max-member-bytes",
+        type=_positive_bytes,
+        metavar="BYTES",
+        help="Maximum bytes in one ZIP member; positive integer (default: library limit)",
+    )
     parent.add_argument("--group", metavar="GROUP", help="Association group selection")
     parent.add_argument("--base-uri", metavar="URI", help="Document base URI override")
     network = parent.add_mutually_exclusive_group()

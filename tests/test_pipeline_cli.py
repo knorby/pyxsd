@@ -18,6 +18,7 @@ from pyxsd.catalog import (
     CatalogSettings,
     FileCatalogSource,
     ProviderRecord,
+    ResourceVerificationError,
     VerifiedResourceStore,
 )
 from pyxsd.pipeline import Remediation
@@ -572,8 +573,8 @@ def test_catalog_verify_schema_offline(cli, workspace, capsys):
     assert payload["verified"][0]["kind"] == "schema"
 
 
-def test_catalog_verify_reads_resources_above_the_generic_default(cli, workspace, capsys):
-    """The CLI store admits a pinned resource larger than the 64 MiB default."""
+def _append_large_resource(workspace) -> str:
+    """Pin a 64 MiB + 1 byte resource and return its digest."""
     large = workspace.root / "large.bin"
     digest = sha256()
     with large.open("wb") as stream:
@@ -594,16 +595,85 @@ sha256 = "{digest.hexdigest()}"
 """,
         encoding="utf-8",
     )
-    argv = [
-        "catalog",
-        "verify",
-        "catalog:demo/resource/large@1",
-        *base_args(workspace),
-        "--json",
-    ]
-    assert cli(argv) == 0
+    return digest.hexdigest()
+
+
+def test_catalog_verify_source_budget_is_configurable(cli, workspace, capsys):
+    """The source byte budget is denied by default and raised only by the option."""
+    digest = _append_large_resource(workspace)
+    argv = ["catalog", "verify", "catalog:demo/resource/large@1", *base_args(workspace)]
+    assert cli([*argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert error["code"] == "resource-changed"
+    assert "source_bytes" in error["remediation"]["configuration_keys"]
+    assert "--max-source-bytes" in error["remediation"]["summary"]
+
+    assert cli([*argv, "--max-source-bytes", "70000000", "--json"]) == 0
     payload = read_stdout_json(capsys)
-    assert payload["verified"][0]["sha256"] == digest.hexdigest()
+    assert payload["verified"][0]["sha256"] == digest
+
+    for invalid in ("0", "-1", "1.5", "many"):
+        assert cli([*argv, "--max-source-bytes", invalid, "--json"]) == 2
+        assert "must be a positive integer" in capsys.readouterr().err
+
+
+def test_catalog_verify_member_budget_is_configurable(cli, workspace, capsys):
+    """The ZIP member budget is denied by a small override and raised by a larger one."""
+    import zipfile
+    from io import BytesIO
+
+    member = b"<schema>tiny</schema>"
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("schema/main.xsd", member)
+    archive_bytes = buffer.getvalue()
+    (workspace.root / "schema.zip").write_bytes(archive_bytes)
+    workspace.manifest.write_text(
+        workspace.manifest.read_text(encoding="utf-8")
+        + f"""
+[resources.zip]
+revision = "1"
+path = "schema.zip"
+media_type = "application/zip"
+sha256 = "{sha256(archive_bytes).hexdigest()}"
+archive_entry = "schema/main.xsd"
+entry_sha256 = "{sha256(member).hexdigest()}"
+""",
+        encoding="utf-8",
+    )
+    argv = ["catalog", "verify", "catalog:demo/resource/zip@1", *base_args(workspace)]
+    assert cli([*argv, "--json"]) == 0
+    assert read_stdout_json(capsys)["verified"][0]["sha256"] == sha256(archive_bytes).hexdigest()
+
+    assert cli([*argv, "--max-member-bytes", "1", "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert "member_bytes" in error["remediation"]["configuration_keys"]
+    assert "--max-member-bytes" in error["remediation"]["summary"]
+
+    assert cli([*argv, "--max-member-bytes", str(len(member)), "--json"]) == 0
+
+
+def test_budget_hint_uses_nested_error_and_ignores_unrelated_keys():
+    """A wrapped budget error names the option even without top-level remediation."""
+
+    class Wrapper(Exception):
+        def __init__(self, cause: BaseException) -> None:
+            super().__init__("wrapped")
+            self.cause = cause
+
+    error = ResourceVerificationError(
+        "budget exceeded",
+        remediation=Remediation(
+            "budget exceeded",
+            configuration_keys=("max_entries", "source_bytes"),
+        ),
+    )
+    payload = pipeline_cli._error_payload(Wrapper(error))
+    assert payload["remediation"]["summary"] == (
+        "Pass --max-source-bytes BYTES to raise the source byte budget."
+    )
 
 
 def test_provider_registry_binds_builtin_xslt(tmp_path):
@@ -2355,6 +2425,8 @@ def test_context_caches_components(workspace):
         catalog_paths=[str(workspace.manifest)],
         cache_root=str(workspace.cache),
         allow_network=False,
+        max_source_bytes=None,
+        max_member_bytes=None,
         group=None,
         base_uri=None,
     )

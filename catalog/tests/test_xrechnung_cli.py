@@ -2,12 +2,14 @@
 
 Every command runs the installed ``pyxsd`` console script as a subprocess
 with captured stdout, stderr, and exit status over the installed catalog,
-the verified upstream archives, and the real KoSIT sample invoice. The
-child environment prepends a ``sitecustomize`` that refuses IP socket
-connections and points the standard proxy variables at a closed port, so
-a successful offline run demonstrates that the verified cache supplied
-every resource. Nothing here skips: a missing executable, renderer, or
-pinned asset fails the run.
+the verified upstream archives, and the real KoSIT sample invoice. Every
+command raises the source-byte budget explicitly because the pinned UBL
+archive exceeds the generic ``ResourceLimits`` default. The child
+environment prepends a ``sitecustomize`` that refuses IP socket connections
+and points the standard proxy variables at a closed port, so a successful
+offline run demonstrates that the verified cache supplied every resource.
+Nothing here skips: a missing executable, renderer, or pinned asset fails
+the run.
 """
 
 from __future__ import annotations
@@ -43,6 +45,9 @@ WEASYPRINT_PROVIDER = f"{NS}/provider/weasyprint@adapter-1"
 
 CLI_TIMEOUT = 1500
 _CLOSED_PROXY = "http://127.0.0.1:1"
+# The pinned UBL 2.3 archive is 69,739,001 bytes; 70,000,000 covers it
+# without widening the default member or other resource budgets.
+MAX_SOURCE_BYTES = 70_000_000
 
 # A child-only guard: importing this module fails the run on any attempt
 # to resolve a host or connect an IP socket. Unix sockets stay available
@@ -173,9 +178,16 @@ def _json(completed: subprocess.CompletedProcess[str], text: str) -> dict:
 
 
 def _offline(installed_cli, cache_root=None) -> tuple[str, ...]:
-    """Explicit offline cache selection shared by every CLI command."""
+    """Explicit offline cache and source-budget selection shared by every command."""
     root = installed_cli.cache_root if cache_root is None else cache_root
-    return ("--cache-root", str(root), "--offline", "--json")
+    return (
+        "--cache-root",
+        str(root),
+        "--offline",
+        "--max-source-bytes",
+        str(MAX_SOURCE_BYTES),
+        "--json",
+    )
 
 
 def _listed_route(

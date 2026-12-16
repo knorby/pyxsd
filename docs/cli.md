@@ -10,7 +10,11 @@ pyxsd [options]
 `python -m pyxsd`).
 
 The command does not run coordinated processing plans; use the
-{doc}`pyxsd.pipeline Python API <pipelines>` for that workflow.
+{doc}`pyxsd.pipeline Python API <pipelines>` for that workflow. Catalog-backed
+plans and routes use the separate `pyxsd pipeline`, `pyxsd catalog`, and
+`pyxsd providers` command tree; its shared catalog, cache, network, and
+resource-budget options, including `--max-source-bytes` and
+`--max-member-bytes`, are documented in {doc}`pipelines`.
 
 ## Flags
 
