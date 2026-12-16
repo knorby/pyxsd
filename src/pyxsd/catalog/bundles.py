@@ -27,6 +27,7 @@ from pyxsd.catalog.records import FormulaRecord, ResourceRecord
 from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore, _package_path
 from pyxsd.catalog.settings import FetchMode
+from pyxsd.pipeline.errors import Remediation
 from pyxsd.resource_policy import ResourceData
 
 __all__ = [
@@ -74,7 +75,17 @@ _LICENSE_KEYS = frozenset({"resource_id", "member", "license"})
 
 
 class BundleError(CatalogError):
-    """A bundle cannot be built, read, or imported."""
+    """A bundle cannot be built, read, or imported.
+
+    Optional ``remediation`` must be an exact :class:`~pyxsd.pipeline.Remediation`
+    or this constructor raises :exc:`TypeError`.
+    """
+
+    def __init__(self, message: str, *, remediation: Remediation | None = None) -> None:
+        super().__init__(message)
+        if remediation is not None and type(remediation) is not Remediation:
+            raise TypeError("remediation must be a Remediation or None")
+        self.remediation = remediation
 
 
 class BundleCodecUnavailable(BundleError):
@@ -771,7 +782,13 @@ def _read_member_bytes(stream: IO[bytes], maximum: int, label: str) -> bytes:
             break
         total += len(chunk)
         if total > maximum:
-            raise BundleError(f"bundle member {label} exceeds the {maximum}-byte member limit")
+            raise BundleError(
+                f"bundle member {label} exceeds the {maximum}-byte member limit",
+                remediation=Remediation(
+                    "A bundle member exceeds the ZIP member byte budget.",
+                    configuration_keys=("member_bytes",),
+                ),
+            )
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -791,7 +808,11 @@ def _stage_member(
             size += len(chunk)
             if size > maximum:
                 raise BundleError(
-                    f"bundle member {member.name} exceeds the {maximum}-byte member limit"
+                    f"bundle member {member.name} exceeds the {maximum}-byte member limit",
+                    remediation=Remediation(
+                        "A bundle member exceeds the ZIP member byte budget.",
+                        configuration_keys=("member_bytes",),
+                    ),
                 )
             hasher.update(chunk)
             output.write(chunk)
@@ -836,7 +857,11 @@ def import_bundle(
     if info.st_size > store.limits.source_bytes:
         raise BundleError(
             f"bundle {path} is {info.st_size} bytes, more than "
-            f"ResourceLimits.source_bytes={store.limits.source_bytes}"
+            f"ResourceLimits.source_bytes={store.limits.source_bytes}",
+            remediation=Remediation(
+                "The bundle exceeds the source byte budget.",
+                configuration_keys=("source_bytes",),
+            ),
         )
     _load_codec()
     limits = store.limits

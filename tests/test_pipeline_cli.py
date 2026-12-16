@@ -2213,6 +2213,50 @@ def test_catalog_bundle_build_and_import_json_and_text(cli, tmp_path, capsys):
     assert "catalog import is offline-only" in capsys.readouterr().err
 
 
+def test_catalog_import_budget_errors_name_cli_options(cli, tmp_path, capsys):
+    workspace = bundle_workspace(tmp_path)
+    oversized = tmp_path / "oversized.tar.zst"
+    oversized.write_bytes(b"x" * 16)
+    source_hint = "Pass --max-source-bytes BYTES to raise the source byte budget."
+    source_argv = [
+        "catalog",
+        "import",
+        str(oversized),
+        *bundle_args(workspace),
+        "--max-source-bytes",
+        "1",
+    ]
+    assert cli([*source_argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert source_hint in error["remediation"]["summary"]
+    assert "source_bytes" in error["remediation"]["configuration_keys"]
+    assert cli(source_argv) == 3
+    assert source_hint in capsys.readouterr().err
+
+    destination = tmp_path / "content.tar.zst"
+    build = ["catalog", "bundle", "build", workspace.formula, "--output", str(destination)]
+    assert cli([*build, *bundle_args(workspace), "--json"]) == 0
+    read_stdout_json(capsys)
+    fresh_cache = tmp_path / "member-cache"
+    member_hint = "Pass --max-member-bytes BYTES to raise the ZIP member byte budget."
+    member_argv = [
+        "catalog",
+        "import",
+        str(destination),
+        *bundle_args(workspace, fresh_cache),
+        "--max-member-bytes",
+        "1",
+    ]
+    assert cli([*member_argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert member_hint in error["remediation"]["summary"]
+    assert "member_bytes" in error["remediation"]["configuration_keys"]
+    assert cli(member_argv) == 3
+    assert member_hint in capsys.readouterr().err
+
+
 def test_catalog_bundle_build_missing_resource_and_nonformula(cli, tmp_path, capsys):
     workspace = bundle_workspace(tmp_path, seeded=False)
     destination = tmp_path / "missing.tar.zst"

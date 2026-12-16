@@ -38,6 +38,7 @@ from pyxsd.catalog import (
 from pyxsd.catalog import bundles as bundle_module
 from pyxsd.catalog.errors import CatalogError
 from pyxsd.catalog.formulas import FormulaClosure, ResolvedFormula, formula_closure
+from pyxsd.pipeline import Remediation
 from pyxsd.resource_policy import ResourceData
 
 MAIN_XSD = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="include.xsd"/></xs:schema>\n'
@@ -1062,18 +1063,23 @@ def test_import_limits_leave_cache_untouched(tmp_path, catalog, store):
     decompressed_size = sum(info.size for info, _ in read_members(bundle))
     member_count = len(read_members(bundle))
     cases = [
-        ResourceLimits(source_bytes=bundle.stat().st_size - 1),
-        ResourceLimits(member_bytes=8),
-        ResourceLimits(max_entries=member_count - 1),
-        ResourceLimits(total_bytes=decompressed_size - 1),
+        (ResourceLimits(source_bytes=bundle.stat().st_size - 1), ("source_bytes",)),
+        (ResourceLimits(member_bytes=8), ("member_bytes",)),
+        (ResourceLimits(max_entries=member_count - 1), None),
+        (ResourceLimits(total_bytes=decompressed_size - 1), None),
     ]
-    for number, limits in enumerate(cases):
+    for number, (limits, keys) in enumerate(cases):
         root = tmp_path / f"limited-{number}"
         fresh = fresh_store_with_sentinel(root, catalog)
         before = cache_objects(fresh)
         limited = VerifiedResourceStore(fresh.cache, limits)
-        with pytest.raises(BundleError):
+        with pytest.raises(BundleError) as caught:
             import_bundle(bundle, catalog=catalog, store=limited)
+        if keys is None:
+            assert caught.value.remediation is None
+        else:
+            assert caught.value.remediation is not None
+            assert caught.value.remediation.configuration_keys == keys
         assert cache_objects(limited) == before
         assert_sentinel_usable(catalog, fresh)
 
@@ -1091,10 +1097,25 @@ def test_import_limits_leave_cache_untouched(tmp_path, catalog, store):
     fresh = fresh_store_with_sentinel(tmp_path / "padded", catalog)
     before = cache_objects(fresh)
     limited = VerifiedResourceStore(fresh.cache, ResourceLimits(member_bytes=index_size))
-    with pytest.raises(BundleError, match="member limit"):
+    with pytest.raises(BundleError, match="member limit") as caught:
         import_bundle(padded_bundle, catalog=catalog, store=limited)
+    assert caught.value.remediation is not None
+    assert caught.value.remediation.configuration_keys == ("member_bytes",)
+    assert caught.value.remediation.summary == "A bundle member exceeds the ZIP member byte budget."
     assert cache_objects(limited) == before
     assert_sentinel_usable(catalog, fresh)
+
+
+def test_bundle_error_accepts_optional_remediation():
+    class DerivedRemediation(Remediation):
+        pass
+
+    remediation = Remediation("Raise the bundle budget.", configuration_keys=("source_bytes",))
+    assert BundleError("invalid").remediation is None
+    assert BundleError("invalid", remediation=remediation).remediation is remediation
+    for value in ("retry", DerivedRemediation("retry")):
+        with pytest.raises(TypeError, match="remediation must be a Remediation or None"):
+            BundleError("invalid", remediation=value)
 
 
 def test_import_lock_match_and_mismatches(tmp_path, catalog, store):
