@@ -153,12 +153,19 @@ class TomlDocument:
         """
         selected = self._select(pointer)
         if typed and self._has_scalar_policy():
+
+            def table(members: dict[str, Any]) -> Any:
+                return members
+
+            def array(members: list[Any]) -> Any:
+                return members
+
             return _fold_toml(
                 selected,
                 pointer,
                 scalar=self._typed_leaf,
-                table=lambda members: members,
-                array=lambda members: members,
+                table=table,
+                array=array,
             )
         if isinstance(selected, (dict, list)):
             return _copy_member(selected)

@@ -413,12 +413,19 @@ class JsonDocument:
 
     def _typed_tree(self, value: NativeJsonValue, pointer: str) -> Any:
         """Build an independent typed view of *value* at *pointer*."""
+
+        def object_value(members: dict[str, Any]) -> Any:
+            return members
+
+        def array_value(members: list[Any]) -> Any:
+            return members
+
         return _fold_json(
             value,
             pointer,
             scalar=self._typed_leaf,
-            object_value=lambda members: members,
-            array_value=lambda members: members,
+            object_value=object_value,
+            array_value=array_value,
         )
 
     def _typed_leaf(self, pointer: str, value: _ScalarValue | None) -> Any:
