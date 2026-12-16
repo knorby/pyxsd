@@ -26,8 +26,8 @@ jobs:
       ARCHIVE: ${{ matrix.archive }}
       EXTRA: ${{ matrix.extra }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.11"
       - name: Build and test distribution contents outside the checkout
@@ -127,14 +127,26 @@ jobs:
             "$RUNNER_TEMP/pyxsd-release-smoke/bin/pyxsd-mcp" --help
           fi
 
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check lockfiles
+        run: |
+          uv lock --check
+          (cd catalog && uv lock --check)
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Ruff lint
         run: uvx ruff@0.17.7 check .
@@ -163,10 +175,10 @@ jobs:
             examples,
           ]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -177,7 +189,7 @@ jobs:
 
       - name: Cache the xsdtests corpus submodule
         if: matrix.group == 'core'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             tests/xsts/corpus
@@ -191,7 +203,7 @@ jobs:
       - name: Cache downloaded example schemas
         if: matrix.group == 'examples'
         id: schemas
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             examples/musicxml/.cache
@@ -200,34 +212,34 @@ jobs:
           key: example-schemas-${{ runner.os }}-${{ hashFiles('examples/*/download_schemas.py', 'examples/musicxml/download_sources.py', 'examples/musicxml/sources.toml') }}
 
       - name: Sync environment
-        run: uv sync --group dev --python ${{ matrix.python-version }}
+        run: uv sync --locked --group dev --python ${{ matrix.python-version }}
 
       - name: Download example schemas
         if: matrix.group == 'examples' && steps.schemas.outputs.cache-hit != 'true'
         run: |
-          uv run python examples/musicxml/download_sources.py --only musicxml-schema
-          uv run python examples/gpx/download_schemas.py
-          uv run python examples/docx/download_schemas.py
+          uv run --locked python examples/musicxml/download_sources.py --only musicxml-schema
+          uv run --locked python examples/gpx/download_schemas.py
+          uv run --locked python examples/docx/download_schemas.py
 
       - name: Cache the conformance corpus
         if: matrix.group == 'examples'
         id: conformance
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/conformance/.cache
           key: conformance-schemas-${{ runner.os }}-${{ hashFiles('tests/conformance/fetch.py') }}
 
       - name: Fetch the conformance corpus
         if: matrix.group == 'examples' && steps.conformance.outputs.cache-hit != 'true'
-        run: uv run python -m tests.conformance.fetch
+        run: uv run --locked python -m tests.conformance.fetch
 
       - name: Run tests with coverage
-        run: uv run python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- -n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0
+        run: uv run --locked python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- -n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0
         env:
           COVERAGE_FILE: .coverage.${{ matrix.group }}
 
       - name: Upload coverage data
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-data-${{ matrix.python-version }}-${{ matrix.group }}
           path: .coverage.${{ matrix.group }}
@@ -235,11 +247,11 @@ jobs:
 
       - name: Benchmark the conformance corpus
         if: matrix.group == 'examples' && github.event_name == 'pull_request'
-        run: uv run python -m tests.conformance.run --json > conformance-benchmarks.json
+        run: uv run --locked python -m tests.conformance.run --json > conformance-benchmarks.json
 
       - name: Upload conformance benchmarks artifact
         if: matrix.group == 'examples' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conformance-benchmarks-${{ matrix.python-version }}
           path: conformance-benchmarks.json
@@ -253,18 +265,18 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Sync environment
-        run: uv sync --group dev --python ${{ matrix.python-version }}
+        run: uv sync --locked --group dev --python ${{ matrix.python-version }}
 
       - name: Download coverage data
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-data-${{ matrix.python-version }}-*
           path: coverage-data
@@ -272,10 +284,10 @@ jobs:
 
       - name: Validate and combine coverage
         run: |
-          uv run python -c "from pathlib import Path; from scripts.test_suite import validate_coverage_data; validate_coverage_data(Path('coverage-data'))"
-          uv run coverage combine coverage-data
-          uv run coverage xml
-          uv run coverage report --show-missing
+          uv run --locked python -c "from pathlib import Path; from scripts.test_suite import validate_coverage_data; validate_coverage_data(Path('coverage-data'))"
+          uv run --locked coverage combine coverage-data
+          uv run --locked coverage xml
+          uv run --locked coverage report --show-missing
 
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -292,10 +304,10 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -315,10 +327,10 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -327,7 +339,7 @@ jobs:
         run: echo "sha=$(git rev-parse HEAD:tests/xsts/corpus)" >> "$GITHUB_OUTPUT"
 
       - name: Cache the xsdtests corpus submodule
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             tests/xsts/corpus
@@ -338,10 +350,10 @@ jobs:
         run: git submodule update --init --depth 1 tests/xsts/corpus
 
       - name: Sync environment
-        run: uv sync --group dev --python ${{ matrix.python-version }}
+        run: uv sync --locked --group dev --python ${{ matrix.python-version }}
 
       - name: Run the XSD Test Suite
-        run: uv run pytest tests/test_xsts_suite.py -q
+        run: uv run --locked pytest tests/test_xsts_suite.py -q
         env:
           PYXSD_RUN_XSTS: "1"
           # Standard runners are 2-4x slower than a dev machine; the
@@ -354,35 +366,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Sync environment
-        run: uv sync --group dev --python 3.12
+        run: uv sync --locked --group dev --python 3.12
 
       - name: mypy
-        run: uv run mypy src/pyxsd --exclude 'src/pyxsd/mcp/'
+        run: uv run --locked mypy src/pyxsd --exclude 'src/pyxsd/mcp/'
 
   oracle:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Sync environment
-        run: uv sync --group dev --python 3.12
+        run: uv sync --locked --group dev --python 3.12
 
       - name: Compare against the xmlschema oracle
         # This job runs one test module, so the whole-suite floor does not
         # apply; the report is uploaded to Codecov and merged with the
         # coverage job's report instead.
         run: >-
-          uv run pytest tests/test_oracle.py -q
+          uv run --locked pytest tests/test_oracle.py -q
           --cov --cov-branch --cov-report=xml --cov-report=term-missing
           --cov-fail-under=0
         env:

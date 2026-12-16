@@ -83,7 +83,7 @@ def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
         step for step in test_job["steps"] if step.get("name") == "Run tests with coverage"
     )
     assert coverage["run"] == (
-        'uv run python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- '
+        'uv run --locked python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- '
         "-n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0"
     )
     assert coverage["env"]["COVERAGE_FILE"] == ".coverage.${{ matrix.group }}"
