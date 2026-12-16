@@ -484,27 +484,27 @@ class _Expander:
         A declared ``param`` without ``value`` is required; a declared one with
         ``value`` supplies a default.  A concrete value overrides a default,
         and a concrete ``param`` without ``value`` takes the default.  When an
-        abstract pattern declares no parameters, the 2016 lexical interface is
-        kept: every ``$name`` reference is a parameter and every supplied value
-        must be non-empty.
+        abstract pattern declares no parameters, the lexical interface uses
+        ``$name`` references. Supplied parameters that are referenced require
+        a non-empty value; unreferenced parameters are ignored after validation
+        of their declarations.
         """
         declared = _declared_parameters(definition)
         supplied, wrappers = _supplied_parameters(pattern)
         if not declared:
             references = _referenced_parameters(definition)
+            legacy_values: dict[str, str] = {}
             for name, wrapper in wrappers.items():
                 if name not in references:
-                    raise SchematronCompileError(
-                        f"unknown parameter {name!r} for abstract pattern "
-                        f"{definition.attribute('id')!r}",
-                        location=wrapper.origin,
-                    )
-                if supplied[name] is None:
+                    continue
+                value = supplied[name]
+                if value is None:
                     raise SchematronCompileError(
                         f"the parameter {name!r} requires a non-empty value",
                         location=wrapper.origin,
                     )
-            return {name: cast(str, value) for name, value in supplied.items()}
+                legacy_values[name] = value
+            return legacy_values
 
         for name, wrapper in wrappers.items():
             if name not in declared:

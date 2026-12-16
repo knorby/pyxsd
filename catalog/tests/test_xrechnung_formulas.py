@@ -149,6 +149,28 @@ def composition(catalog, assets):
 # ---------------------------------------------------------------------------
 
 
+def test_en16931_resource_uses_native_five_include_source(catalog, assets):
+    record = catalog.get(EN16931_RESOURCE)
+    assert record.archive_entry == "schematron/EN16931-UBL-validation.sch"
+    assert record.entry_sha256 == "210bcd857ff342841e341b6e27ab9b0bb806e2a2ae4235451d57bc8ab541f75a"
+    source = assets.store.cached(
+        record, provenance=record.provenance, authorize=lambda _r, _o: None
+    )
+    assert source is not None and source.digest == record.entry_sha256
+
+    root = ET.fromstring(source.read_bytes())
+    assert [
+        include.attrib["href"]
+        for include in root.findall("{http://purl.oclc.org/dsdl/schematron}include")
+    ] == [
+        "abstract/EN16931-model.sch",
+        "abstract/EN16931-syntax.sch",
+        "UBL/EN16931-UBL-model.sch",
+        "UBL/EN16931-UBL-syntax.sch",
+        "codelist/EN16931-UBL-codes.sch",
+    ]
+
+
 def test_native_validation_runs_all_three_schemas_and_preserves_original(
     direct_run, assets, catalog
 ):

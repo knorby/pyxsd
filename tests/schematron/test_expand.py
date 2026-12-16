@@ -648,7 +648,7 @@ def test_unused_abstract_rule_cycle_is_still_validated() -> None:
     assert info.value.location.path[-1].name == EXTENDS_NAME
 
 
-def test_unknown_parameter_is_a_compile_error(tmp_path: Path) -> None:
+def test_unused_concrete_parameter_is_ignored_for_legacy_abstract_pattern() -> None:
     body = """
       <s:pattern abstract="true" id="abs">
         <s:rule context="$used"/>
@@ -658,16 +658,11 @@ def test_unknown_parameter_is_a_compile_error(tmp_path: Path) -> None:
         <s:param name="extra" value="x"/>
       </s:pattern>
     """
-    document = f'<s:schema xmlns:s="{NS}">{body}</s:schema>'
-    path = tmp_path / "schema.sch"
-    path.write_text(document, encoding="utf-8")
+    result = _expand(body)
 
-    with pytest.raises(SchematronCompileError, match="unknown parameter") as info:
-        expand_abstract(load_schema_source(path))
-
-    assert info.value.location is not None
-    assert info.value.location.source == str(path.resolve())
-    assert info.value.location.path[-1] == PathStep(PARAM_NAME, 2)
+    (rule,) = _one(result.root, PATTERN_NAME).children
+    assert rule.element.name == RULE_NAME
+    assert rule.attribute("context") == "item"
 
 
 @pytest.mark.parametrize(
@@ -680,6 +675,7 @@ def test_unknown_parameter_is_a_compile_error(tmp_path: Path) -> None:
         ('<s:param name="p"/>', "non-empty value"),
         ('<s:param name="p" value=""/>', "non-empty value"),
         ('<s:param name="p" value="  "/>', "non-empty value"),
+        ('<s:param name="extra" value=""/>', "non-empty value"),
     ],
 )
 def test_a_parameter_requires_a_valid_name_and_non_empty_value(param: str, message: str) -> None:
