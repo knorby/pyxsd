@@ -18,6 +18,7 @@ from pyxsd.pipeline import (
     DocumentProvenance,
     FileDestination,
     FormatRef,
+    GateNode,
     Pipeline,
     PipelineDocument,
     PipelineExecutionError,
@@ -27,6 +28,8 @@ from pyxsd.pipeline import (
     RoutePreferences,
     RunProvenance,
     SourceRef,
+    TransformNode,
+    ValidateNode,
 )
 from pyxsd.pipeline.presentation import RunProvenanceDTO
 from pyxsd.pipeline.routes import RoutePlanningError
@@ -407,6 +410,88 @@ def test_named_validation_already_selected_by_input_gates_runs_once(scene, tmp_p
     assert len(candidate.gates) == 1
     assert scene.pipeline.run_route(candidate, scene.document).validity.value == "valid"
     assert len(scene.calls) == 1
+
+
+PROFILE_BIND = '{ id = "bind-bar", kind = "bind", from = "check-bar", name = "bar" },'
+
+
+def test_trailing_profile_gate_replaces_implicit_formula_input_gates(scene, tmp_path):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "other-check", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "unselected", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "ready", kind = "gate", require = ["other-check", "check-bar"] },
+  { id = "extra", kind = "gate", require = ["check-bar"] },""",
+        ),
+    )
+    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+    transform = candidate.plan.nodes[candidate.plan.terminal]
+    assert isinstance(transform, TransformNode)
+    assert transform.gates == candidate.gates == ("ready", "ready.2")
+    assert [
+        (node.id, node.action)
+        for node in candidate.plan.nodes.values()
+        if isinstance(node, GateNode)
+    ] == [("ready", "other-check"), ("ready.2", "check-bar")]
+    assert [
+        node.id for node in candidate.plan.nodes.values() if isinstance(node, ValidateNode)
+    ] == ["check-bar", "other-check"]
+    result = scene.pipeline.run_route(candidate, scene.document)
+    assert result.validity.value == "valid"
+    assert len(result.native_reports["check-bar"]) == 1
+    assert len(scene.calls) == 1
+
+
+def test_trailing_profile_gate_can_reference_a_group_and_an_independent_validation(scene, tmp_path):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            """
+  { id = "checks", kind = "group", actions = [
+    { id = "nested", kind = "validate", schema = "schema/bar-schema@1" },
+  ] },
+  { id = "ready.2", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "ready", kind = "gate", require = ["checks", "ready.2"] },""",
+        )
+        .replace('required_bindings = ["bar"]\n', "")
+        .replace('bindings = ["bar"]\n', ""),
+    )
+    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+    assert candidate.gates == ("ready", "_ready.2")
+    assert [candidate.plan.nodes[gate].action for gate in candidate.gates] == [
+        "checks",
+        "ready.2",
+    ]
+    assert scene.pipeline.run_route(candidate, scene.document).validity.value == "valid"
+
+
+@pytest.mark.parametrize(
+    ("require", "message"),
+    [
+        ('["absent"]', "available validation or group"),
+        ('["bind-bar"]', "available validation or group"),
+        ("[]", "at least one name"),
+    ],
+)
+def test_trailing_profile_gate_rejects_invalid_requirements(scene, tmp_path, require, message):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND + f'\n  {{ id = "ready", kind = "gate", require = {require} }},',
+        ),
+    )
+    with pytest.raises(RoutePlanningError, match=message):
+        routes(scene, formula=FORMULA, implementation=DIRECT)
+    assert not scene.calls
 
 
 def test_formula_route_accepts_an_inspection_program_with_the_input_profile(scene):

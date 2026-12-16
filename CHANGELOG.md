@@ -19,8 +19,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   one selected route or an exact ordered transform chain — through Python,
   the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
   identities and remediation. Select a catalog formula to restrict planning
-  to implementations of its declared contract. MCP runs built-in XSLT in
-  clean workers and external providers under trusted-local execution.
+  to implementations of its declared contract. A trailing gate in a formula's
+  input profile declares the checks required before its first transform. MCP
+  runs built-in XSLT in clean workers and external providers under trusted-local
+  execution.
 - [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and

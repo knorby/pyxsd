@@ -25,6 +25,7 @@ from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
 from pyxsd.catalog.overlays import ProfileOverlay, ResolvedProfile
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import (
+    ActionSpec,
     FormatRecord,
     ProfileRecord,
     ProviderRecord,
@@ -34,7 +35,13 @@ from pyxsd.catalog.records import (
 from pyxsd.catalog.resources import VerifiedResourceStore
 from pyxsd.exceptions import PyXSDError
 from pyxsd.pipeline._formula_setup import _formula_route_key, _FormulaChain
-from pyxsd.pipeline.actions import ActionAdapterRegistry, ProfileCompiler, _DraftAdapter, _flatten
+from pyxsd.pipeline.actions import (
+    ActionAdapterRegistry,
+    _DraftAdapter,
+    _flatten,
+    _gate_requirements,
+    _ProfileActions,
+)
 from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.pipeline.errors import PlanDefinitionError, Remediation
 from pyxsd.pipeline.formats import _ASSOCIATION_TARGETS, FormatCandidate, FormatSelection
@@ -285,6 +292,7 @@ class _Context:
     bindings: dict[str, str]
     views: dict[str, str]
     optional_views: frozenset[str]
+    trailing_gates: tuple[ActionSpec, ...]
     base_error: Remediation | None
     probes: dict[CatalogId, ProviderProbe]
 
@@ -673,26 +681,34 @@ class RoutePlanner:
         bindings: dict[str, str] = {}
         views: dict[str, str] = {}
         optional: set[str] = set()
+        trailing_gates: tuple[ActionSpec, ...] = ()
         base_error: Remediation | None = None
         if resolved is not None:
             base_error = self._profile_mismatch(resolved, source)
             try:
-                plan = ProfileCompiler(
-                    resource_policy=self.resource_policy, actions=self.actions
-                ).compile(resolved, document=document, materialize=False)
+                compiler = _ProfileActions(
+                    profile=resolved,
+                    resource_policy=self.resource_policy,
+                    actions=self.actions,
+                    document=document,
+                )
+                plan = compiler.compile(materialize=False)
+                trailing_gates = tuple(compiler.pending_gates)
                 base_nodes.update(plan.nodes)
                 # The synthetic aggregate terminal only exists to give a
-                # standalone profile plan one root. When it groups a bind
-                # with independent validations, keeping it would own the
-                # bind (and the validations) against the external transform
-                # that consumes them; route transforms gate on the
-                # validations and bind directly instead.
+                # standalone profile plan one root. Discard it when the
+                # route needs to reference its members as bindings or as
+                # targets of a trailing profile gate.
                 terminal = plan.nodes.get(plan.terminal)
                 if (
                     plan.terminal not in _flatten(resolved.actions)
                     and isinstance(terminal, GroupNode)
-                    and any(
-                        isinstance(plan.nodes.get(child), BindNode) for child in terminal.children
+                    and (
+                        trailing_gates
+                        or any(
+                            isinstance(plan.nodes.get(child), BindNode)
+                            for child in terminal.children
+                        )
                     )
                 ):
                     base_nodes.pop(plan.terminal, None)
@@ -728,6 +744,7 @@ class RoutePlanner:
             bindings,
             views,
             frozenset(optional),
+            trailing_gates,
             base_error,
             {},
         )
@@ -984,6 +1001,30 @@ class RoutePlanner:
         if policy is False and not formula_input:
             return (), ()
         owned = {member for member, _ in _members_and_owners(nodes)}
+        if formula_input and context.trailing_gates:
+            gates: list[str] = []
+            targets: list[str] = []
+            for gate in context.trailing_gates:
+                try:
+                    requirements = _gate_requirements(gate)
+                except PlanDefinitionError as error:
+                    raise RoutePlanningError(invalid_code, str(error)) from error
+                for name, target in requirements:
+                    if target in owned or not isinstance(
+                        nodes.get(target), (ValidateNode, GroupNode)
+                    ):
+                        raise RoutePlanningError(
+                            invalid_code,
+                            f"profile gate {gate.id!r} requires {target!r}, which is not an "
+                            "available validation or group",
+                        )
+                    if target in targets:
+                        continue
+                    gate_id = name if name == gate.id and name not in nodes else _unique(used, name)
+                    nodes[gate_id] = GateNode(gate_id, target)
+                    gates.append(gate_id)
+                    targets.append(target)
+            return tuple(gates), tuple(targets)
         actions: list[str] = []
         if policy is True or formula_input:
             actions.extend(
@@ -1029,7 +1070,7 @@ class RoutePlanner:
         required_bindings: tuple[str, ...] = (),
     ) -> RouteCandidate:
         nodes: dict[str, PlanNode] = dict(context.base_nodes)
-        used = set(nodes)
+        used = set(nodes) | {gate.id for gate in context.trailing_gates}
         steps: list[RouteStep] = []
         probes: list[ProviderProbe] = []
         seen_providers: set[CatalogId] = set()

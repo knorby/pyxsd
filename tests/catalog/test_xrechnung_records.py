@@ -313,15 +313,6 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert isinstance(profile, ProfileRecord)
     assert profile.revision == "1"
     assert ref_id(profile.source_format) == cid("format", "ubl-invoice")
-    # No gate action: a trailing gate has no following profile transform, so
-    # route planning gates the first formula transform on all three required
-    # validations directly (see the real-route proof in catalog/tests).
-    assert [(action.id, action.kind) for action in profile.actions] == [
-        ("ubl-xsd", "validate"),
-        ("en16931", "validate"),
-        ("xrechnung-rules", "validate"),
-        ("ubl", "bind"),
-    ]
     assert [action.values["schema"] for action in profile.actions[:3]] == [
         "schema/ubl-invoice-2.3@1",
         "schema/en16931-ubl-1.3.16@1",
@@ -467,6 +458,19 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         assert dict(requirement.requires) == requires
         assert isinstance(requirement.setup["summary"], str)
         assert requirement.setup["summary"] != ""
+
+
+def test_xrechnung_profile_declares_invoice_valid_gate(official_catalog):
+    profile = get(official_catalog, cid("profile", "xrechnung-invoice"))
+    assert isinstance(profile, ProfileRecord)
+    assert [(action.id, action.kind) for action in profile.actions] == [
+        ("ubl-xsd", "validate"),
+        ("en16931", "validate"),
+        ("xrechnung-rules", "validate"),
+        ("ubl", "bind"),
+        ("invoice-valid", "gate"),
+    ]
+    assert profile.actions[-1].values["require"] == ("ubl-xsd", "en16931", "xrechnung-rules")
 
 
 def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(official_catalog):

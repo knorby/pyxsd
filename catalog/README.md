@@ -19,6 +19,12 @@ option to read its declared setup. Use `pyxsd catalog check` to see which
 modes are ready where the formula will run. The check reports missing
 prerequisites and setup instructions for the operator.
 
+Both XRechnung invoice-to-PDF implementations use the profile's
+`invoice-valid` gate before their first transform. It requires the UBL XSD,
+EN 16931, and XRechnung checks to pass. If the invoice fails a required
+check, rendering is blocked and the native validation reports remain
+available.
+
 ## Entry points
 
 pyxsd discovers the installed manifests through this entry point:

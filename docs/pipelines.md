@@ -290,6 +290,13 @@ against the document, rechecks provider capability, rematerializes the plan
 under the caller's policy, and preflights destinations before the first
 transform.
 
+A catalog profile can end with a `gate` action whose `require` list names
+validations or groups. Each implementation of a formula using that input
+profile applies those checks to its first transform in place of automatic
+input gates. The gate uses the action ID for the first check and numbered
+suffixes for additional checks. Compiling the profile on its own runs the
+profile's validations without a gated transform.
+
 {py:meth}`~pyxsd.pipeline.Pipeline.run_transforms` is the direct form: pass
 the exact ordered catalog transform references and the planner verifies
 that chain without ranking, searching for alternatives, or substituting a

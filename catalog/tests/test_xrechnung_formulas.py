@@ -47,8 +47,13 @@ from pyxsd.pipeline import (
     AdapterContext,
     BindingView,
     DocumentProvenance,
+    GateNode,
+    GroupMode,
+    GroupNode,
     SourceRef,
     TransformInput,
+    TransformNode,
+    ValidateNode,
     Validity,
 )
 from pyxsd.pipeline.providers import ProviderExecutionContext
@@ -73,6 +78,25 @@ XHTML_TRANSFORM = f"{NS}/transform/ubl-invoice-xhtml@1"
 RESOURCES_TRANSFORM = f"{NS}/transform/xhtml-resources@1"
 WEASYPRINT_TRANSFORM = f"{NS}/transform/xhtml-pdf@1"
 VALIDATION_ACTIONS = ("ubl-xsd", "en16931", "xrechnung-rules")
+
+
+@pytest.mark.parametrize("implementation", [DIRECT_IMPLEMENTATION, CHAINED_IMPLEMENTATION])
+def test_pdf_routes_use_the_invoice_valid_gate(catalog, assets, implementation):
+    pipeline = make_pipeline(catalog, assets.store)
+    document = invoice_document(assets.sample_xml)
+    listed = pipeline.routes(
+        document, PDF_FORMAT, source=UBL_FORMAT, formula=FORMULA, implementation=implementation
+    )
+    assert listed.available, [item.remediation for item in listed.blocked]
+    (candidate,) = listed.available
+    gate_ids = ("invoice-valid", "invoice-valid.2", "invoice-valid.3")
+    assert candidate.gates == gate_ids, candidate.id
+    first = candidate.plan.nodes["route.transform.0"]
+    assert isinstance(first, TransformNode) and first.gates == gate_ids
+    nodes = candidate.plan.nodes.values()
+    assert tuple(node.action for node in nodes if isinstance(node, GateNode)) == VALIDATION_ACTIONS
+    assert {node.id for node in nodes if isinstance(node, ValidateNode)} == set(VALIDATION_ACTIONS)
+    assert all(node.mode == GroupMode.ALL for node in nodes if isinstance(node, GroupNode))
 
 
 def run_formula(pipeline, document, implementation):
@@ -174,7 +198,7 @@ def test_en16931_resource_uses_native_five_include_source(catalog, assets):
 def test_native_validation_runs_all_three_schemas_and_preserves_original(
     direct_run, assets, catalog
 ):
-    candidate, result, document = direct_run.candidate, direct_run.result, direct_run.document
+    result, document = direct_run.result, direct_run.document
     from pyxsd.schematron.model import SchematronReport
     from pyxsd.validation import ValidationReport as NativeDocumentReport
 
@@ -202,8 +226,6 @@ def test_native_validation_runs_all_three_schemas_and_preserves_original(
         for outcome in xrechnung_report.failed_assertions
     )
     assert result.actions["ubl"].status.value == "executed"
-    gate_actions = {candidate.plan.nodes[gate].action for gate in candidate.gates}
-    assert gate_actions == set(VALIDATION_ACTIONS)
     assert result.provenance.adapter_ids.count("pyxsd.schematron") >= 1
 
     assert result.original_document.xdm is document.xdm
@@ -233,6 +255,10 @@ def test_invalid_invoice_blocks_both_sinks(request, fixture_name):
     assert result.validity is Validity.INVALID
     assert result.actions["en16931"].validity is Validity.INVALID
     assert result.actions["ubl-xsd"].validity is Validity.VALID
+    for action_id in VALIDATION_ACTIONS:
+        assert result.actions[action_id].status.value == "executed"
+        (report,) = result.native_reports[action_id]
+        assert report is not None
     transform_actions = [
         action_id for action_id in result.actions if action_id.startswith("route.transform")
     ]
@@ -240,6 +266,7 @@ def test_invalid_invoice_blocks_both_sinks(request, fixture_name):
     for action_id in transform_actions:
         assert result.actions[action_id].status.value == "blocked", action_id
     # No PDF: the final document is still the original UBL invoice.
+    assert result.final_document is run.document
     assert result.final_document.format.catalog_id == f"{NS}/format/ubl-invoice@1"
     assert result.final_document.format.representation == "xdm-document"
 
