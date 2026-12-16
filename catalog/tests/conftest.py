@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import shutil
+import subprocess
+import sys
 import urllib.request
 import zipfile
 from base64 import b64decode
@@ -197,3 +200,59 @@ def sample_path(tmp_path_factory: pytest.TempPathFactory, assets: SimpleNamespac
     path = tmp_path_factory.mktemp("pyxsd-catalog-proof-input") / "01.01a-INVOICE_ubl.xml"
     path.write_bytes(assets.sample_xml)
     return path
+
+
+README_FETCH_REFS = UPSTREAM_IDS[:3]
+_DOCUMENTED_FETCH_ARGS = (
+    "catalog",
+    "fetch",
+    *README_FETCH_REFS,
+    "--cache-root",
+    ".cache",
+    "--allow-network",
+    "--max-source-bytes",
+    "70000000",
+    "--max-response-bytes",
+    "70000000",
+    "--allow-origin",
+    "https://release-assets.githubusercontent.com",
+)
+_CLI_TIMEOUT = 1500
+
+
+def _installed_executable() -> Path:
+    """Return the console script installed beside the test interpreter."""
+    candidate = Path(sys.executable).with_name("pyxsd")
+    if candidate.is_file():
+        return candidate
+    found = shutil.which("pyxsd")
+    assert found is not None, "the pyxsd console script is not installed in this environment"
+    return Path(found)
+
+
+@pytest.fixture(scope="session")
+def documented_fetch(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
+    """Run the README's clean-cache catalog fetch through the installed CLI."""
+    executable = _installed_executable()
+    root = tmp_path_factory.mktemp("pyxsd-catalog-setup") / "cache"
+    existed_before = root.exists()
+    entries_before = tuple(sorted(path.name for path in root.iterdir())) if root.is_dir() else ()
+    argv = list(_DOCUMENTED_FETCH_ARGS)
+    argv[argv.index("--cache-root") + 1] = str(root)
+    completed = subprocess.run(
+        [str(executable), *argv],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=_CLI_TIMEOUT,
+    )
+    return SimpleNamespace(
+        executable=executable,
+        cache_root=root,
+        argv=tuple(argv),
+        existed_before=existed_before,
+        entries_before=entries_before,
+        returncode=completed.returncode,
+        stdout=completed.stdout,
+        stderr=completed.stderr,
+    )

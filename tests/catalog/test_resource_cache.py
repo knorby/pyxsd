@@ -10,11 +10,13 @@ from dataclasses import FrozenInstanceError, fields, replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from tempfile import gettempdir
 
 import pytest
 
 from pyxsd.catalog import (
     CatalogDefinitionError,
+    CatalogSettings,
     ManifestProvenance,
     PackageLocator,
     ResolvedResource,
@@ -25,6 +27,7 @@ from pyxsd.catalog import (
     ResourceVerificationError,
     VerifiedResourceStore,
     cache,
+    resolve_cache_root,
 )
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 
@@ -298,6 +301,22 @@ def test_cache_root_validation_and_layout(tmp_path, monkeypatch):
     (tmp_path / "file").touch()
     with pytest.raises(OSError):
         ResourceCache(tmp_path / "file")
+
+
+def test_resolve_cache_root_precedence_and_no_creation(tmp_path, monkeypatch):
+    default = (Path(gettempdir()) / "pyxsd-pipeline-cache").absolute()
+    configured = tmp_path / "configured"
+    override = tmp_path / "override"
+    assert (
+        resolve_cache_root(CatalogSettings(cache_root=str(configured)), str(override)) == override
+    )
+    assert resolve_cache_root(CatalogSettings(cache_root=str(configured))) == configured
+    assert resolve_cache_root(CatalogSettings()) == default
+    assert resolve_cache_root(None) == default
+    assert not configured.exists() and not override.exists()
+    monkeypatch.chdir(tmp_path)
+    assert resolve_cache_root(None, "relative") == tmp_path / "relative"
+    assert not (tmp_path / "relative").exists()
 
 
 def test_store_rejects_invalid_arguments(store):

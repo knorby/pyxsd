@@ -290,6 +290,14 @@ against the document, rechecks provider capability, rematerializes the plan
 under the caller's policy, and preflights destinations before the first
 transform.
 
+A catalog profile can end with a `gate` action whose `require` list names
+validations or groups. The first transform that consumes that profile's
+document applies those checks, in place of automatic input gates, in every
+route path including an exact transform chain. The gate uses the action ID
+for the first check and numbered suffixes for additional checks. Compiling
+the profile on its own runs the profile's validations without a gated
+transform.
+
 {py:meth}`~pyxsd.pipeline.Pipeline.run_transforms` is the direct form: pass
 the exact ordered catalog transform references and the planner verifies
 that chain without ranking, searching for alternatives, or substituting a
@@ -383,6 +391,22 @@ operational, resource, provider, and I/O failures. `--json` emits the same
 structured error and remediation payloads as MCP. Inspection, listing,
 routes, and compile write no document output; `pipeline run` writes only
 the `--output NAME=PATH` destinations you name.
+
+Every command in this tree accepts `--max-source-bytes BYTES` and
+`--max-member-bytes BYTES`. Each option overrides only the matching
+`ResourceLimits` field for the verified resource store; unset fields keep the
+library defaults. Values must be positive integers, and a non-positive or
+non-integer value is a usage error (exit 2). When a resource is refused for
+exceeding these budgets, the error remediation names the option that raises
+that budget.
+
+Remote retrieval accepts `--max-response-bytes BYTES` (default 16 MiB; it
+must not exceed the remote closure budget of 134,217,728 bytes) and a
+repeatable `--allow-origin ORIGIN` value, a bare `https://host[:port]` origin.
+These options are the explicit way to raise the per-response byte budget and
+to authorize cross-origin redirect hops and remote dependencies during
+`--allow-network` retrieval. A cross-origin refusal's remediation names
+`--allow-origin`.
 
 `--hints off|inspect|additive|document` selects the association mode for
 routes, run, and compile (inspect defaults to `inspect`; routes and run

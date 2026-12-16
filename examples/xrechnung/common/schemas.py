@@ -13,9 +13,9 @@ from functools import cache
 from pyxsd import Schema
 from pyxsd.binding import BindingPolicy, ParseModes
 
-from .sources import require_cache
+from .sources import materialize
 
-#: Manifest section that carries this family's schema closure.
+#: Source selection key carrying this family's schema closure.
 SCHEMA_SECTION = "ubl-schema"
 
 #: Binding policy for the closure.
@@ -44,4 +44,5 @@ def _cached_compile(variant: str | None) -> Schema:
 def _compile(variant: str | None) -> Schema:
     if variant:
         raise KeyError(f"{SCHEMA_SECTION} ships a single schema entry; variants: none")
-    return Schema.compile(require_cache(SCHEMA_SECTION), mode=MODE)
+    with materialize(SCHEMA_SECTION) as path:
+        return Schema.compile(path, mode=MODE)

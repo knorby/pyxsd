@@ -88,18 +88,14 @@ UPSTREAM_RESOURCES: dict[str, dict[str, str | None]] = {
     },
     cid("resource", "en16931-ubl-validation", "validation-1.3.16"): {
         "revision": "validation-1.3.16",
-        "description": (
-            "EN 16931 UBL validation artefacts (preprocessed member; the native "
-            "abstract form is not usable under pyxsd's strict parameter rules "
-            "— see the Task 8c report, D8b)."
-        ),
+        "description": "EN 16931 UBL Schematron validation rules.",
         "url": (
             "https://github.com/ConnectingEurope/eInvoicing-EN16931/releases/"
             "download/validation-1.3.16/en16931-ubl-1.3.16.zip"
         ),
         "sha256": "bafada015efbc5248bf5e05ad2191e1d9833ef96e9dd5f4bce420a747342da85",
-        "archive_entry": "schematron/preprocessed/EN16931-UBL-validation-preprocessed.sch",
-        "entry_sha256": "268d4f7a2688676695e6c69cba6fba69a6802604fee12cb544a6b30ff09555a3",
+        "archive_entry": "schematron/EN16931-UBL-validation.sch",
+        "entry_sha256": "210bcd857ff342841e341b6e27ab9b0bb806e2a2ae4235451d57bc8ab541f75a",
         "media_type": "application/zip",
         "license": "Apache-2.0",
         "role": "EN 16931 UBL Schematron rules",
@@ -317,15 +313,6 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert isinstance(profile, ProfileRecord)
     assert profile.revision == "1"
     assert ref_id(profile.source_format) == cid("format", "ubl-invoice")
-    # No gate action: a trailing gate has no following profile transform, so
-    # route planning gates the first formula transform on all three required
-    # validations directly (see the real-route proof in catalog/tests).
-    assert [(action.id, action.kind) for action in profile.actions] == [
-        ("ubl-xsd", "validate"),
-        ("en16931", "validate"),
-        ("xrechnung-rules", "validate"),
-        ("ubl", "bind"),
-    ]
     assert [action.values["schema"] for action in profile.actions[:3]] == [
         "schema/ubl-invoice-2.3@1",
         "schema/en16931-ubl-1.3.16@1",
@@ -471,6 +458,19 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         assert dict(requirement.requires) == requires
         assert isinstance(requirement.setup["summary"], str)
         assert requirement.setup["summary"] != ""
+
+
+def test_xrechnung_profile_declares_invoice_valid_gate(official_catalog):
+    profile = get(official_catalog, cid("profile", "xrechnung-invoice"))
+    assert isinstance(profile, ProfileRecord)
+    assert [(action.id, action.kind) for action in profile.actions] == [
+        ("ubl-xsd", "validate"),
+        ("en16931", "validate"),
+        ("xrechnung-rules", "validate"),
+        ("ubl", "bind"),
+        ("invoice-valid", "gate"),
+    ]
+    assert profile.actions[-1].values["require"] == ("ubl-xsd", "en16931", "xrechnung-rules")
 
 
 def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(official_catalog):

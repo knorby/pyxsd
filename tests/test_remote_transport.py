@@ -13,6 +13,7 @@ import threading
 
 import pytest
 
+from pyxsd.pipeline import Remediation
 from pyxsd.remote import (
     HttpClientTransport,
     RemoteLimits,
@@ -20,6 +21,7 @@ from pyxsd.remote import (
     RemoteTransportError,
     _DeadlineSocket,
 )
+from pyxsd.resource_policy import ResourcePolicyError
 
 URL = "https://schemas.example/a/main.xsd"
 
@@ -473,11 +475,26 @@ def test_fetch_rejects_bytes_above_the_response_limit(monkeypatch):
     response = FakeResponse(body=b"123456789")
     created = install(monkeypatch, response)
 
-    with pytest.raises(RemoteTransportError, match="response_bytes=8"):
+    with pytest.raises(RemoteTransportError, match="response_bytes=8") as caught:
         HttpClientTransport().fetch(URL, limits=RemoteLimits(response_bytes=8))
 
+    assert caught.value.remediation is not None
+    assert caught.value.remediation.configuration_keys == ("response_bytes",)
     assert response.closed
     assert created[0].closed
+
+
+def test_policy_and_transport_errors_accept_optional_remediation():
+    class DerivedRemediation(Remediation):
+        pass
+
+    remediation = Remediation("Raise the budget.", configuration_keys=("response_bytes",))
+    for error_type in (ResourcePolicyError, RemoteTransportError):
+        assert error_type("denied").remediation is None
+        assert error_type("denied", remediation=remediation).remediation is remediation
+        for value in ("retry", DerivedRemediation("retry")):
+            with pytest.raises(TypeError, match="remediation must be a Remediation or None"):
+                error_type("denied", remediation=value)
 
 
 def test_fetch_returns_a_redirect_without_requesting_its_target(monkeypatch):

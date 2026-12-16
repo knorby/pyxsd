@@ -11,13 +11,32 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, fields
 from hashlib import file_digest
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, gettempdir
 from time import monotonic as _monotonic
 
 from pyxsd.catalog.errors import CatalogDefinitionError, ResourceVerificationError
 from pyxsd.catalog.records import _ArgumentTypes, _resource_url, _sha256
+from pyxsd.catalog.settings import CatalogSettings
 
-__all__ = ["ResourceCache", "ResourceLimits"]
+__all__ = ["ResourceCache", "ResourceLimits", "resolve_cache_root"]
+
+
+def resolve_cache_root(
+    settings: CatalogSettings | None = None, override: str | None = None
+) -> Path:
+    """Return the cache root used for verified catalog resources.
+
+    An explicit *override* takes precedence over ``settings.cache_root``; when
+    both are unset, the system temporary directory's ``pyxsd-pipeline-cache``
+    directory is used. The returned path is absolute and is not created.
+    """
+    if override:
+        root = Path(override)
+    elif settings is not None and settings.cache_root is not None:
+        root = Path(settings.cache_root)
+    else:
+        root = Path(gettempdir()) / "pyxsd-pipeline-cache"
+    return root.absolute()
 
 
 @dataclass(frozen=True, slots=True)

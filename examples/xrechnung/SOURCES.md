@@ -1,11 +1,12 @@
 # XRechnung example sources
 
-Every external file the XRechnung examples consume is listed in
-[`sources.toml`](sources.toml) with its origin URL, revision, SHA-256
-digest, license, and role. Nothing listed here is committed to the
-repository: `download_sources.py` verifies and installs into
-`.cache/` (gitignored), and re-running it verifies the installed cache
-without network access.
+The XRechnung examples use the official catalog's verified resources.
+[`sources.toml`](sources.toml) selects the schema and sample records; the
+catalog manifests supply the origin URLs, revisions, digests, and licenses.
+`download_sources.py` fetches the pinned archives into the catalog cache,
+which defaults to the same location as the `pyxsd` CLI cache and can be
+selected through catalog settings or the family `CACHE_ROOT` override.
+Subsequent example runs reuse verified content offline.
 
 ## Attribution and redistribution stance
 
@@ -25,9 +26,7 @@ From `UBL-Invoice-2.3.xsd`:
 The trailing grant in the same file permits copying and furnishing to
 others "without restriction of any kind" as long as the copyright notice
 and that paragraph travel with the copies, while the document itself may
-not be modified. The schemas are installed byte-identical; no UBL file is ever
-rewritten (the CityGML and MusicXML families localize their
-`schemaLocation` URLs; see their `SOURCES.md`).
+not be modified. The catalog materializes the original schema bytes.
 
 ### KoSIT (XRechnung test suite)
 
@@ -37,7 +36,5 @@ Repository license: Apache-2.0 (`LICENSE` in `itplr-kosit/xrechnung-testsuite`).
 
 - Instance documents are real upstream content. The XRechnung invoices
   are test fixtures authored for conformance testing, not personal data.
-- Every download is digest-verified against `sources.toml` at install
-  time, and re-verified against the same digests on later runs.
-- If a license above changes or a digest stops matching, the downloader
-  fails loudly rather than proceeding with unverified content.
+- The catalog verifies downloaded and cached bytes against the same pins.
+  A digest mismatch stops the operation.

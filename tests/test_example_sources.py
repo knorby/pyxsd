@@ -1,7 +1,7 @@
 """Offline tests for the example families' shared source spine (no network).
 
-Each self-contained family under ``examples/`` carries its own copy of the
-pinned-source installer; these tests run against every copy so the five
+Four self-contained families under ``examples/`` carry their own copy of the
+pinned-source installer; these tests run against every copy so the four
 cannot drift. Synthetic specs mirror the two manifest section kinds; each
 family's real ``sources.toml`` is checked for shape without being installed.
 """
@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-FAMILIES = ["bpmn", "citygml", "musicxml", "opendrive", "xrechnung"]
+FAMILIES = ["bpmn", "citygml", "musicxml", "opendrive"]
 
 # Each family pins exactly its own manifest sections; guard against an
 # extraction bug or a copy-paste dragging another family's sources in.
@@ -24,7 +24,6 @@ EXPECTED_SECTIONS = {
     "citygml": {"citygml-schema", "citygml-gml"},
     "musicxml": {"musicxml-schema"},
     "opendrive": {"opendrive-schema", "opendrive-data"},
-    "xrechnung": {"ubl-schema", "ubl-data"},
 }
 
 
@@ -37,7 +36,7 @@ def _sha(data: bytes) -> str:
 
 
 def test_installers_are_byte_identical():
-    """The five self-contained copies are one text; the family comes from its path."""
+    """The four self-contained copies are one text; the family comes from its path."""
     root = Path(__file__).resolve().parents[1]
     texts = {
         family: (root / "examples" / family / "common" / "sources.py").read_text()

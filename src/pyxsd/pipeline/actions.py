@@ -431,6 +431,14 @@ def _names(value: object, label: str, *, empty: bool = False) -> tuple[str, ...]
     return value
 
 
+def _gate_requirements(gate: ActionSpec) -> tuple[tuple[str, str], ...]:
+    required = _names(gate.values["require"], f"{gate.id!r}: gate require")
+    return tuple(
+        (gate.id if index == 1 else f"{gate.id}.{index}", target)
+        for index, target in enumerate(required, start=1)
+    )
+
+
 def _selector(expression: str, *, required: bool = False) -> XPathSelector:
     from pyxsd.pipeline.selectors import XPathSelector
 
@@ -661,10 +669,6 @@ class _ProfileActions:
 
         for action in self.specs.values():
             self.add(action, source_format)
-        if self.pending_gates:
-            raise PlanDefinitionError(
-                f"{self.pending_gates[0].id!r}: gate has no following transform"
-            )
         optional = {
             action.id
             for action in self.specs.values()
@@ -808,11 +812,8 @@ class _ProfileActions:
                 transform=action.id,
             )
         for gate in self.pending_gates:
-            required = _names(gate.values["require"], f"{gate.id!r}: gate require")
-            for index, target in enumerate(required, start=1):
-                gate_id = (
-                    gate.id if index == 1 else _unique_id(self.builder.used, f"{gate.id}.{index}")
-                )
+            for name, target in _gate_requirements(gate):
+                gate_id = name if name == gate.id else _unique_id(self.builder.used, name)
                 self.builder.gate(gate_id, action=target, transform=action.id)
         self.pending_gates.clear()
 
@@ -938,6 +939,7 @@ class ProfileCompiler:
 
         With ``materialize=False`` the returned graph keeps draft adapters and
         no schema resource is read; route planning uses that form.
+        Gates with no following profile transform do not affect this plan.
         """
         return _ProfileActions(
             profile=profile,

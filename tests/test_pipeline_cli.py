@@ -15,13 +15,15 @@ from pyxsd import pipeline_cli
 from pyxsd.catalog import (
     Catalog,
     CatalogLock,
+    CatalogSettings,
     FileCatalogSource,
     ProviderRecord,
+    ResourceVerificationError,
     VerifiedResourceStore,
 )
 from pyxsd.pipeline import Remediation
 from pyxsd.providers import ProviderProbe, ProviderRegistry
-from pyxsd.remote import RemoteResourcePolicy, RemoteResponse
+from pyxsd.remote import RemoteLimits, RemoteResourcePolicy, RemoteResponse
 from pyxsd.xdm import as_xdm
 from pyxsd.xdm.nodes import XdmDocument
 
@@ -521,10 +523,16 @@ def test_catalog_fetch_local_resource_offline(cli, workspace, capsys):
 def test_catalog_fetch_remote_requires_allow_network(cli, workspace, monkeypatch, capsys):
     transport = FakeTransport({REMOTE_URL: RemoteResponse(REMOTE_URL, 200, {}, XSD_BYTES)})
 
-    def make_policy(network):
+    def make_policy(network, *, response_bytes=None, allowed_origins=()):
         return RemoteResourcePolicy(
             transport=transport,
             resolver=lambda host, port: ["93.184.216.34"],
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
         )
 
     monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
@@ -542,10 +550,16 @@ def test_catalog_fetch_remote_with_allow_network_uses_cache_after(
 ):
     transport = FakeTransport({REMOTE_URL: RemoteResponse(REMOTE_URL, 200, {}, XSD_BYTES)})
 
-    def make_policy(network):
+    def make_policy(network, *, response_bytes=None, allowed_origins=()):
         return RemoteResourcePolicy(
             transport=transport,
             resolver=lambda host, port: ["93.184.216.34"],
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
         )
 
     monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
@@ -561,6 +575,169 @@ def test_catalog_fetch_remote_with_allow_network_uses_cache_after(
     read_stdout_json(capsys)
 
 
+def test_catalog_fetch_remote_source_budget_names_cli_option(cli, workspace, monkeypatch, capsys):
+    transport = FakeTransport({REMOTE_URL: RemoteResponse(REMOTE_URL, 200, {}, XSD_BYTES)})
+
+    def make_policy(network, *, response_bytes=None, allowed_origins=()):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=lambda host, port: ["93.184.216.34"],
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
+    ref = "catalog:demo/resource/remote@1"
+    argv = [
+        "catalog",
+        "fetch",
+        ref,
+        *base_args(workspace),
+        "--allow-network",
+        "--max-source-bytes",
+        "1",
+    ]
+    hint = "Pass --max-source-bytes BYTES to raise the source byte budget."
+    assert cli([*argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert hint in error["remediation"]["summary"]
+    assert cli(argv) == 3
+    assert hint in capsys.readouterr().err
+    assert transport.requests == [REMOTE_URL, REMOTE_URL]
+
+
+def test_catalog_fetch_remote_response_budget_names_cli_option(cli, workspace, monkeypatch, capsys):
+    large = b"x" * (16 * 1024 * 1024 + 1)
+    large_url = "https://example.test/large.bin"
+    workspace.manifest.write_text(
+        workspace.manifest.read_text(encoding="utf-8")
+        + f"""
+[resources.large-remote]
+revision = "1"
+url = "{large_url}"
+media_type = "application/octet-stream"
+sha256 = "{sha256(large).hexdigest()}"
+""",
+        encoding="utf-8",
+    )
+    transport = FakeTransport({large_url: RemoteResponse(large_url, 200, {}, large)})
+
+    def make_policy(network, *, response_bytes=None, allowed_origins=()):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=lambda host, port: ["93.184.216.34"],
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
+    ref = "catalog:demo/resource/large-remote@1"
+    argv = ["catalog", "fetch", ref, *base_args(workspace), "--allow-network"]
+    hint = "Pass --max-response-bytes BYTES to raise the remote response byte budget."
+    assert cli([*argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert hint in error["remediation"]["summary"]
+    assert "response_bytes" in error["remediation"]["configuration_keys"]
+    assert cli(argv) == 3
+    assert hint in capsys.readouterr().err
+
+    assert cli([*argv, "--max-response-bytes", "18000000", "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["fetched"][0]["id"] == ref
+    assert payload["fetched"][0]["sha256"] == sha256(large).hexdigest()
+    assert (workspace.cache / "objects" / "sha256" / sha256(large).hexdigest()).is_file()
+    assert transport.requests == [large_url, large_url, large_url]
+
+
+def test_catalog_fetch_remote_cross_origin_redirect_names_cli_option(
+    cli, workspace, monkeypatch, capsys
+):
+    redirect_url = "https://cdn.example.test/remote.xsd"
+    transport = FakeTransport(
+        {
+            REMOTE_URL: RemoteResponse(REMOTE_URL, 302, {"Location": redirect_url}, b""),
+            redirect_url: RemoteResponse(redirect_url, 200, {}, XSD_BYTES),
+        }
+    )
+
+    def make_policy(network, *, response_bytes=None, allowed_origins=()):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=lambda host, port: ["93.184.216.34"],
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
+    ref = "catalog:demo/resource/remote@1"
+    argv = ["catalog", "fetch", ref, *base_args(workspace), "--allow-network"]
+    hint = "Pass --allow-origin ORIGIN to authorize the cross-origin target."
+    assert cli([*argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert hint in error["remediation"]["summary"]
+    assert "allowed_origins" in error["remediation"]["configuration_keys"]
+    assert cli(argv) == 3
+    assert hint in capsys.readouterr().err
+    assert transport.requests == [REMOTE_URL, REMOTE_URL]
+
+    assert (
+        cli(
+            [
+                *argv,
+                "--allow-origin",
+                "https://cdn.example.test",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = read_stdout_json(capsys)
+    assert payload["fetched"][0]["id"] == ref
+    assert payload["fetched"][0]["sha256"] == sha256(XSD_BYTES).hexdigest()
+    assert transport.requests == [REMOTE_URL, REMOTE_URL, REMOTE_URL, redirect_url]
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ("--max-response-bytes", "0"),
+        ("--max-response-bytes", "134217729"),
+        ("--allow-origin", "http://example.test"),
+        ("--allow-origin", "https://example.test/path"),
+    ],
+)
+def test_remote_option_usage_errors_leave_no_cache(cli, workspace, capsys, option):
+    argv = [
+        "catalog",
+        "fetch",
+        "catalog:demo/resource/remote@1",
+        *base_args(workspace),
+        "--allow-network",
+        *option,
+    ]
+    assert cli(argv) == 2
+    error = capsys.readouterr().err
+    assert option[0] in error
+    if option[1] == "134217729":
+        assert "134217728" in error
+    assert not workspace.cache.exists()
+
+
 def test_catalog_verify_schema_offline(cli, workspace, capsys):
     assert cli(["catalog", "fetch", "catalog:demo/resource/schema@1", *base_args(workspace)]) == 0
     capsys.readouterr()
@@ -569,6 +746,134 @@ def test_catalog_verify_schema_offline(cli, workspace, capsys):
     payload = read_stdout_json(capsys)
     assert payload["verified"][0]["sha256"] == sha256(XSD_BYTES).hexdigest()
     assert payload["verified"][0]["kind"] == "schema"
+
+
+def _append_large_resource(workspace) -> str:
+    """Pin a 64 MiB + 1 byte resource and return its digest."""
+    large = workspace.root / "large.bin"
+    digest = sha256()
+    with large.open("wb") as stream:
+        chunk = b"x" * (1024 * 1024)
+        for _ in range(64):
+            stream.write(chunk)
+            digest.update(chunk)
+        stream.write(b"x")
+        digest.update(b"x")
+    workspace.manifest.write_text(
+        workspace.manifest.read_text(encoding="utf-8")
+        + f"""
+[resources.large]
+revision = "1"
+path = "large.bin"
+media_type = "application/octet-stream"
+sha256 = "{digest.hexdigest()}"
+""",
+        encoding="utf-8",
+    )
+    return digest.hexdigest()
+
+
+def test_catalog_verify_source_budget_is_configurable(cli, workspace, capsys):
+    """The source byte budget is denied by default and raised only by the option."""
+    digest = _append_large_resource(workspace)
+    argv = ["catalog", "verify", "catalog:demo/resource/large@1", *base_args(workspace)]
+    assert cli([*argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert error["code"] == "resource-changed"
+    assert "source_bytes" in error["remediation"]["configuration_keys"]
+    assert "--max-source-bytes" in error["remediation"]["summary"]
+
+    assert cli([*argv, "--max-source-bytes", "70000000", "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["verified"][0]["sha256"] == digest
+
+    for invalid in ("0", "-1", "1.5", "many"):
+        assert cli([*argv, "--max-source-bytes", invalid, "--json"]) == 2
+        assert "must be a positive integer" in capsys.readouterr().err
+
+
+def test_catalog_verify_member_budget_is_configurable(cli, workspace, capsys):
+    """The ZIP member budget is denied by a small override and raised by a larger one."""
+    import zipfile
+    from io import BytesIO
+
+    member = b"<schema>tiny</schema>"
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("schema/main.xsd", member)
+    archive_bytes = buffer.getvalue()
+    (workspace.root / "schema.zip").write_bytes(archive_bytes)
+    workspace.manifest.write_text(
+        workspace.manifest.read_text(encoding="utf-8")
+        + f"""
+[resources.zip]
+revision = "1"
+path = "schema.zip"
+media_type = "application/zip"
+sha256 = "{sha256(archive_bytes).hexdigest()}"
+archive_entry = "schema/main.xsd"
+entry_sha256 = "{sha256(member).hexdigest()}"
+""",
+        encoding="utf-8",
+    )
+    argv = ["catalog", "verify", "catalog:demo/resource/zip@1", *base_args(workspace)]
+    assert cli([*argv, "--json"]) == 0
+    assert read_stdout_json(capsys)["verified"][0]["sha256"] == sha256(archive_bytes).hexdigest()
+
+    assert cli([*argv, "--max-member-bytes", "1", "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert "member_bytes" in error["remediation"]["configuration_keys"]
+    assert "--max-member-bytes" in error["remediation"]["summary"]
+
+    assert cli([*argv, "--max-member-bytes", str(len(member)), "--json"]) == 0
+
+
+def test_budget_hint_uses_nested_error_and_ignores_unrelated_keys():
+    """A wrapped budget error names the option even without top-level remediation."""
+
+    class Wrapper(Exception):
+        def __init__(self, cause: BaseException) -> None:
+            super().__init__("wrapped")
+            self.cause = cause
+
+    error = ResourceVerificationError(
+        "budget exceeded",
+        remediation=Remediation(
+            "budget exceeded",
+            configuration_keys=("max_entries", "source_bytes"),
+        ),
+    )
+    payload = pipeline_cli._error_payload(Wrapper(error))
+    assert payload["remediation"]["summary"] == (
+        "Pass --max-source-bytes BYTES to raise the source byte budget."
+    )
+
+
+def test_provider_registry_binds_builtin_xslt(tmp_path):
+    """A catalog record naming the bundled XSLT provider resolves to it."""
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        """
+catalog_version = 1
+namespace = "demo"
+manifest_revision = "1"
+
+[providers.xslt]
+revision = "builtin-1"
+kind = "python"
+distribution = "pyxsd"
+entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+capabilities = ["transform.xslt"]
+""",
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(str(manifest))])
+    registry = pipeline_cli._make_provider_registry(catalog, CatalogSettings())
+    probe = registry.probe("catalog:demo/provider/xslt@builtin-1")
+    assert probe.available is True
+    assert "transform.xslt" in probe.capabilities
 
 
 def test_catalog_verify_rejects_allow_network(cli, workspace, capsys):
@@ -1908,6 +2213,50 @@ def test_catalog_bundle_build_and_import_json_and_text(cli, tmp_path, capsys):
     assert "catalog import is offline-only" in capsys.readouterr().err
 
 
+def test_catalog_import_budget_errors_name_cli_options(cli, tmp_path, capsys):
+    workspace = bundle_workspace(tmp_path)
+    oversized = tmp_path / "oversized.tar.zst"
+    oversized.write_bytes(b"x" * 16)
+    source_hint = "Pass --max-source-bytes BYTES to raise the source byte budget."
+    source_argv = [
+        "catalog",
+        "import",
+        str(oversized),
+        *bundle_args(workspace),
+        "--max-source-bytes",
+        "1",
+    ]
+    assert cli([*source_argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert source_hint in error["remediation"]["summary"]
+    assert "source_bytes" in error["remediation"]["configuration_keys"]
+    assert cli(source_argv) == 3
+    assert source_hint in capsys.readouterr().err
+
+    destination = tmp_path / "content.tar.zst"
+    build = ["catalog", "bundle", "build", workspace.formula, "--output", str(destination)]
+    assert cli([*build, *bundle_args(workspace), "--json"]) == 0
+    read_stdout_json(capsys)
+    fresh_cache = tmp_path / "member-cache"
+    member_hint = "Pass --max-member-bytes BYTES to raise the ZIP member byte budget."
+    member_argv = [
+        "catalog",
+        "import",
+        str(destination),
+        *bundle_args(workspace, fresh_cache),
+        "--max-member-bytes",
+        "1",
+    ]
+    assert cli([*member_argv, "--json"]) == 3
+    error = read_stderr_json(capsys)["error"]
+    assert error["exit_code"] == 3
+    assert member_hint in error["remediation"]["summary"]
+    assert "member_bytes" in error["remediation"]["configuration_keys"]
+    assert cli(member_argv) == 3
+    assert member_hint in capsys.readouterr().err
+
+
 def test_catalog_bundle_build_missing_resource_and_nonformula(cli, tmp_path, capsys):
     workspace = bundle_workspace(tmp_path, seeded=False)
     destination = tmp_path / "missing.tar.zst"
@@ -2295,6 +2644,10 @@ def test_context_caches_components(workspace):
         catalog_paths=[str(workspace.manifest)],
         cache_root=str(workspace.cache),
         allow_network=False,
+        max_source_bytes=None,
+        max_member_bytes=None,
+        max_response_bytes=None,
+        allow_origins=None,
         group=None,
         base_uri=None,
     )

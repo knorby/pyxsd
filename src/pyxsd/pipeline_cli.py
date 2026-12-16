@@ -28,12 +28,11 @@ import math
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict, fields, is_dataclass, replace
 from datetime import date, datetime, time
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from tempfile import gettempdir
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -116,6 +115,17 @@ class _Parser(argparse.ArgumentParser):
         raise _UsageError(message)
 
 
+def _positive_bytes(text: str) -> int:
+    """Parse a positive base-10 byte count for a CLI budget option."""
+    try:
+        value = int(text, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
 class _CliCatalogPolicy(CatalogResourcePolicy):
     """Catalog policy that also reads ``file:`` URIs through local paths.
 
@@ -143,21 +153,45 @@ def _ensure_cache_dirs(root: Path) -> None:
         (root / directory).mkdir(parents=True, exist_ok=True)
 
 
-def _make_policy(allow_network: bool):
+def _make_policy(
+    allow_network: bool,
+    *,
+    response_bytes: int | None = None,
+    allowed_origins: tuple[str, ...] = (),
+):
     """Build the underlying resource policy for one invocation."""
-    from pyxsd.remote import RemoteResourcePolicy
+    from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
 
+    limits = (
+        RemoteLimits() if response_bytes is None else RemoteLimits(response_bytes=response_bytes)
+    )
     return RemoteResourcePolicy(
         allow_remote_hints=allow_network,
         allow_local_remote=allow_network,
+        allowed_origins=allowed_origins,
+        limits=limits,
     )
 
 
 def _make_provider_registry(catalog, settings):
-    """Build the provider registry for one invocation."""
+    """Build the provider registry for one invocation.
+
+    The built-in XSLT implementation ships inside pyxsd rather than as a
+    ``pyxsd.providers`` entry point, so a catalog record naming it is bound
+    explicitly, as the trusted MCP worker does.
+    """
+    from pyxsd.catalog.records import ProviderRecord
+    from pyxsd.pipeline.xslt import XsltProvider
     from pyxsd.providers.registry import ProviderRegistry
 
-    return ProviderRegistry(catalog=catalog, settings=settings)
+    registry = ProviderRegistry(catalog=catalog, settings=settings)
+    for record in catalog.records.values():
+        if (
+            isinstance(record, ProviderRecord)
+            and record.entry_point == "pyxsd.pipeline.xslt:XsltProvider"
+        ):
+            registry.register(record, XsltProvider)
+    return registry
 
 
 class _Context:
@@ -197,21 +231,22 @@ class _Context:
 
     def store(self):
         if self._store is None:
-            from pyxsd.catalog.cache import ResourceCache
+            from pyxsd.catalog.cache import ResourceCache, ResourceLimits, resolve_cache_root
             from pyxsd.catalog.resources import VerifiedResourceStore
 
-            root = (
-                self.args.cache_root
-                or self.settings.cache_root
-                or str(Path(gettempdir()) / "pyxsd-pipeline-cache")
-            )
+            root = resolve_cache_root(self.settings, self.args.cache_root)
             # Bypass ResourceCache.__init__ so building the store creates
             # no directories; _ensure_cache_dirs runs at the first actual
             # fetch/store write, keeping read-only commands side-effect
             # free (and usable against read-only cache roots).
             cache = object.__new__(ResourceCache)
-            object.__setattr__(cache, "root", Path(root).absolute())
-            self._store = VerifiedResourceStore(cache)
+            object.__setattr__(cache, "root", root)
+            limits = ResourceLimits()
+            if self.args.max_source_bytes is not None:
+                limits = replace(limits, source_bytes=self.args.max_source_bytes)
+            if self.args.max_member_bytes is not None:
+                limits = replace(limits, member_bytes=self.args.max_member_bytes)
+            self._store = VerifiedResourceStore(cache, limits)
         return self._store
 
     def ensure_cache_dirs(self) -> None:
@@ -220,7 +255,11 @@ class _Context:
 
     def underlying(self):
         if self._underlying is None:
-            self._underlying = _make_policy(bool(self.args.allow_network))
+            self._underlying = _make_policy(
+                bool(self.args.allow_network),
+                response_bytes=self.args.max_response_bytes,
+                allowed_origins=tuple(self.args.allow_origins or ()),
+            )
         return self._underlying
 
     def catalog_policy(self):
@@ -258,11 +297,55 @@ def _emit(payload: object) -> None:
     print(_json_text(payload))
 
 
+_LIMIT_OPTIONS = {
+    "source_bytes": ("--max-source-bytes", "source byte"),
+    "member_bytes": ("--max-member-bytes", "ZIP member byte"),
+    "response_bytes": ("--max-response-bytes", "remote response byte"),
+}
+_ORIGIN_HINT = "Pass --allow-origin ORIGIN to authorize the cross-origin target."
+
+
+def _budget_hint(exc: BaseException) -> str:
+    """Name the CLI option that raises a budget named by the error chain."""
+    found: set[str] = set()
+    authorize_origin = False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        remediation = getattr(current, "remediation", None)
+        for key in getattr(remediation, "configuration_keys", ()) or ():
+            if key == "allowed_origins":
+                authorize_origin = True
+            elif key in _LIMIT_OPTIONS:
+                found.add(key)
+        cause = getattr(current, "cause", None)
+        if not isinstance(cause, BaseException):
+            cause = current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    sentences = [
+        f"Pass {option} BYTES to raise the {label} budget."
+        for key, (option, label) in _LIMIT_OPTIONS.items()
+        if key in found
+    ]
+    if authorize_origin:
+        sentences.append(_ORIGIN_HINT)
+    return " ".join(sentences)
+
+
 def _error_payload(exc: BaseException) -> dict[str, Any]:
     payload = asdict(present_error(exc))
     if isinstance(exc, _CliError) and exc.exit_code is not None:
         payload["exit_code"] = exc.exit_code
         payload["operational"] = exc.exit_code == 3
+    hint = _budget_hint(exc)
+    if hint:
+        remediation = payload.get("remediation")
+        if isinstance(remediation, dict):
+            summary = remediation.get("summary", "")
+            remediation["summary"] = f"{summary} {hint}".strip()
+        else:
+            payload["remediation"] = asdict(RemediationDTO(hint))
     return payload
 
 
@@ -1288,6 +1371,24 @@ def _add_pipeline_hints(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _validate_remote_options(args: argparse.Namespace) -> None:
+    """Reject malformed remote-origin and response-budget values as usage errors."""
+    from pyxsd.remote import RemoteLimits, _allowed_origin
+
+    if args.max_response_bytes is not None:
+        ceiling = RemoteLimits().closure_bytes
+        if args.max_response_bytes > ceiling:
+            raise _UsageError(
+                f"--max-response-bytes {args.max_response_bytes} exceeds the remote "
+                f"closure budget of {ceiling} bytes"
+            )
+    for origin in args.allow_origins or ():
+        try:
+            _allowed_origin(origin)
+        except ValueError as error:
+            raise _UsageError(f"--allow-origin: {error}") from error
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parent = _Parser(add_help=False, allow_abbrev=False)
     parent.add_argument(
@@ -1299,6 +1400,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Catalog manifest file or directory; repeatable",
     )
     parent.add_argument("--cache-root", metavar="PATH", help="Verified resource cache root")
+    parent.add_argument(
+        "--max-source-bytes",
+        type=_positive_bytes,
+        metavar="BYTES",
+        help="Maximum source resource bytes; positive integer (default: library limit)",
+    )
+    parent.add_argument(
+        "--max-member-bytes",
+        type=_positive_bytes,
+        metavar="BYTES",
+        help="Maximum bytes in one ZIP member; positive integer (default: library limit)",
+    )
+    parent.add_argument(
+        "--max-response-bytes",
+        type=_positive_bytes,
+        dest="max_response_bytes",
+        default=None,
+        metavar="BYTES",
+        help="Remote response byte budget for one downloaded resource",
+    )
+    parent.add_argument(
+        "--allow-origin",
+        action="append",
+        dest="allow_origins",
+        default=None,
+        metavar="ORIGIN",
+        help="Authorize cross-origin remote retrieval to ORIGIN (repeatable)",
+    )
     parent.add_argument("--group", metavar="GROUP", help="Association group selection")
     parent.add_argument("--base-uri", metavar="URI", help="Document base URI override")
     network = parent.add_mutually_exclusive_group()
@@ -1526,6 +1655,7 @@ def main(argv: Sequence[str]) -> int:
     parser = _build_parser()
     try:
         args = parser.parse_args(arguments)
+        _validate_remote_options(args)
     except SystemExit as error:
         return int(error.code) if isinstance(error.code, int) else 0
     except _UsageError as error:

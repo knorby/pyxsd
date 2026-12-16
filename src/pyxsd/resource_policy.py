@@ -12,7 +12,7 @@ import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import IO, TYPE_CHECKING, Final, Literal, Protocol, cast
+from typing import IO, TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
@@ -52,7 +52,21 @@ def validate_purpose(purpose: str) -> ResourcePurpose:
 
 
 class ResourcePolicyError(PyXSDError):
-    """A resource/parser policy refused input; never a missing-resource hint."""
+    """A resource/parser policy refused input; never a missing-resource hint.
+
+    Optional ``remediation`` must be an exact :class:`~pyxsd.pipeline.Remediation`
+    or this constructor raises :exc:`TypeError`.
+    """
+
+    def __init__(self, message: str, *, remediation: Any = None) -> None:
+        super().__init__(message)
+        if remediation is not None:
+            from importlib import import_module
+
+            remediation_type = import_module("pyxsd.pipeline.errors").Remediation
+            if type(remediation) is not remediation_type:
+                raise TypeError("remediation must be a Remediation or None")
+        self.remediation = remediation
 
 
 @dataclass(frozen=True)

@@ -40,7 +40,7 @@ EXPORTS = {
         "install_bundle",
     ),
     release: ("ReleaseAsset", "ReleaseIndex", "load_release_index", "release_url"),
-    cache: ("ResourceCache", "ResourceLimits"),
+    cache: ("ResourceCache", "ResourceLimits", "resolve_cache_root"),
     fetch: ("ResourceFetcher",),
     policy: ("CatalogResourcePolicy",),
     preflight: (

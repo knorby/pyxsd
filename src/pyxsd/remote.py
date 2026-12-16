@@ -60,8 +60,29 @@ from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 _READ_CHUNK = 64 * 1024
 
 
+def _remediation(summary: str, configuration_keys: tuple[str, ...]) -> Any:
+    from importlib import import_module
+
+    remediation = import_module("pyxsd.pipeline.errors").Remediation
+    return remediation(summary, configuration_keys=configuration_keys)
+
+
 class RemoteTransportError(PyXSDError):
-    """A bounded remote fetch failed; no response is available."""
+    """A bounded remote fetch failed; no response is available.
+
+    Optional ``remediation`` must be an exact :class:`~pyxsd.pipeline.Remediation`
+    or this constructor raises :exc:`TypeError`.
+    """
+
+    def __init__(self, message: str, *, remediation: Any = None) -> None:
+        super().__init__(message)
+        if remediation is not None:
+            from importlib import import_module
+
+            remediation_type = import_module("pyxsd.pipeline.errors").Remediation
+            if type(remediation) is not remediation_type:
+                raise TypeError("remediation must be a Remediation or None")
+        self.remediation = remediation
 
 
 class _SourceBudgetExceeded(RemoteTransportError):
@@ -310,7 +331,11 @@ class HttpClientTransport:
                 total += len(chunk)
                 if total > limits.response_bytes:
                     raise RemoteTransportError(
-                        f"the response from '{url}' exceeds response_bytes={limits.response_bytes}"
+                        f"the response from '{url}' exceeds response_bytes={limits.response_bytes}",
+                        remediation=_remediation(
+                            "The downloaded response exceeded the per-response byte budget.",
+                            ("response_bytes",),
+                        ),
                     )
             return RemoteResponse(
                 url=url,
@@ -824,7 +849,12 @@ class RemoteResourcePolicy:
                     ):
                         raise ResourcePolicyError(
                             f"the remote dependency '{canonical}' is cross-origin; "
-                            "add its origin to allowed_origins"
+                            "add its origin to allowed_origins",
+                            remediation=_remediation(
+                                "The remote retrieval requires an explicitly authorized "
+                                "cross-origin target.",
+                                ("allowed_origins",),
+                            ),
                         )
                 elif not self.allow_local_remote:
                     raise ResourcePolicyError(
@@ -1039,7 +1069,11 @@ class RemoteResourcePolicy:
             if size > self.limits.response_bytes:
                 raise ResourcePolicyError(
                     f"the response from '{current}' exceeds "
-                    f"response_bytes={self.limits.response_bytes}"
+                    f"response_bytes={self.limits.response_bytes}",
+                    remediation=_remediation(
+                        "The downloaded response exceeded the per-response byte budget.",
+                        ("response_bytes",),
+                    ),
                 )
             if budget is not None and budget.remaining_bytes is not None:
                 budget.remaining_bytes -= size
@@ -1082,7 +1116,11 @@ class RemoteResourcePolicy:
             and target_origin != closure.root_origin
         ):
             raise ResourcePolicyError(
-                f"the redirect to '{target}' is cross-origin; add its origin to allowed_origins"
+                f"the redirect to '{target}' is cross-origin; add its origin to allowed_origins",
+                remediation=_remediation(
+                    "The remote retrieval requires an explicitly authorized cross-origin target.",
+                    ("allowed_origins",),
+                ),
             )
 
     def _admit(self, url: str, depth: int, *, closure: _Closure) -> None:

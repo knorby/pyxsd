@@ -11,5 +11,6 @@ actions = [
   { id = "en16931", kind = "validate", schema = "schema/en16931-ubl-1.3.16@1", options = { advisory_flags = true } },
   { id = "xrechnung-rules", kind = "validate", schema = "schema/xrechnung-ubl-3.0.2@1", options = { advisory_flags = true, limits = { execution = { max_annotations = 4194304 } } } },
   { id = "ubl", kind = "bind", from = "ubl-xsd", name = "ubl" },
+  { id = "invoice-valid", kind = "gate", require = ["ubl-xsd", "en16931", "xrechnung-rules"] },
 ]
 bindings = ["ubl"]

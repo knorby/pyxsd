@@ -130,6 +130,16 @@ def transform(id="render", record="render", **options):
     return ActionSpec(id, "transform", {"transform": f"transform/{record}@1", **options})
 
 
+def test_standalone_profile_can_end_with_a_gate(action_policy, document_from_xml):
+    document = document_from_xml(b"<root/>")
+    plan = ProfileCompiler(resource_policy=action_policy).compile(
+        profile(validate(), ActionSpec("ready", "gate", {"require": ["root-check"]})),
+        document=document,
+    )
+    assert plan.terminal == "root-check"
+    assert tuple(plan.nodes) == ("root-check",)
+
+
 def test_profile_preserves_provenance_and_compiles_every_action_kind(
     action_policy, document_from_xml
 ):
@@ -346,7 +356,6 @@ def test_group_modes_preserve_declared_order(action_policy, document_from_xml, m
             "incompatible group",
         ),
         ((ActionSpec("g", "gate", {"require": ["absent"]}), transform(record="plain")), "absent"),
-        ((ActionSpec("g", "gate", {"require": ["absent"]}),), "following transform"),
         (
             (ActionSpec("g", "gate", {"require": []}), transform(record="plain")),
             "at least one name",

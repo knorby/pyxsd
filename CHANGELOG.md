@@ -19,8 +19,14 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   one selected route or an exact ordered transform chain — through Python,
   the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
   identities and remediation. Select a catalog formula to restrict planning
-  to implementations of its declared contract. MCP runs built-in XSLT in
-  clean workers and external providers under trusted-local execution.
+  to implementations of its declared contract. A trailing gate in an input
+  profile declares the checks required before the first transform that
+  consumes the profile's document. The CLI accepts explicit
+  `--max-source-bytes` and `--max-member-bytes` overrides
+  for verified resource budgets, plus explicit `--max-response-bytes`
+  budgets and repeatable `--allow-origin` origins for remote retrieval. MCP
+  runs built-in XSLT in clean workers and external providers under
+  trusted-local execution.
 - [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
   run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
   Keep native reports and named bindings, gate transforms on validity, and
@@ -34,8 +40,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   conversions and guarantees; independent implementations declare their
   transform chains and setup requirements. Portable locks pin record
   selections and verified resources, and bundles let you move that content
-  offline. The separate [official catalog](catalog/README.md) ships manifests
-  and provider adapters.
+  offline. `resolve_cache_root` resolves the verified cache location from
+  catalog settings and an explicit override with one shared fallback. The
+  separate [official catalog](catalog/README.md) ships manifests and provider
+  adapters.
 - [Provider capability probes](https://pyxsd.knorby.com/providers.html): discover
   installed provider entry points lazily, inspect declared and observed
   capabilities, and read remediation for absent or broken adapters without

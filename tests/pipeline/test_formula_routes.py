@@ -12,12 +12,13 @@ import pytest
 from tests.catalog.test_formula_records import BASE, DIRECT, FIXTURES, FORMULA, ref
 
 from pyxsd import pipeline_cli
-from pyxsd.associations import AssociationSettings, HintMode
+from pyxsd.associations import AssociationCompiler, AssociationSettings, HintMode
 from pyxsd.catalog import Catalog, CatalogDefinitionError, CatalogResourcePolicy, FileCatalogSource
 from pyxsd.pipeline import (
     DocumentProvenance,
     FileDestination,
     FormatRef,
+    GateNode,
     Pipeline,
     PipelineDocument,
     PipelineExecutionError,
@@ -27,6 +28,8 @@ from pyxsd.pipeline import (
     RoutePreferences,
     RunProvenance,
     SourceRef,
+    TransformNode,
+    ValidateNode,
 )
 from pyxsd.pipeline.presentation import RunProvenanceDTO
 from pyxsd.pipeline.routes import RoutePlanningError
@@ -188,6 +191,20 @@ def scene(tmp_path, monkeypatch):
 
 def routes(scene, **kwargs):
     return scene.pipeline.routes(scene.document, scene.target, source=scene.source, **kwargs)
+
+
+def exact_candidate(scene, document, profile, transforms=(DIRECT_STEP,)):
+    return scene.pipeline._planner_required().exact(
+        transforms, source=SOURCE, document=document, profile=profile
+    )
+
+
+def invalid_document(scene):
+    return PipelineDocument(
+        (XdmDocument.parse(XML.replace(">2<", ">invalid<").encode()),),
+        SOURCE,
+        provenance=scene.document.provenance,
+    )
 
 
 RUNNER_IMPLEMENTATION = ref("implementation", "bar-to-foo-runner")
@@ -406,6 +423,425 @@ def test_named_validation_already_selected_by_input_gates_runs_once(scene, tmp_p
     (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
     assert len(candidate.gates) == 1
     assert scene.pipeline.run_route(candidate, scene.document).validity.value == "valid"
+    assert len(scene.calls) == 1
+
+
+PROFILE_BIND = '{ id = "bind-bar", kind = "bind", from = "check-bar", name = "bar" },'
+
+
+@pytest.mark.parametrize("require_valid", ["true", "false", '"check-bar"'])
+def test_trailing_profile_gate_replaces_implicit_formula_input_gates(
+    scene, tmp_path, require_valid
+):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "other-check", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "unselected", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "ready", kind = "gate", require = ["other-check", "check-bar"] },
+  { id = "extra", kind = "gate", require = ["check-bar"] },""",
+        ).replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            f'settings = {{ stylesheet = "resource/stylesheet@1", require_valid = {require_valid} }}',
+        ),
+    )
+    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+    transform = candidate.plan.nodes[candidate.plan.terminal]
+    assert isinstance(transform, TransformNode)
+    assert transform.gates == candidate.gates == ("ready", "ready.2")
+    assert [
+        (node.id, node.action)
+        for node in candidate.plan.nodes.values()
+        if isinstance(node, GateNode)
+    ] == [("ready", "other-check"), ("ready.2", "check-bar")]
+    assert [
+        node.id for node in candidate.plan.nodes.values() if isinstance(node, ValidateNode)
+    ] == ["check-bar", "other-check"]
+    result = scene.pipeline.run_route(candidate, scene.document)
+    assert result.validity.value == "valid"
+    assert len(result.native_reports["check-bar"]) == 1
+    assert len(scene.calls) == 1
+
+
+def test_explicit_transform_gate_blocks_beside_trailing_profile_gate(scene, tmp_path):
+    schema = (tmp_path / "bar.xsd").read_bytes().replace(b"xs:decimal", b"xs:boolean")
+    (tmp_path / "other.xsd").write_bytes(schema)
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "other-check", kind = "validate", schema = "schema/other@1" },
+  { id = "ready", kind = "gate", require = ["check-bar"] },""",
+        ).replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "other-check" }',
+        )
+        + f"""
+[resources.other]
+revision = "1"
+path = "other.xsd"
+sha256 = "{sha256(schema).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.other]
+revision = "1"
+language = "xsd"
+resource = "resource/other@1"
+""",
+    )
+    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+    transform = candidate.plan.nodes[candidate.plan.terminal]
+    assert isinstance(transform, TransformNode)
+    assert transform.gates == candidate.gates == ("ready", "route.transform.0.gate.other-check")
+    assert [
+        node.action for node in candidate.plan.nodes.values() if isinstance(node, GateNode)
+    ] == ["check-bar", "other-check"]
+    result = scene.pipeline.run_route(candidate, scene.document)
+    assert result.validity.value == "invalid"
+    assert result.actions["check-bar"].validity.value == "valid"
+    assert result.actions["other-check"].validity.value == "invalid"
+    assert result.actions[transform.id].status.value == "blocked"
+    assert not scene.calls
+
+
+def test_trailing_profile_gate_can_reference_a_group_and_an_independent_validation(scene, tmp_path):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            """
+  { id = "checks", kind = "group", actions = [
+    { id = "nested", kind = "validate", schema = "schema/bar-schema@1" },
+  ] },
+  { id = "ready.2", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "ready", kind = "gate", require = ["checks", "ready.2"] },""",
+        )
+        .replace('required_bindings = ["bar"]\n', "")
+        .replace('bindings = ["bar"]\n', ""),
+    )
+    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
+    assert candidate.gates == ("ready", "_ready.2")
+    assert [candidate.plan.nodes[gate].action for gate in candidate.gates] == [
+        "checks",
+        "ready.2",
+    ]
+    assert scene.pipeline.run_route(candidate, scene.document).validity.value == "valid"
+
+
+@pytest.mark.parametrize(
+    ("require", "message"),
+    [
+        ('["absent"]', "available validation or group"),
+        ('["bind-bar"]', "available validation or group"),
+        ('["nested"]', "available validation or group"),
+        ("[]", "at least one name"),
+    ],
+)
+def test_trailing_profile_gate_rejects_invalid_requirements(scene, tmp_path, require, message):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + f"""
+  {{ id = "checks", kind = "group", actions = [
+    {{ id = "nested", kind = "validate", schema = "schema/bar-schema@1" }},
+  ] }},
+  {{ id = "ready", kind = "gate", require = {require} }},""",
+        ),
+    )
+    with pytest.raises(RoutePlanningError, match=message):
+        routes(scene, formula=FORMULA, implementation=DIRECT)
+    assert not scene.calls
+
+
+@pytest.mark.parametrize("gate_id", ["ready", "association-0001"])
+def test_trailing_profile_gate_does_not_share_id_with_an_association(scene, tmp_path, gate_id):
+    load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND + f'\n  {{ id = "{gate_id}", kind = "gate", require = ["check-bar"] }},',
+        ),
+    )
+    xml = (
+        '<?xml-model href="bar.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>' + XML
+    ).encode()
+    scene.document = PipelineDocument(
+        (XdmDocument.parse(xml),),
+        SOURCE,
+        provenance=DocumentProvenance(
+            SourceRef(str(tmp_path / "input.xml"), base_uri=(tmp_path / "input.xml").as_uri())
+        ),
+    )
+    program = AssociationCompiler(resource_policy=RemoteResourcePolicy()).compile(
+        scene.document, settings=AssociationSettings(hints=HintMode.DOCUMENT)
+    )
+    assert [validation.id for validation in program.validations] == ["association-0001"]
+
+    if gate_id == "association-0001":
+        with pytest.raises(
+            RoutePlanningError, match=r"association-0001.*collides with the profile"
+        ):
+            routes(scene, formula=FORMULA, implementation=DIRECT, association_program=program)
+    else:
+        (candidate,) = routes(
+            scene, formula=FORMULA, implementation=DIRECT, association_program=program
+        ).available
+        assert candidate.gates == ("ready",)
+        assert "association-0001" not in candidate.plan.nodes
+
+
+FOO_COPY = ref("transform", "foo-copy")
+
+
+def test_exact_chain_trailing_profile_gate_blocks_even_with_require_valid_false(scene, tmp_path):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "other-check", kind = "validate", schema = "schema/bar-schema@1" },
+  { id = "ready", kind = "gate", require = ["check-bar", "other-check"] },""",
+        ).replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "resource/stylesheet@1", require_valid = false }',
+        ),
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    candidate = exact_candidate(scene, scene.document, profile)
+    assert candidate.gates == ("ready", "ready.2")
+    first = candidate.plan.nodes["route.transform.0"]
+    assert isinstance(first, TransformNode) and first.gates == ("ready", "ready.2")
+    assert [candidate.plan.nodes[gate].action for gate in candidate.gates] == [
+        "check-bar",
+        "other-check",
+    ]
+    result = scene.pipeline.run_transforms(
+        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
+    )
+    assert result.validity.value == "valid"
+    assert len(result.native_reports["check-bar"]) == 1
+    assert len(result.native_reports["other-check"]) == 1
+    assert len(scene.calls) == 1
+
+    invalid = invalid_document(scene)
+    blocked_candidate = exact_candidate(scene, invalid, profile)
+    assert blocked_candidate.gates == ("ready", "ready.2")
+    blocked = scene.pipeline.run_transforms(invalid, (DIRECT_STEP,), source=SOURCE, profile=profile)
+    assert blocked.validity.value == "invalid"
+    assert blocked.actions["route.transform.0"].status.value == "blocked"
+    assert blocked.actions["check-bar"].validity.value == "invalid"
+    assert blocked.actions["other-check"].validity.value == "invalid"
+    assert len(blocked.native_reports["check-bar"]) == 1
+    assert len(blocked.native_reports["other-check"]) == 1
+    assert len(scene.calls) == 1
+
+
+def test_exact_chain_trailing_profile_gate_can_name_an_optional_view(scene, tmp_path):
+    schema = (tmp_path / "bar.xsd").read_bytes().replace(b"xs:decimal", b"xs:boolean")
+    (tmp_path / "other.xsd").write_bytes(schema)
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "other-check", kind = "validate", schema = "schema/other@1", required = false },
+  { id = "ready", kind = "gate", require = ["other-check"] },""",
+        )
+        + f"""
+[resources.other]
+revision = "1"
+path = "other.xsd"
+sha256 = "{sha256(schema).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.other]
+revision = "1"
+language = "xsd"
+resource = "resource/other@1"
+""",
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    candidate = exact_candidate(scene, scene.document, profile)
+    assert candidate.gates == ("ready",)
+    assert candidate.plan.nodes["ready"].action == "other-check"
+    first = candidate.plan.nodes["route.transform.0"]
+    assert isinstance(first, TransformNode) and first.gates == ("ready",)
+    result = scene.pipeline.run_transforms(
+        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
+    )
+    assert result.validity.value == "invalid"
+    assert result.actions["other-check"].validity.value == "invalid"
+    assert result.actions["route.transform.0"].status.value == "blocked"
+    assert len(result.native_reports["other-check"]) == 1
+    assert not scene.calls
+
+
+def test_exact_chain_trailing_profile_gate_can_target_a_group(scene, tmp_path):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            """
+  { id = "checks", kind = "group", actions = [
+    { id = "nested", kind = "validate", schema = "schema/bar-schema@1" },
+  ] },
+  { id = "ready", kind = "gate", require = ["checks"] },""",
+        )
+        .replace('required_bindings = ["bar"]\n', "")
+        .replace('bindings = ["bar"]\n', ""),
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    candidate = exact_candidate(scene, scene.document, profile)
+    assert candidate.gates == ("ready",)
+    assert candidate.plan.nodes["ready"].action == "checks"
+    result = scene.pipeline.run_transforms(
+        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
+    )
+    assert result.validity.value == "valid"
+    assert len(scene.calls) == 1
+
+
+def test_exact_chain_explicit_gate_coexists_with_trailing_profile_gate(scene, tmp_path):
+    schema = (tmp_path / "bar.xsd").read_bytes().replace(b"xs:decimal", b"xs:boolean")
+    (tmp_path / "other.xsd").write_bytes(schema)
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "other-check", kind = "validate", schema = "schema/other@1" },
+  { id = "ready", kind = "gate", require = ["check-bar"] },""",
+        ).replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "other-check" }',
+        )
+        + f"""
+[resources.other]
+revision = "1"
+path = "other.xsd"
+sha256 = "{sha256(schema).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.other]
+revision = "1"
+language = "xsd"
+resource = "resource/other@1"
+""",
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    candidate = exact_candidate(scene, scene.document, profile)
+    assert candidate.gates == ("ready", "route.transform.0.gate.other-check")
+    first = candidate.plan.nodes["route.transform.0"]
+    assert isinstance(first, TransformNode)
+    assert first.gates == ("ready", "route.transform.0.gate.other-check")
+    result = scene.pipeline.run_transforms(
+        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
+    )
+    assert result.validity.value == "invalid"
+    assert result.actions["check-bar"].validity.value == "valid"
+    assert result.actions["other-check"].validity.value == "invalid"
+    assert result.actions["route.transform.0"].status.value == "blocked"
+    assert not scene.calls
+
+
+def test_exact_chain_explicit_gate_dedupes_against_trailing_profile_gate(scene, tmp_path):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "ready", kind = "gate", require = ["check-bar"] },""",
+        ).replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "check-bar" }',
+        ),
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    candidate = exact_candidate(scene, scene.document, profile)
+    assert candidate.gates == ("ready",)
+    assert candidate.plan.nodes["ready"].action == "check-bar"
+    result = scene.pipeline.run_transforms(
+        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
+    )
+    assert result.validity.value == "valid"
+    assert len(result.native_reports["check-bar"]) == 1
+    assert len(scene.calls) == 1
+
+
+def test_exact_chain_trailing_profile_gate_applies_only_to_input_step(scene, tmp_path):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            PROFILE_BIND,
+            PROFILE_BIND
+            + """
+  { id = "ready", kind = "gate", require = ["check-bar"] },""",
+        )
+        + """
+[transforms.foo-copy]
+revision = "1"
+input = "format/foo@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = { require_valid = false }
+""",
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    transforms = (DIRECT_STEP, FOO_COPY)
+    candidate = exact_candidate(scene, scene.document, profile, transforms)
+    assert candidate.gates == ("ready",)
+    first = candidate.plan.nodes["route.transform.0"]
+    second = candidate.plan.nodes["route.transform.1"]
+    assert isinstance(first, TransformNode) and first.gates == ("ready",)
+    assert isinstance(second, TransformNode) and second.gates == ()
+    result = scene.pipeline.run_transforms(
+        scene.document, transforms, source=SOURCE, profile=profile
+    )
+    assert result.validity.value == "valid"
+    assert len(scene.calls) == 2
+
+
+def test_exact_chain_without_trailing_profile_gate_keeps_require_valid_false(scene, tmp_path):
+    catalog = load_manifest(
+        scene,
+        tmp_path,
+        CATALOG.replace(
+            'settings = { stylesheet = "resource/stylesheet@1" }',
+            'settings = { stylesheet = "resource/stylesheet@1", require_valid = false }',
+        ),
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    candidate = exact_candidate(scene, scene.document, profile)
+    assert candidate.gates == ()
+    first = candidate.plan.nodes["route.transform.0"]
+    assert isinstance(first, TransformNode) and first.gates == ()
+    result = scene.pipeline.run_transforms(
+        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
+    )
+    assert result.validity.value == "valid"
     assert len(scene.calls) == 1
 
 

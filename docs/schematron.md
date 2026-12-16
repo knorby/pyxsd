@@ -335,8 +335,12 @@ container's metadata. Abstract definitions declare `sch:param` replacements:
   a value takes the default;
 - clause 5.4.11's "corresponding names and counts" wording is treated as
   admitting an omitted parameter that has a default; only a declaration
-  without a default is required. Unknown and duplicate concrete names still
-  fail.
+  without a default is required. Duplicate concrete names always fail. An
+  unknown concrete name fails when the abstract definition declares an explicit
+  parameter interface; for a legacy abstract definition that declares no
+  parameters, the supplied concrete parameters are validated and substituted
+  where the definition references them, and unreferenced supplied parameters
+  are ignored.
 
 Substitution is lexical in query attributes only: pattern/group `documents`,
 rule `context`, `subject`, and `visit-each`, assert/report `test` and

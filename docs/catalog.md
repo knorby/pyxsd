@@ -206,6 +206,18 @@ a resource container with POSIX entry names, duplicate and traversal rejection,
 and scoped extraction. ZIP support is not DOCX, EPUB, or TAR semantics, and
 executable permission bits are stripped.
 
+`resolve_cache_root(settings=None, override=None)` returns the absolute cache
+root for callers that build a store: an explicit *override*, else
+`CatalogSettings.cache_root`, else `<system temp>/pyxsd-pipeline-cache`. It
+returns an absolute path and creates no directory.
+
+```python
+from pyxsd.catalog import CatalogSettings, ResourceCache, resolve_cache_root
+
+root = resolve_cache_root(CatalogSettings(cache_root="/var/cache/pyxsd"), None)
+cache = ResourceCache(root)
+```
+
 ## Bundle verified content offline
 
 `build_bundle` writes one resolved formula's declared content closure —
