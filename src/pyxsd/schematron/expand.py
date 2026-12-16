@@ -124,8 +124,11 @@ def expand_abstract(
     pattern instantiation and each element spliced by an internal extends.
     Exhausting the budget raises
     :class:`~pyxsd.schematron.errors.SchematronLimitError`; a missing or
-    non-abstract reference, an unknown, missing, or duplicate parameter, a
-    duplicate definition or identifier, and a true expansion cycle raise
+    non-abstract reference, a missing parameter, a duplicate parameter, an
+    unknown parameter when the abstract definition declares an explicit
+    parameter interface (a legacy definition with no declarations validates
+    supplied parameters and ignores the unreferenced ones), a duplicate
+    definition or identifier, and a true expansion cycle raise
     :class:`~pyxsd.schematron.errors.SchematronCompileError` with the
     responsible occurrence.  A duplicate definition message names both source
     origins.
