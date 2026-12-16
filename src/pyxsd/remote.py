@@ -46,7 +46,6 @@ from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
-from pyxsd.pipeline.errors import Remediation
 from pyxsd.resource_policy import (
     ResourceData,
     ResourcePolicyError,
@@ -61,6 +60,13 @@ from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 _READ_CHUNK = 64 * 1024
 
 
+def _remediation(summary: str, configuration_keys: tuple[str, ...]) -> Any:
+    from importlib import import_module
+
+    remediation = import_module("pyxsd.pipeline.errors").Remediation
+    return remediation(summary, configuration_keys=configuration_keys)
+
+
 class RemoteTransportError(PyXSDError):
     """A bounded remote fetch failed; no response is available.
 
@@ -68,10 +74,14 @@ class RemoteTransportError(PyXSDError):
     or this constructor raises :exc:`TypeError`.
     """
 
-    def __init__(self, message: str, *, remediation: Remediation | None = None) -> None:
+    def __init__(self, message: str, *, remediation: Any = None) -> None:
         super().__init__(message)
-        if remediation is not None and type(remediation) is not Remediation:
-            raise TypeError("remediation must be a Remediation or None")
+        if remediation is not None:
+            from importlib import import_module
+
+            remediation_type = import_module("pyxsd.pipeline.errors").Remediation
+            if type(remediation) is not remediation_type:
+                raise TypeError("remediation must be a Remediation or None")
         self.remediation = remediation
 
 
@@ -322,9 +332,9 @@ class HttpClientTransport:
                 if total > limits.response_bytes:
                     raise RemoteTransportError(
                         f"the response from '{url}' exceeds response_bytes={limits.response_bytes}",
-                        remediation=Remediation(
+                        remediation=_remediation(
                             "The downloaded response exceeded the per-response byte budget.",
-                            configuration_keys=("response_bytes",),
+                            ("response_bytes",),
                         ),
                     )
             return RemoteResponse(
@@ -840,10 +850,10 @@ class RemoteResourcePolicy:
                         raise ResourcePolicyError(
                             f"the remote dependency '{canonical}' is cross-origin; "
                             "add its origin to allowed_origins",
-                            remediation=Remediation(
+                            remediation=_remediation(
                                 "The remote retrieval requires an explicitly authorized "
                                 "cross-origin target.",
-                                configuration_keys=("allowed_origins",),
+                                ("allowed_origins",),
                             ),
                         )
                 elif not self.allow_local_remote:
@@ -1060,9 +1070,9 @@ class RemoteResourcePolicy:
                 raise ResourcePolicyError(
                     f"the response from '{current}' exceeds "
                     f"response_bytes={self.limits.response_bytes}",
-                    remediation=Remediation(
+                    remediation=_remediation(
                         "The downloaded response exceeded the per-response byte budget.",
-                        configuration_keys=("response_bytes",),
+                        ("response_bytes",),
                     ),
                 )
             if budget is not None and budget.remaining_bytes is not None:
@@ -1107,9 +1117,9 @@ class RemoteResourcePolicy:
         ):
             raise ResourcePolicyError(
                 f"the redirect to '{target}' is cross-origin; add its origin to allowed_origins",
-                remediation=Remediation(
+                remediation=_remediation(
                     "The remote retrieval requires an explicitly authorized cross-origin target.",
-                    configuration_keys=("allowed_origins",),
+                    ("allowed_origins",),
                 ),
             )
 

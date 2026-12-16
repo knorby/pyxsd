@@ -12,13 +12,12 @@ import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import IO, TYPE_CHECKING, Final, Literal, Protocol, cast
+from typing import IO, TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.namespaces import NamespaceContext
-from pyxsd.pipeline.errors import Remediation
 from pyxsd.validation import ValidationReport
 
 if TYPE_CHECKING:
@@ -59,10 +58,14 @@ class ResourcePolicyError(PyXSDError):
     or this constructor raises :exc:`TypeError`.
     """
 
-    def __init__(self, message: str, *, remediation: Remediation | None = None) -> None:
+    def __init__(self, message: str, *, remediation: Any = None) -> None:
         super().__init__(message)
-        if remediation is not None and type(remediation) is not Remediation:
-            raise TypeError("remediation must be a Remediation or None")
+        if remediation is not None:
+            from importlib import import_module
+
+            remediation_type = import_module("pyxsd.pipeline.errors").Remediation
+            if type(remediation) is not remediation_type:
+                raise TypeError("remediation must be a Remediation or None")
         self.remediation = remediation
 
 
