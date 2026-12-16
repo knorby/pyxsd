@@ -515,8 +515,10 @@ def test_staged_non_regular_file_is_rejected_by_fstat(tmp_path, monkeypatch):
     real_fstat = os.fstat
 
     def lying_fstat(descriptor):
-        real_fstat(descriptor)
-        return SimpleNamespace(st_mode=stat.S_IFIFO)
+        real = real_fstat(descriptor)
+        attributes = {name: getattr(real, name) for name in dir(real) if name.startswith("st_")}
+        attributes["st_mode"] = stat.S_IFIFO
+        return SimpleNamespace(**attributes)
 
     monkeypatch.setattr(os, "fstat", lying_fstat)
     spec = _spec(
