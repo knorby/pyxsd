@@ -41,13 +41,19 @@ Adapter IDs are part of run provenance: `import.docx.xdm`, `import.epub.xdm`,
 `PackageContents.from_bytes(data, *, media_type=None, limits=None)` snapshots
 one `bytes`, `bytearray`, or `memoryview` ZIP without extracting it. It
 supports stored and deflated regular files, including ZIP64, and records
-entries in central-directory order. It rejects split archives, encryption or
-unsupported flags, unsupported compression, links or other non-regular
-entries, unsafe, non-canonical, duplicate, or colliding names, overlapping
-records, incorrect sizes or CRCs, and excess budgets before returning an
-index. Unsafe or malformed packages raise `PackageError`; exceeded budgets
-raise `PackageLimitError`. Empty directory markers count toward `max_entries`
-but are not parts.
+entries in central-directory order. Before returning an index it validates
+container metadata and directory geometry, rejecting split archives,
+encryption or unsupported flags, unsupported compression, links or other
+non-regular entries, unsafe, non-canonical, duplicate, or colliding names,
+inconsistent local/central headers or overlapping records, and excess budgets
+assessed from declared sizes and ratios. Unsafe or malformed package metadata
+raises `PackageError`; an exceeded budget raises `PackageLimitError`. Empty
+directory markers count toward `max_entries` but are not parts.
+
+Payload verification is lazy: expanded size, CRC, and deflate integrity are
+verified when a member is read through `PackageEntry.read()` (including
+`sha256`, `as_xdm()`, `resource_bag()`, and adapter imports), and a mismatch
+raises `PackageError` at that read rather than during indexing.
 
 `PackageLimits` validates every bound as a positive integer (or a finite
 ratio of at least one):
@@ -77,8 +83,11 @@ leaves a temporary directory behind, and there is no network access.
 `as_xdm()` parses only the chosen part with the strict XML policy, package
 byte and depth limits, and an optional element budget. A caller XML policy
 must be strict; caller byte and depth limits can only narrow the package
-budget. The adapters read their required metadata and primary document under
-this policy and keep every other part lazy.
+budget. The adapters parse their required metadata and primary document under
+this policy and load every archive part as resource-bag bytes on import.
+Other parts are available as raw immutable resource bytes without XML
+parsing; only the selected metadata parts and primary document are parsed as
+XML, and only the primary document becomes XDM.
 
 ### DOCX
 

@@ -10,7 +10,11 @@ import sys
 import tomllib
 from dataclasses import fields
 from importlib import import_module
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import pytest
 
 from pyxsd.formats.docx import DocxImportAdapter
 from pyxsd.formats.epub import EpubImportAdapter
@@ -20,7 +24,7 @@ from pyxsd.formats.mxl import (
     MXL_SCORE_MEDIA_TYPE,
     MxlImportAdapter,
 )
-from pyxsd.formats.package import PackageLimits
+from pyxsd.formats.package import PackageContents, PackageError, PackageLimits
 from pyxsd.pipeline import FormatRef
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -325,6 +329,37 @@ def test_format_guide_avoids_unlanded_claims_and_markers() -> None:
     # The only DTD statements are boundaries, not feature claims.
     assert "no dtd validation" in guide
     assert "pdf" in guide and ("rejected" in guide or "not available" in guide)
+
+
+def test_format_guide_separates_metadata_preflight_from_lazy_payload_verification() -> None:
+    guide = _flat(_read("docs/formats.md")).lower()
+    assert "incorrect sizes or crcs" not in guide
+    assert "keep every other part lazy" not in guide
+    for phrase in (
+        "container metadata and directory geometry",
+        "declared sizes and ratios",
+        "payload verification is lazy",
+        "expanded size, crc, and deflate integrity",
+        "packageentry.read()",
+        "resource-bag bytes on import",
+        "without xml parsing",
+        "only the selected metadata parts and primary document are parsed as xml",
+        "only the primary document becomes xdm",
+    ):
+        assert phrase in guide, phrase
+
+
+def test_metadata_index_does_not_hide_lazy_crc_failure() -> None:
+    stream = BytesIO()
+    with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("part.bin", b"payload")
+    data = bytearray(stream.getvalue())
+    central = data.index(b"PK\x01\x02")
+    data[central + 16] ^= 0xFF  # CRC-32 field in the central directory.
+    package = PackageContents.from_bytes(data)
+    assert [entry.name for entry in package.entries] == ["part.bin"]
+    with pytest.raises(PackageError, match="CRC mismatch"):
+        package.read("part.bin")
 
 
 def test_capability_lists_name_landed_formats_and_families() -> None:
