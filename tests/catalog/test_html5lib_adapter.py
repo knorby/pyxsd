@@ -172,6 +172,46 @@ def test_report_snapshots_issue_inputs(adapter_module):
 
 
 @pytest.mark.parametrize(
+    ("namespace", "outer", "inner"),
+    [
+        ("http://www.w3.org/2000/svg", "svg", "title"),
+        ("http://www.w3.org/1998/Math/MathML", "math", "mi"),
+    ],
+)
+def test_explicit_foreign_namespace_survives_html_import(adapter_module, namespace, outer, inner):
+    result = _import(
+        adapter_module,
+        f'<!DOCTYPE html><{outer} xmlns="{namespace}"><{inner}>x</{inner}></{outer}>',
+    )
+
+    document = result.document
+    assert document.format == HTML_FORMAT
+    assert isinstance(document.tree, XdmDocument)
+    root = document.tree.root_element
+    assert root.name == f"{{{XHTML_NS}}}html"
+    body = next(node for node in root.children if node.local_name == "body")
+    (foreign,) = body.children
+    (child,) = foreign.children
+    assert foreign.name == f"{{{namespace}}}{outer}"
+    assert child.name == f"{{{namespace}}}{inner}"
+    assert child.string_value == "x"
+
+
+def test_explicit_xlink_declaration_preserves_namespaced_attributes(adapter_module):
+    result = _import(
+        adapter_module,
+        '<!DOCTYPE html><svg xmlns:xlink="http://www.w3.org/1999/xlink">'
+        '<use xlink:href="#shape"/></svg>',
+    )
+
+    (use,) = [node for node in result.document.tree.descendants if node.local_name == "use"]
+    assert use.name == "{http://www.w3.org/2000/svg}use"
+    assert {attribute.name: attribute.string_value for attribute in use.attributes} == {
+        "{http://www.w3.org/1999/xlink}href": "#shape"
+    }
+
+
+@pytest.mark.parametrize(
     ("html", "encoding"),
     [
         (

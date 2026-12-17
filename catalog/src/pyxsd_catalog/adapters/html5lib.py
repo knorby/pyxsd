@@ -46,6 +46,7 @@ __all__ = [
 _CAPABILITY = "parse.html5.xdm"
 _ADAPTER_ID = "import.html5.xdm"
 _XHTML_NS = "http://www.w3.org/1999/xhtml"
+_XMLNS = "{http://www.w3.org/2000/xmlns/}"
 _REMEDIATION_SUMMARY = "Install html5lib with the pyxsd-catalog[html5lib] extra."
 _STRING_ATOMIC_TYPES = frozenset((f"{{{XSD_NS}}}string", f"{{{XSD_NS}}}untypedAtomic"))
 
@@ -289,6 +290,9 @@ def _sanitize_tree(tree: ET.Element) -> None:
             element.tag = _xml_tag(element.tag)
             attributes: dict[str, str] = {}
             for key, value in element.attrib.items():
+                # ElementTree writes declarations from expanded element and attribute names.
+                if key.startswith(_XMLNS):
+                    continue
                 name = _unique_attribute(attributes, _xml_tag(key))
                 attributes[name] = _xml_text(value)
             element.attrib.clear()
