@@ -23,10 +23,10 @@ The remaining primitive attributes (``curvature``, ``curvStart``/``curvEnd``,
 ``a``/``b``/``c``/``d``, or ``uA``…``vD``/``pRange``) sit alongside the
 geometry attributes.
 
-Run the map renderer from a checkout::
+Run the map renderer from a checkout after fetching the pinned catalog
+resources::
 
-    uv run python examples/opendrive/render_map.py \\
-        examples/opendrive/.cache/opendrive-data/Town01.xodr
+    uv run --with ./catalog python examples/opendrive/render_map.py <network.xodr> [-o out.svg]
 
 Sources are fetched with ``examples/opendrive/download_sources.py``; see
 ``SOURCES.md`` for provenance and licenses.

@@ -51,6 +51,7 @@ MANIFEST_FILES = (
     "formulas.toml",
     "html5lib.toml",
     "musicxml.toml",
+    "opendrive.toml",
     "pandoc.toml",
     "profiles.toml",
     "providers.toml",
@@ -252,11 +253,31 @@ CITYGML_RESOURCE_IDS = {
     *(cid("resource", name, CITYGML_GML_REVISION) for name in CITYGML_GML_NAMES),
     cid("resource", "citygml-oasis-catalog"),
 }
+OPENDRIVE_SCHEMA_COMMIT = "8baf0a5ccd8d7867427d66c874d713af1d8e3491"
+OPENDRIVE_CARLA_COMMIT = "5929b67cc414b611b701ad251fe1e6d30f465bba"
+OPENDRIVE_ESMINI_COMMIT = "d1d4423bf1104473840f59855a3b12bd6618a170"
+OPENDRIVE_RESOURCE_IDS = (
+    cid("resource", "opendrive-1.4h-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.5m-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-core-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-junction-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-lane-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-object-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-railroad-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-road-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-signal-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-carla-town01-xodr", OPENDRIVE_CARLA_COMMIT),
+    cid("resource", "opendrive-carla-town02-xodr", OPENDRIVE_CARLA_COMMIT),
+    cid("resource", "opendrive-esmini-curves-elevation-xodr", OPENDRIVE_ESMINI_COMMIT),
+    cid("resource", "opendrive-esmini-fabriksgatan-xodr", OPENDRIVE_ESMINI_COMMIT),
+    cid("resource", "opendrive-esmini-soderleden-xodr", OPENDRIVE_ESMINI_COMMIT),
+)
 EXPECTED_RECORDS = {
     *UPSTREAM_RESOURCES,
     *PACKAGE_RESOURCES,
     *BPMN_RESOURCE_IDS,
     *CITYGML_RESOURCE_IDS,
+    *OPENDRIVE_RESOURCE_IDS,
     cid("resource", "musicxml-4.0-xsd", "4.0"),
     cid("resource", "musicxml-4.0-container-xsd", "4.0"),
     cid("resource", "musicxml-4.0-xml-xsd", "4.0"),
@@ -265,6 +286,7 @@ EXPECTED_RECORDS = {
     cid("format", "ubl-invoice"),
     cid("format", "bpmn"),
     cid("format", "citygml"),
+    cid("format", "opendrive"),
     cid("format", "xhtml"),
     cid("format", "xhtml-package"),
     cid("format", "html"),
@@ -275,6 +297,9 @@ EXPECTED_RECORDS = {
     cid("schema", "ubl-invoice-2.3"),
     cid("schema", "bpmn-2.0"),
     cid("schema", "citygml-2.0"),
+    cid("schema", "opendrive-1.4"),
+    cid("schema", "opendrive-1.5"),
+    cid("schema", "opendrive-1.7"),
     cid("schema", "en16931-ubl-1.3.16"),
     cid("schema", "xrechnung-ubl-3.0.2"),
     cid("schema", "musicxml-4.0"),

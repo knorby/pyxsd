@@ -1,4 +1,4 @@
-"""Fetch and verify the pinned opendrive sources into .cache/ (idempotent)."""
+"""Fetch and verify the pinned OpenDRIVE resources in the catalog cache."""
 
 import argparse
 import sys
@@ -7,7 +7,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from examples.opendrive.common.sources import fetch_sources, manifest
+from examples.opendrive.common.sources import SOURCE_IDS, fetch_sources
 
 
 def main(argv=None) -> int:
@@ -16,13 +16,13 @@ def main(argv=None) -> int:
         "--only",
         action="append",
         metavar="SECTION",
-        choices=sorted(manifest()),
-        help="install a single pinned section (repeatable)",
+        choices=sorted(SOURCE_IDS),
+        help="fetch a single pinned resource (repeatable)",
     )
-    parser.add_argument("--force", action="store_true", help="replace a corrupt or stale cache")
+    parser.add_argument("--force", action="store_true", help="re-fetch and verify the selection")
     args = parser.parse_args(argv)
-    for name, path in fetch_sources(force=args.force, only=args.only):
-        print(f"verified: {name} -> {path}")
+    for selected in fetch_sources(force=args.force, only=args.only):
+        print(f"verified: {selected.record_id}")
     return 0
 
 

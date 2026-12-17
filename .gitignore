@@ -43,7 +43,6 @@ examples/healthcare/.cache/
 examples/healthcare/out/
 examples/citygml/out/
 examples/bpmn/out/
-examples/opendrive/.cache/
 examples/opendrive/out/
 examples/xrechnung/.cache/
 examples/xrechnung/out/

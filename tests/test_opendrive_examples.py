@@ -1,34 +1,42 @@
 """Tests for the OpenDRIVE example family.
 
 The offline tests run a synthetic, namespace-free OpenDRIVE subset through
-pyxsd, then check the geometry sampler and lane offsetting analytically.
-The cache-gated tests use the pinned real schemas and road networks fetched
-by ``examples/opendrive/download_sources.py``.
+pyxsd, then check the geometry sampler and lane offsetting analytically, and
+exercise the verified catalog adapter with synthetic records. The real-resource
+tests use the selected catalog cache and skip until those resources are
+fetched.
 """
 
 from __future__ import annotations
 
 import math
+import runpy
+import sys
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from examples.opendrive import download_sources, render_map
 from examples.opendrive import plot_profiles as plot_profiles_module
-from examples.opendrive import render_map
+from examples.opendrive.common import schemas, sources
 from examples.opendrive.common.schemas import compile_schema
 from examples.opendrive.plot_profiles import plot_profiles, profile_samples
 
+from pyxsd import ParseModes
+from pyxsd.catalog import (
+    Catalog,
+    CatalogId,
+    CatalogSettings,
+    ResourceRecord,
+    ResourceVerificationError,
+)
+from pyxsd.remote import HttpClientTransport
+from pyxsd.resource_policy import ResourceData
 from pyxsd.schema import Schema
 
 FAMILY_ROOT = Path(__file__).resolve().parents[1] / "examples" / "opendrive"
-DATA_DIR = FAMILY_ROOT / ".cache" / "opendrive-data"
-SCHEMA_DIR = FAMILY_ROOT / ".cache" / "opendrive-schemas"
-
-requires_sources = pytest.mark.skipif(
-    not (DATA_DIR / "Town01.xodr").is_file()
-    or not (SCHEMA_DIR / "OpenDRIVE_1.4H.xsd").is_file()
-    or not (SCHEMA_DIR / "opendrive_17_core.xsd").is_file(),
-    reason="run `uv run python examples/opendrive/download_sources.py` to fetch OpenDRIVE sources",
-)
 
 
 def test_cli_default_outputs_use_the_opendrive_family_root():
@@ -36,6 +44,22 @@ def test_cli_default_outputs_use_the_opendrive_family_root():
     assert plot_profiles_module._default_output(Path("curves_elevation.xodr")) == (
         FAMILY_ROOT / "out/curves_elevation-profiles.png"
     )
+
+
+def test_render_map_schema_variant_maps_header_rev_minor(tmp_path):
+    cases = (
+        ('<OpenDRIVE><header revMajor="1" revMinor="4"/></OpenDRIVE>', "1.4"),
+        ('<OpenDRIVE><header revMajor="1" revMinor="5"/></OpenDRIVE>', "1.5"),
+        ('<OpenDRIVE><header revMajor="1" revMinor="6"/></OpenDRIVE>', "1.7"),
+        ('<OpenDRIVE><header revMajor="1" revMinor="7"/></OpenDRIVE>', "1.7"),
+        ('<OpenDRIVE><header revMajor="1" revMinor="8"/></OpenDRIVE>', "1.7"),
+        ('<OpenDRIVE><header revMajor="1"/></OpenDRIVE>', "1.4"),
+        ("<OpenDRIVE/>", "1.4"),
+    )
+    for index, (document, expected) in enumerate(cases):
+        path = tmp_path / f"case{index}.xodr"
+        path.write_text(document, encoding="utf-8")
+        assert render_map._schema_variant(path) == expected
 
 
 # Only the pieces the renderer touches: geometry primitives, lane widths,
@@ -386,11 +410,96 @@ def test_render_map_labels_roads_and_is_deterministic(tmp_path):
         assert f">{road_id}</text>" in first
 
 
+SCHEMA_COMMIT = "8baf0a5ccd8d7867427d66c874d713af1d8e3491"
+CARLA_COMMIT = "5929b67cc414b611b701ad251fe1e6d30f465bba"
+ESMINI_COMMIT = "d1d4423bf1104473840f59855a3b12bd6618a170"
+RESOURCE = "catalog:pyxsd.official/resource/"
+SCHEMA_FILES = {
+    "OpenDRIVE_1.4H.xsd": (
+        f"{RESOURCE}opendrive-1.4h-xsd@{SCHEMA_COMMIT}",
+        "4faba810eee3a31baa5b226f26ea57f35fcb5046159567a84a621c410f6626e2",
+    ),
+    "OpenDRIVE_1.5M.xsd": (
+        f"{RESOURCE}opendrive-1.5m-xsd@{SCHEMA_COMMIT}",
+        "c72d012accbd0c6a2462af15c21cc395238a46bad248425c3c384b5223b22f71",
+    ),
+    "opendrive_17_core.xsd": (
+        f"{RESOURCE}opendrive-1.7-core-xsd@{SCHEMA_COMMIT}",
+        "cbcd9400f222435ca6cf62f9a57d5ef72dff7b54313b697dc47d4d54da047aa6",
+    ),
+    "opendrive_17_junction.xsd": (
+        f"{RESOURCE}opendrive-1.7-junction-xsd@{SCHEMA_COMMIT}",
+        "0368e5b29f1c6ad4bcfc7f36477b64a63dadfc3e2f45daa88e7498fb6c35e7e6",
+    ),
+    "opendrive_17_lane.xsd": (
+        f"{RESOURCE}opendrive-1.7-lane-xsd@{SCHEMA_COMMIT}",
+        "58eb512802282d5f1b9ad5c23f16382867ca426ccedea9c45382ba26a1c40de2",
+    ),
+    "opendrive_17_object.xsd": (
+        f"{RESOURCE}opendrive-1.7-object-xsd@{SCHEMA_COMMIT}",
+        "e0a73391a5184450a98f1784d1a10a7db1d8eda09ad88e707ea6abc90c611a7a",
+    ),
+    "opendrive_17_railroad.xsd": (
+        f"{RESOURCE}opendrive-1.7-railroad-xsd@{SCHEMA_COMMIT}",
+        "90752714e6958cba306dff2b94dc0cc9551733ced1a6b2041b8a55f0645bfb56",
+    ),
+    "opendrive_17_road.xsd": (
+        f"{RESOURCE}opendrive-1.7-road-xsd@{SCHEMA_COMMIT}",
+        "f988a164ec5549eb8c152e7a6c0503c862af3fdb83e9ae388cf8e1e21f774df6",
+    ),
+    "opendrive_17_signal.xsd": (
+        f"{RESOURCE}opendrive-1.7-signal-xsd@{SCHEMA_COMMIT}",
+        "33d06647acd07369a4ba8cd8bab25dc88c7af746f590a7938372ead901182345",
+    ),
+}
+DATA_FILES = {
+    "Town01.xodr": (
+        f"{RESOURCE}opendrive-carla-town01-xodr@{CARLA_COMMIT}",
+        "15794f0dff5911837e6059ed628618ad666b3526748b698c0be25cdef7b27f70",
+    ),
+    "Town02.xodr": (
+        f"{RESOURCE}opendrive-carla-town02-xodr@{CARLA_COMMIT}",
+        "a6f47c763e09cdf34e759540eef8ef9399e2d899d8eaa33054a5203bceb5494b",
+    ),
+    "curves_elevation.xodr": (
+        f"{RESOURCE}opendrive-esmini-curves-elevation-xodr@{ESMINI_COMMIT}",
+        "f1c6ea2c39dc979b87bcae2bec36d6c5dddde7ccfe04f1205d7e670c4af6ab9e",
+    ),
+    "fabriksgatan.xodr": (
+        f"{RESOURCE}opendrive-esmini-fabriksgatan-xodr@{ESMINI_COMMIT}",
+        "dbb33d400c90845092275d7e4b4ffef336cc2599215e64b66b1b579756129a67",
+    ),
+    "soderleden.xodr": (
+        f"{RESOURCE}opendrive-esmini-soderleden-xodr@{ESMINI_COMMIT}",
+        "1ddfb98678f31521ceb2d9015fc5e35e78f30d636e8932752a0be8cc07fbc05e",
+    ),
+}
+SCHEMA_ENTRY_REF = SCHEMA_FILES["OpenDRIVE_1.4H.xsd"][0]
+DATA_ENTRY_REF = DATA_FILES["Town01.xodr"][0]
+
+
+def _sources_ready() -> bool:
+    try:
+        with sources.materialize("opendrive-schema"):
+            pass
+        for name in DATA_FILES:
+            sources.resolve_sample("opendrive-data", name)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+requires_sources = pytest.mark.skipif(not _sources_ready(), reason=sources.SETUP_HINT)
+
+
 @requires_sources
 def test_town01_parses_and_renders():
     schema = compile_schema()
-    document = schema.parse(DATA_DIR / "Town01.xodr")
+    assert schema.report.error_count == 0
+    with sources.resolve_sample("opendrive-data", "Town01.xodr").materialize() as sample:
+        document = schema.parse(sample)
     assert document.report.error_count == 0
+    assert not document.report.issues
 
     paths = render_map.road_paths(document)
     assert len(paths) == 98
@@ -404,8 +513,10 @@ def test_town01_parses_and_renders():
 @requires_sources
 def test_soderleden_parses_with_the_1_7_schema():
     schema = compile_schema("1.7")
-    document = schema.parse(DATA_DIR / "soderleden.xodr")
+    with sources.resolve_sample("opendrive-data", "soderleden.xodr").materialize() as sample:
+        document = schema.parse(sample)
     assert document.report.error_count == 0
+    assert {issue.code for issue in document.report.issues} == {"compose-cycle"}
 
     paths = render_map.road_paths(document)
     assert len(paths) == 5
@@ -416,11 +527,398 @@ def test_soderleden_parses_with_the_1_7_schema():
 def test_profiles_render_to_png(tmp_path):
     pytest.importorskip("matplotlib")
     schema = compile_schema()
-    document = schema.parse(DATA_DIR / "curves_elevation.xodr")
+    with sources.resolve_sample("opendrive-data", "curves_elevation.xodr").materialize() as sample:
+        document = schema.parse(sample)
     assert document.report.error_count == 0
+    assert not document.report.issues
 
     dest = plot_profiles(document, tmp_path / "profiles.png")
     assert dest == tmp_path / "profiles.png"
     assert dest.is_file()
     assert dest.stat().st_size > 1000
     assert dest.read_bytes().startswith(b"\x89PNG")
+
+
+@requires_sources
+@pytest.mark.parametrize(
+    "name,variant,roads,issues",
+    [
+        ("Town01.xodr", "1.4", 98, set()),
+        ("Town02.xodr", "1.4", 68, set()),
+        ("curves_elevation.xodr", "1.4", 1, set()),
+        ("fabriksgatan.xodr", "1.4", 16, set()),
+        ("soderleden.xodr", "1.7", 5, {"compose-cycle"}),
+    ],
+)
+def test_selected_samples_parse_with_expected_reports(name, variant, roads, issues):
+    schema = compile_schema(variant)
+    with sources.resolve_sample("opendrive-data", name).materialize() as sample:
+        document = schema.parse(sample)
+    assert document.report.error_count == 0
+    assert {issue.code for issue in document.report.issues} == issues
+    paths = render_map.road_paths(document)
+    assert len(paths) == roads
+    assert all(path["centerline"] for path in paths)
+
+
+@requires_sources
+def test_schema_variants_compile_with_expected_entries_and_reports():
+    for variant in ("1.4", "1.5", "1.7"):
+        compiled = compile_schema(variant, fresh=True)
+        assert compiled.mode == ParseModes.LAX
+        assert compiled.report.error_count == 0
+        if variant == "1.7":
+            assert {issue.code for issue in compiled.report.issues} == {"compose-cycle"}
+        else:
+            assert not compiled.report.issues
+    for variant in ("1.6", "1.8"):
+        with pytest.raises(KeyError, match="unknown opendrive-schema schema variant"):
+            compile_schema(variant, fresh=True)
+
+
+@requires_sources
+def test_opendrive_schema_closure_is_verified_and_scoped():
+    selected = sources.resource("opendrive-schema")
+    assert str(selected.record_id) == SCHEMA_ENTRY_REF
+    assert selected.archive_entry is None
+    assert selected.digest == SCHEMA_FILES["OpenDRIVE_1.4H.xsd"][1]
+    assert selected.source_digest == selected.digest
+    assert sha256(selected.read_bytes()).hexdigest() == selected.digest
+    for relative, (ref, digest) in SCHEMA_FILES.items():
+        view = sources.resolve_sample("opendrive-schema", relative)
+        assert str(view.record_id) == ref
+        assert view.digest == digest
+        assert view.source_digest == digest
+        assert sha256(view.read_bytes()).hexdigest() == digest
+    with sources.materialize("opendrive-schema") as entry:
+        root = entry.parent
+        assert entry.name == "OpenDRIVE_1.4H.xsd"
+        for relative, (_, digest) in SCHEMA_FILES.items():
+            assert sha256((root / relative).read_bytes()).hexdigest() == digest
+        compiled = compile_schema(fresh=True)
+        assert compiled.mode == ParseModes.LAX
+        assert compiled.report.error_count == 0
+        assert not compiled.report.issues
+        compiled17 = compile_schema("1.7", fresh=True)
+        assert compiled17.report.error_count == 0
+        assert {issue.code for issue in compiled17.report.issues} == {"compose-cycle"}
+        assert compiled17.report.warning_count == 1
+    assert not entry.exists()
+    assert not root.exists()
+
+
+@requires_sources
+def test_opendrive_samples_match_pinned_hashes_and_selection_order():
+    assert str(sources.resource("opendrive-data").record_id) == DATA_FILES["Town01.xodr"][0]
+    corpus = sources.samples("opendrive-data")
+    assert [str(item.record_id) for item in corpus] == [DATA_FILES[path][0] for path in DATA_FILES]
+    assert [item.digest for item in corpus] == [DATA_FILES[path][1] for path in DATA_FILES]
+    for path, (ref, digest) in DATA_FILES.items():
+        selected = sources.resolve_sample("opendrive-data", path)
+        assert str(selected.record_id) == ref
+        assert selected.archive_entry is None
+        assert selected.digest == digest
+        assert selected.source_digest == digest
+        assert sha256(selected.read_bytes()).hexdigest() == digest
+    with sources.materialize("opendrive-data") as entry:
+        root = entry.parent
+        assert entry.name == "Town01.xodr"
+        for path, (_, digest) in DATA_FILES.items():
+            assert sha256((root / path).read_bytes()).hexdigest() == digest
+    assert not entry.exists()
+    assert not root.exists()
+
+
+@requires_sources
+def test_opendrive_fetch_sources_reuses_cache_without_network(monkeypatch):
+    def no_network(*args, **kwargs):
+        pytest.fail("verified cache reuse must not access the network")
+
+    monkeypatch.setattr(HttpClientTransport, "fetch", no_network)
+    selected = sources.fetch_sources()
+    all_refs = tuple(ref for refs in sources.SOURCE_IDS.values() for ref in refs)
+    assert [str(item.record_id) for item in selected] == list(all_refs)
+    for item in selected:
+        assert sha256(item.read_bytes()).hexdigest() == item.digest
+
+
+@pytest.fixture
+def synthetic_opendrive_catalog(monkeypatch, tmp_path):
+    contents: dict[str, bytes] = {}
+    records: dict[str, ResourceRecord] = {}
+    for refs in sources.SOURCE_IDS.values():
+        for ref in refs:
+            identity = CatalogId.parse(ref)
+            content = f"<verified>{ref}</verified>".encode()
+            record = ResourceRecord(
+                identity.namespace,
+                identity.name,
+                identity.revision,
+                sha256=sha256(content).hexdigest(),
+                media_type="application/xml",
+                url=f"https://example.invalid/{identity.name}",
+            )
+            records[ref] = record
+            contents[ref] = content
+
+    class SyntheticCatalog:
+        def get(self, ref):
+            try:
+                return records[ref]
+            except KeyError:
+                raise KeyError(ref) from None
+
+    catalog = SyntheticCatalog()
+    monkeypatch.setattr(sources.Catalog, "discover", lambda: catalog)
+    monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "cache")
+    store = sources._store()
+    for ref, record in records.items():
+        store.put(record, ResourceData(record.url, contents[ref]))
+    return SimpleNamespace(records=records, contents=contents, catalog=catalog, root=tmp_path)
+
+
+def test_opendrive_adapter_materializes_scoped_verified_tree(synthetic_opendrive_catalog):
+    entry_rel = Path(sources.SECTION_ENTRIES["opendrive-schema"])
+    with sources.materialize("opendrive-schema") as entry:
+        root = entry.parent
+        assert entry == root / entry_rel
+        assert entry.name == "OpenDRIVE_1.4H.xsd"
+        for relative, ref in sources.SECTION_FILES["opendrive-schema"]:
+            assert (root / relative).read_bytes() == synthetic_opendrive_catalog.contents[ref]
+        assert entry.read_bytes() == synthetic_opendrive_catalog.contents[SCHEMA_ENTRY_REF]
+    assert not entry.exists()
+    assert not root.exists()
+
+    sample_entry_rel = Path(sources.SECTION_ENTRIES["opendrive-data"])
+    with sources.materialize("opendrive-data") as sample_entry:
+        sample_root = sample_entry.parent
+        assert sample_entry == sample_root / sample_entry_rel
+        for relative, ref in sources.SECTION_FILES["opendrive-data"]:
+            assert (sample_root / relative).read_bytes() == synthetic_opendrive_catalog.contents[
+                ref
+            ]
+    assert not sample_entry.exists()
+    assert not sample_root.exists()
+    with pytest.raises(KeyError), sources.materialize("missing"):
+        pass
+
+
+def test_opendrive_adapter_resource_samples_and_resolve_sample(synthetic_opendrive_catalog):
+    selected = sources.resource("opendrive-schema")
+    assert str(selected.record_id) == SCHEMA_ENTRY_REF
+    assert selected.archive is None
+    assert selected.digest == synthetic_opendrive_catalog.records[SCHEMA_ENTRY_REF].sha256
+    assert selected.read_bytes() == synthetic_opendrive_catalog.contents[SCHEMA_ENTRY_REF]
+
+    default_sample = sources.resource("opendrive-data")
+    assert str(default_sample.record_id) == DATA_ENTRY_REF
+    assert default_sample.read_bytes() == synthetic_opendrive_catalog.contents[DATA_ENTRY_REF]
+
+    sample = sources.resolve_sample("opendrive-data", "soderleden.xodr")
+    assert str(sample.record_id) == DATA_FILES["soderleden.xodr"][0]
+    assert (
+        sample.read_bytes()
+        == synthetic_opendrive_catalog.contents[DATA_FILES["soderleden.xodr"][0]]
+    )
+
+    schema_file = sources.resolve_sample("opendrive-schema", "opendrive_17_core.xsd")
+    assert str(schema_file.record_id) == SCHEMA_FILES["opendrive_17_core.xsd"][0]
+
+    corpus = sources.samples("opendrive-data")
+    assert [str(item.record_id) for item in corpus] == [DATA_FILES[path][0] for path in DATA_FILES]
+    assert [item.read_bytes() for item in corpus] == [
+        synthetic_opendrive_catalog.contents[DATA_FILES[path][0]] for path in DATA_FILES
+    ]
+    assert sources.samples("opendrive-schema") == ()
+
+    with pytest.raises(KeyError):
+        sources.samples("missing")
+    with pytest.raises(KeyError):
+        sources.resource("missing")
+    with pytest.raises(KeyError):
+        sources.resolve_sample("missing", "Town01.xodr")
+    with pytest.raises(FileNotFoundError, match="Missing opendrive-data sample") as missing:
+        sources.resolve_sample("opendrive-data", "missing.xodr")
+    assert "download_sources.py" in str(missing.value)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "/Town01.xodr",
+        "C:/Town01.xodr",
+        "C:Town01.xodr",
+        "../Town01.xodr",
+        "x/../../Town01.xodr",
+        "x/../Town01.xodr",
+        r"x\Town01.xodr",
+        r"\\server\share\Town01.xodr",
+    ],
+)
+def test_opendrive_resolve_sample_rejects_unsafe_paths(relative):
+    with pytest.raises(ValueError, match="sample"):
+        sources.resolve_sample("opendrive-data", relative)
+
+
+def test_opendrive_adapter_missing_catalog_and_cache_name_setup(monkeypatch, tmp_path):
+    with pytest.MonkeyPatch.context() as patch:
+        empty = Catalog.discover(installed=False)
+        patch.setattr(sources.Catalog, "discover", lambda: empty)
+        with pytest.raises(FileNotFoundError) as missing_catalog:
+            sources.resource("opendrive-schema")
+        assert SCHEMA_ENTRY_REF in str(missing_catalog.value)
+        assert "examples/opendrive/download_sources.py" in str(missing_catalog.value)
+        assert "pyxsd catalog fetch" in str(missing_catalog.value)
+        with (
+            pytest.raises(FileNotFoundError) as missing_materialize,
+            sources.materialize("opendrive-schema"),
+        ):
+            pass
+        assert SCHEMA_ENTRY_REF in str(missing_materialize.value)
+
+    monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "empty-cache")
+    with pytest.raises(FileNotFoundError) as missing_cache:
+        sources.resource("opendrive-schema")
+    assert "Missing verified resource" in str(missing_cache.value)
+    assert SCHEMA_ENTRY_REF in str(missing_cache.value)
+    assert "--only opendrive-schema" in str(missing_cache.value)
+
+
+def test_opendrive_adapter_cache_verification_failures_name_force_and_selection(monkeypatch):
+    class CorruptStore:
+        def cached(self, record, *, provenance, authorize):
+            raise ResourceVerificationError(f"resource {record.id} digest mismatch")
+
+    monkeypatch.setattr(sources, "_store", lambda: CorruptStore())
+    with pytest.raises(ResourceVerificationError) as corrupt:
+        sources.resource("opendrive-schema")
+    assert "digest mismatch" in str(corrupt.value)
+    assert "download_sources.py --force --only opendrive-schema" in str(corrupt.value)
+    assert SCHEMA_ENTRY_REF in str(corrupt.value)
+
+    class MissingStore:
+        def cached(self, record, *, provenance, authorize):
+            return None
+
+    monkeypatch.setattr(sources, "_store", lambda: MissingStore())
+    with pytest.raises(FileNotFoundError) as missing:
+        sources.resource("opendrive-schema")
+    assert "Missing verified resource" in str(missing.value)
+    assert SCHEMA_ENTRY_REF in str(missing.value)
+
+
+def test_opendrive_adapter_cache_root_follows_settings_and_override(monkeypatch, tmp_path):
+    monkeypatch.setattr(sources, "SETTINGS", CatalogSettings(cache_root=str(tmp_path)))
+    monkeypatch.setattr(sources, "CACHE_ROOT", None)
+    assert sources.cache_root() == tmp_path
+    override = tmp_path / "override"
+    monkeypatch.setattr(sources, "CACHE_ROOT", override)
+    assert sources.cache_root() == override.absolute()
+
+
+def test_opendrive_fetch_sources_builds_explicit_policy_and_selection(monkeypatch, tmp_path):
+    monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path)
+    calls = []
+
+    def fake_fetch(self, refs, store, policy, *, refresh=False):
+        calls.append((tuple(refs), store, policy, refresh))
+        return tuple(SimpleNamespace(record_id=ref) for ref in refs)
+
+    monkeypatch.setattr(Catalog, "fetch", fake_fetch)
+    selected = sources.fetch_sources()
+    all_refs = tuple(ref for refs in sources.SOURCE_IDS.values() for ref in refs)
+    assert [item.record_id for item in selected] == list(all_refs)
+    assert len(all_refs) == 14
+    refs, store, policy, refresh = calls[-1]
+    assert refs == all_refs
+    assert refresh is False
+    assert isinstance(policy, sources.CatalogResourcePolicy)
+    assert policy.store is store
+    assert policy.policy.allowed_origins == frozenset({("https", "raw.githubusercontent.com", 443)})
+    assert policy.policy.limits.response_bytes == sources._SOURCE_BYTES
+    assert store.limits.source_bytes == sources._SOURCE_BYTES
+
+    subset = sources.fetch_sources(only=["opendrive-data"], force=True)
+    assert [item.record_id for item in subset] == list(sources.SOURCE_IDS["opendrive-data"])
+    refs, _, _, refresh = calls[-1]
+    assert refs == sources.SOURCE_IDS["opendrive-data"]
+    assert refresh is True
+
+    with pytest.raises(KeyError):
+        sources.fetch_sources(only=["missing"])
+
+
+def test_opendrive_download_cli_prints_verified_records(monkeypatch, capsys):
+    calls = []
+
+    def fake_fetch(*, only=None, force=False):
+        calls.append((only, force))
+        names = only or ["opendrive-schema"]
+        return tuple(SimpleNamespace(record_id=f"catalog:test/{name}") for name in names)
+
+    monkeypatch.setattr(download_sources, "fetch_sources", fake_fetch)
+    assert download_sources.main(["--only", "opendrive-data", "--force"]) == 0
+    assert calls[-1] == (["opendrive-data"], True)
+    assert capsys.readouterr().out == "verified: catalog:test/opendrive-data\n"
+
+    assert download_sources.main([]) == 0
+    assert calls[-1] == (None, False)
+    assert capsys.readouterr().out == "verified: catalog:test/opendrive-schema\n"
+
+
+def test_opendrive_download_script_runs_as_main(monkeypatch, capsys):
+    def fake_fetch(*, only=None, force=False):
+        return (SimpleNamespace(record_id="catalog:test/opendrive-schema"),)
+
+    monkeypatch.setattr(sources, "fetch_sources", fake_fetch)
+    script = str(Path(download_sources.__file__))
+    monkeypatch.setattr(sys, "argv", [script, "--only", "opendrive-schema"])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    with pytest.raises(SystemExit) as raised:
+        runpy.run_path(script, run_name="__main__")
+    assert raised.value.code == 0
+    assert capsys.readouterr().out == "verified: catalog:test/opendrive-schema\n"
+
+
+def test_compile_schema_materializes_variant_entries_with_lax_mode(monkeypatch, tmp_path):
+    for name in schemas.ENTRIES.values():
+        (tmp_path / name).write_text("<xs:schema/>", encoding="utf-8")
+    seen = []
+    modes = []
+
+    class FakeSchema:
+        @staticmethod
+        def compile(path, *, mode):
+            seen.append(Path(path))
+            modes.append(mode)
+            return SimpleNamespace(path=Path(path), mode=mode)
+
+    @contextmanager
+    def fake_materialize(name):
+        assert name == "opendrive-schema"
+        yield tmp_path / "OpenDRIVE_1.4H.xsd"
+
+    monkeypatch.setattr(schemas, "materialize", fake_materialize)
+    monkeypatch.setattr(schemas, "Schema", FakeSchema)
+    schemas._cached_compile.cache_clear()
+    try:
+        first = schemas.compile_schema()
+        assert schemas.compile_schema() is first
+        fresh = schemas.compile_schema(fresh=True)
+        assert fresh is not first
+        version_15 = schemas.compile_schema("1.5")
+        assert schemas.compile_schema("1.5") is version_15
+        version_17 = schemas.compile_schema("1.7")
+        assert version_17.path == tmp_path / "opendrive_17_core.xsd"
+        assert seen == [
+            tmp_path / "OpenDRIVE_1.4H.xsd",
+            tmp_path / "OpenDRIVE_1.4H.xsd",
+            tmp_path / "OpenDRIVE_1.5M.xsd",
+            tmp_path / "opendrive_17_core.xsd",
+        ]
+        assert modes == [schemas.MODE] * 4
+        assert schemas.MODE == ParseModes.LAX
+        with pytest.raises(KeyError, match="unknown opendrive-schema schema variant"):
+            schemas.compile_schema("1.8")
+    finally:
+        schemas._cached_compile.cache_clear()

@@ -1,4 +1,4 @@
-"""HTTP contracts for the OpenDRIVE family server, with cache-gated roads."""
+"""HTTP contracts for the OpenDRIVE family server, with verified-resource roads."""
 
 from importlib.util import find_spec
 
@@ -8,7 +8,8 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx2" if find_spec("httpx2") else "httpx")
 TestClient = pytest.importorskip("fastapi.testclient").TestClient
 
-from examples.opendrive.common.sources import CACHE_ROOT, SETUP_HINT  # noqa: E402
+from examples.opendrive.common import sources  # noqa: E402
+from examples.opendrive.common.sources import SETUP_HINT  # noqa: E402
 from examples.opendrive.server import create_app  # noqa: E402
 
 from pyxsd import Schema  # noqa: E402
@@ -58,6 +59,7 @@ def test_revision_selects_schema(minor, variant):
         b"garbage",
         b"<OpenDRIVE/>",
         b'<OpenDRIVE><header revMajor="2" revMinor="0"/></OpenDRIVE>',
+        b'<OpenDRIVE><header revMajor="1" revMinor="8"/></OpenDRIVE>',
         b'<OpenDRIVE><header revMajor="1" revMinor="9"/></OpenDRIVE>',
         b'<!DOCTYPE OpenDRIVE [<!ENTITY x "bad">]><OpenDRIVE>&x;</OpenDRIVE>',
     ],
@@ -151,6 +153,83 @@ def test_missing_matplotlib_is_503(isolated):
         response = client.get("/render/one?format=png")
     assert response.status_code == 503
     assert "examples-matplotlib" in response.text
+
+
+def test_default_sample_inventory_lists_the_pinned_networks():
+    application = create_app()
+    with TestClient(application) as client:
+        response = client.get("/")
+        inventory = client.get("/api/samples").json()
+    assert response.status_code == 200
+    assert "/validate" in response.text
+    assert inventory == [
+        {
+            "sample": name,
+            "endpoint": f"/render/{name}",
+            "media_type": "image/svg+xml",
+            "note": "",
+        }
+        for name in ("Town01", "Town02", "curves_elevation", "soderleden")
+    ]
+
+
+def test_default_sample_renders_verified_resource(monkeypatch, tmp_path):
+    from examples.opendrive import server
+
+    schema_file = tmp_path / "tiny.xsd"
+    schema_file.write_text(XSD, encoding="utf-8")
+    sample = tmp_path / "one.xodr"
+    sample.write_bytes(SAMPLE)
+
+    def factory(variant):
+        assert variant == "1.4"
+        return Schema.compile(schema_file)
+
+    requested = []
+
+    def render(document):
+        requested.append(1)
+        return SVG
+
+    class Selected:
+        def read_bytes(self):
+            return sample.read_bytes()
+
+    def resolve(section, relative):
+        requested.append((section, relative))
+        return Selected()
+
+    monkeypatch.setattr(server, "render_map", render)
+    monkeypatch.setattr(server, "resolve_sample", resolve)
+    application = create_app(schema_factory=factory)
+    with TestClient(application) as client:
+        for name in ("Town01", "soderleden"):
+            response = client.get(f"/render/{name}")
+            assert response.status_code == 200
+            assert response.text == SVG
+    assert requested == [
+        ("opendrive-data", "Town01.xodr"),
+        1,
+        ("opendrive-data", "soderleden.xodr"),
+        1,
+    ]
+
+
+def test_default_sample_missing_source_has_sanitized_setup_response(monkeypatch, tmp_path):
+    from examples.opendrive import server
+
+    secret = str(tmp_path / "private" / "missing.xodr")
+
+    def missing(section, relative):
+        raise FileNotFoundError(secret)
+
+    monkeypatch.setattr(server, "resolve_sample", missing)
+    application = create_app()
+    with TestClient(application) as client:
+        response = client.get("/render/Town01")
+    assert response.status_code == 503
+    assert "examples/opendrive/download_sources.py" in response.text
+    assert secret not in response.text
 
 
 def test_validate_valid_and_invalid(isolated):
@@ -371,34 +450,44 @@ def test_facts_report_validation_failure_without_traceback(isolated):
     assert response.json()["issues"][0]["code"] == "domain-constraint"
 
 
-@pytest.mark.skipif(
-    not (CACHE_ROOT / "opendrive-schemas/opendrive_17_core.xsd").is_file()
-    or not (CACHE_ROOT / "opendrive-data/Town01.xodr").is_file()
-    or not (CACHE_ROOT / "opendrive-data/soderleden.xodr").is_file(),
-    reason=SETUP_HINT,
-)
+def _opendrive_sources_ready() -> bool:
+    try:
+        with sources.materialize("opendrive-schema"):
+            pass
+        for name in ("Town01.xodr", "soderleden.xodr", "curves_elevation.xodr"):
+            sources.resolve_sample("opendrive-data", name)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+requires_sources = pytest.mark.skipif(not _opendrive_sources_ready(), reason=SETUP_HINT)
+
+
+@requires_sources
 def test_real_opendrive_render_and_validate():
     application = create_app()
+    expected_roads = {"Town01": 98, "Town02": 68, "curves_elevation": 1, "soderleden": 5}
     with TestClient(application) as client:
-        response = client.get("/render/Town01")
-        assert response.status_code == 200
-        assert "<svg" in response.text
+        for name, roads in expected_roads.items():
+            response = client.get(f"/render/{name}")
+            assert response.status_code == 200
+            assert "<svg" in response.text
+            assert response.text.count('class="centerline"') == roads
         town = client.post(
-            "/validate", content=(CACHE_ROOT / "opendrive-data/Town01.xodr").read_bytes()
+            "/validate",
+            content=sources.resolve_sample("opendrive-data", "Town01.xodr").read_bytes(),
         ).json()
         highway = client.post(
-            "/validate", content=(CACHE_ROOT / "opendrive-data/soderleden.xodr").read_bytes()
+            "/validate",
+            content=sources.resolve_sample("opendrive-data", "soderleden.xodr").read_bytes(),
         ).json()
     assert town["valid"] and town["facts"] == {"roads": 98}
     assert highway["valid"] and highway["facts"] == {"roads": 5}
     assert set(application.state.schemas) == {"1.4", "1.7"}
 
 
-@pytest.mark.skipif(
-    not (CACHE_ROOT / "opendrive-schemas/opendrive_17_core.xsd").is_file()
-    or not (CACHE_ROOT / "opendrive-data/curves_elevation.xodr").is_file(),
-    reason=SETUP_HINT,
-)
+@requires_sources
 def test_real_opendrive_png():
     pytest.importorskip("matplotlib")
     with TestClient(create_app()) as client:

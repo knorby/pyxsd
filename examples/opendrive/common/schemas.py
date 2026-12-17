@@ -3,7 +3,8 @@
 The binding policy encodes what the research pinned down for this
 family's schema closure; see the family README for the findings.
 Compilation builds the Python classes and is worth sharing across
-parses.
+parses. The verified catalog schema closure is materialized with its
+relative imports for the duration of each compile.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from functools import cache
 from pyxsd import Schema
 from pyxsd.binding import BindingPolicy, ParseModes
 
-from .sources import require_cache
+from .sources import materialize
 
 #: Manifest section that carries this family's schema closure.
 SCHEMA_SECTION = "opendrive-schema"
@@ -49,12 +50,10 @@ def _cached_compile(variant: str | None) -> Schema:
 
 
 def _compile(variant: str | None) -> Schema:
-    path = require_cache(SCHEMA_SECTION)
-    if variant:
-        entry = ENTRIES.get(variant)
-        if entry is None:
-            raise KeyError(f"unknown {SCHEMA_SECTION} schema variant: {variant!r}")
-        path = path.parent / entry
-        if not path.is_file():
-            raise FileNotFoundError(f"missing schema variant {variant}: {path}")
-    return Schema.compile(path, mode=MODE)
+    with materialize(SCHEMA_SECTION) as path:
+        if variant:
+            entry = ENTRIES.get(variant)
+            if entry is None:
+                raise KeyError(f"unknown {SCHEMA_SECTION} schema variant: {variant!r}")
+            path = path.parent / entry
+        return Schema.compile(path, mode=MODE)

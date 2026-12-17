@@ -20,7 +20,7 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .common.schemas import compile_schema
-from .common.sources import CACHE_ROOT, SETUP_HINT
+from .common.sources import SETUP_HINT, resolve_sample
 from .render_map import render_map, road_paths
 
 MAX_XML_BYTES = 8 * 1024 * 1024
@@ -37,7 +37,7 @@ def _plot_png(document: Any, destination: Path) -> Path:
 def _default_samples() -> dict[str, dict]:
     return {
         name: {
-            "path": CACHE_ROOT / "opendrive-data" / f"{name}.xodr",
+            "source": ("opendrive-data", f"{name}.xodr"),
             "renderer": render_map,
             "media_type": SVG_TYPE,
             "formats": {
@@ -246,8 +246,12 @@ def create_app(
             if output is None:
                 raise HTTPException(400, "Unknown output format")
         try:
-            with Path(spec["path"]).open("rb") as source:
-                data = source.read(MAX_XML_BYTES + 1)
+            source_path = spec.get("path")
+            if source_path is not None:
+                with Path(source_path).open("rb") as source:
+                    data = source.read(MAX_XML_BYTES + 1)
+            else:
+                data = resolve_sample(*spec["source"]).read_bytes()
             if len(data) > MAX_XML_BYTES:
                 raise HTTPException(413, "XML exceeds the 8 MB limit")
             with application.state.schema_lock:

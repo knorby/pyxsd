@@ -73,7 +73,11 @@ def test_discover_loads_official_records_and_sentinel():
     assert f"{NS}/schema/musicxml-4.0@1" in record_ids
     assert f"{NS}/schema/musicxml-container-4.0@1" in record_ids
     assert f"{NS}/schema/citygml-2.0@1" in record_ids
+    assert f"{NS}/schema/opendrive-1.4@1" in record_ids
+    assert f"{NS}/schema/opendrive-1.5@1" in record_ids
+    assert f"{NS}/schema/opendrive-1.7@1" in record_ids
     assert f"{NS}/format/citygml@1" in record_ids
+    assert f"{NS}/format/opendrive@1" in record_ids
     assert f"{NS}/format/musicxml@1" in record_ids
     assert f"{NS}/format/mxl@1" in record_ids
     assert f"{NS}/resource/citygml-oasis-catalog@1" in record_ids

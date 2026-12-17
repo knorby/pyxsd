@@ -1,18 +1,21 @@
 # OpenDRIVE example sources
 
-Every external file the OpenDRIVE examples consume is listed in
-[`sources.toml`](sources.toml) with its origin URL, revision, SHA-256
-digest, license, and role. Nothing listed here is committed to the
-repository: `download_sources.py` verifies and installs into
-`.cache/` (gitignored), and re-running it verifies the installed cache
-without network access.
+The OpenDRIVE examples use the official catalog's verified resources.
+[`sources.toml`](sources.toml) selects the schema closure and sample
+network records; the catalog manifest
+(`catalog/src/pyxsd_catalog/manifests/opendrive.toml`) supplies the origin
+URLs, revisions, SHA-256 digests, licenses, and roles. `download_sources.py`
+fetches the pinned files into the catalog cache, which defaults to the same
+location as the `pyxsd` CLI cache and can be selected through catalog settings
+or the family `CACHE_ROOT` override. Subsequent example runs reuse verified
+content offline. The upstream files are not committed to this repository.
 
 ## Attribution and redistribution stance
 
 | Section | Origin | License | Redistributed by this repo? |
 | --- | --- | --- | --- |
-| `opendrive-schema` | ASAM OpenDRIVE XSDs via [asam-ev/qc-opendrive](https://github.com/asam-ev/qc-opendrive) @ `8baf0a5` | MPL-2.0; © ASAM e.V. | No — download-only |
-| `opendrive-data` | [carla-simulator/opendrive-test-files](https://github.com/carla-simulator/opendrive-test-files) @ `5929b67` (MIT), [esmini](https://github.com/esmini/esmini) `resources/xodr` @ `d1d4423` (MPL-2.0) | MIT / MPL-2.0 | No — download-only |
+| `opendrive-schema` | ASAM OpenDRIVE XSDs via [asam-ev/qc-opendrive](https://github.com/asam-ev/qc-opendrive) @ `8baf0a5ccd8d7867427d66c874d713af1d8e3491` | MPL-2.0; © ASAM e.V. | No — download-only |
+| `opendrive-data` | [carla-simulator/opendrive-test-files](https://github.com/carla-simulator/opendrive-test-files) @ `5929b67cc414b611b701ad251fe1e6d30f465bba` (MIT), [esmini](https://github.com/esmini/esmini) `resources/xodr` @ `d1d4423bf1104473840f59855a3b12bd6618a170` (MPL-2.0) | MIT / MPL-2.0 | No — download-only |
 
 ## Verbatim license evidence
 
@@ -46,7 +49,6 @@ from the pinned revision with their digests recorded.
 
 - Instance documents are real upstream content: the CARLA and esmini
   networks are simulator test roads, not personal data.
-- Every download is digest-verified against `sources.toml` at install
-  time, and re-verified against the same digests on later runs.
-- If a license above changes or a digest stops matching, the downloader
-  fails loudly rather than proceeding with unverified content.
+- The catalog verifies downloaded and cached bytes against the same pinned
+  digests on every fetch and read. A digest mismatch stops the operation
+  rather than proceeding with unverified content.
