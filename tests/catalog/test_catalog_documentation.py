@@ -293,6 +293,51 @@ def test_public_api_modules_include_both_facades_and_preflight():
     }
 
 
+def test_capability_lists_mention_complete_oasis_resolution():
+    for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
+        flat = _flat(_root(relative))
+        for phrase in (
+            "OASIS XML Catalogs 1.1",
+            "rewrite",
+            "suffix",
+            "delegate",
+            "nextCatalog",
+            "ResolutionStep",
+        ):
+            assert phrase in flat, (relative, phrase)
+    catalog_guide = _flat(_doc("catalog.md"))
+    assert "does not parse or validate DTDs" in catalog_guide
+
+
+def test_official_catalog_readme_lists_landed_providers_and_family_resources():
+    readme = _flat(_root("catalog/README.md"))
+    for phrase in (
+        "pyxsd-catalog[html5lib]",
+        "html5lib>=1.1",
+        "parse.html5.xdm",
+        "HtmlImportAdapter",
+        "Html5libProvider",
+        "catalog:pyxsd.official/provider/html5lib@adapter-1",
+        "catalog:pyxsd.official/format/html@1",
+        "catalog:pyxsd.official/requirement/html5lib-python@1",
+        "catalog:pyxsd.official/provider/pandoc@adapter-1",
+        "catalog:pyxsd.official/format/pandoc-ast@1",
+        "catalog:pyxsd.official/requirement/pandoc@1",
+        "transform.pandoc",
+        "Pandoc 3",
+        "PandocProvider",
+        "PandocImportAdapter",
+        "PandocExportAdapter",
+        "never installs",
+        "MusicXML",
+        "BPMN",
+        "CityGML",
+        "OpenDRIVE",
+        "sources.toml",
+    ):
+        assert phrase in readme, phrase
+
+
 def test_catalog_guide_documents_the_type_aliases():
     text = _doc("catalog.md")
     for name in ("ActionValue", "NativeScalar", "NativeValue"):

@@ -1,0 +1,390 @@
+(packaged-formats)=
+
+# Packaged formats, HTML recovery, and conversion adapters
+
+```{eval-rst}
+.. meta::
+   :description: Import DOCX, EPUB, and compressed MusicXML packages, recover HTML5 through the catalog, run sandboxed Pandoc AST routes, and import native YAML documents without extraction or implicit I/O.
+```
+
+pyxsd's input layer turns selected document values into XDM without an XML
+schema or an implicit file system operation. A bounded package reader covers
+DOCX, EPUB, compressed MusicXML, and generic ZIP metadata; catalog adapters
+add lazy HTML5 recovery and sandboxed Pandoc conversion; and the native YAML
+path imports safe YAML 1.1 documents and streams. Every path keeps the
+original package parts or native value as inspectable evidence and reports
+operational failures separately from schema validation.
+
+These capabilities do not install optional dependencies, launch an executable
+without an explicit request, fetch referenced resources, execute scripts, or
+process DTDs. Optional Python dependencies and external tools are lazy and
+remain outside the base `pyxsd` requirements.
+
+## Adapters and formats
+
+| Entry point | Selected occurrence | Result and format | Native evidence | Requirement |
+| --- | --- | --- | --- | --- |
+| `DocxImportAdapter` (`pyxsd.formats.docx`) | `xs:base64Binary` atomic or base64 text node | WordprocessingML main part as `xdm-document`; media type `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | `DocxPackageInfo` with `main_part`, `PackageRelationship` tuple, and binary `FormatRef` | Base installation |
+| `EpubImportAdapter` (`pyxsd.formats.epub`) | `xs:base64Binary` atomic or base64 text node | Selected OPF package document as `xdm-document`; media type `application/epub+zip` | `EpubPackageInfo` with metadata, manifest, spine, guide, navigation, and mimetype issues | Base installation |
+| `MxlImportAdapter` (`pyxsd.formats.mxl`) | `xs:base64Binary` atomic or base64 text node | First MusicXML rootfile as `xdm-document`; score media type `application/vnd.recordare.musicxml+xml`; `MXL_FORMAT` | `MxlPackageInfo` with `rootfile`, `root_name`, `mimetype`, and issue codes | Base installation; package media type `application/vnd.recordare.musicxml` |
+| `HtmlImportAdapter` (`pyxsd_catalog.adapters.html5lib`) | Text node or genuine `xs:string`/`xs:untypedAtomic` atomic | Recovered XHTML-namespaced XDM as `xdm-document`; media type `text/html`; `HTML_FORMAT` | `HtmlImportReport` with parser version, encoding evidence, and located `HtmlImportIssue` values | `pyxsd-catalog[html5lib]` (`html5lib>=1.1`) |
+| `YamlImportAdapter` (`pyxsd.pipeline`) | Text node or `xs:string`/`xs:untypedAtomic` atomic | Native YAML value as XDM with `application/yaml` and representation `xdm-sequence` | `YamlDocument` and its source report | `pyxsd[yaml]` (`PyYAML>=6`) |
+| `PandocProvider` → `PandocImportAdapter` / `PandocExportAdapter` (`pyxsd_catalog.adapters.pandoc`) | One text, binary, or XML item for import; validated Pandoc AST map for export | `PANDOC_AST_FORMAT` (`application/vnd.pandoc.ast+json`, representation `xdm-map`) or caller target | Result document provenance and adapter diagnostics | Installed Pandoc 3 or later, explicit `cli` transport |
+
+Adapter IDs are part of run provenance: `import.docx.xdm`, `import.epub.xdm`,
+`import.musicxml.mxl`, `import.html5.xdm`, `import.yaml.document`, and
+`pyxsd-catalog-pandoc`. YAML details, limits, and executable examples live in
+{doc}`schemaless-data`.
+
+## Read packaged documents
+
+`PackageContents.from_bytes(data, *, media_type=None, limits=None)` snapshots
+one `bytes`, `bytearray`, or `memoryview` ZIP without extracting it. It
+supports stored and deflated regular files, including ZIP64, and records
+entries in central-directory order. It rejects split archives, encryption or
+unsupported flags, unsupported compression, links or other non-regular
+entries, unsafe, non-canonical, duplicate, or colliding names, overlapping
+records, incorrect sizes or CRCs, and excess budgets before returning an
+index. Unsafe or malformed packages raise `PackageError`; exceeded budgets
+raise `PackageLimitError`. Empty directory markers count toward `max_entries`
+but are not parts.
+
+`PackageLimits` validates every bound as a positive integer (or a finite
+ratio of at least one):
+
+| Field | Default | Bound |
+| --- | --- | --- |
+| `max_archive_bytes` | 64 MiB (67,108,864 bytes) | Input archive size |
+| `max_entries` | 4,096 | Central-directory records, including directory markers |
+| `max_entry_bytes` | 32 MiB (33,554,432 bytes) | Expanded size of one part |
+| `max_total_bytes` | 128 MiB (134,217,728 bytes) | Sum of expanded sizes |
+| `max_ratio` | 100.0 | Expanded bytes divided by stored bytes per entry |
+| `max_xml_bytes` | 32 MiB (33,554,432 bytes) | Bytes parsed for one XML part |
+| `max_xml_depth` | 64 | XML element nesting for one parsed part |
+
+`PackageContents.entries` exposes immutable `PackageEntry` views with
+`name`, `uncompressed_size`, `compressed_size`, `compression_method`,
+`media_type`, `read()`, `sha256`, and `as_xdm(xml_policy=None,
+xml_limits=None)`. `entry(name)` and `read(name)` address exact logical names;
+`resolve(base, reference)` resolves a relative logical part reference,
+including internal dot segments, and rejects escapes, absolute paths, URLs,
+URI decoding, and missing parts. `resource_bag(limits=None)` verifies every
+member and returns immutable resources named
+`package/<archive_sha256>/<logical name>` with the archive digest and each
+verified member SHA-256 in origin evidence; no extraction writes files or
+leaves a temporary directory behind, and there is no network access.
+
+`as_xdm()` parses only the chosen part with the strict XML policy, package
+byte and depth limits, and an optional element budget. A caller XML policy
+must be strict; caller byte and depth limits can only narrow the package
+budget. The adapters read their required metadata and primary document under
+this policy and keep every other part lazy.
+
+### DOCX
+
+`DocxImportAdapter` reads `[Content_Types].xml` and `_rels/.rels`, requires
+exactly one internal `officeDocument` relationship to `word/document.xml`
+(accepting the strict Office relationship type as well), resolves root
+relationship targets from the package root, and retains every relationship,
+including external targets as declared evidence without fetching them. It
+applies declared content types to resource metadata and parses only the main
+part as WordprocessingML XDM.
+
+### EPUB
+
+`EpubImportAdapter` reads `META-INF/container.xml` and the selected OPF
+package document. A single declared rootfile is selected automatically; when
+several are declared, pass `rootfile=` with a normalized logical package path
+that the container declares. The OPF requires exactly one `metadata`,
+`manifest`, and `spine` element, while `guide` is optional. Metadata keeps
+direct children in source order as `(local-name, stripped text)` pairs;
+manifest items require unique IDs, `href`, and `media-type`; spine items
+require `idref` and accept `yes`, `no`, or default linear behavior; guide
+references require `type` and `href`. Navigation evidence orders manifest
+items carrying the `nav` property before guide references. Manifest media
+types are applied to safe relative package members, while external and
+missing links remain evidence only.
+
+The EPUB `mimetype` entry is optional inspection evidence, never a rejection
+reason by itself. `EpubPackageInfo` holds immutable tuples of
+`EpubManifestItem`, `EpubSpineItem`, and `EpubGuideReference` values with
+metadata pairs, navigation hrefs, mimetype evidence, and `mimetype_issues`
+recording `mimetype-missing`, `mimetype-not-first`, `mimetype-compressed`,
+and `mimetype-wrong-value` in that deterministic order. EPUB 2 and EPUB 3
+metadata, NCX or navigation items, spine documents, and assets remain
+inspectable; the adapter never concatenates spine content, executes scripts,
+or evaluates XHTML.
+
+### Compressed MusicXML
+
+`MxlImportAdapter` reads `META-INF/container.xml`, requires exactly one
+`rootfiles` element with at least one rootfile, and selects the first
+declared rootfile. The container root accepts the unnamespaced MusicXML form
+and the OASIS container namespace; every declared rootfile needs an existing
+resolved path, and the first rootfile's media type must normalize to
+`application/vnd.recordare.musicxml+xml` when present. Only the container and
+selected rootfile are parsed as XML. The score root local name must be
+`score-partwise`, `score-timewise`, or `opus`, recorded in
+`MxlPackageInfo.root_name`. Alternate scores, PDF or audio renditions,
+images, and other assets remain byte-exact package resources without parsing.
+
+`MxlPackageInfo.mimetype` and `mimetype_issues` use the same four issue codes
+and ordering as EPUB. Legacy packages without `mimetype` remain inspectable.
+`MXL_PACKAGE_MEDIA_TYPE` (`application/vnd.recordare.musicxml`) is the
+compressed binary package format, while `MXL_SCORE_MEDIA_TYPE`
+(`application/vnd.recordare.musicxml+xml`) and `MXL_FORMAT`
+(`xdm-document`) identify the uncompressed score document.
+
+```python
+import hashlib
+from io import BytesIO
+from zipfile import ZIP_STORED, ZipFile
+
+from pyxsd.formats.docx import DocxImportAdapter
+from pyxsd.formats.package import PackageContents
+from pyxsd.pipeline import AdapterContext, DocumentProvenance, Occurrence, SourceRef
+from pyxsd.xdm import as_xdm
+
+relationships = (
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" '
+    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+    'Target="word/document.xml"/></Relationships>'
+).encode("utf-8")
+content_types = (
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    '<Override PartName="/word/document.xml" '
+    'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    "</Types>"
+).encode("utf-8")
+main = (
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    "<w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"
+).encode("utf-8")
+stream = BytesIO()
+with ZipFile(stream, "w", compression=ZIP_STORED) as archive:
+    archive.writestr("[Content_Types].xml", content_types)
+    archive.writestr("_rels/.rels", relationships)
+    archive.writestr("word/document.xml", main)
+data = stream.getvalue()
+
+package = PackageContents.from_bytes(
+    data,
+    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+)
+assert [entry.name for entry in package.entries] == [
+    "[Content_Types].xml",
+    "_rels/.rels",
+    "word/document.xml",
+]
+assert package.read("word/document.xml") == main
+assert package.entry("word/document.xml").sha256 == hashlib.sha256(main).hexdigest()
+
+(item,) = as_xdm(data)
+occurrence = Occurrence(
+    item,
+    "select",
+    DocumentProvenance(SourceRef("sample.docx")),
+    0,
+    None,
+    None,
+)
+docx_outcome = DocxImportAdapter().import_occurrence(occurrence, AdapterContext("import"))
+assert docx_outcome.native.main_part == "word/document.xml"
+assert docx_outcome.document.format.representation == "xdm-document"
+assert docx_outcome.document.tree.string_value == "Hello"
+```
+
+### Format detection and package members
+
+A catalog `FormatRecord` can declare `package_members`. During
+`FormatRegistry.inspect()`, a binary ZIP input is indexed through the same
+bounded `PackageContents.from_bytes()` reader; when every declared member is
+present in the central directory, each produces `package-member` detection
+evidence with origin `zip-central-directory`. Inspection never reads member
+payloads, extraction never occurs, and a malformed or over-budget ZIP adds no
+package-member evidence. Suffix or media-type evidence alone never identifies
+DOCX, EPUB, or MXL, and a generic ZIP is not DOCX without the declared
+members. Compressed MusicXML and uncompressed MusicXML keep distinct
+representations and media types, so `.mxl` or `mimetype` evidence never
+selects the score format. Detection returns ranked evidence only; select a
+candidate explicitly or pass `source_format=`, as described in {doc}`pipelines`.
+
+## Recover HTML5 through the catalog
+
+`HtmlImportAdapter` in `pyxsd_catalog.adapters.html5lib` is the catalog's
+optional HTML recovery path. Installing the catalog extra
+`pyxsd-catalog[html5lib]` (`html5lib>=1.1`) provides the provider entry point
+`pyxsd_catalog.adapters.html5lib:provider` and capability `parse.html5.xdm`
+described by the official records:
+
+- `catalog:pyxsd.official/format/html@1` — representation `xdm-document`,
+  media type `text/html`, extensions `html` and `htm`;
+- `catalog:pyxsd.official/provider/html5lib@adapter-1` — distribution
+  `pyxsd-catalog`, entry point `html5lib`, capability `parse.html5.xdm`;
+- `catalog:pyxsd.official/requirement/html5lib-python@1` — Python extra
+  `html5lib` on `pyxsd-catalog`, reporting setup remediation as
+  `pyxsd-catalog[html5lib]`.
+
+`HtmlImportAdapter` has adapter ID `import.html5.xdm` and accepts a text node
+or a genuine `xs:string` or `xs:untypedAtomic` atomic. It recovers the tree
+with html5lib's HTML5 parser and ElementTree builder, namespaces all recovered
+elements in the XHTML namespace, sanitizes names, characters, and comments so
+the recovered tree can be represented in XDM, and converts that tree through
+the existing XML/XDM parser. `HTML_FORMAT` is
+`FormatRef("text/html", representation="xdm-document")`; it remains distinct
+from `application/xhtml+xml`, and malformed XHTML stays on the strict XML
+parser path rather than falling back to recovery.
+
+`HtmlImportReport` carries `parser_version`, detected `encoding`, and ordered
+`HtmlImportIssue` entries with `message` and one-based `line`/`column` where
+the parser reports them. Encoding declarations through BOM, `<meta charset>`,
+or `<meta http-equiv="Content-Type">` are reported with HTML5 alias
+canonicalization (for example `iso-8859-1` to `windows-1252`); text with no
+declaration reports `utf-8`. Recovery messages are native report evidence,
+not a validation verdict. The doctype is never validated or retrieved.
+
+`Html5libProvider` probes `parse.html5.xdm` without importing the renderers.
+The adapter verifies no script is executed, does not fetch referenced
+resources or subresources, and performs no DTD validation: a doctype is inert
+input. Missing or broken html5lib yields an unavailable probe with remediation
+naming `pyxsd-catalog[html5lib]` and raises `CapabilityUnavailable` on import.
+The catalog package, adapter module, and provider construct without importing
+html5lib or renderers, and importing them never adds an HTML parser to the
+base installation. The catalog distribution has no base dependencies; its
+optional extras are listed in `catalog/pyproject.toml`.
+
+```python
+from pyxsd.pipeline import AdapterContext, DocumentProvenance, Occurrence, SourceRef
+from pyxsd.xdm import XdmAtomic
+from pyxsd_catalog.adapters.html5lib import HtmlImportAdapter
+
+origin = DocumentProvenance(SourceRef("page.html"))
+occurrence = Occurrence(
+    XdmAtomic.string("<!DOCTYPE html><p>Recovered <b>HTML"),
+    "select",
+    origin,
+    0,
+    None,
+    None,
+)
+html_outcome = HtmlImportAdapter().import_occurrence(occurrence, AdapterContext("import"))
+assert html_outcome.document.format.media_type == "text/html"
+assert html_outcome.document.tree.root_element.name == ("{http://www.w3.org/1999/xhtml}html")
+assert html_outcome.native.issues
+```
+
+## Sandboxed Pandoc AST routes
+
+The catalog records describe Pandoc as an executable-backed provider, not a
+Python dependency:
+
+- `catalog:pyxsd.official/format/pandoc-ast@1` — representation `xdm-map`,
+  media type `application/vnd.pandoc.ast+json`;
+- `catalog:pyxsd.official/provider/pandoc@adapter-1` — distribution
+  `pyxsd-catalog`, entry point `pandoc`, capability `transform.pandoc`;
+- `catalog:pyxsd.official/requirement/pandoc@1` — non-Python requirement for
+  executable `pandoc` version `>=3`, with display-only setup guidance.
+
+The provider entry point is `pyxsd_catalog.adapters.pandoc:provider`, exported
+as `PandocProvider`; `PandocProvider`, `PandocLimits`, `PandocImportAdapter`,
+`PandocExportAdapter`, and `PANDOC_AST_FORMAT` are its public module names.
+`PandocProvider` probes an explicit absolute `paths["pandoc"]` or `pandoc` on
+`PATH` with bounded `--version`, `--list-input-formats`, and
+`--list-output-formats` commands. It requires Pandoc 3 or later and reports
+the observed version plus observed input and output format tokens as
+diagnostics; an observed `pdf` token does not advertise a PDF capability.
+Only the explicit `cli` transport is supported, and the provider is available
+only on POSIX hosts. It never installs Pandoc or falls back to another
+provider. Missing or failed probes return remediation, and transport or
+setting failures are operational errors.
+
+Conversion uses only `--sandbox`, `--from=<reader>`, `--to=<writer>`, `-o -`,
+and optional `--standalone`. The child process runs without a shell in a fresh
+temporary working directory with an empty curated environment, and stdin
+receives the exact source bytes or AST JSON. A conversion must name exactly
+one endpoint: `json` on one side. Import reads the configured source format and asks
+Pandoc to write `json`, producing a XDM map with `PANDOC_AST_FORMAT` and the
+observed `pandoc-api-version` such as `1.23`. Export requires a Pandoc AST map
+whose API version matches any declared target version, serializes it through
+native JSON conversion, asks Pandoc to write the caller's target format, and
+returns a binary `xs:base64Binary` atomic for `binary` targets or a UTF-8
+string atomic for text, XHTML, or document targets. Import accepts one text
+node, string atomic, base64 binary atomic, or XML document/element serialized
+with the existing serializer.
+
+Allowed `TransformRecord.settings` are restricted to:
+
+| Setting | Accepted form |
+| --- | --- |
+| `from` and `to` | Explicit lowercase format tokens `[a-z][a-z0-9_]*`; readers and writers must be observed by the probe |
+| `standalone` | Boolean, default `false`, adding `--standalone` |
+| `extensions` | Tuple/list of `+name` or `-name` tokens, appended to the non-JSON endpoint |
+| `limits` | Mapping of `PandocLimits` field names; execution budgets may only lower them |
+
+Unknown settings, filters, Lua filters, templates, defaults files, includes,
+`extract-media`, resource paths, URLs, extra arguments, non-boolean
+`standalone`, invalid tokens, and `pdf` or `chunkedhtml` writers are rejected
+before a process starts. `PandocLimits` bounds each conversion:
+
+| Field | Default | Bound |
+| --- | --- | --- |
+| `max_stdin_bytes` | 16 MiB (16,777,216 bytes) | Input passed on stdin |
+| `max_stdout_bytes` | 64 MiB (67,108,864 bytes) | Captured stdout |
+| `max_stderr_bytes` | 1 MiB (1,048,576 bytes) | Captured stderr |
+| `max_time_seconds` | 30.0 | Wall-clock conversion budget |
+
+Timeouts, nonzero exits, over-budget streams, malformed strict JSON, invalid
+AST envelopes or versions, incompatible output targets, and invalid UTF-8
+raise operational `AdapterExecutionError` or `CapabilityUnavailable` values,
+never document invalidity. Catalog routing still applies its ordinary
+planning, provenance, and policy checks; no document resources or network are
+passed to Pandoc, and there is no automatic installation.
+
+```python
+from pyxsd.catalog import CatalogId
+from pyxsd.providers import ProviderContext
+from pyxsd_catalog.adapters.pandoc import PandocProvider
+
+probe = PandocProvider().probe(
+    ProviderContext(
+        CatalogId.parse("catalog:pyxsd.official/provider/pandoc@adapter-1"),
+        {},
+        (),
+        {},
+        10.0,
+        "docs-probe",
+    )
+)
+if probe.available:
+    assert probe.capabilities == {"transform.pandoc"}
+    assert probe.observed_version
+else:
+    assert probe.remediation is not None
+    assert "Pandoc 3" in probe.remediation.summary
+```
+
+## Related capability references
+
+- {doc}`schemaless-data`: native YAML documents and streams, safe YAML 1.1
+  values, limits, XDM mapping, explicit JSON projection, and pipeline import.
+- {doc}`catalog`: catalog records, verified resources, complete OASIS XML
+  Catalogs 1.1 mapping entries, `ResolutionStep` evidence, and no DTD
+  validation.
+- {doc}`nvdl`: strict NVDL validation and opt-in candidate-local
+  `NvdlExtensions.BIND_TRANSFORM` post-actions.
+- {doc}`rendering-examples`: catalog-backed MusicXML, BPMN, CityGML,
+  OpenDRIVE, and XRechnung example families and their `sources.toml` records.
+- {doc}`pipelines` and {doc}`providers`: format inspection, route selection,
+  and provider probes.
+- {doc}`pyxsd.formats API <autoapi/pyxsd/formats/index>`: generated signatures
+  and reference pages for `pyxsd.formats.package`, `docx`, `epub`, and `mxl`.
+
+## Verify these paths
+
+```sh
+uv run --no-sync pytest tests/formats tests/schemaless/test_yaml_documentation.py tests/pipeline/test_yaml_import.py -q
+PYXSD_REQUIRE_HTML5LIB=1 uv run --no-sync pytest tests/catalog/test_html5lib_adapter.py tests/formats/test_html.py -q
+PYXSD_REQUIRE_PANDOC=1 uv run --no-sync pytest tests/catalog/test_pandoc_adapter.py -q
+```

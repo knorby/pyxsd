@@ -16,7 +16,7 @@ from tests.nvdl.test_extension_execution import (
     snapshot,
     validation_id,
 )
-from tests.nvdl.test_extensions import BIND, EXTENSION, script
+from tests.nvdl.test_nvdl_extensions import BIND, EXTENSION, script
 from tests.nvdl.test_pipeline import pipeline_document
 
 from pyxsd import nvdl

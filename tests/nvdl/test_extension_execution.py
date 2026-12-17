@@ -5,7 +5,7 @@ from __future__ import annotations
 from io import BytesIO
 
 import pytest
-from tests.nvdl.test_extensions import BIND, EXTENSION, REF, script
+from tests.nvdl.test_nvdl_extensions import BIND, EXTENSION, REF, script
 from tests.nvdl.test_pipeline import pipeline_document, snapshot
 
 from pyxsd import nvdl

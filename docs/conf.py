@@ -70,9 +70,10 @@ copybutton_exclude = ".linenos"
 llms_txt_summary = (
     "XML schema processing in Python: XSD and RELAX NG bindings, Schematron "
     "validation, and schema-aware XSLT. Compile and inspect schemas, work with "
-    "runtime classes, convert XML/JSON/TOML data, project models and records, "
-    "resolve catalog records and verified offline resources, and probe "
-    "installed providers."
+    "runtime classes, convert XML/JSON/TOML data and native YAML, import "
+    "DOCX/EPUB/MXL packages and recovered HTML, run sandboxed Pandoc "
+    "conversions, project models and records, resolve catalog records and "
+    "verified offline resources, and probe installed providers."
 )
 
 # --- External links (scheduled/manual only, never a per-PR gate) -------------
@@ -123,6 +124,11 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.catalog.bundles",
         "pyxsd.catalog.preflight",
         "pyxsd.catalog.release",
+        "pyxsd.formats",
+        "pyxsd.formats.docx",
+        "pyxsd.formats.epub",
+        "pyxsd.formats.mxl",
+        "pyxsd.formats.package",
         "pyxsd.integrations",
         "pyxsd.integrations.arrow",
         "pyxsd.integrations.dataset",

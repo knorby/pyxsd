@@ -2,9 +2,14 @@
 
 `pyxsd-catalog` ships the official [TOML manifests](src/pyxsd_catalog/manifests/),
 content resources, and provider adapters for [pyxsd](https://github.com/knorby/pyxsd).
-The collection includes UBL schemas, an XRechnung validation profile, and
-PDF conversion formulas for XHTML and XRechnung invoices. The base
-distribution has no dependencies of its own.
+The collection includes UBL schemas, an XRechnung validation profile, PDF
+conversion formulas for XHTML and XRechnung invoices, verified MusicXML 4.0,
+BPMN 2.0, CityGML 2.0/GML 3.1.1, and OpenDRIVE 1.4/1.5/1.7 resources with
+OASIS mappings, and optional HTML recovery and Pandoc provider records. The
+MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung example families select
+pinned records through their `sources.toml` files. The base distribution has
+no dependencies of its own; optional tools belong to extras or external
+executables and are never installed automatically.
 
 ## Inspect the collection
 
@@ -72,6 +77,64 @@ implementation, pass the three transforms from its route listing with
 repeated `--transform`; the same `--max-source-bytes` and `--allow-origin`
 apply. Offline commands keep the source budget and origin authorization
 because cached views reauthorize their recorded origins.
+
+## HTML recovery
+
+`html5lib.toml` declares format
+`catalog:pyxsd.official/format/html@1` (`xdm-document`, media type
+`text/html`, extensions `html` and `htm`), provider
+`catalog:pyxsd.official/provider/html5lib@adapter-1` (distribution
+`pyxsd-catalog`, entry point `html5lib`, capability `parse.html5.xdm`), and
+requirement `catalog:pyxsd.official/requirement/html5lib-python@1` (Python
+extra `html5lib` on `pyxsd-catalog`, setup remediation naming
+`pyxsd-catalog[html5lib]`). Its provider entry point is
+`pyxsd_catalog.adapters.html5lib:provider` and its public adapter classes are
+`HtmlImportAdapter` and `Html5libProvider`; `HtmlImportAdapter` imports HTML
+text into XHTML-namespaced XDM with parser-version, encoding, and located
+recovery evidence. The optional extra installs `html5lib>=1.1`; importing the
+catalog package, the adapter module, or either class never imports html5lib
+or renderers. Missing or broken html5lib yields an unavailable probe with
+remediation naming `pyxsd-catalog[html5lib]` and a `CapabilityUnavailable`
+error on import. Recovery never executes scripts, fetches subresources, or
+validates DTDs.
+
+```sh
+pyxsd catalog show catalog:pyxsd.official/provider/html5lib@adapter-1 \
+  --catalog catalog/src/pyxsd_catalog/manifests
+pyxsd catalog show catalog:pyxsd.official/requirement/html5lib-python@1 \
+  --catalog catalog/src/pyxsd_catalog/manifests
+```
+
+## Sandboxed Pandoc conversions
+
+`pandoc.toml` declares format
+`catalog:pyxsd.official/format/pandoc-ast@1` (representation `xdm-map`,
+media type `application/vnd.pandoc.ast+json`), provider
+`catalog:pyxsd.official/provider/pandoc@adapter-1` (distribution
+`pyxsd-catalog`, entry point `pandoc`, capability `transform.pandoc`), and
+requirement `catalog:pyxsd.official/requirement/pandoc@1` (non-Python
+executable `pandoc`, version `>=3`). The provider entry point is
+`pyxsd_catalog.adapters.pandoc:provider`; `PandocProvider`, `PandocLimits`,
+`PandocImportAdapter`, and `PandocExportAdapter` implement the capability.
+The provider probes explicit absolute `paths["pandoc"]` or `pandoc` on `PATH`
+with bounded `--version`, `--list-input-formats`, and `--list-output-formats`
+commands, requires Pandoc 3 or later, and supports only explicit `cli`
+transport. Import produces a strict JSON Pandoc AST map; export requires a
+validated AST and an explicit text, XHTML, or binary target. Conversions use
+only `--sandbox`, `--from=...`, `--to=...`, `-o -`, and optional
+`--standalone`, with allowlisted `from`, `to`, `standalone`, `extensions`, and
+`limits` settings and bounded `PandocLimits` bytes and time. Filters, Lua,
+templates, defaults, includes, resource paths, URLs, extra arguments, and PDF
+or `chunkedhtml` outputs are rejected before a process starts. No default
+formula, transform, or provider pin is shipped, and the catalog never
+installs tools or Python extras.
+
+```sh
+pyxsd catalog show catalog:pyxsd.official/provider/pandoc@adapter-1 \
+  --catalog catalog/src/pyxsd_catalog/manifests
+pyxsd catalog show catalog:pyxsd.official/requirement/pandoc@1 \
+  --catalog catalog/src/pyxsd_catalog/manifests
+```
 
 ## Entry points
 

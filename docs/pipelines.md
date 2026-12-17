@@ -277,6 +277,16 @@ media type alone never selects a format, and matching requires the
 canonical catalog ID when both sides have one, otherwise representation,
 normalized media type, profile, version, and packaging together.
 
+For binary ZIP packages, a `FormatRecord` with `package_members` receives
+`package-member` evidence from the bounded ZIP central directory, with origin
+`zip-central-directory`, only when every declared member is present. This
+metadata check never reads member payloads; malformed or over-budget ZIPs add
+no package-member evidence, and suffix or media-type evidence alone never
+identifies DOCX, EPUB, or compressed MusicXML. Selection always remains
+explicit. Compressed MusicXML (`application/vnd.recordare.musicxml`, binary)
+and uncompressed MusicXML scores (`application/vnd.recordare.musicxml+xml`,
+`xdm-document`) stay distinct formats.
+
 ## Typed routes: select one, or name the exact chain
 
 {py:meth}`~pyxsd.pipeline.Pipeline.routes` enumerates ranked routes from an
@@ -327,14 +337,43 @@ A format is a representation plus identity, not only a media type. Catalog
 | Representation | What it holds | Example identity |
 | --- | --- | --- |
 | `xdm-document` | One XDM document | `application/xml` invoice; XHTML for PDF rendering |
-| `xdm-map` | One XDM map | Native JSON/TOML map values as XDM |
-| `xdm-sequence` | An XDM sequence | A sequence of items, not a rooted document |
+| `xdm-map` | One XDM map | Native JSON/TOML/YAML map values as XDM; Pandoc AST |
+| `xdm-sequence` | An XDM sequence | A sequence of items, not a rooted document; YAML input |
 | `resource-package` | A package whose members stay in a `ResourceBag` | Archive or package members read by name |
 | `binary` | Stored bytes as one XDM `xs:base64Binary` atomic | `application/pdf` output |
 
 Binary inputs and outputs travel as XDM binary atomics (`as_xdm(bytes)`);
 import and export between binary, package, and document representations are
 ordinary typed transform edges.
+
+### Packaged, recovered, and native import adapters
+
+Format detection identifies representations; import adapters create them.
+{py:mod}`pyxsd.formats` supplies a bounded read-only package reader and
+DOCX, EPUB, and compressed MusicXML adapters; the optional catalog provider
+adds HTML recovery; and the pipeline and schemaless packages add YAML import.
+See {doc}`formats` for limits, metadata evidence, and executable examples.
+
+| Adapter | Output format | Dependencies |
+| --- | --- | --- |
+| `DocxImportAdapter` (`import.docx.xdm`) | `xdm-document` with the WordprocessingML main part | Base installation |
+| `EpubImportAdapter` (`import.epub.xdm`) | `xdm-document` with the selected OPF package document | Base installation |
+| `MxlImportAdapter` (`import.musicxml.mxl`) | `xdm-document` with the first MusicXML rootfile | Base installation |
+| `HtmlImportAdapter` (`import.html5.xdm`) | `xdm-document` with recovered XHTML-namespaced tree | Optional `pyxsd-catalog[html5lib]` |
+| `YamlImportAdapter` (`import.yaml.document`) | `application/yaml` with representation `xdm-sequence` | Optional `pyxsd[yaml]` |
+
+DOCX, EPUB, and compressed MusicXML accept base64 binary atomics or text
+nodes and retain every original package part in the imported document's
+`ResourceBag`. Package metadata parsing is strict XML; no archive is
+extracted and no resource, script, or DTD is fetched or executed. HTML
+recovery is only through the catalog's html5lib adapter; malformed XHTML stays
+on the strict XML parser path. YAML import decodes one safe YAML 1.1 document
+without implicit JSON or TOML conversion, retains the `YamlDocument` as the
+native outcome, and surfaces malformed YAML as an operational parse error.
+Pandoc conversion is a catalog provider on the explicit `cli` transport,
+producing or consuming `application/vnd.pandoc.ast+json` with representation
+`xdm-map`; `PandocImportAdapter` and `PandocExportAdapter` run only the
+sandboxed allowlisted CLI settings described in {doc}`formats`.
 
 Schema languages validate natively through the same plan contract: **XSD**,
 **RELAX NG**, **Schematron**, **NVDL** (compound-document dispatch compiled
@@ -499,8 +538,10 @@ instead.
 - {doc}`associations`: policy-gated document association discovery and
   immutable association programs.
 - {doc}`data-model`: XDM and XPath.
-- {doc}`schemaless-data` and {doc}`data-workflows`: native JSON and TOML,
-  JSON Schema, and application workflows.
+- {doc}`formats`: packaged DOCX, EPUB, and compressed MusicXML input, HTML
+  recovery, sandboxed Pandoc AST routes, and adapter boundaries.
+- {doc}`schemaless-data` and {doc}`data-workflows`: native JSON, TOML, and
+  YAML, JSON Schema, and application workflows.
 - {doc}`xml-security`: parser and resource policy.
 - {doc}`pyxsd.pipeline API <autoapi/pyxsd/pipeline/index>`: supported imports,
   adapters, results, and errors.

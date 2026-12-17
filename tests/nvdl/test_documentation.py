@@ -232,6 +232,13 @@ def test_guide_documents_strict_extensions_limits_and_jing_command():
         assert phrase in guide, phrase
 
 
+def test_readme_index_and_changelog_register_opt_in_nvdl_extensions():
+    for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
+        text = " ".join(_read(relative).split())
+        assert "NvdlExtensions.BIND_TRANSFORM" in text, relative
+        assert "candidate-local" in text.lower(), relative
+
+
 def test_readme_index_and_changelog_mention_coordinated_nvdl_without_overclaims():
     for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
         text = _read(relative)

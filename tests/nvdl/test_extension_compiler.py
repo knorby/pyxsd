@@ -1,7 +1,7 @@
 """NVDL post-action plans, candidate scope, and catalog resolution."""
 
 import pytest
-from tests.nvdl.test_extensions import BIND, REF, script
+from tests.nvdl.test_nvdl_extensions import BIND, REF, script
 from tests.nvdl.test_pipeline import XSD_ROOT_ITEM, pipeline_document
 
 from pyxsd import nvdl
