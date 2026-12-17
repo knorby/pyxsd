@@ -48,11 +48,13 @@ from pyxsd.nvdl.model import SimpleAction, SimpleMode, SimpleNvdlScript, SimpleR
 from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
+    BindingView,
     ValidationIssue,
     ValidationLocation,
     ValidationOutcome,
     ValidationReport,
 )
+from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.pipeline.errors import (
     AdapterExecutionError,
     CapabilityUnavailable,
@@ -346,6 +348,58 @@ def _candidate_call(
         original,
         AdapterInput(document=derived),
         AdapterContext(candidate.action_id, resource_policy=policy),
+    )
+
+
+def _bind_candidate(
+    candidate: NvdlCandidate,
+    name: str,
+    input: AdapterInput,
+    context: AdapterContext,
+) -> BindingView:
+    """Bind an NVDL candidate's validated XDM as a named binding view.
+
+    Schema-backed element views whose captured view retains an XSD or RELAX NG
+    schema use the internal native binding path against the candidate XML.
+    Other candidates publish their candidate root XDM as the binding value.
+    The original document is never modified.
+    """
+    from pyxsd.nvdl.candidates import CandidateKind
+    from pyxsd.relaxng import RelaxNGSchema
+    from pyxsd.schema import Schema
+
+    validation_id = f"nvdl/{candidate.candidate_id}"
+    view = input.view
+    schema_pool = None if view is None else view.schema_pool
+    if (
+        view is not None
+        and candidate.kind is CandidateKind.ELEMENT
+        and isinstance(schema_pool, (Schema, RelaxNGSchema))
+    ):
+        from pyxsd.pipeline.native import RelaxNgBinding, XsdBinding
+
+        candidate_document = PipelineDocument(
+            (candidate.document,),
+            input.document.format,
+            provenance=view.source,
+            resources=input.document.resources,
+        )
+        binder = XsdBinding() if isinstance(schema_pool, Schema) else RelaxNgBinding()
+        binding = binder.bind(
+            AdapterInput(candidate_document, view=view),
+            AdapterContext(
+                context.action_id,
+                resource_policy=context.resource_policy,
+                provenance=view.source,
+            ),
+        )
+        return replace(binding, name=name, source_action=validation_id)
+    return BindingView(
+        name,
+        candidate.root,
+        Validity.VALID,
+        validation_id,
+        validated_view=view,
     )
 
 

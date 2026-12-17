@@ -155,8 +155,9 @@ class RunProvenance:
     ``plan_identity`` is the plan's structural SHA-256 identity; it does not
     identify compiled schemas. For this run, ``resource_hashes`` records
     ``(uri, sha256)`` pairs in resource-bag order, and ``adapter_ids`` lists
-    each executed adapter once, in first-call order. ``diagnostics``
-    is empty for D2 execution and is reserved for gate and sink reporting.
+    each executed adapter once, in first-call order. ``diagnostics`` is empty
+    for ordinary D2 execution and carries optional gate, sink, or explicit
+    extension provenance reporting.
     A selected-route run additionally records its route ID, the ordered
     intermediate formats from source through target, and the provider probes
     observed while planning and executing. Observed provider versions are
@@ -226,7 +227,8 @@ class ActionResult:
     ``attempts`` records every invoked capability-fallback alternative,
     including the selected alternative with an empty ``codes`` tuple.
     ``reason`` explains a skipped, blocked, or failed action, and ``cause``
-    retains the exception of a failed action.
+    retains the exception of a failed action. ``document`` is set only for an
+    executed transform and retains the freshly derived output snapshot.
     """
 
     node_id: str
@@ -241,6 +243,7 @@ class ActionResult:
     attempts: tuple[FallbackAttempt, ...]
     reason: str | None
     cause: BaseException | None
+    document: PipelineDocument | None
 
     def __init__(
         self,
@@ -257,6 +260,7 @@ class ActionResult:
         attempts: Iterable[FallbackAttempt] = (),
         reason: str | None = None,
         cause: BaseException | None = None,
+        document: PipelineDocument | None = None,
     ) -> None:
         object.__setattr__(self, "node_id", _name(node_id, "node_id"))
         if type(status) is not ActionStatus:
@@ -273,6 +277,8 @@ class ActionResult:
             reason = _name(reason, "reason")
         if cause is not None and not isinstance(cause, BaseException):
             raise TypeError("cause must be a BaseException or None")
+        if document is not None and type(document) is not PipelineDocument:
+            raise TypeError("document must be a PipelineDocument or None")
         copied_bindings = _binding_views(bindings, "bindings")
         expected_binding = copied_bindings[0] if len(copied_bindings) == 1 else None
         if binding is not expected_binding:
@@ -296,6 +302,7 @@ class ActionResult:
         object.__setattr__(self, "attempts", _attempts(attempts, "attempts"))
         object.__setattr__(self, "reason", reason)
         object.__setattr__(self, "cause", cause)
+        object.__setattr__(self, "document", document)
 
 
 @dataclass(frozen=True, slots=True, init=False)

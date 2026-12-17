@@ -241,6 +241,39 @@ def test_readme_index_and_changelog_mention_coordinated_nvdl_without_overclaims(
         assert "streaming support" not in text
 
 
+def test_guide_documents_opt_in_extension_execution_and_boundaries():
+    guide = " ".join(_read("docs/nvdl.md").split())
+    for phrase in (
+        "urn:pyxsd:nvdl:extensions:1",
+        "NvdlExtensions.BIND_TRANSFORM",
+        '<pyx:bind name="invoice" adapter="auto"/>',
+        '<pyx:transform name="html"',
+        'adapter="auto"',
+        "require-valid",
+        "catalog:",
+        "PlanBuilder",
+        "Python composer",
+        "original_document",
+        "final_document",
+        "result.bindings",
+        "ActionResult.document",
+        "RunProvenance",
+        "diagnostics",
+        "no sink node",
+        "no new result type",
+        "display-only remediation",
+    ):
+        assert phrase in guide, phrase
+    for forbidden in (
+        "runs arbitrary",
+        "executes arbitrary",
+        "inline Python",
+        "adds a sink",
+        "implicit sink",
+    ):
+        assert forbidden not in guide, forbidden
+
+
 def test_guide_makes_no_forbidden_claims():
     guide = _read("docs/nvdl.md")
     assert "XSLT replacement" not in guide

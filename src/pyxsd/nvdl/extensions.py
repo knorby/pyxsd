@@ -18,8 +18,9 @@ BIND_TRANSFORM_NS = "urn:pyxsd:nvdl:extensions:1"
 class NvdlExtensions(Flag):
     """Optional grammar features for NVDL compilation.
 
-    ``BIND_TRANSFORM`` admits declarative binding and catalog transform
-    post-actions in the ``urn:pyxsd:nvdl:extensions:1`` namespace.
+    ``BIND_TRANSFORM`` admits declarative, candidate-local binding and catalog
+    transform post-actions in the ``urn:pyxsd:nvdl:extensions:1`` namespace.
+    Strict mode remains the default when no flag is supplied.
     """
 
     BIND_TRANSFORM = 1
@@ -27,7 +28,11 @@ class NvdlExtensions(Flag):
 
 @dataclass(frozen=True, slots=True)
 class ExtensionBinding:
-    """A named binding of the candidate's valid result."""
+    """A named binding of the candidate's validated XDM.
+
+    ``adapter="auto"`` selects the internal binding path; external adapter
+    names and code are never accepted by the grammar.
+    """
 
     name: str
     location: IssueLocation = field(compare=False, repr=False)
@@ -36,7 +41,7 @@ class ExtensionBinding:
 
 @dataclass(frozen=True, slots=True)
 class ExtensionTransform:
-    """A named transform of the candidate using a catalog reference."""
+    """A named candidate-local catalog transform gated on candidate validity."""
 
     name: str
     ref: CatalogRef

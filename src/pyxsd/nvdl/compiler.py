@@ -45,7 +45,12 @@ from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import ProviderRecord, TransformRecord
 from pyxsd.nvdl.candidates import CandidateBuilder, NvdlCandidate
 from pyxsd.nvdl.errors import NvdlConcurrencyError, NvdlDiagnostic
-from pyxsd.nvdl.extensions import ExtensionBinding, ExtensionTransform, NvdlExtensions
+from pyxsd.nvdl.extensions import (
+    BIND_TRANSFORM_NS,
+    ExtensionBinding,
+    ExtensionTransform,
+    NvdlExtensions,
+)
 from pyxsd.nvdl.interpretations import InterpretationBuilder, InterpretationSet
 from pyxsd.nvdl.model import (
     NvdlLimits,
@@ -64,6 +69,8 @@ from pyxsd.nvdl.sections import SectionBuilder, SectionSet
 from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
+    BindingView,
+    TransformInput,
     ValidationOutcome,
     ValidationReport,
 )
@@ -127,7 +134,9 @@ def compile(
     Strict syntax is the default. ``extensions=NvdlExtensions.BIND_TRANSFORM``
     allows candidate-local bind and transform declarations. A transform
     requires a catalog and a trusted provider factory supplied through
-    ``actions``. Compilation resolves declarations without running factories.
+    ``actions``. Compilation resolves declarations without running factories;
+    factories and catalog resource reads run only when an unblocked transform
+    executes.
 
     :raises CatalogDefinitionError: A catalog or store is supplied without
         the explicit underlying policy it needs.
@@ -390,8 +399,21 @@ class _CandidateBinding:
     """The candidate and declaration needed to materialize an automatic binding."""
 
     adapter_id: ClassVar[str] = "pyxsd.nvdl.bind"
+    extension_namespace: ClassVar[str] = BIND_TRANSFORM_NS
+    extension_kind: ClassVar[str] = "bind"
     candidate: NvdlCandidate
     declaration: ExtensionBinding
+
+    @property
+    def extension_source(self) -> str:
+        """The authored validate action for this candidate binding."""
+        return self.candidate.action_id
+
+    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+        """Publish the candidate's validated XDM as the declared binding name."""
+        from pyxsd.nvdl.adapters import _bind_candidate
+
+        return _bind_candidate(self.candidate, self.declaration.name, input, context)
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,9 +421,80 @@ class _CandidateTransform:
     """The candidate and catalog configuration needed to materialize a transform."""
 
     adapter_id: ClassVar[str] = "pyxsd.nvdl.transform"
+    extension_namespace: ClassVar[str] = BIND_TRANSFORM_NS
+    extension_kind: ClassVar[str] = "transform"
     candidate: NvdlCandidate
     resolved: _ResolvedTransform
     config_digest: str
+
+    @property
+    def extension_source(self) -> str:
+        """The authored validation and resolved catalog records for this transform."""
+        return (
+            f"{self.candidate.action_id} {self.resolved.record.id} via {self.resolved.provider.id}"
+        )
+
+    def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
+        """Run the registered catalog transform on the candidate's XDM.
+
+        Factory materialization and resource reads happen only when an
+        unblocked transform executes. Binding ports are restored to their
+        declared names for the provider. The provider output is re-derived
+        from the authoritative original document so the continuation output
+        stays candidate-local and never replaces the final document.
+        """
+        from pyxsd.catalog.records import ActionSpec
+
+        record = self.resolved.record
+        action = ActionSpec(context.action_id, "transform", {"transform": str(record.id)})
+        adapter = self.resolved.factory(
+            action=action,
+            record=record,
+            provider=self.resolved.provider,
+            settings=MappingProxyType(dict(record.settings)),
+            resource_policy=self.resolved.resource_policy,
+        )
+        candidate_document = input.document.replace_xdm(
+            (self.candidate.document,), action_id=self.candidate.action_id
+        )
+        prefix = f"nvdl/{self.candidate.candidate_id}/post/"
+        bindings = {name: input.bindings[f"{prefix}{name}"] for name in record.required_bindings}
+        candidate_context = AdapterContext(
+            context.action_id,
+            resource_policy=(
+                self.resolved.resource_policy
+                if context.resource_policy is None
+                else context.resource_policy
+            ),
+            budgets=context.budgets,
+            provenance=candidate_document.provenance,
+        )
+        derived = adapter.transform(
+            TransformInput(candidate_document, bindings, input.validated_views, input.occurrences),
+            candidate_context,
+        )
+        if type(derived) is not PipelineDocument:
+            raise AdapterExecutionError(
+                "catalog transform returned an unsupported result; expected PipelineDocument",
+                adapter_id=self.adapter_id,
+                reason="conversion",
+            )
+        if (
+            derived is candidate_document
+            or derived.provenance.action_id != context.action_id
+            or not any(
+                parent is candidate_document.provenance for parent in derived.provenance.parents
+            )
+        ):
+            raise AdapterExecutionError(
+                "catalog transform must return a fresh document derived from the candidate "
+                "input with this action ID",
+                adapter_id=self.adapter_id,
+                reason="provenance",
+            )
+        return input.document.replace_xdm(
+            derived.xdm, action_id=context.action_id, format=derived.format
+        )
 
 
 _ResolvedPostAction = ExtensionBinding | _ResolvedTransform
@@ -602,8 +695,10 @@ class NvdlProgram:
         candidates becomes one terminal ``all`` group of candidate validate
         nodes in dispatch order. Opt-in post-actions are planned alongside
         their candidate's validation in a local group without contributing
-        to its validity. The post-action descriptors are planning metadata
-        and do not execute. A dispatch with no candidates becomes the single
+        to its validity; their adapters execute candidate-locally when the
+        plan runs, gated on the candidate validation by default, and publish
+        named bindings and transform outputs without replacing the original
+        or final document. A dispatch with no candidates becomes the single
         internal ``nvdl/no-duties`` validate node, because an empty group is
         not a valid processing plan.
 

@@ -12,7 +12,15 @@ from pyxsd.catalog import (
     ResourceCache,
     VerifiedResourceStore,
 )
-from pyxsd.pipeline import BindNode, GateNode, GroupNode, TransformNode, ValidateNode, Validity
+from pyxsd.pipeline import (
+    BindNode,
+    CallableTransform,
+    GateNode,
+    GroupNode,
+    TransformNode,
+    ValidateNode,
+    Validity,
+)
 from pyxsd.pipeline.actions import ActionAdapterRegistry
 from pyxsd.pipeline.errors import PlanDefinitionError
 from pyxsd.pipeline.executor import execute_plan
@@ -69,8 +77,11 @@ def load_policy(manifest, text):
     )
 
 
-def provider(**kwargs):
-    pytest.fail("a transform factory must not run while planning NVDL post-actions")
+def provider(*, action, **kwargs):
+    def run(value):
+        return value.document.replace_xdm(value.document.xdm, action_id=action.id)
+
+    return CallableTransform(run)
 
 
 def compile_extensions(content, **kwargs):

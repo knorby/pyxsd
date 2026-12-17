@@ -16,7 +16,9 @@ candidate that one adapter checks. All required duties run: several actions
 on one section are all validated, never alternatives. The original
 `PipelineDocument` stays authoritative — candidates are temporary documents
 derived from it, and a finished run returns the original document unchanged
-as both `original_document` and `final_document` (NVDL adds no transform).
+as `original_document` (strict NVDL adds no transform and keeps `final_document`
+identical; opt-in post-actions publish candidate-local named results without
+replacing either document).
 
 Compile a script once with {func}`pyxsd.nvdl.compile`, inspect a
 document-specific dispatch with `NvdlProgram.dispatch()`, then either run
@@ -175,9 +177,11 @@ the original tree is never annotated. `PipelineResult.report` aggregates
 candidate issues in execution order without duplicating program or dispatch
 diagnostics; `result.native_reports` and `result.views` are keyed by the
 derived `nvdl/<candidate_id>` node IDs. XSD and RELAX NG element candidates
-return captured views whose sections map back to original nodes; independent
-native bindings are verified at the adapter boundary rather than being
-promised as group-level `PipelineResult.bindings`.
+return captured views whose sections map back to original nodes; strict
+scripts expose independent native bindings only at the adapter boundary
+rather than as group-level `PipelineResult.bindings`. Opt-in `pyx:bind`
+declarations publish candidate-local named bindings explicitly (see
+[Strict mode and extensions](#strict-mode-and-extensions)).
 
 ## Actions
 
@@ -253,7 +257,8 @@ no effect. The built-in adapters require no PyXSD-specific options.
 ## Resource policy, catalog, and cache
 
 `pyxsd.nvdl.compile(source, *, resource_policy=None, catalog=None,
-resource_store=None, uri_resolver=None, adapters=None, limits=None)` reads
+resource_store=None, uri_resolver=None, adapters=None, limits=None,
+extensions=None, actions=None)` reads
 the root script and every transitive schema through one effective policy.
 Without a caller policy, only local references are read and parsing uses the
 strict parser profile with explicit XML limits; caller-policy parsing is
@@ -316,22 +321,109 @@ API remains forbidden by that API's own contract.
 
 ## Strict mode and extensions
 
-Strict mode is the only mode. Foreign annotations the grammar permits follow
-the standard's simplification rules (removed, with schema content and message
-language preserved). The reserved extension namespace
-`https://pyxsd.invalid/nvdl/extension/1.0` is rejected in NVDL annotation and
-structural positions with code `nvdl-extension-disabled` — never interpreted
-and never silently dropped. The same URI inside an inline foreign schema is
-schema payload, not an NVDL extension.
+Strict mode is the default and the only mode without an explicit compile-time
+opt-in. Foreign annotations the grammar permits follow the standard's
+simplification rules (removed, with schema content and message language
+preserved). Both the legacy reserved namespace
+`https://pyxsd.invalid/nvdl/extension/1.0` and the opt-in namespace below are
+rejected in NVDL annotation and structural positions with code
+`nvdl-extension-disabled` unless `extensions=NvdlExtensions.BIND_TRANSFORM` is
+passed to `pyxsd.nvdl.compile()`. They are never interpreted or silently
+dropped in strict mode. The same URI inside an inline foreign schema is schema
+payload, not an NVDL extension.
+
+### Opt-in binding and transform declarations
+
+`NvdlExtensions.BIND_TRANSFORM` admits only direct child declarations in
+`urn:pyxsd:nvdl:extensions:1` inside an NVDL action's extension area:
+
+```xml
+<pyx:bind name="invoice" adapter="auto"/>
+<pyx:transform name="html"
+               ref="catalog:pyxsd.official/transform/ubl-xhtml@1"
+               require-valid="true"/>
+```
+
+The grammar is intentionally narrow:
+
+- `pyx:bind` requires a unique action-local NCName `name` and
+  `adapter="auto"`; `auto` is the only accepted adapter and selects the
+  internal binding path. No Python path, import, custom adapter ID, or inline
+  content is accepted.
+- `pyx:transform` requires a unique action-local NCName `name` and a canonical
+  `catalog:` transform reference `ref` (resolved through the compiler's catalog
+  policy and aliases), plus optional `require-valid` with `true`, `false`, `1`,
+  or `0` (default `true`). URLs, filesystem paths, commands, output filenames,
+  extra attributes, inline content, and nested foreign content are located
+  `NvdlScriptError` failures with `nvdl-extension-*` codes.
+- Declarations are accepted only as direct children of an action. Declarations
+  on result or cancel actions are parsed and resolved like other declarations
+  but inert: only validate/allow/reject actions produce candidates and
+  candidate-local post-action nodes; `cancelNestedActions` drops its
+  declarations during simplification.
+- No extension element, attribute, or reference is read or fetched during
+  parsing.
+
+Candidate-local execution keeps the ordinary validation verdict and report
+authoritative. `pyx:bind` publishes a named `BindingView` in
+`PipelineResult.bindings` under the derived node ID
+`nvdl/<candidate_id>/post/<name>`; its declared `name` is the binding name and
+its `source_action` is the candidate validation node. For schema-backed element
+views the internal binding path uses the ordinary native XSD or RELAX NG
+binding adapter; other candidates publish their candidate root XDM. Bindings
+are gated on the candidate validation by default. `pyx:transform` resolves the
+catalog transform record, provider record, and trusted factory through the
+explicit `ActionAdapterRegistry` supplied as `actions=`; resolution occurs at
+compile time without materializing the factory or reading transform
+resources. The factory is called only when an unblocked transform executes.
+The transform receives the candidate's XDM (not the original compound
+document), with binding node IDs mapped back to their declared names. Its
+output is re-derived from the authoritative original document with the
+post-action's action ID, so the candidate result is available as
+`result.actions["nvdl/<candidate_id>/post/<name>"].document` and never
+replaces `original_document` or `final_document`.
+
+The candidate validity gate is the default for both declarations. On an
+invalid candidate the post-action is recorded as `BLOCKED` with a reason naming
+the invalid gate or a blocked upstream binding, and its adapter/factory is not
+called; every ordinary validator report remains present and the overall
+`Validity.INVALID` verdict is unchanged. An explicit
+`require-valid="false"` lets that transform run on an invalid candidate; a
+transform that also requires a named binding still cannot consume a blocked
+binding from an invalid candidate. Extensions never alter another candidate,
+another section, `any`/`all` semantics, or standard validation, and they add
+no sink node, no destination preflight, no implicit file, network, download,
+or installation action. All runs use the ordinary catalog/provider registry,
+resource policy, transport, and remediation rules; missing providers, missing
+factories, or policy/capability refusals are operational errors (with
+remediation preserved for `CapabilityUnavailable`).
+
+Plan identity includes extension declarations and resolved catalog/provider
+configuration digests. `RunProvenance` keeps the existing result model: named
+bindings appear in `result.bindings`, named transform outputs appear on the
+post-action's `ActionResult.document`, and `result.provenance.diagnostics`
+records the extension namespace, kind, derived action ID, authored validation
+action ID, resolved catalog records, and final status for each extension node.
+Executed extension adapters add `pyxsd.nvdl.bind` and
+`pyxsd.nvdl.transform` to `result.provenance.adapter_ids`. There is no new
+result type or extension sink.
+
+Use the Python composer (`PlanBuilder`, trusted adapters, arbitrary gates and
+sinks, routes, and profiles) as the richer general interface. NVDL extensions
+are a narrow portable declaration for candidate-local post-actions only; they
+cannot express arbitrary code, adapter selection, transform settings, custom
+gates, output destinations, or filesystem/network side effects.
 
 ## Failure modes
 
 | Situation | What the caller gets |
 | --- | --- |
-| Malformed or competing script | `NvdlScriptError` with located diagnostics. |
+| Malformed or competing script, or malformed extension misuse | `NvdlScriptError` with located diagnostics and stable `nvdl-extension-*` codes. |
 | A budget is exhausted | `NvdlLimitError` with stage, configured limit, and observed count. |
 | Unknown schema language, or a required option unsupported | Operational `CapabilityUnavailable` (at compile time, or as `PipelineExecutionError.cause` if discovered during execution). |
-| A candidate fails validation | An ordinary `INVALID` `PipelineResult` with the aggregated report and per-node native reports. |
+| Missing transform catalog/record/provider/factory or required candidate binding | Operational `PlanDefinitionError` at compile time. |
+| A missing runtime provider, capability refusal, or policy refusal | `PipelineExecutionError` with its cause preserved; `CapabilityUnavailable` keeps display-only remediation. |
+| A candidate fails validation | An ordinary `INVALID` `PipelineResult` with the aggregated report and per-node native reports; extension post-actions are `BLOCKED` by default or run only with explicit `require-valid="false"`. |
 | A schema cannot be read or compiled, a nested cycle/depth failure, or a policy refusal | An operational error with its reference chain — never an `INVALID` verdict. |
 | A plan runs against a different document object, or one program executes overlapping calls | `PipelineExecutionError` preserving the cause and the partial result. |
 
@@ -365,9 +457,10 @@ skips only that comparison, and no real-Java verification is claimed here.
   without an occurrence-annotation promise.
 - `Pipeline.compile()` accepts only an `NvdlProgram` with `document=...`
   (and an optional `dispatch=`); other source kinds belong to their owning
-  pipeline features. NVDL plans contain no transforms or sinks, so later
-  routes start from the original document or an explicitly named validated
-  view.
+  pipeline features. Strict NVDL plans contain no transforms or sinks; opt-in
+  post-action transforms are candidate-local named outputs that leave the
+  original and final documents unchanged and create no sink, so later routes
+  start from the original document or an explicitly named validated view.
 - An unregistered schema language is available only through a trusted
   Python adapter registered by the caller.
 
