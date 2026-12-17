@@ -528,3 +528,96 @@ def test_custom_policy_with_an_unrelated_compilation_attribute_compiles(tmp_path
     schema = pyxsd.compile("main.xsd", resource_policy=policy)
     assert not schema.report.has_errors
     assert policy.reads[-1][2] == "schema"
+
+
+def test_http_upstream_requires_explicit_policy_and_https_locator_must_match_pin(tmp_path):
+    from hashlib import sha256
+
+    from tests.test_remote_policy import FakeTransport, Resolver, response
+
+    from pyxsd.catalog import (
+        Catalog,
+        CatalogResourcePolicy,
+        FetchMode,
+        FileCatalogSource,
+        ResourceCache,
+        ResourceUnavailable,
+        ResourceVerificationError,
+        VerifiedResourceStore,
+    )
+    from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
+    from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+
+    upstream = "http://schemas.opengis.net/gml/3.1.1/base/gml.xsd"
+    locator = "https://schemas.opengis.net/gml/3.1.1/base/gml.xsd"
+    content = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>'
+    digest = sha256(content).hexdigest()
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        '[resources.gml]\nrevision = "1"\n'
+        f'url = "{locator}"\nsha256 = "{digest}"\nmedia_type = "application/xml"\n',
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    offline = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=FakeTransport({}), resolver=Resolver()),
+        store=store,
+    )
+    with pytest.raises(ResourceUnavailable, match="not a catalog resource"):
+        offline.read(upstream, base=None, purpose="schema")
+    demand = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=FakeTransport({}), resolver=Resolver()),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    with pytest.raises(ResourcePolicyError, match="not https"):
+        demand.read(upstream, base=None, purpose="schema")
+
+    wrong = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="x"/></xs:schema>'
+    )
+    bad_transport = FakeTransport({locator: response(locator, wrong)})
+    bad_policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=bad_transport, resolver=Resolver()),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    with pytest.raises(ResourceVerificationError, match="SHA-256"):
+        catalog.fetch(["catalog:demo/resource/gml@1"], store, bad_policy)
+    assert not store.cache._object_path(digest).exists()
+
+    good_transport = FakeTransport({locator: response(locator, content)})
+    allowed = RemoteResourcePolicy(
+        allowed_origins=("https://schemas.opengis.net",),
+        limits=RemoteLimits(response_bytes=1024),
+        transport=good_transport,
+        resolver=Resolver(),
+    )
+    good_policy = CatalogResourcePolicy(
+        catalog, allowed, store=store, fetch_mode=FetchMode.ON_DEMAND
+    )
+    (view,) = catalog.fetch(["catalog:demo/resource/gml@1"], store, good_policy)
+    assert view.read_bytes() == content
+    assert str(view.record_id) == "catalog:demo/resource/gml@1"
+    assert good_transport.requests == [locator]
+
+    class ExplicitHttpPolicy:
+        def read(self, source, *, base, purpose):
+            assert (source, base, purpose) == (upstream, None, "schema")
+            return ResourceData(upstream, content)
+
+        def parse(self, data, context):
+            return RecordingPolicy(tmp_path).parse(data, context)
+
+    explicit = CatalogResourcePolicy(
+        catalog,
+        ExplicitHttpPolicy(),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    assert explicit.read(upstream, base=None, purpose="schema") == ResourceData(upstream, content)

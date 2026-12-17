@@ -3,7 +3,8 @@
 The binding policy encodes what the research pinned down for this
 family's schema closure; see the family README for the findings.
 Compilation builds the Python classes and is worth sharing across
-parses.
+parses. The verified catalog schema closure is materialized with its
+localized imports for the duration of each compile.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from functools import cache
 from pyxsd import Schema
 from pyxsd.binding import BindingPolicy, ParseModes
 
-from .sources import require_cache
+from .sources import materialize
 
 #: Manifest section that carries this family's schema closure.
 SCHEMA_SECTION = "citygml-schema"
@@ -44,4 +45,5 @@ def _cached_compile(variant: str | None) -> Schema:
 def _compile(variant: str | None) -> Schema:
     if variant:
         raise KeyError(f"{SCHEMA_SECTION} ships a single schema entry; variants: none")
-    return Schema.compile(require_cache(SCHEMA_SECTION), mode=MODE)
+    with materialize(SCHEMA_SECTION) as path:
+        return Schema.compile(path, mode=MODE)

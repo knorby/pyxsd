@@ -21,27 +21,36 @@ wrapper).
 ## Setup
 
 ```sh
-uv run python examples/citygml/download_sources.py
+uv run --with ./catalog python examples/citygml/download_sources.py \
+    --only citygml-schema --only citygml-samples
 uv sync --group examples-matplotlib   # only needed for plot_city3d.py
 ```
 
-Sources are pinned by SHA-256 in [`sources.toml`](sources.toml) and
-installed under the gitignored `examples/citygml/.cache/`. Repeating the
-download command verifies the cache without network access.
+The catalog manifest (`catalog/src/pyxsd_catalog/manifests/citygml.toml`)
+supplies the official archive and closure URLs, revisions, SHA-256 digests,
+licenses, roles, and OASIS URL mappings. [`sources.toml`](sources.toml)
+selects the canonical resource IDs and OGC sample roles; `download_sources.py`
+fetches them into the catalog cache, which defaults to the same location as
+the `pyxsd` CLI cache and can be selected through catalog settings or the
+family `CACHE_ROOT` override. Repeating the command verifies cached content
+without network access. [`SOURCES.md`](SOURCES.md) records the license
+evidence and attribution.
 
 ## Run
 
 ```sh
 # default sample, default output under examples/citygml/out/
-uv run python examples/citygml/plan_svg.py
-uv run python examples/citygml/plot_city3d.py
+uv run --with ./catalog python examples/citygml/plan_svg.py
+uv run --with ./catalog python examples/citygml/plot_city3d.py
 
 # explicit sample and destination
-uv run python examples/citygml/plan_svg.py \
-    examples/citygml/.cache/citygml-schemas/citygml/examples/2.0/building/Building_LOD1-EPSG25832.gml \
+uv run --with ./catalog python examples/citygml/plan_svg.py <model.gml> \
     -o examples/citygml/out/lod1-plan.svg
-uv run python examples/citygml/plot_city3d.py <model.gml> -o out/city3d.png
+uv run --with ./catalog python examples/citygml/plot_city3d.py <model.gml> -o out/city3d.png
 ```
+
+With no sample argument, both CLIs materialize the selected OGC LOD2 example
+from the verified archive for the duration of the run.
 
 ## Serve
 
@@ -50,9 +59,10 @@ submitted XML validation. It reuses this family's pinned schema closure,
 OGC samples, plan renderer, and 3D plot:
 
 ```sh
-uv run python examples/citygml/download_sources.py
+uv run --with ./catalog python examples/citygml/download_sources.py \
+    --only citygml-schema --only citygml-samples
 uv sync --group examples-fastapi --group examples-matplotlib
-uv run uvicorn examples.citygml.server:app --port 8000
+uv run --with ./catalog uvicorn examples.citygml.server:app --port 8000
 ```
 
 Open <http://127.0.0.1:8000/> for the sample browser. `/render/lod1` and
@@ -76,8 +86,13 @@ from pathlib import Path
 from examples.citygml.plan_svg import collect_buildings, render_plan
 from examples.citygml.plot_city3d import plot_city_3d
 from examples.citygml.common.schemas import compile_schema
+from examples.citygml.common.sources import resolve_sample
 
-document = compile_schema().parse(Path("model.gml"))
+with resolve_sample(
+    "citygml-samples",
+    "citygml/examples/2.0/building/Building_LOD2-EPSG25832.gml",
+).materialize() as sample:
+    document = compile_schema().parse(sample)
 buildings = collect_buildings(document)  # [{id, rings: [[(x, y), ...]], measured_height}]
 svg = render_plan(document, width=900)  # deterministic bytes
 png = plot_city_3d(document, Path("out/city3d.png"))
@@ -145,8 +160,8 @@ uv run pytest tests/test_citygml_examples.py tests/test_citygml_server.py -q
 
 The synthetic subset tests (ring extraction, `xlink`/`OrientableSurface`
 following, ring closure, height shading, deterministic SVG, PNG output)
-always run. The real-model tests skip when `.cache/` is absent and name the
-download command in the skip reason.
+always run. The real-model tests skip when the selected verified catalog
+resources are not cached and name the fetch command in the skip reason.
 
 ## Attribution
 

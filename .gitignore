@@ -41,7 +41,6 @@ examples/docx/schemas/
 examples/gpx/schemas/
 examples/healthcare/.cache/
 examples/healthcare/out/
-examples/citygml/.cache/
 examples/citygml/out/
 examples/bpmn/out/
 examples/opendrive/.cache/

@@ -16,7 +16,7 @@ kept; the plan view drops the third ordinate.
 
 Run it directly::
 
-    uv run python examples/citygml/plan_svg.py <sample.gml> [-o out.svg]
+    uv run --with ./catalog python examples/citygml/plan_svg.py [sample.gml] [-o out.svg]
 """
 
 from __future__ import annotations
@@ -30,20 +30,12 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from examples.citygml.common import render
+from examples.citygml.common.sources import SECTION_ENTRIES, SETUP_HINT, resolve_sample
 
 FAMILY_ROOT = Path(__file__).resolve().parent
 OUT_DIR = FAMILY_ROOT / "out"
-DEFAULT_SAMPLE = (
-    FAMILY_ROOT
-    / ".cache"
-    / "citygml-schemas"
-    / "citygml"
-    / "examples"
-    / "2.0"
-    / "building"
-    / "Building_LOD2-EPSG25832.gml"
-)
-SETUP_HINT = "uv run python examples/citygml/download_sources.py"
+SAMPLE_SECTION = "citygml-samples"
+DEFAULT_SAMPLE = SECTION_ENTRIES[SAMPLE_SECTION]
 
 #: Light-to-dark ramp: low buildings pale, tall buildings deep blue.
 _RAMP_START = (219, 234, 254)
@@ -318,9 +310,23 @@ def render_plan(document: Any, *, width: int = 900) -> str:
     return render.svg("".join(parts), width=width, height=height)
 
 
+def _write_plan(sample: Path, output: Path) -> int:
+    from examples.citygml.common.schemas import compile_schema
+
+    document = compile_schema().parse(sample)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(render_plan(document), encoding="utf-8")
+    print(f"wrote {output}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("sample", nargs="?", default=str(DEFAULT_SAMPLE), help="CityGML .gml file")
+    parser.add_argument(
+        "sample",
+        nargs="?",
+        help="CityGML .gml file (default: the verified OGC LOD2 sample)",
+    )
     parser.add_argument(
         "-o",
         "--output",
@@ -328,18 +334,23 @@ def main(argv: list[str] | None = None) -> int:
         help="output SVG path (default: examples/citygml/out/citygml-plan.svg)",
     )
     args = parser.parse_args(argv)
+    output = Path(args.output)
+    if args.sample is None:
+        try:
+            selected = resolve_sample(SAMPLE_SECTION, DEFAULT_SAMPLE)
+        except FileNotFoundError:
+            print(
+                f"missing CityGML sample: {DEFAULT_SAMPLE}\nrun: {SETUP_HINT}",
+                file=sys.stderr,
+            )
+            return 2
+        with selected.materialize() as sample:
+            return _write_plan(sample, output)
     sample = Path(args.sample)
     if not sample.is_file():
         print(f"missing CityGML sample: {sample}\nrun: {SETUP_HINT}", file=sys.stderr)
         return 2
-    from examples.citygml.common.schemas import compile_schema
-
-    document = compile_schema().parse(sample)
-    output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_plan(document), encoding="utf-8")
-    print(f"wrote {output}")
-    return 0
+    return _write_plan(sample, output)
 
 
 if __name__ == "__main__":

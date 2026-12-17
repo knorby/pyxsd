@@ -35,14 +35,14 @@ application code decides how to present the data. That boundary is the
 same one described in {doc}`data-workflows`, and the transform API is in
 {doc}`transforms/writing`.
 
-CityGML and OpenDRIVE pin their sources per family: `sources.toml`
-records URLs, revisions, licenses, and SHA-256 digests; the downloader
-installs verified files under the family's gitignored `.cache/`, and
-repeating the command verifies the cache without network access. BPMN,
-XRechnung, and MusicXML select pinned resources from the {doc}`official catalog
-<catalog>` and use its verified cache. Rendered artifacts go under the
-family's gitignored `out/`. Output is byte-deterministic except where an
-output format includes metadata such as a creation date.
+OpenDRIVE pins its sources per family: `sources.toml` records URLs,
+revisions, licenses, and SHA-256 digests; the downloader installs verified
+files under the family's gitignored `.cache/`, and repeating the command
+verifies the cache without network access. BPMN, CityGML, XRechnung, and
+MusicXML select pinned resources from the {doc}`official catalog <catalog>`
+and use its verified cache. Rendered artifacts go under the family's
+gitignored `out/`. Output is byte-deterministic except where an output
+format includes metadata such as a creation date.
 
 DOCX uses `download_schemas.py` to populate `schemas/`; its documented
 transform writes `document.md` in the working directory. Follow its README
@@ -102,9 +102,9 @@ caveats.
 
 ## Sources and licensing
 
-For CityGML and OpenDRIVE, each family's `sources.py` downloader installs
-from its own pinned `sources.toml` and `.cache/`; see `SOURCES.md` for
-provenance, attribution, and license evidence. BPMN, XRechnung, and MusicXML
+For OpenDRIVE, each family's `sources.py` downloader installs from its own
+pinned `sources.toml` and `.cache/`; see `SOURCES.md` for provenance,
+attribution, and license evidence. BPMN, CityGML, XRechnung, and MusicXML
 resolve their pinned resources through verified catalog resources; see their
 `SOURCES.md` and the official catalog manifests. Default artifacts go in
 `out/`. DOCX documents its separate fetcher and paths in its README. Keep

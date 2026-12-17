@@ -1,201 +1,250 @@
-# Pinned upstream sources for the citygml example family.
-#
-# Every entry carries its upstream URL, the license that governs it, and a
-# SHA-256 digest; download_sources.py verifies digests before anything is
-# used. Nothing listed here is committed to the repository: the cache lives
-# under the gitignored .cache/ directory and can be rebuilt at any time.
-# License evidence and attribution live in SOURCES.md next to this file.
+# Canonical catalog selection for the citygml example family.
 [citygml-schema]
-kind = "archive"
-url = "https://schemas.opengis.net/citygml/citygml-2_0_0.zip"
-revision = "archive dated 2012-03-09 (OGC CityGML 2.0, OGC 12-019)"
-sha256 = "bc716b2578c16fde3de96587c8b0ff9302bb10ca244b384535a4bec4af587e62"
 entry = "citygml/building/2.0/building.xsd"
-destination = "citygml-schemas"
-localize = true
-license = "OGC copyright notice (Copyright (c) 2012 Open Geospatial Consortium); no SPDX identifier is published"
-role = "Official CityGML 2.0 XSD modules, the xAL schema, and the OGC example city models under citygml/examples/2.0/"
 
-[citygml-gml]
-kind = "files"
-revision = "server copy as of 2026-11-03 (content pinned by SHA-256)"
-entry = "gml/3.1.1/base/gml.xsd"
-destination = "citygml-schemas"
-license = "OGC copyright notice (GML 3.1.1); W3C documents under their notices; OASIS xAL notice"
-role = "GML 3.1.1 schema closure imported by CityGML, mirrored from schemas.opengis.net, w3.org, and docs.oasis-open.org"
-localize = true
+[[citygml-schema.files]]
+path = "citygml/building/2.0/building.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-xsd@2012-03-09"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
+path = "citygml/2.0/cityGMLBase.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-citygmlbase-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/appearance/2.0/appearance.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-appearance-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/bridge/2.0/bridge.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-bridge-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/cityfurniture/2.0/cityFurniture.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-cityfurniture-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/cityobjectgroup/2.0/cityObjectGroup.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-cityobjectgroup-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/examples/2.0/ade/noise-ade/CityGML-NoiseADE.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-noise-ade-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/examples/2.0/ade/robotics-ade/stdOp.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-robotics-stdop-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/examples/2.0/ade/robotics-ade/unr.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-robotics-unr-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/generics/2.0/generics.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-generics-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/landuse/2.0/landUse.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-landuse-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/profiles/base/2.0/CityGML.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-profile-base-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/relief/2.0/relief.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-relief-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/texturedsurface/2.0/texturedSurface.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-texturedsurface-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/transportation/2.0/transportation.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-transportation-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/tunnel/2.0/tunnel.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-tunnel-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/vegetation/2.0/vegetation.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-vegetation-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/waterbody/2.0/waterBody.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-waterbody-xsd@2012-03-09"
+
+[[citygml-schema.files]]
+path = "citygml/xAL/xAL.xsd"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-xal-xsd@2012-03-09"
+
+[[citygml-schema.files]]
 path = "1999/xlink.xsd"
-url = "http://www.w3.org/1999/xlink.xsd"
-sha256 = "c3dbbaa28b884377ecd4a6c49d1f12566d8227cb0dce8ced10c0f66f8fa266e3"
+resource = "catalog:pyxsd.official/resource/citygml-w3c-xlink-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "2001/xml.xsd"
-url = "http://www.w3.org/2001/xml.xsd"
-sha256 = "61960fb3131e38022caad5360e2f33a3382578ab3c80cd58bd74320ede61b20c"
+resource = "catalog:pyxsd.official/resource/citygml-w3c-xml-2001-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "2009/01/xml.xsd"
-url = "http://www.w3.org/2009/01/xml.xsd"
-sha256 = "cc701736c42cc64126fad063bb95f94484b5de3b5f808a86ea098b0957aff829"
+resource = "catalog:pyxsd.official/resource/citygml-w3c-xml-2009-01-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "election/external/xAL.xsd"
-url = "https://docs.oasis-open.org/election/external/xAL.xsd"
-sha256 = "cc8353e803f2ccb594cea247b00935477d672f2c5b5affc95a04cb3721a50f0e"
+resource = "catalog:pyxsd.official/resource/citygml-oasis-xal-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/basicTypes.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/basicTypes.xsd"
-sha256 = "1ad3ab76ce16b5d272d3b2adad25144eef5c340dcf4709f360ecbc092dc9111e"
+resource = "catalog:pyxsd.official/resource/citygml-gml-basictypes-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/coordinateOperations.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/coordinateOperations.xsd"
-sha256 = "31e238a7625bb6f08d3b7f2d8cadd3817e0ccb269279ce0d4134d5848ad824b3"
+resource = "catalog:pyxsd.official/resource/citygml-gml-coordinateoperations-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/coordinateReferenceSystems.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/coordinateReferenceSystems.xsd"
-sha256 = "5d194502380d66f6750c481f68ffbabefb4a8790dbebb4e3047135a871b29f83"
+resource = "catalog:pyxsd.official/resource/citygml-gml-coordinatereferencesystems-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/coordinateSystems.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/coordinateSystems.xsd"
-sha256 = "ba5d4d351d1ecc275abaa88bc3f4e263526e869056ec8d11b6b4cfa6cf1eb5fd"
+resource = "catalog:pyxsd.official/resource/citygml-gml-coordinatesystems-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/coverage.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/coverage.xsd"
-sha256 = "68f46c8de0c0ccd9ccd02b0f490117edc2ca8d57c0609796173f2f4c658dabb3"
+resource = "catalog:pyxsd.official/resource/citygml-gml-coverage-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/dataQuality.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/dataQuality.xsd"
-sha256 = "5e0398809ebf1885b04f413df12569a7eddc7773975db1ad3e57329b844a8151"
+resource = "catalog:pyxsd.official/resource/citygml-gml-dataquality-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/datums.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/datums.xsd"
-sha256 = "68b341e83a6b7132e1ee63f8fcffadc5125a2bdbdda2e7d1a5611d8162ae4649"
+resource = "catalog:pyxsd.official/resource/citygml-gml-datums-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/defaultStyle.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/defaultStyle.xsd"
-sha256 = "365b26485e119440901a25dd46886de12cfd2b0f27d8b465f1c506afa275d5a3"
+resource = "catalog:pyxsd.official/resource/citygml-gml-defaultstyle-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/dictionary.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/dictionary.xsd"
-sha256 = "0c031a4cf085a1e495a85762172a13c5221c25af23007b3328f95ecc63601b79"
+resource = "catalog:pyxsd.official/resource/citygml-gml-dictionary-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/direction.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/direction.xsd"
-sha256 = "6dcede87a2fec8d9daa1fcd605a5596481c528147990ca0856c33e60bee066f7"
+resource = "catalog:pyxsd.official/resource/citygml-gml-direction-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/dynamicFeature.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/dynamicFeature.xsd"
-sha256 = "a17d6b052cb75ed6b342f9d7526b642daf31b715e588bc3b72cb0068a18b6afe"
+resource = "catalog:pyxsd.official/resource/citygml-gml-dynamicfeature-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/feature.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/feature.xsd"
-sha256 = "36dd578e74bfc913e7b8f78e1003a98bbabaadb693ea7d577dcb7ae8b5d86806"
+resource = "catalog:pyxsd.official/resource/citygml-gml-feature-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryAggregates.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/geometryAggregates.xsd"
-sha256 = "b438f20abb5697b87d68979c44021117a859bbb8f0bdf44488c68bfc8145ca2b"
+resource = "catalog:pyxsd.official/resource/citygml-gml-geometryaggregates-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryBasic0d1d.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/geometryBasic0d1d.xsd"
-sha256 = "addfe8997866b9b19e06dcab4c36ec99a23cc352c9d66ca0c0dbac9b245d8421"
+resource = "catalog:pyxsd.official/resource/citygml-gml-geometrybasic0d1d-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryBasic2d.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/geometryBasic2d.xsd"
-sha256 = "f70d60629adf0e6cb17a735c0aa1367d4073458822c4a89e1034cfffebd050a9"
+resource = "catalog:pyxsd.official/resource/citygml-gml-geometrybasic2d-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryComplexes.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/geometryComplexes.xsd"
-sha256 = "2ce094104fa5bde175fe1246e2c2612ae16862bd730b16896e04146954f7cb3d"
+resource = "catalog:pyxsd.official/resource/citygml-gml-geometrycomplexes-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryPrimitives.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/geometryPrimitives.xsd"
-sha256 = "298d359d83610e0c0efd4ae14bdd3d38ab6167e08b065bfb72e66a209cac70fe"
+resource = "catalog:pyxsd.official/resource/citygml-gml-geometryprimitives-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/gml.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/gml.xsd"
-sha256 = "b7fcaf63660b8f9505c383edaf7ed4aa25d0750129eeb3819e1654dd996ff755"
+resource = "catalog:pyxsd.official/resource/citygml-gml-gml-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/gmlBase.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/gmlBase.xsd"
-sha256 = "5853e7faf42272adeb8dea0c7739243fc5221228dd4ac2f16ea4eaf30ac67709"
+resource = "catalog:pyxsd.official/resource/citygml-gml-gmlbase-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/grids.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/grids.xsd"
-sha256 = "184a953eb4ee6bfe17c62e2a407446af602782d167916f1b7b2c0529f22114cd"
+resource = "catalog:pyxsd.official/resource/citygml-gml-grids-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/measures.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/measures.xsd"
-sha256 = "c53bf83033bf989baa6ca50d956a46f90b23862ae2463879b9051d779ecdfaec"
+resource = "catalog:pyxsd.official/resource/citygml-gml-measures-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/observation.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/observation.xsd"
-sha256 = "000a77173d4979e2cad9d696d173abad2d30c807e197f2cf05c45dc9e294187d"
+resource = "catalog:pyxsd.official/resource/citygml-gml-observation-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/referenceSystems.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/referenceSystems.xsd"
-sha256 = "d07424782a210b1719e3131a104a1f95dbd84ee789a9e8fed4f7d2a6c11c2b57"
+resource = "catalog:pyxsd.official/resource/citygml-gml-referencesystems-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/temporal.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/temporal.xsd"
-sha256 = "208f43442ebcf91666885396d2cac5dc06cb8da880a30bf26902d56fe2acbfe3"
+resource = "catalog:pyxsd.official/resource/citygml-gml-temporal-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/temporalReferenceSystems.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/temporalReferenceSystems.xsd"
-sha256 = "a849439f6cf97b6f1ddc5ec6d0eace9d96d234cd6003277eab6787855b330e6e"
+resource = "catalog:pyxsd.official/resource/citygml-gml-temporalreferencesystems-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/temporalTopology.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/temporalTopology.xsd"
-sha256 = "c507feed9f9393e616c887189a6ad4dfb227e0cb51d9410a2f80dce395266925"
+resource = "catalog:pyxsd.official/resource/citygml-gml-temporaltopology-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/topology.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/topology.xsd"
-sha256 = "08cbe50aa848765dfecda183106a91cc533e9615f46e0feebcc9d6d03d9ab23e"
+resource = "catalog:pyxsd.official/resource/citygml-gml-topology-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/units.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/units.xsd"
-sha256 = "d7044a7aac4f4ed239dc5d6075cb9d8ce3cbf821472fb9bc3ac0007037052055"
+resource = "catalog:pyxsd.official/resource/citygml-gml-units-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/base/valueObjects.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/base/valueObjects.xsd"
-sha256 = "3e2eb6a488ec4ed70089b9ec8edc0d830305dd5efc8c754b6dec57566332679d"
+resource = "catalog:pyxsd.official/resource/citygml-gml-valueobjects-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/smil/smil20-language.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/smil/smil20-language.xsd"
-sha256 = "71a6af850b0701b34c594ba749ed42ce621cf669b3cb0ec339ce9dd254314787"
+resource = "catalog:pyxsd.official/resource/citygml-gml-smil20-language-xsd@2026-11-03"
 
-[[citygml-gml.files]]
+[[citygml-schema.files]]
 path = "gml/3.1.1/smil/smil20.xsd"
-url = "http://schemas.opengis.net/gml/3.1.1/smil/smil20.xsd"
-sha256 = "3e5224ef365247c202680e64d8e7bba4882697bc38442bbb883a8dd12cb86315"
+resource = "catalog:pyxsd.official/resource/citygml-gml-smil20-xsd@2026-11-03"
+
+[citygml-samples]
+entry = "citygml/examples/2.0/building/Building_LOD2-EPSG25832.gml"
+
+[[citygml-samples.files]]
+path = "citygml/examples/2.0/building/Building_LOD0-EPSG25832.gml"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod0-gml@2012-03-09"
+
+[[citygml-samples.files]]
+path = "citygml/examples/2.0/building/Building_LOD1-EPSG25832.gml"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod1-gml@2012-03-09"
+
+[[citygml-samples.files]]
+path = "citygml/examples/2.0/building/Building_LOD1-LocalEngineeringCRS.gml"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod1-local-crs-gml@2012-03-09"
+
+[[citygml-samples.files]]
+path = "citygml/examples/2.0/building/Building_LOD2-EPSG25832.gml"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod2-gml@2012-03-09"
+
+[[citygml-samples.files]]
+path = "citygml/examples/2.0/building/Building_LOD3-EPSG25832.gml"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod3-gml@2012-03-09"
+
+[[citygml-samples.files]]
+path = "citygml/examples/2.0/building/Building_LOD4-EPSG25832.gml"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod4-gml@2012-03-09"
+
+[[citygml-samples.files]]
+path = "citygml/examples/2.0/building/Building_and_garage_LOD2-EPSG25832.gml"
+resource = "catalog:pyxsd.official/resource/citygml-2.0-building-garage-lod2-gml@2012-03-09"
