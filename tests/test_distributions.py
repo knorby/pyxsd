@@ -68,7 +68,7 @@ def test_built_distributions_have_complete_sources_and_bundled_skills(tmp_path):
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "4 passed" in result.stdout
+    assert "5 passed" in result.stdout
     with zipfile.ZipFile(dist / f"pyxsd-{__version__}-py3-none-any.whl") as wheel:
         names = wheel.namelist()
         for skill in (
