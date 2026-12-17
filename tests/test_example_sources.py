@@ -9,20 +9,20 @@ family's real ``sources.toml`` is checked for shape without being installed.
 import hashlib
 import io
 import json
+import tomllib
 import zipfile
 from importlib import import_module
 from pathlib import Path
 
 import pytest
 
-FAMILIES = ["bpmn", "citygml", "musicxml", "opendrive"]
+FAMILIES = ["bpmn", "citygml", "opendrive"]
 
 # Each family pins exactly its own manifest sections; guard against an
 # extraction bug or a copy-paste dragging another family's sources in.
 EXPECTED_SECTIONS = {
     "bpmn": {"bpmn-schema", "bpmn-data"},
     "citygml": {"citygml-schema", "citygml-gml"},
-    "musicxml": {"musicxml-schema"},
     "opendrive": {"opendrive-schema", "opendrive-data"},
 }
 
@@ -261,7 +261,7 @@ def test_xrechnung_render_module_exposes_esc_only():
 
 def test_force_reinstall_repairs_a_mangled_pristine_copy(tmp_path, monkeypatch):
     """A --force reinstall must not keep stale .pristine bytes from a prior one."""
-    sources = import_module("examples.musicxml.common.sources")
+    sources = import_module("examples.bpmn.common.sources")
     payload = (
         b'<xs:schema schemaLocation="http://www.musicxml.org/xsd/xml.xsd">\r\n</xs:schema>\r\n'
     )
@@ -299,3 +299,57 @@ def test_force_reinstall_repairs_a_mangled_pristine_copy(tmp_path, monkeypatch):
     sources.install(spec, cache_root=tmp_path, force=True)
     sources.install(spec, cache_root=tmp_path)
     assert pristine.read_bytes() == payload
+
+
+MUSICXML_RESOURCE = "catalog:pyxsd.official/resource/musicxml-4.0-xsd@4.0"
+
+
+def test_musicxml_selects_only_the_verified_catalog_schema():
+    root = Path(__file__).resolve().parents[1]
+    selection = tomllib.loads(
+        (root / "examples" / "musicxml" / "sources.toml").read_text(encoding="utf-8")
+    )
+    assert selection == {"musicxml-schema": {"resource": MUSICXML_RESOURCE}}
+    sources = import_module("examples.musicxml.common.sources")
+    assert sources.SOURCE_IDS == {"musicxml-schema": MUSICXML_RESOURCE}
+    for name in (
+        "resource",
+        "materialize",
+        "samples",
+        "resolve_sample",
+        "fetch_sources",
+        "cache_root",
+        "SETUP_HINT",
+        "SETTINGS",
+        "CACHE_ROOT",
+    ):
+        assert hasattr(sources, name), name
+    assert sources.CACHE_ROOT is None
+    assert "examples/musicxml/download_sources.py" in sources.SETUP_HINT
+    assert MUSICXML_RESOURCE in sources.SETUP_HINT
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "examples/musicxml/common/sources.py",
+        "examples/musicxml/download_sources.py",
+        "examples/musicxml/common/schemas.py",
+    ],
+)
+def test_musicxml_family_has_no_legacy_cache_or_downloader_code(relative):
+    path = Path(__file__).resolve().parents[1] / relative
+    text = path.read_text(encoding="utf-8")
+    for forbidden in (
+        ".cache/",
+        '".cache"',
+        "urllib",
+        "zipfile",
+        "verified.json",
+        "require_cache",
+        "cache_path",
+        "_download",
+        "hashlib",
+        "MIRROR_PREFIXES",
+    ):
+        assert forbidden not in text, (relative, forbidden)

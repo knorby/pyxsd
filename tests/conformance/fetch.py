@@ -54,8 +54,8 @@ SCHEMAS: dict[str, dict] = {
     "musicxml": {
         "url": None,
         "url_sha256": None,
-        "kind": "local",
-        "entry": "examples/musicxml/.cache/musicxml-schemas/schema/musicxml.xsd",
+        "kind": "catalog",
+        "entry": "schema/musicxml.xsd",
     },
 }
 
@@ -67,11 +67,26 @@ def cache_dir() -> Path:
     return Path(__file__).resolve().parent / ".cache"
 
 
+def _catalog_schema(entry: str) -> Path:
+    """Materialize the verified MusicXML archive closure into the test cache."""
+    from examples.musicxml.common import sources
+
+    target_root = cache_dir() / "musicxml"
+    target = target_root / entry
+    if not target.is_file():
+        with sources.materialize("musicxml-schema") as selected:
+            root = selected.parents[1]
+            shutil.copytree(root / "schema", target_root / "schema", dirs_exist_ok=True)
+    return target
+
+
 def entry_point(name: str) -> Path:
     """Absolute path to benchmark *name*'s entry-point schema."""
     entry = SCHEMAS[name]
     if entry["kind"] == "zip":
         return cache_dir() / name / entry["entry"]
+    if entry["kind"] == "catalog":
+        return _catalog_schema(entry["entry"])
     return REPO_ROOT / entry["entry"]
 
 
@@ -132,9 +147,9 @@ def fetch(name: str | None = None, force: bool = False) -> list[Path]:
     for bench in names:
         entry = SCHEMAS[bench]
         target = entry_point(bench)
-        if entry["kind"] == "local":
+        if entry["kind"] in ("local", "catalog"):
             if not target.is_file():
-                raise FileNotFoundError(f"local benchmark schema missing: {target}")
+                raise FileNotFoundError(f"benchmark schema missing: {target}")
             ensured.append(target)
             continue
         if target.is_file() and not force:

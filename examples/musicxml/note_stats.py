@@ -3,12 +3,12 @@
 The instance is Johann Sebastian Bach's four-part chorale *Christ unser
 Herr zum Jordan kam*, BWV 66.6, a public-domain work distributed with the
 BSD-licensed music21 corpus. It is validated against the real MusicXML 4.0
-schema (installed by ``download_sources.py``) in namespaced mode.
+schema (installed in the verified catalog cache by ``download_sources.py``) in namespaced mode.
 
 Run from the repository root (the schema is fetched first):
 
-    uv run python examples/musicxml/download_sources.py
-    uv run python examples/musicxml/note_stats.py
+    uv run --with ./catalog python examples/musicxml/download_sources.py --only musicxml-schema
+    uv run --with ./catalog python examples/musicxml/note_stats.py
 
 The transform replaces the parsed score with a small ``noteStats`` summary
 tree, so the transformed output is easy to inspect.

@@ -8,7 +8,8 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx2" if find_spec("httpx2") else "httpx")
 TestClient = pytest.importorskip("fastapi.testclient").TestClient
 
-from examples.musicxml.common.sources import CACHE_ROOT, FAMILY_ROOT, SETUP_HINT  # noqa: E402
+from examples.musicxml.common import sources  # noqa: E402
+from examples.musicxml.common.sources import FAMILY_ROOT, SETUP_HINT  # noqa: E402
 from examples.musicxml.server import create_app  # noqa: E402
 
 from pyxsd import Schema  # noqa: E402
@@ -291,10 +292,15 @@ def test_facts_report_validation_failure_without_traceback(isolated):
     assert response.json()["issues"][0]["code"] == "domain-constraint"
 
 
-@pytest.mark.skipif(
-    not (CACHE_ROOT / "musicxml-schemas/schema/musicxml.xsd").is_file(),
-    reason=SETUP_HINT,
-)
+def _musicxml_schema_ready() -> bool:
+    try:
+        sources.resource("musicxml-schema")
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _musicxml_schema_ready(), reason=SETUP_HINT)
 def test_real_score_render_and_validate():
     with TestClient(create_app()) as client:
         response = client.get("/render/chorale")

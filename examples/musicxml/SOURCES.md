@@ -1,11 +1,13 @@
 # MusicXML example sources
 
-Every external file the MusicXML examples consume is listed in
-[`sources.toml`](sources.toml) with its origin URL, revision, SHA-256
-digest, license, and role. Nothing listed here is committed to the
-repository: `download_sources.py` verifies and installs into
-`.cache/` (gitignored), and re-running it verifies the installed cache
-without network access.
+The MusicXML examples use the official catalog's verified resources.
+[`sources.toml`](sources.toml) selects the schema record; the catalog
+manifest (`catalog/src/pyxsd_catalog/manifests/musicxml.toml`) supplies the
+origin URL, revisions, SHA-256 digests, license, OASIS URL mappings, and
+roles. `download_sources.py` fetches the pinned archive into the catalog
+cache, which defaults to the same location as the `pyxsd` CLI cache and can
+be selected through catalog settings or the family `CACHE_ROOT` override.
+Subsequent example runs reuse verified content offline.
 
 ## Attribution and redistribution stance
 
@@ -28,15 +30,15 @@ From `schema/musicxml.xsd` in the release zip:
 > Community Final Specification Agreement (FSA)
 
 The zip carries no separate `LICENSE` file; the XSD header is the license
-evidence. The schema's absolute `xml.xsd`/`xlink.xsd` imports are
-rewritten to the zip's own bundled copies at install time (pristine bytes
-are retained under `.cache/.../.pristine/` for verification).
+evidence. The schema's absolute `xml.xsd`/`xlink.xsd` imports are localized
+in the temporary materialization used for compilation through the catalog's
+OASIS mapping to the pinned archive member resources. The verified archive
+bytes remain unchanged, and the temporary tree expires when compilation's
+scope ends.
 
 ## Data hygiene
 
 - Instance documents are real upstream content: the committed chorale
   is a public-domain score, not personal data.
-- Every download is digest-verified against `sources.toml` at install
-  time, and re-verified against the same digests on later runs.
-- If a license above changes or a digest stops matching, the downloader
-  fails loudly rather than proceeding with unverified content.
+- The catalog verifies downloaded and cached bytes against the same pins.
+  A digest mismatch stops the operation.

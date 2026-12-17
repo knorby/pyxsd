@@ -49,7 +49,6 @@ examples/opendrive/.cache/
 examples/opendrive/out/
 examples/xrechnung/.cache/
 examples/xrechnung/out/
-examples/musicxml/.cache/
 examples/musicxml/out/
 
 # CLI transform output written next to the input file (the default
