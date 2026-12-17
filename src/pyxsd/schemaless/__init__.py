@@ -39,6 +39,7 @@ from pyxsd.schemaless.yaml_document import (
     from_yaml,
     from_yaml_stream,
 )
+from pyxsd.schemaless.yaml_projection import YamlJsonProjection
 from pyxsd.schemaless.yaml_values import NativeYamlValue, YamlLimits
 
 __all__ = [
@@ -73,6 +74,7 @@ __all__ = [
     "XmlMappingError",
     "YamlDocument",
     "YamlDocumentReport",
+    "YamlJsonProjection",
     "YamlLimitError",
     "YamlLimits",
     "YamlParseError",

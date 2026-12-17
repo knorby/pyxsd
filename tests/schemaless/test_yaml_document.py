@@ -321,8 +321,6 @@ def test_a_yaml_document_is_not_xml_json_toml_or_a_validation_report():
         "test_type",
         "pin_type",
         "profile",
-        "to_xdm",
-        "to_json_document",
         "to_json",
         "to_xml",
         "to_toml",

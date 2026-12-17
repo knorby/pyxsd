@@ -5,7 +5,11 @@ document. It is deliberately not an XML :class:`~pyxsd.document.Document`, a
 :class:`~pyxsd.schemaless.JsonDocument`, or a
 :class:`~pyxsd.schemaless.TomlDocument`: values keep their YAML 1.1 kinds,
 and no schema evaluates the document, so its :attr:`report` is only a
-:class:`YamlDocumentReport` recording source evidence.
+:class:`YamlDocumentReport` recording source evidence. Explicit
+:meth:`YamlDocument.to_xdm` conversion produces XDM maps, arrays, atomics, and
+sequences, and :meth:`YamlDocument.to_json_document` projects the value into a
+separate :class:`~pyxsd.schemaless.JsonDocument` under a
+:class:`~pyxsd.schemaless.YamlJsonProjection` policy.
 
 :func:`from_yaml_stream` parses a multi-document stream into an immutable
 :class:`YamlStream` carrying each document, its source report, and a
@@ -19,6 +23,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import IO, Any, overload
 
+from pyxsd.schemaless.json_document import JsonDocument
+from pyxsd.schemaless.yaml_projection import YamlJsonProjection, _project_json
 from pyxsd.schemaless.yaml_values import (
     NativeYamlValue,
     YamlLimits,
@@ -26,7 +32,9 @@ from pyxsd.schemaless.yaml_values import (
     _decode_yaml_documents,
     _YamlSourceIndex,
 )
+from pyxsd.schemaless.yaml_xdm import yaml_to_xdm
 from pyxsd.source_spans import SourceIndex
+from pyxsd.xdm.values import XdmSequence
 
 _YamlSource = str | bytes | bytearray | memoryview | IO[str] | IO[bytes]
 
@@ -76,9 +84,10 @@ class YamlDocument:
     :class:`YamlDocumentReport`.
     """
 
-    __slots__ = ("_report", "_value", "index", "source")
+    __slots__ = ("_max_projection_values", "_report", "_value", "index", "source")
 
     _value: NativeYamlValue
+    _max_projection_values: int | None
     source: str
     index: int
     _report: YamlDocumentReport
@@ -91,9 +100,11 @@ class YamlDocument:
         source: str,
         index: int,
         report: YamlDocumentReport,
+        max_projection_values: int | None = None,
     ) -> YamlDocument:
         document = cls.__new__(cls)
         document._value = value
+        document._max_projection_values = max_projection_values
         document.source = source
         document.index = index
         document._report = report
@@ -150,6 +161,70 @@ class YamlDocument:
         if isinstance(selected, (dict, list)):
             return _copy_yaml_data(selected)
         return selected
+
+    def to_xdm(self) -> XdmSequence:
+        """Return this document's native value as an XDM 3.1 sequence.
+
+        ``None`` becomes the empty sequence, a scalar becomes one atomic item
+        of its exact YAML 1.1 kind, sequences become
+        :class:`~pyxsd.xdm.values.XdmArray` items, and scalar-key mappings
+        become :class:`~pyxsd.xdm.values.XdmMap` items with atomic keys.
+        Booleans are ``xs:boolean``, integers ``xs:integer``, binary64
+        non-finite floats and finite floats ``xs:double``, strings
+        ``xs:string``, ``!!binary`` bytes ``xs:base64Binary``, dates
+        ``xs:date``, and timestamps ``xs:dateTime`` with an offset exactly
+        when the native value has one. A date-time offset beyond the XSD
+        ``±14:00`` range is converted to the same instant in UTC.
+
+        Shared acyclic containers are converted once and the immutable XDM
+        items are shared between their addresses. Sets, complex mapping keys,
+        null mapping keys, and native values outside the supported scalar
+        kinds raise :exc:`TypeError` naming the RFC 6901 pointer of the
+        mapping or sequence being visited. Complex keys and sets parsed from
+        YAML text are rejected earlier by :func:`from_yaml` with structured
+        source marks. A cyclic container raises
+        :class:`~pyxsd.schemaless.errors.YamlParseError`.
+        """
+        return yaml_to_xdm(self._value)
+
+    def to_json_document(self, projection: YamlJsonProjection | None = None) -> JsonDocument:
+        """Project native YAML values into a new JSON document with the same source.
+
+        JSON-compatible strings, booleans, integers, finite floats, arrays,
+        mappings with string keys, and null retain their values and kinds.
+        :class:`~pyxsd.schemaless.YamlJsonProjection` selects explicit string
+        encodings for binary values, temporals, non-finite floats, and
+        non-string scalar keys; by default every one of those kinds is
+        rejected. Sets, complex keys, unknown native kinds, and cycles are
+        always rejected.
+
+        The result owns its projected data, starts with a native JSON scalar
+        policy, and is the only route from YAML to JSON Schema: pass its data
+        to :func:`~pyxsd.schemaless.from_data` with ``json_schema=``. The
+        source documents' projection value budget, configured as
+        ``YamlLimits.max_projection_values`` at parse time, counts every
+        projected value as expanded, including each address of a shared
+        container.
+
+        :raises TypeError: *projection* is neither ``None`` nor a
+            :class:`~pyxsd.schemaless.YamlJsonProjection`.
+        :raises YamlProjectionError: The policy rejects a value. The report
+            identifies the first rejected value by its exact ``DataLocation``;
+            complex mapping keys at the mapping location without inventing a
+            pointer.
+        :raises ~pyxsd.schemaless.errors.YamlLimitError: The projection exceeds
+            the document's ``max_projection_values`` budget.
+        """
+        if projection is not None and not isinstance(projection, YamlJsonProjection):
+            raise TypeError("projection must be a YamlJsonProjection")
+        policy = YamlJsonProjection() if projection is None else projection
+        value = _project_json(
+            self._value,
+            self.source,
+            policy,
+            max_values=self._max_projection_values,
+        )
+        return JsonDocument._from_owned(value, source=self.source, types=None)
 
 
 def _yaml_pointer_message(error: Exception, pointer: str) -> str:
@@ -220,7 +295,14 @@ def from_yaml(source: _YamlSource, *, limits: YamlLimits | None = None) -> YamlD
     source_name, decoded = _decode_yaml_documents(source, limits=limits, single=True)
     only = decoded[0]
     report = YamlDocumentReport(index=0, source=source_name, line=only.line, column=only.column)
-    return YamlDocument._from_owned(only.value, source=source_name, index=0, report=report)
+    max_projection_values = None if limits is None else limits.max_projection_values
+    return YamlDocument._from_owned(
+        only.value,
+        source=source_name,
+        index=0,
+        report=report,
+        max_projection_values=max_projection_values,
+    )
 
 
 def from_yaml_stream(source: _YamlSource, *, limits: YamlLimits | None = None) -> YamlStream:
@@ -248,12 +330,19 @@ def from_yaml_stream(source: _YamlSource, *, limits: YamlLimits | None = None) -
     documents: list[YamlDocument] = []
     reports: list[YamlDocumentReport] = []
     source_indexes: list[SourceIndex] = []
+    max_projection_values = None if limits is None else limits.max_projection_values
     for index, item in enumerate(decoded):
         report = YamlDocumentReport(
             index=index, source=source_name, line=item.line, column=item.column
         )
         documents.append(
-            YamlDocument._from_owned(item.value, source=source_name, index=index, report=report)
+            YamlDocument._from_owned(
+                item.value,
+                source=source_name,
+                index=index,
+                report=report,
+                max_projection_values=max_projection_values,
+            )
         )
         reports.append(report)
         source_indexes.append(_YamlSourceIndex(source_name, item.content))
