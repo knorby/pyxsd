@@ -751,10 +751,12 @@ class XmlCatalogResolver:
         try:
             lookup = _escaped_reference(system, reject_userinfo=False)
         except ValueError:
-            return None
+            if public is None:
+                return None
+            return self._locate(((_PUBLIC, public),), public_fallback=True)
         if public is None:
             return self._locate(((_SYSTEM, lookup),))
-        return self._locate(((_SYSTEM, lookup), (_PUBLIC, public)))
+        return self._locate(((_SYSTEM, lookup), (_PUBLIC, public)), public_fallback=True)
 
     def locate_public(self, public_id: str) -> CatalogResolution | None:
         """Resolve a public identifier with its catalog provenance.
@@ -802,7 +804,9 @@ class XmlCatalogResolver:
                 f"{kind} {target} is not an understandable catalog: {exc}"
             ) from exc
 
-    def _locate(self, lookups: tuple[tuple[_Family, str], ...]) -> CatalogResolution | None:
+    def _locate(
+        self, lookups: tuple[tuple[_Family, str], ...], *, public_fallback: bool = False
+    ) -> CatalogResolution | None:
         pending: list[tuple[_Entry | None, tuple[_Entry, ...], tuple[_CatalogIdentity, ...]]] = [
             (None, (), ())
         ]
@@ -833,7 +837,7 @@ class XmlCatalogResolver:
             catalog = self._load_root() if via is None else self._load_child(uri, via)
             for family, lookup in lookups:
                 entries = catalog._entries
-                if family is _PUBLIC and len(lookups) == 2:
+                if family is _PUBLIC and public_fallback:
                     entries = tuple(
                         entry for entry in entries if (entry.prefer or self._prefer) == "public"
                     )
@@ -856,6 +860,7 @@ class XmlCatalogResolver:
                     # Delegation replaces the current list and drops the other identifier.
                     pending.clear()
                     lookups = ((family, lookup),)
+                    public_fallback = False
                     break
             else:
                 following = [entry for entry in catalog._entries if entry.kind == "nextCatalog"]

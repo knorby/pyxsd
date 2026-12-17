@@ -3,7 +3,13 @@ from __future__ import annotations
 import pytest
 from tests.catalog.test_oasis import NS, ROOT_URI
 
-from pyxsd.catalog import CatalogDefinitionError, CatalogResolution, XmlCatalog, XmlCatalogResolver
+from pyxsd.catalog import (
+    CatalogDefinitionError,
+    CatalogResolution,
+    ResolutionStep,
+    XmlCatalog,
+    XmlCatalogResolver,
+)
 
 
 def catalog_xml(body: str, attributes: str = "") -> bytes:
@@ -107,6 +113,31 @@ def test_resolver_default_preference_applies_to_unscoped_entries(prefer, expecte
     catalog = resolver('<public publicId="demo" uri="public.dtd"/>', prefer=prefer)
     location = None if expected is None else "https://example.invalid/catalog/public.dtd"
     assert catalog.resolve_system("unmapped", public_id="demo") == location
+
+
+@pytest.mark.parametrize("prefer", ["public", "system"])
+def test_malformed_system_identifier_obeys_scoped_public_fallback(prefer):
+    catalog = resolver(
+        '<public publicId="demo" uri="ignored.dtd"/>'
+        f'<group prefer="{prefer}"><public publicId="demo" uri="public.dtd"/></group>',
+        'prefer="system"',
+    )
+    system = "https://[bad"
+
+    assert catalog.locate_system(system) is None
+    assert catalog.resolve_system(system) is None
+    located = catalog.locate_system(system, public_id="  demo ")
+    resolved = catalog.resolve_system(system, public_id="  demo ")
+    if prefer == "system":
+        assert located is None
+        assert resolved is None
+    else:
+        expected = "https://example.invalid/catalog/public.dtd"
+        assert resolved == expected
+        assert located is not None
+        assert located.location == expected
+        assert located.catalogs == (ROOT_URI,)
+        assert located.steps == (ResolutionStep("public", ROOT_URI, "demo", expected),)
 
 
 def test_preference_is_scoped_in_document_order():
