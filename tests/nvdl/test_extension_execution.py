@@ -21,6 +21,9 @@ from pyxsd.pipeline import (
     CallableTransform,
     DestinationError,
     FileDestination,
+    PipelineDocument,
+    PipelineResource,
+    ResourceBag,
     SinkNode,
     Validity,
 )
@@ -200,6 +203,57 @@ def test_valid_candidate_publishes_named_binding_output_and_provenance(catalog_p
         and "executed" in diagnostic
         for diagnostic in diagnostics
     )
+
+
+def test_post_transform_keeps_derived_resources_only_in_named_output(catalog_policy):
+    source = pipeline_document('<root version="1"><item>x</item></root>')
+    inherited = PipelineResource.from_bytes(
+        "input.txt", b"original", origin=source.provenance.source
+    )
+    original_resources = ResourceBag((inherited,))
+    document = PipelineDocument(
+        source.xdm, source.format, provenance=source.provenance, resources=original_resources
+    )
+
+    def provider_factory(*, action, **kwargs):
+        def run(value):
+            candidate = value.document
+            resource = PipelineResource.from_bytes(
+                "rendered.txt", b"produced by transform", origin=candidate.provenance.source
+            )
+            assert candidate.resources is original_resources
+            derived = candidate.replace_xdm(
+                (XdmDocument.parse(b"<rendered/>"),), action_id=action.id
+            )
+            return PipelineDocument(
+                derived.xdm,
+                derived.format,
+                provenance=derived.provenance,
+                resources=ResourceBag((*candidate.resources.resources, resource)),
+            )
+
+        return CallableTransform(run, adapter_id="pyxsd.test.raw")
+
+    program = compile_extensions(
+        validated_rules(f'<pyx:transform name="render" ref="{RAW_REF}"/>'),
+        resource_policy=catalog_policy,
+        actions=ActionAdapterRegistry(transforms={PROVIDER_ID: provider_factory}),
+    )
+    dispatch = program.dispatch(document)
+    (candidate,) = dispatch.candidates
+    transform_id = post_id(candidate, "render")
+    result = execute_plan(program.compile_plan(document, dispatch=dispatch), document)
+
+    assert result.original_document is result.final_document is document
+    assert result.final_document.resources is original_resources
+    assert original_resources.resources == (inherited,)
+    output = result.actions[transform_id].document
+    assert output is not None
+    assert output.provenance.parents == (document.provenance,)
+    assert output.provenance.action_id == transform_id
+    assert output.resources is not None
+    assert output.resources.get("input.txt") is inherited
+    assert output.resources.get("rendered.txt").read_bytes() == b"produced by transform"
 
 
 def test_allow_candidate_binding_uses_candidate_xdm_root():

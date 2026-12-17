@@ -86,7 +86,7 @@ from pyxsd.pipeline.plans import (
     TransformNode,
     ValidateNode,
 )
-from pyxsd.pipeline.values import Validity
+from pyxsd.pipeline.values import DocumentProvenance, Validity
 from pyxsd.xdm.nodes import NodeKind, XdmNode
 
 if TYPE_CHECKING:
@@ -492,8 +492,14 @@ class _CandidateTransform:
                 adapter_id=self.adapter_id,
                 reason="provenance",
             )
-        return input.document.replace_xdm(
-            derived.xdm, action_id=context.action_id, format=derived.format
+        original = input.document.provenance
+        return PipelineDocument(
+            derived.xdm,
+            derived.format,
+            provenance=DocumentProvenance(
+                source=original.source, parents=(original,), action_id=context.action_id
+            ),
+            resources=derived.resources,
         )
 
 
