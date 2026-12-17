@@ -190,6 +190,7 @@ def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
         sys.modules.pop("pyxsd_catalog.manifests", None)
         sys.modules.pop("pyxsd_catalog", None)
     manifest_names = (
+        "bpmn.toml",
         "core.toml",
         "formats.toml",
         "formulas.toml",
@@ -285,6 +286,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "pyxsd_catalog/adapters/weasyprint.py",
             "pyxsd_catalog/adapters/xrechnung_reportlab.py",
             "pyxsd_catalog/manifests/__init__.py",
+            "pyxsd_catalog/manifests/bpmn.toml",
             "pyxsd_catalog/manifests/core.toml",
             "pyxsd_catalog/manifests/formats.toml",
             "pyxsd_catalog/manifests/formulas.toml",
@@ -361,6 +363,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "src/pyxsd_catalog/adapters/weasyprint.py",
             "src/pyxsd_catalog/adapters/xrechnung_reportlab.py",
             "src/pyxsd_catalog/manifests/__init__.py",
+            "src/pyxsd_catalog/manifests/bpmn.toml",
             "src/pyxsd_catalog/manifests/core.toml",
             "src/pyxsd_catalog/manifests/formats.toml",
             "src/pyxsd_catalog/manifests/formulas.toml",

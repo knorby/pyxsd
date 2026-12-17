@@ -13,38 +13,40 @@ saved and turns them into SVG glyphs.
 ## Setup
 
 ```sh
-uv run python examples/bpmn/download_sources.py --only bpmn-schema --only bpmn-data
+uv run --with ./catalog python examples/bpmn/download_sources.py \
+    --only bpmn-schema --only bpmn-data
 ```
 
-This verifies and installs the five-schema closure (via the Apache-2.0
-Camunda mirror) and four real MIT-licensed bpmn-io diagrams below
-`examples/bpmn/.cache/` (gitignored). Re-running the command verifies
-the cache without network access. Sources, revisions, digests, and license
-evidence are in [`sources.toml`](sources.toml) and
-[`SOURCES.md`](SOURCES.md).
+This verifies and fetches the five-schema closure (via the Apache-2.0
+Camunda mirror) and four real MIT-licensed bpmn-io diagrams from the
+official catalog's verified resources into the shared catalog cache.
+Re-running the command verifies the cached content without network access.
+The catalog manifest
+(`catalog/src/pyxsd_catalog/manifests/bpmn.toml`) supplies the origin URLs,
+revisions, SHA-256 digests, licenses, and roles; [`sources.toml`](sources.toml)
+selects the canonical resource IDs and sample roles, and
+[`SOURCES.md`](SOURCES.md) records the license evidence.
 
 ## Render
 
 ```sh
-uv run python examples/bpmn/render_svg.py examples/bpmn/.cache/bpmn-data/starter.bpmn
-# wrote examples/bpmn/out/starter.svg
-
-uv run python examples/bpmn/render_svg.py path/to/diagram.bpmn -o /tmp/diagram.svg
-uv run python examples/bpmn/render_svg.py path/to/diagram.bpmn --width 1600
+uv run --with ./catalog python examples/bpmn/render_svg.py path/to/diagram.bpmn \
+    -o examples/bpmn/out/diagram.svg
+uv run --with ./catalog python examples/bpmn/render_svg.py path/to/diagram.bpmn --width 1600
 ```
 
-The CLI compiles the pinned schema, parses the file, and refuses to write
-output when the document has validation errors (diagnostics go to
+The CLI compiles the verified schema closure, parses the file, and refuses
+to write output when the document has validation errors (diagnostics go to
 stderr). The default output directory is `examples/bpmn/out/`.
 
 ## Serve
 
 The family also includes a local FastAPI use for curated rendering and
-submitted XML validation. It reuses this family's pinned schema, sample
-cache, and SVG renderer:
+submitted XML validation. It reuses this family's verified schema, sample
+resources, and SVG renderer:
 
 ```sh
-uv run --group examples-fastapi uvicorn examples.bpmn.server:app --port 8000
+uv run --group examples-fastapi --with ./catalog uvicorn examples.bpmn.server:app --port 8000
 ```
 
 Open <http://127.0.0.1:8000/> for the sample browser. Rendering is
@@ -78,11 +80,12 @@ This is a local example, not a deployment recipe for untrusted uploads.
 ## Python API
 
 ```python
-from examples.bpmn.render_svg import di_edges, di_shapes, render_svg
 from examples.bpmn.common.schemas import compile_schema
-from examples.bpmn.common.sources import require_cache
+from examples.bpmn.common.sources import resolve_sample
+from examples.bpmn.render_svg import di_edges, di_shapes, render_svg
 
-document = compile_schema().parse(require_cache("bpmn-data"))
+with resolve_sample("bpmn-data", "starter.bpmn").materialize() as path:
+    document = compile_schema().parse(path)
 
 di_shapes(document)
 # [{'element_id': 'sid-...', 'kind': 'task', 'x': 393.0, 'y': 170.0,
@@ -111,8 +114,8 @@ zero report issues.
 
 **Ignore the file's `xsi:schemaLocation`.** Real files often point at dead
 URLs (the starter diagram points at a `20100501` path that returns 404).
-This example always compiles the local pinned `BPMN20.xsd` and never
-resolves an instance hint, so the cached schema is the only oracle.
+This example always compiles the verified materialized `BPMN20.xsd` and
+never resolves an instance hint, so that schema is the only oracle.
 
 Child attribute access on this ref-heavy schema returns `None` for elements
 reached through `xsd:element ref="…"`, so the code reads semantic elements
@@ -144,5 +147,5 @@ samples and schemas, plus cache-gated real render/validate cases. The
 offline tests build a synthetic BPMN subset spanning the model,
 BPMN-DI, DD-DC, and DD-DI namespaces and cover shape classification,
 waypoint reading, glyph output, y-axis flipping, text escaping, and byte
-determinism. The real-schema tests parse all four pinned samples and skip
-with the setup command above when `.cache/` is absent.
+determinism. The real-schema tests parse all four pinned samples and skip when the
+verified catalog cache is absent, with the setup command above as the reason.

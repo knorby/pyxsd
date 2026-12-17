@@ -1,9 +1,10 @@
 """Offline tests for the example families' shared source spine (no network).
 
-Four self-contained families under ``examples/`` carry their own copy of the
-pinned-source installer; these tests run against every copy so the four
-cannot drift. Synthetic specs mirror the two manifest section kinds; each
+The legacy self-contained families under ``examples/`` carry their own copy of
+the pinned-source installer; these tests run against every copy so they cannot
+drift. Synthetic specs mirror the two manifest section kinds; each legacy
 family's real ``sources.toml`` is checked for shape without being installed.
+The verified catalog families select canonical records instead.
 """
 
 import hashlib
@@ -16,12 +17,11 @@ from pathlib import Path
 
 import pytest
 
-FAMILIES = ["bpmn", "citygml", "opendrive"]
+FAMILIES = ["citygml", "opendrive"]
 
 # Each family pins exactly its own manifest sections; guard against an
 # extraction bug or a copy-paste dragging another family's sources in.
 EXPECTED_SECTIONS = {
-    "bpmn": {"bpmn-schema", "bpmn-data"},
     "citygml": {"citygml-schema", "citygml-gml"},
     "opendrive": {"opendrive-schema", "opendrive-data"},
 }
@@ -261,7 +261,7 @@ def test_xrechnung_render_module_exposes_esc_only():
 
 def test_force_reinstall_repairs_a_mangled_pristine_copy(tmp_path, monkeypatch):
     """A --force reinstall must not keep stale .pristine bytes from a prior one."""
-    sources = import_module("examples.bpmn.common.sources")
+    sources = import_module("examples.citygml.common.sources")
     payload = (
         b'<xs:schema schemaLocation="http://www.musicxml.org/xsd/xml.xsd">\r\n</xs:schema>\r\n'
     )
@@ -352,4 +352,124 @@ def test_musicxml_family_has_no_legacy_cache_or_downloader_code(relative):
         "hashlib",
         "MIRROR_PREFIXES",
     ):
+        assert forbidden not in text, (relative, forbidden)
+
+
+BPMN_SCHEMA_COMMIT = "ee4826e5e76c2348a1510ef46a2f4ccd3b080e48"
+BPMN_JS_COMMIT = "e7b7435ed60f662b3d80caaefe5dccba5d3a4c75"
+BPMN_EXAMPLES_COMMIT = "e6a99f5c6741599476859c65c6c05a17e2186ae5"
+BPMN_RESOURCE = "catalog:pyxsd.official/resource/"
+BPMN_SCHEMA_SELECTION = {
+    "bpmn-schema": {
+        "entry": "BPMN20.xsd",
+        "files": [
+            ("BPMN20.xsd", f"{BPMN_RESOURCE}bpmn-2.0-bpmn20-xsd@{BPMN_SCHEMA_COMMIT}"),
+            ("BPMNDI.xsd", f"{BPMN_RESOURCE}bpmn-2.0-bpmndi-xsd@{BPMN_SCHEMA_COMMIT}"),
+            ("DC.xsd", f"{BPMN_RESOURCE}bpmn-2.0-dc-xsd@{BPMN_SCHEMA_COMMIT}"),
+            ("DI.xsd", f"{BPMN_RESOURCE}bpmn-2.0-di-xsd@{BPMN_SCHEMA_COMMIT}"),
+            ("Semantic.xsd", f"{BPMN_RESOURCE}bpmn-2.0-semantic-xsd@{BPMN_SCHEMA_COMMIT}"),
+        ],
+    },
+    "bpmn-data": {
+        "entry": "starter.bpmn",
+        "files": [
+            (
+                "nested-subprocesses.bpmn",
+                f"{BPMN_RESOURCE}bpmn-js-nested-subprocesses-bpmn@{BPMN_JS_COMMIT}",
+            ),
+            (
+                "sequence-flows.bpmn",
+                f"{BPMN_RESOURCE}bpmn-js-sequence-flows-bpmn@{BPMN_JS_COMMIT}",
+            ),
+            ("simple.bpmn", f"{BPMN_RESOURCE}bpmn-js-simple-bpmn@{BPMN_JS_COMMIT}"),
+            (
+                "starter.bpmn",
+                f"{BPMN_RESOURCE}bpmn-js-examples-starter-bpmn@{BPMN_EXAMPLES_COMMIT}",
+            ),
+        ],
+    },
+}
+
+
+def test_bpmn_selects_only_verified_catalog_resources():
+    root = Path(__file__).resolve().parents[1]
+    selection = tomllib.loads(
+        (root / "examples" / "bpmn" / "sources.toml").read_text(encoding="utf-8")
+    )
+    assert selection == {
+        name: {
+            "entry": expected["entry"],
+            "files": [{"path": path, "resource": resource} for path, resource in expected["files"]],
+        }
+        for name, expected in BPMN_SCHEMA_SELECTION.items()
+    }
+    sources = import_module("examples.bpmn.common.sources")
+    assert {
+        name: expected["entry"] for name, expected in BPMN_SCHEMA_SELECTION.items()
+    } == sources.SECTION_ENTRIES
+    assert {
+        name: tuple(expected["files"]) for name, expected in BPMN_SCHEMA_SELECTION.items()
+    } == sources.SECTION_FILES
+    assert {
+        name: tuple(resource for _, resource in expected["files"])
+        for name, expected in BPMN_SCHEMA_SELECTION.items()
+    } == sources.SOURCE_IDS
+    for name in (
+        "resource",
+        "materialize",
+        "samples",
+        "resolve_sample",
+        "fetch_sources",
+        "cache_root",
+        "SETUP_HINT",
+        "SETTINGS",
+        "CACHE_ROOT",
+    ):
+        assert hasattr(sources, name), name
+    assert sources.CACHE_ROOT is None
+    assert "examples/bpmn/download_sources.py" in sources.SETUP_HINT
+    assert "--only bpmn-schema --only bpmn-data" in sources.SETUP_HINT
+    for expected in BPMN_SCHEMA_SELECTION.values():
+        for _, resource in expected["files"]:
+            assert resource in sources.SETUP_HINT
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "examples/bpmn/common/sources.py",
+        "examples/bpmn/download_sources.py",
+        "examples/bpmn/common/schemas.py",
+    ],
+)
+def test_bpmn_family_has_no_legacy_cache_or_downloader_code(relative):
+    path = Path(__file__).resolve().parents[1] / relative
+    text = path.read_text(encoding="utf-8")
+    for forbidden in (
+        ".cache/",
+        '".cache"',
+        "urllib",
+        "zipfile",
+        "verified.json",
+        "require_cache",
+        "cache_path",
+        "_download",
+        "hashlib",
+        "MIRROR_PREFIXES",
+    ):
+        assert forbidden not in text, (relative, forbidden)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "examples/bpmn/server.py",
+        "examples/bpmn/render_svg.py",
+        "examples/bpmn/common/render.py",
+    ],
+)
+def test_bpmn_family_has_no_stale_cache_paths(relative):
+    path = Path(__file__).resolve().parents[1] / relative
+    text = path.read_text(encoding="utf-8")
+    for forbidden in (".cache/", '".cache"'):
         assert forbidden not in text, (relative, forbidden)

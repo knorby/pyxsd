@@ -35,11 +35,11 @@ application code decides how to present the data. That boundary is the
 same one described in {doc}`data-workflows`, and the transform API is in
 {doc}`transforms/writing`.
 
-CityGML, BPMN, and OpenDRIVE pin their sources per family: `sources.toml`
+CityGML and OpenDRIVE pin their sources per family: `sources.toml`
 records URLs, revisions, licenses, and SHA-256 digests; the downloader
 installs verified files under the family's gitignored `.cache/`, and
-repeating the command verifies the cache without network access. XRechnung
-and MusicXML select pinned resources from the {doc}`official catalog
+repeating the command verifies the cache without network access. BPMN,
+XRechnung, and MusicXML select pinned resources from the {doc}`official catalog
 <catalog>` and use its verified cache. Rendered artifacts go under the
 family's gitignored `out/`. Output is byte-deterministic except where an
 output format includes metadata such as a creation date.
@@ -102,9 +102,9 @@ caveats.
 
 ## Sources and licensing
 
-For CityGML, BPMN, and OpenDRIVE, each family's `sources.py` downloader
-installs from its own pinned `sources.toml` and `.cache/`; see `SOURCES.md`
-for provenance, attribution, and license evidence. XRechnung and MusicXML
+For CityGML and OpenDRIVE, each family's `sources.py` downloader installs
+from its own pinned `sources.toml` and `.cache/`; see `SOURCES.md` for
+provenance, attribution, and license evidence. BPMN, XRechnung, and MusicXML
 resolve their pinned resources through verified catalog resources; see their
 `SOURCES.md` and the official catalog manifests. Default artifacts go in
 `out/`. DOCX documents its separate fetcher and paths in its README. Keep

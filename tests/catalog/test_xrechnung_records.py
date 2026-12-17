@@ -44,6 +44,7 @@ MANIFESTS = SRC / "pyxsd_catalog" / "manifests"
 CORE = MANIFESTS / "core.toml"
 NAMESPACE = "pyxsd.official"
 MANIFEST_FILES = (
+    "bpmn.toml",
     "core.toml",
     "formats.toml",
     "formulas.toml",
@@ -164,15 +165,31 @@ PACKAGE_RESOURCES: dict[str, dict[str, str | None]] = {
     },
 }
 
+BPMN_SCHEMA_COMMIT = "ee4826e5e76c2348a1510ef46a2f4ccd3b080e48"
+BPMN_JS_COMMIT = "e7b7435ed60f662b3d80caaefe5dccba5d3a4c75"
+BPMN_EXAMPLES_COMMIT = "e6a99f5c6741599476859c65c6c05a17e2186ae5"
+BPMN_RESOURCE_IDS = (
+    cid("resource", "bpmn-2.0-bpmn20-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-bpmndi-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-dc-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-di-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-semantic-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-js-nested-subprocesses-bpmn", BPMN_JS_COMMIT),
+    cid("resource", "bpmn-js-sequence-flows-bpmn", BPMN_JS_COMMIT),
+    cid("resource", "bpmn-js-simple-bpmn", BPMN_JS_COMMIT),
+    cid("resource", "bpmn-js-examples-starter-bpmn", BPMN_EXAMPLES_COMMIT),
+)
 EXPECTED_RECORDS = {
     *UPSTREAM_RESOURCES,
     *PACKAGE_RESOURCES,
+    *BPMN_RESOURCE_IDS,
     cid("resource", "musicxml-4.0-xsd", "4.0"),
     cid("resource", "musicxml-4.0-container-xsd", "4.0"),
     cid("resource", "musicxml-4.0-xml-xsd", "4.0"),
     cid("resource", "musicxml-4.0-xlink-xsd", "4.0"),
     cid("resource", "musicxml-oasis-catalog"),
     cid("format", "ubl-invoice"),
+    cid("format", "bpmn"),
     cid("format", "xhtml"),
     cid("format", "xhtml-package"),
     cid("format", "html"),
@@ -181,6 +198,7 @@ EXPECTED_RECORDS = {
     cid("format", "pandoc-ast"),
     cid("format", "pdf"),
     cid("schema", "ubl-invoice-2.3"),
+    cid("schema", "bpmn-2.0"),
     cid("schema", "en16931-ubl-1.3.16"),
     cid("schema", "xrechnung-ubl-3.0.2"),
     cid("schema", "musicxml-4.0"),

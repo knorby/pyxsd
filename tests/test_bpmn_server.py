@@ -8,7 +8,8 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx2" if find_spec("httpx2") else "httpx")
 TestClient = pytest.importorskip("fastapi.testclient").TestClient
 
-from examples.bpmn.common.sources import CACHE_ROOT, SETUP_HINT  # noqa: E402
+from examples.bpmn.common import sources  # noqa: E402
+from examples.bpmn.common.sources import SETUP_HINT  # noqa: E402
 from examples.bpmn.server import create_app  # noqa: E402
 
 from pyxsd import Schema  # noqa: E402
@@ -82,6 +83,77 @@ def test_validate_valid_and_invalid(isolated):
         assert response.json()["valid"] is False
         assert response.json()["issues"]
         assert "facts" not in response.json()
+
+
+def test_default_sample_inventory_lists_the_pinned_diagrams():
+    application = create_app()
+    with TestClient(application) as client:
+        response = client.get("/")
+        inventory = client.get("/api/samples").json()
+    assert response.status_code == 200
+    assert "/validate" in response.text
+    assert inventory == [
+        {
+            "sample": name,
+            "endpoint": f"/render/{name}",
+            "media_type": "image/svg+xml",
+            "note": "",
+        }
+        for name in ("nested-subprocesses", "sequence-flows", "simple", "starter")
+    ]
+
+
+def test_default_sample_renders_verified_resource(monkeypatch, tmp_path):
+    from examples.bpmn import server
+
+    schema_file = tmp_path / "tiny.xsd"
+    schema_file.write_text(XSD, encoding="utf-8")
+    sample = tmp_path / "one.xml"
+    sample.write_text("<item>3</item>", encoding="utf-8")
+
+    def factory(variant):
+        assert variant is None
+        return Schema.compile(schema_file)
+
+    requested = []
+
+    def render(document):
+        requested.append(1)
+        return SVG
+
+    class Selected:
+        def read_bytes(self):
+            return sample.read_bytes()
+
+    def resolve(section, relative):
+        requested.append((section, relative))
+        return Selected()
+
+    monkeypatch.setattr(server, "render_svg", render)
+    monkeypatch.setattr(server, "resolve_sample", resolve)
+    application = create_app(schema_factory=factory)
+    with TestClient(application) as client:
+        response = client.get("/render/starter")
+    assert response.status_code == 200
+    assert response.text == SVG
+    assert requested == [("bpmn-data", "starter.bpmn"), 1]
+
+
+def test_default_sample_missing_source_has_sanitized_setup_response(monkeypatch, tmp_path):
+    from examples.bpmn import server
+
+    secret = str(tmp_path / "private" / "missing.bpmn")
+
+    def missing(section, relative):
+        raise FileNotFoundError(secret)
+
+    monkeypatch.setattr(server, "resolve_sample", missing)
+    application = create_app()
+    with TestClient(application) as client:
+        response = client.get("/render/starter")
+    assert response.status_code == 503
+    assert "examples/bpmn/download_sources.py" in response.text
+    assert secret not in response.text
 
 
 @pytest.mark.parametrize(
@@ -249,11 +321,17 @@ def test_facts_report_validation_failure_without_traceback(isolated):
     }
 
 
-@pytest.mark.skipif(
-    not (CACHE_ROOT / "bpmn-schemas/BPMN20.xsd").is_file()
-    or not (CACHE_ROOT / "bpmn-data/starter.bpmn").is_file(),
-    reason=SETUP_HINT,
-)
+def _bpmn_sources_ready() -> bool:
+    try:
+        with sources.materialize("bpmn-schema"):
+            pass
+        sources.resolve_sample("bpmn-data", "starter.bpmn")
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _bpmn_sources_ready(), reason=SETUP_HINT)
 def test_real_bpmn_render_and_validate():
     with TestClient(create_app()) as client:
         response = client.get("/render/starter")
@@ -261,7 +339,8 @@ def test_real_bpmn_render_and_validate():
         assert response.headers["content-type"].startswith("image/svg+xml")
         assert "<svg" in response.text
         result = client.post(
-            "/validate", content=(CACHE_ROOT / "bpmn-data/starter.bpmn").read_bytes()
+            "/validate",
+            content=sources.resolve_sample("bpmn-data", "starter.bpmn").read_bytes(),
         ).json()
     assert result["valid"]
     assert result["facts"] == {"shapes": 8, "edges": 6}
