@@ -156,11 +156,6 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    env:
-      # Keep Python's tempdir (and the default verified catalog cache) under
-      # runner.temp so the cached catalog path below matches what downloads
-      # and tests read and write on every step of this job.
-      TMPDIR: ${{ runner.temp }}
     # Functional suites bound every job to ten minutes. Coverage is combined
     # only after all six suites on a Python version have run successfully.
     timeout-minutes: 10
@@ -225,6 +220,8 @@ jobs:
           uv run --locked python examples/musicxml/download_sources.py --only musicxml-schema
           uv run --locked python examples/gpx/download_schemas.py
           uv run --locked python examples/docx/download_schemas.py
+        env:
+          TMPDIR: ${{ runner.temp }}
 
       - name: Cache the conformance corpus
         if: matrix.group == 'examples'
@@ -237,11 +234,14 @@ jobs:
       - name: Fetch the conformance corpus
         if: matrix.group == 'examples' && steps.conformance.outputs.cache-hit != 'true'
         run: uv run --locked python -m tests.conformance.fetch
+        env:
+          TMPDIR: ${{ runner.temp }}
 
       - name: Run tests with coverage
         run: uv run --locked python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- -n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0
         env:
           COVERAGE_FILE: .coverage.${{ matrix.group }}
+          TMPDIR: ${{ runner.temp }}
 
       - name: Upload coverage data
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -253,6 +253,8 @@ jobs:
       - name: Benchmark the conformance corpus
         if: matrix.group == 'examples' && github.event_name == 'pull_request'
         run: uv run --locked python -m tests.conformance.run --json > conformance-benchmarks.json
+        env:
+          TMPDIR: ${{ runner.temp }}
 
       - name: Upload conformance benchmarks artifact
         if: matrix.group == 'examples' && github.event_name == 'pull_request'

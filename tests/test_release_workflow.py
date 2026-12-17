@@ -145,15 +145,24 @@ def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
     assert "PYXSD_RUN_RELAXNG" not in xsts["env"]
 
 
-def test_example_schema_cache_tracks_the_job_tempdir():
+def test_example_schema_cache_tracks_runner_temp_per_step():
     job = _workflow("ci.yml")["jobs"]["test"]
-    assert job["env"]["TMPDIR"] == "${{ runner.temp }}"
-    cache = next(
-        step for step in job["steps"] if step.get("name") == "Cache downloaded example schemas"
-    )
+    assert "TMPDIR" not in job.get("env", {})
+    steps = {step.get("name"): step for step in job["steps"]}
+    cache = steps["Cache downloaded example schemas"]
     assert "${{ runner.temp }}/pyxsd-pipeline-cache" in cache["with"]["path"].splitlines()
     assert "examples/gpx/schemas" in cache["with"]["path"].splitlines()
     assert "examples/docx/schemas" in cache["with"]["path"].splitlines()
+    for name in (
+        "Download example schemas",
+        "Fetch the conformance corpus",
+        "Run tests with coverage",
+        "Benchmark the conformance corpus",
+    ):
+        assert steps[name]["env"]["TMPDIR"] == "${{ runner.temp }}", name
+    assert steps["Run tests with coverage"]["env"]["COVERAGE_FILE"] == (
+        ".coverage.${{ matrix.group }}"
+    )
 
 
 def test_suite_setup_is_scoped_to_the_group_that_needs_it():
