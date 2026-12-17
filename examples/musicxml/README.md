@@ -13,12 +13,14 @@ cross-namespace imports.
 ## Fetch the schema
 
 The MusicXML 4.0 schema set is large (~380 KB), so it is not committed.
-The family's pinned manifest (`sources.toml`, SHA-256 verified, license
-evidence in `SOURCES.md`) installs it under the gitignored `.cache/` and
-feeds every workflow in this family:
+[`sources.toml`](sources.toml) selects the official catalog's verified
+MusicXML 4.0 resource; the catalog manifest carries its archive URL, member
+digests, revision, license, and OASIS mappings (`SOURCES.md` records the
+license evidence). `download_sources.py` fetches the pinned archive into the
+verified catalog cache shared with the `pyxsd` CLI:
 
 ```console
-$ uv run python examples/musicxml/download_sources.py
+$ uv run --with ./catalog python examples/musicxml/download_sources.py --only musicxml-schema
 ```
 
 ## Run it
@@ -26,7 +28,7 @@ $ uv run python examples/musicxml/download_sources.py
 From the repository root:
 
 ```console
-$ uv run python examples/musicxml/note_stats.py
+$ uv run --with ./catalog python examples/musicxml/note_stats.py
 ```
 
 The command writes `examples/musicxml/out/note-stats.xml` (override with
@@ -50,8 +52,8 @@ submitted score validation. It reuses this family's pinned schema, the
 committed score, and the WAV/preview renderers:
 
 ```sh
-uv run python examples/musicxml/download_sources.py
-uv run --group examples-fastapi uvicorn examples.musicxml.server:app --port 8000
+uv run --with ./catalog python examples/musicxml/download_sources.py --only musicxml-schema
+uv run --group examples-fastapi --with ./catalog uvicorn examples.musicxml.server:app --port 8000
 ```
 
 Open <http://127.0.0.1:8000/> for the sample browser.
@@ -87,8 +89,8 @@ bound tree, so a missing or mistyped pitch does not reach the WAV: what
 you hear is what pyxsd accepted. Both scripts are stdlib-only:
 
 ```console
-$ uv run python examples/musicxml/synthesize.py [-o out.wav]
-$ uv run python examples/musicxml/render_preview.py [-o out.svg]
+$ uv run --with ./catalog python examples/musicxml/synthesize.py [-o out.wav]
+$ uv run --with ./catalog python examples/musicxml/render_preview.py [-o out.svg]
 ```
 
 Each parses `examples/musicxml/instance.xml` by default, prints the

@@ -91,6 +91,7 @@ __all__ = [
     "XsdBinding",
     "XsdValidator",
     "XsltProvider",
+    "YamlImportAdapter",
 ]
 
 if TYPE_CHECKING:
@@ -201,6 +202,7 @@ if TYPE_CHECKING:
         Validity,
     )
     from pyxsd.pipeline.xslt import XsltProvider
+    from pyxsd.pipeline.yaml import YamlImportAdapter
 
 
 def __getattr__(name: str) -> Any:
@@ -238,6 +240,10 @@ def __getattr__(name: str) -> Any:
         from pyxsd.pipeline import xslt
 
         return xslt.XsltProvider
+    if name == "YamlImportAdapter":
+        from pyxsd.pipeline import yaml
+
+        return yaml.YamlImportAdapter
     if name in ("DocumentProvenance", "FormatRef", "SectionProvenance", "SourceRef", "Validity"):
         from pyxsd.pipeline import values
 

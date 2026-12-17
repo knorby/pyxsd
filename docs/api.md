@@ -2,7 +2,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Look up pyxsd XSD, RELAX NG, and Schematron schema APIs, document APIs, processing pipelines, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
+   :description: Look up pyxsd XSD, RELAX NG, and Schematron schema APIs, document APIs, packaged format adapters, native YAML, processing pipelines, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
 ```
 
 Use {doc}`quickstart` for a complete first example. This page documents public
@@ -339,22 +339,29 @@ runtime entry points:
 
 ## Schemaless XML, native JSON, and native TOML
 
-See {doc}`schemaless-data` for schemaless XML, native JSON, native TOML, XDM
-maps and arrays, typing and profiles, node mappings, explicit XML projection,
-explicit JSON projection, JSON Schema guidance, and OpenAPI XML metadata.
+See {doc}`schemaless-data` for schemaless XML, native JSON, native TOML,
+native YAML, XDM maps and arrays, typing and profiles, node mappings, explicit
+XML projection, explicit JSON projection, JSON Schema guidance, and OpenAPI
+XML metadata.
 
 `pyxsd.schemaless` exports `parse_xml`, `from_json`, `from_data`, `from_toml`,
-`from_toml_data`, `SchemalessDocument`, `JsonDocument`, `TomlDocument`,
-`TypePolicy`, `TomlLimits`, `TomlJsonProjection`, `XmlMapping`, `MappingRule`,
-`NodeMapping`, the `attribute`/`text`/`child`/`children` descriptors, profile
-records, scalar adapters, and the family's error types, including
-`TomlParseError`, `TomlLimitError`, and `TomlProjectionError`.
-`SchemalessDocument.schema` is `None`; schema-directed operations fail
-explicitly rather than implying validation. Native JSON values remain
-mappings, lists, `int`/`Decimal`, booleans, strings, or null until
+`from_toml_data`, `from_yaml`, `from_yaml_stream`, `SchemalessDocument`,
+`JsonDocument`, `TomlDocument`, `YamlDocument`, `YamlStream`, `TypePolicy`,
+`TomlLimits`, `TomlJsonProjection`, `YamlLimits`, `YamlJsonProjection`,
+`XmlMapping`, `MappingRule`, `NodeMapping`, the `attribute`/`text`/`child`/
+`children` descriptors, profile records, scalar adapters, and the family's
+error types, including `TomlParseError`, `TomlLimitError`,
+`TomlProjectionError`, `YamlParseError`, `YamlLimitError`, and
+`YamlProjectionError`. `SchemalessDocument.schema` is `None`; schema-directed
+operations fail explicitly rather than implying validation. Native JSON values
+remain mappings, lists, `int`/`Decimal`, booleans, strings, or null until
 `to_xdm()` or an explicit `to_xml()` projection is requested. Native TOML
 values keep their TOML scalar kinds, including native temporals and non-finite
-floats, until the same explicit views are requested.
+floats, until the same explicit views are requested. Native YAML is a safe
+YAML 1.1 model with lazy `PyYAML>=6` (extra `pyxsd[yaml]`), no schema
+validation, owned alias-preserving copies, XDM conversion, explicit JSON
+projection, and pipeline import; see {doc}`formats` for packaged format and
+conversion adapters.
 
 ```{eval-rst}
 .. py:function:: pyxsd.schemaless.parse_xml
@@ -421,6 +428,67 @@ floats, until the same explicit views are requested.
 .. py:class:: pyxsd.schemaless.NodeMapping
 
    Document-local registry of descriptor mixins for XML occurrences.
+```
+
+## Native YAML documents
+
+See {doc}`schemaless-data` for the complete YAML value, limit, XDM, JSON
+projection, and pipeline import contracts. See {doc}`formats` for packaged
+DOCX/EPUB/MXL, catalog HTML recovery, and sandboxed Pandoc conversion
+adapters.
+
+```{eval-rst}
+.. py:function:: pyxsd.schemaless.from_yaml
+
+   Decode exactly one safe YAML 1.1 document from text, bytes, a buffer, or a
+   readable stream without treating text as a path.
+
+.. py:function:: pyxsd.schemaless.from_yaml_stream
+
+   Decode zero or more safe YAML 1.1 documents into an immutable
+   :class:`~pyxsd.schemaless.YamlStream` with source reports and indexes.
+
+.. py:type:: pyxsd.schemaless.NativeYamlValue
+
+   A safe native YAML value: null, boolean, integer, binary64 float, string,
+   ``!!binary`` bytes, date, date-time, list, or scalar-key mapping.
+
+.. py:class:: pyxsd.schemaless.YamlDocument
+
+   One owned native YAML value with source, index, source report, RFC 6901
+   reads, XDM conversion, and explicit JSON projection.
+
+.. py:class:: pyxsd.schemaless.YamlDocumentReport
+
+   Source evidence for one YAML document: stream index, source name, and
+   optional one-based root line and column.
+
+.. py:class:: pyxsd.schemaless.YamlStream
+
+   Immutable sequence of YAML documents with parallel reports and source
+   indexes.
+
+.. py:class:: pyxsd.schemaless.YamlLimits
+
+   Optional positive budgets for YAML bytes, documents, aliases, depth, nodes,
+   mapping entries, scalar bytes, and projection values.
+
+.. py:class:: pyxsd.schemaless.YamlJsonProjection
+
+   Explicit policy for encoding YAML binary, temporal, non-finite, and
+   non-string scalar-key values as JSON; each field defaults to reject.
+
+.. py:class:: pyxsd.schemaless.YamlParseError
+
+   Malformed, ambiguous, or unsupported YAML input with optional source mark.
+
+.. py:class:: pyxsd.schemaless.YamlLimitError
+
+   YAML input or projection that exceeds a configured budget.
+
+.. py:class:: pyxsd.schemaless.YamlProjectionError
+
+   A native YAML value that the selected JSON projection policy rejects.
 ```
 
 ## Modes and the node protocol

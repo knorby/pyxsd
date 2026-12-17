@@ -11,7 +11,8 @@ limitations.
 | Task | Example | Result |
 | --- | --- | --- |
 | Validate Python input or read typed order snapshots | [Purchase-order models](https://github.com/knorby/pyxsd/tree/develop/examples/pydantic#readme) | Pydantic models, JSON Schema, explicit presence |
-| Load XML without a schema or keep native JSON or TOML | {doc}`schemaless-data` | Lexical XML tree, native XDM, explicit XML or JSON projection |
+| Load XML without a schema, keep native JSON or TOML, or inspect native YAML | {doc}`schemaless-data` | Lexical XML tree, native XDM, YAML values, explicit XML or JSON projection |
+| Import DOCX, EPUB, or compressed MusicXML, recover HTML, or convert via Pandoc | {doc}`formats` | Primary XDM document, original package parts as resources, native reports and ASTs |
 | Apply approval rules after XML validation | [Order assessment](https://github.com/knorby/pyxsd/tree/develop/examples/pydantic) | Exact subtotals and reason codes |
 | Check one XML document and its embedded JSON, then gate output | {doc}`pipelines` | Native reports, named bindings, and an explicit XML output |
 | Extract nested XML records or scalar columns | [Arrow and Parquet](https://github.com/knorby/pyxsd/tree/develop/examples/arrow#readme) | Typed tables, record batches, Parquet |

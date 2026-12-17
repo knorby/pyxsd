@@ -13,7 +13,6 @@ from pyxsd.catalog import (
     CatalogResourcePolicy,
     FetchMode,
     ResourceCache,
-    UnsupportedCatalogEntry,
     VerifiedResourceStore,
     XmlCatalog,
     XmlCatalogLimits,
@@ -223,14 +222,9 @@ def test_unresolved_system_returns_none():
     assert resolver().resolve_system("https://example.invalid/unresolved.none") is None
 
 
-def test_matching_delegate_uri_is_not_silently_skipped():
-    with pytest.raises(UnsupportedCatalogEntry, match="delegateURI"):
-        resolver().resolve_uri("https://example.invalid/delegate/schema.xsd")
-
-
-def test_matching_delegate_system_is_not_silently_skipped():
-    with pytest.raises(UnsupportedCatalogEntry, match="delegateSystem"):
-        resolver().resolve_system("https://example.invalid/delegate-system/schema.dtd")
+def test_matching_delegates_in_the_fixture_can_return_no_match():
+    assert resolver().resolve_uri("https://example.invalid/delegate/schema.xsd") is None
+    assert resolver().resolve_system("https://example.invalid/delegate-system/schema.dtd") is None
 
 
 def test_non_matching_delegate_falls_through_to_next_catalog():
@@ -407,24 +401,15 @@ def test_unknown_catalog_element_is_rejected():
         XmlCatalog.parse(document("<future/>"), uri=A)
 
 
-def test_public_and_delegate_public_entries_are_ignored():
-    assert resolver().resolve_uri("https://example.invalid/unrelated.xml") is None
-    inert = XmlCatalog.parse(
+def test_public_and_delegate_public_entries_do_not_match_uri_lookups():
+    catalog = XmlCatalog.parse(
         document(
-            '<public/><public publicId="p" uri="public.xml"/>'
-            '<delegatePublic/><delegatePublic publicIdStartString="p" catalog="next.xml"/>'
+            '<public publicId="p" uri="public.xml"/>'
+            '<delegatePublic publicIdStartString="p" catalog="next.xml"/>'
         ),
         uri=A,
     )
-    assert XmlCatalogResolver(inert).resolve_uri(A) is None
-    based = XmlCatalog.parse(
-        document(
-            '<public xml:base="nested/" publicId="p" uri="public.xml"/>'
-            '<delegatePublic xml:base="nested/" publicIdStartString="p" catalog="next.xml"/>'
-        ),
-        uri=A,
-    )
-    assert XmlCatalogResolver(based).resolve_uri(A) is None
+    assert XmlCatalogResolver(catalog).resolve_uri("p") is None
 
 
 @pytest.mark.parametrize(
@@ -434,12 +419,12 @@ def test_public_and_delegate_public_entries_are_ignored():
         '<delegatePublic xml:base="http://[bad" publicIdStartString="p" catalog="next.xml"/>',
     ],
 )
-def test_malformed_xml_base_on_inert_entries_is_rejected(body):
+def test_malformed_xml_base_on_public_entries_is_rejected(body):
     with pytest.raises(CatalogDefinitionError, match="xml:base"):
         XmlCatalog.parse(document(body), uri=A)
 
 
-def test_inert_entries_use_the_base_in_effect_under_a_non_hierarchical_document():
+def test_public_entries_use_the_base_in_effect_under_a_non_hierarchical_document():
     root = XmlCatalog.parse(
         document(
             '<group xml:base="https://example.invalid/base/">'
@@ -448,7 +433,9 @@ def test_inert_entries_use_the_base_in_effect_under_a_non_hierarchical_document(
         ),
         uri="urn:example:catalog",
     )
-    assert XmlCatalogResolver(root).resolve_uri("https://example.invalid/unrelated.xml") is None
+    assert XmlCatalogResolver(root).resolve_public("p") == (
+        "https://example.invalid/base/nested/public.xml"
+    )
 
 
 def test_supported_entries_use_the_base_in_effect_under_a_non_hierarchical_document():
@@ -656,7 +643,7 @@ def test_relative_lookup_compares_literally():
     )
 
 
-def test_matching_delegate_fails_before_any_request(tmp_path, store):
+def test_unavailable_delegate_catalog_fails_before_any_request(tmp_path, store):
     delegate_catalog = load_catalog(
         tmp_path, entry("root", url="https://example.invalid/delegate/schema.xsd")
     )
@@ -666,11 +653,11 @@ def test_matching_delegate_fails_before_any_request(tmp_path, store):
         RemoteResourcePolicy(transport=transport, resolver=Resolver()),
         store=store,
         fetch_mode=FetchMode.ON_DEMAND,
-        location_resolver=resolver(),
+        location_resolver=XmlCatalogResolver(ROOT_URI, documents={ROOT_URI: ROOT_DOCUMENT}),
     )
-    with pytest.raises(UnsupportedCatalogEntry, match="delegateURI"):
+    with pytest.raises(CatalogDefinitionError, match=r"delegateURI.*not available"):
         policy.read(REF, base=None, purpose="schema")
-    with pytest.raises(UnsupportedCatalogEntry, match="delegateURI"):
+    with pytest.raises(CatalogDefinitionError, match=r"delegateURI.*not available"):
         policy.read("https://example.invalid/delegate/other.xsd", base=None, purpose="schema")
     assert transport.requests == []
 

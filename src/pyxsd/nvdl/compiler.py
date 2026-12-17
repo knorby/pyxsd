@@ -1,6 +1,6 @@
 """Reusable NVDL programs, immutable dispatches, and D2 plan compilation.
 
-:func:`compile` parses and simplifies a strict NVDL script once, then loads
+:func:`compile` parses and simplifies an NVDL script once, then loads
 every simple ``validate`` action's schema through one
 :class:`~pyxsd.nvdl.schemas.NvdlSchemaLoader` into an immutable
 ``action_id -> CompiledCandidateSchema`` mapping.  The returned
@@ -39,10 +39,18 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
+from pyxsd.catalog.policy import CatalogResourcePolicy
+from pyxsd.catalog.records import ProviderRecord, TransformRecord
 from pyxsd.nvdl.candidates import CandidateBuilder, NvdlCandidate
 from pyxsd.nvdl.errors import NvdlConcurrencyError, NvdlDiagnostic
+from pyxsd.nvdl.extensions import (
+    BIND_TRANSFORM_NS,
+    ExtensionBinding,
+    ExtensionTransform,
+    NvdlExtensions,
+)
 from pyxsd.nvdl.interpretations import InterpretationBuilder, InterpretationSet
 from pyxsd.nvdl.model import (
     NvdlLimits,
@@ -61,19 +69,32 @@ from pyxsd.nvdl.sections import SectionBuilder, SectionSet
 from pyxsd.pipeline.adapters import (
     AdapterContext,
     AdapterInput,
+    BindingView,
+    TransformInput,
     ValidationOutcome,
     ValidationReport,
 )
 from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.pipeline.errors import AdapterExecutionError, PlanDefinitionError
-from pyxsd.pipeline.plans import GroupMode, GroupNode, ProcessingPlan, ValidateNode
-from pyxsd.pipeline.values import Validity
+from pyxsd.pipeline.plans import (
+    BindNode,
+    GateNode,
+    GroupMode,
+    GroupNode,
+    PlanNode,
+    ProcessingPlan,
+    TransformNode,
+    ValidateNode,
+)
+from pyxsd.pipeline.values import DocumentProvenance, Validity
 from pyxsd.xdm.nodes import NodeKind, XdmNode
 
 if TYPE_CHECKING:
     from pyxsd.catalog import Catalog, VerifiedResourceStore, XmlCatalogResolver
     from pyxsd.nvdl.adapters import CandidateAdapterRegistry, CandidateSchemaAdapter
+    from pyxsd.nvdl.extensions import ExtensionAction
     from pyxsd.nvdl.parser import XmlSource
+    from pyxsd.pipeline.actions import ActionAdapterRegistry, TransformFactory
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = [
@@ -92,8 +113,10 @@ def compile(
     uri_resolver: XmlCatalogResolver | None = None,
     adapters: CandidateAdapterRegistry | None = None,
     limits: NvdlLimits | None = None,
+    extensions: NvdlExtensions | None = None,
+    actions: ActionAdapterRegistry | None = None,
 ) -> NvdlProgram:
-    """Compile a strict NVDL script into a reusable :class:`NvdlProgram`.
+    """Compile an NVDL script into a reusable :class:`NvdlProgram`.
 
     The script is parsed and simplified once.  Every simple ``validate``
     action's schema is then loaded and compiled through one shared schema
@@ -108,9 +131,18 @@ def compile(
     (defined in ``pyxsd.nvdl.errors`` and not part of the supported export
     set), never a candidate-invalid verdict.
 
+    Strict syntax is the default. ``extensions=NvdlExtensions.BIND_TRANSFORM``
+    allows candidate-local bind and transform declarations. A transform
+    requires a catalog and a trusted provider factory supplied through
+    ``actions``. Compilation resolves declarations without running factories;
+    factories and catalog resource reads run only when an unblocked transform
+    executes.
+
     :raises CatalogDefinitionError: A catalog or store is supplied without
         the explicit underlying policy it needs.
     :raises NvdlScriptError: The script is malformed or inconsistent.
+    :raises ~pyxsd.pipeline.errors.PlanDefinitionError: A post-action's
+        catalog transform, provider factory, or required binding is unavailable.
     :raises CapabilityUnavailable: No adapter serves a schema language, or a
         required option is unsupported.
     :raises ResourcePolicyError: The effective policy refuses a read or parse.
@@ -127,9 +159,14 @@ def compile(
         limits=limits,
     )
     effective_limits = loader.limits
-    full = parse_script(source, resource_policy=loader.resource_policy, limits=effective_limits)
+    full = parse_script(
+        source,
+        resource_policy=loader.resource_policy,
+        limits=effective_limits,
+        extensions=extensions,
+    )
     simple = simplify_script(full, limits=effective_limits)
-    return NvdlProgram._from_simple(simple, loader=loader, limits=effective_limits)
+    return NvdlProgram._from_simple(simple, loader=loader, limits=effective_limits, actions=actions)
 
 
 class _RunGuard:
@@ -347,6 +384,128 @@ class NvdlDispatch:
         return self._identity
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedTransform:
+    declaration: ExtensionTransform
+    record: TransformRecord
+    provider: ProviderRecord
+    factory: TransformFactory
+    resource_policy: CatalogResourcePolicy
+    config_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CandidateBinding:
+    """The candidate and declaration needed to materialize an automatic binding."""
+
+    adapter_id: ClassVar[str] = "pyxsd.nvdl.bind"
+    extension_namespace: ClassVar[str] = BIND_TRANSFORM_NS
+    extension_kind: ClassVar[str] = "bind"
+    candidate: NvdlCandidate
+    declaration: ExtensionBinding
+
+    @property
+    def extension_source(self) -> str:
+        """The authored validate action for this candidate binding."""
+        return self.candidate.action_id
+
+    def bind(self, input: AdapterInput, context: AdapterContext) -> BindingView:
+        """Publish the candidate's validated XDM as the declared binding name."""
+        from pyxsd.nvdl.adapters import _bind_candidate
+
+        return _bind_candidate(self.candidate, self.declaration.name, input, context)
+
+
+@dataclass(frozen=True, slots=True)
+class _CandidateTransform:
+    """The candidate and catalog configuration needed to materialize a transform."""
+
+    adapter_id: ClassVar[str] = "pyxsd.nvdl.transform"
+    extension_namespace: ClassVar[str] = BIND_TRANSFORM_NS
+    extension_kind: ClassVar[str] = "transform"
+    candidate: NvdlCandidate
+    resolved: _ResolvedTransform
+    config_digest: str
+
+    @property
+    def extension_source(self) -> str:
+        """The authored validation and resolved catalog records for this transform."""
+        return (
+            f"{self.candidate.action_id} {self.resolved.record.id} via {self.resolved.provider.id}"
+        )
+
+    def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
+        """Run the registered catalog transform on the candidate's XDM.
+
+        Factory materialization and resource reads happen only when an
+        unblocked transform executes. Binding ports are restored to their
+        declared names for the provider. The provider output is re-derived
+        from the authoritative original document so the continuation output
+        stays candidate-local and never replaces the final document.
+        """
+        from pyxsd.catalog.records import ActionSpec
+
+        record = self.resolved.record
+        action = ActionSpec(context.action_id, "transform", {"transform": str(record.id)})
+        adapter = self.resolved.factory(
+            action=action,
+            record=record,
+            provider=self.resolved.provider,
+            settings=MappingProxyType(dict(record.settings)),
+            resource_policy=self.resolved.resource_policy,
+        )
+        candidate_document = input.document.replace_xdm(
+            (self.candidate.document,), action_id=self.candidate.action_id
+        )
+        prefix = f"nvdl/{self.candidate.candidate_id}/post/"
+        bindings = {name: input.bindings[f"{prefix}{name}"] for name in record.required_bindings}
+        candidate_context = AdapterContext(
+            context.action_id,
+            resource_policy=(
+                self.resolved.resource_policy
+                if context.resource_policy is None
+                else context.resource_policy
+            ),
+            budgets=context.budgets,
+            provenance=candidate_document.provenance,
+        )
+        derived = adapter.transform(
+            TransformInput(candidate_document, bindings, input.validated_views, input.occurrences),
+            candidate_context,
+        )
+        if type(derived) is not PipelineDocument:
+            raise AdapterExecutionError(
+                "catalog transform returned an unsupported result; expected PipelineDocument",
+                adapter_id=self.adapter_id,
+                reason="conversion",
+            )
+        if (
+            derived is candidate_document
+            or derived.provenance.action_id != context.action_id
+            or not any(
+                parent is candidate_document.provenance for parent in derived.provenance.parents
+            )
+        ):
+            raise AdapterExecutionError(
+                "catalog transform must return a fresh document derived from the candidate "
+                "input with this action ID",
+                adapter_id=self.adapter_id,
+                reason="provenance",
+            )
+        original = input.document.provenance
+        return PipelineDocument(
+            derived.xdm,
+            derived.format,
+            provenance=DocumentProvenance(
+                source=original.source, parents=(original,), action_id=context.action_id
+            ),
+            resources=derived.resources,
+        )
+
+
+_ResolvedPostAction = ExtensionBinding | _ResolvedTransform
+
+
 @dataclass(frozen=True, slots=True, init=False, eq=False)
 class NvdlProgram:
     """A reusable compiled NVDL script, independent of any one document.
@@ -365,6 +524,7 @@ class NvdlProgram:
     _loader: NvdlSchemaLoader
     _limits: NvdlLimits
     _compiled: Mapping[str, CompiledCandidateSchema]
+    _post_actions: Mapping[str, tuple[_ResolvedPostAction, ...]]
     _diagnostics: tuple[NvdlDiagnostic, ...]
     _schema_closure: tuple[SchemaResourceIdentity, ...]
     _identity: str
@@ -377,6 +537,7 @@ class NvdlProgram:
         loader: NvdlSchemaLoader,
         limits: NvdlLimits,
         compiled: Mapping[str, CompiledCandidateSchema],
+        post_actions: Mapping[str, tuple[_ResolvedPostAction, ...]],
         diagnostics: tuple[NvdlDiagnostic, ...],
         schema_closure: tuple[SchemaResourceIdentity, ...],
     ) -> None:
@@ -384,15 +545,33 @@ class NvdlProgram:
         object.__setattr__(self, "_loader", loader)
         object.__setattr__(self, "_limits", limits)
         object.__setattr__(self, "_compiled", MappingProxyType(dict(compiled)))
+        object.__setattr__(self, "_post_actions", MappingProxyType(dict(post_actions)))
         object.__setattr__(self, "_diagnostics", tuple(diagnostics))
         object.__setattr__(self, "_schema_closure", tuple(schema_closure))
         identity = _program_identity(simple, limits, compiled, schema_closure, diagnostics)
+        if post_actions:
+            identity = _digest(
+                (
+                    identity,
+                    tuple(
+                        (action_id, post.config_digest)
+                        for action_id, declarations in sorted(post_actions.items())
+                        for post in declarations
+                        if isinstance(post, _ResolvedTransform)
+                    ),
+                )
+            )
         object.__setattr__(self, "_identity", identity)
         object.__setattr__(self, "_run_guard", _RunGuard(identity))
 
     @classmethod
     def _from_simple(
-        cls, simple: SimpleNvdlScript, *, loader: NvdlSchemaLoader, limits: NvdlLimits
+        cls,
+        simple: SimpleNvdlScript,
+        *,
+        loader: NvdlSchemaLoader,
+        limits: NvdlLimits,
+        actions: ActionAdapterRegistry | None = None,
     ) -> NvdlProgram:
         """Build a program from a simplified script through *loader*.
 
@@ -408,13 +587,18 @@ class NvdlProgram:
         bytes.
         """
         entries: dict[str, CompiledCandidateSchema] = {}
+        post_actions: dict[str, tuple[_ResolvedPostAction, ...]] = {}
         by_reference: dict[tuple[object, ...], CompiledCandidateSchema] = {}
         for mode_name, mode in simple.modes.items():
             for rule_index, rule in enumerate(mode.rules):
                 for action_index, action in enumerate(rule.actions):
+                    action_id = f"{mode_name}/rule{rule_index + 1}/{action.kind}-{action_index + 1}"
+                    if action.extensions:
+                        post_actions[action_id] = _resolve_post_actions(
+                            action_id, action.extensions, loader.resource_policy, actions
+                        )
                     if action.kind != "validate":
                         continue
-                    action_id = f"{mode_name}/rule{rule_index + 1}/{action.kind}-{action_index + 1}"
                     reference = cast(SchemaReference, action.schema)
                     attribute_mode = rule.match == "attributes"
                     if reference.uri is None:
@@ -448,6 +632,7 @@ class NvdlProgram:
             loader=loader,
             limits=limits,
             compiled=entries,
+            post_actions=post_actions,
             diagnostics=diagnostics,
             schema_closure=_program_closure(entries),
         )
@@ -514,7 +699,12 @@ class NvdlProgram:
         any other dispatch is rejected.  Without a dispatch one is composed
         for ``document`` (again without validating).  A dispatch with
         candidates becomes one terminal ``all`` group of candidate validate
-        nodes in dispatch order; a dispatch with none becomes the single
+        nodes in dispatch order. Opt-in post-actions are planned alongside
+        their candidate's validation in a local group without contributing
+        to its validity; their adapters execute candidate-locally when the
+        plan runs, gated on the candidate validation by default, and publish
+        named bindings and transform outputs without replacing the original
+        or final document. A dispatch with no candidates becomes the single
         internal ``nvdl/no-duties`` validate node, because an empty group is
         not a valid processing plan.
 
@@ -548,7 +738,7 @@ class NvdlProgram:
                 _NoDutiesValidator(config_digest, dispatch.document, run_guard=self._run_guard),
             )
             return ProcessingPlan({node.id: node}, node.id)
-        nodes: dict[str, ValidateNode | GroupNode] = {}
+        nodes: dict[str, PlanNode] = {}
         children: list[str] = []
         for candidate in dispatch.candidates:
             compiled = self._compiled[candidate.action_id]
@@ -568,10 +758,92 @@ class NvdlProgram:
             )
             node_id = f"nvdl/{candidate.candidate_id}"
             nodes[node_id] = ValidateNode(node_id, "input", validator)
+            post_actions = self._post_actions.get(candidate.action_id)
+            if post_actions:
+                node_id = _plan_post_actions(nodes, node_id, candidate, post_actions)
             children.append(node_id)
         group = GroupNode("group", GroupMode.ALL, children)
         nodes[group.id] = group
         return ProcessingPlan(nodes, group.id)
+
+
+def _resolve_post_actions(
+    action_id: str,
+    declarations: tuple[ExtensionAction, ...],
+    policy: ResourcePolicy | None,
+    registry: ActionAdapterRegistry | None,
+) -> tuple[_ResolvedPostAction, ...]:
+    from pyxsd.pipeline.actions import ActionAdapterRegistry, _factory, _resolve_action_record
+
+    registry = ActionAdapterRegistry() if registry is None else registry
+    bindings = {post.name for post in declarations if isinstance(post, ExtensionBinding)}
+    resolved: list[_ResolvedPostAction] = []
+    for post in declarations:
+        if isinstance(post, ExtensionBinding):
+            resolved.append(post)
+            continue
+        post_id = f"{action_id}/post/{post.name}"
+        if not isinstance(policy, CatalogResourcePolicy):
+            raise PlanDefinitionError(f"{post_id!r}: a post-action transform requires a catalog")
+        record = _resolve_action_record(policy.catalog, post.ref, TransformRecord, post_id)
+        provider = _resolve_action_record(policy.catalog, record.provider, ProviderRecord, post_id)
+        factory = _factory(registry.transforms, str(provider.id), "transform provider", post_id)
+        for name in record.required_bindings:
+            if name not in bindings:
+                raise PlanDefinitionError(f"{post_id!r}: missing candidate binding {name!r}")
+        config_digest = _digest(
+            tuple(
+                (str(item.id), getattr(item.provenance, "sha256", None))
+                for item in (record, provider)
+            )
+        )
+        resolved.append(_ResolvedTransform(post, record, provider, factory, policy, config_digest))
+    return tuple(resolved)
+
+
+def _plan_post_actions(
+    nodes: dict[str, PlanNode],
+    validation: str,
+    candidate: NvdlCandidate,
+    declarations: tuple[_ResolvedPostAction, ...],
+) -> str:
+    prefix = f"{validation}/post"
+    gate = GateNode(f"{validation}/valid", validation)
+    bindings = {
+        post.name: f"{prefix}/{post.name}"
+        for post in declarations
+        if isinstance(post, ExtensionBinding)
+    }
+    post_nodes: list[BindNode | TransformNode] = []
+    for post in declarations:
+        if isinstance(post, ExtensionBinding):
+            node: BindNode | TransformNode = BindNode(
+                bindings[post.name],
+                validation,
+                _CandidateBinding(candidate, post),
+                gates=(gate.id,),
+            )
+        else:
+            declaration = post.declaration
+            # The adapter descriptor holds the candidate document. The
+            # pipeline's input port remains the authoritative original.
+            node = TransformNode(
+                f"{prefix}/{declaration.name}",
+                "input",
+                _CandidateTransform(candidate, post, post.config_digest),
+                gates=(gate.id,) if declaration.require_valid else (),
+                bindings=tuple(bindings[name] for name in post.record.required_bindings),
+            )
+        post_nodes.append(node)
+    if any(node.gates for node in post_nodes):
+        nodes[gate.id] = gate
+        children = (gate.id, *(node.id for node in post_nodes))
+    else:
+        children = tuple(node.id for node in post_nodes)
+    nodes.update((node.id, node) for node in post_nodes)
+    local = GroupNode(f"{validation}/local", GroupMode.ALL, (validation,), _post_actions=children)
+    nodes[local.id] = local
+    return local.id
 
 
 def _reference_key(

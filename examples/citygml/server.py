@@ -19,13 +19,13 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .common.schemas import compile_schema
-from .common.sources import CACHE_ROOT, SETUP_HINT
+from .common.sources import SETUP_HINT, resolve_sample
 from .plan_svg import collect_buildings, render_plan
 
 MAX_XML_BYTES = 8 * 1024 * 1024
 SVG_TYPE = "image/svg+xml"
 PNG_TYPE = "image/png"
-BUILDING_ROOT = CACHE_ROOT / "citygml-schemas/citygml/examples/2.0/building"
+SAMPLE_SECTION = "citygml-samples"
 
 
 def _plot_png(document: Any, destination: Path) -> Path:
@@ -34,10 +34,14 @@ def _plot_png(document: Any, destination: Path) -> Path:
     return plot_city_3d(document, destination)
 
 
+def _sample_path(lod: int) -> str:
+    return f"citygml/examples/2.0/building/Building_LOD{lod}-EPSG25832.gml"
+
+
 def _default_samples() -> dict[str, dict]:
     return {
         f"lod{lod}": {
-            "path": BUILDING_ROOT / f"Building_LOD{lod}-EPSG25832.gml",
+            "source": (SAMPLE_SECTION, _sample_path(lod)),
             "renderer": render_plan,
             "media_type": SVG_TYPE,
             "note": f"OGC LOD{lod} building; known stock schema findings",
@@ -233,8 +237,12 @@ def create_app(
             if output is None:
                 raise HTTPException(400, "Unknown output format")
         try:
-            with Path(spec["path"]).open("rb") as source:
-                data = source.read(MAX_XML_BYTES + 1)
+            source_path = spec.get("path")
+            if source_path is not None:
+                with Path(source_path).open("rb") as source:
+                    data = source.read(MAX_XML_BYTES + 1)
+            else:
+                data = resolve_sample(*spec["source"]).read_bytes()
             if len(data) > MAX_XML_BYTES:
                 raise HTTPException(413, "XML exceeds the 8 MB limit")
             with application.state.schema_lock:

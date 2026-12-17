@@ -255,6 +255,12 @@ class _Run:
         self._views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
         self._binding_provenance: dict[str, DocumentProvenance] = {}
         self._receipts: dict[str, SinkReceipt] = {}
+        self._post_action_ids = {
+            post
+            for node in plan.nodes.values()
+            if isinstance(node, GroupNode)
+            for post in node._post_actions
+        }
 
     def preflight(self, destinations: Mapping[str, Destination] | None) -> None:
         if destinations is None:
@@ -374,11 +380,24 @@ class _Run:
             if resources is None
             else tuple((resource.uri, resource.sha256) for resource in resources.resources)
         )
+        diagnostics: list[str] = []
+        for node_id, action in self._actions.items():
+            node = self.plan.nodes.get(node_id)
+            adapter = getattr(node, "adapter", None)
+            namespace = getattr(adapter, "extension_namespace", None)
+            if namespace is None:
+                continue
+            assert adapter is not None
+            kind = adapter.extension_kind
+            source = adapter.extension_source
+            diagnostics.append(
+                f"{namespace}: {kind} {node_id} from {source} [{action.status.value}]"
+            )
         return RunProvenance(
             self.plan.identity,
             hashes,
             tuple(self._adapter_ids),
-            (),
+            tuple(diagnostics),
         )
 
     def _next_sequence(self) -> int:
@@ -553,6 +572,8 @@ class _Run:
                         and child_result.validity is Validity.VALID
                     ):
                         stopped = True
+                for post_action in node._post_actions:  # noqa: UP028 - send() receives results
+                    yield post_action
             except Exception as error:
                 self._record(node.id, _failed(node.id, _failure_cause(error)))
                 raise
@@ -608,7 +629,21 @@ class _Run:
             if dependency_result is not None and dependency_result.status is ActionStatus.BLOCKED:
                 final = _blocked(node.id, dependency_result.node_id)
             else:
-                final = self._leaf_result(node, dependency_result)
+                if isinstance(node, BindNode) and node.gates:
+                    blocked_upstream, blocking_gate = yield from self._gate_check(node.gates)
+                else:
+                    blocked_upstream, blocking_gate = None, None
+                if blocked_upstream is not None:
+                    final = _blocked(node.id, blocked_upstream)
+                elif blocking_gate is not None:
+                    final = ActionResult(
+                        node.id,
+                        ActionStatus.BLOCKED,
+                        Validity.NOT_EVALUATED,
+                        reason=f"blocked by gate {blocking_gate!r} ({Validity.INVALID})",
+                    )
+                else:
+                    final = self._leaf_result(node, dependency_result)
 
         self._memo[node_id] = final
         self._record(node_id, final)
@@ -879,6 +914,19 @@ class _Run:
             )
         return view
 
+    def _gate_check(
+        self, gates: tuple[str, ...]
+    ) -> Generator[str, Any, tuple[str | None, str | None]]:
+        blocked_upstream = None
+        blocking_gate = None
+        for gate_id in sorted(gates):
+            action = yield gate_id
+            if action.status is ActionStatus.BLOCKED and blocked_upstream is None:
+                blocked_upstream = action.node_id
+            if action.validity is Validity.INVALID and blocking_gate is None:
+                blocking_gate = gate_id
+        return blocked_upstream, blocking_gate
+
     def _transform_gen(self, node: TransformNode) -> Generator[str, Any, ActionResult]:
         blocked_dependencies = []
         for dependency in sorted(node.dependencies[len(node.gates) :]):
@@ -888,14 +936,7 @@ class _Run:
         if blocked_dependencies:
             return _blocked(node.id, blocked_dependencies[0])
 
-        blocking_gate = None
-        blocked_upstream = None
-        for gate_id in sorted(node.gates):
-            action = yield gate_id
-            if action.status is ActionStatus.BLOCKED and blocked_upstream is None:
-                blocked_upstream = action.node_id
-            if action.validity is Validity.INVALID and blocking_gate is None:
-                blocking_gate = gate_id
+        blocked_upstream, blocking_gate = yield from self._gate_check(node.gates)
         if blocked_upstream is not None:
             return _blocked(node.id, blocked_upstream)
         if blocking_gate is not None:
@@ -931,8 +972,12 @@ class _Run:
             provenance=document.provenance,
             prepare=prepare,
         )
-        self._documents[node.id] = self.final_document = derived
-        return ActionResult(node.id, ActionStatus.EXECUTED, Validity.NOT_EVALUATED)
+        self._documents[node.id] = derived
+        if node.id not in self._post_action_ids:
+            self.final_document = derived
+        return ActionResult(
+            node.id, ActionStatus.EXECUTED, Validity.NOT_EVALUATED, document=derived
+        )
 
     def _sink_result(self, node: SinkNode) -> ActionResult:
         source = self.plan.nodes.get(node.source)

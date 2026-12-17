@@ -106,3 +106,25 @@ def test_docs_describe_family_servers_not_domain_dispatch():
             "/validate/{domain}",
         ):
             assert forbidden not in text, f"{title} still contains {forbidden!r}"
+
+
+def test_rendering_docs_name_every_catalog_backed_family() -> None:
+    guide = GUIDE.read_text(encoding="utf-8")
+    flat = " ".join(guide.split()).lower()
+    assert "official catalog" in flat
+    assert "verified" in flat
+    assert "sources.toml" in flat
+    for family in FAMILIES:
+        assert f"examples/{family}" in guide
+        readme = (EXAMPLES / family / "README.md").read_text(encoding="utf-8")
+        assert "catalog" in readme.lower(), family
+        assert "sources.toml" in readme, family
+        sources = " ".join(
+            (EXAMPLES / family / "SOURCES.md").read_text(encoding="utf-8").split()
+        ).lower()
+        assert "official catalog" in sources, family
+        assert "catalog manifest" in sources, family
+    for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        for family in ("MusicXML", "BPMN", "CityGML", "OpenDRIVE", "XRechnung"):
+            assert family in text, (relative, family)

@@ -60,6 +60,7 @@ from pyxsd.resource_policy import (
 )
 
 if TYPE_CHECKING:
+    from pyxsd.catalog.registry import Catalog
     from pyxsd.pipeline.adapters import (
         BindingAdapter,
         ImportAdapter,
@@ -400,6 +401,24 @@ def _factory(table: Mapping[str, _Factory], key: str, category: str, action_id: 
         raise PlanDefinitionError(f"{action_id!r}: unknown {category} {key!r}") from None
 
 
+def _resolve_action_record(
+    catalog: Catalog,
+    ref: str | CatalogRef,
+    kind: type[_Record],
+    action_id: str,
+    *,
+    namespace: str | None = None,
+) -> _Record:
+    try:
+        parsed = CatalogRef.parse(ref, namespace) if isinstance(ref, str) else ref
+        record = catalog.resolve(parsed)
+    except (CatalogError, KeyError) as exc:
+        raise PlanDefinitionError(f"{action_id!r}: cannot resolve {ref!s}") from exc
+    if not isinstance(record, kind):
+        raise PlanDefinitionError(f"{action_id!r}: {ref!s} is not a {kind.__name__}")
+    return record
+
+
 def _text(action: ActionSpec, field: str, default: str = "") -> str:
     return cast(str, action.values.get(field, default))
 
@@ -610,18 +629,9 @@ class _ProfileActions:
         self.draft = _DraftAdapter()
 
     def record(self, ref: str | CatalogRef, kind: type[_Record], action_id: str) -> _Record:
-        try:
-            parsed = (
-                CatalogRef.parse(ref, self.profile.base_id.namespace)
-                if isinstance(ref, str)
-                else ref
-            )
-            record = self.policy.catalog.resolve(parsed)
-        except (CatalogError, KeyError) as exc:
-            raise PlanDefinitionError(f"{action_id!r}: cannot resolve {ref!s}") from exc
-        if not isinstance(record, kind):
-            raise PlanDefinitionError(f"{action_id!r}: {ref!s} is not a {kind.__name__}")
-        return record
+        return _resolve_action_record(
+            self.policy.catalog, ref, kind, action_id, namespace=self.profile.base_id.namespace
+        )
 
     def compile(
         self, *, has_appended_validations: bool = False, materialize: bool = True

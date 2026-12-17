@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+from examples.musicxml.common import sources as musicxml_sources
 
 from pyxsd.binding import ParseModes
 from pyxsd.cli import parse_transform_call, resolve_transform_class
@@ -18,7 +19,6 @@ from pyxsd.schema import Schema
 EXAMPLES = Path(__file__).parent.parent / "examples"
 DOCX_SCHEMA = EXAMPLES / "docx" / "schemas" / "wml.xsd"
 GPX_SCHEMA = EXAMPLES / "gpx" / "schemas" / "gpx.xsd"
-MUSICXML_SCHEMA = EXAMPLES / "musicxml" / ".cache" / "musicxml-schemas" / "schema" / "musicxml.xsd"
 
 requires_docx_schemas = pytest.mark.skipif(
     not DOCX_SCHEMA.exists(),
@@ -28,9 +28,19 @@ requires_gpx_schemas = pytest.mark.skipif(
     not GPX_SCHEMA.exists(),
     reason="run examples/gpx/download_schemas.py to fetch the GPX schema",
 )
+
+
+def _musicxml_schema_ready() -> bool:
+    try:
+        musicxml_sources.resource("musicxml-schema")
+    except FileNotFoundError:
+        return False
+    return True
+
+
 requires_musicxml_schemas = pytest.mark.skipif(
-    not MUSICXML_SCHEMA.exists(),
-    reason="run examples/musicxml/download_sources.py to install the pinned MusicXML schema",
+    not _musicxml_schema_ready(),
+    reason=musicxml_sources.SETUP_HINT,
 )
 
 # A minimal GPX 1.1 subset carrying only what TrackStats reads. The
@@ -105,15 +115,16 @@ class TestMusicXMLExample:
 
     @requires_musicxml_schemas
     def test_real_score_validates_and_summarizes(self, tmp_path):
-        document, output = _run(
-            "musicxml",
-            EXAMPLES / "musicxml" / "instance.xml",
-            MUSICXML_SCHEMA,
-            "NoteStats()",
-            tmp_path,
-            mode=ParseModes.NAMESPACED,
-            output_name="note-stats.xml",
-        )
+        with musicxml_sources.materialize("musicxml-schema") as schema_path:
+            document, output = _run(
+                "musicxml",
+                EXAMPLES / "musicxml" / "instance.xml",
+                schema_path,
+                "NoteStats()",
+                tmp_path,
+                mode=ParseModes.NAMESPACED,
+                output_name="note-stats.xml",
+            )
         assert not document.report.has_errors
 
         root = ET.parse(output).getroot()

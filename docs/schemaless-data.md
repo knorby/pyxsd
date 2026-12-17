@@ -1,49 +1,58 @@
-# Schemaless XML, native JSON, and native TOML
+# Schemaless XML, native JSON, native TOML, and native YAML
 
 ```{eval-rst}
 .. meta::
-   :description: Load XML without a grammar, keep native JSON or TOML values, type and profile any input, expose native XDM to XSLT 3.0, project JSON or TOML into XML explicitly, and project TOML into JSON with an explicit policy; JSON Schema/OpenAPI guidance evaluates a JSON document.
+   :description: Load XML without a grammar, keep native JSON, TOML, or YAML values, type and profile any input, expose native XDM to XSLT 3.0, project JSON or TOML into XML explicitly, and project TOML or YAML with an explicit policy; JSON Schema/OpenAPI guidance evaluates a JSON document.
 ```
 
 `pyxsd.schemaless` is the schema-optional document family. "Schemaless" means
 that XSD or RELAX NG is not required to ingest the document; it does not mean
-that constraints are impossible. Three document types keep the input models
+that constraints are impossible. Four document types keep the input models
 apart:
 
 - `SchemalessDocument` owns an editable lexical XML tree;
 - `JsonDocument` owns native JSON data and addresses it with RFC 6901 JSON
   Pointers;
 - `TomlDocument` owns a native TOML root table and addresses it with the same
-  RFC 6901 pointer syntax.
+  RFC 6901 pointer syntax;
+- `YamlDocument` owns one safe native YAML 1.1 value and addresses its
+  mappings and sequences with RFC 6901 pointer syntax; `YamlStream` holds the
+  documents and source slices of one multi-document stream.
 
 None of the types converts another's values unless an explicit mapping or
 projection policy asks for it. XPath and XML occurrence paths address the XML
-tree; pointers address the JSON or TOML value. See {doc}`data-model` for the
-shared storage rules and {doc}`validation` for reports and locations.
+tree; pointers address the JSON, TOML, or YAML value. See {doc}`data-model`
+for the shared storage rules and {doc}`validation` for reports and locations.
 
 ## Install and choose a representation
 
 The base installation includes schemaless XML, native JSON, native TOML, and
-explicit XML and JSON projection. JSON Schema and OpenAPI guidance are
-optional and evaluate a JSON document; native TOML reaches schema evaluation
-only after its explicit JSON projection. A schema-guided XML mapping also
-takes a JSON document.
+explicit XML and JSON projection. Native YAML is the optional `pyxsd[yaml]`
+extra; JSON Schema and OpenAPI guidance are optional and evaluate a JSON
+document; native TOML reaches schema evaluation only after its explicit JSON
+projection. A schema-guided XML mapping also takes a JSON document.
 
 ```bash
 pip install pyxsd                    # schemaless XML/JSON/TOML and explicit projection
+pip install 'pyxsd[yaml]'            # adds native YAML documents and streams
 pip install 'pyxsd[jsonschema]'      # adds JSON Schema and OpenAPI guidance
 pip install 'pyxsd[mcp-all]'         # adds the optional JSON Schema capability to the MCP set
 ```
 
 Native XML, native JSON, and native TOML work without `jsonschema`; the import
 stays lazy until an operation asks for schema guidance. The optional extra is
-`jsonschema>=4.25,<5`.
+`jsonschema>=4.25,<5`. Native YAML uses PyYAML through the separate optional
+`pyxsd[yaml]` extra (`PyYAML>=6`): PyYAML is imported lazily only when a YAML
+operation runs, and importing `pyxsd.schemaless` never imports `yaml`.
+Missing PyYAML raises `CapabilityUnavailable` with code `yaml-unavailable`,
+the message naming the `pyxsd[yaml]` extra, and remediation to install it.
 
 | Input | Document | Authoritative storage | Primary transform route |
 | --- | --- | --- | --- |
 | XML without a grammar | `SchemalessDocument` | Expanded names, attributes, ordered children, text and tails | Untyped nodes from `to_xdm()`; `xpath()`; XSLT |
 | JSON text or Python data | `JsonDocument` | Native mappings, lists, `int`/`Decimal`, booleans, strings, and null | Maps, arrays, and atomics from `to_xdm()`; XSLT 3.0 |
 | TOML text or Python data | `TomlDocument` | Native tables, arrays, strings, booleans, signed 64-bit integers, binary64 floats, and local or offset temporals | Maps, arrays, and atomics from `to_xdm()`; XSLT 3.0 |
+| YAML text, bytes, or stream | `YamlDocument` / `YamlStream` | YAML 1.1 safe native scalars, sequences, and scalar-key mappings | Maps, arrays, atomics, and empty sequences from `to_xdm()`; explicit JSON projection; `YamlImportAdapter` |
 | Native JSON or TOML that must be XML | `SchemalessDocument` from `to_xml()` | Projected lexical XML | Node-oriented XSLT, including XSLT 2.0 |
 
 ## Schemaless XML
@@ -573,6 +582,345 @@ projected = from_toml("at = 1979-05-27T07:32:00Z").to_json_document(
 )
 validated = from_data(projected.to_data(), json_schema=schema, format_assertion=True)
 assert validated.is_valid
+```
+
+## Native YAML
+
+Native YAML is separate from XML, JSON, and TOML. `from_yaml()` decodes
+exactly one YAML document from text, bytes, `bytearray`, `memoryview`, or a
+readable text or byte stream; `from_yaml_stream()` decodes zero or more
+documents into an immutable `YamlStream`. Input text is YAML content, never a
+path. Binary input must be strict UTF-8, and a leading byte order mark (BOM)
+is removed. A stream's string `name` becomes `source`; anonymous text, bytes,
+unnamed streams, and directly supplied native values use `"<memory>"`.
+
+`YamlDocument` exposes `source`, zero-based `index` in its stream, and
+`report` as a `YamlDocumentReport(index, source, line, column)`. That report
+is a source report with the root node's one-based mark when known, not a
+validation report; YAML has no schema validation, `is_valid`, or schema
+report. `YamlStream` is a frozen sequence whose parallel `documents`,
+`reports`, and `source_indexes` tuples describe the same input; each source
+index records the document's exact UTF-8 source slice and SHA-256 digest, and
+its `span()`/`extract()` methods return `None` because YAML has no XML element
+paths. `YamlDocument.to_data()` returns an independent deep copy of native
+storage, and `value_at(pointer)` applies RFC 6901 syntax to supported mappings
+and sequences: `~0` and `~1` escape `~` and `/`, array members use canonical
+zero-based indices, and mapping keys match by native scalar value. Only exact
+string keys can be addressed by a pointer token, so non-string scalar keys are
+not stringified. Pointer failures derive from both `TypeError` and `ValueError`
+with `code` equal to `invalid-yaml-pointer` or `unknown-yaml-pointer`; messages
+name YAML pointers. A YAML document has no XML, JSON, or TOML conversion
+methods such as `to_xml()`, `to_json()`, or `to_toml()`.
+
+### Safe YAML 1.1 values and limits
+
+PyYAML is imported lazily only by YAML decoding. `NativeYamlValue` is the safe
+native value type: nulls, booleans, integers, binary64 floats, strings,
+`!!binary` bytes, dates, date-times, lists, and scalar-key mappings. The
+loader is a local `yaml.SafeLoader` subclass built for the call; it registers
+no Python/object constructors and never mutates the global SafeLoader classes. Scalar behavior
+is YAML 1.1: `yes`/`no`/`on`/`off` and `true`/`false` spellings are booleans;
+integers include binary, hexadecimal, leading-zero octal, underscores, and
+sexagesimal forms; floats include finite binary64 values, `.inf`, `-.inf`, and
+`.nan`; timestamps become `date` or `datetime`; `!!binary` becomes `bytes`;
+and null spellings become `None`. Mapping keys may be these scalar values.
+
+The safe model rejects duplicate mapping keys, unknown or unsupported tags
+(including Python tags, merge keys `<<`, `!!omap`, `!!pairs`, and custom
+tags), sets, complex mapping keys, and recursive aliases with one-based source
+marks. Acyclic aliases preserve shared native containers without expanding an
+alias graph exponentially; copies preserve sharing within one result without
+exposing mutable document storage. `from_yaml()` requires exactly one YAML
+document, rejecting empty inputs and streams with additional documents;
+`from_yaml_stream()` returns one `YamlDocument` per document, including a null
+document for an empty document marker.
+
+`YamlLimits` supplies optional inclusive budgets. Every field defaults to
+`None`, which leaves that budget unset; each set value must be a positive
+integer and booleans are rejected. Exceeding a budget raises
+`YamlLimitError`, and malformed or unsupported YAML raises `YamlParseError`
+with `source`, optional `line`/`column`, and the parser failure preserved as
+its cause.
+
+| `YamlLimits` field | Default | Counts |
+| --- | --- | --- |
+| `max_bytes` | `None` | Input bytes: UTF-8 text bytes, buffer length, or stream bytes read once |
+| `max_documents` | `None` | Documents in a stream |
+| `max_aliases` | `None` | Alias references across the input |
+| `max_depth` | `None` | Nesting depth with each document root at depth one, following aliases at their occurrence |
+| `max_nodes` | `None` | Distinct scalar, sequence, and mapping nodes across all documents; aliases are references, not new nodes |
+| `max_mapping_entries` | `None` | Entry count of each mapping |
+| `max_scalar_bytes` | `None` | Decoded scalar content bytes: UTF-8 string length, decoded `!!binary` byte length, or UTF-8 length of other scalar text |
+| `max_projection_values` | `None` | Output budget used by `to_json_document()` |
+
+`CapabilityUnavailable` from the pipeline errors family reports a missing
+PyYAML with code `yaml-unavailable`; the message names the optional extra
+`pyxsd[yaml]` (`PyYAML>=6`) and carries remediation to install it. Importing
+`pyxsd.schemaless` or `pyxsd.pipeline` never imports `yaml`; the base import
+stays free of PyYAML, and the missing-dependency error is raised lazily only
+when a YAML operation runs.
+
+```python
+from pyxsd.schemaless import YamlParseError, from_yaml, from_yaml_stream
+
+document = from_yaml(
+    "enabled: yes\n"
+    "count: 0777\n"
+    "ratio: .inf\n"
+    "day: 2001-12-14\n"
+    "payload: !!binary SGVsbG8=\n"
+    "items: [1, null]\n"
+)
+assert document.source == "<memory>"
+assert document.index == 0
+assert (document.report.line, document.report.column) == (1, 1)
+assert document.value_at("/enabled") is True
+assert document.value_at("/count") == 511
+assert document.value_at("/day").isoformat() == "2001-12-14"
+assert document.value_at("/payload") == b"Hello"
+
+stream = from_yaml_stream("---\na: 1\n---\nb: 2\n")
+assert len(stream) == 2
+assert [item.to_data() for item in stream.documents] == [{"a": 1}, {"b": 2}]
+assert [report.index for report in stream.reports] == [0, 1]
+assert all(index.source == "<memory>" for index in stream.source_indexes)
+
+rejected = []
+for source in (
+    "a: 1\na: 2\n",
+    "a: &shared\n  b: *shared\n",
+    "value: !!set {a, b}\n",
+    "? [one, two]\n: value\n",
+):
+    try:
+        from_yaml(source)
+    except YamlParseError as parse_error:
+        assert parse_error.source == "<memory>"
+        assert parse_error.line is not None and parse_error.column is not None
+        rejected.append(parse_error)
+    else:
+        raise AssertionError("duplicate, recursive, set, or complex YAML must be rejected")
+assert len(rejected) == 4
+```
+
+### Native YAML as XDM
+
+`YamlDocument.to_xdm()` converts the owned native value into an XDM 3.1
+sequence with an iterative walk. `None` becomes the empty sequence; a scalar
+becomes one atomic of its exact YAML 1.1 kind; a sequence becomes an
+`XdmArray` whose members are XDM sequences, so nested arrays and null members
+keep their nesting; and a scalar-key mapping becomes an `XdmMap` with atomic
+keys in host iteration order. A null mapping key is rejected because XDM has
+no null atomic. Shared acyclic alias containers convert once and the immutable
+XDM containers are shared by every address; a cycle raises `YamlParseError`.
+Directly constructed values outside the safe native model raise `TypeError`
+naming the RFC 6901 pointer of the supported mapping or sequence being
+visited, including sets, complex keys, and unknown scalar types.
+
+| YAML value | XDM item |
+| --- | --- |
+| Null | Empty sequence |
+| Boolean | `xs:boolean` |
+| Integer | `xs:integer` |
+| Finite or non-finite binary64 float | `xs:double` |
+| String | `xs:string` |
+| `!!binary` bytes | `xs:base64Binary` |
+| Date | `xs:date` |
+| Timestamp | `xs:dateTime` with an offset exactly when the native value has one |
+
+YAML timestamps accept offsets beyond the XSD `±14:00` range. This wide
+offset normalization applies only to XDM conversion: native storage and the
+JSON projection policy keep the original offset, while XDM converts only an
+out-of-range offset to the same instant in UTC, including at the first and
+last `datetime` boundaries. An in-range offset keeps its offset, and a local
+timestamp never gains one.
+
+```python
+import math
+
+from pyxsd.schemaless import from_yaml
+from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap
+
+document = from_yaml(
+    "enabled: yes\n"
+    "count: 0777\n"
+    "ratio: .inf\n"
+    "day: 2001-12-14\n"
+    "at: 1979-05-27T07:32:00+17:30\n"
+    "payload: !!binary SGVsbG8=\n"
+    "items: [1, null]\n"
+    "1: one\n"
+)
+[root] = document.to_xdm()
+assert isinstance(root, XdmMap)
+assert root.get(XdmAtomic.string("enabled")) == (XdmAtomic.boolean(True),)
+assert root.get(XdmAtomic.string("count")) == (XdmAtomic.integer(511),)
+assert root.get(XdmAtomic.string("day"))[0].type_name == ("{http://www.w3.org/2001/XMLSchema}date")
+assert root.get(XdmAtomic.string("at"))[0].lexical == "1979-05-26T14:02:00Z"
+assert root.get(XdmAtomic.string("payload"))[0].value.to_bytes() == b"Hello"
+items = root.get(XdmAtomic.string("items"))[0]
+assert isinstance(items, XdmArray)
+assert items.members == ((XdmAtomic.integer(1),), ())
+assert isinstance(root.get(XdmAtomic.integer(1))[0], XdmAtomic)
+assert root.get(XdmAtomic.integer(1)) == (XdmAtomic.string("one"),)
+assert math.isinf(float(root.get(XdmAtomic.string("ratio"))[0].value))
+```
+
+### Explicit native YAML JSON projection
+
+`YamlDocument.to_json_document(projection=None)` builds a new, independent
+`JsonDocument` with the same `source`, retaining JSON-compatible strings,
+booleans, integers, finite floats, nulls, lists, and string-keyed mappings.
+`YamlJsonProjection` is an immutable policy whose four independent fields all
+default to `"reject"`:
+
+| `YamlJsonProjection` field | Opt-in | Encoding |
+| --- | --- | --- |
+| `binary` | `"base64"` | Standard base64 ASCII string for `!!binary` bytes, with no line breaks |
+| `temporals` | `"iso8601"` | ISO 8601 string preserving the clock, fraction, and numeric offset; UTC is canonical `Z`, and local values gain no offset |
+| `non_finite` | `"string"` | `"NaN"`, `"Infinity"`, or `"-Infinity"` |
+| `scalar_keys` | `"string"` | Canonical text for non-string mapping keys: strings unchanged, booleans `true`/`false`, null `null`, integers base 10, finite floats Python's shortest round-trip spelling, non-finite floats `NaN`/`Infinity`/`-Infinity`, bytes standard base64, dates and date-times ISO 8601 (UTC `Z`); a collision with another key is rejected |
+
+Enabling one opt-in leaves the other kinds rejected. By default every binary,
+temporal, non-finite float, non-string mapping key, and unsupported value is
+rejected with a `YamlProjectionError` whose `report` carries one
+`yaml-json-projection` error at the first rejected value's exact
+`DataLocation` and pointer in document order. Complex mapping keys are
+reported at the mapping location without inventing a pointer. Sets, complex
+keys, unknown native kinds, and cycles are always rejected. A non-policy
+projection argument raises `TypeError`.
+
+Projection and native reads preserve alias sharing within each result.
+Copies remain independent of the document and of each other. The
+`max_projection_values` budget configured in `YamlLimits` at parse time
+counts every value as expanded, including each address of a shared container.
+JSON serialization, XDM and XML conversion, and typed reads with pointer pins
+use the same budget when expanding shared containers. With no explicit
+budget, those operations default to 10,000 expanded values for projections
+with shared containers. Exceeding either budget raises `YamlLimitError`.
+
+Projection is the route from YAML to JSON Schema: pass `projected.to_data()`
+to `from_data(..., json_schema=...)`. To bound that separate operation on
+data that can contain aliases, also pass `limits=JsonLimits(max_values=...)`.
+
+```python
+from pyxsd.schemaless import (
+    YamlJsonProjection,
+    YamlProjectionError,
+    from_data,
+    from_yaml,
+)
+
+source = from_yaml("when: 1979-05-27T07:32:00Z\npayload: !!binary SGVsbG8=\nratio: .nan\n1: one\n")
+projected = source.to_json_document(
+    YamlJsonProjection(
+        binary="base64",
+        temporals="iso8601",
+        non_finite="string",
+        scalar_keys="string",
+    )
+)
+assert projected.to_data() == {
+    "when": "1979-05-27T07:32:00Z",
+    "payload": "SGVsbG8=",
+    "ratio": "NaN",
+    "1": "one",
+}
+validated = from_data(
+    projected.to_data(),
+    json_schema={
+        "type": "object",
+        "required": ["when", "payload", "ratio", "1"],
+        "properties": {
+            "when": {"type": "string", "format": "date-time"},
+            "payload": {"type": "string", "contentEncoding": "base64"},
+            "ratio": {"enum": ["NaN", "Infinity", "-Infinity"]},
+            "1": {"type": "string"},
+        },
+    },
+    format_assertion=True,
+)
+assert validated.is_valid
+
+rejected = None
+try:
+    source.to_json_document()
+except YamlProjectionError as error:
+    rejected = error
+assert rejected is not None
+issue = rejected.report.issues[0]
+assert issue.code == "yaml-json-projection"
+assert issue.location.pointer == "/when"
+assert issue.location_precision == "exact"
+assert rejected.report.diagnostics_complete is True
+```
+
+### Import YAML into a pipeline
+
+`YamlImportAdapter` accepts a selected text node or a genuine `xs:string` or
+`xs:untypedAtomic` atomic. It decodes the occurrence with `from_yaml()` and
+converts the native value with `to_xdm()`, returning an `ImportOutcome` whose
+document format is `application/yaml` with representation `xdm-sequence` and
+whose native value is the retained `YamlDocument`. The document's provenance
+records the importing action and the occurrence origin as its direct parent.
+A null root produces an empty XDM sequence. Malformed YAML is an operational
+`YamlParseError`, not an `INVALID` validation result, and no implicit JSON or
+TOML conversion occurs. Missing PyYAML surfaces the same
+`CapabilityUnavailable` remediation naming `pyxsd[yaml]`.
+
+`YamlImportAdapter` is exported lazily from `pyxsd.pipeline`; importing
+`pyxsd.pipeline` or constructing the adapter does not import
+`pyxsd.schemaless` or `yaml`. The first YAML occurrence import loads the YAML
+decoder. See {doc}`formats` for the adapter and occurring-format matrix.
+
+```python
+from pyxsd.pipeline import (
+    AdapterContext,
+    DocumentProvenance,
+    FormatRef,
+    Occurrence,
+    SourceRef,
+    YamlImportAdapter,
+)
+from pyxsd.xdm import XdmAtomic
+
+origin = DocumentProvenance(SourceRef("config.yaml"))
+occurrence = Occurrence(
+    XdmAtomic.string("count: 2\n"),
+    "select",
+    origin,
+    0,
+    None,
+    None,
+)
+outcome = YamlImportAdapter().import_occurrence(occurrence, AdapterContext("import-yaml"))
+assert outcome.native.to_data() == {"count": 2}
+assert outcome.document.format == FormatRef("application/yaml", representation="xdm-sequence")
+assert outcome.document.provenance.action_id == "import-yaml"
+assert outcome.document.provenance.parents == (origin,)
+```
+
+`YamlLimits` also applies to projection budgets and document streams; a
+budget failure is inspectable with the configured field name:
+
+```python
+from pyxsd.schemaless import YamlLimitError, YamlLimits, from_yaml, from_yaml_stream
+
+error = None
+try:
+    from_yaml("a: 1\nb: 2\n", limits=YamlLimits(max_nodes=3))
+except YamlLimitError as caught:
+    error = caught
+assert error is not None and "max_nodes=3" in str(error)
+
+stream = from_yaml_stream("---\na: 1\n---\nb: 2\n", limits=YamlLimits(max_documents=2))
+assert len(stream.documents) == 2
+```
+
+Verify the YAML paths with:
+
+```sh
+uv run --no-sync pytest tests/schemaless/test_yaml_values.py tests/schemaless/test_yaml_document.py tests/schemaless/test_yaml_xdm.py tests/schemaless/test_yaml_projection.py tests/schemaless/test_yaml_documentation.py tests/pipeline/test_yaml_import.py -q
 ```
 
 ## XML projection

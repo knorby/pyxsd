@@ -22,8 +22,13 @@ Compile once, then query, edit, revalidate, or export many documents.
 The document APIs also import and export five XML/JSON conventions, load XML
 without a schema, and retain native JSON numbers and native TOML values,
 including temporal kinds and exact float identity, without precision loss.
-Optional Pydantic and Arrow/Parquet adapters project the schema model into
-application models and analytical records.
+Native YAML documents use the lazy `pyxsd[yaml]` extra for safe YAML 1.1
+streams, XDM conversion, and explicit JSON projection. A bounded package
+reader imports DOCX, EPUB, and compressed MusicXML while preserving every
+original part; optional catalog providers recover HTML5 through html5lib and
+run sandboxed Pandoc AST conversion. Optional Pydantic and Arrow/Parquet
+adapters project the schema model into application models and analytical
+records.
 
 ## Install
 
@@ -36,7 +41,11 @@ pip install pyxsd
 For the MCP server, `pip install 'pyxsd[mcp]'` provides the `pyxsd-mcp`
 command, or configure your client to launch the server with `uvx`. Install
 `pyxsd[mcp-all]` instead for Pydantic, Arrow, and JSON Schema integrations.
-Native XML/JSON/TOML processing needs no integration extra. Trusted-local Python
+Native XML/JSON/TOML processing needs no integration extra. Native YAML uses
+`pyxsd[yaml]` (`PyYAML>=6`); catalog HTML recovery uses
+`pyxsd-catalog[html5lib]` (`html5lib>=1.1`); and Pandoc routes require an
+installed Pandoc 3 or later executable on the explicit `cli` transport. None
+of these optional tools is installed automatically. Trusted-local Python
 transformation execution remains disabled by default; clean XSLT previews still run.
 
 ```json
@@ -122,15 +131,30 @@ makes validation errors fail the command; a bare run does not write XML.
   policy-gated program under an explicit hint mode. Discovery fetches
   nothing by default, executes no stylesheet, and never replaces an
   authoritative profile.
+- [Import packaged formats and run sandboxed conversions](https://pyxsd.knorby.com/formats.html):
+  import DOCX, EPUB, and compressed MusicXML through a bounded read-only ZIP
+  package reader that preserves all original parts as immutable resources; an
+  explicit `package-member` evidence path supports format detection without
+  reading member payloads. Optional catalog adapters recover HTML5 through
+  html5lib (`parse.html5.xdm`, lazy `pyxsd-catalog[html5lib]`) and convert
+  Pandoc AST JSON over the explicit `cli` transport (`transform.pandoc`,
+  `--sandbox`, allowlisted settings, bounded time and bytes, no PDF output).
 - [Validate compound documents with NVDL](https://pyxsd.knorby.com/nvdl.html):
   compile a strict NVDL script once, dispatch each document by section, and
   validate every candidate with XSD, RELAX NG, Schematron, predefined, or
-  nested NVDL schemas while the original document stays authoritative.
+  nested NVDL schemas while the original document stays authoritative. Strict
+  mode is the default; opt-in `NvdlExtensions.BIND_TRANSFORM` accepts the
+  narrow `urn:pyxsd:nvdl:extensions:1` grammar for candidate-local bindings
+  and catalog-transform post-actions gated on candidate validity, without
+  implicit sinks, downloads, or automatic installs.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
   formats, validation profiles, and conversion formulas in TOML. Compare
   implementations of the same formula and reuse verified resources offline
-  with portable locks. See the [official catalog README](catalog/README.md)
-  for the records and adapters that distribution ships.
+  with portable locks. Complete OASIS XML Catalogs 1.1 URI, system, and public
+  resolution includes rewrite, suffix, delegate, preference, `xml:base`,
+  groups, and `nextCatalog` entries with `ResolutionStep` evidence and no DTD
+  validation. See the [official catalog README](catalog/README.md) for the
+  records and adapters that distribution ships.
 - [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
   provider entry points lazily, inspect declared and observed capabilities, and
   read remediation for absent or broken adapters.
@@ -147,7 +171,11 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Work without an XML schema](https://pyxsd.knorby.com/schemaless-data.html):
   edit lexical XML trees, work with native JSON or TOML, project JSON or TOML
   into XML with explicit mappings, project TOML explicitly into JSON, and use
-  JSON Schema/OpenAPI guidance for JSON documents.
+  JSON Schema/OpenAPI guidance for JSON documents. Native YAML documents add
+  the lazy `pyxsd[yaml]` extra (`PyYAML>=6`) with safe YAML 1.1 streams,
+  RFC 6901 reads, XDM conversion, explicit JSON projection, and
+  `YamlImportAdapter`; YAML has no schema validation and never stringifies
+  non-string scalar keys.
 - [Write transforms](https://pyxsd.knorby.com/transforms/writing.html): apply
   Python functions or reusable transform classes to the bound tree.
 - [Process multiple documents](https://pyxsd.knorby.com/batch.html): reuse a
@@ -162,6 +190,9 @@ makes validation errors fail the command; a bare run does not write XML.
 For runnable applications, browse the [examples](examples/README.md): GPX
 statistics, document and diagram rendering, healthcare conversion and diagnosis,
 and analytical workflows. Each family documents its inputs and setup.
+Catalog-backed MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung rendering
+families select pinned official catalog resources through their `sources.toml`
+files and verified caches.
 
 ## Scope and limits
 
@@ -175,6 +206,12 @@ The XSLT capability matrix identifies the measured profiles and selected-case
 results; streaming is outside the declared profiles. Schematron support is
 standalone and evidence-backed for the documented XSLT query-binding profiles;
 it does not claim ISO certification or add a format to generic MCP validation.
+Packaged DOCX/EPUB/MXL import and package inspection use the base environment;
+native YAML needs `pyxsd[yaml]`; catalog HTML recovery needs
+`pyxsd-catalog[html5lib]`; and Pandoc routes need an installed Pandoc 3 or
+later executable with explicit `cli` transport. These adapters never extract
+archives to disk, execute scripts, fetch subresources, process DTDs, or install
+optional tools automatically.
 Namespace-aware binding is the default (`ParseModes.NAMESPACED` and CLI
 `--namespaces strict`). Pass `ParseModes.STRICT`, `ParseModes.LAX`, or
 `--namespaces legacy` explicitly when a document needs the historical
@@ -195,6 +232,7 @@ described in [XML security](https://pyxsd.knorby.com/xml-security.html).
 [Full documentation](https://pyxsd.knorby.com/) ·
 [Python API](https://pyxsd.knorby.com/api.html) ·
 [Processing pipelines](https://pyxsd.knorby.com/pipelines.html) ·
+[Document formats](https://pyxsd.knorby.com/formats.html) ·
 [CLI reference](https://pyxsd.knorby.com/cli.html) ·
 [Contributing](https://pyxsd.knorby.com/contributing.html) ·
 [Changelog](CHANGELOG.md)

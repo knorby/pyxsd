@@ -53,7 +53,16 @@ from pyxsd.pipeline import (
     XsdValidator,
 )
 from pyxsd.pipeline.executor import execute_plan
-from pyxsd.pipeline.plans import GateNode, SelectNode, SinkNode, TransformNode, ValidateNode
+from pyxsd.pipeline.plans import (
+    BindNode,
+    GateNode,
+    GroupMode,
+    GroupNode,
+    SelectNode,
+    SinkNode,
+    TransformNode,
+    ValidateNode,
+)
 from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.schema import Schema
 from pyxsd.schemaless import JsonDocument, JsonParseError
@@ -608,6 +617,43 @@ def test_gate_terminal_evaluates_its_action_without_a_gate_record(source_documen
     assert result.validity is Validity.VALID
 
 
+def test_gated_bind_blocks_when_its_gate_action_is_blocked(source_document):
+    class PassingTransform:
+        adapter_id = "test.pass"
+        config_digest = None
+
+        def transform(self, input, context):
+            return input.document.replace_xdm(input.document.xdm, action_id=context.action_id)
+
+    class SimpleBinder:
+        adapter_id = "test.simple-binder"
+        config_digest = None
+
+        def bind(self, input, context):
+            return BindingView(context.action_id, object(), Validity.VALID, "ok")
+
+    nodes = {
+        "bad": ValidateNode("bad", "input", _CountingValidator(Validity.INVALID)),
+        "bad-gate": GateNode("bad-gate", "bad"),
+        "blocked": TransformNode("blocked", "input", PassingTransform(), gates=("bad-gate",)),
+        "downstream": ValidateNode("downstream", "blocked", _CountingValidator()),
+        "blocked-group": GroupNode("blocked-group", GroupMode.ALL, ("downstream",)),
+        "group-gate": GateNode("group-gate", "blocked-group"),
+        "ok": ValidateNode("ok", "input", _CountingValidator()),
+        "bind": BindNode("bind", "ok", SimpleBinder(), gates=("group-gate",)),
+    }
+    plan = ProcessingPlan(nodes, "bind")
+    result = execute_plan(plan, source_document)
+    assert result.actions["blocked"].status is ActionStatus.BLOCKED
+    assert result.actions["downstream"].status is ActionStatus.BLOCKED
+    assert result.actions["blocked-group"].status is ActionStatus.BLOCKED
+    blocked_bind = result.actions["bind"]
+    assert blocked_bind.status is ActionStatus.BLOCKED
+    assert blocked_bind.reason == "blocked by upstream action 'blocked-group'"
+    assert blocked_bind.binding is None
+    assert "bind" not in result.execution_order
+
+
 def test_sink_terminal_writes_to_the_supplied_path(source_document, tmp_path):
     plan = ProcessingPlan({"s": SinkNode("s", "input", XmlFileSink(), "out")}, "s")
     path = tmp_path / "out.xml"
@@ -836,6 +882,7 @@ def _action_args(**overrides: object) -> dict[str, object]:
         ("reason", 5, TypeError),
         ("reason", "", ValueError),
         ("cause", "boom", TypeError),
+        ("document", object(), TypeError),
     ],
 )
 def test_action_result_rejects_invalid_fields(field, value, error):

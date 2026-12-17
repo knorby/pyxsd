@@ -49,7 +49,7 @@ repos:
   # --- Python lint + format (replaces black; matches CI) ---
   # https://github.com/astral-sh/ruff-pre-commit
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.6
+    rev: v0.17.7
     hooks:
       - id: ruff-check
       - id: ruff-format
@@ -68,7 +68,7 @@ repos:
   # builds the binary in an isolated GOPATH on first run (slow; cached after).
   # Requires the Go toolchain.
   - repo: https://github.com/trufflesecurity/trufflehog
-    rev: v3.96.0
+    rev: v3.100.1
     hooks:
       - id: trufflehog
         # The Lob (mailing API) detector false-positives on snake_case test
@@ -80,7 +80,7 @@ repos:
   # --- Shell scripts ---
   # https://github.com/shellcheck-py/shellcheck-py
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.12.0.1
     hooks:
       - id: shellcheck
 

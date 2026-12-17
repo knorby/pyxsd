@@ -95,6 +95,7 @@ __all__ = [
     "RemoveAction",
     "ReplaceAction",
     "RequirementRecord",
+    "ResolutionStep",
     "ResolvedArchive",
     "ResolvedFormula",
     "ResolvedProfile",
@@ -162,6 +163,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.manifest import Manifest, ManifestReader
     from pyxsd.catalog.oasis import (
         CatalogResolution,
+        ResolutionStep,
         XmlCatalog,
         XmlCatalogLimits,
         XmlCatalogResolver,
@@ -269,7 +271,13 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import preflight
 
         return getattr(preflight, name)
-    if name in ("CatalogResolution", "XmlCatalog", "XmlCatalogLimits", "XmlCatalogResolver"):
+    if name in (
+        "CatalogResolution",
+        "ResolutionStep",
+        "XmlCatalog",
+        "XmlCatalogLimits",
+        "XmlCatalogResolver",
+    ):
         from pyxsd.catalog import oasis
 
         return getattr(oasis, name)

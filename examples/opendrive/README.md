@@ -20,13 +20,18 @@ Python, so the example also shows how much of a CAD/GIS pipeline is just
 From a pyxsd checkout:
 
 ```sh
-uv run python examples/opendrive/download_sources.py \
+uv run --with ./catalog python examples/opendrive/download_sources.py \
     --only opendrive-schema --only opendrive-data
 ```
 
-That verifies and installs the pinned XSDs and sample networks under
-`examples/opendrive/.cache/` (gitignored). The matplotlib extra is only
-needed for the profile plot:
+That verifies and fetches the pinned XSDs and sample networks from the
+official catalog's verified resources into the shared catalog cache.
+Re-running the command verifies the cached content without network access.
+The catalog manifest (`catalog/src/pyxsd_catalog/manifests/opendrive.toml`)
+supplies the origin URLs, revisions, SHA-256 digests, licenses, and roles;
+[`sources.toml`](sources.toml) selects the canonical resource IDs and sample
+roles, and [`SOURCES.md`](SOURCES.md) records the license evidence. The
+matplotlib extra is only needed for the profile plot:
 
 ```sh
 uv sync --group examples-matplotlib
@@ -34,23 +39,34 @@ uv sync --group examples-matplotlib
 
 ## Run
 
-Render a map (the default output is `examples/opendrive/out/<name>.svg`):
+Render any local `.xodr` file (the default output is
+`examples/opendrive/out/<name>.svg`):
 
 ```sh
-uv run python examples/opendrive/render_map.py \
-    examples/opendrive/.cache/opendrive-data/Town01.xodr
+uv run --with ./catalog python examples/opendrive/render_map.py path/to/network.xodr
 
-uv run python examples/opendrive/render_map.py \
-    examples/opendrive/.cache/opendrive-data/soderleden.xodr \
-    -o /tmp/soderleden.svg
+uv run --with ./catalog python examples/opendrive/render_map.py path/to/network.xodr \
+    -o /tmp/network.svg
 ```
 
 Plot the profiles (default output is
 `examples/opendrive/out/<name>-profiles.png`):
 
 ```sh
-uv run python examples/opendrive/plot_profiles.py \
-    examples/opendrive/.cache/opendrive-data/curves_elevation.xodr
+uv run --with ./catalog python examples/opendrive/plot_profiles.py path/to/network.xodr
+```
+
+Selected pinned samples materialize from the catalog cache for the duration
+of a Python scope:
+
+```python
+from examples.opendrive.common.schemas import compile_schema
+from examples.opendrive.common.sources import resolve_sample
+from examples.opendrive.render_map import render_map
+
+with resolve_sample("opendrive-data", "Town01.xodr").materialize() as sample:
+    document = compile_schema().parse(sample)
+svg = render_map(document)
 ```
 
 Pinned samples:
@@ -70,7 +86,7 @@ from each document's header revision. It reuses this family's pinned
 schemas, sample networks, map renderer, and profile plot:
 
 ```sh
-uv run --group examples-fastapi --group examples-matplotlib \
+uv run --group examples-fastapi --group examples-matplotlib --with ./catalog \
     uvicorn examples.opendrive.server:app --port 8000
 ```
 
@@ -138,12 +154,14 @@ The instance header is the only reliable version signal:
 <header revMajor="1" revMinor="4"/>
 ```
 
-The pinned `sources.toml` entries expose variants `"1.4"`, `"1.5"`, and
-`"1.7"`. The CLIs map `revMinor` 4 to 1.4, 5 to 1.5, and 6 or later to
-1.7 (1.5-1.7 only add elements and attributes, so 1.6 documents validate
-against the 1.7 schema). Both `compile_schema()` and the CLI's
-default select the single-file 1.4H schema; pass `"1.7"` explicitly for
-`soderleden.xodr`.
+The pinned catalog selection exposes variants `"1.4"`, `"1.5"`, and
+`"1.7"` in `ENTRIES`; each materializes its verified XSD closure. The
+server maps `revMinor` 4 to 1.4, 5 to 1.5, and 6 or 7 to 1.7; other
+revisions (including 1.8/1.9) are diagnostics. The CLIs map 4 to 1.4,
+5 to 1.5, and any other value to 1.7 (1.5-1.7 only add elements and
+attributes, so 1.6 documents validate against the 1.7 schema).
+`compile_schema()` without a variant selects the single-file 1.4H schema;
+pass `"1.7"` explicitly for `soderleden.xodr`.
 
 Do not use the `version` attribute: real files carry `"1.00"`, `"1"`, or
 nothing at all. None of the samples carries
@@ -177,8 +195,9 @@ cleanly. Warnings are not validation errors.
 
 ## Sources and attribution
 
-Every schema and `.xodr` file is downloaded at runtime, digest-verified,
-and never committed. Provenance, revisions, and verbatim license evidence
-(CARLA MIT, esmini MPL-2.0, ASAM schema terms) live in
-[`SOURCES.md`](SOURCES.md); the pinned URLs and SHA-256 digests are
-in [`sources.toml`](sources.toml).
+Every schema and `.xodr` file is fetched at runtime, verified against its
+catalog record digest, and never committed. Provenance, revisions, and
+verbatim license evidence (CARLA MIT, esmini MPL-2.0, ASAM schema terms) live
+in [`SOURCES.md`](SOURCES.md); origin URLs and SHA-256 digests are in the
+catalog manifest `catalog/src/pyxsd_catalog/manifests/opendrive.toml`, and
+[`sources.toml`](sources.toml) selects the canonical record IDs.

@@ -1,0 +1,22 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[formats.pandoc-ast]
+revision = "1"
+representation = "xdm-map"
+media_type = "application/vnd.pandoc.ast+json"
+
+[providers.pandoc]
+revision = "adapter-1"
+kind = "python"
+distribution = "pyxsd-catalog"
+entry_point = "pandoc"
+capabilities = ["transform.pandoc"]
+
+[requirements.pandoc]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "pandoc", version = ">=3" }
+setup = { summary = "Install Pandoc 3 or later where the executor can find it.", package = "pandoc", channels = { homebrew = "brew install pandoc", apt = "apt-get install pandoc", manual = "https://pandoc.org/installing.html" } }

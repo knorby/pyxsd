@@ -11,7 +11,7 @@ from tests.conformance.fetch import SCHEMAS, cache_dir, entry_point
 def test_manifest_entries_are_well_formed():
     for _name, entry in SCHEMAS.items():
         assert set(entry) >= {"url", "kind", "entry"}
-        assert entry["kind"] in ("zip", "local")
+        assert entry["kind"] in ("zip", "local", "catalog")
         assert entry["entry"].endswith(".xsd")
         if entry["kind"] == "zip":
             assert entry["url"].startswith("https://")
@@ -30,8 +30,22 @@ def test_manifest_covers_the_planned_corpora():
 
 
 def test_local_entries_resolve_to_existing_files():
-    for name in ("ooxml-wml", "ooxml-sml", "musicxml"):
+    for name in ("ooxml-wml", "ooxml-sml"):
         assert entry_point(name).is_file(), name
+
+
+def test_musicxml_catalog_entry_materializes_when_verified_resource_is_cached():
+    import pytest
+    from examples.musicxml.common import sources
+
+    try:
+        sources.resource("musicxml-schema")
+    except FileNotFoundError:
+        pytest.skip(sources.SETUP_HINT)
+    path = entry_point("musicxml")
+    assert path.is_file()
+    assert path.is_relative_to(cache_dir())
+    assert 'schemaLocation="../schema/xml.xsd"' in path.read_text(encoding="utf-8")
 
 
 def test_zip_entry_points_live_under_the_cache_dir():
@@ -84,3 +98,89 @@ def test_interrupted_extraction_leaves_no_trusted_cache(tmp_path, monkeypatch):
     # directory must not linger either.
     assert not target.exists()
     assert not target.with_name("bench.tmp").exists()
+
+
+def test_musicxml_catalog_schema_materializes_and_reuses_test_cache(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from examples.musicxml.common import sources
+    from tests.conformance import fetch as fetch_mod
+
+    archive = tmp_path / "archive"
+    (archive / "schema").mkdir(parents=True)
+    (archive / "schema" / "musicxml.xsd").write_text("<xs:schema/>", encoding="utf-8")
+    cache = tmp_path / "cache"
+    calls = []
+
+    @contextmanager
+    def materialize(name):
+        assert name == "musicxml-schema"
+        calls.append(name)
+        yield archive / "schema" / "musicxml.xsd"
+
+    monkeypatch.setattr(sources, "materialize", materialize)
+    monkeypatch.setattr(fetch_mod, "cache_dir", lambda: cache)
+    first = fetch_mod._catalog_schema("schema/musicxml.xsd")
+    second = fetch_mod._catalog_schema("schema/musicxml.xsd")
+    assert first == second == cache / "musicxml" / "schema" / "musicxml.xsd"
+    assert first.read_text(encoding="utf-8") == "<xs:schema/>"
+    assert calls == ["musicxml-schema"]
+
+
+def test_fetch_ensures_local_and_catalog_entries_and_rejects_missing(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    import pytest
+    from examples.musicxml.common import sources
+    from tests.conformance import fetch as fetch_mod
+
+    archive = tmp_path / "archive"
+    (archive / "schema").mkdir(parents=True)
+    (archive / "schema" / "musicxml.xsd").write_text("<xs:schema/>", encoding="utf-8")
+
+    @contextmanager
+    def materialize(name):
+        assert name == "musicxml-schema"
+        yield archive / "schema" / "musicxml.xsd"
+
+    monkeypatch.setattr(sources, "materialize", materialize)
+    monkeypatch.setattr(fetch_mod, "cache_dir", lambda: tmp_path / "cache")
+    assert fetch_mod.fetch("musicxml") == [
+        tmp_path / "cache" / "musicxml" / "schema" / "musicxml.xsd"
+    ]
+    assert fetch_mod.fetch("ooxml-wml") == [
+        fetch_mod.REPO_ROOT / "examples" / "docx" / "schemas" / "wml.xsd"
+    ]
+    missing = dict(fetch_mod.SCHEMAS["ooxml-wml"], entry="missing.xsd", kind="local")
+    monkeypatch.setattr(fetch_mod, "SCHEMAS", {**fetch_mod.SCHEMAS, "missing": missing})
+    with pytest.raises(FileNotFoundError, match="benchmark schema missing"):
+        fetch_mod.fetch("missing")
+
+
+def test_fetch_downloads_zip_entry_with_stubbed_transport(tmp_path, monkeypatch):
+    from tests.conformance import fetch as fetch_mod
+
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(fetch_mod, "cache_dir", lambda: cache)
+    entry = dict(fetch_mod.SCHEMAS["fhir-single"], entry="entry.xsd")
+    monkeypatch.setattr(fetch_mod, "SCHEMAS", {**fetch_mod.SCHEMAS, "fhir-single": entry})
+    calls = []
+
+    def fake_download(url, dest):
+        calls.append(("download", url))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"stub zip")
+
+    def fake_extract(archive, target):
+        calls.append(("extract", archive.name))
+        target.mkdir(parents=True)
+        (target / "entry.xsd").write_text("<xs:schema/>", encoding="utf-8")
+
+    monkeypatch.setattr(fetch_mod, "_download", fake_download)
+    monkeypatch.setattr(fetch_mod, "_extract", fake_extract)
+    target = cache / "fhir-single" / "entry.xsd"
+    assert fetch_mod.fetch("fhir-single") == [target]
+    assert calls == [("download", entry["url"]), ("extract", "fhir-single.zip")]
+    calls.clear()
+    assert fetch_mod.fetch("fhir-single") == [target]
+    assert calls == []

@@ -1,0 +1,23 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[formats.html]
+revision = "1"
+representation = "xdm-document"
+media_type = "text/html"
+extensions = ["html", "htm"]
+
+[providers.html5lib]
+revision = "adapter-1"
+kind = "python"
+distribution = "pyxsd-catalog"
+entry_point = "html5lib"
+capabilities = ["parse.html5.xdm"]
+
+[requirements.html5lib-python]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = { distribution = "pyxsd-catalog", extra = "html5lib" }
+setup = { summary = "Add the html5lib extra to the environment that runs pyxsd.", extra = "html5lib", uvx = "uvx --with 'pyxsd[mcp]' --with 'pyxsd-catalog[html5lib]' pyxsd-mcp" }

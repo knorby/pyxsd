@@ -12,6 +12,8 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from pyxsd import __version__
@@ -86,52 +88,62 @@ def _small_fixture_metrics(work: Path, limits: Limits) -> dict[str, object]:
         cache.close()
 
 
+@contextmanager
+def _musicxml_workdir() -> Iterator[tuple[Path, str]]:
+    from examples.musicxml.common import sources as musicxml_sources
+
+    with musicxml_sources.materialize("musicxml-schema") as schema:
+        root = schema.parents[1]
+        shutil.copyfile(ROOT / "examples" / "musicxml" / "instance.xml", root / "instance.xml")
+        yield root, schema.relative_to(root).as_posix()
+
+
 def _musicxml_metrics(limits: Limits) -> dict[str, object]:
-    example = ROOT / "examples" / "musicxml"
-    schema_root = example / ".cache" / "musicxml-schemas" / "schema"
-    schema = schema_root / "musicxml.xsd"
-    instance = example / "instance.xml"
-    if not schema.is_file() or not instance.is_file():
+    try:
+        workdir = _musicxml_workdir()
+        with workdir as (example, schema_name):
+            schema_root = example / "schema"
+            names = sorted(
+                ["instance.xml"]
+                + [str(path.relative_to(example)) for path in schema_root.rglob("*.xsd")]
+            )
+            capture = InputCapture("benchmark", 1, example, _manifest(example, names))
+            cache = SchemaCache(limits)
+            try:
+                before = cache.info().misses
+                cold_ms = _run(cache, capture, schema_name, "instance.xml")
+                cold_compiles = cache.info().misses - before
+                before = cache.info().misses
+                warm_ms = _run(cache, capture, schema_name, "instance.xml")
+                warm_compiles = cache.info().misses - before
+                assert (cold_compiles, warm_compiles) == (1, 0)
+                return {
+                    "dataset": "musicxml",
+                    "available": True,
+                    "license": "public-domain score from the BSD-licensed music21 corpus",
+                    "files": len(names),
+                    "cold_ms": round(cold_ms, 3),
+                    "warm_ms": round(warm_ms, 3),
+                    "cold_compiles": cold_compiles,
+                    "warm_compiles": warm_compiles,
+                    "cache": cache.info().__dict__,
+                }
+            except InputPolicyError as exc:
+                return {
+                    "dataset": "musicxml",
+                    "available": True,
+                    "benchmarked": False,
+                    "license": "public-domain score from the BSD-licensed music21 corpus",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
+            finally:
+                cache.close()
+    except FileNotFoundError:
         return {
             "dataset": "musicxml",
             "available": False,
             "reason": "run examples/musicxml/download_sources.py to fetch the licensed corpus",
         }
-    names = sorted(
-        [str(instance.relative_to(example))]
-        + [str(path.relative_to(example)) for path in schema_root.rglob("*.xsd")]
-    )
-    capture = InputCapture("benchmark", 1, example, _manifest(example, names))
-    cache = SchemaCache(limits)
-    try:
-        before = cache.info().misses
-        cold_ms = _run(cache, capture, str(schema.relative_to(example)), "instance.xml")
-        cold_compiles = cache.info().misses - before
-        before = cache.info().misses
-        warm_ms = _run(cache, capture, str(schema.relative_to(example)), "instance.xml")
-        warm_compiles = cache.info().misses - before
-        assert (cold_compiles, warm_compiles) == (1, 0)
-        return {
-            "dataset": "musicxml",
-            "available": True,
-            "license": "public-domain score from the BSD-licensed music21 corpus",
-            "files": len(names),
-            "cold_ms": round(cold_ms, 3),
-            "warm_ms": round(warm_ms, 3),
-            "cold_compiles": cold_compiles,
-            "warm_compiles": warm_compiles,
-            "cache": cache.info().__dict__,
-        }
-    except InputPolicyError as exc:
-        return {
-            "dataset": "musicxml",
-            "available": True,
-            "benchmarked": False,
-            "license": "public-domain score from the BSD-licensed music21 corpus",
-            "reason": f"{type(exc).__name__}: {exc}",
-        }
-    finally:
-        cache.close()
 
 
 def main() -> int:

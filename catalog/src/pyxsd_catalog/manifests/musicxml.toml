@@ -1,0 +1,85 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[resources."musicxml-4.0-xsd"]
+revision = "4.0"
+description = "MusicXML 4.0 W3C XML Schema closure."
+url = "https://github.com/w3c-cg/musicxml/releases/download/v4.0/musicxml-4.0.zip"
+sha256 = "4c815790c6cdcceef6b5c6a3c17b7229f52c2754eb31b61a63d30f60ef41acbc"
+archive_entry = "schema/musicxml.xsd"
+entry_sha256 = "bfe37ed25a9ec00e6f2591d53df260b84efe12aed209ba3ac0a76f9287665a99"
+media_type = "application/zip"
+license = "W3C Community Final Specification Agreement (FSA)"
+role = "MusicXML 4.0 partwise, timewise, and opus score schema closure"
+
+[resources."musicxml-4.0-container-xsd"]
+revision = "4.0"
+description = "MusicXML 4.0 container W3C XML Schema."
+url = "https://github.com/w3c-cg/musicxml/releases/download/v4.0/musicxml-4.0.zip"
+sha256 = "4c815790c6cdcceef6b5c6a3c17b7229f52c2754eb31b61a63d30f60ef41acbc"
+archive_entry = "schema/container.xsd"
+entry_sha256 = "deddcc2f51e856de21397bbe25e2cf304ca9e3253b0d25dcc6349c390bc22fa6"
+media_type = "application/zip"
+license = "W3C Community Final Specification Agreement (FSA)"
+role = "MusicXML 4.0 compressed-container schema"
+
+[resources."musicxml-4.0-xml-xsd"]
+revision = "4.0"
+description = "W3C XML namespace schema bundled with MusicXML 4.0."
+url = "https://github.com/w3c-cg/musicxml/releases/download/v4.0/musicxml-4.0.zip"
+sha256 = "4c815790c6cdcceef6b5c6a3c17b7229f52c2754eb31b61a63d30f60ef41acbc"
+archive_entry = "schema/xml.xsd"
+entry_sha256 = "616a3077df5cfc954ac74a75abe9697b95eef7a85dbe09367d995a483e840eb5"
+media_type = "application/zip"
+license = "W3C Community Final Specification Agreement (FSA)"
+role = "Bundled XML namespace schema for the local MusicXML closure"
+
+[resources."musicxml-4.0-xlink-xsd"]
+revision = "4.0"
+description = "XLink schema bundled with MusicXML 4.0."
+url = "https://github.com/w3c-cg/musicxml/releases/download/v4.0/musicxml-4.0.zip"
+sha256 = "4c815790c6cdcceef6b5c6a3c17b7229f52c2754eb31b61a63d30f60ef41acbc"
+archive_entry = "schema/xlink.xsd"
+entry_sha256 = "6e601f8eeb41618b50e4c7f944dff754e57ea43b602755470dda24c9c2f6df92"
+media_type = "application/zip"
+license = "W3C Community Final Specification Agreement (FSA)"
+role = "Bundled XLink schema for the local MusicXML closure"
+
+[resources."musicxml-oasis-catalog"]
+revision = "1"
+description = "OASIS catalog mapping MusicXML schema URLs to the pinned 4.0 resources."
+path = "resources/musicxml/catalog.xml"
+sha256 = "4b27c759b1de17415148c0c65293092a74f1bad8576ca5f4fb59305526143937"
+byte_size = 1164
+media_type = "application/xml"
+license = "W3C Community Final Specification Agreement (FSA)"
+role = "OASIS XML catalog"
+
+[schemas."musicxml-4.0"]
+revision = "1"
+language = "xsd"
+resource = "resource/musicxml-4.0-xsd@4.0"
+suggested_for = ["format/musicxml@1"]
+
+[schemas."musicxml-container-4.0"]
+revision = "1"
+language = "xsd"
+resource = "resource/musicxml-4.0-container-xsd@4.0"
+suggested_for = ["format/mxl@1"]
+
+[formats.musicxml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.recordare.musicxml+xml"
+extensions = ["musicxml"]
+root_local_names = ["score-partwise", "score-timewise", "opus"]
+suggested_schemas = ["schema/musicxml-4.0@1"]
+
+[formats.mxl]
+revision = "1"
+representation = "binary"
+media_type = "application/vnd.recordare.musicxml"
+extensions = ["mxl"]
+package_members = ["META-INF/container.xml"]
+suggested_schemas = ["schema/musicxml-container-4.0@1"]

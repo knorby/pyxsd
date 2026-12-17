@@ -1,4 +1,4 @@
-"""OASIS XML Catalogs 1.1 URI and system identifier resolution.
+"""OASIS XML Catalogs 1.1 URI and external identifier resolution.
 
 The resolver maps a resource reference to a candidate location before any
 resource is read. Catalogs are supplied by the caller; this module never
@@ -7,19 +7,27 @@ retrieves, opens or touches the documents a catalog names.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from io import BytesIO
+from string import ascii_letters, digits
 from typing import NamedTuple
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 
-from pyxsd.catalog.errors import CatalogDefinitionError, UnsupportedCatalogEntry
+from pyxsd.catalog.errors import CatalogDefinitionError
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
 from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
-__all__ = ["CatalogResolution", "XmlCatalog", "XmlCatalogLimits", "XmlCatalogResolver"]
+__all__ = [
+    "CatalogResolution",
+    "ResolutionStep",
+    "XmlCatalog",
+    "XmlCatalogLimits",
+    "XmlCatalogResolver",
+]
 
 _NAMESPACE = "urn:oasis:names:tc:entity:xmlns:xml:catalog"
 _PREFIX = f"{{{_NAMESPACE}}}"
@@ -42,10 +50,30 @@ _MATCH_ATTRIBUTES = {
     "systemSuffix": ("systemIdSuffix", "uri"),
     "delegateURI": ("uriStartString", "catalog"),
     "delegateSystem": ("systemIdStartString", "catalog"),
+    "public": ("publicId", "uri"),
+    "delegatePublic": ("publicIdStartString", "catalog"),
 }
 
-#: Catalog-namespace entries that are recognised and deliberately inert.
-_INERT = {"public": "uri", "delegatePublic": "catalog"}
+_XML_SPACE = " \t\r\n"
+_PUBLIC_SPACE = re.compile(r"[ \t\r\n]+")
+_PUBLIC_URN_PREFIX = "urn:publicid:"
+_PUBLIC_URN_CHARS = str.maketrans({"+": " ", ":": "//", ";": "::"})
+_PUBLIC_URN_ESCAPES = {
+    "2B": "+",
+    "3A": ":",
+    "2F": "/",
+    "3B": ";",
+    "27": "'",
+    "3F": "?",
+    "23": "#",
+    "25": "%",
+}
+_PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
+_INVALID_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_UNRESERVED = frozenset(ascii_letters + digits + "-._~")
+_DEFAULT_PORTS = {"http": "80", "https": "443"}
+_LOCAL_LOCATION = re.compile(r"file:|/|[a-z]:(?:/|\\|%5c)|(?:\\|%5c){2}", re.IGNORECASE)
+_CatalogIdentity = tuple[str, str, str, str | None]
 
 
 def _escape(value: str) -> str:
@@ -95,6 +123,81 @@ def _absolute(value: str) -> bool:
         return False
 
 
+def _public_normalize(value: str) -> str:
+    return _PUBLIC_SPACE.sub(" ", value).strip(" ")
+
+
+def _public_urn(value: str) -> bool:
+    return value[: len(_PUBLIC_URN_PREFIX)].lower() == _PUBLIC_URN_PREFIX
+
+
+def _unwrap_public(value: str) -> str:
+    """Decode publicid URN separators before decoding literal characters."""
+    body = value[len(_PUBLIC_URN_PREFIX) :].translate(_PUBLIC_URN_CHARS)
+    return _PERCENT.sub(lambda match: _PUBLIC_URN_ESCAPES.get(match[1].upper(), match[0]), body)
+
+
+def _public_lookup(value: str) -> str:
+    value = _public_normalize(value)
+    if _public_urn(value):
+        return _public_normalize(_unwrap_public(value))
+    return value
+
+
+def _identity_percent(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        character = chr(int(match[1], 16))
+        if character in _UNRESERVED:
+            return character
+        return match[0].upper()
+
+    return _PERCENT.sub(replace, value)
+
+
+def _identity_path(path: str) -> str:
+    """Remove dot segments from absolute paths, retaining empty segments."""
+    if not path.startswith("/"):
+        return path
+    segments: list[str] = []
+    for segment in path[1:].split("/"):
+        if segment == "..":
+            if segments:
+                segments.pop()
+        elif segment != ".":
+            segments.append(segment)
+    if path.endswith(("/.", "/..")):
+        segments.append("")
+    return "/" + "/".join(segments)
+
+
+def _catalog_identity(uri: str) -> _CatalogIdentity:
+    """Canonicalize a document URI for traversal checks, without accessing it."""
+    reference = _escape(uri).partition("#")[0]
+    parts = urlsplit(reference)
+    userinfo, at, authority = _identity_percent(parts.netloc).rpartition("@")
+    host, _, port = authority.rpartition(":")
+    if port.lstrip("0") == _DEFAULT_PORTS.get(parts.scheme):
+        authority = host
+    authority = authority.lower()
+    if parts.scheme == "file" and authority == "localhost":
+        authority = ""
+    path = _identity_path(_identity_percent(parts.path))
+    if not path and parts.scheme in _DEFAULT_PORTS:
+        path = "/"
+    query = _identity_percent(parts.query) if "?" in reference else None
+    return parts.scheme, userinfo + at + authority, path, query
+
+
+def _identity_uri(identity: _CatalogIdentity) -> str:
+    scheme, authority, path, query = identity
+    uri = urlunsplit((scheme, authority, path, "", ""))
+    return uri if query is None else f"{uri}?{query}"
+
+
+def _chain(identities: tuple[_CatalogIdentity, ...]) -> str:
+    return " -> ".join(map(_identity_uri, identities))
+
+
 @dataclass(frozen=True, slots=True)
 class _Entry:
     """One catalog entry in document order."""
@@ -102,19 +205,20 @@ class _Entry:
     kind: str
     match: str
     target: str
+    prefer: str | None
 
 
 class _Family(NamedTuple):
-    """The four entry kinds one resolver call considers."""
+    """Entry kinds considered for one kind of identifier."""
 
     exact: str
-    rewrite: str
-    suffix: str
     delegate: str
+    rewrite_suffix: tuple[str, str] | None = None
 
 
-_URI = _Family("uri", "rewriteURI", "uriSuffix", "delegateURI")
-_SYSTEM = _Family("system", "rewriteSystem", "systemSuffix", "delegateSystem")
+_URI = _Family("uri", "delegateURI", ("rewriteURI", "uriSuffix"))
+_SYSTEM = _Family("system", "delegateSystem", ("rewriteSystem", "systemSuffix"))
+_PUBLIC = _Family("public", "delegatePublic")
 
 
 def _new_catalog(uri: str, entries: tuple[_Entry, ...]) -> XmlCatalog:
@@ -201,12 +305,31 @@ class XmlCatalog:
         return _new_catalog(uri, tuple(entries))
 
 
-def _local_name(element: ET.Element) -> str | None:
-    """The local name of a catalog-namespace element, else ``None``."""
-    tag = element.tag
-    if tag.startswith(_PREFIX):
-        return tag[len(_PREFIX) :]
-    return None
+def _children(element: ET.Element) -> Iterator[ET.Element]:
+    """Yield catalog children, skipping foreign elements and their subtrees."""
+    local = element.tag.removeprefix(_PREFIX)
+    if (element.text or "").strip(_XML_SPACE):
+        raise CatalogDefinitionError(f"catalog element {local} cannot contain text")
+    for child in element:
+        if (child.tail or "").strip(_XML_SPACE):
+            raise CatalogDefinitionError(f"catalog element {local} cannot contain text")
+        if not child.tag.startswith("{") or child.tag.startswith(_PREFIX):
+            yield child
+
+
+def _check_attributes(element: ET.Element, local: str, *allowed: str) -> None:
+    for attribute in element.attrib:
+        if attribute in ("id", _XML_BASE, *allowed):
+            continue
+        if not attribute.startswith("{") or attribute.startswith(_PREFIX):
+            raise CatalogDefinitionError(
+                f"catalog element {local} has unknown attribute {attribute}"
+            )
+
+
+def _check_preference(value: str) -> None:
+    if value not in ("system", "public"):
+        raise CatalogDefinitionError(f"catalog prefer must be 'system' or 'public', got {value!r}")
 
 
 def _required(element: ET.Element, local: str, attribute: str) -> str:
@@ -220,17 +343,14 @@ def _required(element: ET.Element, local: str, attribute: str) -> str:
     return value
 
 
-def _checked_reference(element: ET.Element, local: str, attribute: str, value: str) -> None:
-    """Check that a URI-reference attribute can be parsed.
-
-    :raises CatalogDefinitionError: The value is not a valid URI reference.
-    """
-    try:
-        _escaped_reference(value)
-    except ValueError:
-        raise CatalogDefinitionError(
-            f"catalog element {local} has an invalid {attribute}: {value!r}"
-        ) from None
+def _join_reference(base: str, value: str) -> str:
+    """Validate a catalog URI reference and resolve it without changing its spelling."""
+    escaped = _escaped_reference(value)
+    if _INVALID_PERCENT.search(escaped):
+        raise ValueError(value)
+    # Accessing the port checks its syntax and range.
+    _ = urlsplit(escaped).port
+    return urljoin(base, value)
 
 
 def _element_base(parent_base: str, element: ET.Element, uri: str) -> str:
@@ -247,67 +367,79 @@ def _element_base(parent_base: str, element: ET.Element, uri: str) -> str:
     if value is None:
         return parent_base
     try:
-        _escaped_reference(value)
+        result = _join_reference(parent_base, value)
     except ValueError:
         raise CatalogDefinitionError(
-            f"catalog xml:base is not a valid URI reference: {value!r}"
+            f"catalog {_identity_uri(_catalog_identity(uri))} "
+            f"xml:base is not a valid URI reference: {value!r}"
         ) from None
-    result = urljoin(parent_base, value)
     if not _absolute(result):
         raise CatalogDefinitionError(
-            f"catalog {uri} requires an absolute base URI but xml:base {value!r} "
-            f"resolves to {result!r}"
+            f"catalog {_identity_uri(_catalog_identity(uri))} requires an absolute base URI "
+            f"but xml:base {value!r} resolves to {result!r}"
         )
     return result
 
 
-def _entry(element: ET.Element, local: str, uri: str, parent_base: str) -> _Entry:
-    """Build one supported entry whose replacements are already absolute.
-
-    :raises CatalogDefinitionError: A relative reference does not resolve to an
-        absolute URI against the base URI in effect.
-    """
-    base = _element_base(parent_base, element, uri)
+def _entry(element: ET.Element, local: str, uri: str, base: str, prefer: str | None) -> _Entry:
+    """Build one supported entry with an absolute target."""
     if local == "nextCatalog":
         match = ""
         attribute = "catalog"
+        _check_attributes(element, local, attribute)
     else:
         match_attribute, attribute = _MATCH_ATTRIBUTES[local]
+        _check_attributes(element, local, match_attribute, attribute)
         match = _required(element, local, match_attribute)
+        if local in ("public", "delegatePublic"):
+            match = _public_normalize(match)
+            if not match:
+                raise CatalogDefinitionError(
+                    f"catalog element {local} requires a nonblank {match_attribute}"
+                )
+        else:
+            match = _escape(match)
     target = _required(element, local, attribute)
-    _checked_reference(element, local, attribute, target)
-    resolved = urljoin(base, target)
+    try:
+        resolved = _join_reference(base, target)
+    except ValueError:
+        raise CatalogDefinitionError(
+            f"catalog element {local} has an invalid {attribute}: {target!r}"
+        ) from None
     if not _absolute(resolved):
         raise CatalogDefinitionError(
             f"catalog {uri} requires an absolute {attribute} but {target!r} "
             f"resolves to {resolved!r}"
         )
-    return _Entry(local, _escape(match), resolved)
+    for child in _children(element):
+        raise CatalogDefinitionError(f"catalog element {local} cannot contain {child.tag}")
+    return _Entry(local, match, resolved, prefer)
 
 
-def _collect(element: ET.Element, uri: str, parent_base: str, entries: list[_Entry]) -> None:
+def _collect(root: ET.Element, uri: str, parent_base: str, entries: list[_Entry]) -> None:
     """Append the entries of *element*'s subtree in document order.
 
     :raises CatalogDefinitionError: An entry is malformed or an element in the
         catalog namespace is not recognized.
     """
-    base = _element_base(parent_base, element, uri)
-    for child in element:
-        local = _local_name(child)
-        if local is None:
-            continue
-        if local == "group":
-            _collect(child, uri, base, entries)
-        elif local in _INERT:
-            _element_base(base, child, uri)
-            attribute = _INERT[local]
-            value = child.get(attribute)
-            if value is not None and value != "":
-                _checked_reference(child, local, attribute, value)
-        elif local in _MATCH_ATTRIBUTES or local == "nextCatalog":
-            entries.append(_entry(child, local, uri, base))
+    pending: list[tuple[ET.Element, str, str | None]] = [(root, parent_base, None)]
+    while pending:
+        element, inherited_base, prefer = pending.pop()
+        base = _element_base(inherited_base, element, uri)
+        local = element.tag.removeprefix(_PREFIX)
+        if element is root or element.tag == f"{_PREFIX}group":
+            _check_attributes(element, local, "prefer")
+            declared = element.get("prefer")
+            if declared is not None:
+                _check_preference(declared)
+                prefer = declared
+            pending.extend((child, base, prefer) for child in reversed(list(_children(element))))
+        elif element.tag.startswith(_PREFIX) and (
+            local in _MATCH_ATTRIBUTES or local == "nextCatalog"
+        ):
+            entries.append(_entry(element, local, uri, base, prefer))
         else:
-            raise CatalogDefinitionError(f"catalog element {local} is not recognized")
+            raise CatalogDefinitionError(f"catalog element {element.tag} is not recognized")
 
 
 def _longest(
@@ -323,28 +455,19 @@ def _longest(
     return best
 
 
-def _match(
-    entries: tuple[_Entry, ...], escaped_lookup: str, raw_reference: str, family: _Family
-) -> _Entry | None:
-    """Select one entry for the escaped lookup in the section 7.1.2/7.2.2 order.
-
-    :raises UnsupportedCatalogEntry: A delegate entry matches *raw_reference*.
-    """
+def _match(entries: tuple[_Entry, ...], lookup: str, family: _Family) -> tuple[_Entry, str] | None:
+    """Find a direct match in the section 7.1.2/7.2.2 order."""
     for entry in entries:
-        if entry.kind == family.exact and entry.match == escaped_lookup:
-            return entry
-    for kind, matches in (
-        (family.rewrite, escaped_lookup.startswith),
-        (family.suffix, escaped_lookup.endswith),
-    ):
-        best = _longest(entries, kind, matches)
+        if entry.kind == family.exact and entry.match == lookup:
+            return entry, entry.target
+    if family.rewrite_suffix is not None:
+        rewrite, suffix = family.rewrite_suffix
+        best = _longest(entries, rewrite, lookup.startswith)
         if best is not None:
-            return best
-    delegate = _longest(entries, family.delegate, escaped_lookup.startswith)
-    if delegate is not None:
-        raise UnsupportedCatalogEntry(
-            f"catalog entry {delegate.kind} matches {raw_reference} and is not supported"
-        )
+            return best, best.target + lookup[len(best.match) :]
+        best = _longest(entries, suffix, lookup.endswith)
+        if best is not None:
+            return best, best.target
     return None
 
 
@@ -356,8 +479,8 @@ def _default_xml_limits() -> XmlLimits:
 class XmlCatalogLimits:
     """Budgets for parsing and walking one catalog chain.
 
-    :param max_depth: The maximum number of ``nextCatalog`` hops below the
-        root document; the root itself is depth zero.
+    :param max_depth: The maximum number of delegation and ``nextCatalog``
+        hops below the root document; the root itself is depth zero.
     :param max_catalogs: The maximum number of catalog documents loaded by one
         resolution call, counting a repeated document each time.
     :param xml_limits: Structural budgets applied to every parsed document.
@@ -381,18 +504,51 @@ class XmlCatalogLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolutionStep:
+    """An entry followed on the successful resolution path.
+
+    ``kind`` is the entry's XML local name. ``catalog`` identifies the
+    containing document; ``match`` is the normalized entry key, prefix or
+    suffix (empty for ``nextCatalog``). ``target`` is the resolved destination,
+    including any rewritten remainder. File URIs and absolute filesystem paths
+    are shown as ``file:<local>`` in resolver-produced steps.
+    """
+
+    kind: str
+    catalog: str
+    match: str
+    target: str
+
+
+def _portable_location(value: str) -> str:
+    return "file:<local>" if _LOCAL_LOCATION.match(value) else value
+
+
+def _step(entry: _Entry, catalog: str, target: str) -> ResolutionStep:
+    return ResolutionStep(
+        entry.kind,
+        _portable_location(catalog),
+        _portable_location(entry.match),
+        _portable_location(target),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class CatalogResolution:
     """A resolved location and the catalog documents that produced it.
 
-    ``catalogs`` is the ancestry path of the consulted documents, root first
-    and the matching document last.
+    ``catalogs`` retains the document URIs as used for lookup, root first
+    and the matching document last. ``steps`` lists the entries on that
+    path in order, excluding unsuccessful branches. Evidence does not affect
+    equality or hashing, which use ``location`` and ``catalogs``.
 
     :raises TypeError: ``location`` is blank, or ``catalogs`` is not a tuple
-        of strings.
+        of strings, or ``steps`` is not a tuple of :class:`ResolutionStep`.
     """
 
     location: str
     catalogs: tuple[str, ...]
+    steps: tuple[ResolutionStep, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.location, str) or not self.location.strip():
@@ -401,23 +557,20 @@ class CatalogResolution:
             isinstance(uri, str) for uri in self.catalogs
         ):
             raise TypeError("catalogs must be a tuple of strings")
+        if not isinstance(self.steps, tuple) or not all(
+            isinstance(step, ResolutionStep) for step in self.steps
+        ):
+            raise TypeError("steps must be a tuple of ResolutionStep")
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
 class XmlCatalogResolver:
     """Resolve identifiers through one OASIS XML Catalogs 1.1 document chain.
 
-    The supported entries are ``catalog``, ``group``, ``uri``, ``uriSuffix``,
-    ``rewriteURI``, ``system``, ``systemSuffix``, ``rewriteSystem`` and
-    ``nextCatalog``. ``public`` and ``delegatePublic`` entries and the
-    ``prefer`` setting are recognized but have no effect here: public
-    identifier resolution is outside this subset. A lookup that matches
-    ``delegateURI`` or ``delegateSystem`` raises
-    :class:`~pyxsd.catalog.UnsupportedCatalogEntry` rather than being skipped.
-
-    Identifiers and the catalog strings compared with them receive the
-    lexical escaping of OASIS section 6.3 only; they are then compared by code
-    point, so the case of a host and an explicit default port are significant.
+    URI references and system identifiers receive the lexical escaping of
+    OASIS section 6.3; their host case and explicit ports are significant.
+    Public identifiers use whitespace normalization, and ``urn:publicid:``
+    lookups are unwrapped before matching.
     Only replacement values are made absolute, against the base URI in effect.
     A relative reference that cannot be made absolute — for example against a
     ``urn:`` document URI — raises
@@ -426,23 +579,25 @@ class XmlCatalogResolver:
 
     This resolver reads only the documents the caller supplies and never
     fetches, opens a socket or touches a file. Documents are parsed per call,
-    so one resolver is read-only and safe to share. A ``nextCatalog`` document
-    that is missing, unreadable or not an understandable catalog raises
+    so one resolver is read-only and safe to share. A delegate or
+    ``nextCatalog`` document that is missing, unreadable or malformed raises
     :class:`~pyxsd.catalog.CatalogDefinitionError` instead of being ignored,
     with the retrieval or parse error as its ``__cause__``. That deliberately
     deviates from OASIS section 8 so that a broken catalog chain cannot
     silently fall back to the original reference.
 
-    This class implements the subset above; it makes no claim to resolve every
-    entry type of the standard.
-
     :param root: The root catalog URI, or an already parsed document.
     :param documents: Catalog documents by absolute URI.
     :param loader: A callable returning the document for an absolute URI.
     :param limits: Walk and parse budgets.
+    :param prefer: Default for each document that does not specify ``prefer``:
+        ``"public"`` allows public fallback when a system identifier is
+        supplied, and ``"system"`` suppresses it. Catalog and group settings
+        override this default for their entries.
     :raises TypeError: An argument has the wrong type.
-    :raises CatalogDefinitionError: A document URI is relative, or a string
-        root has no document source.
+    :raises CatalogDefinitionError: A document URI is relative, two keys in
+        *documents* identify the same catalog, a string root has no document
+        source, or *prefer* is invalid.
     """
 
     _root_uri: str
@@ -450,6 +605,7 @@ class XmlCatalogResolver:
     _documents: Mapping[str, bytes | bytearray | memoryview]
     _loader: Callable[[str], bytes | bytearray | memoryview] | None
     _limits: XmlCatalogLimits
+    _prefer: str
 
     def __init__(
         self,
@@ -458,6 +614,7 @@ class XmlCatalogResolver:
         documents: Mapping[str, bytes | bytearray | memoryview] | None = None,
         loader: Callable[[str], bytes | bytearray | memoryview] | None = None,
         limits: XmlCatalogLimits | None = None,
+        prefer: str = "public",
     ) -> None:
         if type(root) is str:
             root_uri = root
@@ -488,9 +645,18 @@ class XmlCatalogResolver:
             raise TypeError("at most one of documents and loader may be given")
         if limits is not None and type(limits) is not XmlCatalogLimits:
             raise TypeError("limits must be an XmlCatalogLimits or None")
+        _check_preference(prefer)
+        identities: dict[_CatalogIdentity, str] = {}
         for key in stored:
             if not _absolute(key):
                 raise CatalogDefinitionError(f"catalog document URI must be absolute: {key!r}")
+            identity = _catalog_identity(key)
+            if identity in identities:
+                raise CatalogDefinitionError(
+                    f"duplicate catalog {_identity_uri(identity)}: {identities[identity]!r} "
+                    f"and {key!r} both identify it"
+                )
+            identities[identity] = key
         if not _absolute(root_uri):
             raise CatalogDefinitionError(f"catalog document URI must be absolute: {root_uri!r}")
         if root_catalog is None and documents is None and loader is None:
@@ -502,31 +668,43 @@ class XmlCatalogResolver:
         object.__setattr__(self, "_documents", stored)
         object.__setattr__(self, "_loader", loader)
         object.__setattr__(self, "_limits", XmlCatalogLimits() if limits is None else limits)
+        object.__setattr__(self, "_prefer", prefer)
 
     def resolve_uri(self, uri: str) -> str | None:
         """Resolve a URI reference to a candidate location, or ``None``.
 
         :param uri: The absolute or relative URI reference to resolve.
         :raises TypeError: *uri* is not a string.
-        :raises UnsupportedCatalogEntry: A delegate entry matches *uri*.
-        :raises CatalogDefinitionError: A consulted catalog is malformed, a
-            cycle or a budget is detected, or a ``nextCatalog`` document is
-            unavailable.
+        :raises CatalogDefinitionError: A consulted catalog is malformed or
+            unavailable, or a traversal cycle or budget is detected.
         """
         resolution = self.locate_uri(uri)
         return None if resolution is None else resolution.location
 
-    def resolve_system(self, system: str) -> str | None:
+    def resolve_system(self, system: str, *, public_id: str | None = None) -> str | None:
         """Resolve a system identifier to a candidate location, or ``None``.
 
         :param system: The system identifier to resolve.
-        :raises TypeError: *system* is not a string.
-        :raises UnsupportedCatalogEntry: A delegate entry matches *system*.
-        :raises CatalogDefinitionError: A consulted catalog is malformed, a
-            cycle or a budget is detected, or a ``nextCatalog`` document is
-            unavailable.
+        :param public_id: Optional public part of the same external identifier.
+            It can match if system resolution does not and the applicable
+            catalog preference allows it.
+        :raises TypeError: *system* or the supplied *public_id* is not a string.
+        :raises CatalogDefinitionError: A consulted catalog is malformed or
+            unavailable, a traversal cycle or budget is detected, or a public
+            identifier disagrees with the public identifier URN in *system*.
         """
-        resolution = self.locate_system(system)
+        resolution = self.locate_system(system, public_id=public_id)
+        return None if resolution is None else resolution.location
+
+    def resolve_public(self, public_id: str) -> str | None:
+        """Resolve a public identifier to a candidate location, or ``None``.
+
+        :param public_id: A public identifier or its ``urn:publicid:`` form.
+        :raises TypeError: *public_id* is not a string.
+        :raises CatalogDefinitionError: A consulted catalog is malformed or
+            unavailable, or a traversal cycle or budget is detected.
+        """
+        resolution = self.locate_public(public_id)
         return None if resolution is None else resolution.location
 
     def locate_uri(self, uri: str) -> CatalogResolution | None:
@@ -534,53 +712,67 @@ class XmlCatalogResolver:
 
         :param uri: The absolute or relative URI reference to resolve.
         :raises TypeError: *uri* is not a string.
-        :raises UnsupportedCatalogEntry: A delegate entry matches *uri*.
-        :raises CatalogDefinitionError: A consulted catalog is malformed, a
-            cycle or a budget is detected, or a ``nextCatalog`` document is
-            unavailable.
+        :raises CatalogDefinitionError: A consulted catalog is malformed or
+            unavailable, or a traversal cycle or budget is detected.
         """
         if not isinstance(uri, str):
             raise TypeError("uri must be a string")
-        return self._locate(uri, _URI)
+        if _public_urn(uri):
+            return self.locate_public(uri)
+        try:
+            lookup = _escaped_reference(uri, reject_userinfo=False)
+        except ValueError:
+            return None
+        return self._locate(((_URI, lookup),))
 
-    def locate_system(self, system: str) -> CatalogResolution | None:
+    def locate_system(
+        self, system: str, *, public_id: str | None = None
+    ) -> CatalogResolution | None:
         """Resolve a system identifier with its catalog provenance.
 
         :param system: The system identifier to resolve.
-        :raises TypeError: *system* is not a string.
-        :raises UnsupportedCatalogEntry: A delegate entry matches *system*.
-        :raises CatalogDefinitionError: A consulted catalog is malformed, a
-            cycle or a budget is detected, or a ``nextCatalog`` document is
-            unavailable.
+        :param public_id: Optional public part of the same external identifier;
+            see :meth:`resolve_system`.
+        :raises TypeError: *system* or the supplied *public_id* is not a string.
+        :raises CatalogDefinitionError: A consulted catalog is malformed or
+            unavailable, a traversal cycle or budget is detected, or a public
+            identifier disagrees with the public identifier URN in *system*.
         """
         if not isinstance(system, str):
             raise TypeError("system must be a string")
-        return self._locate(system, _SYSTEM)
-
-    def _locate(self, raw_reference: str, family: _Family) -> CatalogResolution | None:
-        try:
-            escaped_lookup = _escaped_reference(raw_reference, reject_userinfo=False)
-        except ValueError:
-            return None
-        catalog = self._root
-        if catalog is None:
-            try:
-                catalog = self._load(self._root_uri)
-            except (KeyError, OSError) as exc:
+        public = None if public_id is None else self._normalize_public(public_id)
+        if _public_urn(system):
+            unwrapped = _public_lookup(system)
+            if public is not None and public != unwrapped:
                 raise CatalogDefinitionError(
-                    f"catalog document {self._root_uri} is not available "
-                    "from the configured documents"
-                ) from exc
-        return self._walk(
-            self._root_uri,
-            catalog,
-            escaped_lookup,
-            raw_reference,
-            family,
-            depth=0,
-            path=(),
-            loaded=[self._root_uri],
-        )
+                    "system URN disagrees with the supplied public identifier"
+                )
+            return self._locate(((_PUBLIC, unwrapped),))
+        try:
+            lookup = _escaped_reference(system, reject_userinfo=False)
+        except ValueError:
+            if public is None:
+                return None
+            return self._locate(((_PUBLIC, public),), public_fallback=True)
+        if public is None:
+            return self._locate(((_SYSTEM, lookup),))
+        return self._locate(((_SYSTEM, lookup), (_PUBLIC, public)), public_fallback=True)
+
+    def locate_public(self, public_id: str) -> CatalogResolution | None:
+        """Resolve a public identifier with its catalog provenance.
+
+        :param public_id: A public identifier or its ``urn:publicid:`` form.
+        :raises TypeError: *public_id* is not a string.
+        :raises CatalogDefinitionError: A consulted catalog is malformed or
+            unavailable, or a traversal cycle or budget is detected.
+        """
+        return self._locate(((_PUBLIC, self._normalize_public(public_id)),))
+
+    @staticmethod
+    def _normalize_public(public_id: str) -> str:
+        if not isinstance(public_id, str):
+            raise TypeError("public_id must be a string")
+        return _public_lookup(public_id)
 
     def _read(self, uri: str) -> bytes | bytearray | memoryview:
         if self._loader is not None:
@@ -590,63 +782,87 @@ class XmlCatalogResolver:
     def _load(self, uri: str) -> XmlCatalog:
         return XmlCatalog.parse(self._read(uri), uri=uri, limits=self._limits.xml_limits)
 
-    def _walk(
-        self,
-        uri: str,
-        catalog: XmlCatalog,
-        escaped_lookup: str,
-        raw_reference: str,
-        family: _Family,
-        *,
-        depth: int,
-        path: tuple[str, ...],
-        loaded: list[str],
+    def _load_root(self) -> XmlCatalog:
+        if self._root is not None:
+            return self._root
+        try:
+            return self._load(self._root_uri)
+        except (KeyError, OSError) as exc:
+            raise CatalogDefinitionError(
+                f"catalog document {self._root_uri} is not available from the configured documents"
+            ) from exc
+
+    def _load_child(self, target: str, kind: str) -> XmlCatalog:
+        try:
+            return self._load(target)
+        except (KeyError, OSError) as exc:
+            raise CatalogDefinitionError(
+                f"{kind} {target} is not available from the configured documents"
+            ) from exc
+        except (CatalogDefinitionError, ET.ParseError) as exc:
+            raise CatalogDefinitionError(
+                f"{kind} {target} is not an understandable catalog: {exc}"
+            ) from exc
+
+    def _locate(
+        self, lookups: tuple[tuple[_Family, str], ...], *, public_fallback: bool = False
     ) -> CatalogResolution | None:
-        path = (*path, uri)
-        entry = _match(catalog._entries, escaped_lookup, raw_reference, family)
-        if entry is not None:
-            location = entry.target
-            if entry.kind == family.rewrite:
-                location += escaped_lookup[len(entry.match) :]
-            return CatalogResolution(location, path)
-        for next_catalog in catalog._entries:
-            if next_catalog.kind != "nextCatalog":
-                continue
-            target = next_catalog.target
-            if target in path:
-                repeated = path[path.index(target) :]
+        pending: list[tuple[_Entry | None, tuple[_Entry, ...], tuple[_CatalogIdentity, ...]]] = [
+            (None, (), ())
+        ]
+        loaded = 0
+        while pending:
+            hop, route, ancestors = pending.pop()
+            if hop is None:
+                uri, via = self._root_uri, None
+            else:
+                uri, via = hop.target, hop.kind
+                route = (*route, hop)
+            identity = _catalog_identity(uri)
+            identities = (*ancestors, identity)
+            if identity in ancestors:
+                repeated = identities[ancestors.index(identity) :]
+                raise CatalogDefinitionError(f"catalog {via} cycle: {_chain(repeated)}")
+            if len(route) > self._limits.max_depth:
                 raise CatalogDefinitionError(
-                    "catalog nextCatalog cycle: " + " -> ".join((*repeated, target))
+                    f"catalog {via} depth exceeds max_depth={self._limits.max_depth}: "
+                    f"{_chain(identities)}"
                 )
-            if depth + 1 > self._limits.max_depth:
+            if loaded >= self._limits.max_catalogs:
                 raise CatalogDefinitionError(
-                    f"catalog nextCatalog depth exceeds max_depth={self._limits.max_depth}"
+                    f"catalog resolution exceeds max_catalogs={self._limits.max_catalogs}: "
+                    f"{_chain(identities)}"
                 )
-            if len(loaded) + 1 > self._limits.max_catalogs:
-                raise CatalogDefinitionError(
-                    f"catalog resolution exceeds max_catalogs={self._limits.max_catalogs}"
-                )
-            loaded.append(target)
-            try:
-                document = self._load(target)
-            except (KeyError, OSError) as exc:
-                raise CatalogDefinitionError(
-                    f"nextCatalog {target} is not available from the configured documents"
-                ) from exc
-            except (CatalogDefinitionError, ET.ParseError) as exc:
-                raise CatalogDefinitionError(
-                    f"nextCatalog {target} is not an understandable catalog: {exc}"
-                ) from exc
-            resolution = self._walk(
-                target,
-                document,
-                escaped_lookup,
-                raw_reference,
-                family,
-                depth=depth + 1,
-                path=path,
-                loaded=loaded,
-            )
-            if resolution is not None:
-                return resolution
+            loaded += 1
+            catalog = self._load_root() if via is None else self._load_child(uri, via)
+            for family, lookup in lookups:
+                entries = catalog._entries
+                if family is _PUBLIC and public_fallback:
+                    entries = tuple(
+                        entry for entry in entries if (entry.prefer or self._prefer) == "public"
+                    )
+                match = _match(entries, lookup, family)
+                if match is not None:
+                    entry, location = match
+                    path = (self._root_uri, *(hop.target for hop in route))
+                    steps = tuple(
+                        _step(hop, source, hop.target)
+                        for source, hop in zip(path[:-1], route, strict=True)
+                    )
+                    return CatalogResolution(location, path, (*steps, _step(entry, uri, location)))
+                following = [
+                    entry
+                    for entry in entries
+                    if entry.kind == family.delegate and lookup.startswith(entry.match)
+                ]
+                if following:
+                    following.sort(key=lambda entry: len(entry.match), reverse=True)
+                    # Delegation replaces the current list and drops the other identifier.
+                    pending.clear()
+                    lookups = ((family, lookup),)
+                    public_fallback = False
+                    break
+            else:
+                following = [entry for entry in catalog._entries if entry.kind == "nextCatalog"]
+            pending.extend((entry, route, identities) for entry in reversed(following))
         return None

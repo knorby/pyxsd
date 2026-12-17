@@ -509,6 +509,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 }
                 provider_seam = {"ExecutableProviderAdapter", "PolicyResourceFetcher"}
                 xslt_exports = {"XsltProvider"}
+                yaml_exports = {"YamlImportAdapter"}
                 plans = {
                     "BindNode", "CapabilityFallbackNode", "GateNode", "GroupMode",
                     "GroupNode", "ImportNode", "PlanBuilder", "ProcessingPlan",
@@ -529,7 +530,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 exports = (
                     values | documents | resources | errors | plans | selectors | adapters
                     | native | results | sinks | formats | actions | routes_exports
-                    | provider_seam | xslt_exports | {"Pipeline"}
+                    | provider_seam | xslt_exports | yaml_exports | {"Pipeline"}
                 )
                 assert set(pipeline.__all__) == exports
                 assert len(pipeline.__all__) == len(exports)
@@ -618,6 +619,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                 for name in provider_seam:
                     assert getattr(pipeline, name).__module__ == "pyxsd.pipeline.providers"
                 assert pipeline.XsltProvider.__module__ == "pyxsd.pipeline.xslt"
+                assert pipeline.YamlImportAdapter.__module__ == "pyxsd.pipeline.yaml"
                 """
             ),
             *sorted((_ADAPTER_MODULES | _NATIVE_MODULES) - {"pyxsd.pipeline.values"}),

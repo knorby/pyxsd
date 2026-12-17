@@ -115,8 +115,8 @@ __all__ = [
 #: Resource errors that enabled resolution turns into an operational
 #: :class:`AssociationResolutionError` naming the failing association.
 #: ``CatalogError`` covers the whole catalog plane (unfetched or
-#: unverified manifest resources, unavailable offline resources,
-#: unsupported catalog entries such as ``delegateURI``).
+#: unverified manifest resources, unavailable offline resources, and catalog
+#: definition or resolution errors such as unavailable or malformed catalog documents).
 _READ_FAILURES = (
     ResourcePolicyError,
     CatalogError,

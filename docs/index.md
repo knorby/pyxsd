@@ -4,7 +4,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: XML schema processing in Python: XSD and RELAX NG bindings, Schematron validation, and schema-aware XSLT.
+   :description: XML schema processing in Python: XSD and RELAX NG bindings, Schematron validation, schema-aware XSLT, packaged formats, HTML recovery, native YAML, and catalog-backed conversion routes.
 ```
 
 pyxsd compiles and inspects XSD and RELAX NG schemas, validates XML, and binds
@@ -16,8 +16,11 @@ XSLT 1.0/2.0/3.0 and Python callables transform the resulting documents.
 
 Schema-bound JSON codecs, schemaless XML trees, native JSON and TOML documents,
 and optional Pydantic and Arrow adapters extend that model into data workflows.
-Read {doc}`why-pyxsd` for the strengths of this approach and when to choose it.
-Start with {doc}`quickstart` to parse,
+Bounded package readers import DOCX, EPUB, and compressed MusicXML with their
+original parts preserved; optional catalog providers add html5lib HTML
+recovery and sandboxed Pandoc AST conversion; and native YAML documents use
+the lazy `pyxsd[yaml]` extra. Read {doc}`why-pyxsd` for the strengths of this
+approach and when to choose it. Start with {doc}`quickstart` to parse,
 query, edit, and save a document with supplied inputs. For a runnable custom
 transform, follow {doc}`demo`.
 
@@ -31,8 +34,10 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 
 - Inspect errors and their source occurrences: {doc}`validation`.
 - Understand namespaces and retained data: {doc}`binding` and {doc}`data-model`.
-- Load XML without a schema or work with native JSON or TOML:
-  {doc}`schemaless-data`.
+- Load XML without a schema or work with native JSON or TOML, plus native
+  YAML: {doc}`schemaless-data`.
+- Import DOCX, EPUB, and compressed MusicXML packages, recover HTML5 through
+  the catalog, and run sandboxed Pandoc AST routes: {doc}`formats`.
 - Import or export XML/JSON conventions and generate JSON Schema:
   {doc}`data-conversion`.
 - Use native RELAX NG schemas, alternatives, and grammar introspection:
@@ -43,17 +48,24 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   its format explicitly, enumerate typed routes to a target, and choose what
   to write: {doc}`pipelines`.
 - Validate compound documents with coordinated NVDL validation, dispatching
-  sections to their schema languages: {doc}`nvdl`.
+  sections to their schema languages, with strict mode by default and opt-in
+  `NvdlExtensions.BIND_TRANSFORM` candidate-local post-actions under
+  `urn:pyxsd:nvdl:extensions:1`: {doc}`nvdl`.
 - Discover a document's own schema, stylesheet, and catalog associations
   under explicit resource policy: {doc}`associations`.
 - Resolve catalog formats, profiles, and conversion formulas, and reuse
-  verified resources offline: {doc}`catalog`.
+  verified resources offline: {doc}`catalog` includes complete OASIS XML
+  Catalogs 1.1 URI, system, and public entries (rewrite, suffix, delegate,
+  preference, `xml:base`, groups, `nextCatalog`) with `ResolutionStep`
+  evidence and no DTD validation.
 - Discover installed provider capabilities and diagnose missing setup:
   {doc}`providers`.
 - Run XSLT stylesheets with XSD types and source/target validation: {doc}`xslt`.
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.
-- Find an application workflow: {doc}`data-workflows` or {doc}`rendering-examples`.
+- Find an application workflow: {doc}`data-workflows` or
+  {doc}`rendering-examples`, including catalog-backed MusicXML, BPMN, CityGML,
+  OpenDRIVE, and XRechnung families.
 - Work through an MCP client: {doc}`mcp`.
 
 Read {doc}`supported` for XSD coverage and {doc}`xml-security` before
@@ -87,6 +99,7 @@ schema-resolution
 data-model
 validation
 schemaless-data
+formats
 relax-ng
 schematron
 pipelines

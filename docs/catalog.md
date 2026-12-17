@@ -299,27 +299,61 @@ publisher is acceptable.
 
 ## Map OASIS catalog locations
 
-`XmlCatalog` parses one OASIS XML Catalogs 1.1 document, and
-`XmlCatalogResolver` walks one document chain. The supported entries are
-`catalog`, `group`, `uri`, `uriSuffix`, `rewriteURI`, `system`,
-`systemSuffix`, `rewriteSystem`, and `nextCatalog`. Matching uses namespace,
-`xml:base`, document order, longest prefix or suffix, OASIS 1.1 section 6.3
-lexical escaping, and code-point comparison, plus cycle detection and
-configured depth and resource budgets. Host case and an explicit default port
-are significant; this is not a normalized URI comparison.
+`XmlCatalog` parses an OASIS XML Catalogs 1.1 document, and
+`XmlCatalogResolver` maps URI, system, and public identifiers to candidate
+locations. The matrix lists the supported constructs.
 
-`public` and `delegatePublic` entries are recognized but inert. A matching
-`delegateURI` or `delegateSystem` raises `UnsupportedCatalogEntry`; a
-non-matching delegation entry falls through. `resolve_uri()` and
-`resolve_system()` return a location and nothing else; the pure `locate_uri()`
-and `locate_system()` lookups return the provenance. Nothing is fetched. This
-guide lists exactly the supported entries and makes no conformance claim.
+| Construct | Behavior |
+| --- | --- |
+| `catalog` | Root in the OASIS catalog namespace. Foreign elements and their subtrees are ignored. |
+| `group` | Scopes base and preference for its descendants without changing document order. |
+| `xml:base` | Resolves targets against the inherited base of the entry. Each chained document starts with its own document URI as base. Invalid bases, including relative bases that cannot be made absolute, are definition errors. |
+| `prefer` | A catalog or group setting overrides the resolver default (`public`). With a system identifier present, `public` allows public fallback after system resolution; `system` suppresses public fallback in that scope. Public-only lookups ignore preference. |
+| `uri` | Exact URI match. |
+| `rewriteURI` | Longest URI prefix; replace that prefix and append the remainder. |
+| `uriSuffix` | Longest URI suffix; use the entry's target. |
+| `delegateURI` | Send the URI lookup to catalogs whose URI prefixes match. |
+| `system` | Exact system identifier match. |
+| `rewriteSystem` | Longest system identifier prefix; replace that prefix and append the remainder. |
+| `systemSuffix` | Longest system identifier suffix; use the entry's target. |
+| `delegateSystem` | Send the system lookup to catalogs whose system prefixes match. |
+| `public` | Exact match after public identifier whitespace normalization. `urn:publicid:` is unwrapped before lookup. |
+| `delegatePublic` | Send the public lookup to catalogs whose normalized public prefixes match, subject to `prefer`. |
+| `nextCatalog` | Insert catalogs in document order after local matching when no delegation applies. |
 
-This implementation deliberately fails closed when a `nextCatalog` document is
-missing or unreadable: it raises `CatalogDefinitionError` naming the catalog URI
-instead of ignoring the document. That deviates from OASIS 1.1 section 8 so a
-broken chain cannot silently fall back to the original reference, which an
-on-demand policy might fetch.
+Within a URI or system lookup, exact entries precede rewrites, suffixes,
+and delegates, in that order. Document order breaks ties. URI and system
+keys use OASIS 1.1 section 6.3 lexical escaping and code-point comparison;
+host case and an explicit default port are significant for these keys.
+Matching delegates are tried longest prefix first, then in document order.
+Delegation replaces the remaining search list, carrying only the delegated
+identifier; a miss in that list does not resume the discarded search.
+
+Delegation and `nextCatalog` share `XmlCatalogLimits`: by default, up to
+eight hops from the root and 32 document visits per lookup, including the
+root. An ancestor reached again through a URI alias is a cycle. Separate
+visits to a document outside the current ancestry count against the visit
+limit; two configured document keys for the same canonical URI are a
+definition error. Cycle and limit errors name the canonical chain.
+
+`resolve_uri()`, `resolve_system()`, and `resolve_public()` return candidate
+locations. The corresponding `locate_*()` methods also return the ordered
+`ResolutionStep` evidence for the winning path. Each step identifies the
+entry kind, its containing catalog, the matched key, and the resolved
+target. Steps display file URIs and absolute paths as `file:<local>`;
+the returned location and catalog URI chain retain their operational
+values. The resolver reads only supplied catalog documents; the application
+uses `CatalogResourcePolicy` for verified reads and authorization, including
+cache hits. Mapping an identifier does not fetch or authorize its target.
+
+This mapping does not parse or validate DTDs or implement DTD Compatibility.
+The XML parser's handling of `DOCTYPE` declarations and external entities is
+unchanged; catalog mappings do not grant permission to load them.
+
+The resolver deliberately fails closed when a delegate or `nextCatalog`
+document is missing or unreadable. It raises `CatalogDefinitionError` naming
+the catalog URI. This deviation from OASIS 1.1 section 8 keeps a broken chain
+from silently falling back to the original reference.
 
 ## Keep local manifests safe
 
@@ -393,8 +427,9 @@ record = catalog.get("catalog:example/schema/invoice@1")
 | An archive has a duplicate, traversal, or encrypted member | `ResourceVerificationError` or `CatalogDefinitionError` before member use. |
 | A resource exceeds a byte, entry, expansion, or time budget | `ResourceVerificationError` under the configured `ResourceLimits`. |
 | A lock's manifest, alias, record, overlay, or resource identity changed | `CatalogLockError` with a JSON Pointer; no fallback. |
-| A matching `delegateURI` or `delegateSystem` is resolved | `UnsupportedCatalogEntry`. |
-| A `nextCatalog` document is missing or unreadable | `CatalogDefinitionError` naming the URI; the chain fails closed. |
+| A delegate or `nextCatalog` document is missing, unreadable, or malformed | `CatalogDefinitionError` naming the URI for retrieval and catalog definition failures; XML policy denials propagate. |
+| A catalog walk encounters a cycle or exceeds a traversal limit | `CatalogDefinitionError` naming the canonical chain. |
+| Two configured document keys identify the same catalog | `CatalogDefinitionError` naming the canonical URI and the conflicting keys. |
 
 ## References
 

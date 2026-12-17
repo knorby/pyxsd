@@ -30,7 +30,7 @@ jobs:
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
       - name: Build wheel and create clean environment
@@ -46,9 +46,9 @@ jobs:
             if [ "$PYTHON_VERSION" = "3.15" ]; then
               PYDANTIC=2.14.1
             fi
-            uv pip install "${WHEEL}[mcp]" 'mcp==2.3.0' "pydantic==$PYDANTIC" 'defusedxml==0.7.1' "anyio==$ANYIO" 'pytest>=8.4' 'pytest-cov>=7' 'mypy>=1.18' 'types-defusedxml>=0.7.0.20260504'
+            uv pip install "${WHEEL}[mcp]" 'mcp==2.3.0' "pydantic==$PYDANTIC" 'defusedxml==0.7.1' "anyio==$ANYIO" 'pytest>=8.4' 'pytest-cov>=7'
           else
-            uv pip install "${WHEEL}[mcp]" 'pytest>=8.4' 'pytest-cov>=7' 'mypy>=1.18' 'types-defusedxml>=0.7.0.20260504'
+            uv pip install "${WHEEL}[mcp]" 'pytest>=8.4' 'pytest-cov>=7'
           fi
       - name: Provision catalog renderer for the uvx launch matrix
         run: |
@@ -58,16 +58,33 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz0b
       - name: Allow unprivileged user namespaces for bwrap
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Type-check MCP modules with the real optional dependencies
-        run: .venv/bin/python -m mypy src/pyxsd/mcp
       - name: Test installed MCP runtime (MCP-only, no Arrow)
         run: >-
           .venv/bin/python -m pytest -q tests/mcp tests/test_mcp_packaging.py
           tests/test_integration_imports.py
 
+  typecheck-current:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Build wheel and create clean environment
+        run: |
+          uv build --wheel
+          uv venv --python 3.12
+      - name: Install current optional runtime and type checker
+        run: |
+          WHEEL=$(find dist -name '*.whl' -print -quit)
+          uv pip install "${WHEEL}[mcp]" 'mypy>=1.18' 'types-defusedxml>=0.7.0.20260504'
+      - name: Type-check core and MCP modules with current mypy
+        run: .venv/bin/python -m mypy src/pyxsd
+
   mcp-arrow:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -79,7 +96,7 @@ jobs:
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
       - name: Build wheel and create clean environment
@@ -125,7 +142,7 @@ jobs:
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.11"
       - name: Install native WeasyPrint libraries

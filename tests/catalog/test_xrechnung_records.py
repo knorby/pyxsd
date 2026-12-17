@@ -44,9 +44,15 @@ MANIFESTS = SRC / "pyxsd_catalog" / "manifests"
 CORE = MANIFESTS / "core.toml"
 NAMESPACE = "pyxsd.official"
 MANIFEST_FILES = (
+    "bpmn.toml",
+    "citygml.toml",
     "core.toml",
     "formats.toml",
     "formulas.toml",
+    "html5lib.toml",
+    "musicxml.toml",
+    "opendrive.toml",
+    "pandoc.toml",
     "profiles.toml",
     "providers.toml",
     "transforms.toml",
@@ -56,9 +62,12 @@ MANIFEST_FILES = (
 CSS_ACCENT = "#b00020"
 ADAPTER_MODULES = (
     "pyxsd_catalog.adapters",
+    "pyxsd_catalog.adapters.html5lib",
+    "pyxsd_catalog.adapters.pandoc",
     "pyxsd_catalog.adapters.xhtml",
     "pyxsd_catalog.adapters.weasyprint",
     "pyxsd_catalog.adapters.xrechnung_reportlab",
+    "html5lib",
     "reportlab",
     "weasyprint",
 )
@@ -158,18 +167,147 @@ PACKAGE_RESOURCES: dict[str, dict[str, str | None]] = {
     },
 }
 
+BPMN_SCHEMA_COMMIT = "ee4826e5e76c2348a1510ef46a2f4ccd3b080e48"
+BPMN_JS_COMMIT = "e7b7435ed60f662b3d80caaefe5dccba5d3a4c75"
+BPMN_EXAMPLES_COMMIT = "e6a99f5c6741599476859c65c6c05a17e2186ae5"
+BPMN_RESOURCE_IDS = (
+    cid("resource", "bpmn-2.0-bpmn20-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-bpmndi-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-dc-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-di-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-2.0-semantic-xsd", BPMN_SCHEMA_COMMIT),
+    cid("resource", "bpmn-js-nested-subprocesses-bpmn", BPMN_JS_COMMIT),
+    cid("resource", "bpmn-js-sequence-flows-bpmn", BPMN_JS_COMMIT),
+    cid("resource", "bpmn-js-simple-bpmn", BPMN_JS_COMMIT),
+    cid("resource", "bpmn-js-examples-starter-bpmn", BPMN_EXAMPLES_COMMIT),
+)
+CITYGML_ARCHIVE_REVISION = "2012-03-09"
+CITYGML_GML_REVISION = "2026-11-03"
+CITYGML_ARCHIVE_NAMES = (
+    "citygml-2.0-citygmlbase-xsd",
+    "citygml-2.0-appearance-xsd",
+    "citygml-2.0-bridge-xsd",
+    "citygml-2.0-building-xsd",
+    "citygml-2.0-cityfurniture-xsd",
+    "citygml-2.0-cityobjectgroup-xsd",
+    "citygml-2.0-noise-ade-xsd",
+    "citygml-2.0-robotics-stdop-xsd",
+    "citygml-2.0-robotics-unr-xsd",
+    "citygml-2.0-generics-xsd",
+    "citygml-2.0-landuse-xsd",
+    "citygml-2.0-profile-base-xsd",
+    "citygml-2.0-relief-xsd",
+    "citygml-2.0-texturedsurface-xsd",
+    "citygml-2.0-transportation-xsd",
+    "citygml-2.0-tunnel-xsd",
+    "citygml-2.0-vegetation-xsd",
+    "citygml-2.0-waterbody-xsd",
+    "citygml-2.0-xal-xsd",
+    "citygml-2.0-building-lod0-gml",
+    "citygml-2.0-building-lod1-gml",
+    "citygml-2.0-building-lod1-local-crs-gml",
+    "citygml-2.0-building-lod2-gml",
+    "citygml-2.0-building-lod3-gml",
+    "citygml-2.0-building-lod4-gml",
+    "citygml-2.0-building-garage-lod2-gml",
+)
+CITYGML_GML_NAMES = (
+    "citygml-w3c-xlink-xsd",
+    "citygml-w3c-xml-2001-xsd",
+    "citygml-w3c-xml-2009-01-xsd",
+    "citygml-oasis-xal-xsd",
+    "citygml-gml-basictypes-xsd",
+    "citygml-gml-coordinateoperations-xsd",
+    "citygml-gml-coordinatereferencesystems-xsd",
+    "citygml-gml-coordinatesystems-xsd",
+    "citygml-gml-coverage-xsd",
+    "citygml-gml-dataquality-xsd",
+    "citygml-gml-datums-xsd",
+    "citygml-gml-defaultstyle-xsd",
+    "citygml-gml-dictionary-xsd",
+    "citygml-gml-direction-xsd",
+    "citygml-gml-dynamicfeature-xsd",
+    "citygml-gml-feature-xsd",
+    "citygml-gml-geometryaggregates-xsd",
+    "citygml-gml-geometrybasic0d1d-xsd",
+    "citygml-gml-geometrybasic2d-xsd",
+    "citygml-gml-geometrycomplexes-xsd",
+    "citygml-gml-geometryprimitives-xsd",
+    "citygml-gml-gml-xsd",
+    "citygml-gml-gmlbase-xsd",
+    "citygml-gml-grids-xsd",
+    "citygml-gml-measures-xsd",
+    "citygml-gml-observation-xsd",
+    "citygml-gml-referencesystems-xsd",
+    "citygml-gml-temporal-xsd",
+    "citygml-gml-temporalreferencesystems-xsd",
+    "citygml-gml-temporaltopology-xsd",
+    "citygml-gml-topology-xsd",
+    "citygml-gml-units-xsd",
+    "citygml-gml-valueobjects-xsd",
+    "citygml-gml-smil20-language-xsd",
+    "citygml-gml-smil20-xsd",
+)
+CITYGML_RESOURCE_IDS = {
+    *(cid("resource", name, CITYGML_ARCHIVE_REVISION) for name in CITYGML_ARCHIVE_NAMES),
+    *(cid("resource", name, CITYGML_GML_REVISION) for name in CITYGML_GML_NAMES),
+    cid("resource", "citygml-oasis-catalog"),
+}
+OPENDRIVE_SCHEMA_COMMIT = "8baf0a5ccd8d7867427d66c874d713af1d8e3491"
+OPENDRIVE_CARLA_COMMIT = "5929b67cc414b611b701ad251fe1e6d30f465bba"
+OPENDRIVE_ESMINI_COMMIT = "d1d4423bf1104473840f59855a3b12bd6618a170"
+OPENDRIVE_RESOURCE_IDS = (
+    cid("resource", "opendrive-1.4h-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.5m-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-core-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-junction-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-lane-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-object-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-railroad-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-road-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-1.7-signal-xsd", OPENDRIVE_SCHEMA_COMMIT),
+    cid("resource", "opendrive-carla-town01-xodr", OPENDRIVE_CARLA_COMMIT),
+    cid("resource", "opendrive-carla-town02-xodr", OPENDRIVE_CARLA_COMMIT),
+    cid("resource", "opendrive-esmini-curves-elevation-xodr", OPENDRIVE_ESMINI_COMMIT),
+    cid("resource", "opendrive-esmini-fabriksgatan-xodr", OPENDRIVE_ESMINI_COMMIT),
+    cid("resource", "opendrive-esmini-soderleden-xodr", OPENDRIVE_ESMINI_COMMIT),
+)
 EXPECTED_RECORDS = {
     *UPSTREAM_RESOURCES,
     *PACKAGE_RESOURCES,
+    *BPMN_RESOURCE_IDS,
+    *CITYGML_RESOURCE_IDS,
+    *OPENDRIVE_RESOURCE_IDS,
+    cid("resource", "musicxml-4.0-xsd", "4.0"),
+    cid("resource", "musicxml-4.0-container-xsd", "4.0"),
+    cid("resource", "musicxml-4.0-xml-xsd", "4.0"),
+    cid("resource", "musicxml-4.0-xlink-xsd", "4.0"),
+    cid("resource", "musicxml-oasis-catalog"),
     cid("format", "ubl-invoice"),
+    cid("format", "bpmn"),
+    cid("format", "citygml"),
+    cid("format", "opendrive"),
     cid("format", "xhtml"),
     cid("format", "xhtml-package"),
+    cid("format", "html"),
+    cid("format", "musicxml"),
+    cid("format", "mxl"),
+    cid("format", "pandoc-ast"),
     cid("format", "pdf"),
     cid("schema", "ubl-invoice-2.3"),
+    cid("schema", "bpmn-2.0"),
+    cid("schema", "citygml-2.0"),
+    cid("schema", "opendrive-1.4"),
+    cid("schema", "opendrive-1.5"),
+    cid("schema", "opendrive-1.7"),
     cid("schema", "en16931-ubl-1.3.16"),
     cid("schema", "xrechnung-ubl-3.0.2"),
+    cid("schema", "musicxml-4.0"),
+    cid("schema", "musicxml-container-4.0"),
     cid("profile", "xrechnung-invoice"),
     cid("provider", "xslt", "builtin-1"),
+    cid("provider", "html5lib", "adapter-1"),
+    cid("provider", "pandoc", "adapter-1"),
     cid("provider", "xhtml-resources", "formula-1"),
     cid("provider", "weasyprint", "adapter-1"),
     cid("provider", "xrechnung-reportlab", "adapter-1"),
@@ -180,6 +318,8 @@ EXPECTED_RECORDS = {
     cid("requirement", "ubl-invoice-xsd"),
     cid("requirement", "en16931-validation"),
     cid("requirement", "xrechnung-validation"),
+    cid("requirement", "html5lib-python"),
+    cid("requirement", "pandoc"),
     cid("requirement", "reportlab-python"),
     cid("requirement", "weasyprint-python"),
     cid("requirement", "reportlab-runner"),
@@ -287,6 +427,14 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert package_format.representation == "resource-package"
     assert package_format.media_type == "application/vnd.pyxsd.xhtml-package"
     assert package_format.package_members == ("invoice.xhtml", "styles/invoice.css")
+    html_format = get(catalog, cid("format", "html"))
+    assert isinstance(html_format, FormatRecord)
+    assert html_format.revision == "1"
+    assert html_format.representation == "xdm-document"
+    assert html_format.media_type == "text/html"
+    assert html_format.extensions == ("html", "htm")
+    assert html_format.root_namespaces == ()
+    assert html_format.root_local_names == ()
     pdf_format = get(catalog, cid("format", "pdf"))
     assert isinstance(pdf_format, FormatRecord)
     assert pdf_format.representation == "binary"
@@ -325,6 +473,13 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
 
     providers = {
         "xslt": ("builtin-1", "pyxsd", "pyxsd.pipeline.xslt:XsltProvider", ["transform.xslt"]),
+        "html5lib": (
+            "adapter-1",
+            "pyxsd-catalog",
+            "html5lib",
+            ["parse.html5.xdm"],
+        ),
+        "pandoc": ("adapter-1", "pyxsd-catalog", "pandoc", ["transform.pandoc"]),
         "xhtml-resources": (
             "formula-1",
             "pyxsd-catalog",
@@ -414,6 +569,12 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             "resource",
             {"resource": "resource/xrechnung-ubl-validation@2.6.0"},
         ),
+        "html5lib-python": (
+            "python",
+            "extra",
+            {"distribution": "pyxsd-catalog", "extra": "html5lib"},
+        ),
+        "pandoc": ("non-python", "executable", {"executable": "pandoc", "version": ">=3"}),
         "reportlab-python": (
             "python",
             "extra",
@@ -447,7 +608,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         "weasyprint-cli": (
             "non-python",
             "executable",
-            {"executable": "weasyprint", "version": ">=62"},
+            {"executable": "weasyprint", "version": ">=70,<71"},
         ),
     }
     for name, (layer, kind, requires) in requirements.items():
@@ -458,6 +619,22 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         assert dict(requirement.requires) == requires
         assert isinstance(requirement.setup["summary"], str)
         assert requirement.setup["summary"] != ""
+    html5lib_requirement = get(catalog, cid("requirement", "html5lib-python"))
+    assert isinstance(html5lib_requirement, RequirementRecord)
+    assert html5lib_requirement.setup["extra"] == "html5lib"
+    assert "pyxsd-catalog[html5lib]" in html5lib_requirement.setup["uvx"]
+    pandoc_requirement = get(catalog, cid("requirement", "pandoc"))
+    assert isinstance(pandoc_requirement, RequirementRecord)
+    assert pandoc_requirement.setup["package"] == "pandoc"
+    assert dict(pandoc_requirement.setup["channels"]) == {
+        "homebrew": "brew install pandoc",
+        "apt": "apt-get install pandoc",
+        "manual": "https://pandoc.org/installing.html",
+    }
+    pandoc_ast = get(catalog, cid("format", "pandoc-ast"))
+    assert isinstance(pandoc_ast, FormatRecord)
+    assert pandoc_ast.media_type == "application/vnd.pandoc.ast+json"
+    assert pandoc_ast.representation == "xdm-map"
 
 
 def test_xrechnung_profile_declares_invoice_valid_gate(official_catalog):

@@ -83,6 +83,51 @@ class TomlProjectionError(PyXSDError):
         super().__init__(self.report.issues[0].format())
 
 
+class YamlParseError(PyXSDError):
+    """Malformed, ambiguous, or unsupported YAML input.
+
+    ``source`` is the recorded input name: a stream's string ``name``, or
+    ``"<memory>"`` for anonymous text, bytes, streams without a string name,
+    and host data. ``line`` and ``column`` are one-based source positions
+    when the parser or a node mark supplies them, and ``None`` otherwise.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        source: str = "<memory>",
+        line: int | None = None,
+        column: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.source = source
+        self.line = line
+        self.column = column
+
+
+class YamlLimitError(ResourcePolicyError):
+    """Native YAML input exceeded one of its byte, document, or structure budgets."""
+
+
+class YamlProjectionError(PyXSDError):
+    """A native YAML value has no encoding under the selected JSON projection.
+
+    ``report`` contains one ``yaml-json-projection`` error at the exact data
+    location of the first rejected value in document order.
+    """
+
+    def __init__(self, message: str, *, location: DataLocation) -> None:
+        self.report = ValidationReport(diagnostics_complete=True)
+        self.report.add_error(
+            message,
+            code="yaml-json-projection",
+            location=location,
+            location_precision="exact",
+        )
+        super().__init__(self.report.issues[0].format())
+
+
 class JsonSchemaError(PyXSDError):
     """JSON Schema could not be compiled or evaluated for this document."""
 

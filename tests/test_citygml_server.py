@@ -1,4 +1,4 @@
-"""HTTP contracts for the CityGML family server, with cache-gated models."""
+"""HTTP contracts for the CityGML family server, with verified-resource models."""
 
 from importlib.util import find_spec
 
@@ -8,7 +8,8 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx2" if find_spec("httpx2") else "httpx")
 TestClient = pytest.importorskip("fastapi.testclient").TestClient
 
-from examples.citygml.common.sources import CACHE_ROOT, SETUP_HINT  # noqa: E402
+from examples.citygml.common import sources  # noqa: E402
+from examples.citygml.common.sources import SETUP_HINT  # noqa: E402
 from examples.citygml.server import create_app  # noqa: E402
 
 from pyxsd import Schema  # noqa: E402
@@ -16,7 +17,8 @@ from pyxsd import Schema  # noqa: E402
 XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 <xs:element name="item" type="xs:integer"/></xs:schema>"""
 SVG = '<svg xmlns="http://www.w3.org/2000/svg"><text>one</text></svg>'
-BUILDING_ROOT = CACHE_ROOT / "citygml-schemas/citygml/examples/2.0/building"
+LOD1_SAMPLE = "citygml/examples/2.0/building/Building_LOD1-EPSG25832.gml"
+LOD2_SAMPLE = "citygml/examples/2.0/building/Building_LOD2-EPSG25832.gml"
 
 
 @pytest.fixture
@@ -125,6 +127,88 @@ def test_missing_matplotlib_is_503(isolated):
         response = client.get("/render/one?format=png")
     assert response.status_code == 503
     assert "examples-matplotlib" in response.text
+
+
+def test_default_sample_inventory_lists_the_pinned_buildings():
+    application = create_app()
+    with TestClient(application) as client:
+        response = client.get("/")
+        inventory = client.get("/api/samples").json()
+    assert response.status_code == 200
+    assert "/validate" in response.text
+    assert inventory == [
+        {
+            "sample": "lod1",
+            "endpoint": "/render/lod1",
+            "media_type": "image/svg+xml",
+            "note": "OGC LOD1 building; known stock schema findings",
+        },
+        {
+            "sample": "lod2",
+            "endpoint": "/render/lod2",
+            "media_type": "image/svg+xml",
+            "note": "OGC LOD2 building; known stock schema findings",
+        },
+    ]
+
+
+def test_default_sample_renders_verified_resource(monkeypatch, tmp_path):
+    from examples.citygml import server
+
+    schema_file = tmp_path / "tiny.xsd"
+    schema_file.write_text(XSD, encoding="utf-8")
+    sample = tmp_path / "one.gml"
+    sample.write_text("<item>3</item>", encoding="utf-8")
+
+    def factory(variant):
+        assert variant is None
+        return Schema.compile(schema_file)
+
+    requested = []
+
+    def render(document):
+        requested.append(1)
+        return SVG
+
+    class Selected:
+        def read_bytes(self):
+            return sample.read_bytes()
+
+    def resolve(section, relative):
+        requested.append((section, relative))
+        return Selected()
+
+    monkeypatch.setattr(server, "render_plan", render)
+    monkeypatch.setattr(server, "resolve_sample", resolve)
+    application = create_app(schema_factory=factory)
+    with TestClient(application) as client:
+        for lod in (1, 2):
+            response = client.get(f"/render/lod{lod}")
+            assert response.status_code == 200
+            assert response.text == SVG
+    assert requested == [
+        ("citygml-samples", LOD1_SAMPLE),
+        1,
+        ("citygml-samples", LOD2_SAMPLE),
+        1,
+    ]
+
+
+def test_default_sample_missing_source_has_sanitized_setup_response(monkeypatch, tmp_path):
+    from examples.citygml import server
+
+    secret = str(tmp_path / "private" / "missing.gml")
+
+    def missing(section, relative):
+        raise FileNotFoundError(secret)
+
+    monkeypatch.setattr(server, "resolve_sample", missing)
+    application = create_app()
+    with TestClient(application) as client:
+        response = client.get("/render/lod1")
+    assert response.status_code == 503
+    assert "examples/citygml/download_sources.py" in response.text
+    assert secret not in response.text
 
 
 def test_validate_valid_and_invalid(isolated):
@@ -296,11 +380,17 @@ def test_facts_report_validation_failure_without_traceback(isolated):
     assert response.json()["issues"][0]["code"] == "domain-constraint"
 
 
-@pytest.mark.skipif(
-    not (CACHE_ROOT / "citygml-schemas/citygml/2.0/cityGMLBase.xsd").is_file()
-    or not (BUILDING_ROOT / "Building_LOD2-EPSG25832.gml").is_file(),
-    reason=SETUP_HINT,
-)
+def _citygml_sources_ready() -> bool:
+    try:
+        with sources.materialize("citygml-schema"):
+            pass
+        sources.resolve_sample("citygml-samples", LOD2_SAMPLE)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _citygml_sources_ready(), reason=SETUP_HINT)
 def test_real_citygml_render_and_validate():
     with TestClient(create_app()) as client:
         for lod in ("lod1", "lod2"):
@@ -309,17 +399,14 @@ def test_real_citygml_render_and_validate():
             assert response.headers["content-type"].startswith("image/svg+xml")
             assert "<svg" in response.text and "<polygon" in response.text
         result = client.post(
-            "/validate", content=(BUILDING_ROOT / "Building_LOD2-EPSG25832.gml").read_bytes()
+            "/validate",
+            content=sources.resolve_sample("citygml-samples", LOD2_SAMPLE).read_bytes(),
         ).json()
     assert result["valid"] is False
     assert result["issues"]
 
 
-@pytest.mark.skipif(
-    not (CACHE_ROOT / "citygml-schemas/citygml/2.0/cityGMLBase.xsd").is_file()
-    or not (BUILDING_ROOT / "Building_LOD2-EPSG25832.gml").is_file(),
-    reason=SETUP_HINT,
-)
+@pytest.mark.skipif(not _citygml_sources_ready(), reason=SETUP_HINT)
 def test_real_citygml_png():
     pytest.importorskip("matplotlib")
     with TestClient(create_app()) as client:

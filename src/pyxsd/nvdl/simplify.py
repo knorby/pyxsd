@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from xml.etree import ElementTree as ET
 
 from pyxsd.locations import IssueLocation
@@ -49,6 +49,9 @@ from pyxsd.nvdl.model import (
     SimpleRule,
     SimpleTrigger,
 )
+
+if TYPE_CHECKING:
+    from pyxsd.nvdl.extensions import ExtensionAction
 
 __all__ = ["simplify_script"]
 
@@ -103,6 +106,7 @@ class _Action:
     nested: _Mode | None
     contexts: list[_Context]
     location: IssueLocation | None
+    extensions: tuple[ExtensionAction, ...] = ()
 
 
 @dataclass
@@ -302,6 +306,7 @@ def _convert_action(action: FullAction, converted: dict[int, _Mode]) -> _Action:
         nested=converted[id(action.nested_mode)] if action.nested_mode is not None else None,
         contexts=contexts,
         location=action.location,
+        extensions=action.extensions,
     )
 
 
@@ -581,6 +586,7 @@ def _copy_action(action: _Action) -> _Action:
             for c in action.contexts
         ],
         location=action.location,
+        extensions=action.extensions,
     )
 
 
@@ -878,6 +884,7 @@ def _build_simple(script: _Script) -> SimpleNvdlScript:
                         ),
                         contexts=tuple(contexts),
                         location=action.location,
+                        extensions=action.extensions,
                     )
                 )
             assert rule.match

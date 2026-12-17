@@ -43,6 +43,9 @@ two scores on one validator benchmark.
 
 Python {doc}`processing pipelines <pipelines>` make those runtime bindings
 available by name to gated transforms and retain the validators' reports.
+For bounded DOCX/EPUB/MXL imports, optional HTML recovery, sandboxed Pandoc
+routes, native YAML, and explicit TOML conversion, see {doc}`formats` and
+{doc}`schemaless-data`.
 
 For exact pyxsd coverage, see {doc}`supported`, {doc}`validation`, and
 {doc}`binding`. For xsdata's model-generation and binding options, use its
@@ -114,7 +117,9 @@ integrations.
 - **More generator inputs.** xsdata can generate models from XSD, DTD, WSDL
   1.1/SOAP 1.1, XML samples, and JSON samples. pyxsd compiles XSD and RELAX NG
   schemas; its {doc}`schemaless-data` APIs handle XML, JSON, and TOML without
-  generated bindings or a schema.
+  generated bindings or a schema. Native YAML documents and its
+  {doc}`formats` adapters import DOCX, EPUB, and compressed MusicXML or run
+  sandboxed Pandoc routes.
 - **Configurable model generation.** xsdata's generator and binding metadata
   suit projects that need a tailored source model rather than classes derived
   directly during each schema compilation.

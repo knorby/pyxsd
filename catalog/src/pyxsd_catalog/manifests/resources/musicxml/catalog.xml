@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog" prefer="public">
+  <uri name="http://www.musicxml.org/xsd/xml.xsd"
+       uri="catalog:pyxsd.official/resource/musicxml-4.0-xml-xsd@4.0"/>
+  <uri name="https://www.musicxml.org/xsd/xml.xsd"
+       uri="catalog:pyxsd.official/resource/musicxml-4.0-xml-xsd@4.0"/>
+  <uri name="http://www.musicxml.org/xsd/xlink.xsd"
+       uri="catalog:pyxsd.official/resource/musicxml-4.0-xlink-xsd@4.0"/>
+  <uri name="https://www.musicxml.org/xsd/xlink.xsd"
+       uri="catalog:pyxsd.official/resource/musicxml-4.0-xlink-xsd@4.0"/>
+  <system systemId="http://www.musicxml.org/xsd/xml.xsd"
+          uri="catalog:pyxsd.official/resource/musicxml-4.0-xml-xsd@4.0"/>
+  <system systemId="https://www.musicxml.org/xsd/xml.xsd"
+          uri="catalog:pyxsd.official/resource/musicxml-4.0-xml-xsd@4.0"/>
+  <system systemId="http://www.musicxml.org/xsd/xlink.xsd"
+          uri="catalog:pyxsd.official/resource/musicxml-4.0-xlink-xsd@4.0"/>
+  <system systemId="https://www.musicxml.org/xsd/xlink.xsd"
+          uri="catalog:pyxsd.official/resource/musicxml-4.0-xlink-xsd@4.0"/>
+</catalog>

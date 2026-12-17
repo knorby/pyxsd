@@ -20,9 +20,12 @@ pip install 'pyxsd[mcp-all]'         # Server plus Pydantic, Arrow, and JSON Sch
 counterpart: the server dependencies plus both integration extras and the
 optional JSON Schema capability (`jsonschema>=4.25,<5`, also available alone as
 `pyxsd[jsonschema]`), making projected-model and Arrow tools available alongside
-the Python JSON Schema/OpenAPI workflows. Native schemaless XML, native JSON,
-and native TOML need none of these extras; {doc}`schemaless-data` describes that
-base path. The aggregate still does not enable trusted-local transform execution.
+the Python JSON Schema/OpenAPI workflows. Native schemaless XML, native JSON, and native TOML need none of these extras; {doc}`schemaless-data` describes that
+base path, while native YAML uses the optional `pyxsd[yaml]` extra
+(`PyYAML>=6`). Packaged DOCX/EPUB/MXL import runs in the base environment;
+catalog HTML recovery and sandboxed Pandoc routes live in the separate
+official catalog and may use `pyxsd-catalog[html5lib]` or an installed Pandoc
+3+ executable as described in {doc}`formats`. The aggregate still does not enable trusted-local transform execution.
 
 The JSON Schema extra also supports checks on JSON text selected from XML in
 {doc}`pipelines`.

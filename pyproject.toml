@@ -36,6 +36,7 @@ bundles = ["backports.zstd>=1.9,<2; python_version < '3.14'"]
 jsonschema = ["jsonschema>=4.25,<5"]
 pydantic = ["pydantic>=2.12.5,<3"]
 arrow = ["pyarrow>=22"]
+yaml = ["PyYAML>=6"]
 mcp = ["mcp>=2.3,<3", "pydantic>=2.12.5,<3", "anyio>=4.10,<5"]
 mcp-all = ["mcp>=2.3,<3", "pydantic>=2.12.5,<3", "anyio>=4.10,<5", "pyarrow>=22", "jsonschema>=4.25,<5"]
 
@@ -61,7 +62,7 @@ dev = [
     "pytest-cov>=7",
     "hypothesis>=6.140",
     "mypy>=1.18",
-    "ruff==0.16.6",
+    "ruff==0.17.7",
     "pre-commit>=4.6",
     # Independent XSD oracle. The CI workflow runs it as a required
     # job (PYXSD_RUN_ORACLE=1); locally it is env-gated.
@@ -78,7 +79,7 @@ dev = [
     "backports.zstd>=1.9,<2; python_version < '3.14'",
     # The official catalog is part of the core development environment so
     # discovery and pipeline CLI tests exercise the shipped records.
-    "pyxsd-catalog",
+    "pyxsd-catalog[html5lib]",
 ]
 docs = [
     "sphinx>=8.2",

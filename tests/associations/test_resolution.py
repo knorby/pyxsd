@@ -35,7 +35,6 @@ from pyxsd.catalog import (
     FileCatalogSource,
     ResourceCache,
     ResourceUnavailable,
-    UnsupportedCatalogEntry,
     VerifiedResourceStore,
 )
 from pyxsd.catalog.oasis import CatalogResolution, XmlCatalog, XmlCatalogResolver
@@ -1479,12 +1478,21 @@ def test_delegate_uri_in_document_catalog_is_operational() -> None:
     with pytest.raises(AssociationResolutionError) as caught:
         resolver.resolve_enabled(report, allow_document_catalogs=True)
     error = caught.value
-    assert error.code == "association-resource-unavailable"
-    assert isinstance(error.__cause__, UnsupportedCatalogEntry)
+    assert error.code == "association-resource-denied"
+    cause = error.__cause__
+    assert type(cause) is ResourcePolicyError
+    assert str(cause) == "fake policy has no resource https://example.test/docs/other-cat.xml"
     assert error.association is association
     assert error.report is report
-    assert error.partial is not None and error.partial.validations == ()
+    assert error.partial is not None
+    assert error.partial.report is report
+    assert error.partial.validations == ()
     assert error.remediation is not None
+    assert association.href in error.remediation.summary
+    assert policy.reads == [
+        ("https://example.test/docs/cat.xml", BASE, "schema-hint"),
+        ("https://example.test/docs/other-cat.xml", BASE, "schema-hint"),
+    ]
 
 
 def test_delegate_uri_in_caller_catalog_is_operational() -> None:
@@ -1499,7 +1507,12 @@ def test_delegate_uri_in_caller_catalog_is_operational() -> None:
         resolver.resolve_enabled(report, allow_document_catalogs=False)
     error = caught.value
     assert error.code == "association-resource-unavailable"
-    assert isinstance(error.__cause__, UnsupportedCatalogEntry)
+    cause = error.__cause__
+    assert type(cause) is CatalogDefinitionError
+    assert str(cause) == (
+        "delegateURI https://example.test/docs/other-cat.xml "
+        "is not available from the configured documents"
+    )
     assert error.association is association
     assert policy.reads == []
 

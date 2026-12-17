@@ -110,6 +110,7 @@ EXPECTED_PIPELINE_ALL = (
     "XsdBinding",
     "XsdValidator",
     "XsltProvider",
+    "YamlImportAdapter",
 )
 
 EXPECTED_REPRESENTATIONS = (
@@ -233,6 +234,7 @@ def test_public_api_modules_pin_only_supported_pipeline_roots():
         "pyxsd.pipeline.sinks",
         "pyxsd.pipeline.values",
         "pyxsd.pipeline.xslt",
+        "pyxsd.pipeline.yaml",
     } <= modules
     # Internal seams and unrelated entry points are not supported roots.
     assert "pyxsd.pipeline.presentation" not in modules

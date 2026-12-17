@@ -11,7 +11,7 @@ matplotlib is imported inside :func:`plot_city_3d` so importing this module
 
 Run it directly::
 
-    uv run python examples/citygml/plot_city3d.py <sample.gml> [-o out.png]
+    uv run --with ./catalog python examples/citygml/plot_city3d.py [sample.gml] [-o out.png]
 """
 
 from __future__ import annotations
@@ -24,9 +24,11 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from examples.citygml.common.sources import resolve_sample
 from examples.citygml.plan_svg import (
     DEFAULT_SAMPLE,
     OUT_DIR,
+    SAMPLE_SECTION,
     SETUP_HINT,
     collect_surfaces,
 )
@@ -55,7 +57,7 @@ def plot_city_3d(document: Any, dest: Path) -> Path:
     """Write a shaded 3D PNG of every building surface to ``dest``."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
-    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection  # type: ignore[import-untyped]
 
     surfaces = collect_surfaces(document)
     objects = [surface for surface in surfaces if surface["rings"]]
@@ -118,9 +120,22 @@ def plot_city_3d(document: Any, dest: Path) -> Path:
     return dest
 
 
+def _write_plot(sample: Path, output: Path) -> int:
+    from examples.citygml.common.schemas import compile_schema
+
+    document = compile_schema().parse(sample)
+    output = plot_city_3d(document, output)
+    print(f"wrote {output}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("sample", nargs="?", default=str(DEFAULT_SAMPLE), help="CityGML .gml file")
+    parser.add_argument(
+        "sample",
+        nargs="?",
+        help="CityGML .gml file (default: the verified OGC LOD2 sample)",
+    )
     parser.add_argument(
         "-o",
         "--output",
@@ -128,16 +143,23 @@ def main(argv: list[str] | None = None) -> int:
         help="output PNG path (default: examples/citygml/out/citygml-city3d.png)",
     )
     args = parser.parse_args(argv)
+    output = Path(args.output)
+    if args.sample is None:
+        try:
+            selected = resolve_sample(SAMPLE_SECTION, DEFAULT_SAMPLE)
+        except FileNotFoundError:
+            print(
+                f"missing CityGML sample: {DEFAULT_SAMPLE}\nrun: {SETUP_HINT}",
+                file=sys.stderr,
+            )
+            return 2
+        with selected.materialize() as sample:
+            return _write_plot(sample, output)
     sample = Path(args.sample)
     if not sample.is_file():
         print(f"missing CityGML sample: {sample}\nrun: {SETUP_HINT}", file=sys.stderr)
         return 2
-    from examples.citygml.common.schemas import compile_schema
-
-    document = compile_schema().parse(sample)
-    output = plot_city_3d(document, Path(args.output))
-    print(f"wrote {output}")
-    return 0
+    return _write_plot(sample, output)
 
 
 if __name__ == "__main__":

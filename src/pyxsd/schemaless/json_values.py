@@ -18,12 +18,12 @@ import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import IO, Any, TypeAlias, cast
+from typing import IO, Any, TypeAlias, TypeVar, cast
 
 # ``_pointer_token`` stays importable here for the OpenAPI ancestor-name helper.
 from pyxsd.schemaless.data_pointers import _pointer_token as _pointer_token
 from pyxsd.schemaless.data_pointers import resolve_pointer as _resolve_pointer
-from pyxsd.schemaless.errors import JsonLimitError, JsonParseError
+from pyxsd.schemaless.errors import JsonLimitError, JsonParseError, YamlLimitError
 from pyxsd.xsd_data_types import _integer_from_digits, integer_to_decimal
 
 #: A value in the native JSON data model.
@@ -43,6 +43,21 @@ NativeJsonValue: TypeAlias = (
 )
 
 _STREAM_CHUNK = 65536
+_NativeValue = TypeVar("_NativeValue")
+
+
+@dataclass(frozen=True)
+class _AliasExpansion:
+    """Retain the expanded-value budget and subtree counts of a YAML projection."""
+
+    max_values: int
+    counts: dict[int, int]
+
+    def check(self, value: NativeJsonValue) -> None:
+        if self.counts.get(id(value), 1) > self.max_values:
+            raise YamlLimitError(
+                f"the projected JSON export exceeds max_projection_values={self.max_values}"
+            )
 
 
 @dataclass(frozen=True)
@@ -366,6 +381,35 @@ def _container_items(source: Any) -> Iterator[tuple[Any, Any]]:
     if isinstance(source, Mapping):
         return iter(source.items())
     return iter(enumerate(source))
+
+
+def _copy_alias_data(value: _NativeValue) -> _NativeValue:
+    """Copy already validated native storage, preserving shared containers."""
+    if not isinstance(value, (dict, list)):
+        return value
+    root: Any = {} if isinstance(value, dict) else []
+    memo: dict[int, Any] = {id(value): root}
+    stack: list[tuple[Any, Iterator[tuple[Any, Any]]]] = [(root, _container_items(value))]
+    while stack:
+        target, items = stack[-1]
+        try:
+            key, child = next(items)
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(child, (dict, list)):
+            copied = memo.get(id(child))
+            if copied is None:
+                copied = {} if isinstance(child, dict) else []
+                memo[id(child)] = copied
+                stack.append((copied, _container_items(child)))
+        else:
+            copied = child
+        if isinstance(target, list):
+            target.append(copied)
+        else:
+            target[key] = copied
+    return cast(_NativeValue, root)
 
 
 def encode_json(value: NativeJsonValue, *, indent: int | str | None = None) -> str:

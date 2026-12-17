@@ -37,6 +37,7 @@ EXPECTED_ALL = {
     "compile",
     "NvdlProgram",
     "NvdlDispatch",
+    "NvdlExtensions",
     "NvdlLimits",
     "NvdlDiagnostic",
     "NvdlScriptError",
@@ -98,7 +99,7 @@ def _run_guide(name: str) -> dict:
 # -- public export contract ---------------------------------------------------
 
 
-def test_public_all_is_exactly_the_supported_eighteen_names():
+def test_public_all_is_exactly_the_supported_names():
     assert len(nvdl.__all__) == len(set(nvdl.__all__)), "duplicate export names"
     assert set(nvdl.__all__) == EXPECTED_ALL
     for name in EXPECTED_ALL:
@@ -231,6 +232,13 @@ def test_guide_documents_strict_extensions_limits_and_jing_command():
         assert phrase in guide, phrase
 
 
+def test_readme_index_and_changelog_register_opt_in_nvdl_extensions():
+    for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
+        text = " ".join(_read(relative).split())
+        assert "NvdlExtensions.BIND_TRANSFORM" in text, relative
+        assert "candidate-local" in text.lower(), relative
+
+
 def test_readme_index_and_changelog_mention_coordinated_nvdl_without_overclaims():
     for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
         text = _read(relative)
@@ -238,6 +246,39 @@ def test_readme_index_and_changelog_mention_coordinated_nvdl_without_overclaims(
         assert "XSLT replacement" not in text
         assert "D4" not in text
         assert "streaming support" not in text
+
+
+def test_guide_documents_opt_in_extension_execution_and_boundaries():
+    guide = " ".join(_read("docs/nvdl.md").split())
+    for phrase in (
+        "urn:pyxsd:nvdl:extensions:1",
+        "NvdlExtensions.BIND_TRANSFORM",
+        '<pyx:bind name="invoice" adapter="auto"/>',
+        '<pyx:transform name="html"',
+        'adapter="auto"',
+        "require-valid",
+        "catalog:",
+        "PlanBuilder",
+        "Python composer",
+        "original_document",
+        "final_document",
+        "result.bindings",
+        "ActionResult.document",
+        "RunProvenance",
+        "diagnostics",
+        "no sink node",
+        "no new result type",
+        "display-only remediation",
+    ):
+        assert phrase in guide, phrase
+    for forbidden in (
+        "runs arbitrary",
+        "executes arbitrary",
+        "inline Python",
+        "adds a sink",
+        "implicit sink",
+    ):
+        assert forbidden not in guide, forbidden
 
 
 def test_guide_makes_no_forbidden_claims():

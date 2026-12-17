@@ -83,7 +83,7 @@ def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
         step for step in test_job["steps"] if step.get("name") == "Run tests with coverage"
     )
     assert coverage["run"] == (
-        'uv run python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- '
+        'uv run --locked python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- '
         "-n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0"
     )
     assert coverage["env"]["COVERAGE_FILE"] == ".coverage.${{ matrix.group }}"
@@ -143,6 +143,26 @@ def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
     assert xsts["env"]["PYXSD_RUN_XSTS"] == "1"
     assert xsts["env"]["PYXSD_XSTS_TIMEOUT"] == "180"
     assert "PYXSD_RUN_RELAXNG" not in xsts["env"]
+
+
+def test_example_schema_cache_tracks_runner_temp_per_step():
+    job = _workflow("ci.yml")["jobs"]["test"]
+    assert "TMPDIR" not in job.get("env", {})
+    steps = {step.get("name"): step for step in job["steps"]}
+    cache = steps["Cache downloaded example schemas"]
+    assert "${{ runner.temp }}/pyxsd-pipeline-cache" in cache["with"]["path"].splitlines()
+    assert "examples/gpx/schemas" in cache["with"]["path"].splitlines()
+    assert "examples/docx/schemas" in cache["with"]["path"].splitlines()
+    for name in (
+        "Download example schemas",
+        "Fetch the conformance corpus",
+        "Run tests with coverage",
+        "Benchmark the conformance corpus",
+    ):
+        assert steps[name]["env"]["TMPDIR"] == "${{ runner.temp }}", name
+    assert steps["Run tests with coverage"]["env"]["COVERAGE_FILE"] == (
+        ".coverage.${{ matrix.group }}"
+    )
 
 
 def test_suite_setup_is_scoped_to_the_group_that_needs_it():

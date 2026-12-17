@@ -28,6 +28,8 @@ from pyxsd.schemaless.format_types import format_annotation_types, schema_format
 from pyxsd.schemaless.json_values import (
     JsonLimits,
     NativeJsonValue,
+    _AliasExpansion,
+    _copy_alias_data,
     copy_native_data,
     decode_json,
     encode_json,
@@ -122,6 +124,7 @@ class JsonDocument:
     _report: ValidationReport
     _applied_schema: _AppliedSchema | None = None
     _format_typing: bool = False
+    _alias_expansion: _AliasExpansion | None = None
     source: str
 
     def __init__(
@@ -139,7 +142,12 @@ class JsonDocument:
 
     @classmethod
     def _from_owned(
-        cls, value: NativeJsonValue, *, source: str, types: TypePolicy | None
+        cls,
+        value: NativeJsonValue,
+        *,
+        source: str,
+        types: TypePolicy | None,
+        alias_expansion: _AliasExpansion | None = None,
     ) -> JsonDocument:
         """Wrap a value the caller has already copied and validated."""
         document = cls.__new__(cls)
@@ -147,6 +155,7 @@ class JsonDocument:
         document.source = source
         document._types = TypePolicy.native() if types is None else types
         document._report = ValidationReport()
+        document._alias_expansion = alias_expansion
         return document
 
     @property
@@ -191,12 +200,21 @@ class JsonDocument:
         stays ``None``, and map keys are never interpreted. A scalar that the
         policy cannot parse raises :class:`ScalarTypeError` with the failing
         pointer; the native value itself remains unchanged.
+
+        In a YAML projection, copies preserve shared containers unless a
+        typed read must resolve pointer pins. Such reads expand the selected
+        subtree and raise :class:`~pyxsd.schemaless.errors.YamlLimitError`
+        if it exceeds the projection's export budget.
         """
         selected = resolve_pointer(self._value, pointer)
         if typed:
+            if self._alias_expansion is not None:
+                if not self._types.pins:
+                    return _copy_alias_data(selected)
+                self._alias_expansion.check(selected)
             return self._typed_tree(selected, pointer)
         if isinstance(selected, (dict, list)):
-            return copy_native_data(selected)
+            return self._copy_data(selected)
         return selected
 
     def to_data(self) -> NativeJsonValue:
@@ -206,8 +224,14 @@ class JsonDocument:
         remain :class:`Decimal`, and a float remains a float only when host
         data supplied one. No number passes through float merely to be copied.
         The type policy affects only :meth:`value_at` and :meth:`to_xdm`.
+        Copies of YAML projections preserve aliases within each result.
         """
-        return copy_native_data(self._value)
+        return self._copy_data(self._value)
+
+    def _copy_data(self, value: NativeJsonValue) -> NativeJsonValue:
+        if self._alias_expansion is not None:
+            return _copy_alias_data(value)
+        return copy_native_data(value)
 
     def to_json(self, indent: int | str | None = None) -> str:
         """Serialize the native value as JSON text.
@@ -216,7 +240,11 @@ class JsonDocument:
         string supplies JSON whitespace for one level of indentation. A
         non-whitespace indent raises :class:`JsonParseError`. A type policy
         never changes the exact native scalar spellings.
+
+        YAML projections raise :class:`~pyxsd.schemaless.errors.YamlLimitError`
+        if the expanded JSON would exceed the projection's export budget.
         """
+        self._check_alias_expansion()
         return encode_json(self._value, indent=indent)
 
     def to_xml(
@@ -248,11 +276,15 @@ class JsonDocument:
         Pass *node_mapping* to add Python mixins to matching projected
         occurrences; descriptor ``type=`` entries become occurrence pins on the
         derived document's policy, just as they do for :func:`parse_xml`.
+
+        YAML projections raise :class:`~pyxsd.schemaless.errors.YamlLimitError`
+        if the expanded value would exceed the projection's export budget.
         """
         from pyxsd.schemaless.mapping import XmlMapping, _project_document
 
         if not isinstance(mapping, XmlMapping):
             raise TypeError("mapping must be an XmlMapping")
+        self._check_alias_expansion()
         return _project_document(self, mapping, node_mapping=node_mapping)
 
     def to_xdm(self) -> XdmSequence:
@@ -265,8 +297,16 @@ class JsonDocument:
         that order. An invalid instance uses only pins and native kinds. A
         pin that rejects its value raises :class:`ScalarTypeError` with the
         pointer. Nothing is wrapped in an XML document.
+
+        YAML projections raise :class:`~pyxsd.schemaless.errors.YamlLimitError`
+        if the expanded value would exceed the projection's export budget.
         """
+        self._check_alias_expansion()
         return json_to_xdm(self._value, converter=self._convert_scalar)
+
+    def _check_alias_expansion(self) -> None:
+        if self._alias_expansion is not None:
+            self._alias_expansion.check(self._value)
 
     def profile(self, limits: ProfileLimits | None = None) -> DocumentProfile:
         """Return a bounded, immutable profile of the current native value.

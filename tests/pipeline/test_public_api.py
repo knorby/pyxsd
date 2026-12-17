@@ -101,6 +101,7 @@ PUBLIC_EXPORTS = {
     "XsdBinding",
     "XsdValidator",
     "XsltProvider",
+    "YamlImportAdapter",
 }
 PUBLIC_MODULES = (
     "pyxsd.pipeline",
@@ -116,6 +117,7 @@ PUBLIC_MODULES = (
     "pyxsd.pipeline.selectors",
     "pyxsd.pipeline.sinks",
     "pyxsd.pipeline.values",
+    "pyxsd.pipeline.yaml",
 )
 
 

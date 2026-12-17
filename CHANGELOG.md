@@ -34,16 +34,25 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 - [Strict NVDL validation](https://pyxsd.knorby.com/nvdl.html): compile
   ISO/IEC 19757-4 scripts once, dispatch sections of a compound document to
   XSD, RELAX NG, Schematron, predefined, or nested NVDL adapters, and keep
-  native reports mapped to the original document.
+  native reports mapped to the original document. Strict mode remains the
+  default; opt-in `NvdlExtensions.BIND_TRANSFORM` accepts the narrow
+  `urn:pyxsd:nvdl:extensions:1` grammar for candidate-local bindings and
+  catalog-transform post-actions gated on candidate validity, publishing named
+  results and provenance diagnostics without replacing either document or
+  adding sinks, downloads, or automatic installs.
 - [Catalog records and verified resources](https://pyxsd.knorby.com/catalog.html):
   declare schemas, formats, and profiles in TOML. Formulas specify typed
   conversions and guarantees; independent implementations declare their
   transform chains and setup requirements. Portable locks pin record
   selections and verified resources, and bundles let you move that content
   offline. `resolve_cache_root` resolves the verified cache location from
-  catalog settings and an explicit override with one shared fallback. The
-  separate [official catalog](catalog/README.md) ships manifests and provider
-  adapters.
+  catalog settings and an explicit override with one shared fallback. Complete
+  OASIS XML Catalogs 1.1 URI, system, and public resolution supports rewrite,
+  suffix, delegate, `prefer`, `xml:base`, groups, and `nextCatalog` entries
+  with `ResolutionStep` evidence, canonical cycle diagnostics, and no DTD
+  validation. The separate [official catalog](catalog/README.md) ships
+  manifests and provider adapters, including verified MusicXML, BPMN, CityGML,
+  OpenDRIVE, and XRechnung resources consumed by their example families.
 - [Provider capability probes](https://pyxsd.knorby.com/providers.html): discover
   installed provider entry points lazily, inspect declared and observed
   capabilities, and read remediation for absent or broken adapters without
@@ -61,6 +70,50 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   RFC 6901 pointers, inspect XDM and profiles, emit deterministic semantic
   TOML, project explicitly into XML or JSON, and validate the projected JSON
   against Draft 2020-12.
+- [Native YAML documents](https://pyxsd.knorby.com/schemaless-data.html):
+  optional lazy `pyxsd[yaml]` (`PyYAML>=6`) adds safe YAML 1.1 documents and
+  streams through a local SafeLoader subclass, RFC 6901 reads, owned
+  alias-preserving copies, XDM conversion, explicit `YamlJsonProjection` JSON
+  projection with located `yaml-json-projection` diagnostics, and
+  `YamlImportAdapter` (`application/yaml`, `xdm-sequence`). YAML has no
+  schema validation, rejects complex keys, sets, merge keys, unsafe tags, and
+  recursive aliases, and missing PyYAML raises `CapabilityUnavailable` with
+  remediation naming the extra.
+- [Packaged document formats](https://pyxsd.knorby.com/formats.html): a
+  bounded read-only `PackageContents` reader (`PackageLimits` budgets)
+  backs `DocxImportAdapter`, `EpubImportAdapter`, and `MxlImportAdapter` for
+  DOCX, EPUB, and compressed MusicXML. Imports keep primary XDM and every
+  original part as immutable resources, report metadata and mimetype evidence,
+  use `package-member` central-directory evidence for explicit format
+  detection, and never extract archives, fetch resources, execute scripts, or
+  process DTDs.
+- [Catalog HTML and Pandoc adapters](https://pyxsd.knorby.com/formats.html):
+  the optional `pyxsd-catalog[html5lib]` extra adds `HtmlImportAdapter` and
+  `Html5libProvider` (`parse.html5.xdm`, `format/html@1`) for recovered XHTML
+  XDM with parser version, encoding, and located issue evidence; missing
+  html5lib carries remediation naming the extra. `PandocProvider`,
+  `PandocImportAdapter`, `PandocExportAdapter`, and `PandocLimits` expose
+  `transform.pandoc` over only the explicit `cli` transport, the allowlisted
+  `--sandbox` CLI, strict Pandoc AST JSON (`application/vnd.pandoc.ast+json`,
+  `xdm-map`), and bounded time and byte streams without PDF or `chunkedhtml`
+  output, network, or automatic installation.
+
+### Changed
+
+- Refreshed runtime, optional-integration, documentation, and CI tooling
+  dependencies to current allowed resolutions, including PyArrow 26, Pydantic
+  2.14, MCP 2.3, mypy 2.5.0, Ruff 0.17.7, pytest 9.2.0, and Sphinx 9.x. The
+  catalog's `reportlab` and `xrechnung` extras now require ReportLab 5, and its
+  `weasyprint` and `xrechnung` extras require WeasyPrint 70, closing the
+  reported WeasyPrint advisories. Both `uv.lock` and `catalog/uv.lock` are
+  tracked, CI verifies both lockfiles and runs locked installs, and external
+  GitHub Actions are pinned to immutable commit SHAs.
+- The MusicXML, BPMN, CityGML, and OpenDRIVE example families now select
+  pinned official catalog resources through `sources.toml` and thin verified
+  source adapters rather than family-local downloaders or cache layouts.
+  `download_sources.py` performs explicit catalog fetch/verification only;
+  OASIS mappings and verified archive members preserve compiled schema and
+  sample bytes. XRechnung also uses the same catalog-backed source path.
 
 ## [1.5.0] - 2026-12-04
 
