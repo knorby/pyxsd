@@ -24,12 +24,18 @@ MANIFEST_TABLES = ("resources", "schemas", "formats", "profiles", "transforms", 
 SUPPORTED_OASIS = (
     "catalog",
     "group",
+    "xml:base",
+    "prefer",
     "uri",
     "uriSuffix",
     "rewriteURI",
+    "delegateURI",
+    "public",
+    "delegatePublic",
     "system",
     "systemSuffix",
     "rewriteSystem",
+    "delegateSystem",
     "nextCatalog",
 )
 
@@ -141,24 +147,17 @@ def test_catalog_guide_has_no_provider_release_pins():
 
 
 def test_catalog_guide_names_only_supported_oasis_entries():
-    text = _doc("catalog.md")
-    flat = _flat(text)
-    match = re.search(r"The supported entries are (.*?)\.", flat)
-    assert match, "the guide must list the supported OASIS entries"
-    listed = re.findall(r"`([^`]+)`", match.group(1))
+    text = _doc("catalog.md").split("## Map OASIS catalog locations\n", 1)[1].split("\n## ", 1)[0]
+    listed = re.findall(r"^\| `([^`]+)` \|", text, re.M)
     assert len(listed) == len(SUPPORTED_OASIS)
     assert set(listed) == set(SUPPORTED_OASIS)
-    assert _has_sentence(text, "public", "delegatePublic", "inert", lower=True)
-    assert _has_sentence(text, "delegateURI", "delegateSystem", "UnsupportedCatalogEntry")
-    lowered = flat.lower()
-    for phrase in (
-        "full oasis",
-        "oasis conformance",
-        "resolves public",
-        "resolves delegate",
-        "supports all oasis",
-    ):
-        assert phrase not in lowered, phrase
+    assert _has_sentence(text, "does not", "validate DTDs", "DTD Compatibility")
+    assert _has_sentence(text, "XML parser", "DOCTYPE", "external entities")
+    assert _has_sentence(text, "ResolutionStep", "winning path")
+    assert _has_sentence(text, "CatalogResourcePolicy", "cache")
+    guide = _lower(_doc("catalog.md"))
+    for stale in ("inert", "unsupportedcatalogentry", "supports all oasis"):
+        assert stale not in guide
 
 
 def test_catalog_guide_documents_the_fail_closed_next_catalog_deviation():

@@ -75,6 +75,7 @@ PUBLIC_EXPORTS = frozenset(
         "CatalogRecord",
         "CatalogRef",
         "CatalogResolution",
+        "ResolutionStep",
         "CatalogResourcePolicy",
         "CatalogSettings",
         "CatalogSource",

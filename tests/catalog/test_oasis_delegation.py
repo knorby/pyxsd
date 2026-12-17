@@ -9,6 +9,7 @@ from tests.catalog.test_oasis_entries import catalog_xml
 from pyxsd.catalog import (
     CatalogDefinitionError,
     CatalogResolution,
+    ResolutionStep,
     XmlCatalogLimits,
     XmlCatalogResolver,
 )
@@ -22,15 +23,45 @@ THIRD = BASE + "third.xml"
 
 
 @pytest.mark.parametrize(
-    ("method", "kind", "key", "match", "value", "short", "long"),
+    ("method", "kind", "key", "match", "value", "short", "long", "normalized_prefix", "normalized"),
     [
-        ("uri", "URI", "uriStartString", "name", "a b/café.xml", "a b/", "a%20b/c"),
-        ("system", "System", "systemIdStartString", "systemId", "a b/café.dtd", "a b/", "a%20b/c"),
-        ("public", "Public", "publicIdStartString", "publicId", "a \t b/c", "a", "a  b/"),
+        (
+            "uri",
+            "URI",
+            "uriStartString",
+            "name",
+            "a b/café.xml",
+            "a b/",
+            "a%20b/c",
+            "a%20b/c",
+            "a%20b/caf%C3%A9.xml",
+        ),
+        (
+            "system",
+            "System",
+            "systemIdStartString",
+            "systemId",
+            "a b/café.dtd",
+            "a b/",
+            "a%20b/c",
+            "a%20b/c",
+            "a%20b/caf%C3%A9.dtd",
+        ),
+        (
+            "public",
+            "Public",
+            "publicIdStartString",
+            "publicId",
+            "a \t b/c",
+            "a",
+            "a  b/",
+            "a b/",
+            "a b/c",
+        ),
     ],
 )
 def test_matching_delegates_are_ordered_by_normalized_prefix_then_document_order(
-    method, kind, key, match, value, short, long
+    method, kind, key, match, value, short, long, normalized_prefix, normalized
 ):
     documents = {
         ROOT_URI: catalog_xml(
@@ -50,7 +81,12 @@ def test_matching_delegates_are_ordered_by_normalized_prefix_then_document_order
         return documents[uri]
 
     locate = getattr(XmlCatalogResolver(ROOT_URI, loader=load), f"locate_{method}")
-    assert locate(value) == CatalogResolution(BASE + "winner", (ROOT_URI, SECOND))
+    result = locate(value)
+    assert result == CatalogResolution(BASE + "winner", (ROOT_URI, SECOND))
+    assert result.steps == (
+        ResolutionStep(f"delegate{kind}", ROOT_URI, normalized_prefix, SECOND),
+        ResolutionStep(method, SECOND, normalized, BASE + "winner"),
+    )
     assert loaded == [ROOT_URI, FIRST, SECOND]
     loaded.clear()
     assert locate(MISSING) is None
@@ -176,20 +212,28 @@ def test_mixed_catalog_cycle_uses_canonical_identity_before_read(alias):
     }
     with pytest.raises(CatalogDefinitionError, match="cycle") as caught:
         XmlCatalogResolver(ROOT_URI, documents=documents).resolve_uri("a")
-    assert f"{ROOT_URI} -> {FIRST}" in str(caught.value)
+    assert f"{ROOT_URI} -> {FIRST} -> {ROOT_URI}" in str(caught.value)
 
 
 @pytest.mark.parametrize(
-    ("root", "alias"),
+    ("root", "alias", "identity"),
     [
-        ("file:///catalog.xml", "file://localhost/catalog.xml#entry"),
-        ("http://example.invalid", "http://EXAMPLE.invalid:80/.."),
-        ("https://example.invalid/catalog/", "https://EXAMPLE.invalid/catalog/."),
-        ("https://example.invalid/catalog%2fmain", "https://example.invalid/catalog%2Fmain"),
-        ("urn:example:catalog", "URN:example:catalog#entry"),
+        ("file:///catalog.xml", "file://localhost/catalog.xml#entry", "file:///catalog.xml"),
+        ("http://example.invalid", "http://EXAMPLE.invalid:80/..", "http://example.invalid/"),
+        (
+            "https://example.invalid/catalog/",
+            "https://EXAMPLE.invalid/catalog/.",
+            "https://example.invalid/catalog/",
+        ),
+        (
+            "https://example.invalid/catalog%2fmain",
+            "https://example.invalid/catalog%2Fmain",
+            "https://example.invalid/catalog%2Fmain",
+        ),
+        ("urn:example:catalog", "URN:example:catalog#entry", "urn:example:catalog"),
     ],
 )
-def test_canonical_cycle_aliases_are_not_passed_to_the_loader(root, alias):
+def test_canonical_cycle_aliases_are_not_passed_to_the_loader(root, alias, identity):
     requested = []
 
     def load(uri):
@@ -199,7 +243,7 @@ def test_canonical_cycle_aliases_are_not_passed_to_the_loader(root, alias):
 
     with pytest.raises(CatalogDefinitionError, match="delegateURI cycle") as caught:
         XmlCatalogResolver(root, loader=load).resolve_uri("a")
-    assert f"{root} -> {alias}" in str(caught.value)
+    assert f"{identity} -> {identity}" in str(caught.value)
     assert requested == [root]
 
 

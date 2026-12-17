@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from string import ascii_letters, digits
 from typing import NamedTuple
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 
 from pyxsd.catalog.errors import CatalogDefinitionError
@@ -21,7 +21,13 @@ from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
 from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
-__all__ = ["CatalogResolution", "XmlCatalog", "XmlCatalogLimits", "XmlCatalogResolver"]
+__all__ = [
+    "CatalogResolution",
+    "ResolutionStep",
+    "XmlCatalog",
+    "XmlCatalogLimits",
+    "XmlCatalogResolver",
+]
 
 _NAMESPACE = "urn:oasis:names:tc:entity:xmlns:xml:catalog"
 _PREFIX = f"{{{_NAMESPACE}}}"
@@ -66,6 +72,7 @@ _PERCENT = re.compile(r"%([0-9A-Fa-f]{2})")
 _INVALID_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _UNRESERVED = frozenset(ascii_letters + digits + "-._~")
 _DEFAULT_PORTS = {"http": "80", "https": "443"}
+_LOCAL_LOCATION = re.compile(r"file:|/|[a-z]:(?:/|\\|%5c)|(?:\\|%5c){2}", re.IGNORECASE)
 _CatalogIdentity = tuple[str, str, str, str | None]
 
 
@@ -164,7 +171,7 @@ def _identity_path(path: str) -> str:
 
 
 def _catalog_identity(uri: str) -> _CatalogIdentity:
-    """Canonicalize a document URI for cycle checks, without accessing it."""
+    """Canonicalize a document URI for traversal checks, without accessing it."""
     reference = _escape(uri).partition("#")[0]
     parts = urlsplit(reference)
     userinfo, at, authority = _identity_percent(parts.netloc).rpartition("@")
@@ -179,6 +186,16 @@ def _catalog_identity(uri: str) -> _CatalogIdentity:
         path = "/"
     query = _identity_percent(parts.query) if "?" in reference else None
     return parts.scheme, userinfo + at + authority, path, query
+
+
+def _identity_uri(identity: _CatalogIdentity) -> str:
+    scheme, authority, path, query = identity
+    uri = urlunsplit((scheme, authority, path, "", ""))
+    return uri if query is None else f"{uri}?{query}"
+
+
+def _chain(identities: tuple[_CatalogIdentity, ...]) -> str:
+    return " -> ".join(map(_identity_uri, identities))
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,12 +370,13 @@ def _element_base(parent_base: str, element: ET.Element, uri: str) -> str:
         result = _join_reference(parent_base, value)
     except ValueError:
         raise CatalogDefinitionError(
-            f"catalog xml:base is not a valid URI reference: {value!r}"
+            f"catalog {_identity_uri(_catalog_identity(uri))} "
+            f"xml:base is not a valid URI reference: {value!r}"
         ) from None
     if not _absolute(result):
         raise CatalogDefinitionError(
-            f"catalog {uri} requires an absolute base URI but xml:base {value!r} "
-            f"resolves to {result!r}"
+            f"catalog {_identity_uri(_catalog_identity(uri))} requires an absolute base URI "
+            f"but xml:base {value!r} resolves to {result!r}"
         )
     return result
 
@@ -437,19 +455,19 @@ def _longest(
     return best
 
 
-def _match(entries: tuple[_Entry, ...], lookup: str, family: _Family) -> str | None:
+def _match(entries: tuple[_Entry, ...], lookup: str, family: _Family) -> tuple[_Entry, str] | None:
     """Find a direct match in the section 7.1.2/7.2.2 order."""
     for entry in entries:
         if entry.kind == family.exact and entry.match == lookup:
-            return entry.target
+            return entry, entry.target
     if family.rewrite_suffix is not None:
         rewrite, suffix = family.rewrite_suffix
         best = _longest(entries, rewrite, lookup.startswith)
         if best is not None:
-            return best.target + lookup[len(best.match) :]
+            return best, best.target + lookup[len(best.match) :]
         best = _longest(entries, suffix, lookup.endswith)
         if best is not None:
-            return best.target
+            return best, best.target
     return None
 
 
@@ -486,18 +504,51 @@ class XmlCatalogLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolutionStep:
+    """An entry followed on the successful resolution path.
+
+    ``kind`` is the entry's XML local name. ``catalog`` identifies the
+    containing document; ``match`` is the normalized entry key, prefix or
+    suffix (empty for ``nextCatalog``). ``target`` is the resolved destination,
+    including any rewritten remainder. File URIs and absolute filesystem paths
+    are shown as ``file:<local>`` in resolver-produced steps.
+    """
+
+    kind: str
+    catalog: str
+    match: str
+    target: str
+
+
+def _portable_location(value: str) -> str:
+    return "file:<local>" if _LOCAL_LOCATION.match(value) else value
+
+
+def _step(entry: _Entry, catalog: str, target: str) -> ResolutionStep:
+    return ResolutionStep(
+        entry.kind,
+        _portable_location(catalog),
+        _portable_location(entry.match),
+        _portable_location(target),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class CatalogResolution:
     """A resolved location and the catalog documents that produced it.
 
-    ``catalogs`` is the ancestry path of the consulted documents, root first
-    and the matching document last.
+    ``catalogs`` retains the document URIs as used for lookup, root first
+    and the matching document last. ``steps`` lists the entries on that
+    path in order, excluding unsuccessful branches. Evidence does not affect
+    equality or hashing, which use ``location`` and ``catalogs``.
 
     :raises TypeError: ``location`` is blank, or ``catalogs`` is not a tuple
-        of strings.
+        of strings, or ``steps`` is not a tuple of :class:`ResolutionStep`.
     """
 
     location: str
     catalogs: tuple[str, ...]
+    steps: tuple[ResolutionStep, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.location, str) or not self.location.strip():
@@ -506,6 +557,10 @@ class CatalogResolution:
             isinstance(uri, str) for uri in self.catalogs
         ):
             raise TypeError("catalogs must be a tuple of strings")
+        if not isinstance(self.steps, tuple) or not all(
+            isinstance(step, ResolutionStep) for step in self.steps
+        ):
+            raise TypeError("steps must be a tuple of ResolutionStep")
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
@@ -540,8 +595,9 @@ class XmlCatalogResolver:
         supplied, and ``"system"`` suppresses it. Catalog and group settings
         override this default for their entries.
     :raises TypeError: An argument has the wrong type.
-    :raises CatalogDefinitionError: A document URI is relative, or a string
-        root has no document source, or *prefer* is invalid.
+    :raises CatalogDefinitionError: A document URI is relative, two keys in
+        *documents* identify the same catalog, a string root has no document
+        source, or *prefer* is invalid.
     """
 
     _root_uri: str
@@ -590,9 +646,17 @@ class XmlCatalogResolver:
         if limits is not None and type(limits) is not XmlCatalogLimits:
             raise TypeError("limits must be an XmlCatalogLimits or None")
         _check_preference(prefer)
+        identities: dict[_CatalogIdentity, str] = {}
         for key in stored:
             if not _absolute(key):
                 raise CatalogDefinitionError(f"catalog document URI must be absolute: {key!r}")
+            identity = _catalog_identity(key)
+            if identity in identities:
+                raise CatalogDefinitionError(
+                    f"duplicate catalog {_identity_uri(identity)}: {identities[identity]!r} "
+                    f"and {key!r} both identify it"
+                )
+            identities[identity] = key
         if not _absolute(root_uri):
             raise CatalogDefinitionError(f"catalog document URI must be absolute: {root_uri!r}")
         if root_catalog is None and documents is None and loader is None:
@@ -739,39 +803,49 @@ class XmlCatalogResolver:
             ) from exc
 
     def _locate(self, lookups: tuple[tuple[_Family, str], ...]) -> CatalogResolution | None:
-        pending: list[tuple[str, str | None, tuple[str, ...], tuple[_CatalogIdentity, ...]]] = [
-            (self._root_uri, None, (), ())
+        pending: list[tuple[_Entry | None, tuple[_Entry, ...], tuple[_CatalogIdentity, ...]]] = [
+            (None, (), ())
         ]
         loaded = 0
         while pending:
-            uri, via, path, identities = pending.pop()
+            hop, route, ancestors = pending.pop()
+            if hop is None:
+                uri, via = self._root_uri, None
+            else:
+                uri, via = hop.target, hop.kind
+                route = (*route, hop)
             identity = _catalog_identity(uri)
-            if identity in identities:
-                repeated = path[identities.index(identity) :]
+            identities = (*ancestors, identity)
+            if identity in ancestors:
+                repeated = identities[ancestors.index(identity) :]
+                raise CatalogDefinitionError(f"catalog {via} cycle: {_chain(repeated)}")
+            if len(route) > self._limits.max_depth:
                 raise CatalogDefinitionError(
-                    f"catalog {via} cycle: " + " -> ".join((*repeated, uri))
-                )
-            if len(path) > self._limits.max_depth:
-                raise CatalogDefinitionError(
-                    f"catalog {via} depth exceeds max_depth={self._limits.max_depth}"
+                    f"catalog {via} depth exceeds max_depth={self._limits.max_depth}: "
+                    f"{_chain(identities)}"
                 )
             if loaded >= self._limits.max_catalogs:
                 raise CatalogDefinitionError(
-                    f"catalog resolution exceeds max_catalogs={self._limits.max_catalogs}"
+                    f"catalog resolution exceeds max_catalogs={self._limits.max_catalogs}: "
+                    f"{_chain(identities)}"
                 )
             loaded += 1
             catalog = self._load_root() if via is None else self._load_child(uri, via)
-            path = (*path, uri)
-            identities = (*identities, identity)
             for family, lookup in lookups:
                 entries = catalog._entries
                 if family is _PUBLIC and len(lookups) == 2:
                     entries = tuple(
                         entry for entry in entries if (entry.prefer or self._prefer) == "public"
                     )
-                location = _match(entries, lookup, family)
-                if location is not None:
-                    return CatalogResolution(location, path)
+                match = _match(entries, lookup, family)
+                if match is not None:
+                    entry, location = match
+                    path = (self._root_uri, *(hop.target for hop in route))
+                    steps = tuple(
+                        _step(hop, source, hop.target)
+                        for source, hop in zip(path[:-1], route, strict=True)
+                    )
+                    return CatalogResolution(location, path, (*steps, _step(entry, uri, location)))
                 following = [
                     entry
                     for entry in entries
@@ -785,7 +859,5 @@ class XmlCatalogResolver:
                     break
             else:
                 following = [entry for entry in catalog._entries if entry.kind == "nextCatalog"]
-            pending.extend(
-                (entry.target, entry.kind, path, identities) for entry in reversed(following)
-            )
+            pending.extend((entry, route, identities) for entry in reversed(following))
         return None
