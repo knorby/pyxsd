@@ -72,8 +72,13 @@ class YamlLimits:
     - ``max_nodes`` counts distinct scalar, sequence, and mapping nodes across
       all documents; alias references are not new nodes.
     - ``max_mapping_entries`` bounds the entry count of each mapping.
-    - ``max_scalar_bytes`` bounds the UTF-8 byte length of every scalar's
-      source spelling.
+    - ``max_scalar_bytes`` bounds each scalar's decoded content in bytes:
+      strings by the UTF-8 length of their decoded value (escapes and folding
+      included), ``!!binary`` scalars by their decoded byte length, and other
+      scalar kinds by the UTF-8 length of their scalar text. Surrogate text
+      that cannot be encoded as UTF-8 raises a located
+      :class:`~pyxsd.schemaless.errors.YamlParseError` when this budget is
+      active.
     - ``max_projection_values`` is the output budget used by an explicit JSON
       projection.
     """
@@ -429,10 +434,25 @@ class _NodeBuilder:
             column=column,
         )
 
-    def _check_scalar_bytes(self, node: Any) -> None:
+    def _check_scalar_bytes(self, node: Any, value: NativeYamlValue) -> None:
         max_bytes = self._limits.max_scalar_bytes
-        if max_bytes is not None and len(node.value.encode("utf-8")) > max_bytes:
-            line, column = _position(node.start_mark)
+        if max_bytes is None:
+            return
+        line, column = _position(node.start_mark)
+        if isinstance(value, bytes):
+            size = len(value)
+        else:
+            text = value if isinstance(value, str) else node.value
+            try:
+                size = len(text.encode("utf-8"))
+            except UnicodeEncodeError as exc:
+                raise _parse_error(
+                    self._source_name,
+                    f"the YAML scalar is not valid UTF-8: {exc}",
+                    line=line,
+                    column=column,
+                ) from exc
+        if size > max_bytes:
             raise YamlLimitError(
                 _located(
                     self._source_name,
@@ -487,7 +507,6 @@ class _NodeBuilder:
                     )
                 )
             if isinstance(node, self._scalar_node):
-                self._check_scalar_bytes(node)
                 info[node] = (1, line, column)
                 continue
             if isinstance(node, self._sequence_node):
@@ -577,6 +596,7 @@ class _NodeBuilder:
             problem = getattr(exc, "problem", None)
             detail = problem if isinstance(problem, str) and problem else str(exc)
             raise _parse_error(self._source_name, detail, line=line, column=column) from exc
+        self._check_scalar_bytes(node, value)
         return value
 
 

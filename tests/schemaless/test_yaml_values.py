@@ -423,23 +423,48 @@ def test_mapping_entry_budget_applies_to_each_mapping():
     ]
 
 
-def test_scalar_byte_budget_counts_utf8_source_spelling():
-    with pytest.raises(YamlLimitError, match="max_scalar_bytes=1") as caught:
-        from_yaml("a: \u00e9\n", limits=YamlLimits(max_scalar_bytes=1))
-    assert "line 1, column 4" in str(caught.value)
+def test_scalar_byte_budget_counts_decoded_scalar_content():
     assert from_yaml("a: \u00e9\n", limits=YamlLimits(max_scalar_bytes=2)).to_data() == {
         "a": "\u00e9"
     }
+    with pytest.raises(YamlLimitError, match="max_scalar_bytes=1") as caught:
+        from_yaml("a: \u00e9\n", limits=YamlLimits(max_scalar_bytes=1))
+    assert "line 1, column 4" in str(caught.value)
+    assert from_yaml('a: "\\u00e9"\n', limits=YamlLimits(max_scalar_bytes=2)).to_data() == {
+        "a": "\u00e9"
+    }
+    with pytest.raises(YamlLimitError, match="max_scalar_bytes=1"):
+        from_yaml('a: "\\u00e9"\n', limits=YamlLimits(max_scalar_bytes=1))
     with pytest.raises(YamlLimitError, match="max_scalar_bytes=3"):
         from_yaml("a: abcd\n", limits=YamlLimits(max_scalar_bytes=3))
+    assert from_yaml("a: 1234\n", limits=YamlLimits(max_scalar_bytes=4)).to_data() == {"a": 1234}
+    with pytest.raises(YamlLimitError, match="max_scalar_bytes=3"):
+        from_yaml("a: 1234\n", limits=YamlLimits(max_scalar_bytes=3))
     assert from_yaml("a: [1, 2]\n", limits=YamlLimits(max_scalar_bytes=1)).to_data() == {
         "a": [1, 2]
     }
-    with pytest.raises(YamlLimitError, match="max_scalar_bytes=3"):
-        from_yaml("!!binary AAAA\n", limits=YamlLimits(max_scalar_bytes=3))
-    assert from_yaml("!!binary AAAA\n", limits=YamlLimits(max_scalar_bytes=4)).to_data() == (
+    assert from_yaml("!!binary AAAA\n", limits=YamlLimits(max_scalar_bytes=3)).to_data() == (
         b"\x00\x00\x00"
     )
+    with pytest.raises(YamlLimitError, match="max_scalar_bytes=2"):
+        from_yaml("!!binary AAAA\n", limits=YamlLimits(max_scalar_bytes=2))
+
+
+@pytest.mark.parametrize(
+    ("source", "line", "column"),
+    [
+        ('a: "\\uD800"\n', 1, 4),
+        ('!!binary "\\uD800"\n', 1, 1),
+    ],
+    ids=["string", "binary"],
+)
+def test_scalar_byte_budget_rejects_unencodable_surrogates_with_mark(source, line, column):
+    with pytest.raises(YamlParseError) as caught:
+        from_yaml(source, limits=YamlLimits(max_scalar_bytes=100))
+    error = caught.value
+    assert error.source == "<memory>"
+    assert (error.line, error.column) == (line, column)
+    assert error.__cause__ is not None
 
 
 def test_byte_budget_counts_utf8_and_binary_buffers():
