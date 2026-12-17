@@ -17,6 +17,7 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "MappingRule",
         "NativeJsonValue",
         "NativeTomlValue",
+        "NativeYamlValue",
         "NodeMapping",
         "PathProfile",
         "ProfileLimits",
@@ -36,6 +37,13 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "TypePolicy",
         "XmlMapping",
         "XmlMappingError",
+        "YamlDocument",
+        "YamlDocumentReport",
+        "YamlLimitError",
+        "YamlLimits",
+        "YamlParseError",
+        "YamlProjectionError",
+        "YamlStream",
         "attribute",
         "child",
         "children",
@@ -43,6 +51,8 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "from_json",
         "from_toml",
         "from_toml_data",
+        "from_yaml",
+        "from_yaml_stream",
         "parse_xml",
         "text",
     }
@@ -75,7 +85,23 @@ import pyxsd.schemaless as s
 
 assert "jsonschema" not in sys.modules
 assert "referencing" not in sys.modules
-assert {"parse_xml", "from_json", "from_data", "from_toml", "from_toml_data", "TypePolicy", "XmlMapping"} <= set(s.__all__)
+assert "yaml" not in sys.modules
+assert {
+    "parse_xml",
+    "from_json",
+    "from_data",
+    "from_toml",
+    "from_toml_data",
+    "from_yaml",
+    "from_yaml_stream",
+    "YamlDocument",
+    "YamlStream",
+    "YamlLimits",
+    "YamlDocumentReport",
+    "NativeYamlValue",
+    "TypePolicy",
+    "XmlMapping",
+} <= set(s.__all__)
 document = s.from_json('{"n": 1.5}')
 assert document.to_json() == '{"n": 1.5}'
 toml = s.from_toml("n = 1.5")
@@ -89,19 +115,17 @@ assert xml.to_string() == "<r><x>1</x></r>"
 
 
 @pytest.fixture(autouse=True)
-def _hide_installed_jsonschema(monkeypatch):
-    """Make the in-process export assertion independent of test collection.
+def _hide_installed_optional_modules(monkeypatch):
+    """Make in-process import assertions independent of test collection.
 
-    Other test modules import ``jsonschema`` for their own fixtures, so a
-    session that has already collected them keeps it in ``sys.modules``.
-    ``test_cold_import_in_a_fresh_interpreter`` proves the real guarantee;
-    this fixture only removes the collection-order accident from the literal
-    in-process assertion and restores the modules afterwards.
+    Other test modules import ``jsonschema`` and ``yaml`` for their own
+    fixtures, so a session that has already collected them keeps them in
+    ``sys.modules``. ``test_cold_import_in_a_fresh_interpreter`` and the YAML
+    dependency blocker prove the real guarantee; this fixture only removes the
+    collection-order accident and restores the modules afterwards.
     """
     for name in [
-        module
-        for module in sys.modules
-        if module == "jsonschema" or module.startswith("jsonschema.")
+        module for module in sys.modules if module.partition(".")[0] in {"jsonschema", "yaml"}
     ]:
         monkeypatch.delitem(sys.modules, name)
 
@@ -115,10 +139,16 @@ def test_public_schemaless_exports_and_cold_import():
         "from_data",
         "from_toml",
         "from_toml_data",
+        "from_yaml",
+        "from_yaml_stream",
+        "YamlDocument",
+        "YamlStream",
+        "YamlLimits",
         "TypePolicy",
         "XmlMapping",
     } <= set(s.__all__)
     assert "jsonschema" not in sys.modules  # use a subprocess for reliable cold import
+    assert "yaml" not in sys.modules
 
 
 def test_every_designed_public_name_is_exported_exactly_once():

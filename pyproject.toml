@@ -36,6 +36,7 @@ bundles = ["backports.zstd>=1.9,<2; python_version < '3.14'"]
 jsonschema = ["jsonschema>=4.25,<5"]
 pydantic = ["pydantic>=2.12.5,<3"]
 arrow = ["pyarrow>=22"]
+yaml = ["PyYAML>=6"]
 mcp = ["mcp>=2.3,<3", "pydantic>=2.12.5,<3", "anyio>=4.10,<5"]
 mcp-all = ["mcp>=2.3,<3", "pydantic>=2.12.5,<3", "anyio>=4.10,<5", "pyarrow>=22", "jsonschema>=4.25,<5"]
 

@@ -17,6 +17,9 @@ from pyxsd.schemaless.errors import (
     TomlParseError,
     TomlProjectionError,
     XmlMappingError,
+    YamlLimitError,
+    YamlParseError,
+    YamlProjectionError,
 )
 from pyxsd.schemaless.json_document import JsonDocument, from_data, from_json
 from pyxsd.schemaless.json_values import JsonLimits, NativeJsonValue
@@ -29,6 +32,14 @@ from pyxsd.schemaless.toml_projection import TomlJsonProjection
 from pyxsd.schemaless.toml_values import NativeTomlValue, TomlLimits
 from pyxsd.schemaless.tree import SchemalessElement, SchemalessRevision
 from pyxsd.schemaless.types import ScalarAdapter, TypePolicy
+from pyxsd.schemaless.yaml_document import (
+    YamlDocument,
+    YamlDocumentReport,
+    YamlStream,
+    from_yaml,
+    from_yaml_stream,
+)
+from pyxsd.schemaless.yaml_values import NativeYamlValue, YamlLimits
 
 __all__ = [
     "DocumentProfile",
@@ -40,6 +51,7 @@ __all__ = [
     "MappingRule",
     "NativeJsonValue",
     "NativeTomlValue",
+    "NativeYamlValue",
     "NodeMapping",
     "PathProfile",
     "ProfileLimits",
@@ -59,6 +71,13 @@ __all__ = [
     "TypePolicy",
     "XmlMapping",
     "XmlMappingError",
+    "YamlDocument",
+    "YamlDocumentReport",
+    "YamlLimitError",
+    "YamlLimits",
+    "YamlParseError",
+    "YamlProjectionError",
+    "YamlStream",
     "attribute",
     "child",
     "children",
@@ -66,6 +85,8 @@ __all__ = [
     "from_json",
     "from_toml",
     "from_toml_data",
+    "from_yaml",
+    "from_yaml_stream",
     "parse_xml",
     "text",
 ]

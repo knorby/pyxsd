@@ -2779,6 +2779,9 @@ mcp-all = [
 pydantic = [
     { name = "pydantic" },
 ]
+yaml = [
+    { name = "pyyaml" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -2840,8 +2843,9 @@ requires-dist = [
     { name = "pydantic", marker = "extra == 'mcp'", specifier = ">=2.12.5,<3" },
     { name = "pydantic", marker = "extra == 'mcp-all'", specifier = ">=2.12.5,<3" },
     { name = "pydantic", marker = "extra == 'pydantic'", specifier = ">=2.12.5,<3" },
+    { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6" },
 ]
-provides-extras = ["arrow", "bundles", "jsonschema", "mcp", "mcp-all", "pydantic"]
+provides-extras = ["arrow", "bundles", "jsonschema", "mcp", "mcp-all", "pydantic", "yaml"]
 
 [package.metadata.requires-dev]
 dev = [
