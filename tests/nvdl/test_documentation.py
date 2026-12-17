@@ -37,6 +37,7 @@ EXPECTED_ALL = {
     "compile",
     "NvdlProgram",
     "NvdlDispatch",
+    "NvdlExtensions",
     "NvdlLimits",
     "NvdlDiagnostic",
     "NvdlScriptError",
@@ -98,7 +99,7 @@ def _run_guide(name: str) -> dict:
 # -- public export contract ---------------------------------------------------
 
 
-def test_public_all_is_exactly_the_supported_eighteen_names():
+def test_public_all_is_exactly_the_supported_names():
     assert len(nvdl.__all__) == len(set(nvdl.__all__)), "duplicate export names"
     assert set(nvdl.__all__) == EXPECTED_ALL
     for name in EXPECTED_ALL:

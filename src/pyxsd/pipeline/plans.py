@@ -129,9 +129,24 @@ class ValidateNode(_AdapterNode):
 
 @dataclass(frozen=True, slots=True)
 class BindNode(_AdapterNode):
-    """Bind the native document or view produced by a validation."""
+    """Bind the native document or view produced by a validation.
 
+    NVDL post-action plans can also record validity gates for the binding.
+    """
+
+    gates: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
     kind: ClassVar[str] = "bind"
+
+    def __post_init__(self) -> None:
+        _SourceNode.__post_init__(self)
+        object.__setattr__(
+            self, "gates", _copy_names(self.id, "gates", self.gates, allow_empty=True)
+        )
+
+    @property
+    def dependencies(self) -> tuple[str, ...]:
+        """The validation source followed by any validity gate IDs."""
+        return (*_upstream(self.source), *self.gates)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,20 +202,34 @@ class GroupNode(_Node):
 
     mode: GroupMode
     children: tuple[str, ...]
+    # Owned graph dependencies that do not take part in the group's verdict.
+    _post_actions: tuple[str, ...] = field(repr=False)
     kind: ClassVar[str] = "group"
 
-    def __init__(self, id: str, mode: GroupMode, children: Sequence[str]) -> None:
+    def __init__(
+        self,
+        id: str,
+        mode: GroupMode,
+        children: Sequence[str],
+        *,
+        _post_actions: Sequence[str] = (),
+    ) -> None:
         node_id = _node_id(id)
         if not isinstance(mode, GroupMode):
             raise TypeError(f"{node_id!r}: mode must be a GroupMode")
         object.__setattr__(self, "id", node_id)
         object.__setattr__(self, "mode", mode)
         object.__setattr__(self, "children", _copy_names(node_id, "children", children))
+        object.__setattr__(
+            self,
+            "_post_actions",
+            _copy_names(node_id, "post-actions", _post_actions, allow_empty=True),
+        )
 
     @property
     def dependencies(self) -> tuple[str, ...]:
-        """Owned children in their declared order."""
-        return self.children
+        """Owned children followed by post-actions, in their declared order."""
+        return self.children + self._post_actions
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -267,7 +296,7 @@ _PORTS: dict[type[_Node], dict[str, tuple[type, ...]]] = {
     SelectNode: {"source": (NoneType, TransformNode)},
     ImportNode: {"source": (SelectNode,)},
     ValidateNode: {"source": (NoneType, TransformNode, SelectNode, ImportNode, ValidateNode)},
-    BindNode: {"source": (ValidateNode,)},
+    BindNode: {"source": (ValidateNode,), "gates": (GateNode,)},
     TransformNode: {
         "gates": (GateNode,),
         "bindings": (BindNode,),
@@ -275,7 +304,10 @@ _PORTS: dict[type[_Node], dict[str, tuple[type, ...]]] = {
         "source": (NoneType, TransformNode),
     },
     GateNode: {"action": (ValidateNode, GroupNode)},
-    GroupNode: {"children": (ValidateNode, GroupNode, BindNode)},
+    GroupNode: {
+        "children": (ValidateNode, GroupNode, BindNode),
+        "_post_actions": (BindNode, GateNode, TransformNode),
+    },
     CapabilityFallbackNode: {"alternatives": (ValidateNode, GroupNode)},
     SinkNode: {"source": (NoneType, TransformNode, BindNode)},
 }
@@ -455,6 +487,9 @@ def _plan_identity(nodes: Mapping[str, PlanNode], terminal: str) -> str:
             value = getattr(node, name)
             if name in ("adapter", "selector"):
                 value = _component_identity(node, value)
+            elif name == "_post_actions" or (name == "gates" and isinstance(node, BindNode)):
+                if not value:
+                    continue  # Preserve identities of plans without these declarations.
             elif name in ("gates", "bindings", "views"):
                 value = sorted(set(value))
             elif name in ("codes", "capabilities"):

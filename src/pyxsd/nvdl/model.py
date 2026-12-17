@@ -21,12 +21,15 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
 
 from pyxsd.locations import IssueLocation
 from pyxsd.namespaces import NamespaceBindings, NamespaceContext
+
+if TYPE_CHECKING:
+    from pyxsd.nvdl.extensions import ExtensionAction
 
 __all__ = [
     "ContextPath",
@@ -274,7 +277,7 @@ class FullAction:
     ``schema`` is present only on ``validate``.  ``messages`` includes a
     message authored as an attribute, followed by message elements in
     authored order.  ``use_mode`` and ``nested_mode`` are mutually exclusive
-    mode usages; ``contexts`` preserves authored order.
+    mode usages; ``contexts`` and ``extensions`` preserve authored order.
     """
 
     kind: str
@@ -286,6 +289,7 @@ class FullAction:
     contexts: tuple[FullContext, ...] = ()
     annotations: ForeignAnnotations = field(default_factory=ForeignAnnotations)
     location: IssueLocation | None = None
+    extensions: tuple[ExtensionAction, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,7 +391,8 @@ class SimpleAction:
     actions carrying predefined inline schemas.  ``schema`` is present only
     on ``validate`` and retains the shared :class:`SchemaReference` type.
     ``use_mode`` is always present: simplification defaults a missing value
-    from the ancestor mode.
+    from the ancestor mode. ``extensions`` is backend metadata and does not
+    participate in dispatch.
     """
 
     kind: str
@@ -397,6 +402,7 @@ class SimpleAction:
     options: tuple[SimpleOption, ...] = ()
     contexts: tuple[SimpleContext, ...] = ()
     location: IssueLocation | None = None
+    extensions: tuple[ExtensionAction, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,7 +438,7 @@ class SimpleNvdlScript:
     ``modes`` maps mode names to their flattened rules and is read-only.
     ``identity`` is the SHA-256 digest of the canonical semantic values
     (start mode, triggers, and modes with their rules, actions, messages,
-    options, contexts, and schema references); source locations, source
+    options, contexts, schema references, and post-actions); source locations, source
     names, and annotations never contribute, so equivalent scripts share an
     identity.
     """
@@ -523,7 +529,9 @@ def _action_value(action: SimpleAction) -> tuple:
         )
         for c in action.contexts
     )
-    return (action.kind, action.use_mode, schema, messages, options, contexts)
+    value = (action.kind, action.use_mode, schema, messages, options, contexts)
+    # Extension values omit location from their repr, like the fields above.
+    return (*value, action.extensions) if action.extensions else value
 
 
 def _script_identity(script: SimpleNvdlScript) -> str:

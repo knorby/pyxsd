@@ -39,10 +39,19 @@ from xml.etree import ElementTree as ET
 
 from elementpath.helpers import is_ncname
 
+from pyxsd.catalog.errors import CatalogIdentityError
+from pyxsd.catalog.ids import CatalogKind, CatalogRef
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.namespaces import XML_NS, NamespaceContext, parse_with_namespaces
 from pyxsd.nvdl.constants import EXTENSION_NS, STRUCTURE_NS
 from pyxsd.nvdl.errors import NvdlLimitError, NvdlScriptError
+from pyxsd.nvdl.extensions import (
+    BIND_TRANSFORM_NS,
+    ExtensionAction,
+    ExtensionBinding,
+    ExtensionTransform,
+    NvdlExtensions,
+)
 from pyxsd.nvdl.model import (
     ContextPath,
     ContextPathAlternative,
@@ -97,6 +106,11 @@ _MATCH_VALUES = frozenset(
 )
 _RESULT_KINDS = frozenset({"attach", "attachPlaceholder", "unwrap"})
 _BOOLEAN_VALUES = {"true": True, "1": True, "false": False, "0": False}
+_RESERVED_EXTENSIONS = frozenset({EXTENSION_NS, BIND_TRANSFORM_NS})
+_POST_ACTION_ATTRS = {
+    "bind": {"name", "adapter"},
+    "transform": {"name", "ref", "require-valid"},
+}
 
 
 def parse_script(
@@ -104,8 +118,9 @@ def parse_script(
     *,
     resource_policy: ResourcePolicy | None = None,
     limits: NvdlLimits | None = None,
+    extensions: NvdlExtensions | None = None,
 ) -> FullNvdlScript:
-    """Parse *source* as a strict NVDL full-syntax script.
+    """Parse *source* as an NVDL full-syntax script.
 
     ``source`` is a named path, a readable text or binary stream, an
     already-parsed :class:`xml.etree.ElementTree.Element` root, or an
@@ -119,6 +134,9 @@ def parse_script(
     ``parse(data, context)``.  Without a policy, only local paths are read
     and parsing uses the strict parser profile.  Referenced schemas named by
     ``validate`` elements are not fetched; loading them is a later stage.
+    ``extensions`` defaults to strict syntax. With ``BIND_TRANSFORM``,
+    direct action children can declare candidate post-actions; catalog
+    references are checked for syntax only.
 
     :raises TypeError: When *source* is not an admitted source type.
     :raises NvdlScriptError: When the script is malformed XML, cannot be
@@ -130,7 +148,7 @@ def parse_script(
     effective = NvdlLimits() if limits is None else limits
     with policy_compilation(resource_policy, root_read=is_root_read_source(source)):
         root, context, source_name, initial_base = _admit(source, resource_policy)
-    parser = _Parser(root, context, source_name, effective)
+    parser = _Parser(root, context, source_name, effective, extensions)
     return parser.parse(initial_base)
 
 
@@ -222,11 +240,15 @@ class _Parser:
         context: NamespaceContext,
         source_name: str | None,
         limits: NvdlLimits,
+        extensions: NvdlExtensions | None,
     ) -> None:
         self._root = root
         self._context = context
         self._source_name = source_name
         self._limits = limits
+        self._bind_transform = bool(
+            (extensions or NvdlExtensions(0)) & NvdlExtensions.BIND_TRANSFORM
+        )
         self._locations: dict[int, IssueLocation] = {}
 
     def parse(self, initial_base: str | None) -> FullNvdlScript:
@@ -237,12 +259,8 @@ class _Parser:
             )
         self._index_elements()
         uri, local = _split_tag(self._root.tag)
-        if uri == EXTENSION_NS:
-            self._fail(
-                "the PyXSD NVDL extension namespace is disabled",
-                self._root,
-                code="nvdl-extension-disabled",
-            )
+        if uri in _RESERVED_EXTENSIONS:
+            self._reject_extension(self._root, uri)
         if uri != STRUCTURE_NS or local != "rules":
             self._fail(
                 f"expected a rules element in the NVDL structure namespace, "
@@ -299,6 +317,23 @@ class _Parser:
     def _split(self, element: ET.Element) -> tuple[str | None, str]:
         return _split_tag(element.tag)
 
+    def _reject_extension(
+        self, element: ET.Element, uri: str | None, *, attribute: str | None = None
+    ) -> NoReturn:
+        if uri == BIND_TRANSFORM_NS and self._bind_transform:
+            self._fail(
+                "NVDL post-actions must be direct children of NVDL actions",
+                element,
+                code="nvdl-extension-placement",
+                attribute=attribute,
+            )
+        self._fail(
+            "the PyXSD NVDL extension namespace is disabled",
+            element,
+            code="nvdl-extension-disabled",
+            attribute=attribute,
+        )
+
     def _children(self, element: ET.Element) -> list[ET.Element]:
         return [child for child in element if isinstance(child.tag, str)]
 
@@ -339,13 +374,8 @@ class _Parser:
                         attribute=name,
                     )
                 grammar[local] = value
-            elif uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    element,
-                    code="nvdl-extension-disabled",
-                    attribute=name,
-                )
+            elif uri in _RESERVED_EXTENSIONS:
+                self._reject_extension(element, uri, attribute=name)
             elif uri == STRUCTURE_NS:
                 self._fail(
                     f"unknown attribute {name!r}",
@@ -459,46 +489,37 @@ class _Parser:
             alternatives.append(ContextPathAlternative(rooted=rooted, names=names))
         return ContextPath(alternatives=tuple(alternatives))
 
-    def _copy_annotation(self, element: ET.Element) -> ET.Element:
-        """Copy one foreign annotation subtree, rejecting extension content.
-
-        The reserved extension namespace is disabled at every depth of a
-        generic annotation subtree, in element and attribute names alike;
-        only inline-schema payload content is exempt from this scan.
-        """
+    def _check_extension_subtree(self, element: ET.Element, namespaces: frozenset[str]) -> None:
+        """Reject reserved extension markup in an otherwise opaque subtree."""
         for node in element.iter():
             if not isinstance(node.tag, str):
                 continue
             uri, _local = _split_tag(node.tag)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    node,
-                    code="nvdl-extension-disabled",
-                )
+            if uri in namespaces:
+                self._reject_extension(node, uri)
             for attr_name in node.attrib:
                 attr_uri, _attr_local = _split_tag(attr_name)
-                if attr_uri == EXTENSION_NS:
-                    self._fail(
-                        "the PyXSD NVDL extension namespace is disabled",
-                        node,
-                        code="nvdl-extension-disabled",
-                        attribute=attr_name,
-                    )
+                if attr_uri in namespaces:
+                    self._reject_extension(node, attr_uri, attribute=attr_name)
+
+    def _copy_annotation(self, element: ET.Element) -> ET.Element:
+        """Copy a foreign annotation subtree after checking its namespace use."""
+        self._check_extension_subtree(element, _RESERVED_EXTENSIONS)
         return copy.deepcopy(element)
 
-    def _only_foreign_children(self, element: ET.Element) -> tuple[ET.Element, ...]:
-        """Return foreign annotation children, rejecting NVDL/extension children."""
+    def _only_foreign_children(
+        self, element: ET.Element, *, post_actions: dict[str, ExtensionAction] | None = None
+    ) -> tuple[ET.Element, ...]:
+        """Return foreign annotations, keeping action extensions separately."""
         self._check_text(element)
         foreign: list[ET.Element] = []
         for child in self._children(element):
-            uri, _local = self._split(child)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    child,
-                    code="nvdl-extension-disabled",
-                )
+            uri, local = self._split(child)
+            if uri in _RESERVED_EXTENSIONS:
+                if post_actions is None:
+                    self._reject_extension(child, uri)
+                self._parse_post_action(child, uri, local, post_actions)
+                continue
             if uri == STRUCTURE_NS:
                 self._fail(
                     f"unexpected NVDL element {child.tag!r} here",
@@ -507,6 +528,85 @@ class _Parser:
                 )
             foreign.append(self._copy_annotation(child))
         return tuple(foreign)
+
+    def _parse_post_action(
+        self, element: ET.Element, uri: str | None, kind: str, actions: dict[str, ExtensionAction]
+    ) -> None:
+        if uri != BIND_TRANSFORM_NS or not self._bind_transform:
+            self._reject_extension(element, uri)
+        allowed = _POST_ACTION_ATTRS.get(kind)
+        if allowed is None:
+            self._fail(
+                f"unknown NVDL post-action {kind!r}", element, code="nvdl-extension-unknown-element"
+            )
+        for name in element.attrib:
+            if name not in allowed:
+                self._fail(
+                    f"unknown post-action attribute {name!r}",
+                    element,
+                    code="nvdl-extension-unknown-attribute",
+                    attribute=name,
+                )
+        if len(element) or (element.text or "").strip():
+            self._fail(
+                "NVDL post-actions must be empty", element, code="nvdl-extension-invalid-content"
+            )
+        name = element.get("name", "")
+        if not is_ncname(name):
+            self._fail(
+                "a post-action name must be an NCName",
+                element,
+                code="nvdl-extension-invalid-name",
+                attribute="name",
+            )
+        if name in actions:
+            self._fail(
+                f"duplicate post-action name {name!r}",
+                element,
+                code="nvdl-extension-duplicate-name",
+                attribute="name",
+            )
+        if kind == "bind":
+            if element.get("adapter") != "auto":
+                self._fail(
+                    "a post-action binding requires adapter='auto'",
+                    element,
+                    code="nvdl-extension-invalid-adapter",
+                    attribute="adapter",
+                )
+            actions[name] = ExtensionBinding(name, self._location(element))
+        else:
+            actions[name] = self._parse_post_transform(element, name)
+
+    def _parse_post_transform(self, element: ET.Element, name: str) -> ExtensionTransform:
+        value = element.get("ref")
+        if value is None:
+            self._fail(
+                "a post-action transform requires a catalog ref",
+                element,
+                code="nvdl-extension-missing-ref",
+                attribute="ref",
+            )
+        try:
+            ref = CatalogRef.parse(value)
+        except CatalogIdentityError as exc:
+            self._fail(str(exc), element, code="nvdl-extension-invalid-ref", attribute="ref")
+        if ref.kind is not CatalogKind.TRANSFORM:
+            self._fail(
+                "ref must name a catalog transform",
+                element,
+                code="nvdl-extension-invalid-ref",
+                attribute="ref",
+            )
+        require_valid = _BOOLEAN_VALUES.get(element.get("require-valid", "true"))
+        if require_valid is None:
+            self._fail(
+                "require-valid must be true, false, 1, or 0",
+                element,
+                code="nvdl-extension-invalid-require-valid",
+                attribute="require-valid",
+            )
+        return ExtensionTransform(name, ref, require_valid, self._location(element))
 
     def _attribute_message(self, element: ET.Element, attrs: dict[str, str]) -> FullMessage | None:
         text = attrs.get("message")
@@ -533,12 +633,8 @@ class _Parser:
         seen_mode = False
         for child in self._children(element):
             uri, local = self._split(child)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    child,
-                    code="nvdl-extension-disabled",
-                )
+            if uri in _RESERVED_EXTENSIONS:
+                self._reject_extension(child, uri)
             if uri != STRUCTURE_NS:
                 foreign_elements.append(self._copy_annotation(child))
                 continue
@@ -633,12 +729,8 @@ class _Parser:
         seen_rule = False
         for child in self._children(element):
             uri, local = self._split(child)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    child,
-                    code="nvdl-extension-disabled",
-                )
+            if uri in _RESERVED_EXTENSIONS:
+                self._reject_extension(child, uri)
             if uri != STRUCTURE_NS:
                 foreign_elements.append(self._copy_annotation(child))
                 continue
@@ -685,12 +777,8 @@ class _Parser:
         foreign_elements: list[ET.Element] = []
         for child in self._children(element):
             uri, child_local = self._split(child)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    child,
-                    code="nvdl-extension-disabled",
-                )
+            if uri in _RESERVED_EXTENSIONS:
+                self._reject_extension(child, uri)
             if uri != STRUCTURE_NS:
                 foreign_elements.append(self._copy_annotation(child))
                 continue
@@ -748,6 +836,7 @@ class _Parser:
         options: list[FullOption] = []
         contexts: list[FullContext] = []
         foreign_elements: list[ET.Element] = []
+        post_actions: dict[str, ExtensionAction] = {}
         schema_ref: SchemaReference | None = None
         schema_attr = attrs.get("schema")
         if schema_attr is not None:
@@ -771,12 +860,9 @@ class _Parser:
         self._check_text(element)
         for child in self._children(element):
             uri, local = self._split(child)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    child,
-                    code="nvdl-extension-disabled",
-                )
+            if uri in _RESERVED_EXTENSIONS:
+                self._parse_post_action(child, uri, local, post_actions)
+                continue
             if uri != STRUCTURE_NS:
                 foreign_elements.append(self._copy_annotation(child))
                 continue
@@ -849,6 +935,7 @@ class _Parser:
             contexts=tuple(contexts),
             annotations=ForeignAnnotations(foreign_attrs, tuple(foreign_elements)),
             location=self._location(element),
+            extensions=tuple(post_actions.values()),
         )
 
     def _parse_schema_element(
@@ -858,6 +945,8 @@ class _Parser:
         _attrs, foreign_attrs = self._attributes(element, set())
         annotations = ForeignAnnotations(foreign_attrs, ())
         children = self._children(element)
+        for child in children:
+            self._check_extension_subtree(child, frozenset({BIND_TRANSFORM_NS}))
         if not children:
             return SchemaReference(
                 text=element.text or "",
@@ -920,17 +1009,15 @@ class _Parser:
             messages.append(attr_message)
         contexts: list[FullContext] = []
         foreign_elements: list[ET.Element] = []
+        post_actions: dict[str, ExtensionAction] = {}
         nested_mode: FullMode | None = None
         seen_context = False
         self._check_text(element)
         for child in self._children(element):
             uri, local = self._split(child)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    child,
-                    code="nvdl-extension-disabled",
-                )
+            if uri in _RESERVED_EXTENSIONS:
+                self._parse_post_action(child, uri, local, post_actions)
+                continue
             if uri != STRUCTURE_NS:
                 foreign_elements.append(self._copy_annotation(child))
                 continue
@@ -977,16 +1064,19 @@ class _Parser:
             contexts=tuple(contexts),
             annotations=ForeignAnnotations(foreign_attrs, tuple(foreign_elements)),
             location=self._location(element),
+            extensions=tuple(post_actions.values()),
         )
 
     def _parse_cancel(self, element: ET.Element, parent_base: str | None) -> FullAction:
         _ = parent_base
         _attrs, foreign_attrs = self._attributes(element, set())
-        foreign_elements = self._only_foreign_children(element)
+        post_actions: dict[str, ExtensionAction] = {}
+        foreign_elements = self._only_foreign_children(element, post_actions=post_actions)
         return FullAction(
             kind="cancelNestedActions",
             annotations=ForeignAnnotations(foreign_attrs, foreign_elements),
             location=self._location(element),
+            extensions=tuple(post_actions.values()),
         )
 
     def _parse_option(self, element: ET.Element, base: str | None) -> FullOption:
@@ -1034,13 +1124,8 @@ class _Parser:
                     code="nvdl-unknown-attribute",
                     attribute=name,
                 )
-            elif uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    element,
-                    code="nvdl-extension-disabled",
-                    attribute=name,
-                )
+            elif uri in _RESERVED_EXTENSIONS:
+                self._reject_extension(element, uri, attribute=name)
             elif uri in (_XML_NS, STRUCTURE_NS):
                 self._fail(
                     f"unknown attribute {name!r} on a message element",
@@ -1051,6 +1136,8 @@ class _Parser:
             else:
                 foreign[name] = value
         children = self._children(element)
+        for child in children:
+            self._check_extension_subtree(child, frozenset({BIND_TRANSFORM_NS}))
         if children:
             self._fail(
                 "a message element holds text only",
@@ -1076,12 +1163,8 @@ class _Parser:
         foreign_elements: list[ET.Element] = []
         for child in self._children(element):
             uri, local = self._split(child)
-            if uri == EXTENSION_NS:
-                self._fail(
-                    "the PyXSD NVDL extension namespace is disabled",
-                    child,
-                    code="nvdl-extension-disabled",
-                )
+            if uri in _RESERVED_EXTENSIONS:
+                self._reject_extension(child, uri)
             if uri != STRUCTURE_NS:
                 foreign_elements.append(self._copy_annotation(child))
                 continue
