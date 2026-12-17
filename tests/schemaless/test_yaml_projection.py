@@ -16,6 +16,7 @@ from pyxsd.exceptions import PyXSDError
 from pyxsd.locations import DataLocation
 from pyxsd.schemaless import (
     JsonDocument,
+    XmlMapping,
     YamlDocument,
     YamlDocumentReport,
     YamlJsonProjection,
@@ -27,6 +28,8 @@ from pyxsd.schemaless import (
     from_yaml_stream,
 )
 from pyxsd.schemaless import yaml_projection as projection_module
+from pyxsd.schemaless.json_xdm import xdm_to_native
+from pyxsd.xdm import XdmAtomic
 
 
 def _document(value, *, source: str = "<memory>", max_projection_values=None):
@@ -408,28 +411,87 @@ def test_directly_constructed_sets_complex_keys_unknown_kinds_and_cycles_are_rej
     assert map_cycle_error.value.report.issues[0].location == DataLocation("<memory>", "/self")
 
 
-def test_aliases_share_projected_storage_without_exponential_expansion():
-    doc = from_yaml("first: &shared {items: [1, 2]}\nsecond: *shared\n")
-    projected = doc.to_json_document()
-    first = projected._value["first"]
-    second = projected._value["second"]
-    assert first is second
-    data = projected.to_data()
-    assert data == {"first": {"items": [1, 2]}, "second": {"items": [1, 2]}}
-    assert data["first"] is not data["second"]
-    data["first"]["items"].append(3)
-    assert data["second"]["items"] == [1, 2]
+def _alias_chain(depth):
+    nested = "&leaf {value: '42'}"
+    anchor = "leaf"
+    for index in range(depth):
+        next_anchor = f"level{index}"
+        nested = f"&{next_anchor} [{nested}, *{anchor}]"
+        anchor = next_anchor
+    return f"root: {nested}"
 
-    nested: object = 1
-    for _ in range(30):
-        nested = [nested, nested]
-    chain = _document({"root": nested})
-    shared = chain.to_json_document()
-    current = shared._value["root"]
-    for _ in range(30):
-        assert current[0] is current[1]
-        current = current[0]
-    assert current == 1
+
+@pytest.mark.parametrize("read", ["value_at", "typed", "to_data"])
+def test_projected_reads_copy_an_alias_dag_without_expanding_it(read):
+    def read_root(document):
+        if read == "to_data":
+            return document.to_data()["root"]
+        return document.value_at("/root", typed=read == "typed")
+
+    # Fail cheaply on sharing regressions before exercising a much deeper DAG.
+    small = from_yaml(_alias_chain(2), limits=YamlLimits(max_projection_values=12))
+    first = read_root(small.to_json_document())
+    assert first[0] is first[1]
+
+    depth = 40
+    source = from_yaml(_alias_chain(depth), limits=YamlLimits(max_aliases=depth))
+    projected = source.to_json_document()
+    first = read_root(projected)
+    second = read_root(projected)
+    assert first is not second
+    for _ in range(depth):
+        assert first[0] is first[1]
+        first, second = first[0], second[0]
+        assert first is not second
+    first["value"] = "changed"
+    assert second == {"value": "42"}
+    assert projected.value_at("/root" + "/0" * depth + "/value") == "42"
+
+
+@pytest.mark.parametrize("export", ["json", "xdm", "xml", "pinned-read"])
+def test_projected_alias_expansion_is_bounded_even_with_only_structural_limits(export):
+    depth = 13
+    projected = from_yaml(
+        _alias_chain(depth), limits=YamlLimits(max_aliases=depth)
+    ).to_json_document()
+    pin = "/root" + "/0" * depth + "/value"
+    if export == "pinned-read":
+        assert not projected.pin_type(pin, "xs:integer").has_errors
+        assert projected.value_at(pin, typed=True) == 42
+    with pytest.raises(YamlLimitError, match="max_projection_values=10000"):
+        if export == "json":
+            projected.to_json()
+        elif export == "xdm":
+            projected.to_xdm()
+        elif export == "xml":
+            projected.to_xml(XmlMapping("data"))
+        else:
+            projected.value_at("/root", typed=True)
+
+
+def test_projected_aliases_export_at_the_explicit_value_limit():
+    # The root object, its array, two object occurrences, and their two leaves.
+    source = _alias_chain(1)
+    projected = from_yaml(source, limits=YamlLimits(max_projection_values=6)).to_json_document()
+    assert projected.to_json() == '{"root": [{"value": "42"}, {"value": "42"}]}'
+    assert xdm_to_native(projected.to_xdm()) == {"root": [{"value": "42"}, {"value": "42"}]}
+
+    assert not projected.pin_type("/root/0/value", "xs:integer").has_errors
+    first, second = projected.value_at("/root", typed=True)
+    assert isinstance(first["value"], int) and first["value"] == 42
+    assert second["value"] == "42"
+    (root,) = projected.to_xdm()
+    (members,) = root.get(XdmAtomic.string("root"))
+    assert members.members[0][0].get(XdmAtomic.string("value")) == (XdmAtomic.integer(42),)
+    assert members.members[1][0].get(XdmAtomic.string("value")) == (XdmAtomic.string("42"),)
+
+
+def test_explicit_projection_limit_can_admit_a_larger_alias_export():
+    # 8,191 arrays and 8,192 copies of the two-value leaf, plus the root map.
+    projected = from_yaml(
+        _alias_chain(13), limits=YamlLimits(max_projection_values=24_576)
+    ).to_json_document()
+    assert projected.to_json().count('{"value": "42"}') == 8_192
 
 
 def test_projection_value_budget_comes_from_document_limits():

@@ -15,7 +15,6 @@ including ``.nan`` and the infinities, timestamps as :class:`date` and
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import IO, Any, NamedTuple, TypeAlias
@@ -79,8 +78,9 @@ class YamlLimits:
       that cannot be encoded as UTF-8 raises a located
       :class:`~pyxsd.schemaless.errors.YamlParseError` when this budget is
       active.
-    - ``max_projection_values`` is the output budget used by an explicit JSON
-      projection.
+    - ``max_projection_values`` counts values as expanded by an explicit JSON
+      projection and its later exports; see
+      :meth:`~pyxsd.schemaless.YamlDocument.to_json_document`.
     """
 
     max_bytes: int | None = None
@@ -698,43 +698,6 @@ def _decode_yaml_documents(
     if single and not documents:
         raise _parse_error(source_name, "expected exactly one YAML document, found none")
     return source_name, tuple(documents)
-
-
-def _container_items(value: Any) -> Iterator[tuple[Any, Any]]:
-    if isinstance(value, dict):
-        return iter(value.items())
-    return iter(enumerate(value))
-
-
-def _copy_yaml_data(value: NativeYamlValue) -> NativeYamlValue:
-    """Return an independent copy, preserving shared acyclic alias containers."""
-    if not isinstance(value, (dict, list)):
-        return value
-    root: NativeYamlValue = {} if isinstance(value, dict) else []
-    memo: dict[int, Any] = {id(value): root}
-    stack: list[tuple[Any, Any, Iterator[tuple[Any, Any]]]] = [
-        (value, root, _container_items(value))
-    ]
-    while stack:
-        _source, target, items = stack[-1]
-        try:
-            key, child = next(items)
-        except StopIteration:
-            stack.pop()
-            continue
-        if isinstance(child, (dict, list)):
-            copied = memo.get(id(child))
-            if copied is None:
-                copied = {} if isinstance(child, dict) else []
-                memo[id(child)] = copied
-                stack.append((child, copied, _container_items(child)))
-        else:
-            copied = child
-        if isinstance(target, list):
-            target.append(copied)
-        else:
-            target[key] = copied
-    return root
 
 
 __all__ = ["NativeYamlValue", "YamlLimits"]

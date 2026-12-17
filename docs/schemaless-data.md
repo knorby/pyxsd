@@ -790,15 +790,18 @@ reported at the mapping location without inventing a pointer. Sets, complex
 keys, unknown native kinds, and cycles are always rejected. A non-policy
 projection argument raises `TypeError`.
 
-Projection shares the converted container for acyclic aliases so a DAG does
-not expand exponentially, while copies remain independent of document
-storage and of each other. The `max_projection_values` budget configured in
-`YamlLimits` at parse time is retained on the document and counts every
-projected value as expanded, including each address of a shared container;
-exceeding it raises `YamlLimitError`. Projection returns a native-policy JSON
-document and is the only route from YAML to JSON Schema: pass
-`projected.to_data()` to `from_data(..., json_schema=...)`. JSON Schema is
-never evaluated against native YAML directly.
+Projection and native reads preserve alias sharing within each result.
+Copies remain independent of the document and of each other. The
+`max_projection_values` budget configured in `YamlLimits` at parse time
+counts every value as expanded, including each address of a shared container.
+JSON serialization, XDM and XML conversion, and typed reads with pointer pins
+use the same budget when expanding shared containers. With no explicit
+budget, those operations default to 10,000 expanded values for projections
+with shared containers. Exceeding either budget raises `YamlLimitError`.
+
+Projection is the route from YAML to JSON Schema: pass `projected.to_data()`
+to `from_data(..., json_schema=...)`. To bound that separate operation on
+data that can contain aliases, also pass `limits=JsonLimits(max_values=...)`.
 
 ```python
 from pyxsd.schemaless import (

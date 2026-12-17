@@ -24,11 +24,11 @@ from dataclasses import dataclass
 from typing import IO, Any, overload
 
 from pyxsd.schemaless.json_document import JsonDocument
+from pyxsd.schemaless.json_values import _copy_alias_data
 from pyxsd.schemaless.yaml_projection import YamlJsonProjection, _project_json
 from pyxsd.schemaless.yaml_values import (
     NativeYamlValue,
     YamlLimits,
-    _copy_yaml_data,
     _decode_yaml_documents,
     _YamlSourceIndex,
 )
@@ -125,7 +125,7 @@ class YamlDocument:
         returned value, so an acyclic alias graph never expands exponentially;
         later changes to the copy never affect this document.
         """
-        return _copy_yaml_data(self._value)
+        return _copy_alias_data(self._value)
 
     def value_at(self, pointer: str) -> Any:
         """Return the value addressed by an RFC 6901 pointer.
@@ -159,7 +159,7 @@ class YamlDocument:
             code = "invalid-yaml-pointer" if pointer_syntax(pointer) else "unknown-yaml-pointer"
             raise _YamlPointerError(_yaml_pointer_message(exc, pointer), code=code) from exc
         if isinstance(selected, (dict, list)):
-            return _copy_yaml_data(selected)
+            return _copy_alias_data(selected)
         return selected
 
     def to_xdm(self) -> XdmSequence:
@@ -204,7 +204,10 @@ class YamlDocument:
         source documents' projection value budget, configured as
         ``YamlLimits.max_projection_values`` at parse time, counts every
         projected value as expanded, including each address of a shared
-        container.
+        container. Native reads preserve alias sharing within each copy.
+        When JSON, XDM, XML, or a typed read with pointer pins expands
+        aliases, it uses the same budget, or a default of 10,000 values
+        if no explicit budget was configured.
 
         :raises TypeError: *projection* is neither ``None`` nor a
             :class:`~pyxsd.schemaless.YamlJsonProjection`.
@@ -218,13 +221,15 @@ class YamlDocument:
         if projection is not None and not isinstance(projection, YamlJsonProjection):
             raise TypeError("projection must be a YamlJsonProjection")
         policy = YamlJsonProjection() if projection is None else projection
-        value = _project_json(
+        value, alias_expansion = _project_json(
             self._value,
             self.source,
             policy,
             max_values=self._max_projection_values,
         )
-        return JsonDocument._from_owned(value, source=self.source, types=None)
+        return JsonDocument._from_owned(
+            value, source=self.source, types=None, alias_expansion=alias_expansion
+        )
 
 
 def _yaml_pointer_message(error: Exception, pointer: str) -> str:

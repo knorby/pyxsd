@@ -238,10 +238,10 @@ described by the official records:
 
 `HtmlImportAdapter` has adapter ID `import.html5.xdm` and accepts a text node
 or a genuine `xs:string` or `xs:untypedAtomic` atomic. It recovers the tree
-with html5lib's HTML5 parser and ElementTree builder, namespaces all recovered
-elements in the XHTML namespace, sanitizes names, characters, and comments so
-the recovered tree can be represented in XDM, and converts that tree through
-the existing XML/XDM parser. `HTML_FORMAT` is
+with html5lib's HTML5 parser and ElementTree builder. HTML elements use the XHTML
+namespace; SVG and MathML elements and XLink attributes retain their own namespaces.
+The adapter sanitizes names, characters, and comments and converts the recovered
+tree through the existing XML/XDM parser. `HTML_FORMAT` is
 `FormatRef("text/html", representation="xdm-document")`; it remains distinct
 from `application/xhtml+xml`, and malformed XHTML stays on the strict XML
 parser path rather than falling back to recovery.
@@ -317,11 +317,17 @@ one endpoint: `json` on one side. Import reads the configured source format and 
 Pandoc to write `json`, producing a XDM map with `PANDOC_AST_FORMAT` and the
 observed `pandoc-api-version` such as `1.23`. Export requires a Pandoc AST map
 whose API version matches any declared target version, serializes it through
-native JSON conversion, asks Pandoc to write the caller's target format, and
-returns a binary `xs:base64Binary` atomic for `binary` targets or a UTF-8
-string atomic for text, XHTML, or document targets. Import accepts one text
-node, string atomic, base64 binary atomic, or XML document/element serialized
-with the existing serializer.
+native JSON conversion, and asks Pandoc to write the caller's target format.
+
+| Target representation | Result |
+| --- | --- |
+| `xdm-sequence` or unspecified | One `xs:string` atomic decoded from UTF-8 |
+| `binary` | One `xs:base64Binary` atomic |
+| `xdm-document` | One parsed `XdmDocument`; XML fragments are rejected |
+
+`application/xhtml+xml` document targets require an `html` root in the XHTML namespace.
+Import accepts one text node, string atomic, base64 binary atomic, or XML
+document/element serialized with the existing serializer.
 
 Allowed `TransformRecord.settings` are restricted to:
 

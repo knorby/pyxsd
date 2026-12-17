@@ -331,6 +331,25 @@ def test_format_guide_avoids_unlanded_claims_and_markers() -> None:
     assert "pdf" in guide and ("rejected" in guide or "not available" in guide)
 
 
+def test_format_guide_distinguishes_html_namespaces_and_pandoc_output_shapes() -> None:
+    html, pandoc = _read("docs/formats.md").split("## Sandboxed Pandoc AST routes", 1)
+    recovery = _flat(html.rsplit("`HtmlImportAdapter` has adapter ID", 1)[1].split("\n\n", 1)[0])
+    assert "HTML elements use the XHTML namespace" in recovery
+    assert "SVG and MathML elements and XLink attributes retain their own namespaces" in recovery
+    assert "all recovered elements" not in recovery
+    for representation, result in (
+        ("`xdm-sequence` or unspecified", "One `xs:string` atomic decoded from UTF-8"),
+        ("`binary`", "One `xs:base64Binary` atomic"),
+        ("`xdm-document`", "One parsed `XdmDocument`; XML fragments are rejected"),
+    ):
+        assert f"| {representation} | {result} |" in pandoc
+    assert (
+        "`application/xhtml+xml` document targets require an `html` root in the XHTML namespace."
+        in _flat(pandoc)
+    )
+    assert "string atomic for text, XHTML, or document targets" not in _flat(pandoc)
+
+
 def test_format_guide_separates_metadata_preflight_from_lazy_payload_verification() -> None:
     guide = _flat(_read("docs/formats.md")).lower()
     assert "incorrect sizes or crcs" not in guide

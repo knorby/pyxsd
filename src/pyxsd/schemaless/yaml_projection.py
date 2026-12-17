@@ -11,11 +11,13 @@ from typing import Any, Literal
 from pyxsd.locations import DataLocation
 from pyxsd.schemaless.data_pointers import escape_pointer_segment
 from pyxsd.schemaless.errors import YamlLimitError, YamlProjectionError
-from pyxsd.schemaless.json_values import NativeJsonValue
+from pyxsd.schemaless.json_values import NativeJsonValue, _AliasExpansion
 from pyxsd.schemaless.yaml_values import NativeYamlValue
 from pyxsd.schemaless.yaml_xdm import _iso8601, _scalar_key_text
 
 __all__ = ["YamlJsonProjection"]
+
+_DEFAULT_ALIAS_EXPANSION_VALUES = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,10 +172,9 @@ def _store_member(
     frame[5] += count
 
 
-def _bounded(value: NativeJsonValue, count: int, max_values: int | None) -> NativeJsonValue:
+def _check_projection_count(count: int, max_values: int | None) -> None:
     if max_values is not None and count > max_values:
         raise YamlLimitError(f"the YAML JSON projection exceeds max_projection_values={max_values}")
-    return value
 
 
 def _project_json(
@@ -182,19 +183,22 @@ def _project_json(
     policy: YamlJsonProjection,
     *,
     max_values: int | None = None,
-) -> NativeJsonValue:
+) -> tuple[NativeJsonValue, _AliasExpansion | None]:
     """Build owned JSON storage in native document order.
 
     Shared acyclic YAML containers project once and the resulting mutable
     containers are shared in the owned value, avoiding exponential work for an
     alias graph. The output value count used by ``max_projection_values``
     counts every value as expanded, including each address of a shared
-    container; per-container counts are memoized.
+    container. Counts saturate just past the budget; exact larger counts are
+    unnecessary and grow with the depth of the alias graph.
     """
     segments = [""]
     stack: list[list[Any]] = []
     active: set[int] = set()
     memo: dict[int, tuple[NativeJsonValue, int]] = {}
+    has_shared_containers = False
+    expansion_limit = _DEFAULT_ALIAS_EXPANSION_VALUES if max_values is None else max_values
     current: object = value
 
     while True:
@@ -208,6 +212,7 @@ def _project_json(
                     location=DataLocation(source, pointer),
                 )
             if identity in memo:
+                has_shared_containers = True
                 member, count = memo[identity]
                 _store_member(stack[-1], member, count)
                 segments.pop()
@@ -221,7 +226,8 @@ def _project_json(
             pointer = "/".join(segments)
             member, count = _project_scalar(current, source=source, pointer=pointer, policy=policy)
             if not stack:
-                return _bounded(member, count, max_values)
+                _check_projection_count(count, max_values)
+                return member, None
             _store_member(stack[-1], member, count)
             segments.pop()
 
@@ -247,11 +253,16 @@ def _project_json(
                     segments.append(str(index))
                 break
             member = target
-            count = frame[5]
+            count = min(frame[5], expansion_limit + 1)
             memo[identity] = (member, count)
             active.remove(identity)
             stack.pop()
             if not stack:
-                return _bounded(member, count, max_values)
+                _check_projection_count(count, max_values)
+                if not has_shared_containers:
+                    return member, None
+                return member, _AliasExpansion(
+                    expansion_limit, {id(projected): size for projected, size in memo.values()}
+                )
             _store_member(stack[-1], member, count)
             segments.pop()
