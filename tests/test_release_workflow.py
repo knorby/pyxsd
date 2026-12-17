@@ -145,6 +145,17 @@ def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
     assert "PYXSD_RUN_RELAXNG" not in xsts["env"]
 
 
+def test_example_schema_cache_tracks_the_job_tempdir():
+    job = _workflow("ci.yml")["jobs"]["test"]
+    assert job["env"]["TMPDIR"] == "${{ runner.temp }}"
+    cache = next(
+        step for step in job["steps"] if step.get("name") == "Cache downloaded example schemas"
+    )
+    assert "${{ runner.temp }}/pyxsd-pipeline-cache" in cache["with"]["path"].splitlines()
+    assert "examples/gpx/schemas" in cache["with"]["path"].splitlines()
+    assert "examples/docx/schemas" in cache["with"]["path"].splitlines()
+
+
 def test_suite_setup_is_scoped_to_the_group_that_needs_it():
     steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
     core_steps = {

@@ -156,6 +156,11 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    env:
+      # Keep Python's tempdir (and the default verified catalog cache) under
+      # runner.temp so the cached catalog path below matches what downloads
+      # and tests read and write on every step of this job.
+      TMPDIR: ${{ runner.temp }}
     # Functional suites bound every job to ten minutes. Coverage is combined
     # only after all six suites on a Python version have run successfully.
     timeout-minutes: 10
