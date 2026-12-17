@@ -10,12 +10,14 @@ from tests.catalog.test_pandoc_adapter import (
     CATALOG_SRC,
     MARKDOWN,
     PROVIDER_ID,
+    ast_document,
     document,
 )
 
 from pyxsd.catalog import Catalog, CatalogId, FileCatalogSource
 from pyxsd.pipeline import (
     AdapterExecutionError,
+    FormatRef,
     Pipeline,
     PipelineExecutionError,
     RoutePreferences,
@@ -25,12 +27,15 @@ from pyxsd.pipeline.routes import RoutePlanningError
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.schemaless.json_xdm import xdm_to_native
 from pyxsd.xdm import as_xdm
+from pyxsd.xdm.nodes import XdmDocument
 
 pytestmark = pytest.mark.skipif(not CATALOG_SRC.is_dir(), reason="catalog/ is not present")
 pytest_plugins = ("tests.catalog.test_pandoc_adapter",)
 FORMULA = "catalog:pandoc-test/formula/markdown-ast@1"
 IMPLEMENTATION = "catalog:pandoc-test/implementation/pandoc@1"
 ALTERNATE = "catalog:pandoc-test/provider/alternate@1"
+XHTML_ID = "catalog:pyxsd.official/format/xhtml@1"
+XHTML_FORMULA = "catalog:pandoc-test/formula/ast-xhtml@1"
 
 MANIFEST = f"""
 catalog_version = 2
@@ -63,6 +68,25 @@ input = "format/markdown@1"
 output = "catalog:pyxsd.official/format/pandoc-ast@1"
 provider = "provider/alternate@1"
 capability = "{CAPABILITY}"
+
+[transforms.xhtml]
+revision = "1"
+input = "catalog:pyxsd.official/format/pandoc-ast@1"
+output = "{XHTML_ID}"
+provider = "{PROVIDER_ID}"
+capability = "{CAPABILITY}"
+settings = {{ from = "json", to = "html", standalone = true }}
+
+[formulas.ast-xhtml]
+revision = "1"
+input = "catalog:pyxsd.official/format/pandoc-ast@1"
+output = "{XHTML_ID}"
+
+[implementations.xhtml]
+revision = "1"
+formula = "formula/ast-xhtml@1"
+steps = ["transform/xhtml@1"]
+modes = [{{ transport = "cli" }}]
 
 [formulas.markdown-ast]
 revision = "1"
@@ -100,8 +124,11 @@ class Alternate:
 def scene(tmp_path, pandoc_module, fake_pandoc):
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(MANIFEST, encoding="utf-8")
-    official = CATALOG_SRC / "pyxsd_catalog" / "manifests" / "pandoc.toml"
-    catalog = Catalog.load([FileCatalogSource(official), FileCatalogSource(manifest)])
+    official = CATALOG_SRC / "pyxsd_catalog" / "manifests"
+    catalog = Catalog.load(
+        [FileCatalogSource(official / name) for name in ("formats.toml", "pandoc.toml")]
+        + [FileCatalogSource(manifest)]
+    )
     registry = ProviderRegistry(
         catalog=catalog,
         entry_points=lambda: (),
@@ -156,3 +183,26 @@ def test_pandoc_failure_never_runs_another_provider_or_marks_invalid(scene, fake
     assert partial.final_document is original
     assert partial.report.issues == ()
     assert sum("--sandbox" in call[0] for call in fake_pandoc.calls()) == 1
+
+
+def test_pandoc_catalog_xhtml_target_returns_a_document(scene, fake_pandoc):
+    pipeline, _, _ = scene
+    source = ast_document()
+    target = FormatRef("application/xhtml+xml", catalog_id=XHTML_ID, representation="xdm-document")
+    (candidate,) = pipeline.routes(
+        source, target, source=AST_FORMAT, formula=XHTML_FORMULA
+    ).available
+    output = (
+        b'<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml">'
+        b"<body><p>Result</p></body></html>"
+    )
+    fake_pandoc.respond(conversion={"stdout": output.hex()})
+
+    document = pipeline.run_route(candidate, source).final_document
+
+    assert document.format == target
+    (item,) = document.xdm
+    assert isinstance(item, XdmDocument)
+    assert document.tree is item
+    assert item.root_element.name == "{http://www.w3.org/1999/xhtml}html"
+    assert item.root_element.string_value == "Result"

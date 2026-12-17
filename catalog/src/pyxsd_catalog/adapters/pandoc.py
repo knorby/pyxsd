@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import TYPE_CHECKING, ClassVar, cast
 
+from pyxsd.exceptions import PyXSDError
 from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, Remediation
 from pyxsd.pipeline.values import FormatRef
 from pyxsd.providers.base import ProviderProbe
@@ -20,8 +21,10 @@ from pyxsd.schemaless import JsonLimits, from_json
 from pyxsd.schemaless.errors import JsonLimitError, JsonParseError
 from pyxsd.schemaless.json_values import encode_json
 from pyxsd.schemaless.json_xdm import xdm_to_native
+from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm import XdmAtomic, as_xdm
-from pyxsd.xdm.nodes import NodeKind, XdmNode
+from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xml_policy import XmlParserPolicy
 from pyxsd.xsd_data_types import Base64Binary
 from pyxsd.xslt.errors import XsltSerializationError
 from pyxsd.xslt.serialization.parameters import SerializationParameters
@@ -317,7 +320,7 @@ class PandocImportAdapter:
 
 @dataclass(frozen=True, slots=True)
 class PandocExportAdapter:
-    """Serialize an XDM map as native JSON and derive a text or binary document."""
+    """Serialize an XDM map as native JSON and derive a text, XML, or binary result."""
 
     _executable: str
     _conversion: _Conversion
@@ -328,8 +331,12 @@ class PandocExportAdapter:
     def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
         """Export an AST to the caller's target representation.
 
+        An ``xdm-document`` target requires well-formed XML without entity
+        declarations or external DTD references. XHTML requires an ``html``
+        root in the XHTML namespace.
+
         :raises AdapterExecutionError: The input is not an encodable AST, the
-            CLI fails, or text output is not UTF-8.
+            CLI fails, or the output does not meet the target's requirements.
         :raises CapabilityUnavailable: The CLI no longer offers the reader or writer.
         """
         document = input.document
@@ -342,13 +349,28 @@ class PandocExportAdapter:
         except (ValueError, JsonParseError) as error:
             raise _error(f"Pandoc AST input is not encodable as JSON: {error}") from error
         stdout = self._conversion.run(self._executable, stdin)
+        xdm = self._output_xdm(stdout)
+        return document.replace_xdm(xdm, action_id=context.action_id, format=self._target)
+
+    def _output_xdm(self, stdout: bytes) -> XdmSequence:
+        if self._target.representation == "xdm-document":
+            try:
+                index = SourceIndex("<Pandoc output>", stdout, policy=XmlParserPolicy.protected())
+                tree = XdmDocument.parse(stdout, source_index=index)
+            except (PyXSDError, LookupError, ValueError) as error:
+                raise _error(f"Pandoc document output is not usable XML: {error}") from error
+            media_type = self._target.media_type.split(";", 1)[0].strip()
+            if (
+                media_type == "application/xhtml+xml"
+                and tree.root_element.name != "{http://www.w3.org/1999/xhtml}html"
+            ):
+                raise _error("Pandoc XHTML document output requires an XHTML html root.")
+            return (tree,)
         try:
             payload = stdout if self._target.representation == "binary" else stdout.decode("utf-8")
         except UnicodeError as error:
             raise _error("Pandoc text output is not UTF-8.") from error
-        return document.replace_xdm(
-            as_xdm(payload), action_id=context.action_id, format=self._target
-        )
+        return as_xdm(payload)
 
 
 class PandocProvider:

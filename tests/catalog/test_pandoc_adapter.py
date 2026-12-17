@@ -29,7 +29,7 @@ from pyxsd.pipeline.providers import ProviderExecutionContext
 from pyxsd.providers import ProviderContext, ProviderRegistry
 from pyxsd.schemaless import from_json
 from pyxsd.schemaless.json_xdm import xdm_to_native
-from pyxsd.xdm import as_xdm
+from pyxsd.xdm import XdmAtomic, as_xdm
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xsd_data_types import Base64Binary
 
@@ -43,6 +43,7 @@ AST_FORMAT = FormatRef(
     "application/vnd.pandoc.ast+json", catalog_id=AST_ID, representation="xdm-map"
 )
 XHTML = FormatRef("application/xhtml+xml", representation="xdm-document")
+HTML_TEXT = FormatRef("text/html", representation="xdm-sequence")
 DOCX = FormatRef(
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     representation="binary",
@@ -471,17 +472,18 @@ def ast_document(version="1.23", payload=AST_BYTES):
     return document(from_json(payload).to_xdm(), replace(AST_FORMAT, version=version))
 
 
-@pytest.mark.parametrize("binary", [False, True])
-def test_export_uses_native_json_and_declared_payload_type(pandoc_module, fake_pandoc, binary):
-    writer, target, output = (
-        ("docx", DOCX, b"PK\x00\xff")
-        if binary
-        else (
-            "html",
-            XHTML,
-            "<p>Café</p>".encode(),
-        )
-    )
+@pytest.mark.parametrize(
+    ("writer", "target", "output"),
+    [
+        ("docx", DOCX, b"PK\x00\xff"),
+        ("html", HTML_TEXT, "<p>Café</p>".encode()),
+        ("html", XHTML, '<html xmlns="http://www.w3.org/1999/xhtml">Café</html>'.encode()),
+        ("html", FormatRef("application/xml", representation="xdm-document"), b"<doc>Cafe</doc>"),
+    ],
+)
+def test_export_uses_native_json_and_declared_payload_type(
+    pandoc_module, fake_pandoc, writer, target, output
+):
     fake_pandoc.respond(conversion={"stdout": output.hex()})
     adapter = build(
         pandoc_module,
@@ -495,10 +497,16 @@ def test_export_uses_native_json_and_declared_payload_type(pandoc_module, fake_p
     assert converted.format == target
     assert converted.provenance.parents == (source.provenance,)
     (item,) = converted.xdm
-    if binary:
+    if target.representation == "binary":
+        assert isinstance(item, XdmAtomic)
         assert isinstance(item.value, Base64Binary)
         assert item.value.to_bytes() == output
+    elif target.representation == "xdm-document":
+        assert isinstance(item, XdmDocument)
+        assert converted.tree is item
+        assert item.source_index.content == output
     else:
+        assert isinstance(item, XdmAtomic)
         assert item.value == output.decode()
     args, stdin, *_ = fake_pandoc.calls()[-1]
     assert args == ["--sandbox", "--from=json", f"--to={writer}-smart", "-o", "-"]
@@ -523,7 +531,24 @@ def test_export_rejects_bad_input_before_any_process(pandoc_module, fake_pandoc,
 def test_export_rejects_non_utf8_text_result(pandoc_module, fake_pandoc):
     fake_pandoc.respond(conversion={"stdout": b"\xff".hex()})
     with pytest.raises(AdapterExecutionError, match="UTF-8"):
-        convert(build(pandoc_module, EXPORT, XHTML, exporting=True), ast_document(version=None))
+        convert(build(pandoc_module, EXPORT, HTML_TEXT, exporting=True), ast_document(version=None))
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        b"<html>",
+        b"<p>one</p><p>two</p>",
+        b'<p xmlns="http://www.w3.org/1999/xhtml">fragment</p>',
+        b'<!DOCTYPE html SYSTEM "https://example.invalid/html.dtd">'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"/>',
+    ],
+)
+def test_export_rejects_invalid_xhtml_documents(pandoc_module, fake_pandoc, output):
+    fake_pandoc.respond(conversion={"stdout": output.hex()})
+    with pytest.raises(AdapterExecutionError, match=r"Pandoc.*document") as caught:
+        convert(build(pandoc_module, EXPORT, XHTML, exporting=True), ast_document())
+    assert caught.value.reason == "conversion"
 
 
 def test_real_pandoc_round_trip(pandoc_module):
@@ -534,6 +559,16 @@ def test_real_pandoc_round_trip(pandoc_module):
             pytest.fail(message)
         pytest.skip(message)
     ast = convert(build(pandoc_module, IMPORT), document(as_xdm("# Café")))
-    rendered = convert(build(pandoc_module, EXPORT, XHTML, exporting=True), ast)
+    rendered = convert(build(pandoc_module, EXPORT, HTML_TEXT, exporting=True), ast)
     assert ast.format.version
+    assert rendered.format == HTML_TEXT
+    assert isinstance(rendered.xdm[0], XdmAtomic)
     assert "Café</h1>" in rendered.xdm[0].value
+
+    standalone = build(pandoc_module, {**EXPORT, "standalone": True}, XHTML, exporting=True)
+    rendered_document = convert(standalone, ast)
+    assert rendered_document.format == XHTML
+    (item,) = rendered_document.xdm
+    assert isinstance(item, XdmDocument)
+    assert item.root_element.name == "{http://www.w3.org/1999/xhtml}html"
+    assert "Café" in item.string_value
