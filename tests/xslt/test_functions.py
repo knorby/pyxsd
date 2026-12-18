@@ -1647,6 +1647,28 @@ def test_element_with_id_ignores_an_id_borne_by_the_document_element() -> None:
     )
 
 
+def test_element_with_id_ignores_an_id_borne_by_a_rootless_element() -> None:
+    """A rootless ID-typed element has no parent element and is excluded."""
+    from pyxsd.xslt.runtime.builder import _NodeFactory
+
+    schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="a" type="xs:ID"/>
+               </xs:schema>"""
+        )
+    )
+    pool = SchemaPool.from_schema(schema)
+    document = parse_typed_document(b"<a>x</a>", schema_pool=pool, validation="strict")
+    rootless = _NodeFactory().clone(document.root_element, parent=None)
+    assert rootless.parent is None
+
+    invocation = _key_invocation(stylesheet('<xsl:template name="main"><out/></xsl:template>'))
+    tokens = (XdmAtomic.string("x"),)
+    assert invocation._id_override(None, (tokens, (rootless,)), True) == ()
+    assert invocation._id_override(None, (tokens, (rootless,)), False) == (rootless,)
+
+
 def test_element_with_id_returns_parent_and_attribute_controls() -> None:
     """Element-borne child IDs return their parent; attribute IDs return their owner."""
     child_schema = Schema.compile(

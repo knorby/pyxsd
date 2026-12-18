@@ -109,6 +109,11 @@ def test_standalone_id_nodes_applies_the_element_with_id_parent_rule() -> None:
     assert _id_nodes(root, frozenset({"x"}), element_with_id=True) == ()
     assert [node.local_name for node in _id_nodes(root, frozenset({"x"}))] == ["a"]
 
+    rootless = _NodeFactory().clone(root.root_element, parent=None)
+    assert rootless.parent is None
+    assert _id_nodes(rootless, frozenset({"x"}), element_with_id=True) == ()
+    assert _id_nodes(rootless, frozenset({"x"})) == (rootless,)
+
 
 def test_standalone_id_nodes_returns_attribute_owners() -> None:
     """Attribute-borne IDs return their owner element for both ID functions."""

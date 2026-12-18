@@ -1162,7 +1162,7 @@ def _id_nodes(
         ):
             if element_with_id:
                 # F&O 3.1 §14.5.2: an element-borne ID selects only the
-                # parent element; a parentless document element is excluded.
+                # parent element; a document element with no parent element is excluded.
                 parent = node.parent
                 if parent is not None and parent.kind is NodeKind.ELEMENT:
                     found[parent] = None
