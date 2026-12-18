@@ -117,6 +117,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Fixed
 
+- `fn:element-with-id()` no longer returns a document element whose own
+  typed value is an ID: element-borne IDs select only their parent element,
+  while `fn:id()`, ID-valued attributes, and parent elements of ID-bearing
+  children keep their results.
 - `resolve-uri()` resolves root-relative and network-path references such as
   `/g` and `//g` against the active static base URI instead of returning them
   unresolved, while keeping explicit bases, empty sequences, and URI error

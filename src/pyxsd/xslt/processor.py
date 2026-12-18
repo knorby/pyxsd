@@ -8665,8 +8665,9 @@ class _Invocation(Transformation):
         the lookup derives one invocation-local index per tree so repeated
         calls in a template do not rescan the tree.  An attribute-borne ID
         identifies its owner element for both functions.  An element whose
-        own typed value is an ID is identified by ``fn:id`` and contained by
-        its parent element for ``fn:element-with-id``.
+        own typed value is an ID is identified by ``fn:id``; F&O 3.1 §14.5.2
+        returns only its parent element for ``fn:element-with-id``, so a
+        document element with no parent element is not returned.
         """
         tokens: set[str] = set()
         for item in arguments[0]:
@@ -8719,14 +8720,13 @@ class _Invocation(Transformation):
                 continue
             identified, element_borne = entry
             if element_with_id and element_borne:
-                # F&O 3.1 §15.5: an element whose own typed value is an ID is
-                # returned by fn:id; fn:element-with-id returns the element
-                # that contains that ID, which is its parent element.  A
-                # document-element ID has no containing element, so the
-                # element itself remains the identified element.
+                # F&O 3.1 §14.5.2: fn:element-with-id returns the parent
+                # element of an element whose own typed value is an ID.  A
+                # document element has no parent element and is not returned.
                 parent = identified.parent
-                if parent is not None and parent.kind is NodeKind.ELEMENT:
-                    identified = parent
+                if parent is None or parent.kind is not NodeKind.ELEMENT:
+                    continue
+                identified = parent
             found[id(identified)] = identified
         return tuple(sorted(found.values(), key=lambda element: element.document_order))
 

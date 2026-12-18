@@ -72,7 +72,7 @@ STRICT = ParseModes.LAX.replace(namespaces="strict")
 
 
 def test_standalone_id_nodes_applies_the_element_with_id_parent_rule() -> None:
-    """Without an invocation lookup, element-with-id still returns the parent."""
+    """Without an invocation lookup, element-with-id still follows F&O 3.1 §14.5.2."""
     from pyxsd.schema import Schema
     from pyxsd.xdm.document import parse_typed_document
 
@@ -96,7 +96,7 @@ def test_standalone_id_nodes_applies_the_element_with_id_parent_rule() -> None:
     parent = _id_nodes(document, frozenset({"x"}), element_with_id=True)
     assert [node.local_name for node in parent] == ["a"]
 
-    # A document-element ID has no containing element, so it stays the result.
+    # A document-element ID has no containing element and is not returned.
     root_schema = Schema.compile(
         io.StringIO(
             """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -106,9 +106,48 @@ def test_standalone_id_nodes_applies_the_element_with_id_parent_rule() -> None:
     )
     root_pool = SchemaPool.from_schema(root_schema)
     root = parse_typed_document(b"<a>x</a>", schema_pool=root_pool, validation="strict")
+    assert _id_nodes(root, frozenset({"x"}), element_with_id=True) == ()
+    assert [node.local_name for node in _id_nodes(root, frozenset({"x"}))] == ["a"]
+
+
+def test_standalone_id_nodes_returns_attribute_owners() -> None:
+    """Attribute-borne IDs return their owner element for both ID functions."""
+    from pyxsd.schema import Schema
+    from pyxsd.xdm.document import parse_typed_document
+
+    attribute_schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r"><xs:complexType><xs:sequence>
+                   <xs:element name="c" minOccurs="0"><xs:complexType>
+                     <xs:attribute name="id" type="xs:ID"/>
+                   </xs:complexType></xs:element>
+                 </xs:sequence>
+                 <xs:attribute name="id" type="xs:ID"/>
+                 </xs:complexType></xs:element>
+               </xs:schema>"""
+        )
+    )
+    attribute_pool = SchemaPool.from_schema(attribute_schema)
+    attribute_document = parse_typed_document(
+        b'<r id="root-id"><c id="child-id"/></r>',
+        schema_pool=attribute_pool,
+        validation="strict",
+    )
+    assert [node.local_name for node in _id_nodes(attribute_document, frozenset({"root-id"}))] == [
+        "r"
+    ]
     assert [
-        node.local_name for node in _id_nodes(root, frozenset({"x"}), element_with_id=True)
-    ] == ["a"]
+        node.local_name
+        for node in _id_nodes(attribute_document, frozenset({"root-id"}), element_with_id=True)
+    ] == ["r"]
+    assert [node.local_name for node in _id_nodes(attribute_document, frozenset({"child-id"}))] == [
+        "c"
+    ]
+    assert [
+        node.local_name
+        for node in _id_nodes(attribute_document, frozenset({"child-id"}), element_with_id=True)
+    ] == ["c"]
 
 
 def _context(

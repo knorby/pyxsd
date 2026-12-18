@@ -1621,8 +1621,8 @@ def test_element_with_id_returns_the_parent_of_an_id_valued_element(tmp_path: Pa
     )
 
 
-def test_element_with_id_keeps_a_document_element_id() -> None:
-    """A document element has no containing element, so it stays identified."""
+def test_element_with_id_ignores_an_id_borne_by_the_document_element() -> None:
+    """F&O 3.1 §14.5.2 excludes a document element's own element-borne ID."""
     schema = Schema.compile(
         io.StringIO(
             """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -1636,16 +1636,93 @@ def test_element_with_id_keeps_a_document_element_id() -> None:
         """
         <xsl:template name="main">
           <xsl:sequence select="count(element-with-id('x'))"/>
-          <xsl:sequence select="local-name(element-with-id('x'))"/>
           <xsl:sequence select="local-name(id('x'))"/>
         </xsl:template>
         """
     )
     result = transform(body, input_source=document, initial_template="main", validation="preserve")
     assert result.principal == (
+        XdmAtomic.integer(0),
+        XdmAtomic.string("a"),
+    )
+
+
+def test_element_with_id_returns_parent_and_attribute_controls() -> None:
+    """Element-borne child IDs return their parent; attribute IDs return their owner."""
+    child_schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r"><xs:complexType><xs:sequence>
+                   <xs:element name="a"><xs:complexType><xs:sequence>
+                     <xs:element name="id" type="xs:ID"/>
+                   </xs:sequence></xs:complexType></xs:element>
+                 </xs:sequence></xs:complexType></xs:element>
+               </xs:schema>"""
+        )
+    )
+    child_pool = SchemaPool.from_schema(child_schema)
+    child_document = parse_typed_document(
+        b"<r><a><id>x</id></a></r>", schema_pool=child_pool, validation="strict"
+    )
+    child_body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="count(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(element-with-id('x'))"/>
+        </xsl:template>
+        """
+    )
+    child_result = transform(
+        child_body,
+        input_source=child_document,
+        initial_template="main",
+        validation="preserve",
+    )
+    assert child_result.principal == (
         XdmAtomic.integer(1),
         XdmAtomic.string("a"),
-        XdmAtomic.string("a"),
+    )
+
+    attribute_schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r"><xs:complexType><xs:sequence>
+                   <xs:element name="c" minOccurs="0"><xs:complexType>
+                     <xs:attribute name="id" type="xs:ID"/>
+                   </xs:complexType></xs:element>
+                 </xs:sequence>
+                 <xs:attribute name="id" type="xs:ID"/>
+                 </xs:complexType></xs:element>
+               </xs:schema>"""
+        )
+    )
+    attribute_pool = SchemaPool.from_schema(attribute_schema)
+    attribute_document = parse_typed_document(
+        b'<r id="root-id"><c id="child-id"/></r>',
+        schema_pool=attribute_pool,
+        validation="strict",
+    )
+    attribute_body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="local-name(id('root-id'))"/>
+          <xsl:sequence select="local-name(element-with-id('root-id'))"/>
+          <xsl:sequence select="local-name(id('child-id'))"/>
+          <xsl:sequence select="local-name(element-with-id('child-id'))"/>
+        </xsl:template>
+        """
+    )
+    attribute_result = transform(
+        attribute_body,
+        input_source=attribute_document,
+        initial_template="main",
+        validation="preserve",
+    )
+    assert attribute_result.principal == (
+        XdmAtomic.string("r"),
+        XdmAtomic.string("r"),
+        XdmAtomic.string("c"),
+        XdmAtomic.string("c"),
     )
 
 

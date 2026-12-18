@@ -1160,12 +1160,14 @@ def _id_nodes(
             getattr(node.annotation, "id_kind", None) in {"ID", "id"}
             and node.string_value in tokens
         ):
-            identified = node
             if element_with_id:
+                # F&O 3.1 §14.5.2: an element-borne ID selects only the
+                # parent element; a parentless document element is excluded.
                 parent = node.parent
                 if parent is not None and parent.kind is NodeKind.ELEMENT:
-                    identified = parent
-            found[identified] = None
+                    found[parent] = None
+            else:
+                found[node] = None
         for attribute in node.attributes:
             if (
                 getattr(attribute.annotation, "id_kind", None) in {"ID", "id"}
