@@ -149,6 +149,11 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   rejections stay `ResourcePolicyError`, malformed XML keeps its existing
   mapping, validation codes are unchanged, and each source still charges
   `max_resource_bytes` once.
+- Direct XPath calls to stylesheet functions now resume with their original XDM
+  sequence when the call is in tail position, so map, array, node, atomic, and
+  function-item results keep their values, order, and identity instead of
+  failing as outside the scheduler bridge. Declared result coercion and
+  non-tail operand conversion keep their existing behavior.
 
 ## [1.5.0] - 2026-12-04
 

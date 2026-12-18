@@ -573,6 +573,7 @@ class _KeyIndex:
 @dataclass(frozen=True, slots=True)
 class _XPathState:
     machine: ContinuationMachine
+    resume_xdm: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -7560,6 +7561,8 @@ class _Invocation(Transformation):
         machine = state.machine
         if frame.input is NO_INPUT:
             outcome = machine.run_until_suspension()
+        elif state.resume_xdm:
+            outcome = machine.resume(frame.input)
         else:
             native = self.sequence_to_native(frame.input)
             if native is None:
@@ -7591,7 +7594,15 @@ class _Invocation(Transformation):
                 original_functions=frame.context.original_functions,
             ),
         )
-        return Call(child, resume=frame, tail=False)
+        state = cast(_XPathState, frame.program)
+        resume = replace(
+            frame,
+            program=_XPathState(
+                state.machine,
+                resume_xdm=suspension.request.tail,
+            ),
+        )
+        return Call(child, resume=resume, tail=False)
 
     def _apply_context_item(
         self,

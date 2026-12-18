@@ -28,8 +28,8 @@ from tests.xslt.scheduler_support import (
 
 from pyxsd import xsd_data_types as xsd
 from pyxsd.locations import IssueLocation, PathStep
-from pyxsd.xdm import XdmAtomic, XdmFunction, as_xdm
-from pyxsd.xdm.nodes import NodeKind, XdmDocument
+from pyxsd.xdm import XdmArray, XdmAtomic, XdmFunction, XdmMap, as_xdm
+from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xpath import continuation
 from pyxsd.xpath.continuation import (
     ContinuationError,
@@ -56,6 +56,7 @@ from pyxsd.xslt.processor import (
     _ABSENT,
     _Invocation,
     _prepare_invocation,
+    _XPathState,
 )
 from pyxsd.xslt.runtime.context import EvaluationContext
 from pyxsd.xslt.runtime.frames import (
@@ -937,6 +938,379 @@ def test_stylesheet_function_returning_a_node_resumes_the_machine() -> None:
     (item,) = result.principal_entry.raw
     assert item.kind is NodeKind.ELEMENT
     assert item.local_name == "a"
+
+
+def test_direct_function_map_result_resumes_as_xdm() -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:pick">
+              <xsl:param name="n" as="xs:integer"/>
+              <xsl:choose>
+                <xsl:when test="$n = 0">
+                  <xsl:sequence select="map {'key': 42}"/>
+                </xsl:when>
+                <xsl:otherwise>
+                  <xsl:sequence select="my:pick($n - 1)"/>
+                </xsl:otherwise>
+              </xsl:choose>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:pick(2)"/>
+            </xsl:template>
+            """
+        )
+    )
+    result = compiled.transform(delivery="raw")
+    (item,) = result.principal
+    assert isinstance(item, XdmMap)
+    assert item.get(XdmAtomic.string("key")) == (XdmAtomic.integer(42),)
+
+
+def test_direct_function_sequence_result_keeps_atomic_before_map() -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:pick">
+              <xsl:param name="n" as="xs:integer"/>
+              <xsl:choose>
+                <xsl:when test="$n = 0">
+                  <xsl:sequence select="map {'key': 42}"/>
+                </xsl:when>
+                <xsl:otherwise>
+                  <xsl:sequence select="'head'"/>
+                  <xsl:sequence select="my:pick($n - 1)"/>
+                </xsl:otherwise>
+              </xsl:choose>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:pick(1)"/>
+            </xsl:template>
+            """
+        )
+    )
+    result = compiled.transform(delivery="raw")
+    first, second = result.principal
+    assert isinstance(first, XdmAtomic)
+    assert first == XdmAtomic.string("head")
+    assert isinstance(second, XdmMap)
+    assert second.get(XdmAtomic.string("key")) == (XdmAtomic.integer(42),)
+
+
+def test_comma_fallback_sequence_with_map_remains_a_control() -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:pick">
+              <xsl:param name="n" as="xs:integer"/>
+              <xsl:sequence
+                select="if ($n = 0) then map {'key': 42} else my:pick($n - 1)"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="('head', my:pick(1))"/>
+            </xsl:template>
+            """
+        )
+    )
+    result = compiled.transform(delivery="raw")
+    first, second = result.principal
+    assert first == XdmAtomic.string("head")
+    assert isinstance(second, XdmMap)
+    assert second.get(XdmAtomic.string("key")) == (XdmAtomic.integer(42),)
+
+
+def test_nested_function_calls_transport_map_results_across_frames() -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:base">
+              <xsl:sequence select="map {'key': 42}"/>
+            </xsl:function>
+            <xsl:function name="my:descend">
+              <xsl:param name="n" as="xs:integer"/>
+              <xsl:choose>
+                <xsl:when test="$n = 0">
+                  <xsl:sequence select="my:base()"/>
+                </xsl:when>
+                <xsl:otherwise>
+                  <xsl:sequence select="my:descend($n - 1)"/>
+                </xsl:otherwise>
+              </xsl:choose>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:descend(2)"/>
+            </xsl:template>
+            """
+        )
+    )
+    result = compiled.transform(delivery="raw")
+    (item,) = result.principal
+    assert isinstance(item, XdmMap)
+    assert item.get(XdmAtomic.string("key")) == (XdmAtomic.integer(42),)
+
+
+def test_direct_function_result_coercion_keeps_map_and_incompatible_errors() -> None:
+    declared = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:pick" as="map(*)">
+              <xsl:param name="n" as="xs:integer"/>
+              <xsl:choose>
+                <xsl:when test="$n = 0">
+                  <xsl:sequence select="map {'key': 42}"/>
+                </xsl:when>
+                <xsl:otherwise>
+                  <xsl:sequence select="my:pick($n - 1)"/>
+                </xsl:otherwise>
+              </xsl:choose>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:pick(1)"/>
+            </xsl:template>
+            """
+        )
+    )
+    result = declared.transform(delivery="raw")
+    (mapping,) = result.principal
+    assert isinstance(mapping, XdmMap)
+    assert mapping.get(XdmAtomic.string("key")) == (XdmAtomic.integer(42),)
+
+    incompatible = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:pick" as="element()">
+              <xsl:sequence select="map {'key': 42}"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:pick()"/>
+            </xsl:template>
+            """
+        )
+    )
+    with pytest.raises(XsltError) as caught:
+        incompatible.transform(delivery="raw")
+    assert caught.value.code == "XTTE0780"
+    assert "function result requires element()" in str(caught.value)
+
+
+def test_direct_atomic_and_node_results_resume_as_xdm() -> None:
+    atomic = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:constant" as="xs:integer">
+              <xsl:param name="value" as="xs:integer"/>
+              <xsl:sequence select="$value + 1"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:constant(41)"/>
+            </xsl:template>
+            """
+        )
+    )
+    assert atomic.transform(delivery="raw").principal == (XdmAtomic.integer(42),)
+
+    nodes = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:identity">
+              <xsl:param name="item"/>
+              <xsl:sequence select="$item"/>
+            </xsl:function>
+            <xsl:template match="/">
+              <xsl:sequence select="my:identity(/*)"/>
+              <xsl:sequence select="my:identity(/*)"/>
+            </xsl:template>
+            """
+        )
+    )
+    result = nodes.transform(source=b"<doc><item/></doc>", delivery="raw")
+    first, second = result.principal
+    assert isinstance(first, XdmNode)
+    assert first.kind is NodeKind.ELEMENT
+    assert first.local_name == "doc"
+    assert second is first
+
+
+def test_direct_array_result_resumes_as_xdm() -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:values">
+              <xsl:sequence select="[1, 42]"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:values()"/>
+            </xsl:template>
+            """
+        )
+    )
+    (item,) = compiled.transform(delivery="raw").principal
+    assert isinstance(item, XdmArray)
+    assert item.size == 2
+    assert item.get(1) == (XdmAtomic.integer(1),)
+    assert item.get(2) == (XdmAtomic.integer(42),)
+
+
+def test_direct_closure_result_resumes_as_xdm() -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:make">
+              <xsl:sequence select="function($x) { $x + 1 }"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:make()"/>
+            </xsl:template>
+            """
+        )
+    )
+    (item,) = compiled.transform(delivery="raw").principal
+    assert isinstance(item, XdmFunction)
+    assert item.arity == (1, 1)
+    assert isinstance(item.closure, XPathClosure)
+
+
+def test_direct_xpath_resume_passes_xdm_sequence_items_unchanged() -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:template name="main">
+              <xsl:sequence select="1"/>
+            </xsl:template>
+            """
+        )
+    )
+    options = _prepare_invocation(
+        compiled,
+        source=_ABSENT,
+        parameters=None,
+        global_context_item=_ABSENT,
+        initial_match_selection=_ABSENT,
+        template_parameters=None,
+        tunnel_parameters=None,
+        initial_template="main",
+        initial_mode=None,
+        initial_function=None,
+        initial_function_arguments=(),
+        output_uri=None,
+        delivery="raw",
+    )
+    invocation = _Invocation(compiled, options)
+    expression = compile_expression(
+        "f:value()",
+        namespaces={"f": MY_NS},
+        functions={f"{{{MY_NS}}}value": 0},
+    )
+    machine = ContinuationMachine(
+        expression,
+        functions={
+            (f"{{{MY_NS}}}value", 0): HostFunction(lambda: (), name="value", arity=0, suspend=True)
+        },
+    )
+    assert isinstance(machine.run_until_suspension(), Suspension)
+    closure = continuation.evaluate(compile_expression("function($x) { $x }"))
+    assert isinstance(closure, XPathClosure)
+    node = XdmDocument.parse(b"<doc/>").root_element
+    assert node is not None
+    sequence = (
+        XdmAtomic.integer(42),
+        XdmMap.from_mapping({"key": 42}),
+        XdmArray([1, 42]),
+        invocation.closure_item(closure),
+        node,
+    )
+    outcome = invocation._step_xpath(
+        Frame(
+            kind="xpath",
+            program=_XPathState(machine, resume_xdm=True),
+            input=sequence,
+        )
+    )
+    assert isinstance(outcome, Return)
+    value = outcome.value
+    assert isinstance(value, tuple)
+    assert len(value) == len(sequence)
+    assert all(item is expected for item, expected in zip(value, sequence, strict=True))
+
+
+def test_non_tail_xpath_resume_keeps_native_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compiled = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:constant" as="xs:integer">
+              <xsl:param name="value" as="xs:integer"/>
+              <xsl:sequence select="41"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:variable name="n" as="xs:integer" select="41"/>
+              <xsl:sequence select="my:constant($n) + 1"/>
+            </xsl:template>
+            """
+        )
+    )
+    converted: list[tuple[object, object]] = []
+    original_convert = _Invocation.sequence_to_native
+
+    def record_convert(self: _Invocation, value: object, *, nodes: bool = True) -> object:
+        result = original_convert(self, value, nodes=nodes)
+        if nodes:
+            converted.append((value, result))
+        return result
+
+    resumed: list[object] = []
+    original_resume = ContinuationMachine.resume
+
+    def record_resume(self: ContinuationMachine, value: object) -> object:
+        resumed.append(value)
+        return original_resume(self, value)
+
+    monkeypatch.setattr(_Invocation, "sequence_to_native", record_convert)
+    monkeypatch.setattr(ContinuationMachine, "resume", record_resume)
+
+    result = compiled.transform(delivery="raw")
+    assert result.principal == (XdmAtomic.integer(42),)
+    assert converted == [((XdmAtomic.integer(41),), 41)]
+    assert resumed == [41]
+
+
+def test_cache_enabled_map_and_repeated_atomic_calls_keep_existing_behavior() -> None:
+    scheduled_map = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:cached" cache="yes">
+              <xsl:param name="value" as="xs:integer"/>
+              <xsl:sequence select="map {'key': $value}"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="my:cached(42)"/>
+            </xsl:template>
+            """
+        )
+    )
+    result = scheduled_map.transform(delivery="raw")
+    (mapping,) = result.principal
+    assert isinstance(mapping, XdmMap)
+    assert mapping.get(XdmAtomic.string("key")) == (XdmAtomic.integer(42),)
+
+    cached_atomic = compile_stylesheet(
+        my_stylesheet(
+            """
+            <xsl:function name="my:cached-add" cache="yes">
+              <xsl:param name="value" as="xs:integer"/>
+              <xsl:message select="'evaluated'"/>
+              <xsl:sequence select="$value + 1"/>
+            </xsl:function>
+            <xsl:template name="xsl:initial-template">
+              <xsl:sequence select="(my:cached-add(41), my:cached-add(41))"/>
+            </xsl:template>
+            """
+        )
+    )
+    atomic = cached_atomic.transform(delivery="raw")
+    assert atomic.principal == (XdmAtomic.integer(42), XdmAtomic.integer(42))
+    assert len(atomic.messages) == 1
 
 
 ### Scheduler mechanics
