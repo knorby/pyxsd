@@ -236,10 +236,10 @@ def test_concurrent_transformations_order_shared_trees_independently() -> None:
     assert sorted(expected.split(",")) == ["1", "2", "3", "4"]
 
     barrier = threading.Barrier(2)
-    results = run_workers(
-        barrier,
-        lambda _index: [
-            compiled.transform(**options).principal_tree.string_value for _ in range(2)
-        ],
-    )
+
+    def worker(_index: int) -> list[str]:
+        barrier.wait()
+        return [compiled.transform(**options).principal_tree.string_value for _ in range(2)]
+
+    results = run_workers(barrier, worker)
     assert results == [[expected, expected], [expected, expected]]
