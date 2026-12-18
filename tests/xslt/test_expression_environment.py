@@ -1581,6 +1581,72 @@ def test_environment_base_uri_drives_uri_resolution() -> None:
     ) == (XdmAtomic.any_uri("https://dynamic.example/base/x"),)
 
 
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("resolve-uri('g')", "http://a/b/c/g"),
+        ("resolve-uri('/g')", "http://a/g"),
+        ("resolve-uri('//g')", "http://g"),
+        ("resolve-uri('g?y#s')", "http://a/b/c/g?y#s"),
+        ("resolve-uri('http://elsewhere.example/x')", "http://elsewhere.example/x"),
+        ("resolve-uri('g:h')", "g:h"),
+        ("resolve-uri('g', 'http://x.example/y/z')", "http://x.example/y/g"),
+        ("resolve-uri('/g', 'http://x.example/y/z')", "http://x.example/g"),
+        ("resolve-uri('//g', 'http://x.example/y/z')", "http://g"),
+        ("resolve-uri('g', '')", "http://a/b/c/g"),
+    ],
+)
+def test_resolve_uri_joins_static_and_explicit_bases(expression: str, expected: str) -> None:
+    static = XPathStaticContext(base_uri="http://a/b/c/d;p?q")
+    engine = XPathEngine()
+    compiled = engine.compile(expression, static)
+
+    assert engine.evaluate(compiled, ExpressionEnvironment()) == (XdmAtomic.any_uri(expected),)
+
+
+def test_resolve_uri_empty_explicit_base_without_static_base_keeps_reference() -> None:
+    engine = XPathEngine()
+    compiled = engine.compile("resolve-uri('g', '')", XPathStaticContext())
+
+    assert engine.evaluate(compiled, ExpressionEnvironment()) == (XdmAtomic.any_uri("g"),)
+
+
+def test_static_base_uri_keeps_the_expression_static_base() -> None:
+    static = XPathStaticContext(base_uri="http://a/b/c/d;p?q")
+    engine = XPathEngine()
+    compiled = engine.compile("static-base-uri()", static)
+
+    assert engine.evaluate(compiled, ExpressionEnvironment()) == (
+        XdmAtomic.any_uri("http://a/b/c/d;p?q"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("expression", "base_uri", "code"),
+    [
+        ("resolve-uri('g')", None, "FONS0005"),
+        ("resolve-uri(':', 'http://www.example.com/')", "http://a/b/c/d;p?q", "FORG0002"),
+        ("resolve-uri('examples', 'http:%%')", "http://a/b/c/d;p?q", "FORG0002"),
+        ("resolve-uri('a.html', 'b.html')", "http://a/b/c/d;p?q", "FORG0002"),
+        (
+            "resolve-uri('b.html', 'http://www.example.com/a.html#fragment')",
+            "http://a/b/c/d;p?q",
+            "FORG0002",
+        ),
+    ],
+)
+def test_resolve_uri_keeps_absent_base_and_invalid_uri_errors(
+    expression: str, base_uri: str | None, code: str
+) -> None:
+    static = XPathStaticContext(base_uri=base_uri)
+    engine = XPathEngine()
+    compiled = engine.compile(expression, static)
+
+    with pytest.raises(Exception) as caught:
+        engine.evaluate(compiled, ExpressionEnvironment())
+    assert _error_code(caught.value) == code
+
+
 def test_key_accepts_xdm_atomic_index_keys() -> None:
     document = _document(b"<root><item id='a'>one</item></root>")
     first = document.root_element.children[0]

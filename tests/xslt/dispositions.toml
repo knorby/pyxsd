@@ -562,14 +562,13 @@ links = ["https://www.w3.org/TR/xslt-30/#number", "https://www.w3.org/TR/xpath-f
 
 [[dispositions]]
 id = "base-uri-copy-inheritance-residuals"
-title = "base URIs are not inherited through nested xml:base and copied nodes"
+title = "base URIs are not inherited from a copy-of construction site"
 category = "implementation-gap"
 profiles = ["xslt30", "xslt20"]
 cases = [
-  "base-uri/base-uri-006",
   "base-uri/base-uri-046",
 ]
-reason = "Copy, xml:base, and XInclude base propagation are now implemented; two paths remain: resolve-uri() inside a template whose xml:base sets the expression base (base-uri-006), and a copy-of root with a relative xml:base whose source document has no usable base, where the corpus resolves it against the construction site (base-uri-046). Both are reported as wrong strings, not controlled failures."
+reason = "Copy, xml:base, and XInclude base propagation are now implemented; one path remains: a copy-of root with a relative xml:base whose source document has no usable base, where the corpus resolves it against the construction site (base-uri-046). It is reported as wrong strings, not a controlled failure."
 links = ["https://www.w3.org/TR/xslt-30/#base-uri", "https://www.w3.org/TR/xpath-functions-31/#func-base-uri"]
 
 [[dispositions]]

@@ -914,6 +914,20 @@ def test_base_uri_reads_grounded_and_constructed_node_properties() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    [("/g", "http://a/g"), ("//g", "http://g")],
+)
+def test_resolve_uri_joins_root_and_network_path_references(reference: str, expected: str) -> None:
+    source = stylesheet(
+        '<xsl:template match="/doc" xml:base="http://a/b/c/d;p?q">'
+        f"<out><xsl:value-of select=\"resolve-uri('{reference}')\"/></out>"
+        "</xsl:template>"
+    )
+    result = XsltProcessor().compile(io.BytesIO(source)).transform(b"<doc/>")
+    assert result.principal_tree.root_element.string_value == expected
+
+
 def test_base_uri_reads_an_element_rooted_temporary_tree_base() -> None:
     result = _transform(
         '<xsl:variable name="tree" as="element()" xml:base="http://c.example/">'

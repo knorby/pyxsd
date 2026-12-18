@@ -115,6 +115,13 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   OASIS mappings and verified archive members preserve compiled schema and
   sample bytes. XRechnung also uses the same catalog-backed source path.
 
+### Fixed
+
+- `resolve-uri()` resolves root-relative and network-path references such as
+  `/g` and `//g` against the active static base URI instead of returning them
+  unresolved, while keeping explicit bases, empty sequences, and URI error
+  codes unchanged.
+
 ## [1.5.0] - 2026-12-04
 
 ### Added

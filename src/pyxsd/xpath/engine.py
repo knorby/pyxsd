@@ -139,6 +139,7 @@ from pyxsd.xpath.functions import (
     install_deep_equal,
     install_format_integer,
     install_regex_replace,
+    install_resolve_uri,
     install_string_conversion_functions,
     install_string_function,
     install_subsequence,
@@ -2284,6 +2285,7 @@ def _build_parser(
         _install_constructor_partial_application(parser)
         _install_comparison_string_atomization(parser)
         _install_lang_function(parser)
+        install_resolve_uri(parser)
         install_string_function(parser)
         install_string_conversion_functions(parser)
         install_deep_equal(parser)
