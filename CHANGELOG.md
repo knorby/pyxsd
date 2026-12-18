@@ -121,6 +121,9 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   zero-argument context-dependent functions such as `data()` and
   `generate-id()` when a result-variable assertion has no context item,
   while explicit-argument calls such as `data($result)` continue to evaluate.
+- A conformance case-budget alarm raised while evaluating a result assertion
+  now remains a harness timeout instead of being reported as an assertion
+  failure.
 - `fn:element-with-id()` no longer returns a document element whose own
   typed value is an ID: element-borne IDs select only their parent element,
   while `fn:id()`, ID-valued attributes, and parent elements of ID-bearing
