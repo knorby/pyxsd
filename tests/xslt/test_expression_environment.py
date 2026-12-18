@@ -1593,6 +1593,8 @@ def test_environment_base_uri_drives_uri_resolution() -> None:
         ("resolve-uri('g', 'http://x.example/y/z')", "http://x.example/y/g"),
         ("resolve-uri('/g', 'http://x.example/y/z')", "http://x.example/g"),
         ("resolve-uri('//g', 'http://x.example/y/z')", "http://g"),
+        ("resolve-uri('g', '//host/base')", "//host/g"),
+        ("resolve-uri('g', '/base/')", "/base/g"),
         ("resolve-uri('g', '')", "http://a/b/c/g"),
     ],
 )
