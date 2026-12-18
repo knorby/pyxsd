@@ -3892,7 +3892,14 @@ def _register_key_function(parser: Any, holder: _BridgeHolder) -> None:
             nodes.extend(index.get(value.value, ()))
             nodes.extend(index.get(value, ()))
         unique: dict[int, XdmNode] = {id(node): node for node in nodes}
-        ordered = sorted(unique.values(), key=lambda node: node.document_order)
+        tree_order = cast(Any, bridge.environment.tree_order)
+        ordered = sorted(
+            unique.values(),
+            key=lambda node: (
+                tree_order.identity(node.document),
+                node.document_order,
+            ),
+        )
         if top_root is not None:
             ordered = [node for node in ordered if node.root is top_root]
         return [bridge.adapt_item(node) for node in ordered]

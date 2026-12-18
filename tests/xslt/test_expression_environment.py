@@ -463,6 +463,33 @@ def test_host_key_indexes() -> None:
     )
 
 
+def test_key_evaluate_orders_tied_trees_contiguously_and_deduplicates() -> None:
+    first = _document(b"<a><x/></a>")
+    second = _document(b"<b/>")
+    first_root = first.root_element
+    first_child = first_root.children[0]
+    second_root = second.root_element
+    assert first_root.document_order == second_root.document_order
+    assert first_child.document_order > first_root.document_order
+    engine = XPathEngine("3.1")
+    compiled = engine.compile("key('by-id', 'v')", NODE_CONTEXT)
+    environment = ExpressionEnvironment(
+        key_indexes={
+            "by-id": {
+                "v": (first_root, second_root, first_child, first_root, second_root),
+            }
+        }
+    )
+    environment.tree_order.identity(first.document)
+    environment.tree_order.identity(second.document)
+    expected = (first_root, first_child, second_root)
+
+    first_result = engine.evaluate(compiled, environment)
+    assert first_result == expected
+    assert [node.local_name for node in first_result] == ["a", "x", "b"]
+    assert engine.evaluate(compiled, environment) == expected
+
+
 def test_schema_constructors_and_typed_values(tmp_path: Path) -> None:
     pool = _money_schema(tmp_path)
     static = XPathStaticContext(namespaces={"m": MONEY}, schema=pool)

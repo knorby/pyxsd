@@ -8663,11 +8663,14 @@ class _Invocation(Transformation):
 
         The XDM parser marks DTD-declared ``ID`` attributes and ``xml:id``;
         the lookup derives one invocation-local index per tree so repeated
-        calls in a template do not rescan the tree.  An attribute-borne ID
-        identifies its owner element for both functions.  An element whose
-        own typed value is an ID is identified by ``fn:id``; F&O 3.1 §14.5.2
-        returns only its parent element for ``fn:element-with-id``, so a
-        document element with no parent element is not returned.
+        calls in a template do not rescan the tree.  Each token retains every
+        carrier in document order.  An attribute-borne ID identifies its owner
+        element for both functions.  ``fn:id`` keeps the first carrier; an
+        element whose own typed value is an ID is identified by ``fn:id``,
+        while F&O 3.1 §14.5.2 makes ``fn:element-with-id`` filter out
+        ineligible element-borne carriers and select the first eligible parent
+        or owner element in document order.  A document element with no
+        parent element is therefore not returned.
         """
         tokens: set[str] = set()
         for item in arguments[0]:
@@ -8715,36 +8718,44 @@ class _Invocation(Transformation):
         index = self._id_index(root)
         found: dict[int, XdmNode] = {}
         for token in tokens:
-            entry = index.get(token)
-            if entry is None:
+            carriers = index.get(token)
+            if carriers is None:
                 continue
-            identified, element_borne = entry
-            if element_with_id and element_borne:
-                # F&O 3.1 §14.5.2: fn:element-with-id returns the parent
-                # element of an element whose own typed value is an ID.  A
-                # document element has no parent element and is not returned.
-                parent = identified.parent
-                if parent is None or parent.kind is not NodeKind.ELEMENT:
+            if not element_with_id:
+                identified = carriers[0][0]
+            else:
+                candidates: dict[XdmNode, None] = {}
+                for carrier, element_borne in carriers:
+                    if element_borne:
+                        # F&O 3.1 §14.5.2: an element whose own typed value
+                        # is an ID selects its parent element; a document
+                        # element or rootless element has no parent element.
+                        parent = carrier.parent
+                        if parent is None or parent.kind is not NodeKind.ELEMENT:
+                            continue
+                        carrier = parent
+                    candidates[carrier] = None
+                if not candidates:
                     continue
-                identified = parent
+                identified = min(candidates, key=lambda element: element.document_order)
             found[id(identified)] = identified
         return tuple(sorted(found.values(), key=lambda element: element.document_order))
 
-    def _id_index(self, root: XdmNode) -> Mapping[str, tuple[XdmNode, bool]]:
-        """One ID token's identified element and whether the ID is element-borne."""
+    def _id_index(self, root: XdmNode) -> Mapping[str, tuple[tuple[XdmNode, bool], ...]]:
+        """One ID token's carriers in document order and whether each is element-borne."""
         cached = self.id_indexes.get(id(root))
         if cached is not None and cached[0] is root:
             return cached[1]
-        index: dict[str, tuple[XdmNode, bool]] = {}
+        index: dict[str, list[tuple[XdmNode, bool]]] = {}
         for node in (root, *root.descendants):
             if node.kind is not NodeKind.ELEMENT:
                 continue
             if getattr(node.annotation, "id_kind", None) in {"ID", "id"}:
-                index.setdefault(node.string_value, (node, True))
+                index.setdefault(node.string_value, []).append((node, True))
             for attribute in node.attributes:
                 if getattr(attribute.annotation, "id_kind", None) in {"ID", "id"}:
-                    index.setdefault(attribute.string_value, (node, False))
-        frozen = MappingProxyType(index)
+                    index.setdefault(attribute.string_value, []).append((node, False))
+        frozen = MappingProxyType({token: tuple(carriers) for token, carriers in index.items()})
         self.id_indexes[id(root)] = (root, frozen)
         return frozen
 

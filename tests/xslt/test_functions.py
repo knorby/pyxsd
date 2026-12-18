@@ -31,7 +31,7 @@ from pyxsd.xdm import (
     as_xdm,
 )
 from pyxsd.xdm.document import parse_typed_document
-from pyxsd.xdm.nodes import NodeKind, XdmDocument
+from pyxsd.xdm.nodes import NodeKind, XdmAnnotation, XdmDocument
 from pyxsd.xdm.schema import SchemaPool
 from pyxsd.xpath.engine import XPathEngine, _build_parser
 from pyxsd.xpath.environment import ExpressionEnvironment, Focus, XPathStaticContext
@@ -1746,6 +1746,79 @@ def test_element_with_id_returns_parent_and_attribute_controls() -> None:
         XdmAtomic.string("c"),
         XdmAtomic.string("c"),
     )
+
+
+def test_element_with_id_keeps_attribute_id_on_an_id_valued_document_element() -> None:
+    """F&O 3.1 §14.5.2: either carrier makes the document element eligible."""
+    schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r">
+                   <xs:complexType><xs:simpleContent>
+                     <xs:extension base="xs:ID">
+                       <xs:attribute name="id" type="xs:ID"/>
+                     </xs:extension>
+                   </xs:simpleContent></xs:complexType>
+                 </xs:element>
+               </xs:schema>"""
+        )
+    )
+    document = parse_typed_document(
+        b'<r id="x">x</r>', schema_pool=SchemaPool.from_schema(schema), validation="strict"
+    )
+    body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="count(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(id('x'))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(body, input_source=document, initial_template="main", validation="preserve")
+    assert result.principal == (
+        XdmAtomic.integer(1),
+        XdmAtomic.string("r"),
+        XdmAtomic.string("r"),
+    )
+
+
+def test_element_with_id_uses_a_later_carrier_after_an_ineligible_root_carrier() -> None:
+    """An ineligible element-borne root carrier does not discard a later attribute carrier."""
+    document = XdmDocument.parse(b"<r>x<c id='x'/></r>")
+    root = document.root_element
+    child = element_children(root)[0]
+    root._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    child.attributes[0]._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="local-name(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(id('x'))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(body, input_source=document, initial_template="main", validation="preserve")
+    assert result.principal == (XdmAtomic.string("c"), XdmAtomic.string("r"))
+
+
+def test_element_with_id_selects_the_first_eligible_element_in_document_order() -> None:
+    """Several eligible elements sharing an ID select the first in document order."""
+    document = XdmDocument.parse(b"<root><outer><inner id='x'/><idchild>x</idchild></outer></root>")
+    outer = element_children(document.root_element)[0]
+    inner, idchild = element_children(outer)
+    inner.attributes[0]._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    idchild._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="local-name(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(id('x'))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(body, input_source=document, initial_template="main", validation="preserve")
+    assert result.principal == (XdmAtomic.string("outer"), XdmAtomic.string("inner"))
 
 
 def test_id_ignores_attributes_without_an_id_type() -> None:

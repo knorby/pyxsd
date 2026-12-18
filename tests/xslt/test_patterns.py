@@ -21,7 +21,7 @@ from pyxsd.binding import ParseModes
 from pyxsd.namespaces import local_name as _local_name
 from pyxsd.namespaces import namespace_of as _namespace_of
 from pyxsd.xdm.annotations import capture_schema_annotations
-from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xdm.nodes import NodeKind, XdmAnnotation, XdmDocument, XdmNode
 from pyxsd.xdm.schema import SchemaPool
 from pyxsd.xdm.type_tests import (
     builtin_class as _builtin_class,
@@ -153,6 +153,42 @@ def test_standalone_id_nodes_returns_attribute_owners() -> None:
         node.local_name
         for node in _id_nodes(attribute_document, frozenset({"child-id"}), element_with_id=True)
     ] == ["c"]
+
+
+def test_standalone_id_nodes_keeps_attribute_id_on_an_id_valued_document_element() -> None:
+    """Either an element-borne or attribute ID makes the document element eligible."""
+    from pyxsd.schema import Schema
+    from pyxsd.xdm.document import parse_typed_document
+
+    schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r">
+                   <xs:complexType><xs:simpleContent>
+                     <xs:extension base="xs:ID">
+                       <xs:attribute name="id" type="xs:ID"/>
+                     </xs:extension>
+                   </xs:simpleContent></xs:complexType>
+                 </xs:element>
+               </xs:schema>"""
+        )
+    )
+    document = parse_typed_document(
+        b'<r id="x">x</r>', schema_pool=SchemaPool.from_schema(schema), validation="strict"
+    )
+    root = document.root_element
+    assert _id_nodes(document, frozenset({"x"})) == (root,)
+    assert _id_nodes(document, frozenset({"x"}), element_with_id=True) == (root,)
+
+
+def test_standalone_id_nodes_uses_later_carrier_after_ineligible_root_carrier() -> None:
+    """An ineligible root carrier does not discard a later eligible carrier."""
+    document = _document("<r>x<c id='x'/></r>")
+    root = document.root_element
+    child = _element_children(root)[0]
+    root._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    child.attributes[0]._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    assert _id_nodes(document, frozenset({"x"}), element_with_id=True) == (child,)
 
 
 def _context(
