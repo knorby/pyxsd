@@ -1016,7 +1016,7 @@ def test_copy_select_uses_the_selected_node_base_and_not_its_attributes() -> Non
 
 def _detached_copy_base_source() -> XdmDocument:
     return XdmDocument.parse(
-        b'<doc><str1 xml:base="/xml/"/><str2/></doc>',
+        b'<doc><!--note--><?pi data?><str1 xml:base="/xml/"/><str2/></doc>',
         base_uri="http://www.xmlexample.eu/source.xml",
     )
 
@@ -1026,12 +1026,14 @@ def _detached_copy_base(
     *,
     function: bool = False,
     stylesheet_base: bool = True,
+    item_type: str = "element()",
 ) -> XdmNode:
     if function:
-        variable = f'<xsl:variable name="v" as="element()" select="copy-of({select})"/>'
+        variable = f'<xsl:variable name="v" as="{item_type}" select="copy-of({select})"/>'
     else:
         variable = (
-            f'<xsl:variable name="v" as="element()"><xsl:copy-of select="{select}"/></xsl:variable>'
+            f'<xsl:variable name="v" as="{item_type}">'
+            f'<xsl:copy-of select="{select}"/></xsl:variable>'
         )
     attributes = ' xml:base="http://www.example.org/"' if stylesheet_base else ""
     result = _compile(
@@ -1077,6 +1079,14 @@ def test_copy_of_function_detached_relative_xml_base_uses_the_construction_site(
 
 def test_copy_of_function_detached_element_without_xml_base_keeps_the_source_base() -> None:
     copied = _detached_copy_base("/doc/str2", function=True)
+    copied_base = copied.base_uri
+    assert copied_base == "http://www.xmlexample.eu/source.xml"
+    assert copied.parent is None
+
+
+@pytest.mark.parametrize("select", ["/doc/comment()", "/doc/processing-instruction()"])
+def test_copy_of_detached_non_element_keeps_the_source_base(select: str) -> None:
+    copied = _detached_copy_base(select, item_type="node()")
     copied_base = copied.base_uri
     assert copied_base == "http://www.xmlexample.eu/source.xml"
     assert copied.parent is None

@@ -1245,6 +1245,8 @@ def _copy_base(
     tree.  A detached element resolves its own relative ``xml:base`` against
     the construction-site base and otherwise preserves its source base.
     """
+    if parent is None and source.kind is not NodeKind.ELEMENT:
+        return source.base_uri
     parent_base = (
         document_base if parent is None or parent.kind is NodeKind.DOCUMENT else parent.base_uri
     )
