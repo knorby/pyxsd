@@ -139,6 +139,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   non-composite declaration has XSLT 1.0 behavior, compare `xs:untypedAtomic`
   key operands as strings, and resolve datatype-less built-in atomics
   consistently.
+- Execution-time `xsl:import-schema` root and dependency reads, including
+  local files and a resource policy's returned payloads, now charge each actual
+  read once to the active `max_resource_bytes` budget. Top-level compilation,
+  inline schema content, and compiled-artifact cache hits stay uncharged.
 
 ## [1.5.0] - 2026-12-04
 

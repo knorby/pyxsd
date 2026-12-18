@@ -796,3 +796,66 @@ class TestComposedParserPolicies:
             {"part.xsd": part},
         )
         assert not result.report.has_errors
+
+
+class TestChargedCompositionReads:
+    """The optional callback observes each composed document once."""
+
+    def test_root_and_dependency_reads_are_charged_once(self, tmp_path):
+        main = (
+            f"<xs:schema {XS}>"
+            '<xs:include schemaLocation="part.xsd"/>'
+            '<xs:element name="root" type="xs:string"/>'
+            "</xs:schema>"
+        )
+        part = (
+            f"<xs:schema {XS}>"
+            '<xs:complexType name="Part"><xs:sequence/></xs:complexType>'
+            "</xs:schema>"
+        )
+        charges: list[int] = []
+        result = _compile(
+            tmp_path,
+            main,
+            {"part.xsd": part},
+            _charge_input=charges.append,
+        )
+        assert not result.report.has_errors
+        assert sum(charges) == len(main.encode("utf-8")) + len(part.encode("utf-8"))
+        assert all(count > 0 for count in charges)
+
+    def test_diamond_composed_document_is_charged_once(self, tmp_path):
+        main = (
+            f"<xs:schema {XS}>"
+            '<xs:include schemaLocation="a.xsd"/>'
+            '<xs:include schemaLocation="b.xsd"/>'
+            '<xs:element name="root" type="xs:string"/>'
+            "</xs:schema>"
+        )
+        first = (
+            f"<xs:schema {XS}>"
+            '<xs:include schemaLocation="shared.xsd"/>'
+            '<xs:group name="First"><xs:sequence/></xs:group>'
+            "</xs:schema>"
+        )
+        second = (
+            f"<xs:schema {XS}>"
+            '<xs:include schemaLocation="shared.xsd"/>'
+            '<xs:group name="Second"><xs:sequence/></xs:group>'
+            "</xs:schema>"
+        )
+        shared = (
+            f"<xs:schema {XS}>"
+            '<xs:complexType name="Shared"><xs:sequence/></xs:complexType>'
+            "</xs:schema>"
+        )
+        charges: list[int] = []
+        result = _compile(
+            tmp_path,
+            main,
+            {"a.xsd": first, "b.xsd": second, "shared.xsd": shared},
+            _charge_input=charges.append,
+        )
+        assert not result.report.has_errors
+        total = sum(len(text.encode("utf-8")) for text in (main, first, second, shared))
+        assert sum(charges) == total

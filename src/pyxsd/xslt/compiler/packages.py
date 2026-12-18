@@ -30,7 +30,7 @@ from __future__ import annotations
 import io
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from functools import cmp_to_key
@@ -837,6 +837,7 @@ def compile_package_set(
     schema: SchemaPool | None = None,
     top_level: bool = True,
     profile: ProfileOptions | None = None,
+    _charge_input: Callable[[int], None] | None = None,
 ) -> CompiledPackage:
     """Compile the last supplied source as the principal package.
 
@@ -898,6 +899,7 @@ def compile_package_set(
         schema=schema,
         xsd_version=xsd_version,
         resource_policy=resource_policy,
+        charge_input=_charge_input,
     ).compile(
         _descriptor(principal_module),
         top_level=top_level,
@@ -908,6 +910,7 @@ def compile_package_set(
         compiled,
         xsd_version=xsd_version,
         resource_policy=resource_policy,
+        charge_input=_charge_input,
     )
     _check_schema_consistency(compiled)
     return compiled
@@ -1429,11 +1432,13 @@ class _PackageCompiler:
         schema: SchemaPool | None = None,
         xsd_version: str = "1.1",
         resource_policy: Any = None,
+        charge_input: Callable[[int], None] | None = None,
     ) -> None:
         self._resolver = resolver
         self._schema = schema
         self._xsd_version = xsd_version
         self._resource_policy = resource_policy
+        self._charge_input = charge_input
         self._cache: dict[tuple[str | None, str], CompiledPackage] = {}
         self._active: list[tuple[str | None, str]] = []
 
@@ -1465,6 +1470,7 @@ class _PackageCompiler:
             local.schema_imports,
             xsd_version=self._xsd_version,
             resource_policy=self._resource_policy,
+            charge_input=self._charge_input,
             uri=descriptor.module.identity,
             location=descriptor.module.root.source_location(),
         )

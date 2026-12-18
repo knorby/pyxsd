@@ -790,6 +790,7 @@ class XsltProcessor:
                 pool,
                 base_extensions,
                 resolved_extensions,
+                charge_input=charge_input,
             )
         package = compile_package_set(
             effective,
@@ -798,6 +799,7 @@ class XsltProcessor:
             resource_policy=self.resource_policy,
             schema=pool,
             profile=self._profile(),
+            _charge_input=charge_input,
         )
         self._check_static_profile(package, effective)
         return _compile_stylesheet(
@@ -828,6 +830,8 @@ class XsltProcessor:
         pool: SchemaPool | None,
         base_extensions: XsltExtensions,
         resolved_extensions: XsltExtensions,
+        *,
+        charge_input: Callable[[int], None] | None = None,
     ) -> CompiledStylesheet:
         """Compile, validate, and compose Python rules over *effective*."""
         from pyxsd.xslt.compiler.packages import _descriptor
@@ -845,6 +849,7 @@ class XsltProcessor:
             schema=pool,
             top_level=False,
             profile=self._profile(),
+            _charge_input=charge_input,
         )
         package_semantics = explicit_package or bool(baseline_package.used_packages)
         self._check_static_profile(baseline_package, effective)
@@ -891,6 +896,7 @@ class XsltProcessor:
             xsd_version=self.xsd_version,
             resource_policy=self.resource_policy,
             schema=pool,
+            _charge_input=charge_input,
         )
         self._check_static_profile(layer_package, layer_effective)
         return _compile_stylesheet(

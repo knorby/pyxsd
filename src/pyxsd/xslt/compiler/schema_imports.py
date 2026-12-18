@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import io
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import cmp_to_key
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -26,7 +26,7 @@ from pyxsd.xdm.document import element_from_xdm
 from pyxsd.xdm.schema import SchemaPool
 from pyxsd.xslt.compiler.components import _error
 from pyxsd.xslt.compiler.static import EffectiveElement, EffectiveModule
-from pyxsd.xslt.errors import XsltStaticError
+from pyxsd.xslt.errors import XsltStaticError, is_budget_alarm
 from pyxsd.xslt.precedence import compare_precedence
 
 if TYPE_CHECKING:
@@ -153,10 +153,16 @@ def _attach_schema_pools(
     *,
     xsd_version: str,
     resource_policy: Any,
+    charge_input: Callable[[int], None] | None = None,
 ) -> CompiledPackage:
     """Attach each package's own imported-schema pool to the package graph."""
     dependencies = tuple(
-        _attach_schema_pools(dependency, xsd_version=xsd_version, resource_policy=resource_policy)
+        _attach_schema_pools(
+            dependency,
+            xsd_version=xsd_version,
+            resource_policy=resource_policy,
+            charge_input=charge_input,
+        )
         for dependency in package.dependencies
     )
     if package.schema_pool is not None:
@@ -165,6 +171,7 @@ def _attach_schema_pools(
         package,
         xsd_version=xsd_version,
         resource_policy=resource_policy,
+        charge_input=charge_input,
     )
     return replace(package, dependencies=dependencies, schema_pool=pool)
 
@@ -221,12 +228,14 @@ def _compile_schema_imports(
     *,
     xsd_version: str,
     resource_policy: Any,
+    charge_input: Callable[[int], None] | None = None,
 ) -> SchemaPool | None:
     """Compile one package's own ``xsl:import-schema`` declarations."""
     return _compile_schema_import_declarations(
         package.schema_imports,
         xsd_version=xsd_version,
         resource_policy=resource_policy,
+        charge_input=charge_input,
         uri=package.modules[0].identity if package.modules else None,
         location=package.location,
     )
@@ -239,6 +248,7 @@ def _compile_schema_import_declarations(
     resource_policy: Any,
     uri: str | None,
     location: IssueLocation | None,
+    charge_input: Callable[[int], None] | None = None,
 ) -> SchemaPool | None:
     """Compile declarations collected before the compiled package exists."""
     declarations = list(declarations)
@@ -251,6 +261,7 @@ def _compile_schema_import_declarations(
             declaration,
             xsd_version=xsd_version,
             resource_policy=resource_policy,
+            charge_input=charge_input,
         ):
             if schema.report.has_errors:
                 raise XsltStaticError(
@@ -303,6 +314,7 @@ def _compile_schema_declaration(
     *,
     xsd_version: str,
     resource_policy: Any,
+    charge_input: Callable[[int], None] | None = None,
 ) -> tuple[Any, ...]:
     """Compile one declaration's inline or referenced schema documents."""
     from pyxsd.schema import Schema
@@ -323,6 +335,7 @@ def _compile_schema_declaration(
                     namespace_context=context,
                     resource_policy=policy,
                     base_uri=base,
+                    _charge_input=charge_input,
                 ),
             )
         except ResourcePolicyError as exc:
@@ -334,6 +347,8 @@ def _compile_schema_declaration(
                 cause=exc,
             ) from exc
         except PyXSDError as exc:
+            if is_budget_alarm(exc):
+                raise
             raise XsltStaticError(
                 f"the inline schema could not be compiled: {exc}",
                 code="XTSE0220",
@@ -362,6 +377,7 @@ def _compile_schema_declaration(
                     target,
                     xsd_version=version,
                     resource_policy=policy,
+                    _charge_input=charge_input,
                 )
             )
         except ResourcePolicyError as exc:
@@ -373,6 +389,8 @@ def _compile_schema_declaration(
                 cause=exc,
             ) from exc
         except PyXSDError as exc:
+            if is_budget_alarm(exc):
+                raise
             raise XsltStaticError(
                 f"the schema document {location!r} could not be loaded: {exc}",
                 code="XTSE0220",

@@ -13,7 +13,7 @@ import logging
 import os.path
 import warnings
 import weakref
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
@@ -390,6 +390,7 @@ class Schema:
         xml_limits: XmlLimits | None = None,
         base_uri: str | None = None,
         _source_purpose: ResourcePurpose = "schema",
+        _charge_input: Callable[[int], None] | None = None,
     ) -> "Schema":
         """Compiles *source* into a :class:`Schema`.
 
@@ -464,6 +465,10 @@ class Schema:
           ``"schema-hint"`` when the instance's own location hint
           selected the schema and ``"schema"`` when the caller named it.
 
+        - ``_charge_input`` - internal byte-accounting callback charged with
+          each local schema read chunk and each policy payload returned for
+          the main schema and its dependencies.
+
         Use :meth:`require_valid` to reject a schema whose report
         holds errors.
         """
@@ -493,6 +498,8 @@ class Schema:
                     source_data = read_resource(source, resource_policy, purpose=purpose)
                 except OSError as exc:
                     raise PyXSDError(f"the schema file could not be opened: {exc}") from exc
+                if _charge_input is not None:
+                    _charge_input(len(source_data.content))
                 source = source_data.source_id
             elif isinstance(source, (str, os.PathLike)):
                 require_local_reference(os.fspath(source), purpose=purpose)
@@ -544,6 +551,7 @@ class Schema:
                 source_data=source_data,
                 xml_policy=xml_policy,
                 xml_limits=xml_limits,
+                charge_input=_charge_input,
             )
             # Without an instance document there are no schemaLocation
             # hints of our own; the caller (:func:`parse`) may forward the
@@ -1361,6 +1369,7 @@ def _compile_into_context(
                         ctx.namespace_context,
                         policy=ctx.xml_policy,
                         limits=ctx.xml_limits,
+                        _charge_input=ctx.charge_input,
                     )
             except OSError as e:
                 raise PyXSDError(f"the schema file could not be opened: {e}") from e
@@ -1376,6 +1385,7 @@ def _compile_into_context(
                     ctx.namespace_context,
                     policy=ctx.xml_policy,
                     limits=ctx.xml_limits,
+                    _charge_input=ctx.charge_input,
                 )
             except ET.ParseError as e:
                 raise PyXSDError(f"the schema file is not well-formed XML: {e}") from e

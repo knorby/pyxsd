@@ -16,9 +16,10 @@ from urllib.parse import urlsplit
 import pytest
 from elementpath.datatypes import QName
 from elementpath.exceptions import ElementPathZeroDivisionError
+from tests.xslt.limits_support import assert_exhausted
 from tests.xslt.support import stylesheet
 
-from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.xdm import XdmArray, XdmAtomic, XdmMap, as_xdm
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
 from pyxsd.xslt import ExecutionLimits, XsltDynamicError, XsltExtensions, XsltProcessor
@@ -28,6 +29,9 @@ from pyxsd.xslt.runtime.frames import PYXSD_FRAME_EXHAUSTED
 
 APP = "urn:app"
 XSLT_NS = "http://www.w3.org/1999/XSL/Transform"
+XSD_NS = "http://www.w3.org/2001/XMLSchema"
+SCHEMA_NS = "urn:test:imported"
+OTHER_SCHEMA_NS = "urn:test:other"
 
 OUTER_OPTIONS_TEMPLATE = (
     '<xsl:template name="main"><xsl:param name="options"/>'
@@ -1171,3 +1175,410 @@ def test_map_valued_stylesheet_location_is_foxt0002() -> None:
     with pytest.raises(XsltDynamicError) as error:
         run_transform({"stylesheet-location": XdmMap.from_mapping({"path": "x.xsl"})})
     assert error.value.code == "FOXT0002"
+
+
+# ---------------------------------------------------------------------------
+# Execution-time imported-schema charging
+
+
+def _importing_sheet(namespace: str, location: str) -> str:
+    return (
+        '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" '
+        f'xmlns:t="{namespace}" version="3.0">'
+        f'<xsl:import-schema namespace="{namespace}" schema-location="{location}"/>'
+        '<xsl:template name="xsl:initial-template"><out/></xsl:template>'
+        "</xsl:stylesheet>"
+    )
+
+
+def _inline_importing_sheet(schema: str) -> str:
+    return (
+        '<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" '
+        'version="3.0">'
+        f"<xsl:import-schema>{schema}</xsl:import-schema>"
+        '<xsl:template name="xsl:initial-template"><out/></xsl:template>'
+        "</xsl:stylesheet>"
+    )
+
+
+def _schema_document(namespace: str, body: str = "") -> bytes:
+    return (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{namespace}">{body}</xs:schema>'
+    ).encode()
+
+
+def _write_schema(path: Path, content: bytes) -> Path:
+    path.write_bytes(content)
+    return path
+
+
+def test_direct_imported_schema_read_is_charged(tmp_path: Path) -> None:
+    schema = _write_schema(
+        tmp_path / "direct.xsd",
+        _schema_document(
+            SCHEMA_NS,
+            '<xs:simpleType name="Code"><xs:restriction base="xs:string"/></xs:simpleType>',
+        ),
+    )
+    options = {
+        "stylesheet-text": _importing_sheet(SCHEMA_NS, schema.as_uri()),
+        "delivery-format": "raw",
+    }
+    processor = XsltProcessor(schema_aware=True)
+    size = len(schema.read_bytes())
+
+    exact = run_transform(
+        options,
+        processor=processor,
+        limits=ExecutionLimits(max_resource_bytes=size),
+    )
+    assert map_get(exact, "output")[0].local_name == "out"
+
+    with pytest.raises(XsltDynamicError) as caught:
+        run_transform(
+            options,
+            processor=processor,
+            limits=ExecutionLimits(max_resource_bytes=size - 1),
+        )
+    assert caught.value.code == "PYXSD-XSLT-001"
+    assert_exhausted(caught.value, "resource byte", "max_resource_bytes", size - 1, size)
+
+
+def test_imported_schema_closure_read_is_charged(tmp_path: Path) -> None:
+    root_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:include schemaLocation="included.xsd"/>'
+        f'<xs:import namespace="{OTHER_SCHEMA_NS}" schemaLocation="imported.xsd"/>'
+        '<xs:element name="root" type="xs:string"/>'
+        "</xs:schema>"
+    ).encode()
+    included_content = _schema_document(
+        SCHEMA_NS,
+        '<xs:complexType name="Included"><xs:sequence/></xs:complexType>',
+    )
+    imported_content = _schema_document(
+        OTHER_SCHEMA_NS,
+        '<xs:simpleType name="Other"><xs:restriction base="xs:int"/></xs:simpleType>',
+    )
+    root = _write_schema(tmp_path / "root.xsd", root_content)
+    _write_schema(tmp_path / "included.xsd", included_content)
+    _write_schema(tmp_path / "imported.xsd", imported_content)
+    options = {
+        "stylesheet-text": _importing_sheet(SCHEMA_NS, root.as_uri()),
+        "delivery-format": "raw",
+    }
+    processor = XsltProcessor(schema_aware=True)
+    total = len(root_content) + len(included_content) + len(imported_content)
+
+    exact = run_transform(
+        options,
+        processor=processor,
+        limits=ExecutionLimits(max_resource_bytes=total),
+    )
+    assert map_get(exact, "output")[0].local_name == "out"
+
+    with pytest.raises(XsltDynamicError) as caught:
+        run_transform(
+            options,
+            processor=processor,
+            limits=ExecutionLimits(max_resource_bytes=total - 1),
+        )
+    assert caught.value.code == "PYXSD-XSLT-001"
+    assert_exhausted(caught.value, "resource byte", "max_resource_bytes", total - 1, total)
+
+
+def test_repeated_composed_schema_is_charged_once(tmp_path: Path) -> None:
+    root_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:include schemaLocation="a.xsd"/>'
+        '<xs:include schemaLocation="b.xsd"/>'
+        '<xs:element name="root" type="xs:string"/>'
+        "</xs:schema>"
+    ).encode()
+    first_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:include schemaLocation="shared.xsd"/>'
+        '<xs:group name="First"><xs:sequence/></xs:group>'
+        "</xs:schema>"
+    ).encode()
+    second_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:include schemaLocation="shared.xsd"/>'
+        '<xs:group name="Second"><xs:sequence/></xs:group>'
+        "</xs:schema>"
+    ).encode()
+    shared_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:complexType name="Shared"><xs:sequence/></xs:complexType>'
+        "</xs:schema>"
+    ).encode()
+    root = _write_schema(tmp_path / "root.xsd", root_content)
+    _write_schema(tmp_path / "a.xsd", first_content)
+    _write_schema(tmp_path / "b.xsd", second_content)
+    _write_schema(tmp_path / "shared.xsd", shared_content)
+    options = {
+        "stylesheet-text": _importing_sheet(SCHEMA_NS, root.as_uri()),
+        "delivery-format": "raw",
+    }
+    total = len(root_content) + len(first_content) + len(second_content) + len(shared_content)
+
+    result = run_transform(
+        options,
+        processor=XsltProcessor(schema_aware=True),
+        limits=ExecutionLimits(max_resource_bytes=total),
+    )
+    assert map_get(result, "output")[0].local_name == "out"
+
+
+class RecordingSchemaPolicy:
+    """A read-only policy returning known payloads and recording every read."""
+
+    def __init__(self, documents: dict[str, bytes]) -> None:
+        self.documents = documents
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source: str, *, base: str | None, purpose: str) -> ResourceData:
+        if not isinstance(source, str):
+            content = source.read()
+            data = content.encode("utf-8") if isinstance(content, str) else content
+            return ResourceData(getattr(source, "name", "<memory>"), data)
+        self.reads.append((source, base, purpose))
+        return ResourceData(source, self.documents[source])
+
+
+def test_policy_schema_closure_is_charged_by_payload_once() -> None:
+    root_url = "https://schemas.test/root.xsd"
+    included_url = "https://schemas.test/included.xsd"
+    imported_url = "https://schemas.test/imported.xsd"
+    documents = {
+        root_url: (
+            f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+            f'<xs:include schemaLocation="{included_url}"/>'
+            f'<xs:import namespace="{OTHER_SCHEMA_NS}" schemaLocation="{imported_url}"/>'
+            '<xs:element name="root" type="xs:string"/>'
+            "</xs:schema>"
+        ).encode(),
+        included_url: _schema_document(
+            SCHEMA_NS,
+            '<xs:complexType name="Included"><xs:sequence/></xs:complexType>',
+        ),
+        imported_url: _schema_document(
+            OTHER_SCHEMA_NS,
+            '<xs:simpleType name="Other"><xs:restriction base="xs:int"/></xs:simpleType>',
+        ),
+    }
+    policy = RecordingSchemaPolicy(documents)
+    options = {
+        "stylesheet-text": _importing_sheet(SCHEMA_NS, root_url),
+        "delivery-format": "raw",
+    }
+    processor = XsltProcessor(schema_aware=True, resource_policy=policy)
+    total = sum(len(content) for content in documents.values())
+
+    exact = run_transform(
+        options,
+        processor=processor,
+        limits=ExecutionLimits(max_resource_bytes=total),
+    )
+    assert map_get(exact, "output")[0].local_name == "out"
+    assert [source for source, _base, _purpose in policy.reads] == [
+        root_url,
+        included_url,
+        imported_url,
+    ]
+    assert all(purpose == "schema" for _source, _base, purpose in policy.reads)
+
+    policy.reads.clear()
+    with pytest.raises(XsltDynamicError) as caught:
+        run_transform(
+            options,
+            processor=processor,
+            limits=ExecutionLimits(max_resource_bytes=total - 1),
+        )
+    assert caught.value.code == "PYXSD-XSLT-001"
+    assert_exhausted(caught.value, "resource byte", "max_resource_bytes", total - 1, total)
+    assert [source for source, _base, _purpose in policy.reads] == [
+        root_url,
+        included_url,
+        imported_url,
+    ]
+
+
+def test_inline_imported_schema_content_charges_no_bytes() -> None:
+    inline_schema = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:simpleType name="Code"><xs:restriction base="xs:string"/></xs:simpleType>'
+        "</xs:schema>"
+    )
+    result = run_transform(
+        {"stylesheet-text": _inline_importing_sheet(inline_schema), "delivery-format": "raw"},
+        processor=XsltProcessor(schema_aware=True),
+        limits=ExecutionLimits(max_resource_bytes=1),
+    )
+    assert map_get(result, "output")[0].local_name == "out"
+
+
+def test_inline_imported_schema_charges_only_its_dependency(tmp_path: Path) -> None:
+    included_content = _schema_document(
+        SCHEMA_NS,
+        '<xs:complexType name="Included"><xs:sequence/></xs:complexType>',
+    )
+    included = _write_schema(tmp_path / "included.xsd", included_content)
+    inline_schema = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        f'<xs:include schemaLocation="{included}"/>'
+        "</xs:schema>"
+    )
+    options = {
+        "stylesheet-text": _inline_importing_sheet(inline_schema),
+        "delivery-format": "raw",
+    }
+    processor = XsltProcessor(schema_aware=True)
+    size = len(included_content)
+
+    exact = run_transform(
+        options,
+        processor=processor,
+        limits=ExecutionLimits(max_resource_bytes=size),
+    )
+    assert map_get(exact, "output")[0].local_name == "out"
+
+    with pytest.raises(XsltDynamicError) as caught:
+        run_transform(
+            options,
+            processor=processor,
+            limits=ExecutionLimits(max_resource_bytes=size - 1),
+        )
+    assert caught.value.code == "PYXSD-XSLT-001"
+    assert_exhausted(caught.value, "resource byte", "max_resource_bytes", size - 1, size)
+
+
+def test_nested_malformed_imported_schema_remains_xtse0220(tmp_path: Path) -> None:
+    broken = tmp_path / "broken.xsd"
+    broken.write_text("<xs:schema", encoding="utf-8")
+    options = {
+        "stylesheet-text": _importing_sheet(SCHEMA_NS, broken.as_uri()),
+        "delivery-format": "raw",
+    }
+    with pytest.raises(XsltError) as caught:
+        run_transform(options, processor=XsltProcessor(schema_aware=True))
+    assert caught.value.code == "XTSE0220"
+
+
+def test_inline_schema_compile_failure_remains_xtse0220(monkeypatch) -> None:
+    from pyxsd.exceptions import PyXSDError
+    from pyxsd.schema import Schema
+
+    def fail(*args, **kwargs):
+        raise PyXSDError("fatal schema input")
+
+    monkeypatch.setattr(Schema, "compile", classmethod(fail))
+    inline_schema = f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}"/>'
+    with pytest.raises(XsltError) as caught:
+        run_transform(
+            {"stylesheet-text": _inline_importing_sheet(inline_schema), "delivery-format": "raw"},
+            processor=XsltProcessor(schema_aware=True),
+        )
+    assert caught.value.code == "XTSE0220"
+
+
+def test_cached_compiled_nested_stylesheet_charges_no_schema_bytes(tmp_path: Path) -> None:
+    schema_content = _schema_document(
+        SCHEMA_NS,
+        '<xs:simpleType name="Code"><xs:restriction base="xs:string"/></xs:simpleType>',
+    )
+    schema = _write_schema(tmp_path / "cached.xsd", schema_content)
+    sheet_path = _write_schema(
+        tmp_path / "cached.xsl",
+        _importing_sheet(SCHEMA_NS, schema.as_uri()).encode("utf-8"),
+    )
+    sheet_size = len(sheet_path.read_bytes())
+    total = sheet_size + len(schema_content)
+    options = XdmMap.from_mapping(
+        {"stylesheet-location": str(sheet_path), "delivery-format": "raw"}
+    )
+    processor = XsltProcessor(schema_aware=True)
+    outer = stylesheet(OUTER_OPTIONS_TEMPLATE, namespaces={"app": APP})
+    compiled = processor.compile(io.BytesIO(outer))
+
+    first = compiled.transform(
+        initial_template="main",
+        delivery="raw",
+        template_parameters={"options": options},
+        limits=ExecutionLimits(max_resource_bytes=total),
+    )
+    first_principal = first.principal
+    assert len(first_principal) == 1 and isinstance(first_principal[0], XdmMap)
+    assert map_get(first_principal[0], "output")[0].local_name == "out"
+
+    second = compiled.transform(
+        initial_template="main",
+        delivery="raw",
+        template_parameters={"options": options},
+        limits=ExecutionLimits(max_resource_bytes=1),
+    )
+    second_principal = second.principal
+    assert len(second_principal) == 1 and isinstance(second_principal[0], XdmMap)
+    assert map_get(second_principal[0], "output")[0].local_name == "out"
+
+
+def test_non_cached_nested_stylesheet_recompile_charges_rereads(tmp_path: Path) -> None:
+    schema_content = _schema_document(
+        SCHEMA_NS,
+        '<xs:simpleType name="Code"><xs:restriction base="xs:string"/></xs:simpleType>',
+    )
+    schema = _write_schema(tmp_path / "uncached.xsd", schema_content)
+    sheet_content = _importing_sheet(SCHEMA_NS, schema.as_uri()).encode("utf-8")
+    sheet_path = _write_schema(tmp_path / "uncached.xsl", sheet_content)
+    options = XdmMap.from_mapping(
+        {
+            "stylesheet-location": str(sheet_path),
+            "delivery-format": "raw",
+            "cache": False,
+        }
+    )
+    outer = stylesheet(
+        '<xsl:template name="main"><xsl:param name="options"/>'
+        '<xsl:sequence select="count((transform($options)?output, '
+        'transform($options)?output))"/></xsl:template>',
+        namespaces={"app": APP},
+    )
+    compiled = XsltProcessor(schema_aware=True).compile(io.BytesIO(outer))
+    once = len(sheet_content) + len(schema_content)
+
+    exact = compiled.transform(
+        initial_template="main",
+        delivery="raw",
+        template_parameters={"options": options},
+        limits=ExecutionLimits(max_resource_bytes=once * 2),
+    )
+    assert len(exact.principal) == 1
+
+    with pytest.raises(XsltDynamicError) as caught:
+        compiled.transform(
+            initial_template="main",
+            delivery="raw",
+            template_parameters={"options": options},
+            limits=ExecutionLimits(max_resource_bytes=once * 2 - 1),
+        )
+    assert caught.value.code == "PYXSD-XSLT-001"
+    assert_exhausted(caught.value, "resource byte", "max_resource_bytes", once * 2 - 1, once * 2)
+
+
+def test_top_level_import_schema_compile_is_outside_invocation_budget(tmp_path: Path) -> None:
+    schema = _write_schema(
+        tmp_path / "top.xsd",
+        _schema_document(
+            SCHEMA_NS,
+            '<xs:simpleType name="Code"><xs:restriction base="xs:string"/></xs:simpleType>',
+        ),
+    )
+    sheet = _importing_sheet(SCHEMA_NS, schema.as_uri())
+    compiled = XsltProcessor(schema_aware=True).compile(io.BytesIO(sheet.encode("utf-8")))
+
+    result = compiled.transform(
+        initial_template="xsl:initial-template",
+        delivery="raw",
+        limits=ExecutionLimits(max_resource_bytes=1),
+    )
+    assert len(result.principal) == 1
