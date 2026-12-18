@@ -1014,6 +1014,97 @@ def test_copy_select_uses_the_selected_node_base_and_not_its_attributes() -> Non
     assert copied.base_uri == "http://instr.example/"
 
 
+def _detached_copy_base_source() -> XdmDocument:
+    return XdmDocument.parse(
+        b'<doc><str1 xml:base="/xml/"/><str2/></doc>',
+        base_uri="http://www.xmlexample.eu/source.xml",
+    )
+
+
+def _detached_copy_base(
+    select: str,
+    *,
+    function: bool = False,
+    stylesheet_base: bool = True,
+) -> XdmNode:
+    if function:
+        variable = f'<xsl:variable name="v" as="element()" select="copy-of({select})"/>'
+    else:
+        variable = (
+            f'<xsl:variable name="v" as="element()"><xsl:copy-of select="{select}"/></xsl:variable>'
+        )
+    attributes = ' xml:base="http://www.example.org/"' if stylesheet_base else ""
+    result = _compile(
+        f'<xsl:template name="main">{variable}<xsl:sequence select="$v"/></xsl:template>',
+        attributes=attributes,
+    ).transform(
+        source=_detached_copy_base_source(),
+        initial_template="main",
+        delivery="raw",
+    )
+    copied = result.principal[0]
+    assert isinstance(copied, XdmNode)
+    return copied
+
+
+def test_copy_of_detached_relative_xml_base_uses_the_construction_site() -> None:
+    copied = _detached_copy_base("/doc/str1")
+    copied_base = copied.base_uri
+    assert copied_base == "http://www.example.org/xml/"
+    assert copied.parent is None
+
+
+def test_copy_of_detached_element_without_xml_base_keeps_the_source_base() -> None:
+    copied = _detached_copy_base("/doc/str2")
+    copied_base = copied.base_uri
+    assert copied_base == "http://www.xmlexample.eu/source.xml"
+    assert copied.parent is None
+
+
+def test_copy_of_detached_relative_xml_base_without_construction_base_keeps_source_base() -> None:
+    copied = _detached_copy_base("/doc/str1", stylesheet_base=False)
+    copied_base = copied.base_uri
+    assert copied_base == "http://www.xmlexample.eu/xml/"
+    assert copied.parent is None
+
+
+def test_copy_of_function_detached_relative_xml_base_uses_the_construction_site() -> None:
+    copied = _detached_copy_base("/doc/str1", function=True)
+    copied_base = copied.base_uri
+    assert copied_base == "http://www.example.org/xml/"
+    assert copied.parent is None
+
+
+def test_copy_of_function_detached_element_without_xml_base_keeps_the_source_base() -> None:
+    copied = _detached_copy_base("/doc/str2", function=True)
+    copied_base = copied.base_uri
+    assert copied_base == "http://www.xmlexample.eu/source.xml"
+    assert copied.parent is None
+
+
+def test_copy_of_attached_copies_use_the_destination_tree_base_rules() -> None:
+    result = _compile(
+        '<xsl:template name="main">'
+        '<out xml:base="http://www.example.org/main/">'
+        '<xsl:copy-of select="/doc/str1"/>'
+        '<xsl:copy-of select="/doc/str2"/>'
+        "</out>"
+        "</xsl:template>",
+        attributes=' xml:base="http://www.example.org/"',
+    ).transform(
+        source=_detached_copy_base_source(),
+        initial_template="main",
+        delivery="raw",
+    )
+    out = result.principal[0]
+    assert isinstance(out, XdmNode)
+    relative, plain = out.children
+    assert relative.parent is out
+    assert relative.base_uri == "http://www.example.org/xml/"
+    assert plain.parent is out
+    assert plain.base_uri == "http://www.example.org/main/"
+
+
 def test_copy_without_namespaces_drops_unused_bindings_but_keeps_name_ones() -> None:
     source = (
         b'<src xmlns:unused="urn:unused" xmlns:p="urn:p" p:a="1"><child xmlns:q="urn:q"/></src>'

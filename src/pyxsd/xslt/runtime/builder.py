@@ -1242,7 +1242,8 @@ def _copy_base(
     original node's base.  A preserved base is rebased onto the new containing
     node when the source element declares an ``xml:base``; an absolute value
     therefore stays absolute and a relative one resolves against the result
-    tree.
+    tree.  A detached element resolves its own relative ``xml:base`` against
+    the construction-site base and otherwise preserves its source base.
     """
     parent_base = (
         document_base if parent is None or parent.kind is NodeKind.DOCUMENT else parent.base_uri
@@ -1257,6 +1258,10 @@ def _copy_base(
         ),
         None,
     )
+    if parent is None:
+        if own is not None and document_base is not None:
+            return urljoin(document_base, own)
+        return source.base_uri
     if own is not None:
         return urljoin(parent_base, own) if parent_base is not None else own
     return parent_base if parent_base is not None else source.base_uri

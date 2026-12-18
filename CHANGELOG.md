@@ -121,6 +121,9 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   `/g` and `//g` against the active static base URI instead of returning them
   unresolved, while keeping explicit bases, empty sequences, and URI error
   codes unchanged.
+- A detached deep copy resolves an element's relative `xml:base` against the
+  copy construction site, while copied elements without `xml:base` keep their
+  source base URI.
 
 ## [1.5.0] - 2026-12-04
 
