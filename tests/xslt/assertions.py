@@ -508,11 +508,21 @@ def _context_node_path(ast: Any) -> bool:
     return walk(ast, local_focus=False)
 
 
+#: Names of zero-argument functions whose omitted argument defaults to the
+#: context item.  ``copy-of()`` and ``snapshot()`` are legal XSLT zero-argument
+#: forms that the assertion parser cannot build a token for, while ``idref()``
+#: has no legal zero-argument form (F&O 3.1 §14.5.3) and is registered
+#: conservatively at this AST boundary.  The arity check in
+#: ``_references_context_item`` keeps explicit-argument calls out.
 _CONTEXT_DEFAULT_FUNCTIONS = frozenset(
     {
         "base-uri",
+        "copy-of",
+        "data",
         "document-uri",
+        "generate-id",
         "has-children",
+        "idref",
         "last",
         "local-name",
         "name",
@@ -523,6 +533,7 @@ _CONTEXT_DEFAULT_FUNCTIONS = frozenset(
         "path",
         "position",
         "root",
+        "snapshot",
         "string",
         "string-length",
     }
@@ -537,7 +548,11 @@ def _references_context_item(ast: Any) -> bool:
     proving the expression cannot read it.  This check is conservative: a
     context-item expression, a context-dependent axis/name step, or a
     zero-argument function whose default argument is the context item all
-    count as a reference and make the assertion a gap instead.
+    count as a reference and make the assertion a gap instead.  The registry
+    holds legal zero-argument forms (F&O 3.1 §2.4 defines ``data()`` as
+    atomizing the context item) and conservative entries for parser-unsupported
+    or invalid forms (``copy-of()``/``snapshot()`` and the one-or-two-argument
+    ``idref()`` of F&O 3.1 §14.5.3).
     """
     for token in ast.iter():
         symbol = getattr(token, "symbol", None)

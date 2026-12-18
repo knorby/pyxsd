@@ -9,6 +9,7 @@ without importing the XSLT implementation.
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -50,6 +51,7 @@ from tests.xslt.assertions import (
     _is_gap,
     _namespace_map,
     _parser,
+    _references_context_item,
     _unexpected_error,
     _xml_mismatch,
     _xml_namespace_scopes,
@@ -1601,6 +1603,82 @@ def test_an_absent_assertion_context_is_not_an_empty_string_item() -> None:
         _evaluate("string-length(.)", declarations=(), result=snapshot)
     with pytest.raises(AssertionGap):
         _evaluate("name()", declarations=(), result=snapshot)
+    for expression in ("data()", "generate-id()", "true() and data()"):
+        with pytest.raises(AssertionGap):
+            _evaluate(expression, declarations=(), result=snapshot)
+    for expression in ("copy-of()", "snapshot()", "idref()"):
+        with pytest.raises(AssertionGap):
+            _evaluate(expression, declarations=(), result=snapshot)
+    assert list(_evaluate("data($result)", declarations=(), result=snapshot)) == [""]
+    generated = _evaluate("generate-id($result)", declarations=(), result=snapshot)
+    assert isinstance(generated, str)
+    assert generated
+
+
+class _ContextToken:
+    """A minimal elementpath token for expressions the assertion parser rejects."""
+
+    def __init__(self, symbol: str, *children: Any) -> None:
+        self.symbol = symbol
+        self._children = children
+
+    def __len__(self) -> int:
+        return len(self._children)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._children)
+
+    def iter(self) -> Iterator[Any]:
+        yield self
+        for child in self._children:
+            yield from child.iter()
+
+
+@pytest.mark.parametrize(
+    "expression",
+    (
+        "data()",
+        "generate-id()",
+        "true() and data()",
+        "true() and generate-id()",
+    ),
+)
+def test_context_default_functions_are_context_references(expression: str) -> None:
+    assert _references_context_item(XPath31Parser().parse(expression))
+
+
+@pytest.mark.parametrize("name", ("copy-of", "snapshot", "generate-id", "idref", "data"))
+def test_zero_argument_context_default_tokens_are_context_references(name: str) -> None:
+    assert _references_context_item(_ContextToken(name))
+    assert _references_context_item(_ContextToken("and", _ContextToken(name)))
+
+
+@pytest.mark.parametrize("name", ("copy-of", "snapshot", "generate-id", "idref", "data"))
+def test_explicit_argument_context_default_tokens_are_not_context_references(name: str) -> None:
+    assert not _references_context_item(_ContextToken(name, _ContextToken("$")))
+    assert not _references_context_item(
+        _ContextToken("and", _ContextToken(name, _ContextToken("$")))
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    (
+        "data($result)",
+        "generate-id($result)",
+        "true() and data($result)",
+        "true() and generate-id($result)",
+        "idref($result)",
+        "true() and idref($result)",
+    ),
+)
+def test_explicit_argument_context_functions_are_not_context_references(expression: str) -> None:
+    assert not _references_context_item(XPath31Parser().parse(expression))
+
+
+@pytest.mark.parametrize("expression", ("current-date()", "current-time()", "current-dateTime()"))
+def test_focus_independent_date_time_functions_are_not_context_references(expression: str) -> None:
+    assert not _references_context_item(XPath31Parser().parse(expression))
 
 
 def test_context_root_for_document_element_text_and_attribute_nodes() -> None:

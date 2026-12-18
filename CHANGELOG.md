@@ -117,6 +117,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Fixed
 
+- The XSLT conformance assertion harness now reports an adapter gap for
+  zero-argument context-dependent functions such as `data()` and
+  `generate-id()` when a result-variable assertion has no context item,
+  while explicit-argument calls such as `data($result)` continue to evaluate.
 - `fn:element-with-id()` no longer returns a document element whose own
   typed value is an ID: element-borne IDs select only their parent element,
   while `fn:id()`, ID-valued attributes, and parent elements of ID-bearing
