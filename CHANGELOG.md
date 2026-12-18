@@ -115,6 +115,31 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   OASIS mappings and verified archive members preserve compiled schema and
   sample bytes. XRechnung also uses the same catalog-backed source path.
 
+### Fixed
+
+- The XSLT conformance assertion harness now reports an adapter gap for
+  zero-argument context-dependent functions such as `data()` and
+  `generate-id()` when a result-variable assertion has no context item,
+  while explicit-argument calls such as `data($result)` continue to evaluate.
+- `fn:element-with-id()` no longer returns a document element whose own
+  typed value is an ID: element-borne IDs select only their parent element,
+  while `fn:id()`, ID-valued attributes, and parent elements of ID-bearing
+  children keep their results.
+- `resolve-uri()` resolves root-relative and network-path references such as
+  `/g` and `//g` against the active static base URI instead of returning them
+  unresolved, while keeping explicit bases, empty sequences, and URI error
+  codes unchanged.
+- Cross-tree ordering for document- and element-rooted trees now uses one
+  invocation-local tree identity, so tied trees cannot reorder with operand
+  order and concurrent transformations do not share ordering state.
+- A detached deep copy resolves an element's relative `xml:base` against the
+  copy construction site, while copied elements without `xml:base` keep their
+  source base URI.
+- XSLT keys now apply backwards-compatible string comparison key-wide when any
+  non-composite declaration has XSLT 1.0 behavior, compare `xs:untypedAtomic`
+  key operands as strings, and resolve datatype-less built-in atomics
+  consistently.
+
 ## [1.5.0] - 2026-12-04
 
 ### Added

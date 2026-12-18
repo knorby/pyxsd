@@ -1584,6 +1584,7 @@ def deep_copy_item(
     item: XdmItem,
     invocation: _Invocation,
     *,
+    base_uri: str | None = None,
     copy_namespaces: bool = True,
     copy_accumulators: bool = True,
     validation: str = "preserve",
@@ -1596,7 +1597,9 @@ def deep_copy_item(
     ``copy-namespaces="yes"``, ``copy-accumulators="yes"``, and
     ``validation="preserve"``.  ``xsl:copy-of`` passes its own attributes.
     An atomic value or function item is returned unchanged, and a copy is a
-    new node in a new temporary tree, never the original.
+    new node in a new temporary tree, never the original.  *base_uri* is the
+    construction-site base used to resolve a detached element's relative
+    ``xml:base``; without it the source base is kept.
     """
     if isinstance(item, ResultTreeFragment):
         # XSLT 1.0 §11.1: copying a result tree fragment copies its
@@ -1605,12 +1608,13 @@ def deep_copy_item(
     if not isinstance(item, XdmNode):
         return item
     check_copy_type(item, type_name, schema_pool)
-    factory = _NodeFactory()
+    factory = _NodeFactory(base_uri=base_uri)
     clone = factory.clone(
         item,
         parent=None,
         deep=True,
         copy_namespaces=copy_namespaces,
+        preserve_base=True,
     )
     names = accumulator_copy_names(invocation) if copy_accumulators else ()
     invocation.accumulators.copy_values(
@@ -1655,6 +1659,7 @@ def copy_of_value(
         deep_copy_item(
             item,
             invocation,
+            base_uri=plan.instruction.base_uri,
             copy_namespaces=plan.copy_namespaces,
             copy_accumulators=plan.copy_accumulators,
             validation=plan.validation,

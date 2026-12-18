@@ -31,7 +31,7 @@ from pyxsd.xdm import (
     as_xdm,
 )
 from pyxsd.xdm.document import parse_typed_document
-from pyxsd.xdm.nodes import NodeKind, XdmDocument
+from pyxsd.xdm.nodes import NodeKind, XdmAnnotation, XdmDocument
 from pyxsd.xdm.schema import SchemaPool
 from pyxsd.xpath.engine import XPathEngine, _build_parser
 from pyxsd.xpath.environment import ExpressionEnvironment, Focus, XPathStaticContext
@@ -339,23 +339,45 @@ def test_key_index_returns_document_order_and_supports_value_sequences() -> None
     )
 
 
-def test_key_index_accepts_untyped_and_numeric_lookups() -> None:
+def test_key_index_converts_untyped_key_values_to_strings() -> None:
+    """An untyped key value compares as xs:string, not as the lookup's type."""
     source = stylesheet(
         """
         <xsl:key name="k" match="item" use="@n"/>
         <xsl:template name="main">
-          <xsl:sequence select="count(key('k', 1)), count(key('k', '1'))"/>
+          <xsl:sequence
+            select="count(key('k', 1)), count(key('k', '1')),
+                    count(key('k', xs:untypedAtomic('1')))"/>
         </xsl:template>
         """
     )
     assert transform(source, b'<doc><item n="1"/></doc>', initial_template="main").principal == (
+        XdmAtomic.integer(0),
         XdmAtomic.integer(1),
         XdmAtomic.integer(1),
     )
 
 
-def test_key_lookup_does_not_match_a_typed_key_lexically() -> None:
-    """A string lookup never matches an integer key value (XSLT §9.11)."""
+def test_key_lookup_of_a_string_key_rejects_numeric_lookups() -> None:
+    source = stylesheet(
+        """
+        <xsl:key name="k" match="item" use="xs:string(@n)"/>
+        <xsl:template name="main">
+          <xsl:sequence
+            select="count(key('k', 1)), count(key('k', '1')),
+                    count(key('k', xs:untypedAtomic('1')))"/>
+        </xsl:template>
+        """
+    )
+    assert transform(source, b'<doc><item n="1"/></doc>', initial_template="main").principal == (
+        XdmAtomic.integer(0),
+        XdmAtomic.integer(1),
+        XdmAtomic.integer(1),
+    )
+
+
+def test_key_lookup_converts_untyped_atomic_to_string_for_an_integer_key() -> None:
+    """An untyped lookup compares as xs:string, not as the key's integer type."""
     source = stylesheet(
         """
         <xsl:key name="k" match="item" use="xs:integer(@n)"/>
@@ -367,15 +389,16 @@ def test_key_lookup_does_not_match_a_typed_key_lexically() -> None:
         </xsl:template>
         """
     )
-    assert transform(source, b'<doc><item n="4"/></doc>', initial_template="main").principal == (
+    integer_result = transform(source, b'<doc><item n="4"/></doc>', initial_template="main")
+    assert integer_result.principal == (
         XdmAtomic.integer(1),
         XdmAtomic.integer(0),
-        XdmAtomic.integer(1),
+        XdmAtomic.integer(0),
     )
 
 
-def test_untyped_key_lookup_skips_a_bucket_it_cannot_cast_to() -> None:
-    """An untyped lookup casts per bucket; a failed cast matches nothing."""
+def test_untyped_key_lookup_never_casts_to_the_key_type() -> None:
+    """An untyped lookup is xs:string even when its lexical form is an integer."""
     source = stylesheet(
         """
         <xsl:key name="k" match="item" use="xs:integer(@n)"/>
@@ -387,7 +410,7 @@ def test_untyped_key_lookup_skips_a_bucket_it_cannot_cast_to() -> None:
         """
     )
     assert transform(source, b'<doc><item n="4"/></doc>', initial_template="main").principal == (
-        XdmAtomic.integer(1),
+        XdmAtomic.integer(0),
         XdmAtomic.integer(0),
     )
 
@@ -420,8 +443,8 @@ def test_pattern_key_lookup_derives_a_missing_datatype_from_the_type_name() -> N
     assert [child.local_name for child in unknown_result.principal[0].children] == []
 
 
-def test_key_lookup_date_and_untyped_typing() -> None:
-    """Only untypedAtomic is cast to the key's date type; xs:string is not."""
+def test_key_lookup_converts_untyped_atomic_to_string_for_a_date_key() -> None:
+    """A string or untyped lookup compares as xs:string, not as xs:date."""
     source = stylesheet(
         """
         <xsl:key name="k" match="item" use="xs:date(@d)"/>
@@ -433,13 +456,201 @@ def test_key_lookup_date_and_untyped_typing() -> None:
         </xsl:template>
         """
     )
-    assert transform(
-        source, b'<doc><item d="2000-01-01"/></doc>', initial_template="main"
-    ).principal == (
+    date_result = transform(source, b'<doc><item d="2000-01-01"/></doc>', initial_template="main")
+    assert date_result.principal == (
         XdmAtomic.integer(0),
+        XdmAtomic.integer(0),
+        XdmAtomic.integer(1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("bare", "expected"),
+    [
+        (
+            XdmAtomic(4, f"{{{XSD_NS}}}integer"),
+            (XdmAtomic.integer(1), XdmAtomic.integer(0), XdmAtomic.integer(0)),
+        ),
+        (
+            XdmAtomic("4", f"{{{XSD_NS}}}string"),
+            (XdmAtomic.integer(0), XdmAtomic.integer(1), XdmAtomic.integer(1)),
+        ),
+    ],
+    ids=["bare-integer", "bare-string"],
+)
+def test_key_index_resolves_datatype_less_builtin_typed_atomics(
+    bare: XdmAtomic,
+    expected: tuple[XdmAtomic, ...],
+) -> None:
+    source = stylesheet(
+        """
+        <xsl:param name="p"/>
+        <xsl:key name="k" match="item" use="$p"/>
+        <xsl:template name="main">
+          <xsl:sequence
+            select="count(key('k', 4)), count(key('k', '4')),
+                    count(key('k', xs:untypedAtomic('4')))"/>
+        </xsl:template>
+        """
+    )
+    assert bare.datatype is None
+    result = transform(
+        source,
+        b"<doc><item/></doc>",
+        initial_template="main",
+        parameters={"p": bare},
+    )
+    assert result.principal == expected
+
+
+@pytest.mark.parametrize(
+    ("lookup", "expected"),
+    [
+        (XdmAtomic(4, f"{{{XSD_NS}}}integer"), 1),
+        (XdmAtomic("4", f"{{{XSD_NS}}}string"), 0),
+        (XdmAtomic("4", "{urn:example:unknown}string"), 0),
+    ],
+    ids=["bare-integer", "bare-string", "unknown-type"],
+)
+def test_key_lookup_resolves_datatype_less_builtin_typed_atomics(
+    lookup: XdmAtomic,
+    expected: int,
+) -> None:
+    source = stylesheet(
+        """
+        <xsl:param name="q"/>
+        <xsl:key name="k" match="item" use="xs:integer(@n)"/>
+        <xsl:template name="main">
+          <xsl:sequence select="count(key('k', $q))"/>
+        </xsl:template>
+        """
+    )
+    assert lookup.datatype is None
+    result = transform(
+        source,
+        b'<doc><item n="4"/></doc>',
+        initial_template="main",
+        parameters={"q": lookup},
+    )
+    assert result.principal == (XdmAtomic.integer(expected),)
+
+
+def test_key_lookup_preserves_numeric_promotion() -> None:
+    source = stylesheet(
+        """
+        <xsl:key name="k" match="item" use="xs:double(@n)"/>
+        <xsl:template name="main">
+          <xsl:sequence
+            select="count(key('k', 4)), count(key('k', xs:decimal(4))),
+                    count(key('k', xs:double(4)))"/>
+        </xsl:template>
+        """
+    )
+    assert transform(source, b'<doc><item n="4"/></doc>', initial_template="main").principal == (
+        XdmAtomic.integer(1),
         XdmAtomic.integer(1),
         XdmAtomic.integer(1),
     )
+
+
+def test_key_lookup_empty_and_incomparable_atomics_do_not_match() -> None:
+    source = stylesheet(
+        """
+        <xsl:key name="k" match="item" use="xs:integer(@n)"/>
+        <xsl:template name="main">
+          <xsl:sequence
+            select="count(key('k', ())),
+                    count(key('k', xs:date('2000-01-01'))),
+                    count(key('k', xs:untypedAtomic('4'))),
+                    count(key('k', 4))"/>
+        </xsl:template>
+        """
+    )
+    assert transform(
+        source,
+        b'<doc><item n="4"/><item/></doc>',
+        initial_template="main",
+    ).principal == (
+        XdmAtomic.integer(0),
+        XdmAtomic.integer(0),
+        XdmAtomic.integer(0),
+        XdmAtomic.integer(1),
+    )
+
+
+@pytest.mark.parametrize(
+    "declarations",
+    [
+        (
+            '<xsl:key name="k" match="item" use="xs:integer(@n)" version="1.0"/>'
+            '<xsl:key name="k" match="other" use="xs:integer(@n)" version="3.0"/>'
+        ),
+        (
+            '<xsl:key name="k" match="other" use="xs:integer(@n)" version="3.0"/>'
+            '<xsl:key name="k" match="item" use="xs:integer(@n)" version="1.0"/>'
+        ),
+    ],
+    ids=["legacy-first", "modern-first"],
+)
+def test_key_compatibility_is_key_wide_and_order_independent(declarations: str) -> None:
+    source = stylesheet(
+        f"""
+        {declarations}
+        <xsl:template name="main">
+          <xsl:sequence select="count(key('k', '4'))"/>
+          <xsl:sequence select="string-join(key('k', '4')/name(), ',')"/>
+          <xsl:sequence select="count(key('k', 4))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(
+        source,
+        b'<doc><item n="4"/><other n="4"/></doc>',
+        initial_template="main",
+    )
+    assert result.principal == (
+        XdmAtomic.integer(2),
+        XdmAtomic.string("item,other"),
+        XdmAtomic.integer(2),
+    )
+
+
+@pytest.mark.parametrize(
+    "declarations",
+    [
+        (
+            '<xsl:key name="k" match="item" use="xs:integer(@a), xs:integer(@b)"'
+            ' composite="yes" version="1.0"/>'
+            '<xsl:key name="k" match="other" use="xs:integer(@a), xs:integer(@b)"'
+            ' composite="yes" version="3.0"/>'
+        ),
+        (
+            '<xsl:key name="k" match="other" use="xs:integer(@a), xs:integer(@b)"'
+            ' composite="yes" version="3.0"/>'
+            '<xsl:key name="k" match="item" use="xs:integer(@a), xs:integer(@b)"'
+            ' composite="yes" version="1.0"/>'
+        ),
+    ],
+    ids=["legacy-first", "modern-first"],
+)
+def test_composite_keys_exclude_compatibility_mode_in_both_declaration_orders(
+    declarations: str,
+) -> None:
+    source = stylesheet(
+        f"""
+        {declarations}
+        <xsl:template name="main">
+          <xsl:sequence select="count(key('k', ('4', '2')))"/>
+          <xsl:sequence select="count(key('k', (4, 2)))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(
+        source,
+        b'<doc><item a="4" b="2"/><other a="4" b="2"/></doc>',
+        initial_template="main",
+    )
+    assert result.principal == (XdmAtomic.integer(0), XdmAtomic.integer(2))
 
 
 def test_key_lookup_boolean_and_integer_do_not_collapse() -> None:
@@ -478,7 +689,7 @@ def test_composite_key_lookup_uses_typed_equality() -> None:
     ).principal == (
         XdmAtomic.integer(1),
         XdmAtomic.integer(0),
-        XdmAtomic.integer(1),
+        XdmAtomic.integer(0),
         XdmAtomic.integer(0),
     )
 
@@ -518,24 +729,33 @@ def test_key_subtree_argument_accepts_a_text_node() -> None:
     )
 
 
-def test_key_atomic_equality_casts_both_untyped_directions() -> None:
+def test_key_atomic_equality_converts_untyped_atomic_to_string() -> None:
     from pyxsd.xslt.processor import _key_atomic_equal
 
     untyped = XdmAtomic.untyped_atomic("4")
+    string = XdmAtomic.string("4")
     integer = XdmAtomic.integer(4)
-    bare = XdmAtomic(4, f"{{{XSD_NS}}}integer")
+    bare_integer = XdmAtomic(4, f"{{{XSD_NS}}}integer")
+    bare_string = XdmAtomic("4", f"{{{XSD_NS}}}string")
     unknown = XdmAtomic(4, "{urn:example:unknown}integer")
-    assert bare.datatype is None
+    assert bare_integer.datatype is None
+    assert bare_string.datatype is None
     assert unknown.datatype is None
     assert _key_atomic_equal(untyped, XdmAtomic.untyped_atomic("4"))
-    assert _key_atomic_equal(untyped, integer)
-    assert _key_atomic_equal(integer, untyped)
-    assert _key_atomic_equal(untyped, bare)
-    assert _key_atomic_equal(bare, untyped)
+    assert _key_atomic_equal(untyped, string)
+    assert _key_atomic_equal(string, untyped)
+    assert _key_atomic_equal(untyped, bare_string)
+    assert _key_atomic_equal(bare_string, untyped)
+    assert not _key_atomic_equal(untyped, integer)
+    assert not _key_atomic_equal(integer, untyped)
+    assert not _key_atomic_equal(untyped, bare_integer)
+    assert not _key_atomic_equal(bare_integer, untyped)
+    assert _key_atomic_equal(integer, bare_integer)
+    assert _key_atomic_equal(bare_integer, integer)
     assert not _key_atomic_equal(untyped, unknown)
     assert not _key_atomic_equal(unknown, untyped)
     assert not _key_atomic_equal(XdmAtomic.untyped_atomic("x"), integer)
-    assert not _key_atomic_equal(XdmAtomic.untyped_atomic("x"), bare)
+    assert not _key_atomic_equal(XdmAtomic.untyped_atomic("x"), bare_integer)
 
 
 def test_key_declarations_disagreeing_on_composite_are_a_static_error() -> None:
@@ -1401,8 +1621,8 @@ def test_element_with_id_returns_the_parent_of_an_id_valued_element(tmp_path: Pa
     )
 
 
-def test_element_with_id_keeps_a_document_element_id() -> None:
-    """A document element has no containing element, so it stays identified."""
+def test_element_with_id_ignores_an_id_borne_by_the_document_element() -> None:
+    """F&O 3.1 §14.5.2 excludes a document element's own element-borne ID."""
     schema = Schema.compile(
         io.StringIO(
             """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -1416,6 +1636,140 @@ def test_element_with_id_keeps_a_document_element_id() -> None:
         """
         <xsl:template name="main">
           <xsl:sequence select="count(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(id('x'))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(body, input_source=document, initial_template="main", validation="preserve")
+    assert result.principal == (
+        XdmAtomic.integer(0),
+        XdmAtomic.string("a"),
+    )
+
+
+def test_element_with_id_ignores_an_id_borne_by_a_rootless_element() -> None:
+    """A rootless ID-typed element has no parent element and is excluded."""
+    from pyxsd.xslt.runtime.builder import _NodeFactory
+
+    schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="a" type="xs:ID"/>
+               </xs:schema>"""
+        )
+    )
+    pool = SchemaPool.from_schema(schema)
+    document = parse_typed_document(b"<a>x</a>", schema_pool=pool, validation="strict")
+    rootless = _NodeFactory().clone(document.root_element, parent=None)
+    assert rootless.parent is None
+
+    invocation = _key_invocation(stylesheet('<xsl:template name="main"><out/></xsl:template>'))
+    tokens = (XdmAtomic.string("x"),)
+    assert invocation._id_override(None, (tokens, (rootless,)), True) == ()
+    assert invocation._id_override(None, (tokens, (rootless,)), False) == (rootless,)
+
+
+def test_element_with_id_returns_parent_and_attribute_controls() -> None:
+    """Element-borne child IDs return their parent; attribute IDs return their owner."""
+    child_schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r"><xs:complexType><xs:sequence>
+                   <xs:element name="a"><xs:complexType><xs:sequence>
+                     <xs:element name="id" type="xs:ID"/>
+                   </xs:sequence></xs:complexType></xs:element>
+                 </xs:sequence></xs:complexType></xs:element>
+               </xs:schema>"""
+        )
+    )
+    child_pool = SchemaPool.from_schema(child_schema)
+    child_document = parse_typed_document(
+        b"<r><a><id>x</id></a></r>", schema_pool=child_pool, validation="strict"
+    )
+    child_body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="count(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(element-with-id('x'))"/>
+        </xsl:template>
+        """
+    )
+    child_result = transform(
+        child_body,
+        input_source=child_document,
+        initial_template="main",
+        validation="preserve",
+    )
+    assert child_result.principal == (
+        XdmAtomic.integer(1),
+        XdmAtomic.string("a"),
+    )
+
+    attribute_schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r"><xs:complexType><xs:sequence>
+                   <xs:element name="c" minOccurs="0"><xs:complexType>
+                     <xs:attribute name="id" type="xs:ID"/>
+                   </xs:complexType></xs:element>
+                 </xs:sequence>
+                 <xs:attribute name="id" type="xs:ID"/>
+                 </xs:complexType></xs:element>
+               </xs:schema>"""
+        )
+    )
+    attribute_pool = SchemaPool.from_schema(attribute_schema)
+    attribute_document = parse_typed_document(
+        b'<r id="root-id"><c id="child-id"/></r>',
+        schema_pool=attribute_pool,
+        validation="strict",
+    )
+    attribute_body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="local-name(id('root-id'))"/>
+          <xsl:sequence select="local-name(element-with-id('root-id'))"/>
+          <xsl:sequence select="local-name(id('child-id'))"/>
+          <xsl:sequence select="local-name(element-with-id('child-id'))"/>
+        </xsl:template>
+        """
+    )
+    attribute_result = transform(
+        attribute_body,
+        input_source=attribute_document,
+        initial_template="main",
+        validation="preserve",
+    )
+    assert attribute_result.principal == (
+        XdmAtomic.string("r"),
+        XdmAtomic.string("r"),
+        XdmAtomic.string("c"),
+        XdmAtomic.string("c"),
+    )
+
+
+def test_element_with_id_keeps_attribute_id_on_an_id_valued_document_element() -> None:
+    """F&O 3.1 §14.5.2: either carrier makes the document element eligible."""
+    schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r">
+                   <xs:complexType><xs:simpleContent>
+                     <xs:extension base="xs:ID">
+                       <xs:attribute name="id" type="xs:ID"/>
+                     </xs:extension>
+                   </xs:simpleContent></xs:complexType>
+                 </xs:element>
+               </xs:schema>"""
+        )
+    )
+    document = parse_typed_document(
+        b'<r id="x">x</r>', schema_pool=SchemaPool.from_schema(schema), validation="strict"
+    )
+    body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="count(element-with-id('x'))"/>
           <xsl:sequence select="local-name(element-with-id('x'))"/>
           <xsl:sequence select="local-name(id('x'))"/>
         </xsl:template>
@@ -1424,9 +1778,47 @@ def test_element_with_id_keeps_a_document_element_id() -> None:
     result = transform(body, input_source=document, initial_template="main", validation="preserve")
     assert result.principal == (
         XdmAtomic.integer(1),
-        XdmAtomic.string("a"),
-        XdmAtomic.string("a"),
+        XdmAtomic.string("r"),
+        XdmAtomic.string("r"),
     )
+
+
+def test_element_with_id_uses_a_later_carrier_after_an_ineligible_root_carrier() -> None:
+    """An ineligible element-borne root carrier does not discard a later attribute carrier."""
+    document = XdmDocument.parse(b"<r>x<c id='x'/></r>")
+    root = document.root_element
+    child = element_children(root)[0]
+    root._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    child.attributes[0]._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="local-name(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(id('x'))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(body, input_source=document, initial_template="main", validation="preserve")
+    assert result.principal == (XdmAtomic.string("c"), XdmAtomic.string("r"))
+
+
+def test_element_with_id_selects_the_first_eligible_element_in_document_order() -> None:
+    """Several eligible elements sharing an ID select the first in document order."""
+    document = XdmDocument.parse(b"<root><outer><inner id='x'/><idchild>x</idchild></outer></root>")
+    outer = element_children(document.root_element)[0]
+    inner, idchild = element_children(outer)
+    inner.attributes[0]._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    idchild._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    body = stylesheet(
+        """
+        <xsl:template name="main">
+          <xsl:sequence select="local-name(element-with-id('x'))"/>
+          <xsl:sequence select="local-name(id('x'))"/>
+        </xsl:template>
+        """
+    )
+    result = transform(body, input_source=document, initial_template="main", validation="preserve")
+    assert result.principal == (XdmAtomic.string("outer"), XdmAtomic.string("inner"))
 
 
 def test_id_ignores_attributes_without_an_id_type() -> None:
@@ -1669,12 +2061,17 @@ def test_key_accepts_a_sequence_constructor_and_a_node_key_name() -> None:
         </xsl:key>
         <xsl:template name="main">
           <xsl:sequence select="count(key($keyspace, 3))"/>
-          <xsl:sequence select="key($keyspace, 3)/string()"/>
+          <xsl:sequence select="count(key($keyspace, '3'))"/>
+          <xsl:sequence select="key($keyspace, '3')/string()"/>
         </xsl:template>
         """
     )
     result = transform(source_sheet, initial_template="main", input_source=source)
-    assert result.principal == (XdmAtomic.integer(1), XdmAtomic.string("3"))
+    assert result.principal == (
+        XdmAtomic.integer(0),
+        XdmAtomic.integer(1),
+        XdmAtomic.string("3"),
+    )
 
 
 def test_namespace_uri_for_prefix_rejects_a_non_string_prefix() -> None:

@@ -21,7 +21,7 @@ from pyxsd.binding import ParseModes
 from pyxsd.namespaces import local_name as _local_name
 from pyxsd.namespaces import namespace_of as _namespace_of
 from pyxsd.xdm.annotations import capture_schema_annotations
-from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xdm.nodes import NodeKind, XdmAnnotation, XdmDocument, XdmNode
 from pyxsd.xdm.schema import SchemaPool
 from pyxsd.xdm.type_tests import (
     builtin_class as _builtin_class,
@@ -33,11 +33,13 @@ from pyxsd.xdm.type_tests import (
     declaration_key as _declaration_key,
 )
 from pyxsd.xdm.values import XdmAtomic, XdmMap
+from pyxsd.xpath.engine import XPathEngine
 from pyxsd.xpath.environment import ExpressionEnvironment
 from pyxsd.xslt.compiler.context import StaticContext, StaticVariable
 from pyxsd.xslt.compiler.pattern_syntax import (
     AxisStep,
     NameTest,
+    PostfixStep,
     RelativePath,
 )
 from pyxsd.xslt.compiler.patterns import (
@@ -49,8 +51,10 @@ from pyxsd.xslt.compiler.patterns import (
     PatternStatistics,
     _axis_nodes,
     _effective_boolean_value,
+    _evaluate_union,
     _id_nodes,
     _is_descendant_or_self,
+    _key_nodes,
     _numeric_equals_position,
     compile_pattern,
     default_priority,
@@ -68,7 +72,7 @@ STRICT = ParseModes.LAX.replace(namespaces="strict")
 
 
 def test_standalone_id_nodes_applies_the_element_with_id_parent_rule() -> None:
-    """Without an invocation lookup, element-with-id still returns the parent."""
+    """Without an invocation lookup, element-with-id still follows F&O 3.1 §14.5.2."""
     from pyxsd.schema import Schema
     from pyxsd.xdm.document import parse_typed_document
 
@@ -92,7 +96,7 @@ def test_standalone_id_nodes_applies_the_element_with_id_parent_rule() -> None:
     parent = _id_nodes(document, frozenset({"x"}), element_with_id=True)
     assert [node.local_name for node in parent] == ["a"]
 
-    # A document-element ID has no containing element, so it stays the result.
+    # A document-element ID has no containing element and is not returned.
     root_schema = Schema.compile(
         io.StringIO(
             """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -102,9 +106,89 @@ def test_standalone_id_nodes_applies_the_element_with_id_parent_rule() -> None:
     )
     root_pool = SchemaPool.from_schema(root_schema)
     root = parse_typed_document(b"<a>x</a>", schema_pool=root_pool, validation="strict")
+    assert _id_nodes(root, frozenset({"x"}), element_with_id=True) == ()
+    assert [node.local_name for node in _id_nodes(root, frozenset({"x"}))] == ["a"]
+
+    rootless = _NodeFactory().clone(root.root_element, parent=None)
+    assert rootless.parent is None
+    assert _id_nodes(rootless, frozenset({"x"}), element_with_id=True) == ()
+    assert _id_nodes(rootless, frozenset({"x"})) == (rootless,)
+
+
+def test_standalone_id_nodes_returns_attribute_owners() -> None:
+    """Attribute-borne IDs return their owner element for both ID functions."""
+    from pyxsd.schema import Schema
+    from pyxsd.xdm.document import parse_typed_document
+
+    attribute_schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r"><xs:complexType><xs:sequence>
+                   <xs:element name="c" minOccurs="0"><xs:complexType>
+                     <xs:attribute name="id" type="xs:ID"/>
+                   </xs:complexType></xs:element>
+                 </xs:sequence>
+                 <xs:attribute name="id" type="xs:ID"/>
+                 </xs:complexType></xs:element>
+               </xs:schema>"""
+        )
+    )
+    attribute_pool = SchemaPool.from_schema(attribute_schema)
+    attribute_document = parse_typed_document(
+        b'<r id="root-id"><c id="child-id"/></r>',
+        schema_pool=attribute_pool,
+        validation="strict",
+    )
+    assert [node.local_name for node in _id_nodes(attribute_document, frozenset({"root-id"}))] == [
+        "r"
+    ]
     assert [
-        node.local_name for node in _id_nodes(root, frozenset({"x"}), element_with_id=True)
-    ] == ["a"]
+        node.local_name
+        for node in _id_nodes(attribute_document, frozenset({"root-id"}), element_with_id=True)
+    ] == ["r"]
+    assert [node.local_name for node in _id_nodes(attribute_document, frozenset({"child-id"}))] == [
+        "c"
+    ]
+    assert [
+        node.local_name
+        for node in _id_nodes(attribute_document, frozenset({"child-id"}), element_with_id=True)
+    ] == ["c"]
+
+
+def test_standalone_id_nodes_keeps_attribute_id_on_an_id_valued_document_element() -> None:
+    """Either an element-borne or attribute ID makes the document element eligible."""
+    from pyxsd.schema import Schema
+    from pyxsd.xdm.document import parse_typed_document
+
+    schema = Schema.compile(
+        io.StringIO(
+            """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:element name="r">
+                   <xs:complexType><xs:simpleContent>
+                     <xs:extension base="xs:ID">
+                       <xs:attribute name="id" type="xs:ID"/>
+                     </xs:extension>
+                   </xs:simpleContent></xs:complexType>
+                 </xs:element>
+               </xs:schema>"""
+        )
+    )
+    document = parse_typed_document(
+        b'<r id="x">x</r>', schema_pool=SchemaPool.from_schema(schema), validation="strict"
+    )
+    root = document.root_element
+    assert _id_nodes(document, frozenset({"x"})) == (root,)
+    assert _id_nodes(document, frozenset({"x"}), element_with_id=True) == (root,)
+
+
+def test_standalone_id_nodes_uses_later_carrier_after_ineligible_root_carrier() -> None:
+    """An ineligible root carrier does not discard a later eligible carrier."""
+    document = _document("<r>x<c id='x'/></r>")
+    root = document.root_element
+    child = _element_children(root)[0]
+    root._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    child.attributes[0]._apply_occurrence_annotation(XdmAnnotation("ID", None, id_kind="ID"))
+    assert _id_nodes(document, frozenset({"x"}), element_with_id=True) == (child,)
 
 
 def _context(
@@ -1638,3 +1722,154 @@ def test_more_default_priorities_and_candidate_filters() -> None:
     assert PatternIndex([_rule("@code")]).candidates(None, None, a) == ()
     assert PatternIndex([_rule("b")]).candidates(None, None, a) == ()
     assert PatternIndex([_rule("other:*")]).candidates(None, None, a) == ()
+
+
+# ---------------------------------------------------------------------------
+# Cross-tree ordering within one evaluation scope
+
+
+def _finalized_parentless_tree(name: str) -> XdmNode:
+    factory = _NodeFactory()
+    # Force the same local document-order range as a parsed document so two
+    # element-rooted trees tie at the same local position.
+    factory.document._order_base = 1
+    root = factory.element(name)
+    factory.finalize_root(root)
+    assert root.parent is None
+    assert root.document.document_order == 0
+    return root
+
+
+def _postfix_union_expression(pattern: str, variables: tuple[str, ...]) -> Any:
+    # A top-level parenthesized union without predicates is flattened into
+    # adjacent pattern alternatives; a postfix predicate keeps the UnionExpr.
+    compiled = compile_pattern(f"{pattern}[true()]", _context(variables=variables))
+    path = compiled.alternatives[0].path
+    assert path is not None
+    relative = path.first
+    assert isinstance(relative, RelativePath)
+    step = relative.steps[0][1]
+    assert isinstance(step, PostfixStep)
+    return step.union
+
+
+def _union_names(
+    union: Any,
+    context_node: XdmNode,
+    environment: ExpressionEnvironment,
+) -> list[str]:
+    return [
+        "document" if node.kind is NodeKind.DOCUMENT else (node.local_name or "")
+        for node in _evaluate_union(
+            union,
+            context_node,
+            environment,
+            context_node,
+            PatternStatistics(),
+            None,
+            top=True,
+        )
+    ]
+
+
+def test_pattern_union_orders_tied_element_rooted_trees_stably() -> None:
+    first = _finalized_parentless_tree("a")
+    second = _finalized_parentless_tree("b")
+    assert first.document is not second.document
+    assert first.document_order == second.document_order
+    environment = ExpressionEnvironment(variables={"a": (first,), "b": (second,)})
+    a_union_b = _postfix_union_expression("($a | $b)", ("a", "b"))
+    b_union_a = _postfix_union_expression("($b | $a)", ("a", "b"))
+
+    expected = _union_names(a_union_b, first, environment)
+    assert set(expected) == {"a", "b"}
+    assert _union_names(b_union_a, first, environment) == expected
+    assert _union_names(a_union_b, first, environment) == expected
+
+
+def test_pattern_union_mixes_document_and_element_trees_and_deduplicates() -> None:
+    document = _document("<doc><a/></doc>")
+    parentless = _finalized_parentless_tree("b")
+    assert document.root_element.document_order == parentless.document_order
+    environment = ExpressionEnvironment(
+        variables={"d": (document,), "e": (document.root_element,), "t": (parentless,)}
+    )
+    first = _postfix_union_expression("($e | $t | $d | $e)", ("d", "e", "t"))
+    reversed_operands = _postfix_union_expression("($t | $d | $e)", ("d", "e", "t"))
+
+    expected = _union_names(first, document.root_element, environment)
+    assert len(expected) == 3
+    assert set(expected) == {"document", "doc", "b"}
+    # The document node precedes its own element and the tree is not split.
+    assert abs(expected.index("document") - expected.index("doc")) == 1
+    assert _union_names(reversed_operands, document.root_element, environment) == expected
+    assert _union_names(first, document.root_element, environment) == expected
+
+
+def test_standalone_key_nodes_orders_tied_trees_with_scope_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = _document("<r><x/></r>")
+    first = _finalized_parentless_tree("a")
+    second = _finalized_parentless_tree("b")
+    assert first.document_order == second.document_order == document.root_element.document_order
+    environment = ExpressionEnvironment(
+        key_indexes={
+            "k": {
+                "v": (
+                    first,
+                    second,
+                    document,
+                    document.root_element,
+                    second,
+                )
+            }
+        }
+    )
+    # Assign scope identities in an order chosen independently of the operands.
+    environment.tree_order.identity(second.document)
+    environment.tree_order.identity(first.document)
+    environment.tree_order.identity(document)
+    expected = [second, first, document, document.root_element]
+
+    def forbid_root(_node: XdmNode) -> XdmNode:
+        raise AssertionError("cross-tree ordering must not read node.root")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(XdmNode, "root", property(forbid_root))
+        result = _key_nodes(
+            ((XdmAtomic.string("k"),), (XdmAtomic.string("v"),)),
+            environment,
+        )
+        union = _postfix_union_expression("($a | $b)", ("a", "b"))
+        union_environment = ExpressionEnvironment(
+            variables={"a": (first,), "b": (second,)},
+            tree_order=environment.tree_order,
+        )
+        assert _union_names(union, first, union_environment) == ["b", "a"]
+    assert list(result) == expected
+
+
+def test_predicate_environment_propagates_tree_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = _document("<r><item/></r>")
+    item = _element_children(document.root_element)[0]
+    environment = ExpressionEnvironment()
+    seen: list[ExpressionEnvironment] = []
+    original = XPathEngine.evaluate
+
+    def record(
+        self: XPathEngine,
+        compiled: Any,
+        evaluated: ExpressionEnvironment,
+        **kwargs: Any,
+    ) -> Any:
+        seen.append(evaluated)
+        return original(self, compiled, evaluated, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(XPathEngine, "evaluate", record)
+        assert _matches("item[true()]", item, environment=environment)
+    assert seen
+    assert all(evaluated.tree_order is environment.tree_order for evaluated in seen)

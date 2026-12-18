@@ -463,6 +463,33 @@ def test_host_key_indexes() -> None:
     )
 
 
+def test_key_evaluate_orders_tied_trees_contiguously_and_deduplicates() -> None:
+    first = _document(b"<a><x/></a>")
+    second = _document(b"<b/>")
+    first_root = first.root_element
+    first_child = first_root.children[0]
+    second_root = second.root_element
+    assert first_root.document_order == second_root.document_order
+    assert first_child.document_order > first_root.document_order
+    engine = XPathEngine("3.1")
+    compiled = engine.compile("key('by-id', 'v')", NODE_CONTEXT)
+    environment = ExpressionEnvironment(
+        key_indexes={
+            "by-id": {
+                "v": (first_root, second_root, first_child, first_root, second_root),
+            }
+        }
+    )
+    environment.tree_order.identity(first.document)
+    environment.tree_order.identity(second.document)
+    expected = (first_root, first_child, second_root)
+
+    first_result = engine.evaluate(compiled, environment)
+    assert first_result == expected
+    assert [node.local_name for node in first_result] == ["a", "x", "b"]
+    assert engine.evaluate(compiled, environment) == expected
+
+
 def test_schema_constructors_and_typed_values(tmp_path: Path) -> None:
     pool = _money_schema(tmp_path)
     static = XPathStaticContext(namespaces={"m": MONEY}, schema=pool)
@@ -1579,6 +1606,74 @@ def test_environment_base_uri_drives_uri_resolution() -> None:
     assert engine.evaluate(
         compiled, ExpressionEnvironment(base_uri="https://dynamic.example/base/")
     ) == (XdmAtomic.any_uri("https://dynamic.example/base/x"),)
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("resolve-uri('g')", "http://a/b/c/g"),
+        ("resolve-uri('/g')", "http://a/g"),
+        ("resolve-uri('//g')", "http://g"),
+        ("resolve-uri('g?y#s')", "http://a/b/c/g?y#s"),
+        ("resolve-uri('http://elsewhere.example/x')", "http://elsewhere.example/x"),
+        ("resolve-uri('g:h')", "g:h"),
+        ("resolve-uri('g', 'http://x.example/y/z')", "http://x.example/y/g"),
+        ("resolve-uri('/g', 'http://x.example/y/z')", "http://x.example/g"),
+        ("resolve-uri('//g', 'http://x.example/y/z')", "http://g"),
+        ("resolve-uri('g', '//host/base')", "//host/g"),
+        ("resolve-uri('g', '/base/')", "/base/g"),
+        ("resolve-uri('g', '')", "http://a/b/c/g"),
+    ],
+)
+def test_resolve_uri_joins_static_and_explicit_bases(expression: str, expected: str) -> None:
+    static = XPathStaticContext(base_uri="http://a/b/c/d;p?q")
+    engine = XPathEngine()
+    compiled = engine.compile(expression, static)
+
+    assert engine.evaluate(compiled, ExpressionEnvironment()) == (XdmAtomic.any_uri(expected),)
+
+
+def test_resolve_uri_empty_explicit_base_without_static_base_keeps_reference() -> None:
+    engine = XPathEngine()
+    compiled = engine.compile("resolve-uri('g', '')", XPathStaticContext())
+
+    assert engine.evaluate(compiled, ExpressionEnvironment()) == (XdmAtomic.any_uri("g"),)
+
+
+def test_static_base_uri_keeps_the_expression_static_base() -> None:
+    static = XPathStaticContext(base_uri="http://a/b/c/d;p?q")
+    engine = XPathEngine()
+    compiled = engine.compile("static-base-uri()", static)
+
+    assert engine.evaluate(compiled, ExpressionEnvironment()) == (
+        XdmAtomic.any_uri("http://a/b/c/d;p?q"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("expression", "base_uri", "code"),
+    [
+        ("resolve-uri('g')", None, "FONS0005"),
+        ("resolve-uri(':', 'http://www.example.com/')", "http://a/b/c/d;p?q", "FORG0002"),
+        ("resolve-uri('examples', 'http:%%')", "http://a/b/c/d;p?q", "FORG0002"),
+        ("resolve-uri('a.html', 'b.html')", "http://a/b/c/d;p?q", "FORG0002"),
+        (
+            "resolve-uri('b.html', 'http://www.example.com/a.html#fragment')",
+            "http://a/b/c/d;p?q",
+            "FORG0002",
+        ),
+    ],
+)
+def test_resolve_uri_keeps_absent_base_and_invalid_uri_errors(
+    expression: str, base_uri: str | None, code: str
+) -> None:
+    static = XPathStaticContext(base_uri=base_uri)
+    engine = XPathEngine()
+    compiled = engine.compile(expression, static)
+
+    with pytest.raises(Exception) as caught:
+        engine.evaluate(compiled, ExpressionEnvironment())
+    assert _error_code(caught.value) == code
 
 
 def test_key_accepts_xdm_atomic_index_keys() -> None:

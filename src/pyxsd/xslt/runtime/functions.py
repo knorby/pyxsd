@@ -950,7 +950,9 @@ class XsltContextBridge:
             )
         else:
             items = (context_item,)
-        return tuple(deep_copy_item(item, self.transformation) for item in items)
+        return tuple(
+            deep_copy_item(item, self.transformation, base_uri=self.base_uri) for item in items
+        )
 
     def _snapshot_function(
         self,

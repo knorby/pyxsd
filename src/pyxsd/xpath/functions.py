@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import urllib.parse
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
@@ -63,6 +64,7 @@ __all__ = [
     "install_date_time",
     "install_deep_equal",
     "install_regex_replace",
+    "install_resolve_uri",
     "install_string_conversion_functions",
     "install_string_function",
     "sequence_to_elementpath",
@@ -382,6 +384,46 @@ def install_string_function(parser: Any) -> None:
         nargs=getattr(base, "nargs", (0, 1)),
         sequence_types=getattr(base, "sequence_types", ()),
         string_value=string_value,
+    )
+
+
+def install_resolve_uri(parser: Any) -> None:
+    """Resolve root-relative and network-path references against the base URI.
+
+    elementpath leaves a root-relative reference unchanged when the base has a
+    non-root path and returns a network-path reference unchanged, rather than
+    applying RFC 3986 resolution as F&O 3.1 section 6.1 requires.  Only the
+    parser instance's ``resolve-uri`` token changes; the substrate keeps
+    handling argument conversion, empty sequences, and URI validation.
+    """
+    base = parser.symbol_table["resolve-uri"]
+
+    def get_absolute_uri(self: Any, uri: str, base_uri: str | None = None) -> str:
+        if not base_uri:
+            base_uri = self.parser.base_uri
+
+        uri_parts = urllib.parse.urlparse(uri)
+        if uri_parts.scheme or base_uri is None:
+            return uri
+
+        base_uri_parts = urllib.parse.urlsplit(base_uri)
+        if base_uri_parts.fragment or (
+            not base_uri_parts.scheme
+            and not base_uri_parts.netloc
+            and not base_uri_parts.path.startswith("/")
+        ):
+            raise self.error("FORG0002", f"{base_uri!r} is not suitable as base URI")
+
+        return urllib.parse.urljoin(base_uri, uri)
+
+    parser._register(
+        "resolve-uri",
+        "_PyxsdResolveUriFunction",
+        bases=(base,),
+        label=base.label,
+        nargs=getattr(base, "nargs", (1, 2)),
+        sequence_types=getattr(base, "sequence_types", ()),
+        get_absolute_uri=get_absolute_uri,
     )
 
 

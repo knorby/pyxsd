@@ -515,28 +515,27 @@ class _KeyDefinition:
     owner: str | None
     composite: bool = False
     body: tuple[_Plan, ...] = ()
-    #: Whether the key declaration's effective version is 1.0, which selects
-    #: the backwards-compatible string comparison for key values.
+    #: Whether the key declaration's effective version is 1.0.  XSLT 3.0
+    #: §20.2.2 applies backwards-compatible string comparison to the whole key
+    #: when any non-composite declaration has this behavior.
     compatibility: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class _KeyIndex:
-    """One key's invocation-local index with XSLT value comparison.
+    """One key's invocation-local index under XSLT key comparison rules.
 
-    XSLT 1.0 backwards-compatible keys compare the string values of the key
-    and lookup.  Later versions compare atomics with ``eq``: numeric promotion
-    applies, non-comparable types never match, and an ``xs:untypedAtomic``
-    value is cast to the other operand's type.  A key value is therefore
-    indexed by its typed value, grouped by its datatype so an untyped lookup
-    can cast once per datatype instead of once per key value; untyped key
-    values keep their lexical bucket for the untyped/untyped arm.
+    XSLT 3.0 §20.2.2 makes compatibility key-wide: a non-composite key whose
+    declarations include XSLT 1.0 behavior compares the string values of every
+    indexed and lookup value.  Otherwise ``xs:untypedAtomic`` operands compare
+    as ``xs:string`` values, and typed operands use XDM atomic equality: numeric
+    promotion applies, non-comparable types never match, and a datatype-less
+    built-in atomic resolves its datatype from its type name.
     """
 
     compatibility: bool
     compatibility_index: Mapping[str, tuple[XdmNode, ...]]
-    grouped: Mapping[type[Any], Mapping[XdmAtomic, tuple[XdmNode, ...]]]
-    untyped: Mapping[str, tuple[XdmNode, ...]]
+    grouped: Mapping[type[Any] | None, Mapping[XdmAtomic, tuple[XdmNode, ...]]]
     composites: tuple[tuple[tuple[XdmAtomic, ...], tuple[XdmNode, ...]], ...]
 
     def nodes_for(self, atoms: tuple[XdmAtomic, ...], *, composite: bool) -> list[XdmNode]:
@@ -547,24 +546,17 @@ class _KeyIndex:
         for item in atoms:
             if self.compatibility:
                 found.extend(self.compatibility_index.get(_compat_key_text(item), ()))
-            elif _is_untyped_atomic(item):
-                found.extend(self.untyped.get(item.lexical, ()))
-                for bucket_datatype, bucket_values in self.grouped.items():
-                    cast_value = _cast_key_value(item.lexical, bucket_datatype)
-                    if cast_value is not None:
-                        found.extend(bucket_values.get(cast_value, ()))
-            else:
-                # Equality applies numeric promotion and string-family
-                # equality across declared types, so probe every datatype
-                # bucket rather than only the lookup's own datatype.
-                for values in self.grouped.values():
-                    found.extend(values.get(item, ()))
-                datatype = _key_datatype(item)
-                if datatype is not None:
-                    for lexical, nodes in self.untyped.items():
-                        cast_value = _cast_key_value(lexical, datatype)
-                        if cast_value is not None and _key_atomic_equal(cast_value, item):
-                            found.extend(nodes)
+                continue
+            operand = _key_operand(item)
+            if _key_datatype(operand) is None:
+                # A name without a datatype object or built-in type cannot
+                # participate in typed key comparison.
+                continue
+            # Equality applies numeric promotion and string-family equality
+            # across declared types, so probe every datatype bucket rather
+            # than only the lookup value's own datatype.
+            for values in self.grouped.values():
+                found.extend(values.get(operand, ()))
         return found
 
     def _composite_nodes(self, atoms: tuple[XdmAtomic, ...]) -> list[XdmNode]:
@@ -1367,11 +1359,31 @@ def _compile_stylesheet(
                     location=component.location,
                 )
             if component.kind == "key":
-                definitions = tuple(
-                    _compile_key(declaration, component.owner, context, module)
-                    for declaration in component.declarations
-                )
-                # XSLT 3.0 §9.11: every declaration of one key in a package
+                compiled_keys: list[_KeyDefinition] = []
+                for declaration in component.declarations:
+                    declaration_module = (
+                        modules[declaration.module] if declaration.module is not None else module
+                    )
+                    declaration_context = _context_for(
+                        declaration_module,
+                        declaration,
+                        owner_package,
+                        package_schemas.get(component.owner, schema),
+                        profile,
+                        collation,
+                        resolved_extensions,
+                        instruction_compilers,
+                    )
+                    compiled_keys.append(
+                        _compile_key(
+                            declaration,
+                            component.owner,
+                            _original_context(declaration_context, declaration),
+                            declaration_module,
+                        )
+                    )
+                definitions = tuple(compiled_keys)
+                # XSLT 3.0 §20.2.2: every declaration of one key in a package
                 # must agree on the effective value of @composite (XTSE1222).
                 if len({definition.composite for definition in definitions}) > 1:
                     raise XsltStaticError(
@@ -8540,7 +8552,7 @@ class _Invocation(Transformation):
                     "key() requires a single node as its third argument",
                     code="XPTY0004",
                 )
-            # XSLT 3.0 §9.11 / XTDE1270: the third argument selects a subtree
+            # XSLT 3.0 §20.2.2 / XTDE1270: the third argument selects a subtree
             # inside a document tree; an element-rooted tree is not eligible.
             if top[0].root.kind is not NodeKind.DOCUMENT:
                 raise XsltDynamicError(
@@ -8553,7 +8565,7 @@ class _Invocation(Transformation):
                 "key() with two arguments requires a context node",
                 code="XTDE1270",
             )
-        # XSLT 3.0 §9.11 / XTDE1270: the context node's tree root must be a
+        # XSLT 3.0 §20.2.2 / XTDE1270: the context node's tree root must be a
         # document node, not merely attached to a construction document.
         root = context_item.root
         if root.kind is not NodeKind.DOCUMENT:
@@ -8574,22 +8586,27 @@ class _Invocation(Transformation):
         cached = self.key_indexes.get(key)
         if cached is not None and self.key_index_documents.get(id(root)) is root:
             return cached
-        # XSLT 3.0 section 9.11: a key defined in terms of itself is a
-        # circularity, and executing the participating instructions makes it a
-        # dynamic error (XTDE0640).  A completed index is cached above, so a
-        # re-entrant build for the same key and subtree can only be a cycle.
-        # The root itself is retained beside the address: Python reuses
-        # addresses, and the guard must not collide across trees.
+        # XSLT 3.0 §9.11: a key defined in terms of itself is a circularity,
+        # and executing the participating instructions makes it a dynamic
+        # error (XTDE0640).  A completed index is cached above, so a re-entrant
+        # build for the same key and subtree can only be a cycle.  The root
+        # itself is retained beside the address: Python reuses addresses, and
+        # the guard must not collide across trees.
         if self._key_builds.get(key) is root:
             raise XsltCircularityError(
                 f"the key {name!r} is defined in terms of itself",
             )
         self._key_builds[key] = root
         try:
-            compatibility = definitions[0].compatibility
+            composite = any(definition.composite for definition in definitions)
+            # XSLT 3.0 §20.2.2: compatibility is a key-wide property.  Any
+            # XSLT 1.0 declaration enables string comparison for every
+            # declaration, while composite keys stay in typed comparison.
+            compatibility = not composite and any(
+                definition.compatibility for definition in definitions
+            )
             compatibility_index: dict[str, list[XdmNode]] = {}
-            grouped: dict[type[Any], dict[XdmAtomic, list[XdmNode]]] = {}
-            untyped: dict[str, list[XdmNode]] = {}
+            grouped: dict[type[Any] | None, dict[XdmAtomic, list[XdmNode]]] = {}
             composites: list[tuple[tuple[XdmAtomic, ...], list[XdmNode]]] = []
             for definition in definitions:
                 matcher = PatternMatcher(definition.match)
@@ -8615,14 +8632,10 @@ class _Invocation(Transformation):
                     for value in atomics:
                         if compatibility:
                             compatibility_index.setdefault(_compat_key_text(value), []).append(node)
-                        elif _is_untyped_atomic(value):
-                            untyped.setdefault(value.lexical, []).append(node)
                         else:
-                            datatype = value.datatype
-                            if datatype is None:  # pragma: no cover - atomic invariant
-                                untyped.setdefault(value.lexical, []).append(node)
-                            else:
-                                grouped.setdefault(datatype, {}).setdefault(value, []).append(node)
+                            operand = _key_operand(value)
+                            datatype = _key_datatype(operand)
+                            grouped.setdefault(datatype, {}).setdefault(operand, []).append(node)
             index = _KeyIndex(
                 compatibility=compatibility,
                 compatibility_index={
@@ -8632,7 +8645,6 @@ class _Invocation(Transformation):
                     datatype: {value: tuple(nodes) for value, nodes in values.items()}
                     for datatype, values in grouped.items()
                 },
-                untyped={value: tuple(nodes) for value, nodes in untyped.items()},
                 composites=tuple((key, tuple(nodes)) for key, nodes in composites),
             )
             self.key_indexes[key] = index
@@ -8651,10 +8663,14 @@ class _Invocation(Transformation):
 
         The XDM parser marks DTD-declared ``ID`` attributes and ``xml:id``;
         the lookup derives one invocation-local index per tree so repeated
-        calls in a template do not rescan the tree.  An attribute-borne ID
-        identifies its owner element for both functions.  An element whose
-        own typed value is an ID is identified by ``fn:id`` and contained by
-        its parent element for ``fn:element-with-id``.
+        calls in a template do not rescan the tree.  Each token retains every
+        carrier in document order.  An attribute-borne ID identifies its owner
+        element for both functions.  ``fn:id`` keeps the first carrier; an
+        element whose own typed value is an ID is identified by ``fn:id``,
+        while F&O 3.1 §14.5.2 makes ``fn:element-with-id`` filter out
+        ineligible element-borne carriers and select the first eligible parent
+        or owner element in document order.  A document element with no
+        parent element is therefore not returned.
         """
         tokens: set[str] = set()
         for item in arguments[0]:
@@ -8702,37 +8718,44 @@ class _Invocation(Transformation):
         index = self._id_index(root)
         found: dict[int, XdmNode] = {}
         for token in tokens:
-            entry = index.get(token)
-            if entry is None:
+            carriers = index.get(token)
+            if carriers is None:
                 continue
-            identified, element_borne = entry
-            if element_with_id and element_borne:
-                # F&O 3.1 §15.5: an element whose own typed value is an ID is
-                # returned by fn:id; fn:element-with-id returns the element
-                # that contains that ID, which is its parent element.  A
-                # document-element ID has no containing element, so the
-                # element itself remains the identified element.
-                parent = identified.parent
-                if parent is not None and parent.kind is NodeKind.ELEMENT:
-                    identified = parent
+            if not element_with_id:
+                identified = carriers[0][0]
+            else:
+                candidates: dict[XdmNode, None] = {}
+                for carrier, element_borne in carriers:
+                    if element_borne:
+                        # F&O 3.1 §14.5.2: an element whose own typed value
+                        # is an ID selects its parent element; a document
+                        # element or rootless element has no parent element.
+                        parent = carrier.parent
+                        if parent is None or parent.kind is not NodeKind.ELEMENT:
+                            continue
+                        carrier = parent
+                    candidates[carrier] = None
+                if not candidates:
+                    continue
+                identified = min(candidates, key=lambda element: element.document_order)
             found[id(identified)] = identified
         return tuple(sorted(found.values(), key=lambda element: element.document_order))
 
-    def _id_index(self, root: XdmNode) -> Mapping[str, tuple[XdmNode, bool]]:
-        """One ID token's identified element and whether the ID is element-borne."""
+    def _id_index(self, root: XdmNode) -> Mapping[str, tuple[tuple[XdmNode, bool], ...]]:
+        """One ID token's carriers in document order and whether each is element-borne."""
         cached = self.id_indexes.get(id(root))
         if cached is not None and cached[0] is root:
             return cached[1]
-        index: dict[str, tuple[XdmNode, bool]] = {}
+        index: dict[str, list[tuple[XdmNode, bool]]] = {}
         for node in (root, *root.descendants):
             if node.kind is not NodeKind.ELEMENT:
                 continue
             if getattr(node.annotation, "id_kind", None) in {"ID", "id"}:
-                index.setdefault(node.string_value, (node, True))
+                index.setdefault(node.string_value, []).append((node, True))
             for attribute in node.attributes:
                 if getattr(attribute.annotation, "id_kind", None) in {"ID", "id"}:
-                    index.setdefault(attribute.string_value, (node, False))
-        frozen = MappingProxyType(index)
+                    index.setdefault(attribute.string_value, []).append((node, False))
+        frozen = MappingProxyType({token: tuple(carriers) for token, carriers in index.items()})
         self.id_indexes[id(root)] = (root, frozen)
         return frozen
 
@@ -8931,6 +8954,17 @@ def _is_untyped_atomic(item: XdmAtomic) -> bool:
     return item.type_name.endswith("}untypedAtomic") or item.type_name == "untypedAtomic"
 
 
+def _key_operand(item: XdmAtomic) -> XdmAtomic:
+    """An atomic operand under non-compatibility key comparison rules.
+
+    XSLT 3.0 §20.2.2 converts an ``xs:untypedAtomic`` key operand to
+    ``xs:string`` rather than casting it to the other operand's datatype.
+    """
+    if _is_untyped_atomic(item):
+        return XdmAtomic.string(item.lexical)
+    return item
+
+
 def _compat_key_text(item: XdmAtomic) -> str:
     """The XSLT 1.0 backwards-compatible key comparison string."""
     return item.string_value
@@ -8942,51 +8976,27 @@ def _key_datatype(item: XdmAtomic) -> type[Any] | None:
     An :class:`XdmAtomic` may be constructed with only its type name, leaving
     ``datatype`` unset.  The type name is authoritative in that case, so a
     built-in XSD type is resolved through the shared datatype registry instead
-    of losing the type for key equality.  A non-built-in name keeps no
-    datatype and cannot drive a cast.
+    of losing the type for key equality.  A non-built-in name keeps no datatype
+    and cannot participate in typed key comparison.
     """
     if item.datatype is not None:
         return item.datatype
     return type_tests.builtin_class(item.type_name)
 
 
-def _cast_key_value(lexical: str, datatype: type[Any] | None) -> XdmAtomic | None:
-    """Cast one lexical value to *datatype* for a key comparison.
-
-    ``None`` means the lexical value is not in that type's value space, which
-    a key comparison treats as a non-match rather than an error.  A datatype
-    the XDM layer cannot construct as an atomic value also declines.
-    """
-    if datatype is None:  # pragma: no cover - typed atomics carry a datatype
-        return None
-    try:
-        # elementpath datatypes parse their lexical space with ``fromstring``;
-        # pyxsd datatypes validate it in the constructor.
-        parse = getattr(datatype, "fromstring", None)
-        value = parse(lexical) if callable(parse) else datatype(lexical)
-        return XdmAtomic.typed(value, datatype)
-    except (TypeError, ValueError, ArithmeticError):
-        return None
-
-
 def _key_atomic_equal(left: XdmAtomic, right: XdmAtomic) -> bool:
-    """XSLT key-value equality after untypedAtomic conversion.
+    """XSLT key-value equality after untypedAtomic string conversion.
 
-    Storage-layer Python equality is deliberately not used: ``True == 1`` and
-    a date's lexical string would otherwise match across incomparable dynamic
-    types.  ``XdmAtomic.__eq__`` is the engine's ``eq`` semantics, which
-    promotes numerics and keeps non-comparable families apart.
+    XSLT 3.0 §20.2.2 compares an ``xs:untypedAtomic`` key operand as
+    ``xs:string``.  Storage-layer Python equality is deliberately not used:
+    ``True == 1`` and a date's lexical string would otherwise match across
+    incomparable dynamic types.  ``XdmAtomic.__eq__`` is the engine's ``eq``
+    semantics, which promotes numerics and keeps non-comparable families apart.
     """
-    left_untyped = _is_untyped_atomic(left)
-    right_untyped = _is_untyped_atomic(right)
-    if left_untyped and right_untyped:
-        return left.lexical == right.lexical
-    if left_untyped:
-        cast = _cast_key_value(left.lexical, _key_datatype(right))
-        return cast is not None and cast == right
-    if right_untyped:
-        cast = _cast_key_value(right.lexical, _key_datatype(left))
-        return cast is not None and cast == left
+    left = _key_operand(left)
+    right = _key_operand(right)
+    if _key_datatype(left) is None or _key_datatype(right) is None:
+        return False
     return left == right
 
 

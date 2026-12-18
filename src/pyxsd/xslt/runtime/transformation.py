@@ -166,7 +166,9 @@ class Transformation:
         self.generated_id_count = 0
         self.key_indexes: dict[tuple[int, str | None, str], Any] = {}
         self.key_index_documents: dict[int, XdmNode] = {}
-        self.id_indexes: dict[int, tuple[XdmNode, Mapping[str, tuple[XdmNode, bool]]]] = {}
+        self.id_indexes: dict[
+            int, tuple[XdmNode, Mapping[str, tuple[tuple[XdmNode, bool], ...]]]
+        ] = {}
         self.idref_indexes: dict[int, tuple[XdmNode, Mapping[str, tuple[XdmNode, ...]]]] = {}
         self.documents: dict[str, XdmDocument] = {}
         self.evaluating_attribute_sets: list[tuple[str | None, str | None]] = []

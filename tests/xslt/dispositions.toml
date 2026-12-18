@@ -561,18 +561,6 @@ reason = "The catalog declares these numbering combinations with range '1 to 9';
 links = ["https://www.w3.org/TR/xslt-30/#number", "https://www.w3.org/TR/xpath-functions-31/#formatting-integers"]
 
 [[dispositions]]
-id = "base-uri-copy-inheritance-residuals"
-title = "base URIs are not inherited through nested xml:base and copied nodes"
-category = "implementation-gap"
-profiles = ["xslt30", "xslt20"]
-cases = [
-  "base-uri/base-uri-006",
-  "base-uri/base-uri-046",
-]
-reason = "Copy, xml:base, and XInclude base propagation are now implemented; two paths remain: resolve-uri() inside a template whose xml:base sets the expression base (base-uri-006), and a copy-of root with a relative xml:base whose source document has no usable base, where the corpus resolves it against the construction site (base-uri-046). Both are reported as wrong strings, not controlled failures."
-links = ["https://www.w3.org/TR/xslt-30/#base-uri", "https://www.w3.org/TR/xpath-functions-31/#func-base-uri"]
-
-[[dispositions]]
 id = "base-uri-include-and-builtin-copy-residuals"
 title = "XInclude and built-in-template copies lose their base URI"
 category = "implementation-gap"
@@ -608,9 +596,8 @@ cases = [
   "key/key-076",
   "key/key-077",
   "key/key-084",
-  "key/key-088",
 ]
-reason = "Typed key equality, untypedAtomic conversion, composite keys, and duplicate-declaration XTSE1222 are implemented; four rows remain on source-versus-temporary-tree key lookup and namespace-node keys, where the visible effect is a missing or extra node."
+reason = "Typed key equality, untypedAtomic conversion, composite keys, and duplicate-declaration XTSE1222 are implemented; three rows remain on source-versus-temporary-tree key lookup and namespace-node keys, where the visible effect is a missing or extra node."
 links = ["https://www.w3.org/TR/xslt-30/#key", "https://www.w3.org/TR/xslt-30/#func-key"]
 
 [[dispositions]]
