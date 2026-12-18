@@ -126,6 +126,7 @@ from pyxsd.xpath.environment import (
     Focus,
     FocusKind,
     XPathStaticContext,
+    _TreeOrder,
 )
 from pyxsd.xpath.functions import (
     FUNCTION_SCOPE_ATTRIBUTE,
@@ -533,10 +534,22 @@ class _NodeAdapterMixin:
     """Base for grounded adapters; every concrete node kind adds its protocol."""
 
     _xdm: XdmNode
+    _tree_identity: int
 
     @property
     def xdm(self) -> XdmNode:
         return self._xdm
+
+
+def _adapter_tree_identity(xdm: XdmNode, parent: Any, factory: Any) -> int:
+    """The adapter tree-view identity for a newly constructed adapter node.
+
+    A child shares its parent's tree identity; a document or parentless root
+    starts a tree view whose identity comes from the factory's ordering scope.
+    """
+    if parent is not None:
+        return parent._tree_identity
+    return factory.tree_order.identity(xdm.document)
 
 
 class _XdmDocumentAdapter(DocumentNode, _NodeAdapterMixin):
@@ -544,6 +557,7 @@ class _XdmDocumentAdapter(DocumentNode, _NodeAdapterMixin):
 
     def __init__(self, xdm: XdmDocument, factory: Any) -> None:
         self._xdm = xdm
+        self._tree_identity = _adapter_tree_identity(xdm, None, factory)
         self.name = None
         self.value = xdm
         self.parent = None
@@ -577,6 +591,7 @@ class _XdmElementAdapter(ElementNode, _NodeAdapterMixin):
         factory: Any,
     ) -> None:
         self._xdm = xdm
+        self._tree_identity = _adapter_tree_identity(xdm, parent, factory)
         self.name = xdm.name
         self.value = xdm
         self.parent = parent
@@ -640,8 +655,8 @@ class _XdmAttributeAdapter(AttributeNode, _NodeAdapterMixin):
     __slots__ = ("_xdm",)
 
     def __init__(self, xdm: XdmNode, parent: ElementNode | None, factory: Any) -> None:
-        del factory
         self._xdm = xdm
+        self._tree_identity = _adapter_tree_identity(xdm, parent, factory)
         self.name = xdm.name
         self.value = xdm.string_value
         self.parent = parent
@@ -676,8 +691,8 @@ class _XdmTextAdapter(TextNode, _NodeAdapterMixin):
     def __init__(
         self, xdm: XdmNode, parent: DocumentNode | ElementNode | None, factory: Any
     ) -> None:
-        del factory
         self._xdm = xdm
+        self._tree_identity = _adapter_tree_identity(xdm, parent, factory)
         self.name = None
         self.value = xdm.string_value
         self.parent = cast(ElementNode | None, parent)
@@ -697,8 +712,8 @@ class _XdmCommentAdapter(CommentNode, _NodeAdapterMixin):
         parent: DocumentNode | ElementNode | None,
         factory: Any,
     ) -> None:
-        del factory
         self._xdm = xdm
+        self._tree_identity = _adapter_tree_identity(xdm, parent, factory)
         super().__init__(xdm.string_value, None, xdm.document_order)
         self.parent = parent
 
@@ -716,8 +731,8 @@ class _XdmProcessingInstructionAdapter(ProcessingInstructionNode, _NodeAdapterMi
         parent: DocumentNode | ElementNode | None,
         factory: Any,
     ) -> None:
-        del factory
         self._xdm = xdm
+        self._tree_identity = _adapter_tree_identity(xdm, parent, factory)
         super().__init__(xdm.target or "", xdm.string_value, None, xdm.document_order)
         self.parent = parent
 
@@ -730,8 +745,8 @@ class _XdmNamespaceAdapter(NamespaceNode, _NodeAdapterMixin):
     __slots__ = ("_xdm",)
 
     def __init__(self, xdm: XdmNode, parent: ElementNode | None, factory: Any) -> None:
-        del factory
         self._xdm = xdm
+        self._tree_identity = _adapter_tree_identity(xdm, parent, factory)
         super().__init__(xdm.prefix, xdm.bound_uri or "", parent, xdm.document_order)
 
     @property
@@ -880,6 +895,7 @@ class _XdmAdapterRegistry:
         "_rootless",
         "annotations",
         "nodes",
+        "tree_order",
     )
 
     def __init__(
@@ -901,6 +917,9 @@ class _XdmAdapterRegistry:
         #: The adapter holds its XDM node, so an id in this map is never
         #: recycled into another node.
         self.nodes: dict[int, Any] = {}
+        #: The invocation-local ordering scope every adapter tree view built
+        #: by this registry (and by bridges using it) draws its identity from.
+        self.tree_order = _TreeOrder()
         #: Type annotations of bridged atomic values, shared by every
         #: evaluation in the transformation so a value passed to
         #: ``xsl:evaluate`` keeps its schema-defined type.
@@ -1327,6 +1346,9 @@ class _ValueBridge:
         self._legacy = version == "1.0" and static_context.xslt_version == "1.0"
         self._ephemeral: dict[int, Any] = {}
         self._registry = registry
+        #: Every adapter view this bridge constructs draws from one ordering
+        #: scope: the registry's when present, otherwise the environment's.
+        self.tree_order = registry.tree_order if registry is not None else environment.tree_order
         self._context: XPathContext | None = None
         #: Type annotations of the XdmAtomic values converted for this
         #: evaluation, shared with the transformation's adapter registry.  The
@@ -2456,19 +2478,16 @@ def _install_node_set_order(parser: Any) -> None:
 def _node_order_key(node: Any) -> tuple[int, int]:
     """A total order over nodes of one evaluation, in document order.
 
-    A node's own XDM document order is unique within its tree only.  Every
-    document carries a creation-order identity, and a document node reports
-    document order 0 by design (the adapter registry uses that as its
-    finalized marker), so the pair is total across every admitted tree.
+    A node's own XDM document order is unique within its tree only.  The
+    adapter tree view carries the identity its evaluation scope assigned to the
+    tree's document, so the pair is total across every admitted or ephemeral
+    tree in that evaluation.  A document node reports document order 0 by
+    design (the adapter registry uses that as its finalized marker).
     """
     xdm = getattr(node, "xdm", None)
     if xdm is None:  # pragma: no cover - every adapter carries its XDM item
         return (-1, getattr(node, "position", 0))
-    document = xdm.document
-    return (
-        getattr(document, "_tree_identity", 0),
-        xdm.document_order,
-    )
+    return (node._tree_identity, xdm.document_order)
 
 
 def _install_node_kind_test(parser: Any) -> None:

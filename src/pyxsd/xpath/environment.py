@@ -104,6 +104,33 @@ def _local_timezone() -> Timezone:
     return _timezone_from_value(_datetime.datetime.now().astimezone().tzinfo)
 
 
+class _TreeOrder:
+    """Assign stable tree identities within one evaluation scope.
+
+    Identity is a lookup into a scope-local table, never the document's
+    creation history or address.  Each document is retained beside its key so
+    an address cannot be reused into another tree's identity while the scope
+    lives; entries are never evicted.
+    """
+
+    __slots__ = ("_entries", "_next")
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple[XdmDocument, int]] = {}
+        self._next = 1
+
+    def identity(self, document: XdmDocument) -> int:
+        """Return the scope-local identity for *document*, assigning one once."""
+        key = id(document)
+        entry = self._entries.get(key)
+        if entry is not None:
+            return entry[1]
+        identity = self._next
+        self._next += 1
+        self._entries[key] = (document, identity)
+        return identity
+
+
 @dataclass(frozen=True)
 class XPathStaticContext:
     """Immutable parser configuration shared by compiled expressions.
@@ -287,6 +314,12 @@ class ExpressionEnvironment:
     #: its own adapter tree (the pre-Stage-3 behaviour).  ``object`` for the
     #: same reason as ``parser_cache``: this module must not import the engine.
     adapter_registry: object | None = None
+    #: The ordering scope shared by adapter tree views and pattern evaluation.
+    #: A standalone environment owns a fresh scope; an environment carrying an
+    #: ``adapter_registry`` shares the registry's scope, and derived
+    #: environments carry the same scope rather than starting a new ordering
+    #: domain.
+    tree_order: _TreeOrder | None = field(default=None, repr=False, compare=False)
     #: A lazy ``key()`` resource for pattern evaluation:
     #: ``lookup(context_item, arguments)`` mirrors the XSLT function, builds
     #: the index on demand, applies the two/three-argument rules, and filters
@@ -407,6 +440,15 @@ class ExpressionEnvironment:
         if self.key_lookup is not None and not callable(self.key_lookup):
             raise TypeError("key_lookup must be callable or None")
 
+        tree_order = self.tree_order
+        if tree_order is not None and not isinstance(tree_order, _TreeOrder):
+            raise TypeError("tree_order must be a _TreeOrder or None")
+        registry_order = getattr(self.adapter_registry, "tree_order", None)
+        if isinstance(registry_order, _TreeOrder):
+            tree_order = registry_order
+        elif tree_order is None:
+            tree_order = _TreeOrder()
+
         object.__setattr__(self, "variables", MappingProxyType(variables))
         object.__setattr__(self, "functions", MappingProxyType(functions))
         object.__setattr__(self, "function_overrides", MappingProxyType(overrides))
@@ -418,6 +460,7 @@ class ExpressionEnvironment:
         object.__setattr__(self, "decimal_formats", MappingProxyType(decimal_formats))
         object.__setattr__(self, "current_datetime", current)
         object.__setattr__(self, "implicit_timezone", timezone)
+        object.__setattr__(self, "tree_order", tree_order)
 
     @property
     def current_date_time(self) -> _datetime.datetime:

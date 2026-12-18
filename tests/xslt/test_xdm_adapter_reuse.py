@@ -20,11 +20,13 @@ import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+from dataclasses import replace
 from typing import Any
 
 import pytest
 from tests.xslt.support import stylesheet as _stylesheet
 
+import pyxsd.xdm.nodes as nodes_module
 import pyxsd.xpath.engine as engine_module
 from pyxsd.xdm import XdmAtomic, XdmFunction
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
@@ -921,3 +923,114 @@ def test_the_engine_declares_no_registry_in_its_public_surface() -> None:
     static = XPathStaticContext()
     assert not hasattr(static, "adapter_registry")
     assert ExpressionEnvironment().adapter_registry is None
+
+
+def test_tree_identity_is_owned_by_the_scope_not_the_document() -> None:
+    document = _document()
+    registry = _XdmAdapterRegistry()
+    environment = ExpressionEnvironment(adapter_registry=registry)
+    adapter = registry.document(document)
+    assert adapter is not None
+    assert environment.tree_order is registry.tree_order
+    assert not hasattr(document, "_tree_identity")
+    assert "_tree_identity" not in XdmDocument.__slots__
+    assert not hasattr(nodes_module, "_TREE_SEQUENCE")
+    assert not hasattr(nodes_module, "_next_tree_identity")
+    assert _node_order_key(adapter)[0] == registry.tree_order.identity(document)
+    with pytest.raises(TypeError, match="tree_order"):
+        ExpressionEnvironment(tree_order=object())  # type: ignore[arg-type]
+
+
+def test_tree_order_assigns_local_identities_and_retains_documents() -> None:
+    from pyxsd.xpath.environment import _TreeOrder
+
+    order = _TreeOrder()
+    first = _document(b"<a/>")
+    second = _document(b"<b/>")
+    first_identity = order.identity(first)
+    assert order.identity(first) == first_identity
+    second_identity = order.identity(second)
+    assert second_identity != first_identity
+    assert order.identity(second) == second_identity
+    held = order._entries
+    assert held[id(first)][0] is first
+    assert held[id(second)][0] is second
+    gc.collect()
+    assert order.identity(first) == first_identity
+    assert order.identity(second) == second_identity
+    assert len(order._entries) == 2
+
+
+def test_standalone_environment_owns_one_order_scope() -> None:
+    document = _document(b"<a><b/></a>")
+    other_document = _document(b"<c><d/></c>")
+    first = ExpressionEnvironment()
+    second = ExpressionEnvironment()
+    assert type(first.tree_order).__name__ == "_TreeOrder"
+    assert first.tree_order is not second.tree_order
+    assert replace(first, documents={"urn:a": document}).tree_order is first.tree_order
+    registry = _XdmAdapterRegistry()
+    shared = ExpressionEnvironment(adapter_registry=registry)
+    assert shared.tree_order is registry.tree_order
+    assert replace(shared, documents={"urn:a": document}).tree_order is registry.tree_order
+
+    first_bridge = _ValueBridge(None, XPathStaticContext(), first)
+    second_bridge = _ValueBridge(None, XPathStaticContext(), first)
+    first_adapter = first_bridge.adapt_item(document)
+    repeated_adapter = second_bridge.adapt_item(document)
+    assert _node_order_key(first_adapter) == _node_order_key(repeated_adapter)
+    other_adapter = first_bridge.adapt_item(other_document)
+    assert _node_order_key(other_adapter)[0] != _node_order_key(first_adapter)[0]
+
+
+def test_registered_ephemeral_and_rootless_views_share_scope_not_identity() -> None:
+    from pyxsd.xslt.runtime.builder import _NodeFactory
+
+    registered = _document(b"<r><x>1</x></r>")
+    refused = _document(b"<r><x>2</x></r>")
+    registry = _XdmAdapterRegistry(max_documents=1)
+    registered_root = registry.document(registered)
+    assert registered_root is not None
+    environment = ExpressionEnvironment(adapter_registry=registry)
+    assert environment.tree_order is registry.tree_order
+    bridge = _ValueBridge(None, XPathStaticContext(), environment, registry=registry)
+    assert bridge.tree_order is registry.tree_order
+
+    registered_element = bridge.adapt_item(registered.root_element)
+    ephemeral_document = bridge.adapt_item(refused)
+    ephemeral_element = bridge.adapt_item(refused.root_element)
+    assert registry.lookup(registered.root_element) is registered_element
+    assert registry.lookup(refused) is None
+    assert ephemeral_document.xdm is refused
+    assert ephemeral_element.parent is ephemeral_document
+
+    registered_key = _node_order_key(registered_root)
+    ephemeral_key = _node_order_key(ephemeral_document)
+    assert registered_key == (registry.tree_order.identity(registered), 0)
+    assert ephemeral_key == (registry.tree_order.identity(refused), 0)
+    assert registered_key[0] != ephemeral_key[0]
+    assert _node_order_key(registered_element)[0] == registered_key[0]
+    assert _node_order_key(ephemeral_element)[0] == ephemeral_key[0]
+    assert registered_key < _node_order_key(registered_element)
+
+    factory = _NodeFactory()
+    rootless = factory.element("t")
+    factory.finalize_root(rootless)
+    rootless_adapter = bridge.adapt_item(rootless)
+    assert registry.lookup(rootless) is None
+    rootless_key = _node_order_key(rootless_adapter)
+    assert rootless_key == (
+        registry.tree_order.identity(rootless.document),
+        rootless.document_order,
+    )
+    assert rootless_key[0] not in {registered_key[0], ephemeral_key[0]}
+
+    # A rootless tree admitted by a registry is assigned from that registry's
+    # scope too, so a second view cannot collide with it.
+    admitted_registry = _XdmAdapterRegistry()
+    admitted_rootless = admitted_registry.rootless(rootless)
+    assert admitted_rootless is not None
+    assert _node_order_key(admitted_rootless) == (
+        admitted_registry.tree_order.identity(rootless.document),
+        rootless.document_order,
+    )

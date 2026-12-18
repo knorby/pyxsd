@@ -33,11 +33,13 @@ from pyxsd.xdm.type_tests import (
     declaration_key as _declaration_key,
 )
 from pyxsd.xdm.values import XdmAtomic, XdmMap
+from pyxsd.xpath.engine import XPathEngine
 from pyxsd.xpath.environment import ExpressionEnvironment
 from pyxsd.xslt.compiler.context import StaticContext, StaticVariable
 from pyxsd.xslt.compiler.pattern_syntax import (
     AxisStep,
     NameTest,
+    PostfixStep,
     RelativePath,
 )
 from pyxsd.xslt.compiler.patterns import (
@@ -49,8 +51,10 @@ from pyxsd.xslt.compiler.patterns import (
     PatternStatistics,
     _axis_nodes,
     _effective_boolean_value,
+    _evaluate_union,
     _id_nodes,
     _is_descendant_or_self,
+    _key_nodes,
     _numeric_equals_position,
     compile_pattern,
     default_priority,
@@ -1638,3 +1642,154 @@ def test_more_default_priorities_and_candidate_filters() -> None:
     assert PatternIndex([_rule("@code")]).candidates(None, None, a) == ()
     assert PatternIndex([_rule("b")]).candidates(None, None, a) == ()
     assert PatternIndex([_rule("other:*")]).candidates(None, None, a) == ()
+
+
+# ---------------------------------------------------------------------------
+# Cross-tree ordering within one evaluation scope
+
+
+def _finalized_parentless_tree(name: str) -> XdmNode:
+    factory = _NodeFactory()
+    # Force the same local document-order range as a parsed document so two
+    # element-rooted trees tie at the same local position.
+    factory.document._order_base = 1
+    root = factory.element(name)
+    factory.finalize_root(root)
+    assert root.parent is None
+    assert root.document.document_order == 0
+    return root
+
+
+def _postfix_union_expression(pattern: str, variables: tuple[str, ...]) -> Any:
+    # A top-level parenthesized union without predicates is flattened into
+    # adjacent pattern alternatives; a postfix predicate keeps the UnionExpr.
+    compiled = compile_pattern(f"{pattern}[true()]", _context(variables=variables))
+    path = compiled.alternatives[0].path
+    assert path is not None
+    relative = path.first
+    assert isinstance(relative, RelativePath)
+    step = relative.steps[0][1]
+    assert isinstance(step, PostfixStep)
+    return step.union
+
+
+def _union_names(
+    union: Any,
+    context_node: XdmNode,
+    environment: ExpressionEnvironment,
+) -> list[str]:
+    return [
+        "document" if node.kind is NodeKind.DOCUMENT else (node.local_name or "")
+        for node in _evaluate_union(
+            union,
+            context_node,
+            environment,
+            context_node,
+            PatternStatistics(),
+            None,
+            top=True,
+        )
+    ]
+
+
+def test_pattern_union_orders_tied_element_rooted_trees_stably() -> None:
+    first = _finalized_parentless_tree("a")
+    second = _finalized_parentless_tree("b")
+    assert first.document is not second.document
+    assert first.document_order == second.document_order
+    environment = ExpressionEnvironment(variables={"a": (first,), "b": (second,)})
+    a_union_b = _postfix_union_expression("($a | $b)", ("a", "b"))
+    b_union_a = _postfix_union_expression("($b | $a)", ("a", "b"))
+
+    expected = _union_names(a_union_b, first, environment)
+    assert set(expected) == {"a", "b"}
+    assert _union_names(b_union_a, first, environment) == expected
+    assert _union_names(a_union_b, first, environment) == expected
+
+
+def test_pattern_union_mixes_document_and_element_trees_and_deduplicates() -> None:
+    document = _document("<doc><a/></doc>")
+    parentless = _finalized_parentless_tree("b")
+    assert document.root_element.document_order == parentless.document_order
+    environment = ExpressionEnvironment(
+        variables={"d": (document,), "e": (document.root_element,), "t": (parentless,)}
+    )
+    first = _postfix_union_expression("($e | $t | $d | $e)", ("d", "e", "t"))
+    reversed_operands = _postfix_union_expression("($t | $d | $e)", ("d", "e", "t"))
+
+    expected = _union_names(first, document.root_element, environment)
+    assert len(expected) == 3
+    assert set(expected) == {"document", "doc", "b"}
+    # The document node precedes its own element and the tree is not split.
+    assert abs(expected.index("document") - expected.index("doc")) == 1
+    assert _union_names(reversed_operands, document.root_element, environment) == expected
+    assert _union_names(first, document.root_element, environment) == expected
+
+
+def test_standalone_key_nodes_orders_tied_trees_with_scope_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = _document("<r><x/></r>")
+    first = _finalized_parentless_tree("a")
+    second = _finalized_parentless_tree("b")
+    assert first.document_order == second.document_order == document.root_element.document_order
+    environment = ExpressionEnvironment(
+        key_indexes={
+            "k": {
+                "v": (
+                    first,
+                    second,
+                    document,
+                    document.root_element,
+                    second,
+                )
+            }
+        }
+    )
+    # Assign scope identities in an order chosen independently of the operands.
+    environment.tree_order.identity(second.document)
+    environment.tree_order.identity(first.document)
+    environment.tree_order.identity(document)
+    expected = [second, first, document, document.root_element]
+
+    def forbid_root(_node: XdmNode) -> XdmNode:
+        raise AssertionError("cross-tree ordering must not read node.root")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(XdmNode, "root", property(forbid_root))
+        result = _key_nodes(
+            ((XdmAtomic.string("k"),), (XdmAtomic.string("v"),)),
+            environment,
+        )
+        union = _postfix_union_expression("($a | $b)", ("a", "b"))
+        union_environment = ExpressionEnvironment(
+            variables={"a": (first,), "b": (second,)},
+            tree_order=environment.tree_order,
+        )
+        assert _union_names(union, first, union_environment) == ["b", "a"]
+    assert list(result) == expected
+
+
+def test_predicate_environment_propagates_tree_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = _document("<r><item/></r>")
+    item = _element_children(document.root_element)[0]
+    environment = ExpressionEnvironment()
+    seen: list[ExpressionEnvironment] = []
+    original = XPathEngine.evaluate
+
+    def record(
+        self: XPathEngine,
+        compiled: Any,
+        evaluated: ExpressionEnvironment,
+        **kwargs: Any,
+    ) -> Any:
+        seen.append(evaluated)
+        return original(self, compiled, evaluated, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(XPathEngine, "evaluate", record)
+        assert _matches("item[true()]", item, environment=environment)
+    assert seen
+    assert all(evaluated.tree_order is environment.tree_order for evaluated in seen)

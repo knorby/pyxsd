@@ -27,7 +27,7 @@ generalized item pattern is ``.[. instance of map(*)]``.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal
 from functools import cache
@@ -804,6 +804,23 @@ def _declaration_matches(node: XdmNode, declarations: tuple[str, ...], kind: str
 # Forward evaluation (formal root(.)//EE plan)
 
 
+def _ordered_nodes(
+    nodes: Iterable[XdmNode],
+    environment: ExpressionEnvironment,
+) -> tuple[XdmNode, ...]:
+    """Order nodes across trees by this environment's tree identity and order."""
+    tree_order = cast(Any, environment.tree_order)
+    return tuple(
+        sorted(
+            nodes,
+            key=lambda node: (
+                tree_order.identity(node.document),
+                node.document_order,
+            ),
+        )
+    )
+
+
 def _evaluate_intersect_except(
     expr: IntersectExceptExpr,
     context_node: XdmNode,
@@ -844,12 +861,7 @@ def _evaluate_union(
             alternative, context_node, environment, candidate, statistics, schema, top=top
         ):
             nodes[node] = None
-    return tuple(
-        sorted(
-            nodes,
-            key=lambda node: (getattr(node.root, "_tree_identity", 0), node.document_order),
-        )
-    )
+    return _ordered_nodes(nodes, environment)
 
 
 def _evaluate_path(
@@ -1181,13 +1193,13 @@ def _key_nodes(
         for key in keys:
             for node in index.get(key, ()):
                 nodes[node] = None
-    ordered = sorted(nodes, key=lambda node: (id(node.root), node.document_order))
+    ordered = _ordered_nodes(nodes, environment)
     if len(arguments) > 2:
         top = _singleton_node(arguments[2])
         if top is None:
             raise TypeError("the third key() argument must be a singleton node")
-        ordered = [node for node in ordered if node.root is top.root]
-    return tuple(ordered)
+        ordered = tuple(node for node in ordered if node.root is top.root)
+    return ordered
 
 
 # ---------------------------------------------------------------------------
@@ -1217,6 +1229,7 @@ def _evaluate(
         base_uri=environment.base_uri,
         parser_cache=environment.parser_cache,
         adapter_registry=environment.adapter_registry,
+        tree_order=environment.tree_order,
         key_lookup=environment.key_lookup,
     )
     return XPathEngine(expression.version).evaluate(expression, local, focus=focus)

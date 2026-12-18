@@ -7,17 +7,21 @@ both GIL and free-threaded builds.
 """
 
 import contextlib
+import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from elementpath import XPathContext
 from elementpath.xpath_tokens.base import XPathToken
+from tests.xslt.support import run_workers, stylesheet
 
 from conftest import fixture_dir
 from pyxsd.schema import Schema
+from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xpath.engine import _build_parser
 from pyxsd.xpath.environment import XPathStaticContext
+from pyxsd.xslt import XsltProcessor
 
 
 def run_threaded(func, *, num_threads=8, outer_iterations=5, pass_count=False):
@@ -204,3 +208,38 @@ def test_concurrent_datetime_empty_arms_keep_their_own_operands():
     assert len(results) == 10
     for i, value in results:
         assert value == (f"{filled[0]}T{filled[1]}" if i == 0 else "[]")
+
+
+def test_concurrent_transformations_order_shared_trees_independently() -> None:
+    """Separate invocations over shared documents keep their own tree order."""
+    source = XdmDocument.parse(b"<doc><b>1</b><b>2</b></doc>")
+    other = XdmDocument.parse(b"<doc><b>3</b></doc>")
+    compiled = XsltProcessor().compile(
+        io.BytesIO(
+            stylesheet(
+                """
+                <xsl:param name="other" as="document-node()"/>
+                <xsl:variable name="tree" as="element()">
+                  <t><b>4</b></t>
+                </xsl:variable>
+                <xsl:template match="/">
+                  <out><xsl:value-of
+                    select="string-join((/doc/b | $other/doc/b | $tree/b) ! string(.), ',')"
+                  /></out>
+                </xsl:template>
+                """
+            )
+        )
+    )
+    options = {"source": source, "parameters": {"other": other}, "validation": "preserve"}
+    expected = compiled.transform(**options).principal_tree.string_value
+    assert sorted(expected.split(",")) == ["1", "2", "3", "4"]
+
+    barrier = threading.Barrier(2)
+    results = run_workers(
+        barrier,
+        lambda _index: [
+            compiled.transform(**options).principal_tree.string_value for _ in range(2)
+        ],
+    )
+    assert results == [[expected, expected], [expected, expected]]
