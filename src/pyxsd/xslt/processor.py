@@ -1362,9 +1362,7 @@ def _compile_stylesheet(
                 compiled_keys: list[_KeyDefinition] = []
                 for declaration in component.declarations:
                     declaration_module = (
-                        modules.get(declaration.module, module)
-                        if declaration.module is not None
-                        else module
+                        modules[declaration.module] if declaration.module is not None else module
                     )
                     declaration_context = _context_for(
                         declaration_module,
