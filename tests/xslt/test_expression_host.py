@@ -2154,3 +2154,23 @@ def test_hosted_node_builder_constructs_detached_literal_content() -> None:
     document = HostedNodeBuilder.result_tree((root,), base_uri="urn:base")
     assert document.root_element.name == "{urn:example}item"
     assert document.root_element.string_value == "value"
+
+
+def test_session_resources_preserve_xml_parser_configuration() -> None:
+    from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
+    from pyxsd.xslt.expression_host import _SessionResources
+    from pyxsd.xslt.runtime.resources import DocumentResources
+
+    policy = _MemoryPolicy({"urn:limited": b"<root><child/></root>"})
+    resources = DocumentResources(
+        {},
+        policy=policy,
+        _xml_policy=XmlParserPolicy.strict(),
+        _xml_limits=XmlLimits(max_depth=1),
+    )
+    session = _SessionResources.over(resources)
+
+    assert session._xml_policy == XmlParserPolicy.strict()
+    assert session._xml_limits == XmlLimits(max_depth=1)
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        session.resolve("urn:limited", base=None)

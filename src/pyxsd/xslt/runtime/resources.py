@@ -34,6 +34,7 @@ from pyxsd.xslt.runtime.whitespace import (
 from pyxsd.xslt.serialization.json_lexical import preescape_non_xml_characters
 
 if TYPE_CHECKING:
+    from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
     from pyxsd.xslt.compiler.static import SpaceRule
 
 __all__ = ["DocumentResources", "resolve_document_uri"]
@@ -180,6 +181,8 @@ class DocumentResources:
         validation_type: str | None = None,
         input_type_annotations: str = "unspecified",
         space_rules: Mapping[str | None, Sequence[SpaceRule]] | None = None,
+        _xml_policy: XmlParserPolicy | None = None,
+        _xml_limits: XmlLimits | None = None,
     ) -> None:
         if not isinstance(documents, MutableMapping):
             raise TypeError("document resources require a mutable document mapping")
@@ -209,6 +212,8 @@ class DocumentResources:
         self.validation_type = validation_type
         self.input_type_annotations = input_type_annotations
         self.space_rules = {} if space_rules is None else dict(space_rules)
+        self._xml_policy = _xml_policy
+        self._xml_limits = _xml_limits
         self._sources: dict[tuple[str, str, str | None, int, str], XdmDocument] = {}
         self._variants: dict[
             tuple[str, str, str | None, int, str, str | None],
@@ -236,8 +241,9 @@ class DocumentResources:
 
         A missing document without an authorizing policy is ``FODC0002``; a
         canonical local ``file`` URI is instead read by the local-only default
-        when no application policy is configured.  A policy denial propagates
-        as :class:`ResourcePolicyError`; an ordinary read failure or malformed
+        when no application policy is configured.  A policy denial, parser
+        policy rejection, or structural XML limit propagates as
+        :class:`ResourcePolicyError`; an ordinary read failure or malformed
         XML becomes ``FODC0002`` with the original exception preserved as the
         cause, but an execution-budget alarm is re-raised instead of converted.
         ``TimeoutError`` is one class, so a policy's own timeout and the
@@ -302,6 +308,8 @@ class DocumentResources:
                         document_uri=target,
                         base_uri=target,
                         source_name=data.source_id or target,
+                        _xml_policy=self._xml_policy,
+                        _xml_limits=self._xml_limits,
                     )
                 except DocumentValidationError as exc:
                     code = {
@@ -311,6 +319,8 @@ class DocumentResources:
                         "type": "XTTE1540",
                     }[exc.reason]
                     raise XsltDynamicError(str(exc), code=code, cause=exc) from exc
+                except ResourcePolicyError:
+                    raise
                 except PyXSDError as exc:
                     raise XsltDynamicError(
                         f"the document {uri!r} is not well-formed XML",

@@ -121,6 +121,9 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   zero-argument context-dependent functions such as `data()` and
   `generate-id()` when a result-variable assertion has no context item,
   while explicit-argument calls such as `data($result)` continue to evaluate.
+- A conformance case-budget alarm raised while evaluating a result assertion
+  now remains a harness timeout instead of being reported as an assertion
+  failure.
 - `fn:element-with-id()` no longer returns a document element whose own
   typed value is an ID: element-borne IDs select only their parent element,
   while `fn:id()`, ID-valued attributes, and parent elements of ID-bearing
@@ -139,6 +142,21 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   non-composite declaration has XSLT 1.0 behavior, compare `xs:untypedAtomic`
   key operands as strings, and resolve datatype-less built-in atomics
   consistently.
+- Execution-time `xsl:import-schema` root and dependency reads, including
+  local files and a resource policy's returned payloads, now charge each actual
+  read once to the active `max_resource_bytes` budget. Top-level compilation,
+  inline schema content, and compiled-artifact cache hits stay uncharged.
+- XSLT source parsing now applies the processor's `xml_policy` and `xml_limits`
+  snapshot to initial inputs and runtime `document()`/`xsl:source-document`
+  resources, including typed and cached paths. Parser policy and structural
+  rejections stay `ResourcePolicyError`, malformed XML keeps its existing
+  mapping, validation codes are unchanged, and each source still charges
+  `max_resource_bytes` once.
+- Direct XPath calls to stylesheet functions now resume with their original XDM
+  sequence when the call is in tail position, so map, array, node, atomic, and
+  function-item results keep their values, order, and identity instead of
+  failing as outside the scheduler bridge. Declared result coercion and
+  non-tail operand conversion keep their existing behavior.
 
 ## [1.5.0] - 2026-12-04
 

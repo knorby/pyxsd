@@ -16,8 +16,8 @@ from __future__ import annotations
 import os
 import weakref
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import IO, TYPE_CHECKING, Any, Literal
@@ -365,6 +365,7 @@ def parse_with_namespaces(
     *,
     policy: XmlParserPolicy | None = None,
     limits: XmlLimits | None = None,
+    _charge_input: Callable[[int], None] | None = None,
 ) -> ET.Element:
     """Parse ``source`` and record namespace bindings in ``context``.
 
@@ -383,26 +384,37 @@ def parse_with_namespaces(
     exception as ``__cause__``; malformed XML still raises
     :class:`xml.etree.ElementTree.ParseError`.
 
+    ``_charge_input`` is a private byte-accounting callback: each nonempty
+    chunk returned from reading a local path or stream is charged its byte
+    length (text streams as UTF-8) as the parser consumes it.
+
     The returned root's re-read provenance is recorded on *ctx* when the
     source admits it (path or seekable stream). Re-reading happens later
     and best effort: a source that changed or vanished since the parse
     yields no evidence, never an error.
     """
     ctx = context if context is not None else NamespaceContext()
-    if limits is not None and limits.max_bytes is not None:
-        with _byte_limited_source(source, limits.max_bytes) as bounded:
-            root = _parse_events(bounded, ctx, policy, limits)
-    else:
-        root = _parse_events(source, ctx, policy, limits)
-    # Record the caller's original source (not a byte-limited wrapper):
-    # the wrapper is exhausted and unseekable, while the original path or
-    # stream is what a later prolog re-read can use.
-    ctx.record_root_source(root, source)
+    original_source = source
+    with ExitStack() as stack:
+        parse_source: Any = source
+        if _charge_input is not None:
+            if isinstance(source, (str, os.PathLike)):
+                stream = stack.enter_context(open(source, "rb"))
+                parse_source = _ChargedReader(stream, _charge_input)
+            else:
+                parse_source = _ChargedReader(source, _charge_input)
+        if limits is not None and limits.max_bytes is not None:
+            parse_source = stack.enter_context(_byte_limited_source(parse_source, limits.max_bytes))
+        root = _parse_events(parse_source, ctx, policy, limits)
+    # Record the caller's original source (not a charged or byte-limited
+    # wrapper): the wrapper is internal and unseekable, while the original
+    # path or stream is what a later prolog re-read can use.
+    ctx.record_root_source(root, original_source)
     return root
 
 
 def _parse_events(
-    source: str | os.PathLike[str] | IO[bytes] | IO[str] | _ByteLimitedReader,
+    source: (str | os.PathLike[str] | IO[bytes] | IO[str] | _ChargedReader | _ByteLimitedReader),
     ctx: NamespaceContext,
     policy: XmlParserPolicy | None,
     limits: XmlLimits | None,
@@ -443,7 +455,7 @@ def _parse_events(
 
 
 def _iterparse_events(
-    source: str | os.PathLike[str] | IO[bytes] | IO[str] | _ByteLimitedReader,
+    source: (str | os.PathLike[str] | IO[bytes] | IO[str] | _ChargedReader | _ByteLimitedReader),
     policy: XmlParserPolicy | None,
 ) -> Iterator[tuple[str, Any]]:
     events: tuple[Literal["start", "end", "start-ns", "end-ns"], ...] = (
@@ -490,7 +502,7 @@ def _defused_message(exc: Exception) -> str:
 
 @contextmanager
 def _byte_limited_source(
-    source: str | os.PathLike[str] | IO[bytes] | IO[str],
+    source: (str | os.PathLike[str] | IO[bytes] | IO[str] | _ChargedReader),
     max_bytes: int,
 ) -> Iterator[_ByteLimitedReader]:
     if isinstance(source, (str, os.PathLike)):
@@ -502,10 +514,32 @@ def _byte_limited_source(
         yield _ByteLimitedReader(source, max_bytes)
 
 
+class _ChargedReader:
+    """A read-only stream proxy that charges each nonempty returned chunk."""
+
+    def __init__(
+        self,
+        stream: IO[bytes] | IO[str],
+        charge: Callable[[int], None],
+    ) -> None:
+        self._stream = stream
+        self._charge = charge
+
+    def read(self, size: int = -1) -> Any:
+        data = self._stream.read(size)
+        if data:
+            self._charge(len(data.encode("utf-8")) if isinstance(data, str) else len(data))
+        return data
+
+
 class _ByteLimitedReader:
     """A read-only stream proxy that fails as soon as its budget is crossed."""
 
-    def __init__(self, stream: IO[bytes] | IO[str], max_bytes: int) -> None:
+    def __init__(
+        self,
+        stream: IO[bytes] | IO[str] | _ChargedReader,
+        max_bytes: int,
+    ) -> None:
         self._stream = stream
         self._max_bytes = max_bytes
         self._seen = 0

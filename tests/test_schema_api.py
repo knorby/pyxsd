@@ -5,7 +5,7 @@ from io import BytesIO, StringIO
 import pytest
 
 import pyxsd
-from pyxsd.resource_policy import ResourcePolicyError
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 SCHEMA = """<?xml version="1.0"?>
@@ -316,3 +316,59 @@ def test_resource_policy_rejects_explicit_parser_arguments(kwargs):
     schema = pyxsd.Schema.compile(StringIO(SIMPLE_STRING), resource_policy=trusted)
     with pytest.raises(ValueError, match="resource_policy"):
         schema.parse(StringIO("<root>4</root>"), **kwargs)
+
+
+def test_compile_charges_local_stream_root_once() -> None:
+    charges: list[int] = []
+    schema = pyxsd.Schema.compile(StringIO(SCHEMA), _charge_input=charges.append)
+    assert "Note" in schema.classes
+    assert sum(charges) == len(SCHEMA.encode("utf-8"))
+    assert all(count > 0 for count in charges)
+
+
+def test_compile_charges_policy_root_and_dependency_once() -> None:
+    from pyxsd.namespaces import parse_with_namespaces
+
+    root_url = "https://schemas.example/charged/root.xsd"
+    part_url = "https://schemas.example/charged/part.xsd"
+    root_content = (
+        f'<xs:schema xmlns:xs="{XS}" targetNamespace="urn:charged">'
+        f'<xs:include schemaLocation="{part_url}"/>'
+        '<xs:element name="root" type="xs:string"/>'
+        "</xs:schema>"
+    ).encode()
+    part_content = (
+        f'<xs:schema xmlns:xs="{XS}" targetNamespace="urn:charged">'
+        '<xs:complexType name="Part"><xs:sequence/></xs:complexType>'
+        "</xs:schema>"
+    ).encode()
+    documents = {root_url: root_content, part_url: part_content}
+
+    class Policy:
+        def __init__(self) -> None:
+            self.reads: list[tuple[str, str | None, str]] = []
+
+        def read(self, source, *, base, purpose):
+            self.reads.append((source, base, purpose))
+            return ResourceData(source, documents[source])
+
+        def parse(self, data, context):
+            return parse_with_namespaces(BytesIO(data.content), context)
+
+    policy = Policy()
+    charges: list[int] = []
+    schema = pyxsd.Schema.compile(
+        root_url,
+        resource_policy=policy,
+        _charge_input=charges.append,
+    )
+
+    assert not schema.report.has_errors
+    assert [source for source, _base, _purpose in policy.reads] == [root_url, part_url]
+    assert all(purpose == "schema" for _source, _base, purpose in policy.reads)
+    assert charges == [len(root_content), len(part_content)]
+
+    policy.reads.clear()
+    uncharged = pyxsd.Schema.compile(root_url, resource_policy=policy)
+    assert not uncharged.report.has_errors
+    assert [source for source, _base, _purpose in policy.reads] == [root_url, part_url]

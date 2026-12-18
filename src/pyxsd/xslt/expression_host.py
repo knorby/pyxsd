@@ -1136,6 +1136,8 @@ class _SessionResources(DocumentResources):
             validation_type=resources.validation_type,
             input_type_annotations=resources.input_type_annotations,
             space_rules=resources.space_rules,
+            _xml_policy=resources._xml_policy,
+            _xml_limits=resources._xml_limits,
         )
         session._supplied = frozenset(supplied)
         session._refused = None

@@ -203,6 +203,39 @@ def test_run_case_records_a_pattern_budget_alarm_as_a_timeout(
     assert elapsed < 1.0
 
 
+def test_run_case_records_an_assertion_budget_alarm_as_a_timeout(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The instrument's verdict: an alarm during assertion evaluation is a ``timeout``."""
+    (tmp_path / "alarm.xsl").write_bytes(
+        stylesheet('<xsl:template name="xsl:initial-template"><out/></xsl:template>')
+    )
+    case = _TestCase(
+        name="synthetic/assertion-budget-alarm",
+        local_name="assertion-budget-alarm",
+        test_set="synthetic",
+        description="a case whose assertion evaluation expires the budget",
+        source=PurePosixPath("synthetic/_assertion-budget-alarm-test-set.xml"),
+        environment=Environment(sources=(Source(role=".", content="<r><item code='a'/></r>"),)),
+        invocation=Invocation(
+            stylesheets=(Stylesheet(role="principal", path=PurePosixPath("alarm.xsl")),)
+        ),
+        result_xml="<result><assert>true()</assert></result>",
+        document_root=tmp_path,
+    )
+    assert run_case(case, PROFILE).outcome is Outcome.PASS
+
+    alarm = TimeoutError("the case exceeded its 0.1 s budget")
+    monkeypatch.setattr("tests.xslt.assertions._binding", _raise(alarm))
+    started = time.monotonic()
+    result = run_case(case, PROFILE, timeout=0.1)
+    elapsed = time.monotonic() - started
+
+    assert result.outcome is Outcome.TIMEOUT
+    assert "budget" in result.message
+    assert elapsed < 1.0
+
+
 # ---------------------------------------------------------------------------
 # Compilation conversions: the same alarm during a case's compile phase
 

@@ -16,6 +16,7 @@ import decimal
 import logging
 import os.path
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, cast
@@ -257,6 +258,9 @@ class CompositionContext:
     #: ``None`` keeps the stdlib parser and unset limits.
     xml_policy: XmlParserPolicy | None = None
     xml_limits: XmlLimits | None = None
+    #: Internal byte-accounting callback for policy payloads and local
+    #: dependency reads; ``None`` performs no charging.
+    charge_input: Callable[[int], None] | None = None
     declaration_origins: weakref.WeakKeyDictionary[ET.Element, IssueLocation] = field(
         default_factory=weakref.WeakKeyDictionary
     )
@@ -767,6 +771,8 @@ def parse_included_schema(
                 None if base is not None and classify_resource(base).kind == "memory" else base
             )
             data = ctx.resource_policy.read(location, base=policy_base, purpose=purpose)
+            if ctx.charge_input is not None:
+                ctx.charge_input(len(data.content))
             root = ctx.resource_policy.parse(data, ctx.namespace_context)
             origin_source = data.source_id
         else:
@@ -779,6 +785,7 @@ def parse_included_schema(
                     ctx.namespace_context,
                     policy=ctx.xml_policy,
                     limits=ctx.xml_limits,
+                    _charge_input=ctx.charge_input,
                 )
             origin_source = reference
     except OSError as e:

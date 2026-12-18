@@ -59,6 +59,7 @@ from tests.xslt.outcomes import EXPECTED_ERROR_FAMILY, CaseResult
 from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xpath import ExpressionEnvironment, Focus, XPathEngine, XPathStaticContext
+from pyxsd.xslt.errors import is_budget_alarm
 from pyxsd.xslt.results import build_result_tree
 
 if TYPE_CHECKING:  # pragma: no cover - import for type checking only
@@ -671,6 +672,8 @@ def _binding(
 
 
 def _translate_evaluation_error(exc: Exception, description: str) -> NoReturn:
+    if is_budget_alarm(exc):
+        raise
     if _is_gap(exc):
         raise AssertionGap(f"cannot evaluate {description}: {exc}") from exc
     raise AssertionFailure(f"{description} failed: {exc}") from exc

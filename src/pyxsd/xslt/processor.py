@@ -326,6 +326,7 @@ from pyxsd.xslt.serialization.parameters import expand_qname_list
 
 if TYPE_CHECKING:
     from pyxsd.relaxng import RelaxNGSchema
+    from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
     from pyxsd.xslt.adapter import XsltDocumentTransform
 
 __all__ = [
@@ -572,6 +573,7 @@ class _KeyIndex:
 @dataclass(frozen=True, slots=True)
 class _XPathState:
     machine: ContinuationMachine
+    resume_xdm: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,6 +792,7 @@ class XsltProcessor:
                 pool,
                 base_extensions,
                 resolved_extensions,
+                charge_input=charge_input,
             )
         package = compile_package_set(
             effective,
@@ -798,6 +801,7 @@ class XsltProcessor:
             resource_policy=self.resource_policy,
             schema=pool,
             profile=self._profile(),
+            _charge_input=charge_input,
         )
         self._check_static_profile(package, effective)
         return _compile_stylesheet(
@@ -828,6 +832,8 @@ class XsltProcessor:
         pool: SchemaPool | None,
         base_extensions: XsltExtensions,
         resolved_extensions: XsltExtensions,
+        *,
+        charge_input: Callable[[int], None] | None = None,
     ) -> CompiledStylesheet:
         """Compile, validate, and compose Python rules over *effective*."""
         from pyxsd.xslt.compiler.packages import _descriptor
@@ -845,6 +851,7 @@ class XsltProcessor:
             schema=pool,
             top_level=False,
             profile=self._profile(),
+            _charge_input=charge_input,
         )
         package_semantics = explicit_package or bool(baseline_package.used_packages)
         self._check_static_profile(baseline_package, effective)
@@ -891,6 +898,7 @@ class XsltProcessor:
             xsd_version=self.xsd_version,
             resource_policy=self.resource_policy,
             schema=pool,
+            _charge_input=charge_input,
         )
         self._check_static_profile(layer_package, layer_effective)
         return _compile_stylesheet(
@@ -5754,6 +5762,8 @@ def _prepare_invocation(
             namespaces=package.namespaces,
             space_rules=stylesheet._space_rules.get(package.name, ()),
             budget=budget,
+            _xml_policy=stylesheet.processor.xml_policy,
+            _xml_limits=stylesheet.processor.xml_limits,
         )
 
     explicit_global: XdmItem | None = None
@@ -5860,6 +5870,8 @@ def _source_inputs(
     namespaces: Mapping[str, str] | None = None,
     space_rules: Sequence[SpaceRule] = (),
     budget: ExecutionBudget | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> tuple[XdmSequence, XdmItem | None]:
     annotations = "unspecified" if input_type_annotations is None else input_type_annotations
 
@@ -5876,6 +5888,8 @@ def _source_inputs(
                 if budget is not None and budget.limits.max_resource_bytes is not None
                 else None
             ),
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
         )
         return apply_source_space_rules(document, rules=space_rules)
 
@@ -5914,6 +5928,8 @@ def _typed_source(
     input_type_annotations: str,
     namespaces: Mapping[str, str],
     charge_input: Callable[[int], None] | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
     """Parse one source input, converting validation failures to XSLT codes."""
     from pyxsd.xdm.document import DocumentValidationError, parse_typed_document
@@ -5940,6 +5956,8 @@ def _typed_source(
             input_type_annotations=input_type_annotations,
             type_name=type_name,
             _charge_input=charge_input,
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
         )
     except DocumentValidationError as exc:
         code = {
@@ -6510,6 +6528,8 @@ class _Invocation(Transformation):
             validation_type=validation_type,
             input_type_annotations=options.input_type_annotations or "unspecified",
             space_rules=stylesheet._space_rules,
+            _xml_policy=stylesheet.processor.xml_policy,
+            _xml_limits=stylesheet.processor.xml_limits,
         )
         self._accumulator_matchers: dict[int, PatternMatcher] = {}
         self.accumulators = create_accumulator_manager(self)
@@ -7541,6 +7561,8 @@ class _Invocation(Transformation):
         machine = state.machine
         if frame.input is NO_INPUT:
             outcome = machine.run_until_suspension()
+        elif state.resume_xdm:
+            outcome = machine.resume(frame.input)
         else:
             native = self.sequence_to_native(frame.input)
             if native is None:
@@ -7572,7 +7594,15 @@ class _Invocation(Transformation):
                 original_functions=frame.context.original_functions,
             ),
         )
-        return Call(child, resume=frame, tail=False)
+        state = cast(_XPathState, frame.program)
+        resume = replace(
+            frame,
+            program=_XPathState(
+                state.machine,
+                resume_xdm=suspension.request.tail,
+            ),
+        )
+        return Call(child, resume=resume, tail=False)
 
     def _apply_context_item(
         self,

@@ -10,8 +10,10 @@ from tests.xslt import support
 from tests.xslt.limits_support import assert_exhausted, compile_body
 from tests.xslt.support import stylesheet
 
-from pyxsd.resource_policy import ResourceData
+from pyxsd.exceptions import PyXSDError
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.xdm import XdmMap
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xslt import XsltProcessor
 from pyxsd.xslt.errors import XsltDynamicError, XsltSerializationError
 from pyxsd.xslt.results import delivered_entries
@@ -611,3 +613,268 @@ def test_stateful_encoding_preserves_one_shot_bytes_and_prefixes():
             delivery="raw", output_uri=URI, limits=ExecutionLimits(max_output_bytes=cap)
         ).write(complete)
         assert complete.getvalue() == expected
+
+
+XSD_NS = "http://www.w3.org/2001/XMLSchema"
+SCHEMA_NS = "urn:test:nested-schema"
+
+
+def _schema_import_sheet(location: str) -> str:
+    return stylesheet(
+        f'<xsl:import-schema namespace="{SCHEMA_NS}" schema-location="{location}"/>'
+        '<xsl:template name="xsl:initial-template"><out/></xsl:template>'
+    ).decode("utf-8")
+
+
+def test_nested_imported_schema_closure_reports_cumulative_budget(tmp_path):
+    root_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:include schemaLocation="part.xsd"/>'
+        '<xs:element name="root" type="xs:string"/>'
+        "</xs:schema>"
+    ).encode()
+    part_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:complexType name="Part"><xs:sequence/></xs:complexType>'
+        "</xs:schema>"
+    ).encode()
+    root = tmp_path / "root.xsd"
+    root.write_bytes(root_content)
+    (tmp_path / "part.xsd").write_bytes(part_content)
+    total = len(root_content) + len(part_content)
+    options = XdmMap.from_mapping(
+        {
+            "stylesheet-text": _schema_import_sheet(root.as_uri()),
+            "delivery-format": "raw",
+        }
+    )
+    compiled = compile_body(
+        '<xsl:param name="options"/><xsl:sequence select="transform($options)?output"/>'
+    )
+
+    assert (
+        len(
+            compiled.transform(
+                delivery="raw",
+                template_parameters={"options": options},
+                limits=ExecutionLimits(max_resource_bytes=total),
+            ).principal
+        )
+        == 1
+    )
+    with pytest.raises(XsltDynamicError) as caught:
+        compiled.transform(
+            delivery="raw",
+            template_parameters={"options": options},
+            limits=ExecutionLimits(max_resource_bytes=total - 1),
+        )
+    assert_exhausted(caught.value, "resource byte", "max_resource_bytes", total - 1, total)
+
+
+def test_policy_schema_payloads_are_charged_once_not_twice():
+    from urllib.parse import urljoin
+
+    root_url = "https://schemas.test/limits/root.xsd"
+    part_url = "https://schemas.test/limits/part.xsd"
+    root_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:include schemaLocation="part.xsd"/>'
+        '<xs:element name="root" type="xs:string"/>'
+        "</xs:schema>"
+    ).encode()
+    part_content = (
+        f'<xs:schema xmlns:xs="{XSD_NS}" targetNamespace="{SCHEMA_NS}">'
+        '<xs:complexType name="Part"><xs:sequence/></xs:complexType>'
+        "</xs:schema>"
+    ).encode()
+    documents = {root_url: root_content, part_url: part_content}
+
+    class Policy:
+        def read(self, source, *, base, purpose):
+            if not isinstance(source, str):
+                content = source.read()
+                return ResourceData("<memory>", content)
+            key = urljoin(base, source) if base is not None else source
+            return ResourceData(key, documents[key])
+
+    total = len(root_content) + len(part_content)
+    options = XdmMap.from_mapping(
+        {
+            "stylesheet-text": _schema_import_sheet(root_url),
+            "delivery-format": "raw",
+        }
+    )
+    compiled = XsltProcessor(resource_policy=Policy()).compile(
+        io.BytesIO(
+            stylesheet(
+                '<xsl:template name="xsl:initial-template"><xsl:param name="options"/>'
+                '<xsl:sequence select="transform($options)?output"/></xsl:template>'
+            )
+        )
+    )
+    with pytest.raises(XsltDynamicError) as caught:
+        compiled.transform(
+            delivery="raw",
+            template_parameters={"options": options},
+            limits=ExecutionLimits(max_resource_bytes=total - 1),
+        )
+    assert_exhausted(caught.value, "resource byte", "max_resource_bytes", total - 1, total)
+    assert (
+        len(
+            compiled.transform(
+                delivery="raw",
+                template_parameters={"options": options},
+                limits=ExecutionLimits(max_resource_bytes=total),
+            ).principal
+        )
+        == 1
+    )
+
+
+# ---------------------------------------------------------------------------
+# XML parser policy and limits on initial and runtime source documents
+
+
+def _limited_initial_stylesheet() -> bytes:
+    return stylesheet('<xsl:template match="/"><xsl:value-of select="name(/*)"/></xsl:template>')
+
+
+def _limited_doc_stylesheet(uri: str) -> bytes:
+    return stylesheet(
+        '<xsl:template name="xsl:initial-template">'
+        f"<xsl:value-of select=\"name(doc('{uri}')/*)\"/>"
+        "</xsl:template>"
+    )
+
+
+def _limit_cases(stylesheet_bytes: bytes) -> dict[str, tuple[int, bytes, bytes]]:
+    return {
+        "max_bytes": (
+            len(stylesheet_bytes),
+            b"<a/>" + b" " * (len(stylesheet_bytes) - 4),
+            b"<a/>" + b" " * (len(stylesheet_bytes) - 3),
+        ),
+        "max_depth": (3, b"<a><b><c/></b></a>", b"<a><b><c><d/></c></b></a>"),
+        "max_elements": (3, b"<a><b/><c/></a>", b"<a><b/><c/><d/></a>"),
+    }
+
+
+@pytest.mark.parametrize("field", ["max_bytes", "max_depth", "max_elements"])
+def test_initial_source_honors_processor_xml_limits(field):
+    source = _limited_initial_stylesheet()
+    limit, exact, over = _limit_cases(source)[field]
+    compiled = XsltProcessor(xml_limits=XmlLimits(**{field: limit})).compile(io.BytesIO(source))
+
+    assert compiled.transform(exact).principal_tree.string_value == "a"
+    with pytest.raises(ResourcePolicyError, match=f"{field}={limit}"):
+        compiled.transform(over)
+
+
+@pytest.mark.parametrize("field", ["max_bytes", "max_depth", "max_elements"])
+def test_runtime_doc_honors_processor_xml_limits(tmp_path, field):
+    path = tmp_path / "input.xml"
+    source = _limited_doc_stylesheet(path.as_uri())
+    limit, exact, over = _limit_cases(source)[field]
+    compiled = XsltProcessor(xml_limits=XmlLimits(**{field: limit})).compile(io.BytesIO(source))
+
+    path.write_bytes(exact)
+    assert compiled.transform().principal_tree.string_value == "a"
+    path.write_bytes(over)
+    with pytest.raises(ResourcePolicyError, match=f"{field}={limit}"):
+        compiled.transform()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<!DOCTYPE a><a/>",
+        b'<!DOCTYPE a [<!ENTITY e "x">]><a>&e;</a>',
+    ],
+)
+def test_initial_source_honors_strict_parser_policy(content):
+    compiled = XsltProcessor(xml_policy=XmlParserPolicy.strict()).compile(
+        io.BytesIO(_limited_initial_stylesheet())
+    )
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE declarations are forbidden"):
+        compiled.transform(content)
+    assert compiled.transform(b"<a/>").principal_tree.string_value == "a"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<!DOCTYPE a><a/>",
+        b'<!DOCTYPE a [<!ENTITY e "x">]><a>&e;</a>',
+    ],
+)
+def test_runtime_doc_honors_strict_parser_policy(tmp_path, content):
+    path = tmp_path / "input.xml"
+    path.write_bytes(content)
+    compiled = XsltProcessor(xml_policy=XmlParserPolicy.strict()).compile(
+        io.BytesIO(_limited_doc_stylesheet(path.as_uri()))
+    )
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE declarations are forbidden"):
+        compiled.transform()
+    path.write_bytes(b"<a/>")
+    assert compiled.transform().principal_tree.string_value == "a"
+
+
+def test_runtime_malformed_document_mapping_survives_parser_configuration(tmp_path):
+    path = tmp_path / "bad.xml"
+    path.write_bytes(b"<a>")
+    compiled = XsltProcessor(
+        xml_policy=XmlParserPolicy.strict(),
+        xml_limits=XmlLimits(max_bytes=10_000),
+    ).compile(io.BytesIO(_limited_doc_stylesheet(path.as_uri())))
+
+    with pytest.raises(XsltDynamicError) as caught:
+        compiled.transform()
+    assert caught.value.code == "FODC0002"
+    assert isinstance(caught.value.cause, PyXSDError)
+    assert not isinstance(caught.value.cause, ResourcePolicyError)
+
+
+def test_initial_malformed_document_mapping_survives_parser_configuration():
+    compiled = XsltProcessor(
+        xml_policy=XmlParserPolicy.strict(),
+        xml_limits=XmlLimits(max_bytes=10_000),
+    ).compile(io.BytesIO(_limited_initial_stylesheet()))
+
+    with pytest.raises(PyXSDError, match="malformed XML") as caught:
+        compiled.transform(b"<a>")
+    assert type(caught.value) is PyXSDError
+
+
+def _typed_source_stylesheet() -> bytes:
+    return stylesheet(
+        "<xsl:import-schema>"
+        f'<xs:schema xmlns:xs="{XSD_NS}">'
+        '<xs:element name="root" type="xs:string"/>'
+        "</xs:schema>"
+        "</xsl:import-schema>"
+        '<xsl:template match="/"><xsl:value-of select="string(/)"/></xsl:template>'
+    )
+
+
+@pytest.mark.parametrize("validation", ["strict", "lax"])
+def test_typed_capture_charges_the_original_source_once(validation):
+    compiled = XsltProcessor(
+        xml_limits=XmlLimits(max_bytes=1_000_000, max_depth=10, max_elements=100)
+    ).compile(io.BytesIO(_typed_source_stylesheet()))
+    source = b"<root>value</root>"
+
+    result = compiled.transform(
+        source,
+        validation=validation,
+        limits=ExecutionLimits(max_resource_bytes=len(source)),
+    )
+    assert result.principal_tree.string_value == "value"
+    with pytest.raises(XsltDynamicError) as caught:
+        compiled.transform(
+            source,
+            validation=validation,
+            limits=ExecutionLimits(max_resource_bytes=len(source) - 1),
+        )
+    assert_exhausted(
+        caught.value, "resource byte", "max_resource_bytes", len(source) - 1, len(source)
+    )

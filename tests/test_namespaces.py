@@ -7,7 +7,7 @@ compatibility.
 
 import xml.etree.ElementTree as ET
 from dataclasses import FrozenInstanceError
-from io import StringIO
+from io import BytesIO, StringIO
 
 import pytest
 
@@ -22,15 +22,18 @@ from pyxsd.namespaces import (
     NamespaceBindings,
     NamespaceContext,
     NamespaceError,
+    _ChargedReader,
     clark,
     local_name,
     local_part,
     namespace_of,
     parse_with_namespaces,
 )
+from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.schema import Schema
 from pyxsd.validation import IssueSeverity
 from pyxsd.writers.xml_tree_writer import XmlTreeWriter
+from pyxsd.xml_policy import XmlLimits
 from pyxsd.xsd_data_types import QName, qname_context, xsd_comparable_key, xsd_value_key
 
 
@@ -1629,3 +1632,118 @@ class TestMixedAttributeConflict:
             tmp_path,
         )
         assert not doc.report.has_errors
+
+
+class TestChargedNamespaceParsing:
+    """Optional byte charging observes actual reader chunks."""
+
+    def test_binary_and_text_streams_charge_utf8_octets(self) -> None:
+        xml = '<root xmlns="urn:charged">\u00e9</root>'
+        expected = len(xml.encode("utf-8"))
+        binary_charges: list[int] = []
+        binary_root = parse_with_namespaces(
+            BytesIO(xml.encode("utf-8")),
+            NamespaceContext(),
+            _charge_input=binary_charges.append,
+        )
+        assert binary_root.tag == "{urn:charged}root"
+        assert sum(binary_charges) == expected
+        assert all(count > 0 for count in binary_charges)
+
+        text_charges: list[int] = []
+        text_root = parse_with_namespaces(
+            StringIO(xml),
+            NamespaceContext(),
+            _charge_input=text_charges.append,
+        )
+        assert text_root.tag == "{urn:charged}root"
+        assert sum(text_charges) == expected
+        assert all(count > 0 for count in text_charges)
+
+    def test_explicit_short_reads_charge_each_returned_chunk(self) -> None:
+        xml = b'<root xmlns="urn:short"><item/></root>'
+
+        class ShortReader:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._offset = 0
+
+            def read(self, size: int = -1) -> bytes:
+                del size
+                if self._offset >= len(self._data):
+                    return b""
+                chunk = self._data[self._offset : self._offset + 3]
+                self._offset += len(chunk)
+                return chunk
+
+        charges: list[int] = []
+        root = parse_with_namespaces(
+            ShortReader(xml),
+            NamespaceContext(),
+            _charge_input=charges.append,
+        )
+        assert root.tag == "{urn:short}root"
+        assert len(charges) > 1
+        assert all(0 < count <= 3 for count in charges)
+        assert sum(charges) == len(xml)
+
+    def test_whole_reads_and_eof_charging(self) -> None:
+        charges: list[int] = []
+        reader = _ChargedReader(BytesIO(b"abcdef"), charges.append)
+        assert reader.read() == b"abcdef"
+        assert reader.read() == b""
+        assert charges == [6]
+
+        short_charges: list[int] = []
+        short = _ChargedReader(BytesIO(b"abcd"), short_charges.append)
+        assert short.read(2) == b"ab"
+        assert short.read(2) == b"cd"
+        assert short.read(2) == b""
+        assert short_charges == [2, 2]
+
+        text_charges: list[int] = []
+        text = _ChargedReader(StringIO("\u00e9x"), text_charges.append)
+        assert text.read() == "\u00e9x"
+        assert text.read() == ""
+        assert text_charges == [3]
+
+    def test_named_path_charges_reader_and_keeps_provenance(self, tmp_path) -> None:
+        document = tmp_path / "charged.xml"
+        data = b'<root xmlns="urn:path"/>'
+        document.write_bytes(data)
+        context = NamespaceContext()
+        charges: list[int] = []
+        root = parse_with_namespaces(
+            document,
+            context,
+            _charge_input=charges.append,
+        )
+        assert root.tag == "{urn:path}root"
+        assert sum(charges) == len(data)
+        assert all(count > 0 for count in charges)
+        assert context.root_source(root) == str(document)
+
+    def test_stream_provenance_keeps_the_original_source(self) -> None:
+        stream = BytesIO(b'<root xmlns="urn:stream"/>')
+        context = NamespaceContext()
+        charges: list[int] = []
+        root = parse_with_namespaces(stream, context, _charge_input=charges.append)
+        assert context.root_source(root) is stream
+        assert sum(charges) == len(b'<root xmlns="urn:stream"/>')
+
+    def test_byte_limit_still_applies_with_charging(self) -> None:
+        data = b"<root/>"
+        charges: list[int] = []
+        with pytest.raises(ResourcePolicyError, match="max_bytes=2"):
+            parse_with_namespaces(
+                BytesIO(data),
+                NamespaceContext(),
+                limits=XmlLimits(max_bytes=2),
+                _charge_input=charges.append,
+            )
+        assert sum(charges) == len(data)
+
+    def test_parsing_without_a_callback_is_unchanged(self) -> None:
+        context = NamespaceContext()
+        root = parse_with_namespaces(BytesIO(b'<root xmlns="urn:plain"/>'), context)
+        assert context.resolve(root, "x") == "{urn:plain}x"

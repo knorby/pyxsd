@@ -18,10 +18,11 @@ from typing import Any
 import pytest
 from tests.xslt.support import stylesheet as _shared_stylesheet
 
-from pyxsd.resource_policy import ResourceData
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schema import Schema
 from pyxsd.xdm import XdmAtomic
 from pyxsd.xdm.schema import SchemaPool
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xpath.engine import XPathEngine
 from pyxsd.xpath.environment import ExpressionEnvironment, XPathStaticContext
 from pyxsd.xslt import XsltInvocationError, XsltProcessor
@@ -2578,4 +2579,229 @@ def test_non_schema_aware_typed_mode_is_xtse1660() -> None:
             lambda: XsltProcessor(schema_aware=False).compile(io.BytesIO(_stylesheet(body)))
         )
         == "XTSE1660"
+    )
+
+
+# ---------------------------------------------------------------------------
+# XML parser policy and limits across typed source branches
+
+
+def _source_pool() -> SchemaPool:
+    return SchemaPool.from_schema(Schema.compile(io.BytesIO(INVOICE_XSD.encode())))
+
+
+def test_untyped_parse_typed_document_honors_xml_parse_controls() -> None:
+    from pyxsd.xdm.document import parse_typed_document
+    from pyxsd.xdm.nodes import XdmDocument
+
+    exact = b"<a><b/></a>"
+    document = parse_typed_document(
+        exact,
+        validation="strip",
+        _xml_policy=XmlParserPolicy.strict(),
+        _xml_limits=XmlLimits(max_depth=2, max_elements=2),
+    )
+    assert document.root_element.name == "a"
+
+    with pytest.raises(ResourcePolicyError, match="max_depth=2"):
+        parse_typed_document(
+            b"<a><b><c/></b></a>",
+            validation="strip",
+            _xml_limits=XmlLimits(max_depth=2),
+        )
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
+        parse_typed_document(
+            b"<!DOCTYPE a><a/>",
+            validation="strip",
+            _xml_policy=XmlParserPolicy.strict(),
+        )
+
+    preserved = XdmDocument.parse(b"<!DOCTYPE a><a><b/></a>")
+    assert (
+        parse_typed_document(
+            preserved,
+            validation="preserve",
+            _xml_policy=XmlParserPolicy.strict(),
+            _xml_limits=XmlLimits(max_depth=1),
+        )
+        is preserved
+    )
+
+    captured = XdmDocument.parse(TYPED_INVOICE)
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        parse_typed_document(
+            captured,
+            validation="strip",
+            _xml_limits=XmlLimits(max_depth=1),
+        )
+
+
+def test_strict_source_validation_honors_xml_policy_and_limits() -> None:
+    from pyxsd.xdm.document import parse_typed_document
+    from pyxsd.xdm.nodes import XdmDocument
+
+    pool = _source_pool()
+    exact = parse_typed_document(
+        TYPED_INVOICE,
+        schema_pool=pool,
+        validation="strict",
+        _xml_limits=XmlLimits(max_bytes=len(TYPED_INVOICE), max_depth=2, max_elements=2),
+    )
+    assert exact.root_element.type_name == f"{{{INVOICE}}}InvoiceType"
+    over = (
+        f'<inv:Invoice xmlns:inv="{INVOICE}"><amount>12.50</amount><note>extra</note></inv:Invoice>'
+    ).encode()
+    with pytest.raises(ResourcePolicyError, match="max_elements=2"):
+        parse_typed_document(
+            over,
+            schema_pool=pool,
+            validation="strict",
+            _xml_limits=XmlLimits(max_elements=2),
+        )
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
+        parse_typed_document(
+            b"<!DOCTYPE inv:Invoice><inv:Invoice xmlns:inv='urn:example:invoice'/>",
+            schema_pool=pool,
+            validation="strict",
+            _xml_policy=XmlParserPolicy.strict(),
+        )
+
+    captured = XdmDocument.parse(TYPED_INVOICE)
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        parse_typed_document(
+            captured,
+            schema_pool=pool,
+            validation="strict",
+            _xml_limits=XmlLimits(max_depth=1),
+        )
+
+    bound = schema_document("12.5")
+    preserved = parse_typed_document(
+        bound,
+        validation="preserve",
+        _xml_policy=XmlParserPolicy.strict(),
+        _xml_limits=XmlLimits(max_depth=1),
+    )
+    assert preserved is bound.to_xdm()
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        parse_typed_document(
+            bound,
+            schema_pool=pool,
+            validation="strict",
+            _xml_limits=XmlLimits(max_depth=1),
+        )
+
+
+def test_lax_unknown_root_source_honors_xml_policy_and_limits() -> None:
+    from pyxsd.xdm.document import parse_typed_document
+
+    pool = _source_pool()
+    unknown = (
+        f'<inv:Undeclared xmlns:inv="{INVOICE}"><inv:amount>12.50</inv:amount></inv:Undeclared>'
+    ).encode()
+    document = parse_typed_document(
+        unknown,
+        schema_pool=pool,
+        validation="lax",
+        _xml_limits=XmlLimits(max_bytes=len(unknown), max_depth=2, max_elements=2),
+    )
+    amount = next(node for node in document.root_element.children if node.kind.value == "element")
+    assert amount.type_name == f"{{{INVOICE}}}Amount"
+
+    over = (
+        f'<inv:Undeclared xmlns:inv="{INVOICE}">'
+        "<inv:amount>12.50</inv:amount><inv:amount>1</inv:amount>"
+        "</inv:Undeclared>"
+    ).encode()
+    with pytest.raises(ResourcePolicyError, match="max_elements=2"):
+        parse_typed_document(
+            over,
+            schema_pool=pool,
+            validation="lax",
+            _xml_limits=XmlLimits(max_elements=2),
+        )
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
+        parse_typed_document(
+            b"<!DOCTYPE inv:Undeclared><inv:Undeclared xmlns:inv='urn:example:invoice'/>",
+            schema_pool=pool,
+            validation="lax",
+            _xml_policy=XmlParserPolicy.strict(),
+        )
+
+
+def test_requested_type_source_honors_xml_policy_and_limits() -> None:
+    from pyxsd.xdm.document import parse_typed_document
+    from pyxsd.xdm.nodes import XdmDocument
+
+    pool = _source_pool()
+    source = f'<inv:amount xmlns:inv="{INVOICE}">12.5</inv:amount>'.encode()
+    document = parse_typed_document(
+        source,
+        schema_pool=pool,
+        type_name=f"{{{INVOICE}}}Amount",
+        _xml_limits=XmlLimits(max_bytes=len(source), max_depth=1, max_elements=1),
+    )
+    assert document.root_element.type_name == f"{{{INVOICE}}}Amount"
+
+    over = f'<inv:amount xmlns:inv="{INVOICE}"><x>12.5</x></inv:amount>'.encode()
+    with pytest.raises(ResourcePolicyError, match="max_elements=1"):
+        parse_typed_document(
+            over,
+            schema_pool=pool,
+            type_name=f"{{{INVOICE}}}Amount",
+            _xml_limits=XmlLimits(max_elements=1),
+        )
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
+        parse_typed_document(
+            b"<!DOCTYPE inv:amount><inv:amount xmlns:inv='urn:example:invoice'>12.5</inv:amount>",
+            schema_pool=pool,
+            type_name=f"{{{INVOICE}}}Amount",
+            _xml_policy=XmlParserPolicy.strict(),
+        )
+
+    captured = XdmDocument.parse(TYPED_INVOICE)
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        parse_typed_document(
+            captured,
+            schema_pool=pool,
+            type_name=f"{{{INVOICE}}}InvoiceType",
+            _xml_limits=XmlLimits(max_depth=1),
+        )
+    bound = schema_document("12.5")
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        parse_typed_document(
+            bound,
+            schema_pool=pool,
+            type_name=f"{{{INVOICE}}}InvoiceType",
+            _xml_limits=XmlLimits(max_depth=1),
+        )
+
+
+def test_xml_limits_preserve_typed_input_error_codes() -> None:
+    limits = XmlLimits(max_bytes=1_000_000, max_depth=100, max_elements=10_000)
+    strict = XsltProcessor(validation="strict", xml_limits=limits).compile(
+        io.BytesIO(_typed_invoice_stylesheet())
+    )
+    invalid = (
+        f'<inv:Invoice xmlns:inv="{INVOICE}"><amount>not-a-number</amount></inv:Invoice>'
+    ).encode()
+    assert _error_code(lambda: strict.transform(invalid)) == "XTTE1510"
+
+    unknown = (
+        f'<inv:NotDeclared xmlns:inv="{INVOICE}"><inv:amount>1</inv:amount></inv:NotDeclared>'
+    ).encode()
+    assert _error_code(lambda: strict.transform(unknown)) == "XTTE1512"
+
+    lax = XsltProcessor(validation="lax", xml_limits=limits).compile(
+        io.BytesIO(_typed_invoice_stylesheet())
+    )
+    lax_invalid = (
+        f'<inv:Invoice xmlns:inv="{INVOICE}"><amount>bad</amount></inv:Invoice>'
+    ).encode()
+    assert _error_code(lambda: lax.transform(lax_invalid)) == "XTTE1515"
+
+    type_source = f'<inv:amount xmlns:inv="{INVOICE}"><x>12.5</x></inv:amount>'.encode()
+    assert (
+        _error_code(lambda: strict.transform(type_source, validation_type="inv:Amount"))
+        == "XTTE1540"
     )

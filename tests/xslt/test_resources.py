@@ -6,9 +6,11 @@ from types import MappingProxyType
 import pytest
 from tests.xslt.support import stylesheet, transform
 
+from pyxsd.exceptions import PyXSDError
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError, validate_purpose
 from pyxsd.xdm import XdmAtomic
 from pyxsd.xdm.nodes import XdmDocument
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xslt import XsltProcessor
 from pyxsd.xslt.compiler.static import SpaceRule
 from pyxsd.xslt.errors import XsltDynamicError
@@ -1079,3 +1081,122 @@ def test_text_resource_budget_alarm_is_not_converted() -> None:
     resources = DocumentResources({}, policy=Policy())
     with pytest.raises(TimeoutError, match="budget expired"):
         resources.read_text("urn:test:text", base=None)
+
+
+class _RecordingPolicy:
+    def __init__(self, mapping: dict[str, bytes]) -> None:
+        self.mapping = dict(mapping)
+        self.reads: list[tuple[str, str | None, str]] = []
+
+    def read(self, source, *, base, purpose):
+        self.reads.append((source, base, purpose))
+        return ResourceData(source, self.mapping[source])
+
+
+@pytest.mark.parametrize(
+    ("field", "limit", "exact", "over"),
+    [
+        ("max_bytes", 8, b"<a/>    ", b"<a/>     "),
+        ("max_depth", 2, b"<a><b/></a>", b"<a><b><c/></b></a>"),
+        ("max_elements", 2, b"<a><b/></a>", b"<a><b/><c/></a>"),
+    ],
+)
+def test_application_policy_documents_honor_xml_limits(field, limit, exact, over) -> None:
+    policy = _RecordingPolicy({"urn:exact": exact, "urn:over": over})
+    resources = DocumentResources(
+        {},
+        policy=policy,
+        _xml_limits=XmlLimits(**{field: limit}),
+    )
+
+    assert resources.resolve("urn:exact", base=None).root_element.name == "a"
+    with pytest.raises(ResourcePolicyError, match=f"{field}={limit}"):
+        resources.resolve("urn:over", base=None)
+    assert [read[0] for read in policy.reads] == ["urn:exact", "urn:over"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<!DOCTYPE a><a/>",
+        b'<!DOCTYPE a [<!ENTITY e "x">]><a>&e;</a>',
+    ],
+)
+def test_application_policy_documents_honor_strict_parser_policy(content) -> None:
+    policy = _RecordingPolicy({"urn:doc": content})
+    resources = DocumentResources(
+        {},
+        policy=policy,
+        _xml_policy=XmlParserPolicy.strict(),
+    )
+
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE declarations are forbidden"):
+        resources.resolve("urn:doc", base=None)
+    policy.mapping["urn:doc"] = b"<a/>"
+    assert resources.resolve("urn:doc", base=None).root_element.name == "a"
+
+
+def test_application_policy_malformed_document_stays_fodc0002_under_parser_configuration() -> None:
+    policy = _RecordingPolicy({"urn:bad": b"<doc>"})
+    resources = DocumentResources(
+        {},
+        policy=policy,
+        _xml_policy=XmlParserPolicy.strict(),
+        _xml_limits=XmlLimits(max_bytes=100),
+    )
+
+    with pytest.raises(XsltDynamicError) as caught:
+        resources.resolve("urn:bad", base=None)
+    assert caught.value.code == "FODC0002"
+    assert isinstance(caught.value.cause, PyXSDError)
+    assert not isinstance(caught.value.cause, ResourcePolicyError)
+
+
+def test_cached_document_skips_reread_reparse_and_second_resource_charge(monkeypatch) -> None:
+    from pyxsd.xslt.runtime import resources as resources_module
+
+    content = b"<root><child/></root>"
+    policy = _RecordingPolicy({"urn:cached": content})
+    budget = ExecutionBudget(ExecutionLimits(max_resource_bytes=len(content)))
+    limits = XmlLimits(max_elements=2)
+    resources = DocumentResources(
+        {},
+        policy=policy,
+        budget=budget,
+        _xml_policy=XmlParserPolicy.strict(),
+        _xml_limits=limits,
+    )
+    calls = []
+    actual = resources_module.parse_typed_document
+
+    def record(*args, **kwargs):
+        calls.append((args, kwargs))
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(resources_module, "parse_typed_document", record)
+
+    first = resources.resolve("urn:cached", base=None)
+    second = resources.resolve("urn:cached", base=None)
+    resources.resolve("urn:cached", base=None, package="urn:other")
+
+    assert first is second
+    assert [read[0] for read in policy.reads] == ["urn:cached"]
+    assert len(calls) == 1
+    assert calls[0][1]["_xml_policy"] == XmlParserPolicy.strict()
+    assert calls[0][1]["_xml_limits"] == limits
+    assert budget.resource_bytes == len(content)
+
+
+def test_document_resource_budget_alarm_is_not_converted_under_parser_configuration() -> None:
+    class Policy:
+        def read(self, source, *, base, purpose):
+            raise TimeoutError("budget expired")
+
+    resources = DocumentResources(
+        {},
+        policy=Policy(),
+        _xml_policy=XmlParserPolicy.strict(),
+        _xml_limits=XmlLimits(max_bytes=100),
+    )
+    with pytest.raises(TimeoutError, match="budget expired"):
+        resources.resolve("urn:doc", base=None)
