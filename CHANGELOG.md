@@ -127,6 +127,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 - A detached deep copy resolves an element's relative `xml:base` against the
   copy construction site, while copied elements without `xml:base` keep their
   source base URI.
+- XSLT keys now apply backwards-compatible string comparison key-wide when any
+  non-composite declaration has XSLT 1.0 behavior, compare `xs:untypedAtomic`
+  key operands as strings, and resolve datatype-less built-in atomics
+  consistently.
 
 ## [1.5.0] - 2026-12-04
 
