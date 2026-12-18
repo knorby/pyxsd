@@ -30,6 +30,7 @@ from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.namespaces import XML_NS, XSD_NS, XSI_NS, clark, local_name
 from pyxsd.source_spans import SourceIndex, SourceSpan
 from pyxsd.xdm.values import XdmAtomic, XdmItem, XdmSequence
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy, configure_expat_security
 
 __all__ = [
     "NodeKind",
@@ -518,6 +519,8 @@ class XdmDocument(XdmNode):
         base_uri: str | None = None,
         source_name: str | None = None,
         _charge_input: Callable[[int], None] | None = None,
+        _xml_policy: XmlParserPolicy | None = None,
+        _xml_limits: XmlLimits | None = None,
     ) -> XdmDocument:
         """Parse a path, bytes-like object, or readable stream into a document.
 
@@ -525,14 +528,24 @@ class XdmDocument(XdmNode):
         consumes.  Passing one lets a caller reuse an already-built index; it
         must describe the same revision of the source.  *document_uri* and
         *base_uri* default from a path-like source, and *schema_pool* is
-        retained for the schema-aware annotation layer.
+        retained for the schema-aware annotation layer.  Private
+        *_xml_policy* and *_xml_limits* configure declaration guards and
+        structural budgets at this parse seam; a supplied source index keeps
+        its provenance and is not replaced, while its semantic parser still
+        installs the selected declaration guards.
         """
-        content, natural_name = _read_source(source, charge=_charge_input)
+        max_bytes = None if _xml_limits is None else _xml_limits.max_bytes
+        content, natural_name = _read_source(source, max_bytes=max_bytes, charge=_charge_input)
         if source_name is None:
             source_name = natural_name
         if source_index is None:
             data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-            source_index = SourceIndex(source_name or "<memory>", data)
+            source_index = SourceIndex(
+                source_name or "<memory>",
+                data,
+                policy=_xml_policy,
+                limits=_xml_limits,
+            )
         if source_name is None:
             source_name = source_index.source
         if document_uri is None:
@@ -558,6 +571,8 @@ class XdmDocument(XdmNode):
         parser.CharacterDataHandler = builder.characters
         parser.CommentHandler = builder.comment
         parser.ProcessingInstructionHandler = builder.processing_instruction
+        effective_policy = XmlParserPolicy.default() if _xml_policy is None else _xml_policy
+        configure_expat_security(parser, effective_policy)
         try:
             parser.Parse(content, True)
         except expat.ExpatError as exc:

@@ -27,9 +27,11 @@ from pyxsd.namespaces import parse_with_namespaces
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schema import Schema
 from pyxsd.xdm.annotations import occurrence_capture_active
+from pyxsd.xdm.document import parse_typed_document
 from pyxsd.xdm.errors import XdmInputError
 from pyxsd.xdm.nodes import NodeKind, XdmDocument
-from pyxsd.xml_policy import XmlLimits
+from pyxsd.xdm.schema import SchemaPool
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 XSD_NS = "http://www.w3.org/2001/XMLSchema"
 
@@ -621,3 +623,49 @@ def test_uncaptured_resource_policy_document_fails_clearly():
 
     with pytest.raises(XdmInputError, match="capture_xdm=True"):
         schema.parse(io.StringIO(INPUT)).to_xdm()
+
+
+@pytest.mark.parametrize("validation", ["strict", "lax"])
+def test_parse_typed_document_limits_capture_and_charges_once(validation):
+    pool = SchemaPool.from_schema(_schema())
+    content = INPUT.encode("utf-8")
+    charges: list[int] = []
+
+    document = parse_typed_document(
+        _GuardedStream(content),
+        schema_pool=pool,
+        validation=validation,
+        _charge_input=charges.append,
+        _xml_limits=XmlLimits(
+            max_bytes=len(content),
+            max_depth=3,
+            max_elements=5,
+        ),
+    )
+
+    assert document.root_element.name == "catalog"
+    assert charges == [len(content)]
+
+
+def test_parse_typed_document_caps_lax_capture_read_at_max_bytes():
+    stream = _GuardedStream(b"<catalog/>" + b" " * 64)
+
+    with pytest.raises(ResourcePolicyError, match="max_bytes=8"):
+        parse_typed_document(
+            stream,
+            validation="lax",
+            _xml_limits=XmlLimits(max_bytes=8),
+        )
+
+    assert stream.consumed == 9
+
+
+def test_parse_typed_document_reparse_uses_the_selected_parser_policy():
+    captured = XdmDocument.parse(b"<!DOCTYPE catalog><catalog/>")
+
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE"):
+        parse_typed_document(
+            captured,
+            validation="lax",
+            _xml_policy=XmlParserPolicy.strict(),
+        )

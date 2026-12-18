@@ -326,6 +326,7 @@ from pyxsd.xslt.serialization.parameters import expand_qname_list
 
 if TYPE_CHECKING:
     from pyxsd.relaxng import RelaxNGSchema
+    from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
     from pyxsd.xslt.adapter import XsltDocumentTransform
 
 __all__ = [
@@ -5760,6 +5761,8 @@ def _prepare_invocation(
             namespaces=package.namespaces,
             space_rules=stylesheet._space_rules.get(package.name, ()),
             budget=budget,
+            _xml_policy=stylesheet.processor.xml_policy,
+            _xml_limits=stylesheet.processor.xml_limits,
         )
 
     explicit_global: XdmItem | None = None
@@ -5866,6 +5869,8 @@ def _source_inputs(
     namespaces: Mapping[str, str] | None = None,
     space_rules: Sequence[SpaceRule] = (),
     budget: ExecutionBudget | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> tuple[XdmSequence, XdmItem | None]:
     annotations = "unspecified" if input_type_annotations is None else input_type_annotations
 
@@ -5882,6 +5887,8 @@ def _source_inputs(
                 if budget is not None and budget.limits.max_resource_bytes is not None
                 else None
             ),
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
         )
         return apply_source_space_rules(document, rules=space_rules)
 
@@ -5920,6 +5927,8 @@ def _typed_source(
     input_type_annotations: str,
     namespaces: Mapping[str, str],
     charge_input: Callable[[int], None] | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
     """Parse one source input, converting validation failures to XSLT codes."""
     from pyxsd.xdm.document import DocumentValidationError, parse_typed_document
@@ -5946,6 +5955,8 @@ def _typed_source(
             input_type_annotations=input_type_annotations,
             type_name=type_name,
             _charge_input=charge_input,
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
         )
     except DocumentValidationError as exc:
         code = {
@@ -6516,6 +6527,8 @@ class _Invocation(Transformation):
             validation_type=validation_type,
             input_type_annotations=options.input_type_annotations or "unspecified",
             space_rules=stylesheet._space_rules,
+            _xml_policy=stylesheet.processor.xml_policy,
+            _xml_limits=stylesheet.processor.xml_limits,
         )
         self._accumulator_matchers: dict[int, PatternMatcher] = {}
         self.accumulators = create_accumulator_manager(self)

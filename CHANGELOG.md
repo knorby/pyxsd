@@ -143,6 +143,12 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   local files and a resource policy's returned payloads, now charge each actual
   read once to the active `max_resource_bytes` budget. Top-level compilation,
   inline schema content, and compiled-artifact cache hits stay uncharged.
+- XSLT source parsing now applies the processor's `xml_policy` and `xml_limits`
+  snapshot to initial inputs and runtime `document()`/`xsl:source-document`
+  resources, including typed and cached paths. Parser policy and structural
+  rejections stay `ResourcePolicyError`, malformed XML keeps its existing
+  mapping, validation codes are unchanged, and each source still charges
+  `max_resource_bytes` once.
 
 ## [1.5.0] - 2026-12-04
 

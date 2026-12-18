@@ -48,6 +48,7 @@ from pyxsd.xdm.nodes import (
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle avoidance for type checking
     from pyxsd.xdm.schema import SchemaPool
+    from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 __all__ = [
     "CaptureSource",
@@ -432,6 +433,8 @@ def parse_typed_document(
     base_uri: str | None = None,
     source_name: str | None = None,
     _charge_input: Callable[[int], None] | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
     """Parse one source document under an explicit validation mode.
 
@@ -441,7 +444,9 @@ def parse_typed_document(
     compiled pyxsd schemas in *schema_pool*; ``lax`` validates a known
     descendant declaration when the root itself is undeclared.  ``type_name``
     validates the root against one in-scope type independently of the
-    validation mode.
+    validation mode.  Private *_xml_policy* and *_xml_limits* configure every
+    parse the selected branch performs, including a grounded-copy reparse,
+    without changing when a pre-captured document is reparsed.
 
     A pre-captured :class:`~pyxsd.xdm.nodes.XdmDocument` is never reparsed
     unless validation or type assessment requires it; an already-bound
@@ -466,6 +471,8 @@ def parse_typed_document(
             base_uri=base_uri,
             source_name=source_name,
             charge_input=_charge_input,
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
         )
 
     if isinstance(source, XdmDocument):
@@ -478,9 +485,17 @@ def parse_typed_document(
                 document_uri=document_uri,
                 base_uri=base_uri,
                 source_name=source_name,
+                _xml_policy=_xml_policy,
+                _xml_limits=_xml_limits,
             )
         if strip:
-            return strip_type_annotations(_untyped_copy(source))
+            return strip_type_annotations(
+                _untyped_copy(
+                    source,
+                    _xml_policy=_xml_policy,
+                    _xml_limits=_xml_limits,
+                )
+            )
         return source
 
     from pyxsd.document import Document
@@ -496,9 +511,17 @@ def parse_typed_document(
                 document_uri=document_uri if document_uri is not None else document.document_uri,
                 base_uri=base_uri if base_uri is not None else document.base_uri,
                 source_name=source_name,
+                _xml_policy=_xml_policy,
+                _xml_limits=_xml_limits,
             )
         if strip:
-            return strip_type_annotations(_untyped_copy(document))
+            return strip_type_annotations(
+                _untyped_copy(
+                    document,
+                    _xml_policy=_xml_policy,
+                    _xml_limits=_xml_limits,
+                )
+            )
         return document
 
     if validation in ("strict", "lax"):
@@ -511,6 +534,8 @@ def parse_typed_document(
             base_uri=base_uri,
             source_name=source_name,
             charge_input=_charge_input,
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
         )
 
     document = XdmDocument.parse(
@@ -520,6 +545,8 @@ def parse_typed_document(
         base_uri=base_uri,
         source_name=source_name,
         _charge_input=_charge_input,
+        _xml_policy=_xml_policy,
+        _xml_limits=_xml_limits,
     )
     if strip:
         strip_type_annotations(document)
@@ -536,15 +563,24 @@ def _validated_document(
     base_uri: str | None,
     source_name: str | None,
     charge_input: Callable[[int], None] | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
     """Validate *source* through one pool schema and return its grounded tree."""
-    captured = _capture_source(source, charge_input=charge_input)
+    captured = _capture_source(
+        source,
+        charge_input=charge_input,
+        _xml_policy=_xml_policy,
+        _xml_limits=_xml_limits,
+    )
     target = _grounded_copy(
         captured,
         schema_pool=schema_pool,
         document_uri=document_uri,
         base_uri=base_uri,
         source_name=source_name,
+        _xml_policy=_xml_policy,
+        _xml_limits=_xml_limits,
     )
     root = target.root_element
     adapter = schema_pool.get_element(root.name) if schema_pool is not None else None
@@ -576,8 +612,13 @@ def _validated_document(
 
 
 def _capture_source(
-    source: Any, *, charge_input: Callable[[int], None] | None = None
+    source: Any,
+    *,
+    charge_input: Callable[[int], None] | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> CaptureSource | _ElementCaptureDocument:
+    del _xml_policy  # The policy applies when _grounded_copy parses the capture.
     if isinstance(source, _ElementCaptureDocument):
         return source
     if isinstance(source, XdmDocument):
@@ -585,7 +626,8 @@ def _capture_source(
             source.source_index.content,
             source_name=source.source_name,
         )
-    return CaptureSource.from_input(source, _charge_input=charge_input)
+    max_bytes = None if _xml_limits is None else _xml_limits.max_bytes
+    return CaptureSource.from_input(source, max_bytes=max_bytes, _charge_input=charge_input)
 
 
 def _grounded_copy(
@@ -595,6 +637,8 @@ def _grounded_copy(
     document_uri: str | None,
     base_uri: str | None,
     source_name: str | None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
     if isinstance(captured, _ElementCaptureDocument):
         return _copy_element_capture(
@@ -610,6 +654,8 @@ def _grounded_copy(
         document_uri=document_uri if document_uri is not None else captured.document_uri,
         base_uri=base_uri if base_uri is not None else document_uri,
         schema_pool=schema_pool,
+        _xml_policy=_xml_policy,
+        _xml_limits=_xml_limits,
     )
 
 
@@ -645,6 +691,8 @@ def _type_validated_document(
     base_uri: str | None,
     source_name: str | None,
     charge_input: Callable[[int], None] | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
     """Validate the actual root occurrence against the requested type."""
     if type_name == _XSD_UNTYPED:
@@ -655,6 +703,8 @@ def _type_validated_document(
                 base_uri=base_uri,
                 source_name=source_name,
                 charge_input=charge_input,
+                _xml_policy=_xml_policy,
+                _xml_limits=_xml_limits,
             )
         )
     document = _untyped_document(
@@ -663,6 +713,8 @@ def _type_validated_document(
         base_uri=base_uri,
         source_name=source_name,
         charge_input=charge_input,
+        _xml_policy=_xml_policy,
+        _xml_limits=_xml_limits,
     )
     root = document.root_element
     if type_name == _XSD_ANY_TYPE:
@@ -697,19 +749,31 @@ def _untyped_document(
     base_uri: str | None,
     source_name: str | None,
     charge_input: Callable[[int], None] | None = None,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
     if isinstance(source, XdmDocument):
-        return _untyped_copy(source)
+        return _untyped_copy(
+            source,
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
+        )
     from pyxsd.document import Document
 
     if isinstance(source, Document):
-        return _untyped_copy(source.to_xdm())
+        return _untyped_copy(
+            source.to_xdm(),
+            _xml_policy=_xml_policy,
+            _xml_limits=_xml_limits,
+        )
     return XdmDocument.parse(
         source,
         document_uri=document_uri,
         base_uri=base_uri,
         source_name=source_name,
         _charge_input=charge_input,
+        _xml_policy=_xml_policy,
+        _xml_limits=_xml_limits,
     )
 
 
@@ -737,7 +801,12 @@ def _copy_subtree_annotations(origin: XdmNode, destination: XdmNode) -> None:
         stack.extend(zip(source_children, target_children, strict=True))
 
 
-def _untyped_copy(document: XdmDocument) -> XdmDocument:
+def _untyped_copy(
+    document: XdmDocument,
+    *,
+    _xml_policy: XmlParserPolicy | None = None,
+    _xml_limits: XmlLimits | None = None,
+) -> XdmDocument:
     """Ground a fresh untyped tree for the same captured revision.
 
     The caller's captured document is never mutated: two transformations of
@@ -758,6 +827,8 @@ def _untyped_copy(document: XdmDocument) -> XdmDocument:
         document_uri=document.document_uri,
         base_uri=document.base_uri,
         schema_pool=document.schema_pool,
+        _xml_policy=_xml_policy,
+        _xml_limits=_xml_limits,
     )
 
 

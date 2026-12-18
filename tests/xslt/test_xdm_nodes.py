@@ -17,6 +17,7 @@ import pytest
 
 from pyxsd.exceptions import PyXSDError
 from pyxsd.locations import IssueLocation, PathStep
+from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.source_spans import SourceIndex, SourceSpan
 from pyxsd.xdm import XdmAtomic, as_xdm
 from pyxsd.xdm.nodes import (
@@ -26,6 +27,7 @@ from pyxsd.xdm.nodes import (
     XdmDocument,
     XdmNode,
 )
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 XSD_NS = "http://www.w3.org/2001/XMLSchema"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
@@ -767,3 +769,86 @@ def test_malformed_xml_raises_pyxsd_error(tmp_path: Path) -> None:
     valid_index = SourceIndex("valid.xml", b"<r/>")
     with pytest.raises(PyXSDError, match="malformed XML"):
         XdmDocument.parse(b"<r>", source_index=valid_index)
+
+
+@pytest.mark.parametrize(
+    ("limits", "accepted", "rejected", "message"),
+    [
+        (XmlLimits(max_bytes=4), b"<a/>", b"<a/> ", "max_bytes=4"),
+        (XmlLimits(max_depth=2), b"<a><b/></a>", b"<a><b><c/></b></a>", "max_depth=2"),
+        (XmlLimits(max_elements=2), b"<a><b/></a>", b"<a><b/><c/></a>", "max_elements=2"),
+    ],
+)
+def test_xdm_document_parse_honors_xml_limits(limits, accepted, rejected, message):
+    document = XdmDocument.parse(accepted, _xml_limits=limits)
+
+    assert document.root_element.name == "a"
+    with pytest.raises(ResourcePolicyError, match=message):
+        XdmDocument.parse(rejected, _xml_limits=limits)
+
+
+def test_xdm_document_parse_caps_stream_read_at_max_bytes():
+    class CountingReader:
+        def __init__(self, content: bytes) -> None:
+            self._content = content
+            self.position = 0
+            self.consumed = 0
+
+        def read(self, size: int = -1) -> bytes:
+            if size < 0:
+                size = len(self._content) - self.position
+            chunk = self._content[self.position : self.position + size]
+            self.position += len(chunk)
+            self.consumed += len(chunk)
+            return chunk
+
+    stream = CountingReader(b"<r/>" + b" " * 64)
+
+    with pytest.raises(ResourcePolicyError, match="max_bytes=4"):
+        XdmDocument.parse(stream, _xml_limits=XmlLimits(max_bytes=4))
+    assert stream.consumed == 5
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<!DOCTYPE r><r/>",
+        b'<!DOCTYPE r [<!ENTITY e "x">]><r>&e;</r>',
+    ],
+)
+def test_xdm_document_parse_strict_policy_rejects_declarations(content):
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE declarations are forbidden"):
+        XdmDocument.parse(content, _xml_policy=XmlParserPolicy.strict())
+    permitted = XdmDocument.parse(b"<r/>", _xml_policy=XmlParserPolicy.strict())
+    assert permitted.root_element.name == "r"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<!DOCTYPE r><r/>",
+        b'<!DOCTYPE r [<!ENTITY e "x">]><r>&e;</r>',
+    ],
+)
+def test_xdm_document_parse_strict_policy_guards_semantic_expat_with_index(content):
+    index = SourceIndex("given.xml", content)
+
+    with pytest.raises(ResourcePolicyError, match="DOCTYPE declarations are forbidden"):
+        XdmDocument.parse(content, source_index=index, _xml_policy=XmlParserPolicy.strict())
+
+
+def test_xdm_document_parse_preserves_supplied_index_provenance_with_parser_controls():
+    content = b"<r><a/></r>"
+    index = SourceIndex("given.xml", content)
+
+    document = XdmDocument.parse(
+        content,
+        source_index=index,
+        _xml_policy=XmlParserPolicy.default(),
+        _xml_limits=XmlLimits(max_bytes=len(content), max_depth=2, max_elements=2),
+    )
+
+    assert document.source_index is index
+    assert document.root_element.source_location() == IssueLocation(
+        "given.xml", (PathStep("r", 1),)
+    )

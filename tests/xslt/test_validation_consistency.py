@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.schema import Schema
 from pyxsd.xdm.document import DocumentValidationError, parse_typed_document
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
@@ -26,6 +27,7 @@ from pyxsd.xdm.validation import (
     validate_document,
     validate_occurrence,
 )
+from pyxsd.xml_policy import XmlLimits
 from pyxsd.xslt import XsltProcessor
 
 XSLT_NS = "http://www.w3.org/1999/XSL/Transform"
@@ -809,3 +811,117 @@ def test_concurrent_occurrence_validation() -> None:
             future.result()
 
     assert failures == []
+
+
+# ---------------------------------------------------------------------------
+# XML parser limits before validation assessment
+
+
+def test_source_parsing_honors_xml_limits_before_validation_assessment() -> None:
+    _, pool = _schema_and_pool()
+    limits = XmlLimits(max_bytes=len(COMPLEX_SOURCE), max_depth=3, max_elements=3)
+
+    strict = parse_typed_document(
+        COMPLEX_SOURCE,
+        schema_pool=pool,
+        validation="strict",
+        _xml_limits=limits,
+    )
+    typed = parse_typed_document(
+        COMPLEX_SOURCE,
+        schema_pool=pool,
+        type_name=INVOICE_TYPE,
+        _xml_limits=limits,
+    )
+    assert strict.root_element.type_name == INVOICE_TYPE
+    assert typed.root_element.type_name == INVOICE_TYPE
+
+    deep = (
+        f'<c:Invoice xmlns:c="{CONSISTENCY}"><c:line code="1">'
+        "<c:value><c:deep/></c:value></c:line></c:Invoice>"
+    ).encode()
+    with pytest.raises(ResourcePolicyError, match="max_depth=3"):
+        parse_typed_document(
+            deep,
+            schema_pool=pool,
+            validation="strict",
+            _xml_limits=XmlLimits(max_depth=3),
+        )
+
+    over = (
+        f'<c:Invoice xmlns:c="{CONSISTENCY}">'
+        '<c:line code="1"><c:value>12.50</c:value></c:line>'
+        '<c:line code="2"><c:value>1</c:value></c:line>'
+        "</c:Invoice>"
+    ).encode()
+    with pytest.raises(ResourcePolicyError, match="max_elements=3"):
+        parse_typed_document(
+            over,
+            schema_pool=pool,
+            type_name=INVOICE_TYPE,
+            _xml_limits=XmlLimits(max_elements=3),
+        )
+
+
+def test_lax_unknown_root_honors_xml_limits() -> None:
+    _, pool = _schema_and_pool()
+    source = (
+        f'<c:Undeclared xmlns:c="{CONSISTENCY}"><c:amount>12.50</c:amount></c:Undeclared>'
+    ).encode()
+
+    document = parse_typed_document(
+        source,
+        schema_pool=pool,
+        validation="lax",
+        _xml_limits=XmlLimits(max_bytes=len(source), max_depth=2, max_elements=2),
+    )
+    amount = next(node for node in document.root_element.children if node.kind is NodeKind.ELEMENT)
+    assert amount.type_name == AMOUNT_TYPE
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        parse_typed_document(
+            source,
+            schema_pool=pool,
+            validation="lax",
+            _xml_limits=XmlLimits(max_depth=1),
+        )
+
+
+def test_limited_source_keeps_validation_reasons() -> None:
+    _, pool = _schema_and_pool()
+    invalid = (
+        f'<c:Invoice xmlns:c="{CONSISTENCY}"><c:line code="1">'
+        "<c:value>bad</c:value></c:line></c:Invoice>"
+    ).encode()
+    with pytest.raises(DocumentValidationError) as caught:
+        parse_typed_document(
+            invalid,
+            schema_pool=pool,
+            validation="strict",
+            _xml_limits=XmlLimits(
+                max_bytes=len(invalid),
+                max_depth=3,
+                max_elements=3,
+            ),
+        )
+    assert caught.value.reason == "invalid"
+
+    invalid_type = f'<c:amount xmlns:c="{CONSISTENCY}">bad</c:amount>'.encode()
+    with pytest.raises(DocumentValidationError) as caught:
+        parse_typed_document(
+            invalid_type,
+            schema_pool=pool,
+            type_name=AMOUNT_TYPE,
+            _xml_limits=XmlLimits(
+                max_bytes=len(invalid_type),
+                max_depth=1,
+                max_elements=1,
+            ),
+        )
+    assert caught.value.reason == "type"
+    with pytest.raises(ResourcePolicyError, match="max_bytes="):
+        parse_typed_document(
+            invalid_type,
+            schema_pool=pool,
+            type_name=AMOUNT_TYPE,
+            _xml_limits=XmlLimits(max_bytes=len(invalid_type) - 1),
+        )
