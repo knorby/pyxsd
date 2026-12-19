@@ -445,10 +445,10 @@ untouched, and an override of one revision never extends to the next.
 
 ### Locks follow the selection
 
-A lock records the formula, an optional implementation, the records, steps,
-resources, and contributing manifests of one selection. It never records a
-provider release, an executable, or an environment. Pass the same catalog
-options to every lock command:
+A lock records the formula, an optional implementation, and the selection's
+records, steps, formula-declared resources, and contributing manifests.
+It never records a provider release, an executable, or an environment.
+Pass the same catalog options to every lock command:
 
 ```sh
 pyxsd catalog lock create ingredient.lock.json \
@@ -466,16 +466,20 @@ current resource views from `Catalog.fetch`. MCP uses `pyxsd_catalog_lock`
 with action `create`, `verify`, or `update`, passing `formula`,
 `implementation`, `lock_json`, and the resource `refs` an update needs. All
 three record the same lock for the same selection and manifest identities.
+Lock verification checks the resource records in that selection. A stylesheet
+named only in transform settings is outside the lock's resource list; its
+bytes are checked against the resource pin when the transform runs.
 
 Verification never rewrites the lock:
 
 - A new distribution version of a contributing manifest is informational.
   `verify` reports the `distribution_version` change and `update` records it.
 - Changed bytes or `manifest_revision` of a contributing manifest, a changed
-  record, resource, or step order, a removed override, and a removed
-  implementation are stale (`lock-stale`; exit 3 on the CLI). Review the
-  change, then run `pyxsd catalog lock update LOCK REF...` or the matching
-  Python and MCP calls. An update keeps the locked formula and
+  record (including a formula-declared resource record), reordered steps, a
+  removed override, or a removed implementation makes the lock stale
+  (`lock-stale`; exit 3 on the CLI). Review the change, then run
+  `pyxsd catalog lock update LOCK REF...` or the matching Python and MCP
+  calls. An update keeps the locked formula and
   implementation: it never selects another implementation, and a lock whose
   implementation is gone cannot be updated.
 - A manifest that contributes nothing to the selection is not recorded and

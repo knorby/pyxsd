@@ -55,10 +55,21 @@ assert root.kind is NodeKind.ELEMENT
 assert root.children[0] is root.children[0]
 ```
 
-The supported node imports are `NodeKind`, `XdmDocument`, and `XdmNode` from
-`pyxsd.xdm`. Deep modules such as `pyxsd.xdm.nodes`, `pyxsd.xdm.document`,
-and `pyxsd.xdm.schema` are implementation modules, not supported import
-paths. The same rule applies to value and namespace constants: import
+Import `NodeKind`, `XdmDocument`, and `XdmNode` from `pyxsd.xdm`.
+Use {py:func}`pyxsd.xdm.element_from_xdm` to copy an element subtree into
+an ElementTree element. The copy keeps attributes, element children, and
+character data, and omits comments and processing instructions.
+
+```python
+from pyxsd.xdm import element_from_xdm
+
+element = element_from_xdm(root)
+assert element.findtext("item") == "value"
+```
+
+Deep modules such as `pyxsd.xdm.nodes`, `pyxsd.xdm.document`, and
+`pyxsd.xdm.schema` are implementation modules, not supported import paths.
+The same rule applies to value and namespace constants: import
 `Base64Binary` and `XSD_NS` from `pyxsd` rather than from the datatype or
 namespace implementation modules. `Base64Binary` validates its XSD lexical
 form (invalid input raises `TypeError`) and `to_bytes()` returns the exact

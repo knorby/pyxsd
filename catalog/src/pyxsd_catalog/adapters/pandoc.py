@@ -31,8 +31,7 @@ from pyxsd.schemaless import (
     xdm_to_native,
 )
 from pyxsd.source_spans import SourceIndex
-from pyxsd.xdm import NodeKind, XdmAtomic, XdmDocument, XdmNode, as_xdm
-from pyxsd.xdm.document import element_from_xdm
+from pyxsd.xdm import NodeKind, XdmAtomic, XdmDocument, XdmNode, as_xdm, element_from_xdm
 from pyxsd.xslt import SerializationParameters, XsltSerializationError, encode_xdm
 
 if TYPE_CHECKING:
@@ -62,6 +61,7 @@ PANDOC_XML_AST_FORMAT = FormatRef(
     catalog_id="catalog:pyxsd.official/format/pandoc-ast@2",
     representation="xdm-document",
 )
+_DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _XML_SCHEMA_ID = "catalog:pyxsd.official/resource/pandoc-xml-validation-rnc@1"
 _XML_SCHEMA_DIGEST = "c235e604439803494bcac5c0a5c236ab87496fe28d49fe21d8670174369cc08b"
 _CAPABILITIES = frozenset({"transform.pandoc"})
@@ -662,7 +662,12 @@ class PandocProvider:
                 or target.representation != PANDOC_XML_AST_FORMAT.representation
             ):
                 raise _error("Pandoc XML import requires a Pandoc AST XDM document target.")
-        elif target is None or target.representation != "binary" or conversion.writer != "docx":
+        elif (
+            target is None
+            or target.representation != "binary"
+            or target.media_type != _DOCX_MEDIA_TYPE
+            or conversion.writer != "docx"
+        ):
             raise _error("Pandoc XML export requires an explicit binary DOCX target.")
         resource = resources.get("schema")
         if (

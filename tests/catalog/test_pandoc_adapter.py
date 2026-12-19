@@ -767,10 +767,31 @@ def test_xml_requires_verified_schema_and_canonical_import_target(pandoc_module,
         build(pandoc_module, XML_IMPORT, XML_AST_FORMAT)
     with pytest.raises(AdapterExecutionError, match="XDM document target"):
         build(pandoc_module, XML_IMPORT, AST_FORMAT)
-    with pytest.raises(AdapterExecutionError, match="binary DOCX target"):
-        build(pandoc_module, XML_EXPORT, XHTML, exporting=True)
     with pytest.raises(AdapterExecutionError, match="exactly one 'xml' endpoint"):
         build(pandoc_module, {**XML_IMPORT, "from": "xml"}, XML_AST_FORMAT)
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("writer", "target"),
+    [
+        ("docx", None),
+        ("docx", XHTML),
+        ("docx", FormatRef("application/epub+zip", representation="binary")),
+        ("epub", DOCX),
+    ],
+)
+def test_xml_export_requires_an_explicit_binary_docx_target(
+    pandoc_module, fake_pandoc, xml_resources, writer, target
+):
+    with pytest.raises(AdapterExecutionError, match="binary DOCX target"):
+        build(
+            pandoc_module,
+            {**XML_EXPORT, "to": writer},
+            target,
+            exporting=True,
+            resources=xml_resources,
+        )
     assert fake_pandoc.calls() == []
 
 

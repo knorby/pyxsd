@@ -150,15 +150,13 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
       - name: Sync the catalog and trusted MCP test dependencies
         run: uv sync --locked --extra mcp --group dev
-      - name: Test the private extension and XML AST adapters
-        run: >-
-          uv run --locked --extra mcp pytest
-          catalog/tests/test_pandoc_formulas.py catalog/tests/test_private_extension.py
-          tests/catalog/test_pandoc_adapter.py tests/catalog/test_catalog_adapter_public_imports.py -q
       - name: Run both private implementations with real Pandoc
         env:
           PYXSD_REQUIRE_PANDOC: "1"
-        run: uv run --locked --extra mcp pytest catalog/tests/test_pandoc_integration.py -q
+        run: >-
+          uv run --locked --extra mcp pytest
+          catalog/tests/test_pandoc_formulas.py::test_real_xhtml_docx_formula
+          catalog/tests/test_pandoc_integration.py -q
       - name: Run Python, CLI, and trusted MCP from candidate wheels
         run: |
           wheels=$(mktemp -d "$RUNNER_TEMP/private-catalog-wheels.XXXXXX")
@@ -284,6 +282,15 @@ jobs:
         run: uv run --locked python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- -n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0
         env:
           COVERAGE_FILE: .coverage.${{ matrix.group }}
+          TMPDIR: ${{ runner.temp }}
+
+      - name: Run catalog unit tests
+        if: matrix.group == 'data'
+        run: >-
+          uv run --locked --extra mcp --reinstall-package pyxsd-catalog pytest
+          catalog/tests/test_pandoc_formulas.py catalog/tests/test_private_extension.py
+          --deselect=catalog/tests/test_pandoc_formulas.py::test_real_xhtml_docx_formula -q
+        env:
           TMPDIR: ${{ runner.temp }}
 
       - name: Upload coverage data

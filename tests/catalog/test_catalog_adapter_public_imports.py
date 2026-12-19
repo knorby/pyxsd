@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import importlib
 import socket
+import subprocess
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -40,7 +42,6 @@ SUPPORTED_CORE_MODULES = frozenset(
         "pyxsd.schemaless",
         "pyxsd.source_spans",
         "pyxsd.xdm",
-        "pyxsd.xdm.document",
         "pyxsd.xslt",
     }
 )
@@ -227,6 +228,45 @@ def test_xdm_facade_preserves_node_identity_and_kind():
     text = child.children[0]
     assert text is child.children[0]
     assert text.kind is NodeKind.TEXT
+
+
+def test_xdm_element_conversion_is_supported_through_the_documented_facade():
+    public_modules = _public_api_modules()
+    assert "pyxsd.xdm" in public_modules
+    assert "pyxsd.xdm.document" not in public_modules
+    guide = (ROOT / "docs" / "data-model.md").read_text(encoding="utf-8")
+    assert "from pyxsd.xdm import element_from_xdm" in guide
+
+    from pyxsd.xdm import XdmDocument, element_from_xdm
+
+    root = XdmDocument.parse(b'<root a="1">before<item/>after</root>').root_element
+    element = element_from_xdm(root)
+    assert (element.tag, element.attrib, element.text) == ("root", {"a": "1"}, "before")
+    (child,) = element
+    assert (child.tag, child.tail) == ("item", "after")
+
+
+def test_ordinary_xsd_parse_does_not_load_xdm_capture():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """\
+import sys
+from io import StringIO
+from pyxsd import compile
+
+schema = compile(StringIO(
+    '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+    '<xs:element name="root" type="xs:string"/></xs:schema>'
+))
+schema.parse(StringIO("<root>value</root>"))
+assert "pyxsd.xdm.document" not in sys.modules
+""",
+        ],
+        check=True,
+        timeout=30,
+    )
 
 
 def test_root_base64_binary_export_round_trips_bytes():
