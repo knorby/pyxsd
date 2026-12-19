@@ -198,13 +198,11 @@ def test_providers_guide_documents_absence_and_no_installation():
         assert phrase not in lowered, phrase
 
 
-def test_guides_document_the_separate_distribution():
+def test_catalog_guide_documents_installed_contributors():
     text = _doc("catalog.md")
     flat = _flat(text)
     for token in (
-        "pyxsd-catalog",
-        "official",
-        "pyxsd_catalog.manifests",
+        "pyxsd.catalog",
         "catalog_version",
         "manifest_revision",
         "informational",
@@ -213,7 +211,6 @@ def test_guides_document_the_separate_distribution():
     assert "0.1.0" not in flat
     assert not re.search(r"\b\d+\.\d+\.\d+\b", flat)
     assert "pip install pyxsd-catalog" not in flat.lower()
-    assert "uv build catalog --offline" in flat
 
 
 def test_guides_distinguish_integrity_from_trust_and_detection_from_execution():
@@ -307,35 +304,6 @@ def test_capability_lists_mention_complete_oasis_resolution():
             assert phrase in flat, (relative, phrase)
     catalog_guide = _flat(_doc("catalog.md"))
     assert "does not parse or validate DTDs" in catalog_guide
-
-
-def test_official_catalog_readme_lists_landed_providers_and_family_resources():
-    readme = _flat(_root("catalog/README.md"))
-    for phrase in (
-        "pyxsd-catalog[html5lib]",
-        "html5lib>=1.1",
-        "parse.html5.xdm",
-        "HtmlImportAdapter",
-        "Html5libProvider",
-        "catalog:pyxsd.official/provider/html5lib@adapter-1",
-        "catalog:pyxsd.official/format/html@1",
-        "catalog:pyxsd.official/requirement/html5lib-python@1",
-        "catalog:pyxsd.official/provider/pandoc@adapter-1",
-        "catalog:pyxsd.official/format/pandoc-ast@1",
-        "catalog:pyxsd.official/requirement/pandoc@1",
-        "transform.pandoc",
-        "Pandoc 3",
-        "PandocProvider",
-        "PandocImportAdapter",
-        "PandocExportAdapter",
-        "never installs",
-        "MusicXML",
-        "BPMN",
-        "CityGML",
-        "OpenDRIVE",
-        "sources.toml",
-    ):
-        assert phrase in readme, phrase
 
 
 def test_catalog_guide_documents_the_type_aliases():
