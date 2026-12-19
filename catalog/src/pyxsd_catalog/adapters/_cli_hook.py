@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -45,7 +45,7 @@ class _Staged:
     primary_url: str
     base_uri: str
     origin: tuple[str, str | None, int | None]
-    members: frozenset[str]
+    members: Mapping[str, str | None]
     activation: tuple[str, str] | None = None
 
 
@@ -86,11 +86,12 @@ def configure(
     *,
     workspace: str,
     base_uri: str,
-    members: Iterable[str],
+    members: Mapping[str, str | None],
     activation: tuple[str, str] | None = None,
 ) -> None:
     """Point the hook at the staged workspace and the logical package base.
 
+    ``members`` maps each staged member path to its declared media type, if any.
     ``activation`` optionally carries ``(marker_path, token)``; each PDF the
     patched renderer produces appends the token and the PDF digest there so
     the parent can verify both that the hook ran and which PDF it produced.
@@ -100,9 +101,7 @@ def configure(
     root = Path(workspace).resolve()
     # Inspection guarantees the logical base path identifies the primary member.
     primary = root / unquote(base.path.removeprefix("/"))
-    _state = _Staged(
-        root, primary.as_uri(), base_uri, _origin(base), frozenset(members), activation
-    )
+    _state = _Staged(root, primary.as_uri(), base_uri, _origin(base), dict(members), activation)
 
 
 def _member_path(path: str) -> str | None:
@@ -135,6 +134,11 @@ def resolve(url: str) -> Path | None:
         cross-origin authority or no staged member, or an HTTP(S) URL at the
         package origin names no staged member.
     """
+    match = _resolve_member(url)
+    return match[0] if match is not None else None
+
+
+def _resolve_member(url: str) -> tuple[Path, str | None] | None:
     state = _state
     if state is None:
         raise PackageUrlDenied(f"packaged URLs are not configured: {url!r}")
@@ -151,8 +155,8 @@ def resolve(url: str) -> Path | None:
             raise PackageUrlDenied(f"refused cross-origin file URL: {url!r}")
         return None
     relative = _member_path(parts.path)
-    if relative in state.members:
-        return state.workspace / relative
+    if relative is not None and relative in state.members:
+        return state.workspace / relative, state.members[relative]
     raise PackageUrlDenied(f"refused packaged URL outside the staged members: {url!r}")
 
 
@@ -170,10 +174,12 @@ def _patch(urls: Any, html: Any) -> None:
         original_init(self, *args, **kwargs)
 
     def fetch(self: Any, url: str, headers: Mapping[str, str] | None = None) -> Any:
-        target = resolve(url)
-        if target is None:
+        member = _resolve_member(url)
+        if member is None:
             return original_fetch(self, url, headers=headers)
-        media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        target, media_type = member
+        if not media_type:
+            media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         return urls.URLFetcherResponse(url, target.read_bytes(), {"Content-Type": media_type})
 
     html.HTML.__init__ = init

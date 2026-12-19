@@ -464,13 +464,20 @@ def _parse_runner_reply(stdout: bytes) -> bytes:
             reason="conversion",
         )
     try:
-        return b64decode(encoded, validate=True)
+        pdf = b64decode(encoded, validate=True)
     except (BinasciiError, ValueError) as exc:
         raise AdapterExecutionError(
             "prepared runner reply pdf is not valid base64",
             adapter_id=_ADAPTER_ID,
             reason="conversion",
         ) from exc
+    if not pdf.startswith(PDF_MAGIC):
+        raise AdapterExecutionError(
+            "prepared runner reply does not start with %PDF magic",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    return pdf
 
 
 def _convert_with_runner(
@@ -730,6 +737,7 @@ class WeasyPrintCliTransform:
             path_env=self.path_env,
             base_uri=package.base_uri,
             document_uri=package.member_path,
+            document_media_type=primary.media_type,
             xhtml=package.primary_bytes,
             resources=members,
             budgets=budgets,

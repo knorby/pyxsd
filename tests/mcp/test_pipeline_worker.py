@@ -1463,6 +1463,46 @@ def test_xhtml_package_intake_defers_a_malformed_explicit_base_port(tmp_path):
     assert error.fault.details["member_path"] == "guide.xhtml"
 
 
+@pytest.mark.parametrize("location", ["base", "stylesheet"])
+def test_xhtml_package_intake_defers_malformed_ipv6(tmp_path, location):
+    if location == "base":
+        invalid_uri = "https://[broken/guide.xhtml"
+        xhtml = PACKAGE_XHTML
+        options = {"document_base_uri": invalid_uri}
+    else:
+        invalid_uri = "https://[broken/styles/site.css"
+        xhtml = PACKAGE_XHTML.replace(b'href="styles/site.css"', f'href="{invalid_uri}"'.encode())
+        options = {}
+    built, scene, config = build_package(
+        tmp_path,
+        xhtml=xhtml,
+        extra='\n[formats.pdf]\nrevision = "1"\nrepresentation = "binary"\nmedia_type = "application/pdf"\n',
+        target_format=PDF_ID,
+        **options,
+    )
+    assert package_members_of(built)["guide.xhtml"] == xhtml
+    for action in ("inspect", "routes"):
+        assert direct(make_operation(scene, config, action))["action"] == action
+    output = scoped(tmp_path)
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id="route-" + "a" * 64,
+                outputs=("guide.pdf",),
+                output_directory=str(output),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "invalid_package"
+    assert fault.details["document"] == "docs/guide.xhtml"
+    assert fault.details["member_path"] == "guide.xhtml"
+    assert fault.details["base_uri" if location == "base" else "stylesheet"] == invalid_uri
+    assert list(output.iterdir()) == []
+
+
 def test_xhtml_package_intake_rejects_an_explicit_base_for_another_member(tmp_path):
     built, _scene, _config = build_package(
         tmp_path, document_base_uri="https://docs.example/docs/guide.xhtml"

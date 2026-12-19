@@ -547,11 +547,19 @@ def _compose_captured_xhtml(
             details=details,
         )
     explicit = config.document_base_uri
-    base_uri = explicit if explicit is not None and urlsplit(explicit).scheme else None
+    try:
+        explicit_origin = urlsplit(explicit or "")
+    except ValueError as exc:
+        raise ToolError(
+            "invalid_package",
+            f"document {path!r} has an invalid document base URI {explicit!r}: {exc}",
+            details={**details, "member_path": primary, "base_uri": explicit},
+        ) from exc
+    base_uri = explicit if explicit_origin.scheme else None
     # References resolve below the package origin at the member's own path,
     # whatever path an explicit base carries: composition validates that path
     # against the member and reports a mismatch.
-    origin = urlsplit(base_uri if base_uri is not None else _XHTML_PACKAGE_ORIGIN)
+    origin = explicit_origin if base_uri is not None else urlsplit(_XHTML_PACKAGE_ORIGIN)
     base = origin._replace(path="/" + quote(primary), query="", fragment="").geturl()
     linked: list[str] = []
     unmatched: list[str] = []
@@ -561,7 +569,14 @@ def _compose_captured_xhtml(
         origin_key = None
     for href in _head_stylesheet_hrefs(inspection):
         reference = href.strip()
-        target = urlsplit(reference if urlsplit(reference).scheme else urljoin(base, reference))
+        try:
+            target = urlsplit(reference if urlsplit(reference).scheme else urljoin(base, reference))
+        except ValueError as exc:
+            raise ToolError(
+                "invalid_package",
+                f"document {path!r} links an invalid stylesheet URI {href!r}: {exc}",
+                details={**details, "member_path": primary, "stylesheet": href},
+            ) from exc
         member = None
         if _same_origin(target, origin, origin_key):
             member = unquote(target.path.removeprefix("/"))

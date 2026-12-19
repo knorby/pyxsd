@@ -2439,7 +2439,10 @@ def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
     )
     sitecustomize = call["files"][".pyxsd-cli-hook/sitecustomize.py"].decode("utf-8")
     assert "base_uri='https://pyxsd.invalid/invoice.xhtml'" in sitecustomize
-    assert "members=('invoice.xhtml', 'styles/invoice.css')" in sitecustomize
+    assert (
+        "members={'invoice.xhtml': 'application/xhtml+xml', 'styles/invoice.css': 'text/css'}"
+        in sitecustomize
+    )
     assert f"workspace={str(workspace)!r}" in sitecustomize
     assert "raise SystemExit(1)" in sitecustomize
     assert call["modes"][".pyxsd-weasyprint-cli"] == 0o700
@@ -2648,6 +2651,7 @@ def test_cli_conversion_unsafe_resource_rejected_before_run(monkeypatch, tmp_pat
             path_env=None,
             base_uri=PACKAGE_BASE_URI,
             document_uri="invoice.xhtml",
+            document_media_type="application/xhtml+xml",
             xhtml=b"<html/>",
             resources=[resource],
             budgets={},
@@ -2672,6 +2676,7 @@ def test_cli_conversion_staging_oserror_wrapped(monkeypatch, tmp_path):
             path_env=None,
             base_uri=PACKAGE_BASE_URI,
             document_uri="invoice.xhtml",
+            document_media_type="application/xhtml+xml",
             xhtml=b"<html/>",
             resources=[resource],
             budgets={},

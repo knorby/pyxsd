@@ -328,6 +328,10 @@ else:
         emit({"protocol": 1, "ok": False, "error": {"code": "conversion-failed", "message": "fake conversion failed"}})
     elif MODE == "bad-pdf":
         emit({"protocol": 1, "ok": True, "output": {"pdf": "!!!not-base64!!!"}})
+    elif MODE == "non-pdf":
+        emit({"protocol": 1, "ok": True, "output": {"pdf": base64.b64encode(b"not-a-pdf").decode("ascii")}})
+    elif MODE == "empty-pdf":
+        emit({"protocol": 1, "ok": True, "output": {"pdf": ""}})
     else:
         emit({"protocol": 1, "ok": True, "output": {"pdf": base64.b64encode(b"%PDF-1.7 fake runner").decode("ascii")}})
 """
@@ -816,7 +820,8 @@ def test_cli_stages_nested_primary_without_changing_base(monkeypatch, tmp_path):
     assert f"workspace={str(workspace)!r}" in sitecustomize
     assert f"base_uri={ARTICLE_BASE_URI!r}" in sitecustomize
     assert (
-        "members=('articles/guide/index.xhtml', 'styles/site.css', 'assets/images/figure.svg')"
+        "members={'articles/guide/index.xhtml': 'application/xhtml+xml', "
+        "'styles/site.css': 'text/css', 'assets/images/figure.svg': 'image/svg+xml'}"
         in sitecustomize
     )
     assert call["files"][".pyxsd-cli-hook/_cli_hook.py"] == (
@@ -992,6 +997,7 @@ def test_cli_rejects_an_unsafe_primary_member_before_run(monkeypatch, tmp_path, 
             path_env=None,
             base_uri=ARTICLE_BASE_URI,
             document_uri=member,
+            document_media_type="application/xhtml+xml",
             xhtml=b"<html/>",
             resources=[],
             budgets={},
@@ -1012,6 +1018,7 @@ def test_cli_fails_closed_when_the_primary_collides_with_a_resource(monkeypatch,
             path_env=None,
             base_uri=ARTICLE_BASE_URI,
             document_uri=ARTICLE_MEMBER,
+            document_media_type="application/xhtml+xml",
             xhtml=b"<html/>",
             resources=[resource],
             budgets={},
@@ -1141,6 +1148,15 @@ def test_each_transport_rejects_a_bad_pdf(monkeypatch, tmp_path, transport):
     assert len(runs) == 1
 
 
+@pytest.mark.parametrize(("mode", "message"), [("non-pdf", "%PDF"), ("empty-pdf", "no pdf output")])
+def test_prepared_runner_rejects_an_invalid_pdf_payload(monkeypatch, tmp_path, mode, message):
+    transform, runs = build_transport("runner", monkeypatch, tmp_path, mode=mode)
+    with pytest.raises(AdapterExecutionError, match=message) as caught:
+        run(transform, article_package())
+    assert caught.value.reason == "conversion"
+    assert len(runs) == 1
+
+
 @pytest.mark.parametrize("transport", TRANSPORTS)
 def test_no_transport_falls_back_after_a_conversion_failure(monkeypatch, tmp_path, transport):
     package = article_package()
@@ -1230,7 +1246,7 @@ def staged_hook(monkeypatch, tmp_path, *, base_uri=ARTICLE_BASE_URI, members=Non
     workspace = (tmp_path / name).resolve()
     workspace.mkdir()
     if members is None:
-        members = (ARTICLE_MEMBER, "styles/site.css", "assets/images/figure.svg")
+        members = dict.fromkeys((ARTICLE_MEMBER, "styles/site.css", "assets/images/figure.svg"))
     for member in members:
         target = workspace.joinpath(*member.split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1253,13 +1269,13 @@ def test_cli_hook_resolves_packaged_member_urls(monkeypatch, tmp_path):
     hook.configure(
         workspace=str(workspace),
         base_uri="https://pyxsd.invalid:443/" + ARTICLE_MEMBER,
-        members=(ARTICLE_MEMBER, "styles/site.css"),
+        members=dict.fromkeys((ARTICLE_MEMBER, "styles/site.css")),
     )
     assert hook.resolve("https://pyxsd.invalid/styles/site.css") == workspace / "styles/site.css"
     hook.configure(
         workspace=str(workspace),
         base_uri="file:///" + ARTICLE_MEMBER,
-        members=(ARTICLE_MEMBER, "styles/site.css"),
+        members=dict.fromkeys((ARTICLE_MEMBER, "styles/site.css")),
     )
     assert hook.resolve("file:///" + ARTICLE_MEMBER) == workspace / ARTICLE_MEMBER
     assert hook.resolve("file:///styles/site.css?v=2") == workspace / "styles/site.css"
@@ -1276,7 +1292,7 @@ def test_cli_hook_passes_through_urls_outside_the_package(monkeypatch, tmp_path)
     hook.configure(
         workspace=str(tmp_path / "ws"),
         base_uri="file:///" + ARTICLE_MEMBER,
-        members=(ARTICLE_MEMBER, "styles/site.css"),
+        members=dict.fromkeys((ARTICLE_MEMBER, "styles/site.css")),
     )
     assert hook.resolve("https://pyxsd.invalid/styles/site.css") is None
     # A file-based package has no logical authority, so any file authority is
@@ -1358,12 +1374,12 @@ def test_cli_hook_patch_serves_members_and_strips_the_producer(monkeypatch, tmp_
         monkeypatch,
         tmp_path,
         base_uri="https://pyxsd.invalid/" + ARTICLE_MEMBER,
-        members=(
-            ARTICLE_MEMBER,
-            "styles/site.css",
-            "assets/images/figure.svg",
-            "assets/blob.bin",
-        ),
+        members={
+            ARTICLE_MEMBER: "application/xhtml+xml",
+            "styles/site.css": None,
+            "assets/figure": "image/svg+xml",
+            "assets/blob.bin": None,
+        },
     )
     default_calls: list[str] = []
 
@@ -1398,6 +1414,8 @@ def test_cli_hook_patch_serves_members_and_strips_the_producer(monkeypatch, tmp_
     assert response.url == stylesheet_url
     assert response.body == b"member:styles/site.css"
     assert response.headers == {"Content-Type": "text/css"}
+    figure = fetcher.fetch("https://pyxsd.invalid/assets/figure")
+    assert figure.headers == {"Content-Type": "image/svg+xml"}
     unknown = fetcher.fetch("https://pyxsd.invalid/assets/blob.bin")
     assert unknown.headers == {"Content-Type": "application/octet-stream"}
     assert fetcher.fetch("data:text/plain,x") == "default"
@@ -1456,7 +1474,7 @@ def test_cli_hook_patch_records_activation_after_write_pdf(monkeypatch, tmp_path
     _cli_hook.configure(
         workspace=str(workspace),
         base_uri=ARTICLE_BASE_URI,
-        members=(ARTICLE_MEMBER,),
+        members={ARTICLE_MEMBER: "application/xhtml+xml"},
         activation=(str(marker), "token-1"),
     )
     _cli_hook._patch(urls, SimpleNamespace(HTML=FirstHTML))
@@ -1472,7 +1490,7 @@ def test_cli_hook_patch_records_activation_after_write_pdf(monkeypatch, tmp_path
             return b"second-pdf"
 
     _cli_hook.configure(
-        workspace=str(workspace), base_uri=ARTICLE_BASE_URI, members=(ARTICLE_MEMBER,)
+        workspace=str(workspace), base_uri=ARTICLE_BASE_URI, members={ARTICLE_MEMBER: None}
     )
     _cli_hook._patch(urls, SimpleNamespace(HTML=SecondHTML))
     assert SecondHTML().write_pdf() == b"second-pdf"
@@ -1513,7 +1531,11 @@ def test_cli_hook_staged_sitecustomize_installs_in_a_fresh_interpreter(renderer_
         target = workspace.joinpath(*member.split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    members = (ARTICLE_MEMBER, "styles/site.css", "assets/images/figure.svg")
+    members = {
+        ARTICLE_MEMBER: "application/xhtml+xml",
+        "styles/site.css": "text/css",
+        "assets/images/figure.svg": "image/svg+xml",
+    }
     hook_dir = cli_adapter._write_cli_hook(
         workspace, base_uri=ARTICLE_BASE_URI, members=members, activation_token="test-token"
     )
@@ -1872,6 +1894,41 @@ def _real_weasyprint_cli() -> str:
         "rerun the catalog suite in the provisioned environment"
     )
     return found
+
+
+@pytest.mark.parametrize(
+    "transport", ["in-process", "runner", pytest.param("cli", marks=_REAL_CLI_SKIP)]
+)
+def test_real_transports_use_declared_type_for_extensionless_stylesheet(renderer_python, transport):
+    xml = NO_IMG.replace(ARTICLE_STYLESHEET.encode(), b"../../styles/site")
+    settings = {**article_settings(), "stylesheet_uri": "styles/site"}
+    package = compose(
+        xml,
+        settings,
+        {
+            "stylesheet": resolved(ARTICLE_CSS, "package:test:styles/site"),
+            "figure": resolved(ARTICLE_SVG, "package:test:assets/images/figure.svg"),
+        },
+    )
+    assert package.resources.get("styles/site").media_type == "text/css"
+    if transport == "in-process":
+        html, response = weasy_adapter._load_renderer()
+        transform = weasy_adapter.WeasyPrintTransform(
+            html_factory=html, fetcher=weasy_adapter.PolicyUrlFetcher(), _response_factory=response
+        )
+    elif transport == "runner":
+        transform = weasy_adapter.WeasyPrintProvider().transform(
+            provider_record(),
+            resources={},
+            context=ProviderExecutionContext(
+                transport="runner", paths={"runner-python": renderer_python}
+            ),
+        )
+    else:
+        transform = weasy_adapter.WeasyPrintCliTransform(
+            cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
+        )
+    assert_article_pdf(pdf_of(run(transform, package)), figure=True)
 
 
 @_REAL_CLI_SKIP

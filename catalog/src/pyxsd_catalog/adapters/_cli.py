@@ -604,7 +604,7 @@ except BaseException as error:
 
 
 def _write_cli_hook(
-    workspace: Path, *, base_uri: str, members: tuple[str, ...], activation_token: str
+    workspace: Path, *, base_uri: str, members: dict[str, str | None], activation_token: str
 ) -> Path:
     """Stage the CLI URL-resolution and metadata hook for this package.
 
@@ -687,6 +687,7 @@ def run_cli_conversion(
     path_env: str | None,
     base_uri: str,
     document_uri: str,
+    document_media_type: str | None,
     xhtml: bytes,
     resources: Iterable[PipelineResource],
     budgets: Mapping[str, object],
@@ -723,7 +724,10 @@ def run_cli_conversion(
             hook = _write_cli_hook(
                 workspace,
                 base_uri=base_uri,
-                members=(document_uri, *(resource.uri for resource in resources)),
+                members={
+                    document_uri: document_media_type,
+                    **{resource.uri: resource.media_type for resource in resources},
+                },
                 activation_token=activation_token,
             )
             _prepare_workspace_dirs(workspace)
