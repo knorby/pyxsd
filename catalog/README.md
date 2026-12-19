@@ -370,6 +370,34 @@ official ones. A clean worker lists the route as blocked with the declared
 setup and loads no provider; only the enabled `trusted-local` backend runs
 the nested Pandoc steps.
 
+### Verify with Pandoc and candidate wheels
+
+The [real Pandoc proof](tests/test_pandoc_integration.py) runs both private
+implementations, validates the XML intermediate against the pinned RELAX NG
+validation grammar, then checks the DOCX text. It records the Pandoc release,
+AST API version, and schema ID and digest. The test checks that Pandoc uses
+the XML reader and writer and that no installer runs.
+
+The [wheel proof](tests/test_core_wheel_private_extension.py) installs the
+core and catalog candidates into a fresh environment outside the checkout.
+It runs the Python example, the CLI, and trusted-local MCP against the same
+records, verifies their DOCX output, and checks that a second project without
+the local source cannot resolve the private formula.
+
+From the repository root, with Pandoc 3.8 or later on `PATH`:
+
+```sh
+uv sync --locked --extra mcp --group dev
+PYXSD_REQUIRE_PANDOC=1 uv run --locked --extra mcp pytest catalog/tests/test_pandoc_integration.py -q
+
+wheels=$(mktemp -d)
+uv build --wheel --out-dir "$wheels/core"
+uv build catalog --wheel --out-dir "$wheels/catalog"
+PYXSD_WHEEL="$(find "$wheels/core" -name '*.whl')" \
+  PYXSD_CATALOG_WHEEL="$(find "$wheels/catalog" -name '*.whl')" \
+  uv run --locked --extra mcp pytest catalog/tests/test_core_wheel_private_extension.py -q
+```
+
 ### Replace one record for one project
 
 An exact override replaces the whole definition of one full versioned ID for
