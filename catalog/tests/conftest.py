@@ -56,6 +56,7 @@ PDF_FORMAT = FormatRef(
 FORMULA = f"{NS}/formula/xrechnung-invoice-pdf@1"
 DIRECT_IMPLEMENTATION = f"{NS}/implementation/xrechnung-reportlab@1"
 CHAINED_IMPLEMENTATION = f"{NS}/implementation/xrechnung-xhtml-weasyprint@1"
+CHAINED_IMPLEMENTATION_V2 = f"{NS}/implementation/xrechnung-xhtml-weasyprint@2"
 NESTED_IMPLEMENTATION = f"{NS}/implementation/xhtml-pdf-weasyprint@adapter-1"
 
 UPSTREAM_IDS = (

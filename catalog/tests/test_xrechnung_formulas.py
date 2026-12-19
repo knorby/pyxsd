@@ -18,21 +18,40 @@ from xml.etree import ElementTree as ET
 import pytest
 from pypdf import PdfReader
 
-from conftest import (
-    CHAINED_IMPLEMENTATION,
-    DIRECT_IMPLEMENTATION,
-    FORMULA,
-    NESTED_IMPLEMENTATION,
-    NS,
-    PDF_FORMAT,
-    SAMPLE_ENTRY_SHA256,
-    UBL_FORMAT,
-    UPSTREAM_IDS,
-    invoice_document,
-    make_pipeline,
-    pdf_bytes,
-    pdf_text,
-)
+try:
+    from conftest import (
+        CHAINED_IMPLEMENTATION,
+        CHAINED_IMPLEMENTATION_V2,
+        DIRECT_IMPLEMENTATION,
+        FORMULA,
+        NESTED_IMPLEMENTATION,
+        NS,
+        PDF_FORMAT,
+        SAMPLE_ENTRY_SHA256,
+        UBL_FORMAT,
+        UPSTREAM_IDS,
+        invoice_document,
+        make_pipeline,
+        pdf_bytes,
+        pdf_text,
+    )
+except ImportError:
+    from catalog.tests.conftest import (
+        CHAINED_IMPLEMENTATION,
+        CHAINED_IMPLEMENTATION_V2,
+        DIRECT_IMPLEMENTATION,
+        FORMULA,
+        NESTED_IMPLEMENTATION,
+        NS,
+        PDF_FORMAT,
+        SAMPLE_ENTRY_SHA256,
+        UBL_FORMAT,
+        UPSTREAM_IDS,
+        invoice_document,
+        make_pipeline,
+        pdf_bytes,
+        pdf_text,
+    )
 from pyxsd.catalog import (
     CatalogResourcePolicy,
     FetchMode,
@@ -76,11 +95,16 @@ PACKAGE_RESOURCES = (
 DIRECT_TRANSFORM = f"{NS}/transform/xrechnung-reportlab-pdf@1"
 XHTML_TRANSFORM = f"{NS}/transform/ubl-invoice-xhtml@1"
 RESOURCES_TRANSFORM = f"{NS}/transform/xhtml-resources@1"
+RESOURCES_TRANSFORM_V2 = f"{NS}/transform/xhtml-resources@2"
 WEASYPRINT_TRANSFORM = f"{NS}/transform/xhtml-pdf@1"
+WEASYPRINT_TRANSFORM_V2 = f"{NS}/transform/xhtml-pdf@2"
 VALIDATION_ACTIONS = ("ubl-xsd", "en16931", "xrechnung-rules")
 
 
-@pytest.mark.parametrize("implementation", [DIRECT_IMPLEMENTATION, CHAINED_IMPLEMENTATION])
+@pytest.mark.parametrize(
+    "implementation",
+    [DIRECT_IMPLEMENTATION, CHAINED_IMPLEMENTATION, CHAINED_IMPLEMENTATION_V2],
+)
 def test_pdf_routes_use_the_invoice_valid_gate(catalog, assets, implementation):
     pipeline = make_pipeline(catalog, assets.store)
     document = invoice_document(assets.sample_xml)
@@ -132,6 +156,14 @@ def chained_run(catalog, assets):
 
 
 @pytest.fixture(scope="module")
+def chained_v2_run(catalog, assets):
+    pipeline = make_pipeline(catalog, assets.store)
+    document = invoice_document(assets.sample_xml)
+    candidate, result = run_formula(pipeline, document, CHAINED_IMPLEMENTATION_V2)
+    return SimpleNamespace(candidate=candidate, result=result, document=document, pipeline=pipeline)
+
+
+@pytest.fixture(scope="module")
 def direct_invalid(catalog, assets):
     pipeline = make_pipeline(catalog, assets.store)
     document = invoice_document(_invalid_xml(assets.sample_xml))
@@ -144,6 +176,14 @@ def chained_invalid(catalog, assets):
     pipeline = make_pipeline(catalog, assets.store)
     document = invoice_document(_invalid_xml(assets.sample_xml))
     candidate, result = run_formula(pipeline, document, CHAINED_IMPLEMENTATION)
+    return SimpleNamespace(candidate=candidate, result=result, document=document)
+
+
+@pytest.fixture(scope="module")
+def chained_v2_invalid(catalog, assets):
+    pipeline = make_pipeline(catalog, assets.store)
+    document = invoice_document(_invalid_xml(assets.sample_xml))
+    candidate, result = run_formula(pipeline, document, CHAINED_IMPLEMENTATION_V2)
     return SimpleNamespace(candidate=candidate, result=result, document=document)
 
 
@@ -164,6 +204,27 @@ def composition(catalog, assets):
     document = invoice_document(assets.sample_xml)
     result = pipeline.run_transforms(
         document, [XHTML_TRANSFORM, RESOURCES_TRANSFORM], source=UBL_FORMAT
+    )
+    return SimpleNamespace(result=result, providers=providers, document=document)
+
+
+@pytest.fixture(scope="module")
+def composition_v2(catalog, assets):
+    """The generalized XHTML composition chain with no renderer entry points."""
+    from pyxsd_catalog.adapters.xhtml import XhtmlResourcesProvider
+
+    from pyxsd.pipeline.xslt import XsltProvider
+    from pyxsd.providers import ProviderRegistry
+
+    providers = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
+    providers.register(catalog.get(f"{NS}/provider/xslt@builtin-1"), XsltProvider)
+    providers.register(
+        catalog.get(f"{NS}/provider/xhtml-resources@formula-1"), XhtmlResourcesProvider
+    )
+    pipeline = make_pipeline(catalog, assets.store, providers=providers)
+    document = invoice_document(assets.sample_xml)
+    result = pipeline.run_transforms(
+        document, [XHTML_TRANSFORM, RESOURCES_TRANSFORM_V2], source=UBL_FORMAT
     )
     return SimpleNamespace(result=result, providers=providers, document=document)
 
@@ -248,7 +309,9 @@ def test_native_validation_runs_all_three_schemas_and_preserves_original(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("fixture_name", ["direct_invalid", "chained_invalid"])
+@pytest.mark.parametrize(
+    "fixture_name", ["direct_invalid", "chained_invalid", "chained_v2_invalid"]
+)
 def test_invalid_invoice_blocks_both_sinks(request, fixture_name):
     run = request.getfixturevalue(fixture_name)
     result = run.result
@@ -339,6 +402,34 @@ def test_chained_weasyprint_route(chained_run, catalog):
     assert ("ubl-catalog", PACKAGE_RESOURCES[0]) in resources
 
 
+def test_chained_v2_weasyprint_route(chained_v2_run, catalog):
+    result = chained_v2_run.result
+    pdf = pdf_bytes(result)
+    assert pdf.startswith(b"%PDF") and len(pdf) > 1000
+    text = pdf_text(pdf)
+    assert "336.9" in text
+    assert "[Seller trading name]" in text
+    assert "[Buyer name]" in text
+    assert "123456XX" in text
+
+    provenance = result.provenance
+    assert provenance.formula_id == FORMULA
+    assert provenance.implementation_id == CHAINED_IMPLEMENTATION_V2
+    assert provenance.implementation_id != CHAINED_IMPLEMENTATION
+    assert provenance.transform_ids == (
+        XHTML_TRANSFORM,
+        RESOURCES_TRANSFORM_V2,
+        WEASYPRINT_TRANSFORM_V2,
+    )
+    assert provenance.step_transports == ("in-process", "in-process", "in-process")
+    assert WEASYPRINT_TRANSFORM_V2 in provenance.adapter_ids
+    assert WEASYPRINT_TRANSFORM not in provenance.adapter_ids
+    resources = {(name, resource_id) for name, resource_id, _ in provenance.formula_resources}
+    assert ("stylesheet", PACKAGE_RESOURCES[2]) in resources
+    assert ("ubl-catalog", PACKAGE_RESOURCES[0]) in resources
+    assert result.original_document.xdm is chained_v2_run.document.xdm
+
+
 # ---------------------------------------------------------------------------
 # 5. Composition with neither renderer
 # ---------------------------------------------------------------------------
@@ -372,6 +463,47 @@ def test_composition_without_renderers(composition, catalog):
     assert b"336.9" in xhtml
     assert b"styles/invoice.css" in xhtml
     assert b"123456XX" in xhtml
+
+
+def test_composition_v2_without_renderers(composition_v2, catalog):
+    for provider_id in (
+        f"{NS}/provider/weasyprint@adapter-1",
+        f"{NS}/provider/xrechnung-reportlab@adapter-1",
+    ):
+        probe = composition_v2.providers.probe(provider_id)
+        assert probe.available is False, provider_id
+
+    from pyxsd.formats.xhtml import inspect_xhtml_package
+
+    result = composition_v2.result
+    final = result.final_document
+    assert final.format.catalog_id == f"{NS}/format/xhtml-package@2"
+    assert final.format.representation == "resource-package"
+    assert final.provenance.source.base_uri == "https://pyxsd.invalid/invoice.xhtml"
+    assert final.provenance.source.source_id == "https://pyxsd.invalid/invoice.xhtml"
+
+    inspection = inspect_xhtml_package(final)
+    assert inspection.member_path == "invoice.xhtml"
+    assert inspection.base_uri == "https://pyxsd.invalid/invoice.xhtml"
+    bag = final.resources
+    assert bag is not None
+    members = {resource.uri: resource for resource in bag.resources}
+    assert set(members) == {"invoice.xhtml", "styles/invoice.css"}
+    css_record = catalog.get(PACKAGE_RESOURCES[2])
+    assert hashlib.sha256(members["styles/invoice.css"].read_bytes()).hexdigest() == (
+        css_record.sha256
+    )
+    assert members["styles/invoice.css"].media_type == "text/css"
+    xhtml = members["invoice.xhtml"].read_bytes()
+    assert b"336.9" in xhtml
+    assert b"styles/invoice.css" in xhtml
+    assert b"123456XX" in xhtml
+    assert b"Content-Type" not in xhtml
+    assert inspection.primary_bytes == xhtml
+    assert result.provenance.adapter_ids == (
+        f"{NS}/transform/ubl-invoice-xhtml@1",
+        RESOURCES_TRANSFORM_V2,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -409,8 +541,10 @@ def test_independent_renderer_input(composition, catalog):
 # ---------------------------------------------------------------------------
 
 
-def test_css_reaches_pdf(chained_run):
-    pdf = pdf_bytes(chained_run.result)
+@pytest.mark.parametrize("fixture_name", ["chained_run", "chained_v2_run"])
+def test_css_reaches_pdf(request, fixture_name):
+    run = request.getfixturevalue(fixture_name)
+    pdf = pdf_bytes(run.result)
     reader = PdfReader(io.BytesIO(pdf))
     assert len(reader.pages) == 1
     page = reader.pages[0]

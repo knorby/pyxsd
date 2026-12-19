@@ -203,6 +203,7 @@ def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
         "providers.toml",
         "transforms.toml",
         "ubl.toml",
+        "xhtml-publication.toml",
         "xrechnung.toml",
     )
     assert catalog.sources == tuple(
@@ -301,6 +302,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "pyxsd_catalog/manifests/providers.toml",
             "pyxsd_catalog/manifests/transforms.toml",
             "pyxsd_catalog/manifests/ubl.toml",
+            "pyxsd_catalog/manifests/xhtml-publication.toml",
             "pyxsd_catalog/manifests/xrechnung.toml",
             "pyxsd_catalog/manifests/resources/citygml/catalog.xml",
             "pyxsd_catalog/manifests/resources/musicxml/catalog.xml",
@@ -381,6 +383,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "src/pyxsd_catalog/manifests/providers.toml",
             "src/pyxsd_catalog/manifests/transforms.toml",
             "src/pyxsd_catalog/manifests/ubl.toml",
+            "src/pyxsd_catalog/manifests/xhtml-publication.toml",
             "src/pyxsd_catalog/manifests/xrechnung.toml",
             "src/pyxsd_catalog/manifests/resources/citygml/catalog.xml",
             "src/pyxsd_catalog/manifests/resources/musicxml/catalog.xml",
