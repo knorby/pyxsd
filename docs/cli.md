@@ -17,6 +17,31 @@ resource-budget options, including `--max-source-bytes`,
 `--max-member-bytes`, `--max-response-bytes`, and `--allow-origin`, are
 documented in {doc}`pipelines`.
 
+## Catalog discovery and overrides
+
+With no `--catalog`, the catalog-backed commands discover installed catalogs.
+Pass `--catalog PATH` to read only the specified manifest files or directories,
+or add `--installed-catalogs` to include installed catalogs in the same command:
+
+```bash
+pyxsd catalog list --catalog ./project/catalog.toml --installed-catalogs
+```
+
+If the local manifest defines the same record as an installed catalog, select
+the local definition with its full, versioned ID:
+
+```bash
+pyxsd catalog show catalog:demo/format/invoice@1 \
+  --catalog ./project/catalog.toml --installed-catalogs \
+  --catalog-override catalog:demo/format/invoice@1
+```
+
+Repeat `--catalog-override` for distinct IDs. Each ID must have exactly one
+definition among the supplied local manifests; installed catalogs cannot
+declare overrides. These options apply per command. Supply the same catalog
+paths, discovery flag, and override IDs when creating, verifying, or updating
+a lock.
+
 ## Flags
 
 | Flag | Long form(s) | Meaning |

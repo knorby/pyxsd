@@ -402,8 +402,9 @@ Both the coordinator and the pipeline worker discover `pyxsd.catalog` entry
 points and apply the same merge behavior, so an installed catalog distribution
 is available without uploading manifests. Record refs are validated against
 that combined catalog, never against the server's working directory.
-Uploaded manifests supplement the installed records; two sources that define
-the same canonical ID are rejected as a conflict. Installed package resources
+Uploaded manifests supplement the installed records. A duplicate canonical ID
+is a conflict unless `catalog_overrides` selects exactly one workspace
+definition. Installed sources cannot declare overrides. Installed package resources
 stay package-backed. Attached workspace manifests must use relative resource
 paths; absolute record paths in a workspace manifest are rejected. A
 source format must be selected explicitly (`--format`-equivalent refs are
@@ -411,6 +412,33 @@ catalog IDs or explicit format values in the request), and a run selects
 exactly one of `route_id` or the ordered `transform_ids` list — the same
 explicit choices as the CLI in {doc}`pipelines`. Set `formula` to list routes
 for one catalog contract, or add `implementation` to consider only that chain.
+
+To list records from both sources, upload `catalog.toml` to the workspace and
+call `pyxsd_catalog_records` with:
+
+```json
+{
+  "workspace_id": "WORKSPACE_ID",
+  "catalog_manifests": [{"path": "catalog.toml"}]
+}
+```
+
+If that manifest defines `catalog:demo/format/invoice@1` and an installed
+catalog also defines it, select the workspace definition with:
+
+```json
+{
+  "workspace_id": "WORKSPACE_ID",
+  "catalog_manifests": [{"path": "catalog.toml"}],
+  "catalog_overrides": ["catalog:demo/format/invoice@1"],
+  "action": "show",
+  "ref": "catalog:demo/format/invoice@1"
+}
+```
+
+The catalog, provider, and pipeline tools accept up to 32 distinct, full,
+versioned IDs in `catalog_overrides`. Choices apply per call. Supply the same
+workspace manifests and overrides when creating, verifying, or updating a lock.
 
 Make the catalog and any required adapters available to the server. For an
 isolated `uvx` launch, add the catalog distribution with `--with`, including

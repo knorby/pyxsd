@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.catalog.test_sources import StreamSource
+from tests.providers.provider_fakes import Point, entry_point
 
 from pyxsd import pipeline_cli
 from pyxsd.catalog import (
@@ -329,6 +331,126 @@ def read_stdout_json(capsys):
 
 def read_stderr_json(capsys):
     return json.loads(capsys.readouterr().err)
+
+
+def install_catalog(monkeypatch, data, *, overrides=()):
+    source = StreamSource(data, overrides=overrides)
+    point = Point(
+        entry_point("test", "demo_pkg:catalog", group="pyxsd.catalog"),
+        lambda: source,
+    )
+    monkeypatch.setattr(
+        "pyxsd.catalog.sources.importlib.metadata.entry_points",
+        lambda *, group: (point,) if group == "pyxsd.catalog" else (),
+    )
+    return point
+
+
+def simple_catalog(name="installed", *, media_type="text/xml"):
+    return f"""\
+catalog_version = 1
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.{name}]
+revision = "1"
+representation = "xdm-document"
+media_type = "{media_type}"
+""".encode()
+
+
+def test_cli_explicit_sources_remain_explicit_by_default(cli, workspace, monkeypatch, capsys):
+    point = install_catalog(monkeypatch, simple_catalog())
+    cmd = ["catalog", "list", "--json"]
+    installed_id = "catalog:demo/format/installed@1"
+    assert cli([*cmd, *base_args(workspace)]) == 0
+    assert UBL_ID in {item["id"] for item in read_stdout_json(capsys)["records"]}
+    assert point.load.arguments == []
+
+    assert cli(cmd) == 0
+    assert {item["id"] for item in read_stdout_json(capsys)["records"]} == {installed_id}
+
+    assert cli([*cmd, *base_args(workspace), "--installed-catalogs"]) == 0
+    assert {UBL_ID, installed_id} <= {item["id"] for item in read_stdout_json(capsys)["records"]}
+
+
+def test_cli_exact_override_selects_local_definition_and_locks_it(
+    cli, workspace, monkeypatch, capsys, tmp_path
+):
+    install_catalog(monkeypatch, simple_catalog("ubl"))
+    installed = [*base_args(workspace), "--installed-catalogs"]
+    options = [*installed, "--catalog-override", UBL_ID, "--catalog-override", PROFILE_ID]
+    show = ["catalog", "show", UBL_ID, "--json"]
+    assert cli([*show, *installed]) == 3
+    assert "competing definitions" in read_stderr_json(capsys)["error"]["message"]
+    assert cli([*show, *options]) == 0
+    assert read_stdout_json(capsys)["record"]["media_type"] == "application/xml"
+
+    lock = str(tmp_path / "overridden.lock.json")
+    resource = "catalog:demo/resource/schema@1"
+    assert cli(["catalog", "lock", "create", lock, PROFILE_ID, resource, *options, "--json"]) == 0
+    read_stdout_json(capsys)
+    verify = ["catalog", "lock", "verify", lock, "--json"]
+    assert cli([*verify, *options]) == 0
+    read_stdout_json(capsys)
+    assert cli([*verify, *installed]) == 3
+    assert "competing definitions" in read_stderr_json(capsys)["error"]["message"]
+    assert cli(["catalog", "lock", "update", lock, resource, *options, "--json"]) == 0
+    read_stdout_json(capsys)
+    assert cli([*verify, *options]) == 0
+
+
+def test_cli_override_can_name_a_definition_in_either_explicit_path(
+    cli, workspace, monkeypatch, capsys, tmp_path
+):
+    second = tmp_path / "other.toml"
+    second.write_bytes(simple_catalog(media_type="application/xml"))
+    install_catalog(monkeypatch, simple_catalog())
+    installed_id = "catalog:demo/format/installed@1"
+    options = [
+        *base_args(workspace),
+        "--catalog",
+        str(second),
+        "--installed-catalogs",
+        "--catalog-override",
+        UBL_ID,
+        "--catalog-override",
+        installed_id,
+    ]
+    assert cli(["catalog", "show", installed_id, *options, "--json"]) == 0
+    assert read_stdout_json(capsys)["record"]["media_type"] == "application/xml"
+
+
+@pytest.mark.parametrize("overrides", [(UBL_ID, UBL_ID), ("catalog:demo/format/ubl",)])
+def test_cli_rejects_invalid_overrides(cli, workspace, capsys, overrides):
+    args = [value for identity in overrides for value in ("--catalog-override", identity)]
+    assert cli(["catalog", "list", *base_args(workspace), *args, "--json"]) == 3
+    assert read_stderr_json(capsys)["error"]["message"]
+
+
+def test_cli_override_requires_catalog_option(cli, capsys):
+    assert cli(["catalog", "list", "--catalog-override", UBL_ID, "--json"]) == 2
+    assert "requires --catalog" in read_stderr_json(capsys)["error"]["message"]
+
+
+def test_override_requires_local_definition(cli, workspace, monkeypatch, capsys):
+    install_catalog(monkeypatch, simple_catalog())
+    installed_id = "catalog:demo/format/installed@1"
+    assert (
+        cli(
+            [
+                "catalog",
+                "list",
+                *base_args(workspace),
+                "--installed-catalogs",
+                "--catalog-override",
+                installed_id,
+                "--json",
+            ]
+        )
+        == 3
+    )
+    assert "does not define it" in read_stderr_json(capsys)["error"]["message"]
 
 
 def has_association_gate(route):
@@ -2642,6 +2764,8 @@ def test_context_caches_components(workspace):
 
     args = _NS(
         catalog_paths=[str(workspace.manifest)],
+        catalog_overrides=[],
+        installed_catalogs=False,
         cache_root=str(workspace.cache),
         allow_network=False,
         max_source_bytes=None,
