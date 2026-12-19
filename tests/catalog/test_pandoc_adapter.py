@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -347,6 +348,7 @@ def test_rejects_non_allowlisted_settings_before_any_process(pandoc_module, fake
         ({"from": "markdown", "to": "html"}, XHTML),
         ({"from": "json", "to": "json"}, AST_FORMAT),
         (EXPORT, AST_FORMAT),
+        (EXPORT, XML_AST_FORMAT),
         (IMPORT, replace(AST_FORMAT, representation="binary")),
         (IMPORT, XHTML),
         (EXPORT, FormatRef("application/pdf", representation="binary")),
@@ -619,15 +621,18 @@ def respond_xml(fake_pandoc, payload, **overrides):
     )
 
 
+@pytest.mark.parametrize(
+    "schema", [XML_IMPORT["schema"], XML_SCHEMA_ID], ids=["relative", "absolute"]
+)
 def test_xml_round_trip_preserves_version_schema_and_source(
-    pandoc_module, fake_pandoc, xml_resources
+    pandoc_module, fake_pandoc, xml_resources, schema
 ):
     respond_xml(fake_pandoc, XML_AST)
     source = document((XdmDocument.parse(b"<p>Hello</p>"),), XHTML)
     ast = convert(
         build(
             pandoc_module,
-            {**XML_IMPORT, "extensions": ["-raw_html"]},
+            {**XML_IMPORT, "extensions": ["-raw_html"], "schema": schema},
             XML_AST_FORMAT,
             resources=xml_resources,
         ),
@@ -649,7 +654,13 @@ def test_xml_round_trip_preserves_version_schema_and_source(
 
     respond_xml(fake_pandoc, b"PK\x00\xff")
     result = convert(
-        build(pandoc_module, XML_EXPORT, DOCX, exporting=True, resources=xml_resources),
+        build(
+            pandoc_module,
+            {**XML_EXPORT, "schema": schema},
+            DOCX,
+            exporting=True,
+            resources=xml_resources,
+        ),
         ast,
     )
     assert result.xdm[0].value.to_bytes() == b"PK\x00\xff"
@@ -760,6 +771,51 @@ def test_xml_requires_verified_schema_and_canonical_import_target(pandoc_module,
         build(pandoc_module, XML_EXPORT, XHTML, exporting=True)
     with pytest.raises(AdapterExecutionError, match="exactly one 'xml' endpoint"):
         build(pandoc_module, {**XML_IMPORT, "from": "xml"}, XML_AST_FORMAT)
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("reader", "writer", "target"),
+    [("json", "xml", XML_AST_FORMAT), ("xml", "json", AST_FORMAT)],
+)
+def test_rejects_mixed_json_and_xml_ast_endpoints(
+    pandoc_module, fake_pandoc, reader, writer, target
+):
+    with pytest.raises(AdapterExecutionError, match="cannot combine 'xml' and 'json'"):
+        build(pandoc_module, {"from": reader, "to": writer}, target, exporting=reader == "json")
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("schema", "record_name", "suffix"),
+    [
+        pytest.param("resource/foreign@1", "pandoc-xml-validation-rnc", b"", id="wrong-setting"),
+        pytest.param(XML_SCHEMA_ID, "foreign", b"", id="wrong-record-id"),
+        pytest.param(XML_SCHEMA_ID, "pandoc-xml-validation-rnc", b"\n", id="wrong-digest"),
+    ],
+)
+def test_xml_import_rejects_mismatched_schema_pin(
+    pandoc_module, fake_pandoc, xml_resources, tmp_path, schema, record_name, suffix
+):
+    record = Catalog.discover().get(XML_SCHEMA_ID)
+    content = xml_resources["schema"].read_bytes() + suffix
+    altered = replace(
+        record,
+        name=record_name,
+        path=str(tmp_path / "grammar.rnc"),
+        provenance=None,
+        sha256=sha256(content).hexdigest(),
+        byte_size=len(content),
+    )
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    resource = store.read_local(altered, content=content)
+    with pytest.raises(AdapterExecutionError, match=r"verified.*schema"):
+        build(
+            pandoc_module,
+            {**XML_IMPORT, "schema": schema},
+            XML_AST_FORMAT,
+            resources={"schema": resource},
+        )
     assert fake_pandoc.calls() == []
 
 

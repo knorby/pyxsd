@@ -215,11 +215,13 @@ class _Conversion:
     def from_record(cls, record: TransformRecord, budgets: Mapping[str, int]) -> _Conversion:
         settings = record.settings
         endpoints = (settings.get("from"), settings.get("to"))
-        xml_ast = "xml" in endpoints and "json" not in endpoints
+        xml_ast = "xml" in endpoints
         unknown = settings.keys() - (_SETTING_KEYS | {"schema"} if xml_ast else _SETTING_KEYS)
         if unknown:
             raise _error(f"Unsupported Pandoc settings: {', '.join(sorted(unknown))}.")
         reader, writer = map(_format_token, endpoints)
+        if xml_ast and "json" in endpoints:
+            raise _error("A Pandoc transform cannot combine 'xml' and 'json' AST endpoints.")
         if xml_ast and reader == writer:
             raise _error("A Pandoc XML AST transform requires exactly one 'xml' endpoint.")
         if writer in {"pdf", "chunkedhtml"}:
@@ -637,7 +639,7 @@ class PandocProvider:
             raise _error("A Pandoc transform requires exactly one 'json' endpoint.")
         if (
             target is None
-            or target.media_type == PANDOC_AST_FORMAT.media_type
+            or target.media_type in {PANDOC_AST_FORMAT.media_type, PANDOC_XML_AST_FORMAT.media_type}
             or target.representation not in {None, "binary", "xdm-sequence", "xdm-document"}
         ):
             raise _error("Pandoc export requires an explicit text, XHTML, or binary target.")
