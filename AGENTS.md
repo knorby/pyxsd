@@ -10,6 +10,23 @@
 - Check reference changes with
   `uv run sphinx-build -E -n -W -b html docs docs/_build/html`.
 
+## Prefer schema-backed XML representations
+
+- Always steer new interchange, intermediate, and persisted-document designs
+  toward XML representations backed by a supported schema (normally XSD or
+  RELAX NG) when the upstream format provides one. Apply this preference in
+  design, implementation, review, and examples rather than choosing JSON or
+  ad hoc maps merely because they are easier or already implemented.
+- Identify and pin the upstream grammar, validate at format boundaries, and
+  preserve schema/API versions and provenance. Do not weaken this into an
+  untyped XML container: the supported schema is part of the format contract.
+- Existing JSON and remote-wire contracts remain where compatibility requires
+  them. Any other exception needs a documented reason. When changing a
+  published record's representation, introduce a new versioned ID instead of
+  redefining the old record in place.
+- For Pandoc AST specifically, new routes use Pandoc's `xml` reader/writer and
+  a pinned upstream `pandoc-xml.rnc`, not the JSON AST.
+
 ## Example outputs carry no library markers
 
 - Rendered artifacts (SVG, HTML, PDF, PNG, WAV, console output) must not
