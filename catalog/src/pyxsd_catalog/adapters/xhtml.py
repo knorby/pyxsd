@@ -22,15 +22,14 @@ from pyxsd.pipeline.documents import PipelineDocument
 from pyxsd.pipeline.errors import AdapterExecutionError, ResourceUriError
 from pyxsd.pipeline.resources import PipelineResource, ResourceBag
 from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
-from pyxsd.providers.base import ProviderProbe
+from pyxsd.providers import ProviderProbe
 from pyxsd.xslt import SerializationParameters, XsltSerializationError, encode_xdm
 
 if TYPE_CHECKING:
-    from pyxsd.catalog.records import TransformRecord
-    from pyxsd.catalog.resources import ResolvedResource
+    from pyxsd.catalog import ResolvedResource, TransformRecord
     from pyxsd.pipeline.adapters import AdapterContext, TransformAdapter, TransformInput
     from pyxsd.pipeline.providers import ProviderExecutionContext
-    from pyxsd.providers.base import ProviderContext
+    from pyxsd.providers import ProviderContext
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = [

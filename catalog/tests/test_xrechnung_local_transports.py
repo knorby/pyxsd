@@ -51,7 +51,7 @@ from conftest import (
     pdf_bytes,
     pdf_text,
 )
-from pyxsd.catalog.ids import CatalogId
+from pyxsd.catalog import CatalogId
 from pyxsd.document import Document
 from pyxsd.formats.xhtml import XhtmlPackageError
 from pyxsd.pipeline import (
@@ -68,7 +68,7 @@ from pyxsd.pipeline import (
     Validity,
 )
 from pyxsd.pipeline.providers import ProviderExecutionContext, _supports_transport
-from pyxsd.providers.base import ProviderContext
+from pyxsd.providers import ProviderContext
 from pyxsd.providers.local import (
     LocalProcessError,
     ProcessCancelledError,

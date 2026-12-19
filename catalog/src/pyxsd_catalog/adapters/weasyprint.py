@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import sys
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
@@ -37,8 +38,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, cast
 from urllib.parse import SplitResult, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import url2pathname
 
-from pyxsd.catalog.policy import CatalogResourcePolicy
-from pyxsd.catalog.records import ResourceRecord
+from pyxsd.catalog import CatalogResourcePolicy, ResourceRecord
 from pyxsd.formats.xhtml import XhtmlPackageError, XhtmlPackageInspection, inspect_xhtml_package
 from pyxsd.pipeline.errors import (
     AdapterExecutionError,
@@ -48,7 +48,7 @@ from pyxsd.pipeline.errors import (
     ResourceUriError,
 )
 from pyxsd.pipeline.values import FormatRef
-from pyxsd.providers.base import ProviderProbe
+from pyxsd.providers import ProviderProbe
 from pyxsd.providers.local import (
     LocalInvocation,
     LocalProcessError,
@@ -57,7 +57,6 @@ from pyxsd.providers.local import (
     run_local,
 )
 from pyxsd.resource_policy import ResourcePolicyError, policy_compilation
-from pyxsd.resource_refs import MEMORY_SOURCE, classify_resource
 from pyxsd.xslt import XsltSerializationError
 from pyxsd_catalog.adapters import _cli as _cli_transport
 from pyxsd_catalog.adapters._pdf import PDF_MAGIC, strip_generator_marker
@@ -71,13 +70,12 @@ from pyxsd_catalog.runners._protocol import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pyxsd.catalog.records import CatalogRecord, TransformRecord
-    from pyxsd.catalog.resources import ResolvedResource
+    from pyxsd.catalog import CatalogRecord, ResolvedResource, TransformRecord
     from pyxsd.pipeline.adapters import AdapterContext, TransformAdapter, TransformInput
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.providers import ProviderExecutionContext
     from pyxsd.pipeline.resources import PipelineResource, ResourceBag
-    from pyxsd.providers.base import ProviderContext
+    from pyxsd.providers import ProviderContext
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = [
@@ -96,6 +94,9 @@ _PDF_FORMAT = FormatRef("application/pdf", representation="binary")
 # A base makes relative requests reach the fetcher even for an anonymous input.
 # Misses at this reserved origin are never passed to the underlying policy.
 _MEMORY_BASE = "https://pyxsd.invalid/"
+# A one-letter designator is a Windows drive, not a URI scheme.
+_URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
+_NON_FILE_SOURCE = re.compile(r"<memory>\Z|" + _URI_SCHEME.pattern)
 _RESOURCE_TYPES = {".css": "text/css", ".svg": "image/svg+xml"}
 _RUNNER_MODULE = "pyxsd_catalog.runners.weasyprint"
 _PROBE_TIMEOUT_SECONDS = 5.0
@@ -165,9 +166,9 @@ class PolicyUrlFetcher:
     def base_url(self) -> str:
         """Return the URI used for renderer-relative resource requests."""
         base = self.base_uri
-        if base is None or base == MEMORY_SOURCE:
+        if base is None or base == "<memory>":
             return _MEMORY_BASE
-        if classify_resource(base).kind == "local":
+        if not _URI_SCHEME.match(base):
             return Path(base).absolute().as_uri()
         return base
 
@@ -208,7 +209,7 @@ class PolicyUrlFetcher:
         elif urlsplit(self.base_url).scheme == "file":
             base = _local_path(self.base_url)
         if parts.scheme == "file":
-            if base is not None and classify_resource(base).kind == "remote":
+            if base is not None and _URI_SCHEME.match(base):
                 raise ResourcePolicyError(
                     f"WeasyPrint denied local file URI from remote input: {url!r}"
                 )
@@ -236,7 +237,7 @@ class PolicyUrlFetcher:
             raise ResourcePolicyError(f"WeasyPrint denied resource {url!r} without a catalog pin")
         data = policy.read(str(record.id), base=base, purpose="text")
         final_url = data.source_id
-        if classify_resource(final_url).kind == "local":
+        if not _NON_FILE_SOURCE.match(final_url):
             final_url = Path(final_url).as_uri()
         return data.content, record.media_type, final_url
 

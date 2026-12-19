@@ -39,13 +39,13 @@ from pyxsd_catalog.runners import weasyprint as weasy_runner
 
 from pyxsd.catalog import (
     Catalog,
+    CatalogId,
     CatalogResourcePolicy,
     FileCatalogSource,
     ResourceCache,
+    TransformRecord,
     VerifiedResourceStore,
 )
-from pyxsd.catalog.ids import CatalogId
-from pyxsd.catalog.records import TransformRecord
 from pyxsd.formats.xhtml import XhtmlPackageError, inspect_xhtml_package
 from pyxsd.pipeline import (
     AdapterContext,
