@@ -9,6 +9,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+__all__ = [
+    "ConstraintInfo",
+    "DataLocation",
+    "IssueLocation",
+    "LocationPrecision",
+    "NodeLookup",
+    "PathStep",
+    "SourceTextSpan",
+]
+
 LocationPrecision = Literal["exact", "container", "component", "unknown"]
 
 

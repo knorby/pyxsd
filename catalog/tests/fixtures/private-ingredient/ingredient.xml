@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Publication xmlns="urn:example:ingredients" xml:lang="en">
+  <Title>Carthamus tinctorius seed oil</Title>
+  <Summary>A synthetic emollient oil expressed from safflower seeds.</Summary>
+  <Functions>
+    <Function>skin conditioning</Function>
+    <Function>emollient</Function>
+  </Functions>
+  <Description>
+    This inactive-ingredient publication is a synthetic example. It carries
+    no product, regulatory, or healthcare policy.
+  </Description>
+</Publication>

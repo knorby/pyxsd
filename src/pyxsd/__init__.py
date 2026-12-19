@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 __version__ = "1.5.0"
 
 __all__ = [
+    "XSD_NS",
     "AddressResolver",
+    "Base64Binary",
     "BindingPolicy",
     "Document",
     "Extensions",
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
         XPathError,
     )
     from pyxsd.extensions import Extensions
+    from pyxsd.namespaces import XSD_NS
     from pyxsd.nodes import XMLNode
     from pyxsd.remote import (
         AddressResolver,
@@ -59,11 +62,16 @@ if TYPE_CHECKING:
     from pyxsd.resource_policy import ResourcePolicy, ResourcePolicyError
     from pyxsd.schema import Schema, compile, parse
     from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
+    from pyxsd.xsd_data_types import Base64Binary
 
 
 def __getattr__(name: str):
     # Lazy imports so that ``import pyxsd`` does not pull the parser
     # stack (and the ER tag registry) unless the API is actually used.
+    if name == "Base64Binary":
+        from pyxsd.xsd_data_types import Base64Binary
+
+        return Base64Binary
     if name in ("BindingPolicy", "ParseModes"):
         from pyxsd import binding
 
@@ -110,6 +118,10 @@ def __getattr__(name: str):
         from pyxsd.nodes import XMLNode
 
         return XMLNode
+    if name == "XSD_NS":
+        from pyxsd.namespaces import XSD_NS
+
+        return XSD_NS
     if name in ("XmlLimits", "XmlParserPolicy"):
         from pyxsd import xml_policy
 

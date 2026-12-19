@@ -36,6 +36,53 @@ Notes:
   nodes need no changes — a missing `_tail_` simply means no recorded
   following text.
 
+## XDM nodes
+
+`XdmDocument` and `XdmNode` are the immutable XDM 3.1 node classes used by
+schemaless XML, transformation results, and pipeline snapshots. Navigation
+returns the same node objects, and `XdmNode.kind` reports a `NodeKind` member.
+Parse bytes or a stream with `XdmDocument.parse()`.
+
+```python
+from pyxsd.xdm import NodeKind, XdmDocument, XdmNode
+
+document = XdmDocument.parse(b"<root><item>value</item></root>")
+root = document.root_element
+assert isinstance(document, XdmDocument)
+assert isinstance(root, XdmNode)
+assert root is document.root_element
+assert root.kind is NodeKind.ELEMENT
+assert root.children[0] is root.children[0]
+```
+
+Import `NodeKind`, `XdmDocument`, and `XdmNode` from `pyxsd.xdm`.
+Use {py:func}`pyxsd.xdm.element_from_xdm` to copy an element subtree into
+an ElementTree element. The copy keeps attributes, element children, and
+character data, and omits comments and processing instructions.
+
+```python
+from pyxsd.xdm import element_from_xdm
+
+element = element_from_xdm(root)
+assert element.findtext("item") == "value"
+```
+
+Deep modules such as `pyxsd.xdm.nodes`, `pyxsd.xdm.document`, and
+`pyxsd.xdm.schema` are implementation modules, not supported import paths.
+The same rule applies to value and namespace constants: import
+`Base64Binary` and `XSD_NS` from `pyxsd` rather than from the datatype or
+namespace implementation modules. `Base64Binary` validates its XSD lexical
+form (invalid input raises `TypeError`) and `to_bytes()` returns the exact
+decoded bytes. `XSD_NS` is the exact
+`http://www.w3.org/2001/XMLSchema` namespace string.
+
+```python
+from pyxsd import Base64Binary, XSD_NS
+
+assert Base64Binary("SGVsbG8=").to_bytes() == b"Hello"
+assert XSD_NS == "http://www.w3.org/2001/XMLSchema"
+```
+
 ## Writers
 
 `XmlTreeWriter(root, output)` serializes any tree of nodes shaped as above.

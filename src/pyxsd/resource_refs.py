@@ -12,49 +12,17 @@ reference may be retrieved is the resource policy's decision.
 from __future__ import annotations
 
 import os
-import re
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 from urllib.parse import urljoin
 
-from pyxsd.resource_policy import ResourcePolicyError, ResourcePurpose
-
-#: What a canonical source name denotes.
-ResourceKind = Literal["local", "remote", "memory"]
-
-#: The anonymous-stream source name; it has no implicit base.
-MEMORY_SOURCE = "<memory>"
-
-#: An RFC 3986 scheme: a letter, then scheme characters, then a colon.
-_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
-#: A Windows drive designator (absolute ``C:\x`` and drive-relative ``c:x``)
-#: is a path, not a one-letter URI scheme.
-_DRIVE_PATH = re.compile(r"^[A-Za-z]:")
-
-
-@dataclass(frozen=True)
-class ResourceRef:
-    """One canonical source name and what kind of resource it denotes."""
-
-    kind: ResourceKind
-    value: str
-
-
-def classify_resource(source: str | os.PathLike[str]) -> ResourceRef:
-    """Classify a source name without touching the resource it names.
-
-    Any absolute URI scheme (``https:``, ``http:``, ``file:``, ...) is a
-    remote reference: a ``file:`` URI is denied like any other remote
-    reference rather than being reinterpreted as a filesystem path. A
-    Windows drive letter is a local path despite its colon.
-    """
-    text = os.fspath(source)
-    if text == MEMORY_SOURCE:
-        return ResourceRef("memory", text)
-    if _SCHEME.match(text) and not _DRIVE_PATH.match(text):
-        return ResourceRef("remote", text)
-    return ResourceRef("local", text)
+from pyxsd.resource_policy import (
+    MEMORY_SOURCE,
+    ResourceKind,
+    ResourcePolicyError,
+    ResourcePurpose,
+    ResourceRef,
+    classify_resource,
+)
 
 
 def resource_base(source_id: str | os.PathLike[str] | None) -> str | None:

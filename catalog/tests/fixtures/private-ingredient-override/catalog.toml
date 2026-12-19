@@ -1,0 +1,26 @@
+# One project's exact local override of a single private transform.
+#
+# Only transform/ingredient-xhtml@1 is replaced, and only when a caller
+# authorizes that full ID as an override for this source. The ports, provider,
+# and capability stay those of the baseline record; the step keeps its meaning
+# and simply uses this project's stylesheet. Every other record of the formula
+# still comes from the source that declares the baseline.
+catalog_version = 2
+namespace = "example.ingredients"
+manifest_revision = "1"
+
+[resources.ingredient-xhtml-local-xsl]
+revision = "1"
+description = "This project's replacement of the ingredient mapping."
+path = "ingredient-xhtml.xsl"
+sha256 = "51bfa6efdf78cf0e43fe62f7ec1ebd89446d892a273defb3baf0f830134f0e2a"
+media_type = "application/xslt+xml"
+
+[transforms.ingredient-xhtml]
+revision = "1"
+description = "Project replacement of the standard ingredient mapping."
+input = "format/ingredient@1"
+output = "catalog:pyxsd.official/format/xhtml@1"
+provider = "catalog:pyxsd.official/provider/xslt@builtin-1"
+capability = "transform.xslt"
+settings = { stylesheet = "resource/ingredient-xhtml-local-xsl@1" }

@@ -1,6 +1,7 @@
 """Clean-worker pipeline operations rebuild and verify plans from captured bytes."""
 
 import hashlib
+import importlib.metadata
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,8 @@ pytest.importorskip("pydantic")
 pytest.importorskip("anyio")
 
 import anyio
+from tests.providers.provider_fakes import Point, entry_point
+from tests.test_pipeline_cli import install_catalog, simple_catalog
 
 from pydantic import ValidationError
 from pyxsd.formats.xhtml import inspect_xhtml_package
@@ -258,6 +261,31 @@ def test_real_worker_inspect_routes_and_compile(tmp_path):
     # Read-only actions create no catalog cache and no document outputs.
     assert not (scene.root / ".pyxsd-cache").exists()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["capture"]
+
+
+def test_worker_applies_override_only_to_workspace_and_inspects_without_loading_provider(
+    tmp_path, monkeypatch
+):
+    install_catalog(monkeypatch, simple_catalog("ubl"))
+    catalog_points = importlib.metadata.entry_points
+
+    def forbidden():
+        pytest.fail("inspection must not load a provider")
+
+    provider = Point(entry_point("demo-main", f"{__name__}:forbidden"), forbidden)
+    monkeypatch.setattr(
+        "pyxsd.providers.registry.importlib.metadata.entry_points",
+        lambda *, group: (provider,) if group == "pyxsd.providers" else catalog_points(group=group),
+    )
+    scene = make_scene(tmp_path)
+    override = make_config(scene, catalog_overrides=(UBL_ID,))
+    selected = direct(make_operation(scene, override, "inspect"))["inspection"]
+    assert any(item["record_id"] == UBL_ID for item in selected["candidates"])
+    assert provider.load.arguments == []
+
+    no_override = make_operation(scene, make_config(scene), "inspect")
+    with pytest.raises(ToolError, match="competing definitions"):
+        direct(no_override)
 
 
 def test_worker_catalog_policy_keeps_diagnostic_retention_budgets(tmp_path):

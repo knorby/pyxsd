@@ -211,10 +211,9 @@ def _granted_origins(
 class _BytesSource:
     """Catalog source yielding exact manifest snapshots already verified."""
 
-    overrides: tuple[str, ...] = ()
-
-    def __init__(self, offers: Iterable[ManifestOffer]) -> None:
+    def __init__(self, offers: Iterable[ManifestOffer], overrides: tuple[str, ...]) -> None:
         self._offers = tuple(offers)
+        self.overrides = overrides
 
     def manifests(self) -> Iterator[ManifestOffer | ManifestStream]:
         return iter(self._offers)
@@ -696,7 +695,7 @@ def _build_scene(
                     base_directory=str((capture.root / ref.path).parent),
                 )
             )
-    catalog = Catalog.discover(sources=[_BytesSource(offers)])
+    catalog = Catalog.discover(sources=[_BytesSource(offers, config.catalog_overrides)])
     check_workspace_catalog(catalog, [offer.source_id for offer in offers])
     cache = object.__new__(ResourceCache)
     grant = operation.catalog_grant

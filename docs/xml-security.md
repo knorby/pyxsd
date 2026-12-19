@@ -164,6 +164,48 @@ local file path as trusted merely because it came from XML.
 Python {doc}`processing pipelines <pipelines>` accept a run resource policy
 and preserve policy refusals alongside the results of completed actions.
 
+### Resource classification and compilation scope
+
+`pyxsd.resource_policy` exports the no-I/O source classification helpers.
+`classify_resource(source)` returns a `ResourceRef(kind, value)` whose `kind`
+is `"local"`, `"remote"`, or `"memory"` (`ResourceKind`):
+
+- `"local"` covers filesystem paths and virtual paths, including Windows drive
+  paths such as `C:\schemas\main.xsd`;
+- `"remote"` covers any absolute URI scheme (`https:`, `http:`, `file:`, and
+  others), so a `file:` URI is treated as remote rather than a local path;
+- `"memory"` is the anonymous-stream name `MEMORY_SOURCE` (`"<memory>"`).
+
+Classification performs no retrieval, file access, or network access; it
+inspects only the source name. Passing an object that is neither a string nor
+path-like raises `TypeError`. Whether a classified reference may be loaded is
+separately the resource policy's decision.
+
+```python
+from pyxsd.resource_policy import (
+    MEMORY_SOURCE,
+    ResourceRef,
+    classify_resource,
+    policy_compilation,
+)
+
+assert classify_resource("https://schemas.example/a.xsd") == ResourceRef(
+    "remote", "https://schemas.example/a.xsd"
+)
+assert classify_resource(r"C:\schemas\a.xsd").kind == "local"
+assert classify_resource(MEMORY_SOURCE) == ResourceRef("memory", "<memory>")
+with policy_compilation(None, root_read=False):
+    pass
+```
+
+`policy_compilation(policy, root_read=...)` is a context manager that enters a
+policy's optional per-compilation closure scope without reading or parsing any
+resource. It calls a policy's `_pyxsd_compilation_scope(root_read=...)` marker
+when present, passes `root_read=True` for an explicitly named root source and
+`False` for an anonymous stream, and leaves a policy without that marker
+unchanged; an unrelated `compilation` attribute is not called. It is safe to
+use with `None` or a custom policy that does not implement the scope.
+
 ## Remote XSD loading
 
 `pyxsd.RemoteResourcePolicy` is the only built-in remote loader. Selecting it

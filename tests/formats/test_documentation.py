@@ -74,6 +74,7 @@ CATALOG_ADAPTER_EXPORTS = {
     },
     "pandoc.py": {
         "PANDOC_AST_FORMAT",
+        "PANDOC_XML_AST_FORMAT",
         "PandocExportAdapter",
         "PandocImportAdapter",
         "PandocLimits",
@@ -178,7 +179,7 @@ def test_catalog_records_and_provider_modules_match_docs() -> None:
         for name in names:
             assert name in guide, (exported, name)
 
-    for manifest_name in ("html5lib.toml", "pandoc.toml"):
+    for manifest_name in ("html5lib.toml", "pandoc.toml", "pandoc-xml.toml"):
         manifest = tomllib.loads(
             (CATALOG_SRC / "pyxsd_catalog" / "manifests" / manifest_name).read_text(
                 encoding="utf-8"
@@ -186,8 +187,16 @@ def test_catalog_records_and_provider_modules_match_docs() -> None:
         )
         assert manifest["catalog_version"] == 2
         assert manifest["namespace"] == "pyxsd.official"
-        for section in ("formats", "providers", "requirements"):
-            for name, record in manifest[section].items():
+        for section in (
+            "formats",
+            "providers",
+            "requirements",
+            "resources",
+            "transforms",
+            "formulas",
+            "implementations",
+        ):
+            for name, record in manifest.get(section, {}).items():
                 reference = f"catalog:pyxsd.official/{section[:-1]}/{name}@{record['revision']}"
                 assert reference in guide, reference
                 if section == "formats":
@@ -200,13 +209,16 @@ def test_catalog_records_and_provider_modules_match_docs() -> None:
                         assert capability in guide
                     assert record["entry_point"] in guide
                     assert record["distribution"] in guide
-                else:
+                elif section == "requirements":
                     requires = record["requires"]
                     if "extra" in requires:
                         assert requires["extra"] in guide
                     if "executable" in requires:
                         assert requires["executable"] in guide
-                        assert "Pandoc 3 or later" in guide
+                        assert f"Pandoc {requires['version'].removeprefix('>=')} or later" in guide
+                elif section == "resources":
+                    assert record["media_type"] in guide
+                    assert record["license"] in guide
 
 
 def test_support_matrices_match_implemented_limits_and_formats() -> None:

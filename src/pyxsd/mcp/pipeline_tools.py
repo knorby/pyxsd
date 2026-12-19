@@ -14,6 +14,7 @@ from pydantic import Field, JsonValue, ValidationError
 from .contracts import FileRef, Page, ToolEnvelope, WireModel
 from .errors import ToolError
 from .pipeline_contracts import (
+    CatalogOverrides,
     FormatCatalogId,
     OutputName,
     ProfileCatalogId,
@@ -62,6 +63,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
         async def catalog_records(
             workspace_id: str,
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             action: Literal["list", "show"] = "list",
             kind: CatalogKindValue | None = None,
             ref: CatalogRefId | None = None,
@@ -81,6 +83,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         CatalogRecordsRequest,
                         workspace_id=workspace_id,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         action=action,
                         kind=kind,
                         ref=ref,
@@ -95,6 +98,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
         async def providers(
             workspace_id: str,
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             action: Literal["list", "show"] = "list",
             ref: ProviderCatalogId | None = None,
             page: Page = _PAGE,
@@ -112,6 +116,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         ProvidersRequest,
                         workspace_id=workspace_id,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         action=action,
                         ref=ref,
                         page=page,
@@ -126,6 +131,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             workspace_id: str,
             document: FileRef,
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             source_format: FormatCatalogId | None = None,
             hints: HintModeValue | None = None,
             group: Annotated[
@@ -153,6 +159,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         workspace_id=workspace_id,
                         document=document,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         source_format=source_format,
                         hints=hints,
                         group=group,
@@ -170,6 +177,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             document: FileRef,
             target_format: FormatCatalogId,
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             source_format: FormatCatalogId | None = None,
             profile: ProfileCatalogId | None = None,
             formula: FormulaCatalogId | None = None,
@@ -201,6 +209,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         workspace_id=workspace_id,
                         document=document,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         source_format=source_format,
                         target_format=target_format,
                         profile=profile,
@@ -221,6 +230,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             workspace_id: str,
             document: FileRef,
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             profile: ProfileCatalogId | None = None,
             hints: HintModeValue | None = None,
             group: Annotated[
@@ -247,6 +257,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         workspace_id=workspace_id,
                         document=document,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         profile=profile,
                         hints=hints,
                         group=group,
@@ -265,6 +276,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             workspace_id: str,
             refs: tuple[CatalogRefId, ...],
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             allow_network: Annotated[
                 bool,
                 Field(
@@ -288,6 +300,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         CatalogFetchRequest,
                         workspace_id=workspace_id,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         refs=refs,
                         allow_network=allow_network,
                     )
@@ -307,6 +320,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             workspace_id: str,
             refs: tuple[CatalogRefId, ...],
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
         ) -> types.CallToolResult:
             """Verify catalog resources offline against their pins.
 
@@ -321,6 +335,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         CatalogVerifyRequest,
                         workspace_id=workspace_id,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         refs=refs,
                     )
                 )
@@ -333,6 +348,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             workspace_id: str,
             action: Literal["create", "verify", "update"],
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             profile: ProfileCatalogId | None = None,
             formula: FormulaCatalogId | None = None,
             implementation: ImplementationCatalogId | None = None,
@@ -365,6 +381,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         CatalogLockRequest,
                         workspace_id=workspace_id,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         action=action,
                         profile=profile,
                         formula=formula,
@@ -391,6 +408,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                 ),
             ],
             catalog_manifests: tuple[FileRef, ...] = (),
+            catalog_overrides: CatalogOverrides = (),
             source_format: FormatCatalogId | None = None,
             target_format: FormatCatalogId | None = None,
             profile: ProfileCatalogId | None = None,
@@ -434,6 +452,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         workspace_id=workspace_id,
                         document=document,
                         catalog_manifests=catalog_manifests,
+                        catalog_overrides=catalog_overrides,
                         source_format=source_format,
                         target_format=target_format,
                         profile=profile,

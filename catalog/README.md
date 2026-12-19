@@ -203,9 +203,11 @@ only `--sandbox`, `--from=...`, `--to=...`, `-o -`, and optional
 `--standalone`, with allowlisted `from`, `to`, `standalone`, `extensions`, and
 `limits` settings and bounded `PandocLimits` bytes and time. Filters, Lua,
 templates, defaults, includes, resource paths, URLs, extra arguments, and PDF
-or `chunkedhtml` outputs are rejected before a process starts. No default
-formula, transform, or provider pin is shipped, and the catalog never
-installs tools or Python extras.
+or `chunkedhtml` outputs are rejected before a process starts. This manifest
+ships no formula or transform of its own, and the catalog never installs
+tools or Python extras. The schema-backed Pandoc XML AST formula
+`catalog:pyxsd.official/formula/xhtml-docx@1` and its transforms are declared
+in `pandoc-xml.toml`; the private project below nests that implementation.
 
 ```sh
 pyxsd catalog show catalog:pyxsd.official/provider/pandoc@adapter-1 \
@@ -213,6 +215,281 @@ pyxsd catalog show catalog:pyxsd.official/provider/pandoc@adapter-1 \
 pyxsd catalog show catalog:pyxsd.official/requirement/pandoc@1 \
   --catalog catalog/src/pyxsd_catalog/manifests
 ```
+
+## Extend the catalog with a private project
+
+An application author keeps the installed official catalog, adds one local
+manifest and its stylesheets, and reuses the official XHTML-to-DOCX
+implementation. No provider code, fork, or release is needed. The synthetic
+project in
+[`tests/fixtures/private-ingredient`](tests/fixtures/private-ingredient/catalog.toml)
+is the worked example. It declares a private format, two XSLT transforms to
+the official `catalog:pyxsd.official/format/xhtml@1`, one formula, and two
+implementations. Its standard implementation nests the installed Pandoc
+implementation by its full catalog ID:
+
+```toml
+catalog_version = 2
+namespace = "example.ingredients"
+manifest_revision = "1"
+
+[transforms.ingredient-xhtml]
+revision = "1"
+input = "format/ingredient@1"
+output = "catalog:pyxsd.official/format/xhtml@1"
+provider = "catalog:pyxsd.official/provider/xslt@builtin-1"
+capability = "transform.xslt"
+settings = { stylesheet = "resource/ingredient-xhtml-xsl@1" }
+
+[formulas.ingredient-docx]
+revision = "1"
+input = "format/ingredient@1"
+output = "catalog:pyxsd.official/format/docx@1"
+
+[implementations.ingredient-docx-standard]
+revision = "1"
+formula = "formula/ingredient-docx@1"
+steps = ["transform/ingredient-xhtml@1", "catalog:pyxsd.official/implementation/xhtml-docx-pandoc@1"]
+modes = [{ transport = "in-process" }]
+```
+
+The manifest copies no Pandoc record. The nested
+`catalog:pyxsd.official/implementation/xhtml-docx-pandoc@1` brings its two
+transforms, the Pandoc XML AST intermediate, its `cli` transport, and
+`catalog:pyxsd.official/requirement/pandoc-xml@1`. That intermediate is
+`catalog:pyxsd.official/format/pandoc-ast@2`, an XDM document with media type
+`application/vnd.pandoc.ast+xml` that each transform validates against the
+pinned `.rnc` grammar
+`catalog:pyxsd.official/resource/pandoc-xml-validation-rnc@1`. The parent
+declares a transport only for its own XSLT step and may not restate a
+transport or requirement of what it nests. The second implementation,
+`ingredient-docx-editorial@1`, differs only in its stylesheet. Both satisfy
+the same formula contract, so each is an explicit choice: an available
+implementation is never selected for a caller that did not name it.
+
+### Local records plus installed records
+
+A local source supplies the private records. Installed distributions supply
+the official ones only when discovery is requested. Each choice applies to
+that one call and is stored nowhere.
+
+```python
+from pyxsd.catalog import Catalog, FileCatalogSource, resolve_formula
+
+project = FileCatalogSource("catalog/tests/fixtures/private-ingredient")
+catalog = Catalog.discover(sources=[project], installed=True)
+resolved = resolve_formula(catalog, "catalog:example.ingredients/formula/ingredient-docx@1")
+assert [str(item.id) for item in resolved.implementations] == [
+    "catalog:example.ingredients/implementation/ingredient-docx-editorial@1",
+    "catalog:example.ingredients/implementation/ingredient-docx-standard@1",
+]
+```
+
+Pass `formula` and `implementation` to `Pipeline.routes` to plan one chain
+and run the route it returns. The built-in XSLT provider ships inside pyxsd
+rather than as an entry point, so it is bound explicitly:
+
+```python
+from base64 import b64decode
+from hashlib import sha256
+from pathlib import Path
+
+from pyxsd.catalog import CatalogResourcePolicy, FetchMode, ResourceCache, VerifiedResourceStore
+from pyxsd.pipeline import (
+    DocumentProvenance,
+    FormatRef,
+    Pipeline,
+    PipelineDocument,
+    SourceRef,
+    XsltProvider,
+)
+from pyxsd.providers import ProviderRegistry
+from pyxsd.remote import RemoteResourcePolicy
+from pyxsd.xdm import XdmDocument
+
+providers = ProviderRegistry(catalog=catalog)
+providers.register(catalog.get("catalog:pyxsd.official/provider/xslt@builtin-1"), XsltProvider)
+store = VerifiedResourceStore(ResourceCache(".cache"))
+pipeline = Pipeline(
+    catalog=catalog,
+    providers=providers,
+    resource_policy=CatalogResourcePolicy(
+        catalog, RemoteResourcePolicy(), store=store, fetch_mode=FetchMode.OFFLINE
+    ),
+)
+data = Path("catalog/tests/fixtures/private-ingredient/ingredient.xml").read_bytes()
+source = FormatRef(
+    "application/xml",
+    catalog_id="catalog:example.ingredients/format/ingredient@1",
+    representation="xdm-document",
+)
+target = FormatRef(
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    catalog_id="catalog:pyxsd.official/format/docx@1",
+    representation="binary",
+)
+document = PipelineDocument(
+    (XdmDocument.parse(data),),
+    source,
+    provenance=DocumentProvenance(SourceRef("ingredient.xml", sha256=sha256(data).hexdigest())),
+)
+(candidate,) = pipeline.routes(
+    document,
+    target,
+    source=source,
+    formula="catalog:example.ingredients/formula/ingredient-docx@1",
+    implementation="catalog:example.ingredients/implementation/ingredient-docx-standard@1",
+).available
+result = pipeline.run_route(candidate, document)
+Path("ingredient.docx").write_bytes(b64decode(result.final_document.xdm[0].lexical))
+```
+
+The CLI lists the same chain under the same two IDs:
+
+```sh
+pyxsd pipeline routes catalog/tests/fixtures/private-ingredient/ingredient.xml \
+  --to catalog:pyxsd.official/format/docx@1 \
+  --format catalog:example.ingredients/format/ingredient@1 \
+  --formula catalog:example.ingredients/formula/ingredient-docx@1 \
+  --implementation catalog:example.ingredients/implementation/ingredient-docx-standard@1 \
+  --catalog catalog/tests/fixtures/private-ingredient --installed-catalogs
+```
+
+Pass one returned ID to `pyxsd pipeline run` with the same options and
+`--output ingredient=ingredient.docx`. Without `--installed-catalogs` the
+official records stay out of the catalog and the private formula does not
+resolve. Without Pandoc 3.8 or later the route is listed as blocked with the
+setup declared by `requirement/pandoc-xml@1`, `pyxsd catalog check` shows
+which modes are ready, and nothing is installed or substituted.
+
+MCP takes the same `formula` and `implementation` IDs on
+`pyxsd_pipeline_routes` and `pyxsd_pipeline_run`, with the manifest and its
+stylesheets uploaded as workspace files in `catalog_manifests`. Workspace
+manifests supply the private records and installed discovery supplies the
+official ones. A clean worker lists the route as blocked with the declared
+setup and loads no provider; only the enabled `trusted-local` backend runs
+the nested Pandoc steps.
+
+### Verify with Pandoc and candidate wheels
+
+The [real Pandoc proof](tests/test_pandoc_integration.py) runs both private
+implementations, validates the XML intermediate against the pinned RELAX NG
+validation grammar, then checks the DOCX text. It records the Pandoc release,
+AST API version, and schema ID and digest. The test checks that Pandoc uses
+the XML reader and writer and that no installer runs.
+
+The [wheel proof](tests/test_core_wheel_private_extension.py) installs the
+core and catalog candidates into a fresh environment outside the checkout.
+It runs the Python example, the CLI, and trusted-local MCP against the same
+records, verifies their DOCX output, and checks that a second project without
+the local source cannot resolve the private formula.
+
+From the repository root, with Pandoc 3.8 or later on `PATH`:
+
+```sh
+uv sync --locked --extra mcp --group dev
+PYXSD_REQUIRE_PANDOC=1 uv run --locked --extra mcp pytest catalog/tests/test_pandoc_integration.py -q
+
+wheels=$(mktemp -d)
+uv build --wheel --out-dir "$wheels/core"
+uv build catalog --wheel --out-dir "$wheels/catalog"
+PYXSD_WHEEL="$(find "$wheels/core" -name '*.whl')" \
+  PYXSD_CATALOG_WHEEL="$(find "$wheels/catalog" -name '*.whl')" \
+  uv run --locked --extra mcp pytest catalog/tests/test_core_wheel_private_extension.py -q
+```
+
+### Replace one record for one project
+
+An exact override replaces the whole definition of one full versioned ID for
+one explicit source. The caller authorizes that ID for that call, the source
+must define it, and an installed source can never override.
+
+```python
+from pyxsd.catalog import Catalog, FileCatalogSource
+
+transform = "catalog:example.ingredients/transform/ingredient-xhtml@1"
+baseline = FileCatalogSource("catalog/tests/fixtures/private-ingredient")
+project = FileCatalogSource(
+    "catalog/tests/fixtures/private-ingredient-override", overrides=(transform,)
+)
+catalog = Catalog.discover(sources=[baseline, project], installed=True)
+assert catalog.get(transform).provenance.source_id == (
+    "catalog/tests/fixtures/private-ingredient-override/catalog.toml"
+)
+```
+
+`catalog.overrides` names the winning manifest of each overridden ID. The
+replacement keeps the ports, provider, and capability of the step, so every
+implementation that nests it resolves again against the project's stylesheet.
+A different meaning needs a new formula: the chain check rejects a step that
+no longer connects.
+
+On the CLI and in MCP the explicit manifests form one source, so the baseline
+there has to come from an installed distribution, such as an internal
+`ingredient-catalog` release. A second definition of one ID in another
+explicit manifest is a conflict, not an override. With that baseline
+installed, one invocation opts in, and the next invocation without the option
+sees the baseline again:
+
+```sh
+pyxsd catalog show catalog:example.ingredients/transform/ingredient-xhtml@1 \
+  --catalog catalog/tests/fixtures/private-ingredient-override/catalog.toml \
+  --installed-catalogs \
+  --catalog-override catalog:example.ingredients/transform/ingredient-xhtml@1
+```
+
+MCP takes the same ID in `catalog_overrides` beside `catalog_manifests`.
+Without the option or the field, the two definitions are reported as
+competing. Another project that uses the same installed distributions is
+untouched, and an override of one revision never extends to the next.
+
+### Locks follow the selection
+
+A lock records the formula, an optional implementation, and the selection's
+records, steps, formula-declared resources, and contributing manifests.
+It never records a provider release, an executable, or an environment.
+Pass the same catalog options to every lock command:
+
+```sh
+pyxsd catalog lock create ingredient.lock.json \
+  catalog:example.ingredients/formula/ingredient-docx@1 \
+  --implementation catalog:example.ingredients/implementation/ingredient-docx-standard@1 \
+  --catalog catalog/tests/fixtures/private-ingredient --installed-catalogs
+
+pyxsd catalog lock verify ingredient.lock.json \
+  --catalog catalog/tests/fixtures/private-ingredient --installed-catalogs
+```
+
+Python uses `CatalogLock.create(catalog, formula, implementation=...)`,
+`lock.verify(catalog)`, and `lock.update(catalog, resources=views)` with the
+current resource views from `Catalog.fetch`. MCP uses `pyxsd_catalog_lock`
+with action `create`, `verify`, or `update`, passing `formula`,
+`implementation`, `lock_json`, and the resource `refs` an update needs. All
+three record the same lock for the same selection and manifest identities.
+Lock verification checks the resource records in that selection. A stylesheet
+named only in transform settings is outside the lock's resource list; its
+bytes are checked against the resource pin when the transform runs.
+
+Verification never rewrites the lock:
+
+- A new distribution version of a contributing manifest is informational.
+  `verify` reports the `distribution_version` change and `update` records it.
+- Changed bytes or `manifest_revision` of a contributing manifest, a changed
+  record (including a formula-declared resource record), reordered steps, a
+  removed override, or a removed implementation makes the lock stale
+  (`lock-stale`; exit 3 on the CLI). Review the change, then run
+  `pyxsd catalog lock update LOCK REF...` or the matching Python and MCP
+  calls. An update keeps the locked formula and
+  implementation: it never selects another implementation, and a lock whose
+  implementation is gone cannot be updated.
+- A manifest that contributes nothing to the selection is not recorded and
+  changes nothing.
+
+Lock the selected implementation to stay independent of later alternatives. A
+lock without an implementation spans every implementation, so adding one is a
+reported change. Adding an alternative in a new manifest leaves a locked
+implementation untouched; editing a manifest the lock recorded changes that
+manifest's recorded digest, as any edit does.
 
 ## Entry points
 

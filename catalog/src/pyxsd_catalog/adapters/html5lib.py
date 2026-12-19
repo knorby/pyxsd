@@ -18,7 +18,7 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 
-from pyxsd.namespaces import XSD_NS
+from pyxsd import XSD_NS
 from pyxsd.pipeline.adapters import AdapterContext, ImportOutcome
 from pyxsd.pipeline.documents import Occurrence, PipelineDocument
 from pyxsd.pipeline.errors import (
@@ -27,12 +27,11 @@ from pyxsd.pipeline.errors import (
     Remediation,
 )
 from pyxsd.pipeline.values import DocumentProvenance, FormatRef
-from pyxsd.providers.base import ProviderProbe
-from pyxsd.xdm import XdmAtomic
-from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.providers import ProviderProbe
+from pyxsd.xdm import NodeKind, XdmAtomic, XdmDocument, XdmNode
 
 if TYPE_CHECKING:
-    from pyxsd.providers.base import ProviderContext
+    from pyxsd.providers import ProviderContext
 
 __all__ = [
     "HTML_FORMAT",
