@@ -151,6 +151,8 @@ MISSING_PANDOC = (
 # transport, and the verified grammar the transforms name in their settings.
 NESTED_CALLS = [(step, "cli", GRAMMAR, GRAMMAR_SHA256) for step in NESTED_STEPS]
 STEP_TRANSPORTS = ("in-process", "cli", "cli")
+# The manifests that supply the effective record of each nested official step.
+NESTED_SOURCES = dict.fromkeys(NESTED_STEPS, OFFICIAL_SOURCE)
 
 SOURCE = FormatRef("application/xml", catalog_id=INGREDIENT, representation="xdm-document")
 TARGET = FormatRef(
@@ -259,6 +261,33 @@ def signature(candidate) -> tuple:
         [(str(step.transform_id), str(step.provider_id)) for step in candidate.steps],
         candidate.transport,
     )
+
+
+def assert_chain(candidate, implementation: str, step: str) -> None:
+    """Assert the identity, steps, transport, and remediation of an available route.
+
+    An available route carries no remediation. The parent runs ``in-process``
+    and the nested official steps are planned under the parent's selection.
+    """
+    assert (candidate.formula_id, candidate.implementation_id) == (FORMULA, implementation)
+    assert candidate.status == "available" and candidate.transport == "in-process"
+    assert [str(item.transform_id) for item in candidate.steps] == [step, *NESTED_STEPS]
+    assert candidate.remediation == ()
+
+
+def effective_sources(catalog: Catalog, candidate) -> dict[str, str]:
+    """Map each step of a route to the manifest that supplied its effective record."""
+    return {
+        str(step.transform_id): catalog.get(step.transform_id).provenance.source_id
+        for step in candidate.steps
+    }
+
+
+def assert_lock(lock: CatalogLock, implementation: str | None) -> dict:
+    """Assert the selection a lock records and return its JSON document."""
+    document = json.loads(lock.to_json())
+    assert (document["formula"], document["implementation"]) == (FORMULA, implementation)
+    return document
 
 
 # --------------------------------------------------------------------------
@@ -747,17 +776,14 @@ def test_baseline_reuses_the_official_downstream_implementation(tmp_path, store,
     assert scene.pandoc.calls == NESTED_CALLS
     # The private step comes from the project and the nested chain from the
     # installed official distribution.
-    assert {
-        str(step.transform_id): scene.catalog.get(step.transform_id).provenance.source_id
-        for step in candidate.steps
-    } == dict.fromkeys((STANDARD_STEP, *NESTED_STEPS), OFFICIAL_SOURCE) | {
-        STANDARD_STEP: PRIVATE_MANIFEST
+    assert effective_sources(scene.catalog, candidate) == {
+        STANDARD_STEP: PRIVATE_MANIFEST,
+        **NESTED_SOURCES,
     }
 
     lock = scene.lock(STANDARD)
     assert lock.verify(scene.catalog) == ()
-    document = json.loads(lock.to_json())
-    assert (document["formula"], document["implementation"]) == (FORMULA, STANDARD)
+    document = assert_lock(lock, STANDARD)
     assert document["steps"] == {STANDARD: [STANDARD_STEP, NESTED], NESTED: list(NESTED_STEPS)}
     assert sorted(document["records"]) == sorted(LOCKED_RECORDS)
     assert set(document["resources"]) == {GRAMMAR}
@@ -774,7 +800,11 @@ def test_alternative_availability_does_not_change_baseline(tmp_path, store, monk
     alternative = "".join(table_block(text, table) for table in EDITORIAL_TABLES)
     before = make_scene(Catalog.discover(sources=[FileCatalogSource(directory)]), store)
     baseline = one(before.routes().available)
+    assert_chain(baseline, STANDARD, STANDARD_STEP)
+    baseline_sources = effective_sources(before.catalog, baseline)
+    assert baseline_sources == {STANDARD_STEP: str(directory / "catalog.toml"), **NESTED_SOURCES}
     baseline_lock = before.lock(STANDARD)
+    assert_lock(baseline_lock, STANDARD)
     assert baseline_lock.verify(before.catalog) == ()
 
     added = directory / "alternative.toml"
@@ -795,10 +825,15 @@ def test_alternative_availability_does_not_change_baseline(tmp_path, store, monk
     listed = {item.implementation_id: item for item in after.routes().available}
     assert set(listed) == {STANDARD, EDITORIAL}
     assert signature(listed[STANDARD]) == signature(baseline)
-    assert [str(step.transform_id) for step in listed[EDITORIAL].steps] == [
-        EDITORIAL_STEP,
-        *NESTED_STEPS,
-    ]
+    assert_chain(listed[STANDARD], STANDARD, STANDARD_STEP)
+    assert_chain(listed[EDITORIAL], EDITORIAL, EDITORIAL_STEP)
+    # Each chain reads its own step from the manifest that declares it; the
+    # baseline's effective records did not move when the alternative arrived.
+    assert effective_sources(after.catalog, listed[STANDARD]) == baseline_sources
+    assert effective_sources(after.catalog, listed[EDITORIAL]) == {
+        EDITORIAL_STEP: str(added),
+        **NESTED_SOURCES,
+    }
     # The existing lock is byte-for-byte the same record and still verifies.
     assert after.lock(STANDARD).to_json() == baseline_lock.to_json()
     assert baseline_lock.verify(after.catalog) == ()
@@ -809,25 +844,37 @@ def test_alternative_availability_does_not_change_baseline(tmp_path, store, monk
     first = directory / "aaa-alternative.toml"
     added.rename(first)
     other = make_scene(Catalog.discover(sources=[FileCatalogSource(directory)]), store)
+    other_listed = {item.implementation_id: item for item in other.routes().available}
     assert {key: signature(item) for key, item in listed.items()} == {
-        item.implementation_id: signature(item) for item in other.routes().available
+        key: signature(item) for key, item in other_listed.items()
+    }
+    assert effective_sources(other.catalog, other_listed[STANDARD]) == baseline_sources
+    assert effective_sources(other.catalog, other_listed[EDITORIAL]) == {
+        EDITORIAL_STEP: str(first),
+        **NESTED_SOURCES,
     }
     assert other.lock(STANDARD).to_json() == baseline_lock.to_json()
     assert other.pandoc.calls == []
     first.unlink()
 
     # A formula-wide lock spans every implementation, so a later alternative is
-    # a reported lock change rather than a silent re-resolution.
+    # a reported lock change rather than a silent re-resolution. Catalog and
+    # lock errors carry a message and a pointer, not a Remediation; those are
+    # the diagnostic, and the reviewed update is the remedy.
     added.write_text(alternative, encoding="utf-8")
     with pytest.raises(CatalogLockError, match="now depends on the record") as error:
         before.lock().verify(after.catalog)
-    assert EDITORIAL in str(error.value)
+    assert EDITORIAL in error.value.message and error.value.pointer == "/records"
     # Editing the baseline manifest itself is a manifest change like any other.
     (directory / "catalog.toml").write_text(text, encoding="utf-8")
     added.unlink()
+    edited = make_scene(Catalog.discover(sources=[FileCatalogSource(directory)]), store)
     with pytest.raises(CatalogLockError, match="changed: the lock records") as error:
-        baseline_lock.verify(Catalog.discover(sources=[FileCatalogSource(directory)]))
-    assert error.value.pointer.endswith("/sha256")
+        baseline_lock.verify(edited.catalog)
+    assert (
+        error.value.pointer
+        == f"/manifests/{str(directory / 'catalog.toml').replace('/', '~1')}/sha256"
+    )
 
 
 def test_explicit_alternative_selection_runs_and_locks_its_chain(tmp_path, store, monkeypatch):
@@ -836,8 +883,11 @@ def test_explicit_alternative_selection_runs_and_locks_its_chain(tmp_path, store
     listed = scene.routes(EDITORIAL)
     assert listed.blocked == () and len(listed.available) == 1
     (candidate,) = listed.available
-    assert candidate.implementation_id == EDITORIAL
-    assert [str(step.transform_id) for step in candidate.steps] == [EDITORIAL_STEP, *NESTED_STEPS]
+    assert_chain(candidate, EDITORIAL, EDITORIAL_STEP)
+    assert effective_sources(scene.catalog, candidate) == {
+        EDITORIAL_STEP: PRIVATE_MANIFEST,
+        **NESTED_SOURCES,
+    }
     result = scene.pipeline.run_route(candidate, scene.document)
     assert '<p class="functions">skin conditioning, emollient</p>' in xhtml_text(scene.pandoc.xhtml)
     assert_valid_ast(scene.pandoc.ast, grammar_for(scene.catalog, scene.store))
@@ -852,9 +902,8 @@ def test_explicit_alternative_selection_runs_and_locks_its_chain(tmp_path, store
     assert scene.pandoc.calls == NESTED_CALLS
 
     editorial_lock = scene.lock(EDITORIAL)
-    document = json.loads(editorial_lock.to_json())
-    standard = json.loads(scene.lock(STANDARD).to_json())
-    assert document["implementation"] == EDITORIAL
+    document = assert_lock(editorial_lock, EDITORIAL)
+    standard = assert_lock(scene.lock(STANDARD), STANDARD)
     assert sorted(document["records"]) == sorted(
         [EDITORIAL_STEP if record == STANDARD_STEP else record for record in LOCKED_RECORDS]
     )
@@ -866,14 +915,18 @@ def test_explicit_alternative_selection_runs_and_locks_its_chain(tmp_path, store
     }
     assert editorial_lock.verify(scene.catalog) == ()
     # Selection is exact: nothing else answers for the editorial implementation.
+    # A selection error carries no Remediation; its code and message are the
+    # diagnostic the caller acts on.
     with pytest.raises(RoutePlanningError) as error:
         scene.routes(f"{PRIVATE}/implementation/ingredient-docx-unknown@1")
     assert error.value.code == "formula-selection-invalid"
+    assert error.value.remediation is None and "ingredient-docx-unknown@1" in str(error.value)
     with pytest.raises(RoutePlanningError) as error:
         scene.routes(NESTED)
     assert error.value.code == "formula-selection-invalid" and "does not implement" in str(
         error.value
     )
+    assert error.value.remediation is None
 
 
 def test_exact_override_replaces_one_transform_for_this_project_alone(tmp_path, store, monkeypatch):
@@ -881,7 +934,13 @@ def test_exact_override_replaces_one_transform_for_this_project_alone(tmp_path, 
     release = Release(tmp_path, monkeypatch)
     second = make_scene(release.catalog(), store)
     second_route = one(second.routes(STANDARD).available)
-    second_lock = second.lock(STANDARD).to_json()
+    assert_chain(second_route, STANDARD, STANDARD_STEP)
+    assert effective_sources(second.catalog, second_route) == {
+        STANDARD_STEP: RELEASE_SOURCE,
+        **NESTED_SOURCES,
+    }
+    second_lock = second.lock(STANDARD)
+    assert_lock(second_lock, STANDARD)
     assert sources(second.catalog)[STANDARD_STEP] == RELEASE_SOURCE
     project = make_scene(
         release.catalog(FileCatalogSource(OVERRIDE, overrides=(STANDARD_STEP,))), store
@@ -897,39 +956,69 @@ def test_exact_override_replaces_one_transform_for_this_project_alone(tmp_path, 
 
     # Dependent implementations were resolved again against the replacement.
     (candidate,) = project.routes(STANDARD).available
-    assert [str(step.transform_id) for step in candidate.steps] == [STANDARD_STEP, *NESTED_STEPS]
+    assert_chain(candidate, STANDARD, STANDARD_STEP)
+    assert effective_sources(project.catalog, candidate) == {
+        STANDARD_STEP: OVERRIDE_MANIFEST,
+        **NESTED_SOURCES,
+    }
     assert candidate.id != second_route.id
     result = project.pipeline.run_route(candidate, project.document)
     text = xhtml_text(project.pandoc.xhtml)
     assert '<ol class="functions">' in text and "Project edition" in text
+    assert (result.provenance.formula_id, result.provenance.implementation_id) == (
+        FORMULA,
+        STANDARD,
+    )
+    assert result.provenance.transform_ids == (STANDARD_STEP, *NESTED_STEPS)
+    assert result.provenance.step_transports == STEP_TRANSPORTS
     assert result.provenance.formula_resources == (
         ("schema", GRAMMAR, GRAMMAR_SHA256),
         ("stylesheet", LOCAL_STYLESHEET, project.catalog.get(LOCAL_STYLESHEET).sha256),
     )
-    # The alternative is untouched by the override.
+    # The alternative is untouched by the override: its step still comes from
+    # the installed release and runs under its own implementation ID.
     (editorial,) = project.routes(EDITORIAL).available
-    project.pipeline.run_route(editorial, project.document)
+    assert_chain(editorial, EDITORIAL, EDITORIAL_STEP)
+    assert effective_sources(project.catalog, editorial) == {
+        EDITORIAL_STEP: RELEASE_SOURCE,
+        **NESTED_SOURCES,
+    }
+    untouched = project.pipeline.run_route(editorial, project.document)
     assert '<p class="functions">' in xhtml_text(project.pandoc.xhtml)
+    assert untouched.provenance.implementation_id == EDITORIAL
+    assert untouched.provenance.step_transports == STEP_TRANSPORTS
     assert project.pandoc.calls == NESTED_CALLS * 2
 
     # The lock records the override manifest as a source of the selection.
     lock = project.lock(STANDARD)
     assert lock.verify(project.catalog) == ()
-    manifests = json.loads(lock.to_json())["manifests"]
+    manifests = assert_lock(lock, STANDARD)["manifests"]
     assert set(manifests) == {OVERRIDE_MANIFEST, RELEASE_SOURCE, *OFFICIAL_MANIFESTS_LOCKED}
     assert manifests[OVERRIDE_MANIFEST]["source_id"] == OVERRIDE_MANIFEST
     assert manifests[RELEASE_SOURCE]["distribution"] == "ingredient-catalog"
+    assert set(assert_lock(second_lock, STANDARD)["manifests"]) == {
+        RELEASE_SOURCE,
+        *OFFICIAL_MANIFESTS_LOCKED,
+    }
     # A second project on the same installed distributions is byte-for-byte unchanged.
     again = make_scene(release.catalog(), store)
-    assert one(again.routes(STANDARD).available).id == second_route.id
-    assert again.lock(STANDARD).to_json() == second_lock
-    assert again.catalog.overrides == {} and OVERRIDE_MANIFEST not in second_lock
+    again_route = one(again.routes(STANDARD).available)
+    assert_chain(again_route, STANDARD, STANDARD_STEP)
+    assert effective_sources(again.catalog, again_route) == {
+        STANDARD_STEP: RELEASE_SOURCE,
+        **NESTED_SOURCES,
+    }
+    assert again_route.id == second_route.id
+    assert again.lock(STANDARD).to_json() == second_lock.to_json()
+    assert again.catalog.overrides == {} and OVERRIDE_MANIFEST not in second_lock.to_json()
     assert again.catalog.get(STANDARD_STEP).settings == STANDARD_SETTING
 
-    # Without the explicit authorization the two definitions compete.
+    # Without the explicit authorization the two definitions compete. The
+    # conflict names both manifests; it carries no Remediation.
     with pytest.raises(CatalogConflict, match="competing definitions") as error:
         release.catalog(FileCatalogSource(OVERRIDE))
-    assert OVERRIDE_MANIFEST in str(error.value) and RELEASE_SOURCE in str(error.value)
+    assert OVERRIDE_MANIFEST in error.value.message
+    assert RELEASE_SOURCE in error.value.message
     # A replacement that changes the step's meaning is not an override: the
     # dependent implementation no longer forms a chain and needs another formula.
     incompatible = write_project(
@@ -944,12 +1033,14 @@ def test_exact_override_replaces_one_transform_for_this_project_alone(tmp_path, 
     assert broken.get(STANDARD_STEP).provenance.source_id == str(incompatible / "catalog.toml")
     with pytest.raises(CatalogDefinitionError) as error:
         resolve_formula(broken, FORMULA)
-    assert str(error.value) == (
+    assert error.value.message == (
         f"implementation {STANDARD} step 1 takes {XHTML}, but step 0 produces {INGREDIENT}"
     )
+    assert error.value.pointer is None and error.value.path == ("steps", 1)
     with pytest.raises(RoutePlanningError) as route_error:
         make_scene(broken, store).routes()
     assert route_error.value.code == "formula-selection-invalid"
+    assert route_error.value.remediation is None and "step 1 takes" in str(route_error.value)
 
 
 def test_removed_selection_never_falls_back(tmp_path, store, monkeypatch):
@@ -957,19 +1048,30 @@ def test_removed_selection_never_falls_back(tmp_path, store, monkeypatch):
     release = Release(tmp_path, monkeypatch)
     scene = make_scene(release.catalog(), store)
     editorial = one(scene.routes(EDITORIAL).available)
+    assert_chain(editorial, EDITORIAL, EDITORIAL_STEP)
+    assert effective_sources(scene.catalog, editorial) == {
+        EDITORIAL_STEP: RELEASE_SOURCE,
+        **NESTED_SOURCES,
+    }
     lock = scene.lock(EDITORIAL)
     text = lock.to_json()
+    assert_lock(lock, EDITORIAL)
     # The customization disappears from the next release of the shared catalog.
     release.upgrade(without_tables(manifest_text(), *EDITORIAL_TABLES), "1.1.0")
     after = make_scene(release.catalog(), store)
     assert [str(item.id) for item in resolve_formula(after.catalog, FORMULA).implementations] == [
         STANDARD
     ]
+    assert not {EDITORIAL, EDITORIAL_STEP} & {str(identity) for identity in after.catalog.records}
     # Neither a listing that names the removed implementation nor its old
-    # route ID reaches another implementation.
+    # route ID reaches another implementation. A selection error carries no
+    # Remediation: its code and message are the diagnostic. The unknown-route
+    # error does carry one, and it asks for a new listing under the same
+    # options instead of naming another implementation.
     with pytest.raises(RoutePlanningError) as error:
         after.routes(EDITORIAL)
-    assert error.value.code == "formula-selection-invalid" and EDITORIAL in str(error.value)
+    assert error.value.code == "formula-selection-invalid"
+    assert error.value.remediation is None and EDITORIAL in str(error.value)
     replay = {
         "document": after.document,
         "target": TARGET,
@@ -982,46 +1084,99 @@ def test_removed_selection_never_falls_back(tmp_path, store, monkeypatch):
         with pytest.raises(RoutePlanningError) as error:
             after.pipeline._select_route(editorial.id, implementation=implementation, **replay)
         assert error.value.code == code
+        if implementation is None:
+            assert "pass one of the returned route IDs" in error.value.remediation.summary
+            assert STANDARD not in error.value.remediation.summary
+        else:
+            assert error.value.remediation is None and EDITORIAL in str(error.value)
     assert after.pandoc.calls == []
+    # The lock names the vanished selection; the error carries its pointer.
     with pytest.raises(CatalogLockError, match="is not in the catalog") as error:
         lock.verify(after.catalog)
+    assert error.value.message == f"the locked implementation {EDITORIAL} is not in the catalog"
     assert error.value.pointer == "/implementation"
     # Updating keeps the locked selection instead of silently switching it.
     with pytest.raises((KeyError, CatalogLockError)):
         lock.update(after.catalog, resources=after.views())
     assert lock.to_json() == text
-    # What remains still runs, but only when it is selected by name.
+    # What remains still runs, but only when it is selected by name, read from
+    # the release that still declares it, and locked again as that selection.
     (standard,) = after.routes(STANDARD).available
-    after.pipeline.run_route(standard, after.document)
+    assert_chain(standard, STANDARD, STANDARD_STEP)
+    assert effective_sources(after.catalog, standard) == {
+        STANDARD_STEP: RELEASE_SOURCE,
+        **NESTED_SOURCES,
+    }
+    result = after.pipeline.run_route(standard, after.document)
+    assert (result.provenance.formula_id, result.provenance.implementation_id) == (
+        FORMULA,
+        STANDARD,
+    )
+    assert result.provenance.step_transports == STEP_TRANSPORTS
     assert after.pandoc.calls == NESTED_CALLS
     assert [item.implementation_id for item in after.routes().available] == [STANDARD]
+    assert after.lock(STANDARD).verify(after.catalog) == ()
 
 
 def test_removed_override_stales_the_lock_until_it_is_reviewed(tmp_path, store, monkeypatch):
     fake_executable(monkeypatch)
     release = Release(tmp_path, monkeypatch)
     second = make_scene(release.catalog(), store)
-    baseline_lock = second.lock(STANDARD)
     baseline = one(second.routes(STANDARD).available)
+    assert_chain(baseline, STANDARD, STANDARD_STEP)
+    baseline_sources = effective_sources(second.catalog, baseline)
+    assert baseline_sources == {STANDARD_STEP: RELEASE_SOURCE, **NESTED_SOURCES}
+    baseline_lock = second.lock(STANDARD)
+    baseline_document = assert_lock(baseline_lock, STANDARD)
+    assert set(baseline_document["manifests"]) == {RELEASE_SOURCE, *OFFICIAL_MANIFESTS_LOCKED}
     project = make_scene(
         release.catalog(FileCatalogSource(OVERRIDE, overrides=(STANDARD_STEP,))), store
     )
+    overridden = one(project.routes(STANDARD).available)
+    assert_chain(overridden, STANDARD, STANDARD_STEP)
+    assert effective_sources(project.catalog, overridden) == {
+        STANDARD_STEP: OVERRIDE_MANIFEST,
+        **NESTED_SOURCES,
+    }
     override_lock = project.lock(STANDARD)
     text = override_lock.to_json()
+    document = assert_lock(override_lock, STANDARD)
+    assert set(document["manifests"]) == {
+        OVERRIDE_MANIFEST,
+        RELEASE_SOURCE,
+        *OFFICIAL_MANIFESTS_LOCKED,
+    }
     assert text != baseline_lock.to_json()
-    overridden = one(project.routes(STANDARD).available)
 
-    # The project stops supplying its override source.
+    # The project stops supplying its override source. The lock error carries
+    # the manifest and its pointer, not a Remediation; the reviewed update
+    # below is the remedy.
     with pytest.raises(CatalogLockError, match="no longer contributes") as error:
         override_lock.verify(second.catalog)
     pointer = f"/manifests/{OVERRIDE_MANIFEST.replace('/', '~1')}"
+    assert error.value.message == (
+        f"the locked manifest {OVERRIDE_MANIFEST} no longer contributes to this selection"
+    )
     assert error.value.pointer == pointer
     assert override_lock.to_json() == text
-    # A new resolution is the baseline again; history is not rewritten.
+    # A new resolution is the baseline again, from the release and with the
+    # release stylesheet; history is not rewritten.
     restored = make_scene(release.catalog(), store)
-    assert one(restored.routes(STANDARD).available).id == baseline.id != overridden.id
+    restored_route = one(restored.routes(STANDARD).available)
+    assert_chain(restored_route, STANDARD, STANDARD_STEP)
+    assert effective_sources(restored.catalog, restored_route) == baseline_sources
+    assert restored_route.id == baseline.id != overridden.id
+    restored_result = restored.pipeline.run_route(restored_route, restored.document)
+    assert restored_result.provenance.implementation_id == STANDARD
+    assert restored_result.provenance.step_transports == STEP_TRANSPORTS
+    assert restored_result.provenance.formula_resources == (
+        ("schema", GRAMMAR, GRAMMAR_SHA256),
+        ("stylesheet", STANDARD_STYLESHEET, restored.catalog.get(STANDARD_STYLESHEET).sha256),
+    )
+    assert restored.pandoc.calls == NESTED_CALLS
     # Reviewing and updating re-records the same selection from the current catalog.
     update = override_lock.update(second.catalog, resources=second.views())
+    assert_lock(update.lock, STANDARD)
     assert update.lock.to_json() == baseline_lock.to_json()
     assert sorted((change.pointer, change.kind) for change in update.changes) == sorted(
         (f"{pointer}/{field}", "removed") for field in MANIFEST_FIELDS
@@ -1032,8 +1187,18 @@ def test_removed_override_stales_the_lock_until_it_is_reviewed(tmp_path, store, 
 def test_installed_manifest_upgrade_stales_the_lock(tmp_path, store, monkeypatch):
     fake_executable(monkeypatch)
     scene = make_scene(Catalog.discover(sources=[FileCatalogSource(PROJECT)]), store)
+    candidate = one(scene.routes(STANDARD).available)
+    assert_chain(candidate, STANDARD, STANDARD_STEP)
+    baseline_sources = effective_sources(scene.catalog, candidate)
+    assert baseline_sources == {STANDARD_STEP: PRIVATE_MANIFEST, **NESTED_SOURCES}
     lock = scene.lock(STANDARD)
     text = lock.to_json()
+    document = assert_lock(lock, STANDARD)
+    assert set(document["manifests"]) == {PRIVATE_MANIFEST, *OFFICIAL_MANIFESTS_LOCKED}
+    assert {
+        identity: document["manifests"][identity]["distribution_version"]
+        for identity in OFFICIAL_MANIFESTS_LOCKED
+    } == dict.fromkeys(OFFICIAL_MANIFESTS_LOCKED, OFFICIAL_VERSION)
 
     def release_catalog(release: OfficialRelease) -> Catalog:
         return Catalog.discover(
@@ -1063,32 +1228,63 @@ def test_installed_manifest_upgrade_stales_the_lock(tmp_path, store, monkeypatch
         )
         for identity in OFFICIAL_MANIFESTS_LOCKED
     )
+    # The route still resolves to the same records from the same manifests.
+    versioned = make_scene(upgraded, store)
+    versioned_route = one(versioned.routes(STANDARD).available)
+    assert_chain(versioned_route, STANDARD, STANDARD_STEP)
+    assert effective_sources(upgraded, versioned_route) == baseline_sources
+    assert upgraded.get(NESTED).provenance.distribution_version == f"{OFFICIAL_VERSION}+build.1"
     refreshed = lock.update(
         upgraded,
         resources=upgraded.fetch([GRAMMAR], scene.store, policy_for(upgraded, scene.store)),
     )
+    assert_lock(refreshed.lock, STANDARD)
     assert sorted(change.pointer for change in refreshed.changes) == sorted(
         f"/manifests/{identity}{version_pointer}" for identity in OFFICIAL_MANIFESTS_LOCKED
     )
     assert refreshed.lock.verify(upgraded) == () and lock.to_json() == text
 
-    # A changed contributing manifest is stale until it is reviewed.
+    # A changed contributing manifest is stale until it is reviewed. The lock
+    # error carries the manifest and its pointer, not a Remediation; the
+    # reviewed update below is the remedy.
     original = (OFFICIAL_MANIFESTS / "pandoc-xml.toml").read_bytes()
     changed_bytes, rewritten = re.subn(
         rb'manifest_revision = "[^"]*"', b'manifest_revision = "2026-12-19"', original, count=1
     )
     assert rewritten == 1 and changed_bytes != original
+    recorded = re.search(rb'manifest_revision = "([^"]*)"', original).group(1).decode()
     next_catalog = release_catalog(
         OfficialRelease(f"{OFFICIAL_VERSION}+build.2", {"pandoc-xml.toml": changed_bytes})
     )
     manifest_pointer = "/manifests/installed:pyxsd-catalog:official:pandoc-xml.toml"
     with pytest.raises(CatalogLockError, match=r"pandoc-xml\.toml changed") as error:
         lock.verify(next_catalog)
+    assert error.value.message == (
+        f"the manifest installed:pyxsd-catalog:official:pandoc-xml.toml changed: "
+        f"the lock records {recorded}, the catalog has 2026-12-19"
+    )
     assert error.value.pointer == f"{manifest_pointer}/manifest_revision"
+    # Nothing else moved: the same route ID resolves the same steps from the
+    # same manifests under the same transports, so the lock is what reports
+    # the upgrade.
+    changed = make_scene(next_catalog, store)
+    changed_route = one(changed.routes(STANDARD).available)
+    assert_chain(changed_route, STANDARD, STANDARD_STEP)
+    assert changed_route.id == candidate.id
+    assert effective_sources(next_catalog, changed_route) == baseline_sources
+    assert next_catalog.get(NESTED).provenance.distribution_version == f"{OFFICIAL_VERSION}+build.2"
+    changed_result = changed.pipeline.run_route(changed_route, changed.document)
+    assert (changed_result.provenance.formula_id, changed_result.provenance.implementation_id) == (
+        FORMULA,
+        STANDARD,
+    )
+    assert changed_result.provenance.step_transports == STEP_TRANSPORTS
+    assert changed.pandoc.calls == NESTED_CALLS
     update = lock.update(
         next_catalog,
         resources=next_catalog.fetch([GRAMMAR], scene.store, policy_for(next_catalog, scene.store)),
     )
+    assert_lock(update.lock, STANDARD)
     assert sorted((change.pointer, change.kind) for change in update.changes) == sorted(
         [
             (f"/manifests/{identity}{version_pointer}", "changed")
@@ -1128,6 +1324,7 @@ def test_installed_manifest_upgrade_stales_the_lock(tmp_path, store, monkeypatch
         implementation=STANDARD,
         resources=irrelevant.fetch([GRAMMAR], scene.store, policy_for(irrelevant, scene.store)),
     )
+    assert_lock(stable, STANDARD)
     assert stable.verify(irrelevant) == ()
     assert {
         key: value
@@ -1143,6 +1340,7 @@ def test_an_override_never_broadens_to_a_new_revision(tmp_path, store, monkeypat
         release.catalog(FileCatalogSource(OVERRIDE, overrides=(STANDARD_STEP,))), store
     )
     lock = project.lock(STANDARD)
+    assert_lock(lock, STANDARD)
     step_block = table_block(manifest_text(), "transforms.ingredient-xhtml")
     # The next release of the shared catalog moves its standard implementation
     # to a new revision of the step this project overrides.
@@ -1160,24 +1358,26 @@ def test_an_override_never_broadens_to_a_new_revision(tmp_path, store, monkeypat
     )
     assert dict(moved.catalog.overrides) == {STANDARD_STEP: OVERRIDE_MANIFEST}
     assert moved.catalog.get(STANDARD_STEP).settings == LOCAL_SETTING
+    moved_step = f"{PRIVATE}/transform/ingredient-xhtml@2"
     (candidate,) = moved.routes(STANDARD).available
-    assert [str(step.transform_id) for step in candidate.steps] == [
-        f"{PRIVATE}/transform/ingredient-xhtml@2",
-        *NESTED_STEPS,
-    ]
+    assert_chain(candidate, STANDARD, moved_step)
+    assert effective_sources(moved.catalog, candidate) == {
+        moved_step: RELEASE_SOURCE,
+        **NESTED_SOURCES,
+    }
     result = moved.pipeline.run_route(candidate, moved.document)
+    assert result.provenance.implementation_id == STANDARD
+    assert result.provenance.step_transports == STEP_TRANSPORTS
     assert result.provenance.formula_resources[1][1] == STANDARD_STYLESHEET
     assert "Project edition" not in xhtml_text(moved.pandoc.xhtml)
     with pytest.raises(CatalogLockError, match="now depends on the record") as error:
         lock.verify(moved.catalog)
-    assert f"{PRIVATE}/transform/ingredient-xhtml@2" in str(error.value)
-    with pytest.raises(CatalogConflict, match="does not define it"):
-        release.catalog(
-            FileCatalogSource(
-                OVERRIDE,
-                overrides=(STANDARD_STEP, f"{PRIVATE}/transform/ingredient-xhtml@2"),
-            )
-        )
+    assert moved_step in error.value.message and error.value.pointer == "/records"
+    # Authorizing the new revision is refused while the project does not define
+    # it: the conflict names the ID and carries no Remediation.
+    with pytest.raises(CatalogConflict, match="does not define it") as error:
+        release.catalog(FileCatalogSource(OVERRIDE, overrides=(STANDARD_STEP, moved_step)))
+    assert moved_step in error.value.message and OVERRIDE_MANIFEST in error.value.message
 
 
 def test_missing_pandoc_inspects_but_blocks_execution_with_authored_remediation(store, monkeypatch):
@@ -1186,14 +1386,31 @@ def test_missing_pandoc_inspects_but_blocks_execution_with_authored_remediation(
     listed = scene.routes()
     assert listed.available == () and len(listed.blocked) == 2
     standard = next(item for item in listed.blocked if item.implementation_id == STANDARD)
+    assert (standard.formula_id, standard.implementation_id) == (FORMULA, STANDARD)
     assert standard.transport is None
+    assert effective_sources(scene.catalog, standard) == {
+        STANDARD_STEP: PRIVATE_MANIFEST,
+        **NESTED_SOURCES,
+    }
     assert [remediation.summary for remediation in standard.remediation] == [MISSING_PANDOC]
     assert [str(step.transform_id) for step in standard.steps] == [STANDARD_STEP, *NESTED_STEPS]
+    editorial = next(item for item in listed.blocked if item.implementation_id == EDITORIAL)
+    assert editorial.transport is None
+    assert [remediation.summary for remediation in editorial.remediation] == [MISSING_PANDOC]
+    assert effective_sources(scene.catalog, editorial) == {
+        EDITORIAL_STEP: PRIVATE_MANIFEST,
+        **NESTED_SOURCES,
+    }
     with pytest.raises(RoutePlanningError) as error:
         scene.pipeline.run_route(standard, scene.document)
     assert error.value.code == "route-blocked" and not error.value._requires_trusted
     assert error.value.remediation.summary == MISSING_PANDOC
     assert scene.pandoc.calls == []
+    # Inspection needs no executable: the lock of the same selection still
+    # records its sources and verifies.
+    blocked_lock = scene.lock(STANDARD)
+    assert_lock(blocked_lock, STANDARD)
+    assert blocked_lock.verify(scene.catalog) == ()
 
 
 # --------------------------------------------------------------------------
@@ -1242,8 +1459,12 @@ def test_cli_selects_runs_and_locks_the_same_routes_as_python(tmp_path, capsys, 
     choice = ["pipeline", "run", *common, *selection]
     destinations = ["--output", f"docx={output}", "--json"]
     # ``--to`` alone never executes, and a route is bound to its implementation.
+    # Both errors carry a Remediation that asks for a route, never another
+    # implementation.
     assert cli([*choice, *destinations]) == 2
-    assert "never executes" in read_json(capsys, "err")["error"]["message"]
+    error = read_json(capsys, "err")["error"]
+    assert "never executes" in error["message"]
+    assert "pass one of the returned route IDs" in error["remediation"]["summary"]
     assert (
         cli(
             [
@@ -1257,7 +1478,9 @@ def test_cli_selects_runs_and_locks_the_same_routes_as_python(tmp_path, capsys, 
         )
         == 3
     )
-    assert read_json(capsys, "err")["error"]["code"] == "route-unknown"
+    error = read_json(capsys, "err")["error"]
+    assert error["code"] == "route-unknown"
+    assert "pass one of the returned route IDs" in error["remediation"]["summary"]
     assert not output.exists() and pandoc.calls == []
     assert cli([*choice, "--route", by_implementation[EDITORIAL].id, *destinations]) == 0
     payload = read_json(capsys)
@@ -1268,7 +1491,11 @@ def test_cli_selects_runs_and_locks_the_same_routes_as_python(tmp_path, capsys, 
     assert output.read_bytes().startswith(b"PK\x03\x04")
     assert pandoc.calls == NESTED_CALLS
     # Each effective record still comes from the manifest that declares it.
-    for ref, source_id in ((STANDARD_STEP, PRIVATE_MANIFEST), (NESTED, OFFICIAL_SOURCE)):
+    for ref, source_id in (
+        (STANDARD_STEP, PRIVATE_MANIFEST),
+        (EDITORIAL_STEP, PRIVATE_MANIFEST),
+        (NESTED, OFFICIAL_SOURCE),
+    ):
         assert cli(["catalog", "show", ref, *base, "--json"]) == 0
         assert read_json(capsys)["record"]["provenance"]["source_id"] == source_id
 
@@ -1287,6 +1514,9 @@ def test_cli_selects_runs_and_locks_the_same_routes_as_python(tmp_path, capsys, 
     ]
     assert cli(created) == 0
     assert read_json(capsys)["lock_json"] == expected.lock(STANDARD).to_json()
+    document = json.loads(expected.lock(STANDARD).to_json())
+    assert (document["formula"], document["implementation"]) == (FORMULA, STANDARD)
+    assert set(document["manifests"]) == {PRIVATE_MANIFEST, *OFFICIAL_MANIFESTS_LOCKED}
     assert cli(["catalog", "lock", "verify", str(lock), *base, "--json"]) == 0
     assert read_json(capsys)["changes"] == []
     # The setup report reaches the nested requirement and both declared modes.
@@ -1351,6 +1581,11 @@ def test_cli_missing_pandoc_inspects_and_blocks_with_authored_remediation(
     listing = read_json(capsys)
     assert listing["available"] == [] and len(listing["blocked"]) == 1
     (blocked,) = listing["blocked"]
+    assert (blocked["formula_id"], blocked["implementation_id"], blocked["transport"]) == (
+        FORMULA,
+        STANDARD,
+        None,
+    )
     assert [step["transform_id"] for step in blocked["steps"]] == [STANDARD_STEP, *NESTED_STEPS]
     assert [item["summary"] for item in blocked["remediation"]] == [MISSING_PANDOC]
     output = tmp_path / "never.docx"
@@ -1386,9 +1621,12 @@ def test_cli_exact_override_applies_to_one_invocation(tmp_path, capsys, monkeypa
     override = ["--catalog", OVERRIDE_MANIFEST, *plain]
     authorized = [*override, "--catalog-override", STANDARD_STEP]
     show = ["catalog", "show", STANDARD_STEP, "--json"]
-    # Without the opt-in the local and installed definitions compete.
+    # Without the opt-in the local and installed definitions compete. Catalog
+    # and selection errors carry no Remediation: code and message are the
+    # diagnostic on every surface.
     assert cli([*show, *override]) == 3
-    assert "competing definitions" in read_json(capsys, "err")["error"]["message"]
+    error = read_json(capsys, "err")["error"]
+    assert "competing definitions" in error["message"] and error["remediation"] is None
     assert cli([*show, *authorized]) == 0
     shown = read_json(capsys)["record"]
     assert shown["settings"] == LOCAL_SETTING
@@ -1409,6 +1647,12 @@ def test_cli_exact_override_applies_to_one_invocation(tmp_path, capsys, monkeypa
     assert cli(["pipeline", "routes", *common, "--json"]) == 0
     (candidate,) = read_json(capsys)["available"]
     assert [step["transform_id"] for step in candidate["steps"]] == [STANDARD_STEP, *NESTED_STEPS]
+    assert (candidate["formula_id"], candidate["implementation_id"], candidate["transport"]) == (
+        FORMULA,
+        STANDARD,
+        "in-process",
+    )
+    assert candidate["remediation"] == []
     output = tmp_path / "overridden.docx"
     assert (
         cli(
@@ -1426,7 +1670,10 @@ def test_cli_exact_override_applies_to_one_invocation(tmp_path, capsys, monkeypa
         == 0
     )
     assert b"Project edition" in output.read_bytes()
-    assert read_json(capsys)["result"]["provenance"]["step_transports"] == list(STEP_TRANSPORTS)
+    provenance = read_json(capsys)["result"]["provenance"]
+    assert (provenance["formula_id"], provenance["implementation_id"]) == (FORMULA, STANDARD)
+    assert provenance["transform_ids"] == [STANDARD_STEP, *NESTED_STEPS]
+    assert provenance["step_transports"] == list(STEP_TRANSPORTS)
     assert pandoc.calls == NESTED_CALLS
     lock = tmp_path / "override.lock.json"
     assert (
@@ -1446,7 +1693,12 @@ def test_cli_exact_override_applies_to_one_invocation(tmp_path, capsys, monkeypa
         == 0
     )
     locked = json.loads(read_json(capsys)["lock_json"])
-    assert OVERRIDE_MANIFEST in locked["manifests"] and RELEASE_SOURCE in locked["manifests"]
+    assert (locked["formula"], locked["implementation"]) == (FORMULA, STANDARD)
+    assert set(locked["manifests"]) == {
+        OVERRIDE_MANIFEST,
+        RELEASE_SOURCE,
+        *OFFICIAL_MANIFESTS_LOCKED,
+    }
     assert cli(["catalog", "lock", "verify", str(lock), *authorized, "--json"]) == 0
     assert read_json(capsys)["changes"] == []
     # Another invocation without the opt-in sees the baseline and stales the lock.
@@ -1457,9 +1709,11 @@ def test_cli_exact_override_applies_to_one_invocation(tmp_path, capsys, monkeypa
     assert cli(["catalog", "lock", "verify", str(lock), *plain, "--json"]) == 3
     error = read_json(capsys, "err")["error"]
     assert error["code"] == "lock-stale" and "no longer contributes" in error["message"]
+    assert OVERRIDE_MANIFEST in error["message"] and error["remediation"] is None
     # An installed definition cannot be replaced from the same opt-in.
     assert cli([*show, *override, "--catalog-override", NESTED]) == 3
-    assert "does not define it" in read_json(capsys, "err")["error"]["message"]
+    error = read_json(capsys, "err")["error"]
+    assert "does not define it" in error["message"] and error["remediation"] is None
 
 
 def test_cli_removed_selection_blocks_and_lock_review_is_explicit(tmp_path, capsys, monkeypatch):
@@ -1485,6 +1739,12 @@ def test_cli_removed_selection_blocks_and_lock_review_is_explicit(tmp_path, caps
     ]
     assert cli([*routes, "--implementation", EDITORIAL, "--json"]) == 0
     (candidate,) = read_json(capsys)["available"]
+    assert (candidate["formula_id"], candidate["implementation_id"], candidate["transport"]) == (
+        FORMULA,
+        EDITORIAL,
+        "in-process",
+    )
+    assert [step["transform_id"] for step in candidate["steps"]] == [EDITORIAL_STEP, *NESTED_STEPS]
     assert (
         cli(
             [
@@ -1501,14 +1761,21 @@ def test_cli_removed_selection_blocks_and_lock_review_is_explicit(tmp_path, caps
         )
         == 0
     )
-    assert read_json(capsys)["implementation"] == EDITORIAL
+    created = read_json(capsys)
+    assert created["implementation"] == EDITORIAL
+    locked = json.loads(created["lock_json"])
+    assert (locked["formula"], locked["implementation"]) == (FORMULA, EDITORIAL)
+    assert set(locked["manifests"]) == {RELEASE_SOURCE, *OFFICIAL_MANIFESTS_LOCKED}
     text = lock.read_text(encoding="utf-8")
 
     release.upgrade(without_tables(manifest_text(), *EDITORIAL_TABLES), "1.1.0")
-    # The removed implementation is not replaced by another method.
+    # The removed implementation is not replaced by another method. A
+    # selection error carries no Remediation, so its code and message are the
+    # diagnostic; the unknown-route error asks for a new listing.
     assert cli([*routes, "--implementation", EDITORIAL, "--json"]) == 3
     error = read_json(capsys, "err")["error"]
     assert error["code"] == "formula-selection-invalid" and EDITORIAL in error["message"]
+    assert error["remediation"] is None
     output = tmp_path / "never.docx"
     run = [
         "pipeline",
@@ -1523,18 +1790,28 @@ def test_cli_removed_selection_blocks_and_lock_review_is_explicit(tmp_path, caps
     assert cli([*run, "--implementation", EDITORIAL]) == 3
     error = read_json(capsys, "err")["error"]
     assert error["code"] == "formula-selection-invalid" and EDITORIAL in error["message"]
+    assert error["remediation"] is None
     assert cli(run) == 3
-    assert read_json(capsys, "err")["error"]["code"] == "route-unknown"
+    error = read_json(capsys, "err")["error"]
+    assert error["code"] == "route-unknown"
+    assert "pass one of the returned route IDs" in error["remediation"]["summary"]
+    assert STANDARD not in error["remediation"]["summary"]
     assert not output.exists() and pandoc.calls == []
-    # Its lock is stale, and an update keeps the vanished selection.
+    # Its lock is stale, and an update keeps the vanished selection: both
+    # failures name it and leave the file untouched.
     assert cli(["catalog", "lock", "verify", str(lock), *plain, "--json"]) == 3
     error = read_json(capsys, "err")["error"]
     assert error["code"] == "lock-stale" and "is not in the catalog" in error["message"]
+    assert EDITORIAL in error["message"]
     assert cli(["catalog", "lock", "update", str(lock), GRAMMAR, *plain, "--json"]) == 3
+    assert EDITORIAL in read_json(capsys, "err")["error"]["message"]
     assert lock.read_text(encoding="utf-8") == text
-    # What remains is listed and runs only when selected.
+    # What remains is listed, and only it, under its own implementation ID.
     assert cli([*routes, "--json"]) == 0
-    assert [item["implementation_id"] for item in read_json(capsys)["available"]] == [STANDARD]
+    assert [
+        (item["implementation_id"], item["transport"], item["remediation"])
+        for item in read_json(capsys)["available"]
+    ] == [(STANDARD, "in-process", [])]
 
 
 # --------------------------------------------------------------------------
@@ -1568,12 +1845,23 @@ def test_mcp_inspects_clean_and_runs_the_selected_chain_through_trusted_executio
             services.pipeline.trusted_execution = trusted
             workspace = await create_workspace(client)
             await upload_files(client, workspace, project_files())
+            request = {"workspace_id": workspace, "catalog_manifests": [{"path": "catalog.toml"}]}
+            # Each effective record still comes from the manifest that declares
+            # it: the private step from the workspace file, the nested chain
+            # from the installed distribution.
+            for ref, source_id in ((EDITORIAL_STEP, "catalog.toml"), (NESTED, OFFICIAL_SOURCE)):
+                result, record = await call(
+                    client,
+                    "pyxsd_catalog_records",
+                    {**request, "action": "show", "ref": ref},
+                )
+                assert not result.is_error, record
+                assert record["data"]["record"]["provenance"]["source_id"] == source_id
             common = {
-                "workspace_id": workspace,
-                "document": {"path": "ingredient.xml"},
-                "catalog_manifests": [{"path": "catalog.toml"}],
+                **request,
                 "source_format": INGREDIENT,
                 "target_format": DOCX,
+                "document": {"path": "ingredient.xml"},
             }
             # The clean worker lists both choices with the authored setup and
             # never loads the provider.
@@ -1586,9 +1874,19 @@ def test_mcp_inspects_clean_and_runs_the_selected_chain_through_trusted_executio
                 item["implementation_id"]: item for item in listed["data"]["routes"]["blocked"]
             }
             assert set(blocked) == {STANDARD, EDITORIAL}
+            assert {
+                key: (item["formula_id"], item["transport"]) for key, item in blocked.items()
+            } == {
+                STANDARD: (FORMULA, None),
+                EDITORIAL: (FORMULA, None),
+            }
             assert {key: item["id"] for key, item in blocked.items()} == {
                 key: item.id for key, item in by_implementation.items()
             }
+            assert [step["transform_id"] for step in blocked[STANDARD]["steps"]] == [
+                STANDARD_STEP,
+                *NESTED_STEPS,
+            ]
             editorial = blocked[EDITORIAL]
             assert [step["transform_id"] for step in editorial["steps"]] == [
                 EDITORIAL_STEP,
@@ -1608,6 +1906,7 @@ def test_mcp_inspects_clean_and_runs_the_selected_chain_through_trusted_executio
                 {**common, "formula": FORMULA, "implementation": EDITORIAL},
             )
             (candidate,) = listed["data"]["routes"]["blocked"]
+            assert (candidate["formula_id"], candidate["implementation_id"]) == (FORMULA, EDITORIAL)
             assert candidate["id"] == editorial["id"] and candidate["transport"] is None
             run = {
                 **common,
@@ -1620,6 +1919,9 @@ def test_mcp_inspects_clean_and_runs_the_selected_chain_through_trusted_executio
                 client, "pyxsd_pipeline_run", {**run, "implementation": STANDARD}
             )
             assert result.is_error and payload["data"]["fault"]["code"] == "route-unknown"
+            remediation = payload["data"]["fault"]["details"]["error"]["remediation"]["summary"]
+            assert "pass one of the returned route IDs" in remediation
+            assert STANDARD not in remediation
             assert trusted.calls == [] and point.load.arguments == []
             result, ran = await call(client, "pyxsd_pipeline_run", run)
             assert not result.is_error, ran
@@ -1637,7 +1939,6 @@ def test_mcp_inspects_clean_and_runs_the_selected_chain_through_trusted_executio
             assert trusted.calls[-1]["route_id"] == candidate["id"]
             assert pandoc.calls == NESTED_CALLS
             # The lock equals the record of the same selection in Python.
-            request = {"workspace_id": workspace, "catalog_manifests": [{"path": "catalog.toml"}]}
             result, created = await call(
                 client,
                 "pyxsd_catalog_lock",
@@ -1645,6 +1946,9 @@ def test_mcp_inspects_clean_and_runs_the_selected_chain_through_trusted_executio
             )
             assert not result.is_error, created
             assert created["data"]["lock_json"] == expected.lock(EDITORIAL).to_json()
+            locked = json.loads(created["data"]["lock_json"])
+            assert (locked["formula"], locked["implementation"]) == (FORMULA, EDITORIAL)
+            assert set(locked["manifests"]) == {"catalog.toml", *OFFICIAL_MANIFESTS_LOCKED}
             result, verified = await call(
                 client,
                 "pyxsd_catalog_lock",
@@ -1685,6 +1989,15 @@ def test_mcp_override_is_per_call_and_leaves_a_second_project_unchanged(tmp_path
             result, before = await call(client, "pyxsd_catalog_lock", {**second_request, **create})
             assert not result.is_error, before
             assert before["data"]["lock_json"] == second_expected
+            second_locked = json.loads(before["data"]["lock_json"])
+            assert (second_locked["formula"], second_locked["implementation"]) == (
+                FORMULA,
+                STANDARD,
+            )
+            assert set(second_locked["manifests"]) == {
+                RELEASE_SOURCE,
+                *OFFICIAL_MANIFESTS_LOCKED,
+            }
 
             first = await create_workspace(client)
             await upload_files(
@@ -1696,17 +2009,28 @@ def test_mcp_override_is_per_call_and_leaves_a_second_project_unchanged(tmp_path
             first_request = {"workspace_id": first, "catalog_manifests": [{"path": "catalog.toml"}]}
             shown = {"action": "show", "ref": STANDARD_STEP}
             # Without the opt-in the local and installed definitions compete.
+            # Catalog and selection errors carry no Remediation: code and
+            # message are the diagnostic on every surface.
             result, payload = await call(
                 client, "pyxsd_catalog_records", {**first_request, **shown}
             )
-            assert (
-                result.is_error and "competing definitions" in payload["data"]["fault"]["message"]
-            )
+            fault = payload["data"]["fault"]
+            assert result.is_error and "competing definitions" in fault["message"]
+            assert fault["details"]["error"]["remediation"] is None
             opted = {**first_request, "catalog_overrides": [STANDARD_STEP]}
             result, record = await call(client, "pyxsd_catalog_records", {**opted, **shown})
             assert not result.is_error, record
             assert record["data"]["record"]["settings"] == LOCAL_SETTING
             assert record["data"]["record"]["provenance"]["source_id"] == "catalog.toml"
+            # The effective record of every other private step still comes
+            # from the installed release.
+            result, record = await call(
+                client,
+                "pyxsd_catalog_records",
+                {**opted, "action": "show", "ref": EDITORIAL_STEP},
+            )
+            assert not result.is_error, record
+            assert record["data"]["record"]["provenance"]["source_id"] == RELEASE_SOURCE
             pipeline = {
                 **opted,
                 "document": {"path": "ingredient.xml"},
@@ -1721,6 +2045,20 @@ def test_mcp_override_is_per_call_and_leaves_a_second_project_unchanged(tmp_path
                 STANDARD_STEP,
                 *NESTED_STEPS,
             ]
+            assert (
+                candidate["formula_id"],
+                candidate["implementation_id"],
+                candidate["transport"],
+            ) == (
+                FORMULA,
+                STANDARD,
+                None,
+            )
+            assert any(
+                f"{REQUIREMENT}: requires trusted-local execution. {AUTHORED_SETUP}"
+                in item["summary"]
+                for item in candidate["remediation"]
+            )
             result, ran = await call(
                 client,
                 "pyxsd_pipeline_run",
@@ -1730,10 +2068,19 @@ def test_mcp_override_is_per_call_and_leaves_a_second_project_unchanged(tmp_path
             (artifact,) = ran["artifacts"]
             content = await services.outputs.read(artifact["id"], offset=0, length=artifact["size"])
             assert b"Project edition" in content
+            provenance = ran["data"]["result"]["provenance"]
+            assert (provenance["formula_id"], provenance["implementation_id"]) == (
+                FORMULA,
+                STANDARD,
+            )
+            assert provenance["transform_ids"] == [STANDARD_STEP, *NESTED_STEPS]
+            assert provenance["step_transports"] == list(STEP_TRANSPORTS)
             assert pandoc.calls == NESTED_CALLS
             result, created = await call(client, "pyxsd_catalog_lock", {**opted, **create})
             lock_json = created["data"]["lock_json"]
-            assert set(json.loads(lock_json)["manifests"]) == {
+            locked = json.loads(lock_json)
+            assert (locked["formula"], locked["implementation"]) == (FORMULA, STANDARD)
+            assert set(locked["manifests"]) == {
                 "catalog.toml",
                 RELEASE_SOURCE,
                 *OFFICIAL_MANIFESTS_LOCKED,
@@ -1746,7 +2093,9 @@ def test_mcp_override_is_per_call_and_leaves_a_second_project_unchanged(tmp_path
                 "pyxsd_catalog_lock",
                 {**second_request, "action": "verify", "lock_json": lock_json},
             )
-            assert result.is_error and "no longer contributes" in stale["data"]["fault"]["message"]
+            fault = stale["data"]["fault"]
+            assert result.is_error and fault["code"] == "lock-stale"
+            assert "the locked manifest catalog.toml no longer contributes" in fault["message"]
             result, updated = await call(
                 client,
                 "pyxsd_catalog_lock",
