@@ -257,6 +257,31 @@ global context item unless the caller supplies another entry or selection. A
 null object property leaves the key present with an empty-sequence value; a
 null array member remains one member whose value is the empty sequence.
 
+### Native JSON encoding and XDM projection
+
+`pyxsd.schemaless.encode_json()` serializes native JSON values (including
+`Decimal` and finite `float` values) deterministically without falling back to
+`str()`. Non-finite numbers, cyclic containers, non-string object keys, and
+values outside the native model raise `JsonParseError`.
+`pyxsd.schemaless.xdm_to_native()` converts an XDM sequence of maps, arrays,
+and supported atomics back to independent native JSON data. It raises
+`ValueError` for multiple root items, non-string map keys, XML nodes, function
+items, unsupported atomics, or non-finite numbers. Import both from
+`pyxsd.schemaless`; the implementation modules remain internal.
+
+```python
+from decimal import Decimal
+
+from pyxsd.schemaless import encode_json, from_json, xdm_to_native
+
+document = from_json('{"total": 10.5, "flags": [true, null]}')
+assert xdm_to_native(document.to_xdm()) == {
+    "total": Decimal("10.5"),
+    "flags": [True, None],
+}
+assert encode_json({"total": Decimal("10.50")}) == '{"total": 10.50}'
+```
+
 ```python
 import io
 

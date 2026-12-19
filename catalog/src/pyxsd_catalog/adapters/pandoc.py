@@ -12,33 +12,31 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import TYPE_CHECKING, ClassVar, cast
 
-from pyxsd.exceptions import PyXSDError
+from pyxsd import Base64Binary, PyXSDError, XmlParserPolicy
 from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, Remediation
 from pyxsd.pipeline.values import FormatRef
-from pyxsd.providers.base import ProviderProbe
+from pyxsd.providers import ProviderProbe
 from pyxsd.providers.local import LocalInvocation, LocalProcessError, ProcessLimits, run_local
-from pyxsd.schemaless import JsonLimits, from_json
-from pyxsd.schemaless.errors import JsonLimitError, JsonParseError
-from pyxsd.schemaless.json_values import encode_json
-from pyxsd.schemaless.json_xdm import xdm_to_native
+from pyxsd.schemaless import (
+    JsonLimitError,
+    JsonLimits,
+    JsonParseError,
+    encode_json,
+    from_json,
+    xdm_to_native,
+)
 from pyxsd.source_spans import SourceIndex
-from pyxsd.xdm import XdmAtomic, as_xdm
-from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
-from pyxsd.xml_policy import XmlParserPolicy
-from pyxsd.xsd_data_types import Base64Binary
-from pyxsd.xslt.errors import XsltSerializationError
-from pyxsd.xslt.serialization.parameters import SerializationParameters
-from pyxsd.xslt.serialization.serializer import Serializer
+from pyxsd.xdm import NodeKind, XdmAtomic, XdmDocument, XdmNode, as_xdm
+from pyxsd.xslt import SerializationParameters, XsltSerializationError, encode_xdm
 
 if TYPE_CHECKING:
-    from pyxsd.catalog.records import TransformRecord
-    from pyxsd.catalog.resources import ResolvedResource
+    from pyxsd.catalog import ResolvedResource, TransformRecord
     from pyxsd.pipeline.adapters import AdapterContext, TransformAdapter, TransformInput
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.providers import ProviderExecutionContext
-    from pyxsd.providers.base import ProviderContext
+    from pyxsd.providers import ProviderContext
     from pyxsd.resource_policy import ResourcePolicy
-    from pyxsd.schemaless.json_values import NativeJsonValue
+    from pyxsd.schemaless import NativeJsonValue
     from pyxsd.xdm import XdmSequence
 
 __all__ = [
@@ -263,7 +261,7 @@ def _source_bytes(xdm: XdmSequence) -> bytes:
                 return item.string_value.encode("utf-8")
             if item.kind in {NodeKind.ELEMENT, NodeKind.DOCUMENT}:
                 parameters = SerializationParameters(method="xml", omit_xml_declaration=True)
-                return Serializer.encode(Serializer.serialize(xdm, parameters), parameters)
+                return encode_xdm(xdm, parameters)
     raise _error("Pandoc import requires one text, binary, or XML document item.")
 
 

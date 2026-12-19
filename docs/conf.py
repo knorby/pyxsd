@@ -172,6 +172,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.schematron.svrl",
         "pyxsd.stubs",
         "pyxsd.skills",
+        "pyxsd.source_spans",
         "pyxsd.transforms",
         "pyxsd.validation",
         "pyxsd.xdm",
@@ -231,10 +232,13 @@ PREFERRED_AMBIGUOUS_TARGETS = {
     "BundleError": "pyxsd.catalog.bundles",
     "CapabilityUnavailable": "pyxsd.pipeline.errors",
     "ExecutableProviderAdapter": "pyxsd.pipeline.providers",
+    "NodeKind": "pyxsd.xdm",
     "PlanDefinitionError": "pyxsd.pipeline.errors",
     "Remediation": "pyxsd.pipeline.errors",
     "ResourcePolicy": "pyxsd.resource_policy",
     "ResourcePolicyError": "pyxsd.resource_policy",
+    "XdmDocument": "pyxsd.xdm",
+    "XdmNode": "pyxsd.xdm",
 }
 
 
@@ -330,7 +334,13 @@ def prepare_api_templates(env):
                 # autodocumenting the re-export again would register a
                 # duplicate object target.
                 continue
-            members.append((name, "class" if isinstance(member, type) else "function"))
+            if isinstance(member, type):
+                kind = "class"
+            elif callable(member):
+                kind = "function"
+            else:
+                kind = "data"
+            members.append((name, kind))
         exports[package.__name__] = members
     env.globals["lazy_exports"] = exports
 
@@ -412,12 +422,12 @@ nitpick_ignore = [
     ("py:class", "pyxsd.xml_policy.\nXmlParserPolicy"),  # Wrapped role in the library docstring.
     ("py:class", "pyxsd.xml_policy.\nXmlLimits"),  # Wrapped role in the library docstring.
     ("py:func", "_render_compact"),  # Private stub-rendering implementation.
+    ("py:func", "pyxsd.namespaces.parse_with_namespaces"),  # Internal source_spans link.
     ("py:attr", "outcome"),  # Instance attribute described on BatchParseError, not class metadata.
     ("py:data", "ResourcePurpose"),  # Literal type alias, not a documented data object.
     ("py:class", "SchematronSource"),  # Public raw-input alias, described in prose.
     ("py:class", "CompiledSchema"),  # Internal compiled model carried by a report.
     ("py:class", "pyxsd.schematron.ir.CompiledSchema"),  # Fully qualified spelling.
-    ("py:class", "NodeKind"),  # Internal node-kind enum used by XdmNode annotations.
     ("py:class", "XdmAnnotation"),  # Internal typed-annotation protocol.
     # Ambiguous short spelling; the public qualified name is used in prose.
     ("py:class", "ResourcePolicy"),

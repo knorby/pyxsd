@@ -8,6 +8,7 @@ schema composition treats as an unavailable resource).
 from __future__ import annotations
 
 import os
+import re
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -22,6 +23,18 @@ from pyxsd.validation import ValidationReport
 
 if TYPE_CHECKING:
     from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
+
+__all__ = [
+    "MEMORY_SOURCE",
+    "ResourceData",
+    "ResourceKind",
+    "ResourcePolicy",
+    "ResourcePolicyError",
+    "ResourcePurpose",
+    "ResourceRef",
+    "classify_resource",
+    "policy_compilation",
+]
 
 #: Why a resource is being read.
 #:
@@ -75,6 +88,43 @@ class ResourceData:
 
     source_id: str
     content: bytes
+
+
+#: What a canonical source name denotes.
+ResourceKind = Literal["local", "remote", "memory"]
+
+#: The anonymous-stream source name; it has no implicit base.
+MEMORY_SOURCE = "<memory>"
+
+#: An RFC 3986 scheme: a letter, then scheme characters, then a colon.
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+#: A Windows drive designator (absolute ``C:\x`` and drive-relative ``c:x``)
+#: is a path, not a one-letter URI scheme.
+_DRIVE_PATH = re.compile(r"^[A-Za-z]:")
+
+
+@dataclass(frozen=True)
+class ResourceRef:
+    """One canonical source name and what kind of resource it denotes."""
+
+    kind: ResourceKind
+    value: str
+
+
+def classify_resource(source: str | os.PathLike[str]) -> ResourceRef:
+    """Classify a source name without touching the resource it names.
+
+    Any absolute URI scheme (``https:``, ``http:``, ``file:``, ...) is a
+    remote reference: a ``file:`` URI is denied like any other remote
+    reference rather than being reinterpreted as a filesystem path. A
+    Windows drive letter is a local path despite its colon.
+    """
+    text = os.fspath(source)
+    if text == MEMORY_SOURCE:
+        return ResourceRef("memory", text)
+    if _SCHEME.match(text) and not _DRIVE_PATH.match(text):
+        return ResourceRef("remote", text)
+    return ResourceRef("local", text)
 
 
 class ResourcePolicy(Protocol):

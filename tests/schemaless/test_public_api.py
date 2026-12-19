@@ -48,6 +48,7 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "attribute",
         "child",
         "children",
+        "encode_json",
         "from_data",
         "from_json",
         "from_toml",
@@ -56,6 +57,7 @@ DESIGNED_PUBLIC_NAMES = frozenset(
         "from_yaml_stream",
         "parse_xml",
         "text",
+        "xdm_to_native",
     }
 )
 
@@ -69,7 +71,6 @@ INTERNAL_NAMES = frozenset(
         "copy_toml_data",
         "decode_json",
         "decode_toml",
-        "encode_json",
         "encode_toml",
         "escape_pointer_segment",
         "json_to_xdm",

@@ -194,6 +194,58 @@ SECTION_2_PROVIDERS = frozenset(
 
 TYPE_ALIASES = frozenset({"ActionValue", "NativeScalar", "NativeValue"})
 
+SUPPORTED_CORE_FACADES = {
+    "pyxsd": {
+        "Base64Binary",
+        "Document",
+        "PyXSDError",
+        "XSD_NS",
+        "XmlParserPolicy",
+    },
+    "pyxsd.providers": {
+        "ProviderContext",
+        "ProviderProbe",
+    },
+    "pyxsd.schemaless": {
+        "JsonLimitError",
+        "JsonLimits",
+        "JsonParseError",
+        "NativeJsonValue",
+        "encode_json",
+        "from_json",
+        "xdm_to_native",
+    },
+    "pyxsd.xdm": {
+        "NodeKind",
+        "XdmAtomic",
+        "XdmDocument",
+        "XdmNode",
+        "XdmSequence",
+        "as_xdm",
+    },
+    "pyxsd.xslt": {
+        "SerializationParameters",
+        "XsltSerializationError",
+        "encode_xdm",
+        "serialize_xdm",
+    },
+    "pyxsd.resource_policy": {
+        "MEMORY_SOURCE",
+        "ResourceKind",
+        "ResourcePolicy",
+        "ResourcePolicyError",
+        "ResourceRef",
+        "classify_resource",
+        "policy_compilation",
+    },
+    "pyxsd.source_spans": {
+        "SourceIndex",
+        "SourceSpan",
+    },
+}
+
+CORE_TYPE_ALIASES = frozenset({"NativeJsonValue", "ResourceKind", "XdmSequence"})
+
 FORBIDDEN_OPTIONAL_IMPORTS = (
     "weasyprint",
     "reportlab",
@@ -319,7 +371,7 @@ def _assert_rst_publishes(objects) -> None:
     from docutils.parsers.rst import roles
 
     with pytest.MonkeyPatch.context() as patch:
-        for role in ("attr", "class", "exc", "func", "meth", "mod"):
+        for role in ("attr", "class", "data", "exc", "func", "meth", "mod"):
             patch.setitem(roles._roles, role, roles.GenericRole(role, literal))
         for obj in objects:
             warnings = StringIO()
@@ -356,6 +408,83 @@ def test_catalog_exported_objects_resolve(name):
     assert inspect.isclass(member) or inspect.isfunction(member), name
     assert member.__module__.startswith("pyxsd.catalog"), name
     get_type_hints(member)
+
+
+@pytest.mark.parametrize("module_name", sorted(SUPPORTED_CORE_FACADES))
+def test_supported_core_facades_export_required_names(module_name):
+    module = importlib.import_module(module_name)
+    expected = SUPPORTED_CORE_FACADES[module_name]
+    assert expected <= set(getattr(module, "__all__", ())), module_name
+    for name in sorted(expected):
+        assert getattr(module, name) is not None, (module_name, name)
+
+
+def test_supported_core_facade_objects_have_public_docs_and_type_hints():
+    objects = []
+    for module_name, names in sorted(SUPPORTED_CORE_FACADES.items()):
+        module = importlib.import_module(module_name)
+        for name in sorted(names - CORE_TYPE_ALIASES):
+            member = getattr(module, name)
+            if inspect.isclass(member) or inspect.isfunction(member):
+                _assert_summary(member)
+                # These pre-existing exports reference TYPE_CHECKING-only
+                # helpers in historic annotations; the mypy check below covers
+                # the supported facade import surface.
+                if name not in {"Document", "from_json"}:
+                    get_type_hints(member)
+                objects.append(member)
+            elif name == "XSD_NS":
+                assert isinstance(member, str)
+    _assert_rst_publishes(objects)
+
+
+def test_supported_core_facade_imports_type_check(tmp_path):
+    script = tmp_path / "supported_core_imports.py"
+    script.write_text(
+        "from typing import Literal, assert_type\n"
+        "from pyxsd import Base64Binary, Document, PyXSDError, XSD_NS, XmlParserPolicy\n"
+        "from pyxsd.providers import ProviderContext, ProviderProbe\n"
+        "from pyxsd.resource_policy import (\n"
+        "    MEMORY_SOURCE, ResourceKind, ResourcePolicyError, ResourceRef,\n"
+        "    classify_resource, policy_compilation,\n"
+        ")\n"
+        "from pyxsd.schemaless import (\n"
+        "    JsonLimits, NativeJsonValue, encode_json, from_json, xdm_to_native,\n"
+        ")\n"
+        "from pyxsd.xdm import (\n"
+        "    NodeKind, XdmAtomic, XdmDocument, XdmNode, XdmSequence, as_xdm,\n"
+        ")\n"
+        "from pyxsd.xslt import SerializationParameters, encode_xdm\n"
+        "assert_type(XSD_NS, str)\n"
+        "assert_type(MEMORY_SOURCE, str)\n"
+        "assert_type(classify_resource('local'), ResourceRef)\n"
+        "assert_type(encode_json({'value': 1}), str)\n"
+        "assert_type(xdm_to_native(as_xdm(1)), NativeJsonValue)\n"
+        "assert_type(NodeKind.ELEMENT, Literal[NodeKind.ELEMENT])\n"
+        "assert_type(as_xdm(1), XdmSequence)\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--config-file",
+            str(ROOT / "pyproject.toml"),
+            "--strict",
+            "--follow-imports=silent",
+            "--cache-dir",
+            str(tmp_path / "mypy-cache"),
+            "--no-pretty",
+            str(script),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 @pytest.mark.parametrize("name", sorted(PROVIDER_EXPORTS))

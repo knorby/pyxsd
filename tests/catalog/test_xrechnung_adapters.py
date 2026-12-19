@@ -2120,6 +2120,35 @@ def test_reportlab_renders_a_minimal_invoice(adapters, monkeypatch):
     assert len(state["tables"]) == 3
 
 
+def test_reportlab_binds_a_validated_view_through_public_schema(adapters, monkeypatch):
+    from pyxsd import Schema
+    from pyxsd.pipeline import ValidatedXdmView
+
+    renderer, state = fake_reportlab(adapters)
+    transform = reportlab_transform(adapters, monkeypatch, renderer=renderer)
+    schema = Schema.compile(
+        BytesIO(
+            b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+            b'<xs:element name="Invoice" type="xs:string"/>'
+            b"</xs:schema>"
+        )
+    )
+    source = ubl_document()
+    tree = XdmDocument.parse(b"<Invoice>INV-42</Invoice>").root_element
+    view = ValidatedXdmView("validate", tree, source.provenance, schema_pool=schema)
+    binding = BindingView(
+        name="ubl",
+        value="bound through the validated view",
+        validity=Validity.VALID,
+        source_action="ubl-xsd",
+        validated_view=view,
+    )
+    result = run_transform(transform, source, bindings={"ubl": binding}, action_id="render")
+    assert b64decode(result.xdm[0].lexical) == b"%PDF-fake-reportlab"
+    texts = [paragraph.text for paragraph in state["paragraphs"]]
+    assert any("Invoice" in text for text in texts)
+
+
 def test_reportlab_renders_single_form_invoice_cells(adapters, monkeypatch):
     renderer, state = fake_reportlab(adapters)
     transform = reportlab_transform(adapters, monkeypatch, renderer=renderer)

@@ -22,7 +22,8 @@ from pyxsd.schemaless.errors import (
     YamlProjectionError,
 )
 from pyxsd.schemaless.json_document import JsonDocument, from_data, from_json
-from pyxsd.schemaless.json_values import JsonLimits, NativeJsonValue
+from pyxsd.schemaless.json_values import JsonLimits, NativeJsonValue, encode_json
+from pyxsd.schemaless.json_xdm import xdm_to_native
 from pyxsd.schemaless.mapping import MappingRule, XmlMapping
 from pyxsd.schemaless.nodes import NodeMapping, attribute, child, children, text
 from pyxsd.schemaless.parser import parse_xml
@@ -83,6 +84,7 @@ __all__ = [
     "attribute",
     "child",
     "children",
+    "encode_json",
     "from_data",
     "from_json",
     "from_toml",
@@ -91,4 +93,5 @@ __all__ = [
     "from_yaml_stream",
     "parse_xml",
     "text",
+    "xdm_to_native",
 ]
