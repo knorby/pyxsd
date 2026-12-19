@@ -1241,12 +1241,6 @@ def staged_hook(monkeypatch, tmp_path, *, base_uri=ARTICLE_BASE_URI, members=Non
 
 def test_cli_hook_resolves_packaged_member_urls(monkeypatch, tmp_path):
     hook, workspace = staged_hook(monkeypatch, tmp_path)
-    primary = (workspace / ARTICLE_MEMBER).as_uri()
-    assert hook.resolve(primary) == workspace / ARTICLE_MEMBER
-    assert hook.resolve("file:///styles/site.css") == workspace / "styles/site.css"
-    assert (
-        hook.resolve("file:///assets/images/figure.svg") == workspace / "assets/images/figure.svg"
-    )
     # Absolute logical-origin URLs, with or without an explicit default port
     # or a query, name the same staged members.
     for url in (
@@ -1262,11 +1256,13 @@ def test_cli_hook_resolves_packaged_member_urls(monkeypatch, tmp_path):
         members=(ARTICLE_MEMBER, "styles/site.css"),
     )
     assert hook.resolve("https://pyxsd.invalid/styles/site.css") == workspace / "styles/site.css"
-    # A scheme-relative reference to the package's own logical authority
-    # becomes a file URL with that authority under the staged file base; it
-    # names the same staged member.
-    assert hook.resolve("file://pyxsd.invalid/styles/site.css") == workspace / "styles/site.css"
-    assert hook.resolve("file://pyxsd.invalid:443/styles/site.css") == workspace / "styles/site.css"
+    hook.configure(
+        workspace=str(workspace),
+        base_uri="file:///" + ARTICLE_MEMBER,
+        members=(ARTICLE_MEMBER, "styles/site.css"),
+    )
+    assert hook.resolve("file:///" + ARTICLE_MEMBER) == workspace / ARTICLE_MEMBER
+    assert hook.resolve("file:///styles/site.css?v=2") == workspace / "styles/site.css"
 
 
 def test_cli_hook_passes_through_urls_outside_the_package(monkeypatch, tmp_path):
@@ -1293,15 +1289,10 @@ def test_cli_hook_passes_through_urls_outside_the_package(monkeypatch, tmp_path)
     "url",
     [
         "file:///etc/passwd",
-        "file:///styles/missing.css",
-        "file:///%2e%2e/secret.css",
-        "file:///%2Fescape.css",
-        "file:///%ff.css",
         "https://pyxsd.invalid/styles/missing.css",
         "https://pyxsd.invalid/styles/%2e%2e/escape.css",
         "https://pyxsd.invalid:bad/styles/site.css",
         "file://pyxsd.invalid:bad/styles/site.css",
-        "file://pyxsd.invalid/styles/missing.css",
     ],
 )
 def test_cli_hook_refuses_packaged_urls_outside_the_staged_members(monkeypatch, tmp_path, url):
@@ -1315,13 +1306,12 @@ def test_cli_hook_refuses_packaged_urls_outside_the_staged_members(monkeypatch, 
     [
         "file://other.example/styles/site.css",
         "file://localhost/styles/site.css",
+        "file://pyxsd.invalid/styles/site.css",
+        "file://pyxsd.invalid:443/styles/site.css",
+        "file:///styles/site.css",
     ],
 )
-def test_cli_hook_refuses_a_non_local_file_authority(monkeypatch, tmp_path, url):
-    # A network-path reference to another authority resolves against the
-    # staged file base to a file URL with that authority. Package inspection
-    # treats it as cross-origin, so the hook must not substitute the staged
-    # member.
+def test_cli_hook_refuses_file_urls_under_an_https_base(monkeypatch, tmp_path, url):
     hook, _workspace = staged_hook(monkeypatch, tmp_path)
     with pytest.raises(hook.PackageUrlDenied, match="cross-origin"):
         hook.resolve(url)
@@ -1333,12 +1323,14 @@ def test_cli_hook_refuses_unconfigured_and_non_member_staged_files(monkeypatch, 
     monkeypatch.setattr(_cli_hook, "_state", None)
     with pytest.raises(_cli_hook.PackageUrlDenied, match="not configured"):
         _cli_hook.resolve("https://pyxsd.invalid/styles/site.css")
-    hook, workspace = staged_hook(monkeypatch, tmp_path, name="other")
+    hook, workspace = staged_hook(
+        monkeypatch, tmp_path, name="other", base_uri="file:///" + ARTICLE_MEMBER
+    )
     (workspace / "output.pdf").write_bytes(b"%PDF")
     with pytest.raises(hook.PackageUrlDenied, match="refused"):
         hook.resolve((workspace / "output.pdf").as_uri())
     with pytest.raises(hook.PackageUrlDenied, match="refused"):
-        hook.resolve((workspace / "articles/guide/../../output.pdf").as_uri())
+        hook.resolve("file:///articles/guide/../../output.pdf")
 
 
 @pytest.mark.parametrize(
@@ -1387,6 +1379,9 @@ def test_cli_hook_patch_serves_members_and_strips_the_producer(monkeypatch, tmp_
             return "default"
 
     class FakeHTML:
+        def __init__(self, *, base_url):
+            self.base_url = base_url
+
         def write_pdf(self, target=None, zoom=1, finisher=None, *args, **kwargs):
             info = {"Producer": "WeasyPrint 70.0", "Title": "Title"}
             if finisher is not None:
@@ -1398,8 +1393,9 @@ def test_cli_hook_patch_serves_members_and_strips_the_producer(monkeypatch, tmp_
     html_module = SimpleNamespace(HTML=FakeHTML)
     hook._patch(urls, html_module)
     fetcher = FakeURLFetcher()
-    response = fetcher.fetch("https://pyxsd.invalid/styles/site.css")
-    assert response.url == (workspace / "styles/site.css").as_uri()
+    stylesheet_url = "https://pyxsd.invalid/styles/site.css?v=2"
+    response = fetcher.fetch(stylesheet_url)
+    assert response.url == stylesheet_url
     assert response.body == b"member:styles/site.css"
     assert response.headers == {"Content-Type": "text/css"}
     unknown = fetcher.fetch("https://pyxsd.invalid/assets/blob.bin")
@@ -1408,7 +1404,8 @@ def test_cli_hook_patch_serves_members_and_strips_the_producer(monkeypatch, tmp_
     assert default_calls == ["data:text/plain,x"]
     # The wrapped write_pdf strips the producer and honors an existing finisher.
     seen: list[dict[str, str]] = []
-    html = FakeHTML()
+    html = FakeHTML(base_url=(workspace / ARTICLE_MEMBER).as_uri())
+    assert html.base_url == ARTICLE_BASE_URI
     assert (
         html.write_pdf("out.pdf", finisher=lambda document, pdf: seen.append(dict(pdf.info)))
         == "pdf"
@@ -1878,16 +1875,55 @@ def _real_weasyprint_cli() -> str:
 
 
 @_REAL_CLI_SKIP
-def test_real_confined_cli_refuses_a_cross_origin_network_path(tmp_path):
-    network_path = (
-        b'<link rel="stylesheet" type="text/css" href="//other.example/styles/site.css"/>'
+@pytest.mark.parametrize(
+    ("authority", "href"),
+    [
+        pytest.param("docs.example", "//other.example/styles/site.css", id="different-host"),
+        pytest.param("docs.example:8443", "//docs.example/styles/site.css", id="omitted-port"),
+        pytest.param("docs.example", "file://docs.example/styles/site.css", id="file-host"),
+        pytest.param("docs.example", "file:///styles/site.css", id="file-local"),
+        pytest.param("docs.example", "http://docs.example/styles/site.css", id="different-scheme"),
+    ],
+)
+def test_real_confined_cli_refuses_cross_origin_member_lookalikes(authority, href):
+    link = f'<link rel="stylesheet" type="text/css" href="{href}"/>'.encode()
+    package = article_package(
+        xml=ARTICLE_XHTML.replace(b"</head>", link + b"</head>"),
+        base_uri=f"https://{authority}/{ARTICLE_MEMBER}",
     )
-    package = article_package(xml=ARTICLE_XHTML.replace(b"</head>", network_path + b"</head>"))
+    (reference,) = (ref for ref in inspect_xhtml_package(package).references if ref.href == href)
+    assert reference.member_path is None
     transform = weasy_adapter.WeasyPrintCliTransform(
         cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
     )
     with pytest.raises(AdapterExecutionError, match="Failed to load"):
         run(transform, package)
+
+
+@_REAL_CLI_SKIP
+@pytest.mark.parametrize(
+    ("base_port", "reference_port"),
+    [pytest.param(":8443", ":8443", id="nondefault"), pytest.param(":443", "", id="default")],
+)
+def test_real_confined_cli_preserves_scheme_relative_authority_in_html_and_css(
+    base_port, reference_port
+):
+    origin = f"//docs.example{reference_port}"
+    stylesheet = f"{origin}/styles/site.css?v=2"
+    figure = f"{origin}/assets/images/figure.svg?v=2"
+    # Only the stylesheet uses the figure, so its PDF colour proves the CSS
+    # response kept the logical base for resolving the nested network path.
+    xml = ARTICLE_XHTML.replace(ARTICLE_STYLESHEET.encode(), stylesheet.encode()).replace(
+        f'<img src="{ARTICLE_FIGURE}" alt="A layered cloud"/>'.encode(), b""
+    )
+    css = ARTICLE_CSS.replace(b"../assets/images/figure.svg", figure.encode())
+    package = article_package(
+        xml=xml, css=css, base_uri=f"https://docs.example{base_port}/{ARTICLE_MEMBER}"
+    )
+    transform = weasy_adapter.WeasyPrintCliTransform(
+        cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
+    )
+    assert_article_pdf(pdf_of(run(transform, package)), figure=True)
 
 
 @_REAL_CLI_SKIP
@@ -1902,10 +1938,13 @@ def test_real_confined_cli_resolves_every_reference_form(xml, stylesheet_href, f
 
 
 @_REAL_CLI_SKIP
-def test_real_confined_cli_article_pdf():
+@pytest.mark.parametrize(
+    "base_uri", [None, "file:///" + ARTICLE_MEMBER], ids=["default-base", "file-base"]
+)
+def test_real_confined_cli_article_pdf(base_uri):
     transform = weasy_adapter.WeasyPrintCliTransform(
         cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
     )
-    result = run(transform, article_package())
+    result = run(transform, article_package(base_uri=base_uri))
     assert result.format == PDF_FORMAT
     assert_article_pdf(pdf_of(result), figure=True)

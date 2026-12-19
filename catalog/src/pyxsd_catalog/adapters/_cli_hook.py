@@ -4,10 +4,10 @@ The CLI transport copies this module into its temporary workspace, writes a
 ``sitecustomize`` module beside it, and puts that directory first on the
 child's ``PYTHONPATH``. Inside the WeasyPrint CLI Python process the hook
 
-* serves packaged member URLs from the staged workspace: a file URL below the
-  staged workspace and an HTTP(S) URL at the logical package origin both map
-  to their member file below the package root, while any other file URL is
-  refused instead of read from the host filesystem;
+* gives the staged primary its logical base before WeasyPrint resolves URLs;
+* serves same-origin member URLs from the staged workspace and keeps their
+  logical URLs as the base for nested references. Other file URLs are refused
+  instead of read from the host filesystem;
 * removes the renderer's ``/Producer`` generator marker from the PDF before
   it is written, keeping the document's title and subject.
 
@@ -42,7 +42,9 @@ class PackageUrlDenied(OSError):
 @dataclass(frozen=True, slots=True)
 class _Staged:
     workspace: Path
-    origin: tuple[str, str | None, int | None] | None
+    primary_url: str
+    base_uri: str
+    origin: tuple[str, str | None, int | None]
     members: frozenset[str]
     activation: tuple[str, str] | None = None
 
@@ -56,14 +58,6 @@ def _origin(parts: Any) -> tuple[str, str | None, int | None]:
     if port is None:
         port = {"https": 443, "http": 80}.get(parts.scheme.lower())
     return parts.scheme.lower(), parts.hostname, port
-
-
-def _authority(parts: Any, default_port: int | None) -> tuple[str | None, int | None]:
-    """Return the host and effective port of *parts* for authority matching."""
-    port = parts.port
-    if port is None:
-        port = default_port
-    return parts.hostname, port
 
 
 def _produced_pdf(result: Any, target: Any) -> bytes | None:
@@ -103,8 +97,12 @@ def configure(
     """
     global _state
     base = urlsplit(base_uri)
-    origin = None if base.scheme.lower() == "file" else _origin(base)
-    _state = _Staged(Path(workspace).resolve(), origin, frozenset(members), activation)
+    root = Path(workspace).resolve()
+    # Inspection guarantees the logical base path identifies the primary member.
+    primary = root / unquote(base.path.removeprefix("/"))
+    _state = _Staged(
+        root, primary.as_uri(), base_uri, _origin(base), frozenset(members), activation
+    )
 
 
 def _member_path(path: str) -> str | None:
@@ -129,14 +127,9 @@ def _member_path(path: str) -> str | None:
 def resolve(url: str) -> Path | None:
     """Return the staged file for *url*, or ``None`` to use the CLI fetcher.
 
-    A ``file`` URL below the staged workspace with no authority or a
-    root-relative local ``file`` path names a member from the package root.
-    A ``file`` URL whose authority is the package's own logical authority
-    (the form a scheme-relative package reference takes under the staged file
-    base) also names a member; any other authority is cross-origin and
-    refused. An HTTP(S) URL at the logical package origin names a member from
-    the package root, ignoring any query as package inspection does. Any
-    other URL is left to the default fetcher.
+    A URL at the logical package origin names a member from the package root,
+    ignoring any query as package inspection does. Cross-origin file URLs are
+    refused. Other URLs are left to the confined default fetcher.
 
     :raises PackageUrlDenied: The hook is not configured, a file URL names a
         cross-origin authority or no staged member, or an HTTP(S) URL at the
@@ -146,53 +139,44 @@ def resolve(url: str) -> Path | None:
     if state is None:
         raise PackageUrlDenied(f"packaged URLs are not configured: {url!r}")
     parts = urlsplit(url)
-    scheme = parts.scheme.lower()
-    if scheme == "file":
-        if parts.netloc:
-            if state.origin is None:
-                raise PackageUrlDenied(f"refused cross-origin file URL: {url!r}")
-            try:
-                authority = _authority(parts, state.origin[2])
-            except ValueError as exc:
-                raise PackageUrlDenied(f"refused malformed packaged URL: {url!r}") from exc
-            if authority != state.origin[1:]:
-                raise PackageUrlDenied(f"refused cross-origin file URL: {url!r}")
-            relative = _member_path(parts.path)
-            if relative in state.members:
-                return state.workspace / relative
-            raise PackageUrlDenied(f"refused packaged URL outside the staged members: {url!r}")
-        path = unquote(parts.path)
-        prefix = str(state.workspace) + "/"
-        relative = path[len(prefix) :] if path.startswith(prefix) else _member_path(parts.path)
-        if relative in state.members:
-            return state.workspace / relative
-        raise PackageUrlDenied(f"refused packaged URL outside the staged members: {url!r}")
-    if scheme in ("http", "https") and state.origin is not None:
-        try:
-            origin = _origin(parts)
-        except ValueError as exc:
-            raise PackageUrlDenied(f"refused malformed packaged URL: {url!r}") from exc
-        if origin == state.origin:
-            relative = _member_path(parts.path)
-            if relative in state.members:
-                return state.workspace / relative
-            raise PackageUrlDenied(f"refused packaged URL outside the staged members: {url!r}")
-    return None
+    scheme = parts.scheme
+    if scheme not in ("file", "http", "https"):
+        return None
+    try:
+        origin = _origin(parts)
+    except ValueError as exc:
+        raise PackageUrlDenied(f"refused malformed packaged URL: {url!r}") from exc
+    if origin != state.origin or (scheme == "file" and parts.netloc):
+        if scheme == "file":
+            raise PackageUrlDenied(f"refused cross-origin file URL: {url!r}")
+        return None
+    relative = _member_path(parts.path)
+    if relative in state.members:
+        return state.workspace / relative
+    raise PackageUrlDenied(f"refused packaged URL outside the staged members: {url!r}")
 
 
 def _patch(urls: Any, html: Any) -> None:
     """Install member resolution and metadata hygiene on WeasyPrint modules."""
+    original_init = html.HTML.__init__
     original_fetch = urls.URLFetcher.fetch
+
+    def init(self: Any, *args: Any, **kwargs: Any) -> None:
+        state = _state
+        # WeasyPrint's CLI passes base_url by keyword. Substitute it before
+        # URL joining can turn //host/path into an indistinguishable file URL.
+        if state is not None and kwargs.get("base_url") == state.primary_url:
+            kwargs["base_url"] = state.base_uri
+        original_init(self, *args, **kwargs)
 
     def fetch(self: Any, url: str, headers: Mapping[str, str] | None = None) -> Any:
         target = resolve(url)
         if target is None:
             return original_fetch(self, url, headers=headers)
         media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        return urls.URLFetcherResponse(
-            target.as_uri(), target.read_bytes(), {"Content-Type": media_type}
-        )
+        return urls.URLFetcherResponse(url, target.read_bytes(), {"Content-Type": media_type})
 
+    html.HTML.__init__ = init
     urls.URLFetcher.fetch = fetch
     original_write_pdf = html.HTML.write_pdf
 

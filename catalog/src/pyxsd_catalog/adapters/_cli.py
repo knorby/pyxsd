@@ -696,13 +696,11 @@ def run_cli_conversion(
     The workspace stages the primary at its member path, every resource
     under its own safe relative path, the wrapper script, the runtime URL
     hook, and writable ``tmp``/``home``/``cache`` directories. The CLI is
-    invoked on the staged primary with that file's own URL as its base, so
-    the document's relative references keep the meaning they have in the
-    package; the runtime hook resolves inspected member URLs that a file
-    base cannot express (root-relative paths and URLs at the logical package
-    origin) to the same staged files and refuses other file reads. The
-    workspace root alone is writable and stays the confinement root whatever
-    directory the primary sits in. Exactly one confined invocation runs. Any
+    invoked on the staged primary with that file's own URL as its base. The
+    runtime hook supplies the logical base before the renderer resolves
+    references, serves same-origin members from the staged files, and refuses
+    other file reads. The workspace root alone is writable and remains the
+    confinement root even for a nested primary. Exactly one invocation runs. Any
     failure raises :class:`AdapterExecutionError` (or propagates
     :class:`CapabilityUnavailable` when no confinement resolves); there
     is no retry and no fallback to another transport. A successful exit is
