@@ -26,6 +26,7 @@ SUPPORTED_CORE_MODULES = frozenset(
         "pyxsd",
         "pyxsd.catalog",
         "pyxsd.formats.xhtml",
+        "pyxsd.locations",
         "pyxsd.pipeline.adapters",
         "pyxsd.pipeline.documents",
         "pyxsd.pipeline.errors",
@@ -34,10 +35,12 @@ SUPPORTED_CORE_MODULES = frozenset(
         "pyxsd.pipeline.values",
         "pyxsd.providers",
         "pyxsd.providers.local",
+        "pyxsd.relaxng",
         "pyxsd.resource_policy",
         "pyxsd.schemaless",
         "pyxsd.source_spans",
         "pyxsd.xdm",
+        "pyxsd.xdm.document",
         "pyxsd.xslt",
     }
 )

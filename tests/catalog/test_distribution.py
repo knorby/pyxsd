@@ -198,6 +198,7 @@ def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
         "html5lib.toml",
         "musicxml.toml",
         "opendrive.toml",
+        "pandoc-xml.toml",
         "pandoc.toml",
         "profiles.toml",
         "providers.toml",
@@ -223,8 +224,17 @@ def test_source_tree_discovery_reads_the_official_manifests(monkeypatch):
     }
     assert {
         "catalog:pyxsd.official/format/pandoc-ast@1",
+        "catalog:pyxsd.official/format/pandoc-ast@2",
+        "catalog:pyxsd.official/format/docx@1",
+        "catalog:pyxsd.official/formula/xhtml-docx@1",
+        "catalog:pyxsd.official/implementation/xhtml-docx-pandoc@1",
         "catalog:pyxsd.official/provider/pandoc@adapter-1",
         "catalog:pyxsd.official/requirement/pandoc@1",
+        "catalog:pyxsd.official/requirement/pandoc-xml@1",
+        "catalog:pyxsd.official/resource/pandoc-xml-rnc@3.8",
+        "catalog:pyxsd.official/resource/pandoc-xml-validation-rnc@1",
+        "catalog:pyxsd.official/transform/pandoc-ast-to-docx@1",
+        "catalog:pyxsd.official/transform/xhtml-to-pandoc-ast@1",
     } <= {str(record_id) for record_id in catalog.records}
     assert catalog.aliases == {}
     assert [name for name in added if name.startswith("pyxsd.providers")] == []
@@ -297,6 +307,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "pyxsd_catalog/manifests/html5lib.toml",
             "pyxsd_catalog/manifests/musicxml.toml",
             "pyxsd_catalog/manifests/opendrive.toml",
+            "pyxsd_catalog/manifests/pandoc-xml.toml",
             "pyxsd_catalog/manifests/pandoc.toml",
             "pyxsd_catalog/manifests/profiles.toml",
             "pyxsd_catalog/manifests/providers.toml",
@@ -306,6 +317,8 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "pyxsd_catalog/manifests/xrechnung.toml",
             "pyxsd_catalog/manifests/resources/citygml/catalog.xml",
             "pyxsd_catalog/manifests/resources/musicxml/catalog.xml",
+            "pyxsd_catalog/manifests/resources/pandoc/pandoc-xml.rnc",
+            "pyxsd_catalog/manifests/resources/pandoc/pandoc-xml-validation.rnc",
             "pyxsd_catalog/manifests/resources/ubl/catalog.xml",
             "pyxsd_catalog/manifests/resources/xrechnung/invoice-xhtml.xsl",
             "pyxsd_catalog/manifests/resources/xrechnung/invoice.css",
@@ -316,6 +329,9 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
         ):
             assert member in names
         assert wheel.read("pyxsd_catalog/manifests/core.toml") == CORE.read_bytes()
+        for name in ("pandoc-xml.rnc", "pandoc-xml-validation.rnc"):
+            member = f"pyxsd_catalog/manifests/resources/pandoc/{name}"
+            assert wheel.read(member) == (PROJECT / "src" / member).read_bytes()
         assert (
             wheel.read("pyxsd_catalog/manifests/resources/xrechnung/invoice.css")
             == (
@@ -378,6 +394,7 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "src/pyxsd_catalog/manifests/html5lib.toml",
             "src/pyxsd_catalog/manifests/musicxml.toml",
             "src/pyxsd_catalog/manifests/opendrive.toml",
+            "src/pyxsd_catalog/manifests/pandoc-xml.toml",
             "src/pyxsd_catalog/manifests/pandoc.toml",
             "src/pyxsd_catalog/manifests/profiles.toml",
             "src/pyxsd_catalog/manifests/providers.toml",
@@ -387,6 +404,8 @@ def test_built_archives_carry_the_manifest_and_metadata(tmp_path):
             "src/pyxsd_catalog/manifests/xrechnung.toml",
             "src/pyxsd_catalog/manifests/resources/citygml/catalog.xml",
             "src/pyxsd_catalog/manifests/resources/musicxml/catalog.xml",
+            "src/pyxsd_catalog/manifests/resources/pandoc/pandoc-xml.rnc",
+            "src/pyxsd_catalog/manifests/resources/pandoc/pandoc-xml-validation.rnc",
             "src/pyxsd_catalog/manifests/resources/ubl/catalog.xml",
             "src/pyxsd_catalog/manifests/resources/xrechnung/invoice-xhtml.xsl",
             "src/pyxsd_catalog/manifests/resources/xrechnung/invoice.css",

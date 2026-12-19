@@ -1,0 +1,72 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[formats.pandoc-ast]
+revision = "2"
+description = "Pandoc XML AST with an unnamespaced Pandoc root and an api-version attribute."
+representation = "xdm-document"
+media_type = "application/vnd.pandoc.ast+xml"
+root_local_names = ["Pandoc"]
+
+[formats.docx]
+revision = "1"
+representation = "binary"
+media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+extensions = ["docx"]
+
+[resources.pandoc-xml-rnc]
+revision = "3.8"
+description = "Byte-exact upstream Pandoc 3.8 XML grammar from https://raw.githubusercontent.com/jgm/pandoc/3.8/tools/pandoc-xml.rnc, retained as the source of the validation derivative."
+path = "resources/pandoc/pandoc-xml.rnc"
+sha256 = "294e5160e2f2eed05f5bbab53b872ccb8509137522df1fc43b6c4c333af697ae"
+byte_size = 8586
+media_type = "application/relax-ng-compact-syntax"
+license = "GPL-2.0-or-later"
+role = "Upstream Pandoc XML grammar"
+
+[resources.pandoc-xml-validation-rnc]
+revision = "1"
+description = "Validation derivative of resource/pandoc-xml-rnc@3.8 from https://raw.githubusercontent.com/jgm/pandoc/3.8/tools/pandoc-xml.rnc, with each attribute wildcard excluding declared names."
+path = "resources/pandoc/pandoc-xml-validation.rnc"
+sha256 = "c235e604439803494bcac5c0a5c236ab87496fe28d49fe21d8670174369cc08b"
+byte_size = 9617
+media_type = "application/relax-ng-compact-syntax"
+license = "GPL-2.0-or-later"
+role = "Pandoc XML validation grammar"
+
+[requirements.pandoc-xml]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "pandoc", version = ">=3.8" }
+setup = { summary = "Install Pandoc 3.8 or later with the xml reader and writer.", package = "pandoc", channels = { manual = "https://pandoc.org/installing.html" } }
+
+[transforms.xhtml-to-pandoc-ast]
+revision = "1"
+input = "format/xhtml@1"
+output = "format/pandoc-ast@2"
+provider = "provider/pandoc@adapter-1"
+capability = "transform.pandoc"
+settings = { from = "html", to = "xml", schema = "resource/pandoc-xml-validation-rnc@1" }
+
+[transforms.pandoc-ast-to-docx]
+revision = "1"
+input = "format/pandoc-ast@2"
+output = "format/docx@1"
+provider = "provider/pandoc@adapter-1"
+capability = "transform.pandoc"
+settings = { from = "xml", to = "docx", schema = "resource/pandoc-xml-validation-rnc@1" }
+
+[formulas.xhtml-docx]
+revision = "1"
+description = "Convert XHTML to DOCX through a validated Pandoc XML AST."
+input = "format/xhtml@1"
+output = "format/docx@1"
+resources = { schema = "resource/pandoc-xml-validation-rnc@1" }
+
+[implementations.xhtml-docx-pandoc]
+revision = "1"
+formula = "formula/xhtml-docx@1"
+steps = ["transform/xhtml-to-pandoc-ast@1", "transform/pandoc-ast-to-docx@1"]
+modes = [{ transport = "cli", requirements = ["requirement/pandoc-xml@1"] }]
