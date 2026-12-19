@@ -1,0 +1,2 @@
+/* A print watermark using the same figure as the article. */
+article { background-image: url('../assets/images/figure.svg'); }

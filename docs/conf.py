@@ -128,6 +128,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.formats.docx",
         "pyxsd.formats.epub",
         "pyxsd.formats.mxl",
+        "pyxsd.formats.xhtml",
         "pyxsd.formats.package",
         "pyxsd.integrations",
         "pyxsd.integrations.arrow",
