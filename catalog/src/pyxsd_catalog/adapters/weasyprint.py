@@ -34,7 +34,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, cast
-from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+from urllib.parse import SplitResult, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import url2pathname
 
 from pyxsd.catalog.policy import CatalogResourcePolicy
@@ -60,6 +60,7 @@ from pyxsd.resource_policy import ResourcePolicyError, policy_compilation
 from pyxsd.resource_refs import MEMORY_SOURCE, classify_resource
 from pyxsd.xslt import XsltSerializationError
 from pyxsd_catalog.adapters import _cli as _cli_transport
+from pyxsd_catalog.adapters._pdf import PDF_MAGIC, strip_generator_marker
 from pyxsd_catalog.runners._protocol import (
     MAX_REPLY_BYTES,
     ProtocolError,
@@ -110,6 +111,14 @@ def _check_budget(budgets: Mapping[str, int], name: str, value: int) -> None:
 
 def _media_type(path: str) -> str:
     return _RESOURCE_TYPES.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
+def _origin(parts: SplitResult) -> tuple[str, str | None, int | None]:
+    """Return the origin key package inspection compares, with default ports."""
+    port = parts.port
+    if port is None:
+        port = {"https": 443, "http": 80}.get(parts.scheme.lower())
+    return parts.scheme.lower(), parts.hostname, port
 
 
 def _local_path(uri: str) -> str:
@@ -167,16 +176,16 @@ class PolicyUrlFetcher:
 
         Member paths are relative to that root, not to the primary member's
         directory, so a nested document's ``..`` references stay in the bag.
+        Origin equality matches package inspection: an explicit default port
+        equals an omitted one, and a query names no different member.
         """
         if self.resource_bag is None:
             return None
         parts = urlsplit(url)
-        root = urlsplit(self.base_url)
-        if (
-            parts.scheme.lower() != root.scheme.lower()
-            or parts.netloc.lower() != root.netloc.lower()
-            or parts.query
-        ):
+        try:
+            if _origin(parts) != _origin(urlsplit(self.base_url)):
+                return None
+        except ValueError:
             return None
         try:
             return self.resource_bag.get(unquote(parts.path.removeprefix("/")))
@@ -262,7 +271,7 @@ class _StopRendering(BaseException):
 
 
 class _HtmlRenderer(Protocol):
-    def write_pdf(self) -> object: ...
+    def write_pdf(self, *, finisher: Callable[[object, object], None] | None = None) -> object: ...
 
 
 class _HtmlFactory(Protocol):
@@ -596,9 +605,11 @@ class WeasyPrintTransform:
             with policy_compilation(fetcher.policy, root_read=False):
                 pdf = self.html_factory(
                     string=xhtml, base_url=fetcher.base_url, url_fetcher=fetch_url
-                ).write_pdf()
+                ).write_pdf(finisher=strip_generator_marker)
             if not isinstance(pdf, bytes) or not pdf:
                 raise TypeError("WeasyPrint write_pdf() must return nonempty bytes")
+            if not pdf.startswith(PDF_MAGIC):
+                raise TypeError("WeasyPrint write_pdf() must return PDF bytes")
             _check_budget(budgets, "max_output_bytes", len(pdf))
         except Exception as exc:
             raise AdapterExecutionError(
@@ -717,6 +728,7 @@ class WeasyPrintCliTransform:
             profile_file=self.profile_file,
             denied_roots=self.denied_roots,
             path_env=self.path_env,
+            base_uri=package.base_uri,
             document_uri=package.member_path,
             xhtml=package.primary_bytes,
             resources=members,

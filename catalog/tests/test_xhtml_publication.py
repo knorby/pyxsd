@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -62,7 +63,6 @@ from pyxsd.pipeline.providers import ProviderExecutionContext
 from pyxsd.providers.local import LocalProcessError, ProcessResult
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
-from pyxsd.xdm.nodes import XdmDocument
 
 NS = "catalog:pyxsd.official"
 WEASY_CAPABILITY = "render.xhtml.pdf"
@@ -113,6 +113,31 @@ PAGE_POINTS = 8 * 72 / 2.54  # 8cm
 PARAGRAPH_COLOUR = rb"0 0\.266\d* 0\.533\d* rg"  # p { color: #004488 }
 FIGURE_COLOUR = rb"0\.784\d* 0 0\.372\d* rg"  # SVG rect fill #c8005f
 FAKE_PDF = b"%PDF-1.7 fake"
+ROOT_RELATIVE_XHTML = ARTICLE_XHTML.replace(
+    f'href="{ARTICLE_STYLESHEET}"'.encode(), b'href="/styles/site.css"'
+).replace(f'src="{ARTICLE_FIGURE}"'.encode(), b'src="/assets/images/figure.svg"')
+ABSOLUTE_XHTML = ARTICLE_XHTML.replace(
+    f'href="{ARTICLE_STYLESHEET}"'.encode(),
+    b'href="https://pyxsd.invalid/styles/site.css"',
+).replace(
+    f'src="{ARTICLE_FIGURE}"'.encode(),
+    b'src="https://pyxsd.invalid/assets/images/figure.svg"',
+)
+REFERENCE_FORMS = [
+    pytest.param(ARTICLE_XHTML, ARTICLE_STYLESHEET, ARTICLE_FIGURE, id="relative"),
+    pytest.param(
+        ROOT_RELATIVE_XHTML,
+        "/styles/site.css",
+        "/assets/images/figure.svg",
+        id="root-relative",
+    ),
+    pytest.param(
+        ABSOLUTE_XHTML,
+        "https://pyxsd.invalid/styles/site.css",
+        "https://pyxsd.invalid/assets/images/figure.svg",
+        id="absolute-same-origin",
+    ),
+]
 
 # ---------------------------------------------------------------------------
 # Packages
@@ -123,9 +148,19 @@ def resolved(data: bytes, source: str):
     return SimpleNamespace(read_bytes=lambda: data, source=source, digest=sha256(data).hexdigest())
 
 
+def xdm_tree(xml: bytes):
+    """Parse *xml* through the supported pipeline resource XDM surface."""
+    return PipelineResource.from_bytes(
+        "source.xhtml",
+        xml,
+        media_type="application/xhtml+xml",
+        origin=SourceRef("fixture"),
+    ).to_xdm()
+
+
 def xhtml_source(xml: bytes, source_id: str = "guide") -> PipelineDocument:
     return PipelineDocument(
-        (XdmDocument.parse(xml),),
+        (xdm_tree(xml),),
         FormatRef("application/xhtml+xml", representation="xdm-document"),
         provenance=DocumentProvenance(SourceRef(source_id)),
     )
@@ -216,6 +251,8 @@ class FakeHTML:
     pdf = FAKE_PDF
     error: Exception | None = None
     extra_urls: ClassVar[tuple[str, ...]] = ()
+    stylesheet_href: ClassVar[str] = ARTICLE_STYLESHEET
+    figure_href: ClassVar[str] = ARTICLE_FIGURE
     instances: ClassVar[list[FakeHTML]] = []
 
     def __init__(self, *, string: bytes, base_url: str, url_fetcher) -> None:
@@ -223,6 +260,7 @@ class FakeHTML:
         self.base_url = base_url
         self.url_fetcher = url_fetcher
         self.fetched: list[tuple[str, dict]] = []
+        self.info: dict[str, str] | None = None
         FakeHTML.instances.append(self)
 
     def fetch(self, url: str) -> dict:
@@ -230,16 +268,24 @@ class FakeHTML:
         self.fetched.append((url, response))
         return response
 
-    def write_pdf(self) -> bytes:
+    def write_pdf(self, finisher=None) -> bytes:
         # Document references resolve against the logical base; stylesheet
         # URLs resolve against the stylesheet's own response URL.
         for url in self.extra_urls:
             self.fetch(url)
-        stylesheet = self.fetch(urljoin(self.base_url, ARTICLE_STYLESHEET))
+        stylesheet = self.fetch(urljoin(self.base_url, self.stylesheet_href))
         self.fetch(urljoin(stylesheet["redirected_url"], CSS_FIGURE))
-        self.fetch(urljoin(self.base_url, ARTICLE_FIGURE))
+        self.fetch(urljoin(self.base_url, self.figure_href))
         if self.error is not None:
             raise self.error
+        info = {
+            "Producer": "WeasyPrint 0-fake",
+            "Title": ARTICLE_TITLE,
+            "Subject": "Notes on reading the sky",
+        }
+        if finisher is not None:
+            finisher(self, SimpleNamespace(info=info))
+        self.info = info
         return self.pdf
 
 
@@ -248,6 +294,8 @@ def install_fake_renderer(monkeypatch) -> None:
     FakeHTML.pdf = FAKE_PDF
     FakeHTML.error = None
     FakeHTML.extra_urls = ()
+    FakeHTML.stylesheet_href = ARTICLE_STYLESHEET
+    FakeHTML.figure_href = ARTICLE_FIGURE
     monkeypatch.setattr(weasy_adapter, "import_module", lambda name: SimpleNamespace(HTML=FakeHTML))
 
 
@@ -454,6 +502,9 @@ def test_in_process_consumes_the_inspected_package(monkeypatch):
     assert html.string.startswith(b"\xef\xbb\xbf<!DOCTYPE html>")
     assert html.base_url == ARTICLE_BASE_URI
     assert html.fetched == article_responses()
+    # The renderer's generator marker is gone in flight; the document's own
+    # metadata stays.
+    assert html.info == {"Title": ARTICLE_TITLE, "Subject": "Notes on reading the sky"}
     assert result.format == PDF_FORMAT
     assert pdf_of(result) == FAKE_PDF
     assert result.provenance.action_id == "publish"
@@ -537,6 +588,23 @@ def test_runner_module_reconstructs_the_nested_package(monkeypatch, tmp_path):
     assert html.string == primary_bytes(package)
     assert html.base_url == ARTICLE_BASE_URI
     assert html.fetched == article_responses()
+    # The runner removes the renderer's generator marker in flight too.
+    assert html.info == {"Title": ARTICLE_TITLE, "Subject": "Notes on reading the sky"}
+
+
+def test_runner_module_accepts_a_canonical_file_base(monkeypatch):
+    package = article_package(base_uri="file:///articles/guide/index.xhtml")
+    request = runner_request_for(package)
+    install_fake_renderer(monkeypatch)
+    monkeypatch.setattr(weasy_runner, "_load_renderer", lambda: (FakeHTML, None))
+    assert weasy_runner.render(request) == FAKE_PDF
+    (html,) = FakeHTML.instances
+    assert html.base_url == "file:///articles/guide/index.xhtml"
+    assert [url for url, _response in html.fetched] == [
+        "file:///styles/site.css",
+        "file:///assets/images/figure.svg",
+        "file:///assets/images/figure.svg",
+    ]
 
 
 def test_runner_module_reconstructs_an_explicit_base(monkeypatch, tmp_path):
@@ -594,6 +662,30 @@ RUNNER_MUTATIONS = {
     "no-base-uri": _drop("base_uri"),
     "blank-base-uri": _set("base_uri", ""),
     "numeric-base-uri": _set("base_uri", 7),
+    "relative-base-uri": _set("base_uri", ARTICLE_MEMBER),
+    "base-uri-for-another-member": _set("base_uri", "https://pyxsd.invalid/other.xhtml"),
+    "base-uri-with-query": _set("base_uri", f"{ARTICLE_BASE_URI}?x=1"),
+    "base-uri-with-fragment": _set("base_uri", f"{ARTICLE_BASE_URI}#top"),
+    "base-uri-with-credentials": _set(
+        "base_uri", "https://user@pyxsd.invalid/articles/guide/index.xhtml"
+    ),
+    "base-uri-with-space": _set("base_uri", "https://pyxsd.invalid/articles/guide/index .xhtml"),
+    "base-uri-with-bad-port": _set(
+        "base_uri", "https://pyxsd.invalid:bad/articles/guide/index.xhtml"
+    ),
+    "file-base-uri-with-host": _set("base_uri", "file://host/articles/guide/index.xhtml"),
+    "http-base-uri-without-host": _set("base_uri", "https:///articles/guide/index.xhtml"),
+    "base-uri-noncanonical-path": _set(
+        "base_uri", "https://pyxsd.invalid/articles/guide/%69ndex.xhtml"
+    ),
+    "base-uri-invalid-encoding": _set("base_uri", "https://pyxsd.invalid/%ff.xhtml"),
+    "base-uri-unsupported-scheme": _set(
+        "base_uri", "ftp://pyxsd.invalid/articles/guide/index.xhtml"
+    ),
+    "base-uri-without-path": _set("base_uri", "https://pyxsd.invalid"),
+    "base-uri-with-dot-segment": _set(
+        "base_uri", "https://pyxsd.invalid/articles/guide/./index.xhtml"
+    ),
     "no-sha256": _drop("sha256"),
     "blank-sha256": _set("sha256", ""),
     "wrong-sha256": _set("sha256", "0" * 64),
@@ -658,6 +750,8 @@ def test_cli_stages_nested_primary_without_changing_base(monkeypatch, tmp_path):
     assert call["input"] == b""
     assert set(call["files"]) == {
         ".pyxsd-weasyprint-cli",
+        ".pyxsd-cli-hook/_cli_hook.py",
+        ".pyxsd-cli-hook/sitecustomize.py",
         "articles/guide/index.xhtml",
         "styles/site.css",
         "assets/images/figure.svg",
@@ -689,6 +783,17 @@ def test_cli_stages_nested_primary_without_changing_base(monkeypatch, tmp_path):
     assert spec.enforcement == "sandbox-exec"
     assert spec.argv[2] == "--"
     assert dict(spec.environment)["TMPDIR"] == str(workspace / "tmp")
+    assert dict(spec.environment)["PYTHONPATH"] == str(workspace / ".pyxsd-cli-hook")
+    sitecustomize = call["files"][".pyxsd-cli-hook/sitecustomize.py"].decode("utf-8")
+    assert f"workspace={str(workspace)!r}" in sitecustomize
+    assert f"base_uri={ARTICLE_BASE_URI!r}" in sitecustomize
+    assert (
+        "members=('articles/guide/index.xhtml', 'styles/site.css', 'assets/images/figure.svg')"
+        in sitecustomize
+    )
+    assert call["files"][".pyxsd-cli-hook/_cli_hook.py"] == (
+        Path(cli_adapter.__file__).with_name("_cli_hook.py").read_bytes()
+    )
     # The CLI reads the staged primary, then the stylesheet and the figure it
     # refers to, all from inside the staged root.
     assert fake.reads == [
@@ -731,6 +836,7 @@ def test_cli_rejects_an_unsafe_primary_member_before_run(monkeypatch, tmp_path, 
             profile_file=None,
             denied_roots=(),
             path_env=None,
+            base_uri=ARTICLE_BASE_URI,
             document_uri=member,
             xhtml=b"<html/>",
             resources=[],
@@ -750,6 +856,7 @@ def test_cli_fails_closed_when_the_primary_collides_with_a_resource(monkeypatch,
             profile_file=None,
             denied_roots=(),
             path_env=None,
+            base_uri=ARTICLE_BASE_URI,
             document_uri=ARTICLE_MEMBER,
             xhtml=b"<html/>",
             resources=[resource],
@@ -784,7 +891,7 @@ def test_each_transport_rejects_a_stale_tree_before_running(monkeypatch, tmp_pat
     package = article_package()
     # replace_xdm() keeps the bag, so the retained bytes no longer match.
     stale = package.replace_xdm(
-        (XdmDocument.parse(ARTICLE_XHTML.replace(b"thin layers", b"wide layers")),),
+        (xdm_tree(ARTICLE_XHTML.replace(b"thin layers", b"wide layers")),),
         action_id="edit",
     )
     assert stale.resources is package.resources
@@ -867,8 +974,8 @@ def test_each_transport_rejects_a_bad_pdf(monkeypatch, tmp_path, transport):
     package = article_package()
     if transport == "in-process":
         transform, runs = build_transport("in-process", monkeypatch, tmp_path)
-        FakeHTML.pdf = b""
-        message = "nonempty bytes"
+        FakeHTML.pdf = b"not-a-pdf"
+        message = "PDF bytes"
     elif transport == "runner":
         transform, runs = build_transport("runner", monkeypatch, tmp_path, mode="bad-pdf")
         message = "base64"
@@ -917,6 +1024,298 @@ def test_no_transport_falls_back_after_a_conversion_failure(monkeypatch, tmp_pat
         run(transform, package)
     assert len(runs) == 1
     assert foreign == []
+
+
+# ---------------------------------------------------------------------------
+# PDF metadata hygiene and fetcher origin parity
+# ---------------------------------------------------------------------------
+
+
+def test_strip_generator_marker_removes_only_the_producer():
+    from pyxsd_catalog.adapters._pdf import strip_generator_marker
+
+    info = {"Producer": "WeasyPrint 70.0", "Title": "Title", "Subject": "Subject"}
+    strip_generator_marker(object(), SimpleNamespace(info=info))
+    assert info == {"Title": "Title", "Subject": "Subject"}
+    # A PDF object without an info dictionary is left alone.
+    strip_generator_marker(object(), SimpleNamespace())
+
+
+def test_fetcher_matches_query_and_default_port_origins(monkeypatch):
+    package = article_package()
+    fetcher = weasy_adapter.PolicyUrlFetcher(
+        resource_bag=package.resources, base_uri=ARTICLE_BASE_URI
+    )
+    # A query names the same member, as package inspection resolves it.
+    assert fetcher.fetch("https://pyxsd.invalid/styles/site.css")["string"] == ARTICLE_CSS
+    assert fetcher.fetch("https://pyxsd.invalid/styles/site.css?v=2")["string"] == ARTICLE_CSS
+    # An explicit default port is the same origin as the omitted default.
+    assert fetcher.fetch("https://pyxsd.invalid:443/styles/site.css")["string"] == ARTICLE_CSS
+    explicit = weasy_adapter.PolicyUrlFetcher(
+        resource_bag=package.resources,
+        base_uri="https://pyxsd.invalid:443/articles/guide/index.xhtml",
+    )
+    assert explicit.fetch("https://pyxsd.invalid/assets/images/figure.svg")["string"] == ARTICLE_SVG
+    # Another port or a malformed authority never matches the package origin.
+    for url in (
+        "https://pyxsd.invalid:8443/styles/site.css",
+        "https://pyxsd.invalid:bad/styles/site.css",
+    ):
+        with pytest.raises(ResourcePolicyError, match="denied"):
+            fetcher.fetch(url)
+
+
+# ---------------------------------------------------------------------------
+# Confined CLI runtime hook: packaged member URLs and generator marker
+# ---------------------------------------------------------------------------
+
+
+def staged_hook(monkeypatch, tmp_path, *, base_uri=ARTICLE_BASE_URI, members=None, name="ws"):
+    from pyxsd_catalog.adapters import _cli_hook
+
+    workspace = (tmp_path / name).resolve()
+    workspace.mkdir()
+    if members is None:
+        members = (ARTICLE_MEMBER, "styles/site.css", "assets/images/figure.svg")
+    for member in members:
+        target = workspace.joinpath(*member.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"member:" + member.encode())
+    _cli_hook.configure(workspace=str(workspace), base_uri=base_uri, members=members)
+    return _cli_hook, workspace
+
+
+def test_cli_hook_resolves_packaged_member_urls(monkeypatch, tmp_path):
+    hook, workspace = staged_hook(monkeypatch, tmp_path)
+    primary = (workspace / ARTICLE_MEMBER).as_uri()
+    assert hook.resolve(primary) == workspace / ARTICLE_MEMBER
+    assert hook.resolve("file:///styles/site.css") == workspace / "styles/site.css"
+    assert (
+        hook.resolve("file:///assets/images/figure.svg") == workspace / "assets/images/figure.svg"
+    )
+    # Absolute logical-origin URLs, with or without an explicit default port
+    # or a query, name the same staged members.
+    for url in (
+        "https://pyxsd.invalid/styles/site.css",
+        "https://pyxsd.invalid:443/styles/site.css",
+        "https://pyxsd.invalid/styles/site.css?v=2",
+    ):
+        assert hook.resolve(url) == workspace / "styles/site.css"
+    # An explicit default port in the logical base matches the omitted one.
+    hook.configure(
+        workspace=str(workspace),
+        base_uri="https://pyxsd.invalid:443/" + ARTICLE_MEMBER,
+        members=(ARTICLE_MEMBER, "styles/site.css"),
+    )
+    assert hook.resolve("https://pyxsd.invalid/styles/site.css") == workspace / "styles/site.css"
+
+
+def test_cli_hook_passes_through_urls_outside_the_package(monkeypatch, tmp_path):
+    hook, _workspace = staged_hook(monkeypatch, tmp_path)
+    # Inline data and other origins are left to the CLI's default fetcher,
+    # which cannot reach the network under confinement.
+    assert hook.resolve("data:text/css,p%7B%7D") is None
+    assert hook.resolve("https://styles.example/site.css") is None
+    assert hook.resolve("https://pyxsd.invalid:8443/styles/site.css") is None
+    # A file-based package has no HTTP origin to claim.
+    hook.configure(
+        workspace=str(tmp_path / "ws"),
+        base_uri="file:///" + ARTICLE_MEMBER,
+        members=(ARTICLE_MEMBER, "styles/site.css"),
+    )
+    assert hook.resolve("https://pyxsd.invalid/styles/site.css") is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "file:///styles/missing.css",
+        "file:///%2e%2e/secret.css",
+        "file:///%2Fescape.css",
+        "file:///%ff.css",
+        "https://pyxsd.invalid/styles/missing.css",
+        "https://pyxsd.invalid/styles/%2e%2e/escape.css",
+        "https://pyxsd.invalid:bad/styles/site.css",
+    ],
+)
+def test_cli_hook_refuses_packaged_urls_outside_the_staged_members(monkeypatch, tmp_path, url):
+    hook, _workspace = staged_hook(monkeypatch, tmp_path)
+    with pytest.raises(hook.PackageUrlDenied, match="refused"):
+        hook.resolve(url)
+
+
+def test_cli_hook_refuses_unconfigured_and_non_member_staged_files(monkeypatch, tmp_path):
+    from pyxsd_catalog.adapters import _cli_hook
+
+    monkeypatch.setattr(_cli_hook, "_state", None)
+    with pytest.raises(_cli_hook.PackageUrlDenied, match="not configured"):
+        _cli_hook.resolve("https://pyxsd.invalid/styles/site.css")
+    hook, workspace = staged_hook(monkeypatch, tmp_path, name="other")
+    (workspace / "output.pdf").write_bytes(b"%PDF")
+    with pytest.raises(hook.PackageUrlDenied, match="refused"):
+        hook.resolve((workspace / "output.pdf").as_uri())
+    with pytest.raises(hook.PackageUrlDenied, match="refused"):
+        hook.resolve((workspace / "articles/guide/../../output.pdf").as_uri())
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/assets/images/figure.svg", "assets/images/figure.svg"),
+        ("/./a//b/./c", "a/b/c"),
+        ("/a/b/../c", "a/c"),
+        ("/../escape.css", None),
+        ("/%2Fslash.css", None),
+        ("/%5cbackslash.css", None),
+        ("/%00nul.css", None),
+        ("/%ff.css", None),
+    ],
+)
+def test_cli_hook_member_path_normalization(path, expected):
+    from pyxsd_catalog.adapters._cli_hook import _member_path
+
+    assert _member_path(path) == expected
+
+
+def test_cli_hook_patch_serves_members_and_strips_the_producer(monkeypatch, tmp_path):
+
+    hook, workspace = staged_hook(
+        monkeypatch,
+        tmp_path,
+        base_uri="https://pyxsd.invalid/" + ARTICLE_MEMBER,
+        members=(
+            ARTICLE_MEMBER,
+            "styles/site.css",
+            "assets/images/figure.svg",
+            "assets/blob.bin",
+        ),
+    )
+    default_calls: list[str] = []
+
+    class FakeResponse:
+        def __init__(self, url, body, headers):
+            self.url = url
+            self.body = body
+            self.headers = headers
+
+    class FakeURLFetcher:
+        def fetch(self, url, headers=None):
+            default_calls.append(url)
+            return "default"
+
+    class FakeHTML:
+        def write_pdf(self, target=None, zoom=1, finisher=None, *args, **kwargs):
+            info = {"Producer": "WeasyPrint 70.0", "Title": "Title"}
+            if finisher is not None:
+                finisher(object(), SimpleNamespace(info=info))
+            default_calls.append(("write", target, zoom, info))
+            return "pdf"
+
+    urls = SimpleNamespace(URLFetcher=FakeURLFetcher, URLFetcherResponse=FakeResponse)
+    html_module = SimpleNamespace(HTML=FakeHTML)
+    hook._patch(urls, html_module)
+    fetcher = FakeURLFetcher()
+    response = fetcher.fetch("https://pyxsd.invalid/styles/site.css")
+    assert response.url == (workspace / "styles/site.css").as_uri()
+    assert response.body == b"member:styles/site.css"
+    assert response.headers == {"Content-Type": "text/css"}
+    unknown = fetcher.fetch("https://pyxsd.invalid/assets/blob.bin")
+    assert unknown.headers == {"Content-Type": "application/octet-stream"}
+    assert fetcher.fetch("data:text/plain,x") == "default"
+    assert default_calls == ["data:text/plain,x"]
+    # The wrapped write_pdf strips the producer and honors an existing finisher.
+    seen: list[dict[str, str]] = []
+    html = FakeHTML()
+    assert (
+        html.write_pdf("out.pdf", finisher=lambda document, pdf: seen.append(dict(pdf.info)))
+        == "pdf"
+    )
+    assert seen == [{"Title": "Title"}]
+    assert default_calls[-1] == ("write", "out.pdf", 1, {"Title": "Title"})
+
+    class BareHTML:
+        def write_pdf(self, target=None, zoom=1, finisher=None, *args, **kwargs):
+            if finisher is not None:
+                finisher(object(), SimpleNamespace())
+            return "bare"
+
+    bare_urls = SimpleNamespace(URLFetcher=FakeURLFetcher, URLFetcherResponse=FakeResponse)
+    hook._patch(bare_urls, SimpleNamespace(HTML=BareHTML))
+    assert BareHTML().write_pdf() == "bare"
+
+
+def test_cli_hook_install_imports_and_patches_weasyprint(monkeypatch):
+    from pyxsd_catalog.adapters import _cli_hook
+
+    seen = []
+    monkeypatch.setattr(_cli_hook, "_patch", lambda urls, html: seen.append((urls, html)))
+    fake_urls = SimpleNamespace()
+    fake_weasyprint = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "weasyprint", fake_weasyprint)
+    monkeypatch.setitem(sys.modules, "weasyprint.urls", fake_urls)
+    _cli_hook.install()
+    assert seen == [(fake_urls, fake_weasyprint)]
+
+
+def test_cli_hook_staged_sitecustomize_installs_in_a_fresh_interpreter(renderer_python, tmp_path):
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    for member, data in (
+        (ARTICLE_MEMBER, ARTICLE_XHTML),
+        ("styles/site.css", ARTICLE_CSS),
+        ("assets/images/figure.svg", ARTICLE_SVG),
+    ):
+        target = workspace.joinpath(*member.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    members = (ARTICLE_MEMBER, "styles/site.css", "assets/images/figure.svg")
+    hook_dir = cli_adapter._write_cli_hook(workspace, base_uri=ARTICLE_BASE_URI, members=members)
+    script = (
+        "import weasyprint.urls\n"
+        "import _cli_hook\n"
+        "print(_cli_hook.resolve('https://pyxsd.invalid/styles/site.css').name)\n"
+        "print(weasyprint.urls.URLFetcher.fetch.__module__)\n"
+    )
+    completed = subprocess.run(
+        [renderer_python, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(hook_dir)},
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.splitlines() == ["site.css", "_cli_hook"]
+
+
+@pytest.mark.parametrize(("xml", "stylesheet_href", "figure_href"), REFERENCE_FORMS)
+def test_in_process_and_runner_resolve_every_package_reference_form(
+    monkeypatch, tmp_path, xml, stylesheet_href, figure_href
+):
+    package = article_package(xml=xml)
+    expected_urls = [
+        "https://pyxsd.invalid/styles/site.css",
+        "https://pyxsd.invalid/assets/images/figure.svg",
+        "https://pyxsd.invalid/assets/images/figure.svg",
+    ]
+    transform, _runs = build_transport("in-process", monkeypatch, Path("."))
+    FakeHTML.stylesheet_href = stylesheet_href
+    FakeHTML.figure_href = figure_href
+    run(transform, package)
+    (html,) = FakeHTML.instances
+    assert [url for url, _response in html.fetched] == expected_urls
+    # The prepared runner resolves the same inspected package identically.
+    transform, runs = build_transport("runner", monkeypatch, tmp_path)
+    run(transform, package)
+    assert len(runs) == 1
+    request = runner_request_for(package)
+    install_fake_renderer(monkeypatch)
+    FakeHTML.stylesheet_href = stylesheet_href
+    FakeHTML.figure_href = figure_href
+    monkeypatch.setattr(weasy_runner, "_load_renderer", lambda: (FakeHTML, None))
+    assert weasy_runner.render(request) == FAKE_PDF
+    (runner_html,) = FakeHTML.instances
+    assert [url for url, _response in runner_html.fetched] == expected_urls
 
 
 # ---------------------------------------------------------------------------
@@ -1122,14 +1521,16 @@ def assert_article_pdf(pdf: bytes, *, figure: bool) -> None:
     assert any(re.search(FIGURE_COLOUR, stream) for stream in streams) is figure, (
         "the nested SVG effect does not match the package"
     )
-    # The output belongs to the document: the renderer's own producer entry
-    # and the document's title and description, with no library marker,
-    # logical URI, or member path anywhere.
-    assert set(reader.metadata) == {"/Producer", "/Title", "/Subject"}
+    # The output belongs to the document: its title and description remain,
+    # with no generator marker, library name, logical URI, or member path
+    # anywhere.
+    assert set(reader.metadata) == {"/Title", "/Subject"}
+    assert "/Producer" not in reader.metadata
     assert reader.metadata.title == ARTICLE_TITLE
     assert reader.metadata.subject == "Notes on reading the sky"
-    assert "weasyprint" in str(reader.metadata.producer).lower()
     lowered = pdf.lower()
+    assert b"producer" not in lowered
+    assert b"weasyprint" not in lowered
     assert b"pyxsd" not in lowered
     assert b"articles.test" not in pdf and b"articles/guide" not in pdf
 
@@ -1162,6 +1563,35 @@ def test_real_in_process_article_pdf(renderer_python, xml, css, svg, figure):
     assert_article_pdf(pdf_of(result), figure=figure)
 
 
+@pytest.mark.parametrize(("xml", "stylesheet_href", "figure_href"), REFERENCE_FORMS)
+def test_real_in_process_resolves_every_reference_form(
+    renderer_python, xml, stylesheet_href, figure_href
+):
+    html, response = weasy_adapter._load_renderer()
+    transform = weasy_adapter.WeasyPrintTransform(
+        html_factory=html, fetcher=weasy_adapter.PolicyUrlFetcher(), _response_factory=response
+    )
+    result = run(transform, article_package(xml=xml))
+    assert result.format == PDF_FORMAT
+    assert_article_pdf(pdf_of(result), figure=True)
+
+
+@pytest.mark.parametrize(("xml", "stylesheet_href", "figure_href"), REFERENCE_FORMS)
+def test_real_prepared_runner_resolves_every_reference_form(
+    renderer_python, xml, stylesheet_href, figure_href
+):
+    transform = weasy_adapter.WeasyPrintProvider().transform(
+        provider_record(),
+        resources={},
+        context=ProviderExecutionContext(
+            transport="runner", paths={"runner-python": renderer_python}
+        ),
+    )
+    result = run(transform, article_package(xml=xml))
+    assert result.format == PDF_FORMAT
+    assert_article_pdf(pdf_of(result), figure=True)
+
+
 def test_real_prepared_runner_article_pdf(renderer_python):
     transform = weasy_adapter.WeasyPrintProvider().transform(
         provider_record(),
@@ -1188,6 +1618,17 @@ def _real_weasyprint_cli() -> str:
         "rerun the catalog suite in the provisioned environment"
     )
     return found
+
+
+@_REAL_CLI_SKIP
+@pytest.mark.parametrize(("xml", "stylesheet_href", "figure_href"), REFERENCE_FORMS)
+def test_real_confined_cli_resolves_every_reference_form(xml, stylesheet_href, figure_href):
+    transform = weasy_adapter.WeasyPrintCliTransform(
+        cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
+    )
+    result = run(transform, article_package(xml=xml))
+    assert result.format == PDF_FORMAT
+    assert_article_pdf(pdf_of(result), figure=True)
 
 
 @_REAL_CLI_SKIP

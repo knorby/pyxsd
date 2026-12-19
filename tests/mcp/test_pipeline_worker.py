@@ -1431,6 +1431,12 @@ def test_xhtml_package_intake_preserves_an_explicit_absolute_base(tmp_path):
     )
     assert built.intake_error is None
     assert inspect_xhtml_package(built.document).base_uri == "https://docs.example/guide.xhtml"
+    # An explicit default port is an absolute base that stays the package's.
+    built, _scene, _config = build_package(
+        tmp_path, name="explicit-port", document_base_uri="https://docs.example:443/guide.xhtml"
+    )
+    assert built.intake_error is None
+    assert inspect_xhtml_package(built.document).base_uri == "https://docs.example:443/guide.xhtml"
     # A base that is not absolute is never the package's logical base.
     built, _scene, _config = build_package(
         tmp_path, name="relative", document_base_uri="/workspace/docs/guide.xhtml"
@@ -1472,8 +1478,15 @@ NO_STYLESHEET_LINK = PACKAGE_XHTML.replace(STYLESHEET_LINK, b"")
             list(PACKAGE_MEMBERS),
             [],
         ),
+        (
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Guide</p></body></html>',
+            {},
+            "links no stylesheet; link the package stylesheet from the document head",
+            list(PACKAGE_MEMBERS),
+            [],
+        ),
     ],
-    ids=["absent-stylesheet", "no-stylesheet-link"],
+    ids=["absent-stylesheet", "no-stylesheet-link", "no-head"],
 )
 def test_xhtml_package_intake_defers_a_missing_stylesheet_error_to_the_run(
     tmp_path, xhtml, files, fragment, captured, stylesheets
@@ -1548,7 +1561,7 @@ def test_xhtml_package_intake_keeps_an_alternate_stylesheet_as_an_asset(tmp_path
     assert package_members_of(built)["styles/print.css"] == PRINT_CSS
 
 
-def test_xhtml_package_intake_never_adopts_an_external_or_query_stylesheet(tmp_path):
+def test_xhtml_package_intake_never_adopts_an_external_stylesheet(tmp_path):
     # A cross-origin stylesheet link is preserved as a document reference,
     # never treated as a captured member.
     external = b'<link rel="stylesheet" type="text/css" href="https://styles.example/site.css"/>'
@@ -1560,15 +1573,49 @@ def test_xhtml_package_intake_never_adopts_an_external_or_query_stylesheet(tmp_p
         b'href="https://styles.example/site.css"'
         in inspect_xhtml_package(built.document).primary_bytes
     )
-    # A query string names no package member either.
+
+
+def test_xhtml_package_intake_resolves_a_query_stylesheet_by_path(tmp_path):
+    # Package inspection matches members by path, ignoring the query, so a
+    # query-bearing link names the captured stylesheet.
     query = PACKAGE_XHTML.replace(b'href="styles/site.css"', b'href="styles/site.css?v=2"')
-    built, _scene, _config = build_package(tmp_path, name="query", xhtml=query)
+    built, _scene, _config = build_package(tmp_path, xhtml=query)
+    assert built.intake_error is None
+    assert b'href="styles/site.css?v=2"' in inspect_xhtml_package(built.document).primary_bytes
+
+
+def test_xhtml_package_intake_matches_persistent_head_stylesheet_by_link(tmp_path):
+    # A shared href on an alternate link or an unrelated rel="alternate"
+    # element must not hide the persistent head stylesheet.
+    shared_alternate = PACKAGE_XHTML.replace(
+        STYLESHEET_LINK,
+        b'<link rel="alternate" type="text/css" href="styles/site.css"/>\n' + STYLESHEET_LINK,
+    )
+    built, _scene, _config = build_package(tmp_path, xhtml=shared_alternate)
+    assert built.intake_error is None
+    primary = inspect_xhtml_package(built.document).primary_bytes
+    assert primary.count(b'href="styles/site.css"') == 2
+    anchor = b'<a rel="alternate" href="styles/site.css">alt</a>'
+    built, _scene, _config = build_package(
+        tmp_path,
+        name="anchor",
+        xhtml=PACKAGE_XHTML.replace(b"</article>", anchor + b"</article>"),
+    )
+    assert built.intake_error is None
+    assert inspect_xhtml_package(built.document).primary_bytes.count(b'href="styles/site.css"') == 2
+
+
+def test_xhtml_package_intake_ignores_stylesheet_links_outside_head(tmp_path):
+    # Composition only matches direct head children, so a body stylesheet
+    # link is not the package stylesheet.
+    body_link = (
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Guide</title></head>'
+        b"<body>" + STYLESHEET_LINK + b"<p>Guide</p></body></html>"
+    )
+    built, _scene, _config = build_package(tmp_path, xhtml=body_link)
     error = built.intake_error
     assert error is not None and error.fault.code == "invalid_package"
-    assert (
-        "links stylesheet 'styles/site.css?v=2' but no captured package member has that path"
-        in str(error)
-    )
+    assert "links no stylesheet; link the package stylesheet from the document head" in str(error)
 
 
 def test_xhtml_package_intake_accepts_repeated_links_to_one_stylesheet(tmp_path):
@@ -1579,6 +1626,41 @@ def test_xhtml_package_intake_accepts_repeated_links_to_one_stylesheet(tmp_path)
     assert built.intake_error is None
     primary = inspect_xhtml_package(built.document).primary_bytes
     assert primary.count(b'href="styles/site.css"') == 1
+
+
+def test_xhtml_package_intake_rejects_a_malformed_stylesheet_origin(tmp_path):
+    malformed = PACKAGE_XHTML.replace(
+        b'href="styles/site.css"', b'href="https://pyxsd.invalid:bad/styles/site.css"'
+    )
+    built, _scene, _config = build_package(tmp_path, xhtml=malformed)
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert (
+        "links stylesheet 'https://pyxsd.invalid:bad/styles/site.css' "
+        "but no captured package member has that path"
+    ) in str(error)
+
+
+def test_xhtml_package_intake_does_not_adopt_the_primary_as_its_stylesheet(tmp_path):
+    linked_primary = PACKAGE_XHTML.replace(b'href="styles/site.css"', b'href="guide.xhtml"')
+    built, _scene, _config = build_package(tmp_path, xhtml=linked_primary)
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert "links stylesheet 'guide.xhtml' but no captured package member has that path" in str(
+        error
+    )
+
+
+def test_xhtml_package_format_with_non_xhtml_root_is_not_normalized(tmp_path):
+    # The declared format contract matches, but the tree is not XHTML, so the
+    # package keeps its raw tree and bytes.
+    raw = b"<data><item>1</item></data>"
+    built, _scene, _config = build_package(tmp_path, xhtml=raw, members=("guide.xhtml",))
+    assert built.intake_error is None
+    assert package_members_of(built) == {"guide.xhtml": raw}
+    assert built.document.provenance == DocumentProvenance(
+        SourceRef("docs/guide.xhtml", "/workspace/docs/guide.xhtml", sha(raw))
+    )
 
 
 def test_xhtml_package_intake_requires_a_declared_primary_member(tmp_path):
@@ -1598,17 +1680,16 @@ def test_xhtml_package_intake_skips_members_the_capture_lacks(tmp_path):
 
 
 def test_xhtml_package_intake_reports_why_composition_failed(tmp_path):
-    # The stylesheet is linked, but outside the head composition requires.
+    # The persistent stylesheet is valid, but another head stylesheet escapes
+    # the package root, which composition refuses.
+    unsafe = b'<link rel="stylesheet" type="text/css" href="../../outside.css"/>'
     built, _scene, _config = build_package(
-        tmp_path,
-        xhtml=b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
-        + STYLESHEET_LINK
-        + b"<p>Guide</p></body></html>",
+        tmp_path, xhtml=PACKAGE_XHTML.replace(b"</head>", unsafe + b"</head>")
     )
     error = built.intake_error
     assert error is not None and error.fault.code == "invalid_package"
     assert "XHTML package for document 'docs/guide.xhtml' could not be composed" in str(error)
-    assert "supply an XHTML tree with a direct head element" in str(error)
+    assert "escapes the package root" in str(error)
 
 
 def test_non_xhtml_resource_package_keeps_its_raw_tree_and_members(tmp_path):
@@ -1644,3 +1725,44 @@ def test_non_xhtml_resource_package_keeps_its_raw_tree_and_members(tmp_path):
         )
         assert package_members_of(built) == {"style.css": b"body { color: teal }"}
         assert document.xdm[0].root_element.string_value == "1"
+
+
+@pytest.mark.parametrize(
+    ("media_type", "representation"),
+    [
+        ("text/html", "resource-package"),
+        ("application/vnd.pyxsd.xhtml-package", "xdm-document"),
+    ],
+    ids=["other-media-type", "other-representation"],
+)
+def test_non_xhtml_package_format_with_xhtml_primary_is_not_normalized(
+    tmp_path, media_type, representation
+):
+    # Only the declared XHTML-package format contract is normalized: another
+    # resource-package format keeps its XHTML primary bytes and provenance.
+    extra = (
+        "[formats.article-package]\n"
+        'revision = "1"\n'
+        f'representation = "{representation}"\n'
+        f'media_type = "{media_type}"\n'
+        'package_members = ["guide.xhtml", "styles/site.css"]\n'
+    )
+    built, _scene, _config = build_package(
+        tmp_path,
+        members=("guide.xhtml", "styles/site.css"),
+        extra=extra,
+        source_format="catalog:demo/format/article-package@1",
+    )
+    assert built.intake_error is None
+    assert package_members_of(built) == {
+        "guide.xhtml": PACKAGE_XHTML,
+        "styles/site.css": SITE_CSS,
+    }
+    assert built.document.provenance == DocumentProvenance(
+        SourceRef("docs/guide.xhtml", "/workspace/docs/guide.xhtml", sha(PACKAGE_XHTML))
+    )
+    assert built.document.format == FormatRef(
+        media_type,
+        catalog_id="catalog:demo/format/article-package@1",
+        representation=representation,
+    )

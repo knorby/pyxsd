@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
 from urllib.request import url2pathname
 from xml.etree import ElementTree as ET
 
@@ -76,7 +76,8 @@ _PACKAGE_MEDIA_TYPES = {
 }
 # The reserved origin pyxsd.formats.xhtml uses for a package's logical base.
 _XHTML_PACKAGE_ORIGIN = "https://pyxsd.invalid/"
-# XHTML attribute names are unqualified; only element names are namespaced.
+# XHTML element names are namespaced; attribute names are unqualified.
+_XHTML_LINK = "{http://www.w3.org/1999/xhtml}link"
 _HREF = "href"
 
 _POLICY_CODES = {
@@ -438,24 +439,35 @@ def _rel_tokens(node: XdmNode) -> list[str]:
     return [] if rel is None else rel.string_value.lower().split()
 
 
-def _stylesheet_links(inspection: XhtmlInspection) -> list[tuple[str, bool]]:
-    """Return ``(href, alternate)`` for each stylesheet link, in document order.
+def _head_stylesheet_hrefs(inspection: XhtmlInspection) -> list[str]:
+    """Return hrefs of persistent stylesheet links directly under ``head``.
 
-    ``inspect_xhtml`` reports every stylesheet link. Composition preserves a
-    ``rel="alternate stylesheet"`` link instead of treating it as the package
-    stylesheet, so a link whose href carries an ``alternate`` rel token is
-    flagged here and is never a candidate.
+    Composition matches only direct ``head`` children whose own ``rel``
+    carries ``stylesheet`` without ``alternate``. Intake uses the same
+    link-level rules, so an alternate link or an unrelated
+    ``rel="alternate"`` element sharing an href never hides the persistent
+    stylesheet.
     """
-    alternate: set[str] = set()
-    for node in inspection.root.descendants:
-        if "alternate" not in _rel_tokens(node):
+    head = inspection.head
+    if head is None:
+        return []
+    hrefs: list[str] = []
+    for node in head.children:
+        tokens = _rel_tokens(node)
+        if node.name != _XHTML_LINK or "stylesheet" not in tokens or "alternate" in tokens:
             continue
         for attribute in node.attributes:
             if attribute.name == _HREF:
-                alternate.add(attribute.string_value)
-    return [
-        (reference.href, reference.href in alternate) for reference in inspection.stylesheet_links
-    ]
+                hrefs.append(attribute.string_value)
+    return hrefs
+
+
+def _origin(parts: SplitResult) -> tuple[str, str | None, int | None]:
+    """Return the origin key package inspection compares, with default ports."""
+    port = parts.port
+    if port is None:
+        port = {"https": 443, "http": 80}.get(parts.scheme.lower())
+    return parts.scheme.lower(), parts.hostname, port
 
 
 def _compose_captured_xhtml(
@@ -466,20 +478,32 @@ def _compose_captured_xhtml(
 ) -> PipelineDocument:
     """Compose a raw XHTML resource package into one inspected snapshot.
 
-    The declared member that is the document becomes the primary. The one
-    captured stylesheet it links becomes the package stylesheet and every
+    Only a declared XHTML-package format (the XHTML package media type with
+    resource-package representation) and an XHTML ``html`` root are
+    normalized; any other resource-package format keeps its raw tree, bytes,
+    and provenance unchanged. The declared member that is the document becomes
+    the primary. The single persistent stylesheet link directly in ``head``
+    whose target is a captured member becomes the package stylesheet and every
     other captured member an asset. An explicitly supplied absolute
     ``document_base_uri`` stays the logical base; otherwise the reserved
-    default applies, never the ``/workspace/...`` capture pseudo-path. Another
-    resource-package format, whose document is not an XHTML ``html`` root,
-    is returned unchanged.
+    default applies, never the ``/workspace/...`` capture pseudo-path.
 
     :raises ToolError: ``invalid_package`` when the linked stylesheet is
         missing or ambiguous, the document is not a declared member, or
         composition fails.
     """
-    from pyxsd.formats.xhtml import XhtmlPackageError, compose_xhtml, inspect_xhtml
+    from pyxsd.formats.xhtml import (
+        XHTML_PACKAGE_FORMAT,
+        XhtmlPackageError,
+        compose_xhtml,
+        inspect_xhtml,
+    )
 
+    if (
+        fmt.representation != XHTML_PACKAGE_FORMAT.representation
+        or fmt.media_type != XHTML_PACKAGE_FORMAT.media_type
+    ):
+        return document
     try:
         inspection = inspect_xhtml(document)
     except XhtmlPackageError:
@@ -509,17 +533,16 @@ def _compose_captured_xhtml(
     base = origin._replace(path="/" + quote(primary), query="", fragment="").geturl()
     linked: list[str] = []
     unmatched: list[str] = []
-    for href, alternate in _stylesheet_links(inspection):
-        if alternate:
-            continue
+    origin_key = _origin(origin)
+    for href in _head_stylesheet_hrefs(inspection):
         reference = href.strip()
         target = urlsplit(reference if urlsplit(reference).scheme else urljoin(base, reference))
         member = None
-        if (target.scheme.lower(), target.netloc.lower()) == (
-            origin.scheme.lower(),
-            origin.netloc.lower(),
-        ) and not target.query:
-            member = unquote(target.path.removeprefix("/"))
+        try:
+            if _origin(target) == origin_key:
+                member = unquote(target.path.removeprefix("/"))
+        except ValueError:
+            member = None
         if member is not None and member in members and member != primary:
             if member not in linked:
                 linked.append(member)

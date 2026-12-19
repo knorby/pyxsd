@@ -61,6 +61,7 @@ from pyxsd.pipeline import (
     DocumentProvenance,
     FormatRef,
     PipelineDocument,
+    PipelineResource,
     SourceRef,
     TransformInput,
     Validity,
@@ -187,7 +188,14 @@ def legacy_invoice_package(*, xhtml=XHTML_BYTES, css=CSS_BYTES):
         digest=sha256(css).hexdigest(),
     )
     source = PipelineDocument(
-        (XdmDocument.parse(xhtml),),
+        (
+            PipelineResource.from_bytes(
+                "invoice.xhtml",
+                xhtml,
+                media_type="application/xhtml+xml",
+                origin=SourceRef("invoice"),
+            ).to_xdm(),
+        ),
         FormatRef("application/xhtml+xml", representation="xdm-document"),
         provenance=DocumentProvenance(SourceRef("invoice")),
     )
@@ -390,11 +398,12 @@ class FakeHTML:
         self.base_url = base_url
         self.url_fetcher = url_fetcher
         self.responses = []
+        self.info = None
         FakeHTML.instances.append(self)
 
     instances: ClassVar[list[FakeHTML]] = []
 
-    def write_pdf(self):
+    def write_pdf(self, finisher=None):
         for url in self.fetch_urls:
             try:
                 self.responses.append(self.url_fetcher(url))
@@ -403,6 +412,10 @@ class FakeHTML:
                     raise
         if self.error is not None:
             raise self.error
+        info = {"Producer": "WeasyPrint 0-fake", "Title": "Invoice INV-42"}
+        if finisher is not None:
+            finisher(self, SimpleNamespace(info=info))
+        self.info = info
         return self.pdf
 
 
@@ -464,6 +477,7 @@ def test_weasyprint_runner_render_fetches_supplied_resources_only(monkeypatch):
     assert pdf == b"%PDF-fake"
     (html,) = FakeHTML.instances
     # The renderer receives the request's verified primary bytes unchanged.
+    assert html.info == {"Title": "Invoice INV-42"}
     assert html.string == INVOICE_PRIMARY
     assert html.string.startswith(b"\xef\xbb\xbf<!DOCTYPE html>")
     assert html.base_url == PACKAGE_BASE_URI
@@ -506,7 +520,7 @@ def test_weasyprint_runner_render_reports_swallowed_fetch_failure(monkeypatch):
         runner.render(weasy_request())
 
 
-@pytest.mark.parametrize("pdf", [b"", "text", None])
+@pytest.mark.parametrize("pdf", [b"", "text", None, b"not-a-pdf"])
 def test_weasyprint_runner_render_rejects_bad_pdf(monkeypatch, pdf):
     runner = _weasy_runner(monkeypatch, pdf=pdf)
     from pyxsd_catalog.runners._protocol import ProtocolError
@@ -1438,6 +1452,9 @@ def test_weasyprint_in_process_transform_and_shape_guard(monkeypatch, tmp_path):
     )
     result = run_adapter_transform(transform, package_document())
     assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-inprocess"
+    # The renderer's generator marker is removed in flight; document
+    # metadata stays.
+    assert FakeHTML.instances[-1].info == {"Title": "Invoice INV-42"}
 
     runner_transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
     multi_node_document = PipelineDocument(
@@ -2314,6 +2331,8 @@ def test_probe_cli_network_profile_is_false(monkeypatch, tmp_path):
         "https://example.invalid/a.css",
         ".pyxsd-weasyprint-cli",
         "output.pdf",
+        ".pyxsd-cli-hook",
+        ".pyxsd-cli-hook/sitecustomize.py",
         7,
     ],
 )
@@ -2390,6 +2409,7 @@ def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "PYTHONIOENCODING": "utf-8",
+        "PYTHONPATH": str(workspace / ".pyxsd-cli-hook"),
     }
     assert call["limits"].timeout_seconds == 60.0
     assert call["limits"].max_stdout_bytes == 1 << 20
@@ -2399,6 +2419,15 @@ def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
     assert call["input"] == b""
     assert call["files"]["invoice.xhtml"] == INVOICE_PRIMARY
     assert call["files"]["styles/invoice.css"] == CSS_BYTES
+    # The CLI runtime hook is staged inside the workspace with the package.
+    assert call["files"][".pyxsd-cli-hook/_cli_hook.py"] == (
+        Path(cli_adapter.__file__).with_name("_cli_hook.py").read_bytes()
+    )
+    sitecustomize = call["files"][".pyxsd-cli-hook/sitecustomize.py"].decode("utf-8")
+    assert "base_uri='https://pyxsd.invalid/invoice.xhtml'" in sitecustomize
+    assert "members=('invoice.xhtml', 'styles/invoice.css')" in sitecustomize
+    assert f"workspace={str(workspace)!r}" in sitecustomize
+    assert "raise SystemExit(1)" in sitecustomize
     assert call["modes"][".pyxsd-weasyprint-cli"] == 0o700
     assert call["files"][".pyxsd-weasyprint-cli"].decode("utf-8") == (
         "#!/bin/sh\n"
@@ -2590,6 +2619,7 @@ def test_cli_conversion_unsafe_resource_rejected_before_run(monkeypatch, tmp_pat
             profile_file=None,
             denied_roots=(),
             path_env=None,
+            base_uri=PACKAGE_BASE_URI,
             document_uri="invoice.xhtml",
             xhtml=b"<html/>",
             resources=[resource],
@@ -2613,6 +2643,7 @@ def test_cli_conversion_staging_oserror_wrapped(monkeypatch, tmp_path):
             profile_file=None,
             denied_roots=(),
             path_env=None,
+            base_uri=PACKAGE_BASE_URI,
             document_uri="invoice.xhtml",
             xhtml=b"<html/>",
             resources=[resource],

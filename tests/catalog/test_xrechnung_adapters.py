@@ -265,6 +265,7 @@ class FakeHTML:
         self.responses = []
         self.error = None
         self.swallow_fetch_error = False
+        self.info = None
 
     def __call__(self, *, string, base_url, url_fetcher):
         self.xhtml = string
@@ -272,7 +273,7 @@ class FakeHTML:
         self.url_fetcher = url_fetcher
         return self
 
-    def write_pdf(self):
+    def write_pdf(self, finisher=None):
         for url in self.fetch_urls:
             try:
                 response = self.url_fetcher(url)
@@ -283,6 +284,10 @@ class FakeHTML:
                 self.responses.append(response)
         if self.error is not None:
             raise self.error
+        info = {"Producer": "WeasyPrint fake", "Title": "Invoice"}
+        if finisher is not None:
+            finisher(self, SimpleNamespace(info=info))
+        self.info = info
         return self.pdf
 
 
@@ -1107,6 +1112,8 @@ def test_weasyprint_takes_the_package_base_and_bytes(adapters):
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
     assert result.provenance.parents == (package.provenance,)
     assert result.provenance.action_id == "publish"
+    # The renderer's generator marker is removed in flight.
+    assert html.info == {"Title": "Invoice"}
 
 
 def test_weasyprint_renders_prefixed_xhtml_from_the_package(adapters):
@@ -1354,17 +1361,17 @@ def test_fetcher_bag_hit_precedes_policy_and_other_hosts_are_denied(adapters):
 def test_fetcher_addresses_members_below_the_package_origin(adapters):
     base = "https://articles.test/articles/guide/index.xhtml"
     bag = css_bag(uri="assets/main.css")
-    # A nested document's "../assets/main.css" resolves below the origin root.
+    # A nested document's "../assets/main.css" resolves below the origin root,
+    # and a query names the same member as package inspection resolves it.
     fetcher = adapters.weasyprint.PolicyUrlFetcher(resource_bag=bag, base_uri=base)
     assert fetcher.fetch("https://articles.test/assets/main.css")["string"] == CSS
+    assert fetcher.fetch("https://articles.test/assets/main.css?v=1")["string"] == CSS
     # The same member name read relative to the document's own directory
     # names no bag member: it is not a package hit and never reads the disk.
     policy = LocalCSS("/unrelated.css")
     fetcher = adapters.weasyprint.PolicyUrlFetcher(policy=policy, resource_bag=bag, base_uri=base)
     with pytest.raises(ResourcePolicyError, match="denied"):
         fetcher.fetch("https://articles.test/articles/guide/assets/main.css")
-    with pytest.raises(ResourcePolicyError, match="denied"):
-        fetcher.fetch("https://articles.test/assets/main.css?v=1")
     assert policy.reads == []
 
 
@@ -1655,6 +1662,18 @@ def test_weasyprint_renderer_exception_stays_operational(adapters):
             package_document(),
         )
     assert caught.value.__cause__ is html.error
+
+
+def test_weasyprint_non_pdf_bytes_are_not_success(adapters):
+    html = FakeHTML()
+    html.pdf = b"not a pdf"
+    with pytest.raises(AdapterExecutionError, match="PDF bytes"):
+        run_transform(
+            adapters.weasyprint.WeasyPrintTransform(
+                html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
+            ),
+            package_document(),
+        )
 
 
 @pytest.mark.parametrize("payload", [None, bytearray(b"%PDF-fake"), "%PDF-fake", b""])
