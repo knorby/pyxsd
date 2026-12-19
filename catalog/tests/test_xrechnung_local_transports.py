@@ -1933,12 +1933,13 @@ def _write_executable(path: Path, *, executable: bool = True) -> Path:
     return path
 
 
-def _activate_staged_hook(workspace: Path) -> None:
-    """Emulate the staged sitecustomize writing its activation proof."""
+def _activate_staged_hook(workspace: Path, pdf: bytes | None = None) -> None:
+    """Emulate the hooked renderer writing its activation token and PDF digest."""
     source = (workspace / ".pyxsd-cli-hook" / "sitecustomize.py").read_text(encoding="utf-8")
     match = re.search(r"activation=\('([^']+)', '([0-9a-f]+)'\)", source)
     assert match is not None
-    (workspace / ".pyxsd-cli-hook" / "active").write_text(match.group(2), encoding="utf-8")
+    lines = [match.group(2), sha256(pdf if pdf is not None else b"%PDF-1.7 fake").hexdigest()]
+    (workspace / ".pyxsd-cli-hook" / "active").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _record_cli_run(
@@ -1972,7 +1973,7 @@ def _record_cli_run(
         if "--version" in spec.argv:
             return ProcessResult(returncode, b"WeasyPrint version 0-fake\n", stderr)
         if not skip_hook:
-            _activate_staged_hook(workspace)
+            _activate_staged_hook(workspace, output)
         if output is not None:
             Path(spec.argv[-1]).write_bytes(output)
         return ProcessResult(returncode, b"", stderr)

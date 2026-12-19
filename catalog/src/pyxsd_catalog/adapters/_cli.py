@@ -14,10 +14,11 @@ The staged workspace also carries a small runtime hook
 Inside the WeasyPrint CLI process it resolves packaged member URLs that the
 CLI's file-base URL resolution cannot express (root-relative paths and URLs
 at the logical package origin) to their staged files, refuses other file
-reads, and removes the renderer's ``/Producer`` marker from the PDF. When the
-patched renderer finishes writing a PDF, the hook records a per-run activation
-token; the parent refuses any CLI result without that proof, so an isolated
-Python or wrapper that skips the hook—or renders in an unpatched child—cannot
+reads, and removes the renderer's ``/Producer`` marker from the PDF. Each PDF
+the patched renderer produces is recorded with a per-run activation token and
+its digest; the parent refuses any CLI result whose returned PDF does not
+match a recorded digest, so an isolated Python or wrapper that skips the
+hook—or renders a preview while an unpatched child writes the output—cannot
 return an unpatched PDF.
 """
 
@@ -609,8 +610,9 @@ def _write_cli_hook(
 
     The returned directory goes on the child's ``PYTHONPATH`` so the CLI's
     Python process imports the generated ``sitecustomize`` at startup. Only
-    the patched renderer's successful PDF write records *activation_token* in
-    the marker file the parent checks after the CLI exits.
+    PDFs produced by the patched renderer record *activation_token* and their
+    digest in the marker file the parent checks against ``output.pdf`` after
+    the CLI exits.
     """
     directory = workspace / _HOOK_DIR
     directory.mkdir()
@@ -704,8 +706,8 @@ def run_cli_conversion(
     failure raises :class:`AdapterExecutionError` (or propagates
     :class:`CapabilityUnavailable` when no confinement resolves); there
     is no retry and no fallback to another transport. A successful exit is
-    accepted only when the patched renderer recorded its activation token for
-    this run. A
+    accepted only when the patched renderer recorded its activation token and
+    the digest of the exact returned PDF. A
     zero exit whose stderr reports ``Failed to load`` also fails: WeasyPrint
     logs denied or missing resource loads but still exits zero, and a
     package asset failure must not silently produce an unstyled PDF.
@@ -779,15 +781,33 @@ def run_cli_conversion(
                 reason="conversion",
             )
         try:
-            activated = (hook / _ACTIVE_NAME).read_bytes() == activation_token.encode("ascii")
-        except OSError:
-            activated = False
-        if not activated:
+            recorded = (hook / _ACTIVE_NAME).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            recorded = []
+        # Every hooked render appends one ``(token, digest)`` pair. Requiring
+        # the exact token proves the hook ran; requiring the returned PDF's
+        # digest proves that render, not a preview or an unpatched child,
+        # produced output.pdf.
+        pairs = list(zip(recorded[0::2], recorded[1::2], strict=False))
+        if not any(token == activation_token for token, _digest in pairs):
             raise AdapterExecutionError(
                 "WeasyPrint CLI exited without activating the package hook; an "
                 "isolated Python or wrapper skipped PYTHONPATH/sitecustomize, so "
                 "package references and output metadata cannot be verified: "
                 f"{_stderr_tail(result.stderr)}; {cli_remediation().summary}",
+                adapter_id=_ADAPTER_ID,
+                reason="conversion",
+            )
+        output = _read_output(workspace, output_limit)
+        if not any(
+            token == activation_token and digest == sha256(output).hexdigest()
+            for token, digest in pairs
+        ):
+            raise AdapterExecutionError(
+                "WeasyPrint CLI returned a PDF that was not produced through the "
+                "activated package hook; a preview render or an unpatched child "
+                f"process wrote output.pdf: {_stderr_tail(result.stderr)}; "
+                f"{cli_remediation().summary}",
                 adapter_id=_ADAPTER_ID,
                 reason="conversion",
             )
@@ -798,7 +818,7 @@ def run_cli_conversion(
                 adapter_id=_ADAPTER_ID,
                 reason="conversion",
             )
-        return _read_output(workspace, output_limit)
+        return output
 
 
 def probe_cli(*, cli: str, profile_file: str | None, path_env: str | None) -> bool:
