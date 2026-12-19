@@ -1,11 +1,13 @@
 """Prepared-interpreter runner rendering an XHTML package to PDF.
 
 Executed as ``python -m pyxsd_catalog.runners.weasyprint`` with one
-protocol-v1 request on stdin and one reply on stdout. The runner touches
-no file and no network: resource requests resolve only against the bag
-built from the request's supplied resources, and every other request is
-denied. WeasyPrint is imported lazily; importing this module never imports
-the renderer.
+protocol-v1 request on stdin and one reply on stdout. The request names the
+primary member and the logical base and carries the verified primary bytes
+with their digest and every bag member; the runner rebuilds that one logical
+package and renders it. The runner touches no file and no network: resource
+requests resolve only against the bag built from the request's supplied
+resources, and every other request is denied. WeasyPrint is imported lazily;
+importing this module never imports the renderer.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stdout
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 
 from pyxsd.pipeline.errors import ResourceUriError
@@ -33,7 +36,6 @@ from pyxsd_catalog.runners._protocol import (
 __all__ = ["CAPABILITY", "main", "probe", "render"]
 
 CAPABILITY = "render.xhtml.pdf"
-_BASE_URI = "https://pyxsd.invalid/invoice.xhtml"
 
 
 def _decode(value: object) -> bytes:
@@ -45,10 +47,18 @@ def _decode(value: object) -> bytes:
         raise ProtocolError("invalid-request") from exc
 
 
-def _resources(raw: object) -> ResourceBag:
+def _text(payload: Mapping[str, object], name: str) -> str:
+    """Return the nonblank string field *name* of ``payload``'s input."""
+    value = payload.get(name)
+    if not isinstance(value, str) or not value:
+        raise ProtocolError("invalid-request")
+    return value
+
+
+def _resources(raw: object, base_uri: str) -> ResourceBag:
     if not isinstance(raw, list):
         raise ProtocolError("invalid-request")
-    source = SourceRef(_BASE_URI)
+    source = SourceRef(base_uri)
     members: list[PipelineResource] = []
     for item in raw:
         if not isinstance(item, Mapping):
@@ -74,11 +84,15 @@ def _resources(raw: object) -> ResourceBag:
 def render(request: Mapping[str, object]) -> bytes:
     """Render one XHTML package request to PDF bytes.
 
-    The request's ``input`` object carries base64 ``xhtml`` bytes and a
-    ``resources`` list of ``{uri, media_type, data}`` entries whose ``data``
-    is base64. Only those resources resolve during rendering.
+    The request's ``input`` object carries ``document_uri`` (the primary
+    member path), ``base_uri`` (the logical base), base64 ``xhtml`` primary
+    bytes with their ``sha256`` digest, and a ``resources`` list of
+    ``{uri, media_type, data}`` entries whose ``data`` is base64. The primary
+    member must be among them with the same bytes. Only those resources
+    resolve during rendering.
 
-    :raises ProtocolError: ``invalid-request`` for a malformed request,
+    :raises ProtocolError: ``invalid-request`` for a malformed request whose
+        fields, digest, or primary member do not agree,
         ``protocol-mismatch`` for another capability,
         ``renderer-unavailable`` when WeasyPrint cannot be loaded, and
         ``conversion-failed`` when rendering or a denied fetch fails.
@@ -90,16 +104,27 @@ def render(request: Mapping[str, object]) -> bytes:
     payload = request.get("input")
     if not isinstance(payload, Mapping):
         raise ProtocolError("invalid-request")
+    document_uri = _text(payload, "document_uri")
+    base_uri = _text(payload, "base_uri")
     xhtml = _decode(payload.get("xhtml"))
-    bag = _resources(payload.get("resources", []))
+    digest = sha256(xhtml).hexdigest()
+    if payload.get("sha256") != digest:
+        raise ProtocolError("invalid-request")
+    bag = _resources(payload.get("resources", []), base_uri)
     try:
-        # WeasyPrint prints a banner to stdout when its native libraries
-        # are missing; keep stdout reserved for the protocol reply.
+        primary = bag.get(document_uri)
+    except (KeyError, ResourceUriError) as exc:
+        raise ProtocolError("invalid-request") from exc
+    if primary.sha256 != digest:
+        raise ProtocolError("invalid-request")
+    try:
+        # WeasyPrint prints a banner to stdout when its native libraries are
+        # missing; keep stdout reserved for the protocol reply.
         with redirect_stdout(io.StringIO()):
             html_factory, response_factory = _load_renderer()
     except Exception as exc:
         raise ProtocolError("renderer-unavailable") from exc
-    fetcher = PolicyUrlFetcher(resource_bag=bag, base_uri=_BASE_URI)
+    fetcher = PolicyUrlFetcher(resource_bag=bag, base_uri=base_uri)
     fetch_failure: tuple[str, Exception] | None = None
 
     def fetch_url(url: str) -> object:

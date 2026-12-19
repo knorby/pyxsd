@@ -517,14 +517,14 @@ def test_independent_renderer_input(composition, catalog):
     package = composition.result.final_document
     record = catalog.get(WEASYPRINT_TRANSFORM)
     provider = WeasyPrintProvider()
-    # A plain remote policy (no catalog resolver) plus only the package bag.
+    # A plain remote policy (no catalog resolver). The legacy package itself
+    # supplies the primary bytes, members, and base the transport inspects;
+    # the execution context carries no bag or base.
     transform = provider.transform(
         record,
         resources={},
         context=ProviderExecutionContext(
             resource_policy=RemoteResourcePolicy(),
-            resource_bag=package.resources,
-            base_uri=package.provenance.source.base_uri,
             output_format=PDF_FORMAT,
         ),
     )

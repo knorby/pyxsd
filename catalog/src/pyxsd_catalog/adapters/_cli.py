@@ -58,9 +58,8 @@ _CAPABILITY = "render.xhtml.pdf"
 _DOCS = "https://doc.courtbouillon.org/weasyprint/stable/first_steps.html"
 _SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
 _WRAPPER_NAME = ".pyxsd-weasyprint-cli"
-_INPUT_NAME = "input.html"
 _OUTPUT_NAME = "output.pdf"
-_RESERVED_NAMES = frozenset({_WRAPPER_NAME, _INPUT_NAME, _OUTPUT_NAME})
+_RESERVED_NAMES = frozenset({_WRAPPER_NAME, _OUTPUT_NAME})
 _CONVERSION_TIMEOUT_SECONDS = 60.0
 _PROBE_TIMEOUT_SECONDS = 5.0
 _MAX_STREAM_BYTES = 1 << 20
@@ -525,28 +524,47 @@ def _write_wrapper(workspace: Path, cli: str) -> Path:
     return path
 
 
+def _member_parts(uri: object) -> list[str]:
+    """Return the path segments of a safe relative member URI."""
+    parts = uri.split("/") if isinstance(uri, str) else []
+    if (
+        not isinstance(uri, str)
+        or not uri
+        or "\\" in uri
+        or "\x00" in uri
+        or any(part in {"", ".", ".."} for part in parts)
+        or uri in _RESERVED_NAMES
+    ):
+        raise AdapterExecutionError(
+            f"WeasyPrint CLI refused unsafe resource URI for staging: {uri!r}; "
+            f"{cli_remediation().summary}",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    return parts
+
+
+def _write_member(workspace: Path, parts: list[str], data: bytes) -> Path:
+    target = workspace.joinpath(*parts)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return target
+
+
 def _stage_resources(workspace: Path, resources: Iterable[PipelineResource]) -> None:
     """Write every resource under its safe relative workspace path."""
     for resource in resources:
-        uri = resource.uri
-        parts = uri.split("/") if isinstance(uri, str) else []
-        if (
-            not isinstance(uri, str)
-            or not uri
-            or "\\" in uri
-            or "\x00" in uri
-            or any(part in {"", ".", ".."} for part in parts)
-            or uri in _RESERVED_NAMES
-        ):
-            raise AdapterExecutionError(
-                f"WeasyPrint CLI refused unsafe resource URI for staging: {uri!r}; "
-                f"{cli_remediation().summary}",
-                adapter_id=_ADAPTER_ID,
-                reason="conversion",
-            )
-        target = workspace.joinpath(*parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(resource.read_bytes())
+        _write_member(workspace, _member_parts(resource.uri), resource.read_bytes())
+
+
+def _stage_primary(workspace: Path, document_uri: object, xhtml: bytes) -> Path:
+    """Write the inspected primary at its own member path.
+
+    The file keeps the member path the package gave it, so a nested primary
+    such as ``articles/guide/index.xhtml`` is staged below its directories
+    and never renamed to a root-level input document.
+    """
+    return _write_member(workspace, _member_parts(document_uri), xhtml)
 
 
 def _output_limit(budgets: Mapping[str, object]) -> int:
@@ -603,17 +621,21 @@ def run_cli_conversion(
     profile_file: str | None,
     denied_roots: Iterable[str],
     path_env: str | None,
+    document_uri: str,
     xhtml: bytes,
     resources: Iterable[PipelineResource],
     budgets: Mapping[str, object],
 ) -> bytes:
-    """Run the confined CLI once for one serialized XHTML package.
+    """Run the confined CLI once for one inspected XHTML package.
 
-    The workspace stages every resource under its safe relative path, the
-    wrapper script, and writable ``tmp``/``home``/``cache`` directories;
-    the XHTML itself is staged by ``run_local`` in file mode. Exactly one
-    confined invocation runs. Any failure raises
-    :class:`AdapterExecutionError` (or propagates
+    The workspace stages the primary at its member path, every resource
+    under its own safe relative path, the wrapper script, and writable
+    ``tmp``/``home``/``cache`` directories. The CLI is invoked on the staged
+    primary with that file's own URL as its base, so the document's relative
+    references keep the meaning they have in the package. The workspace
+    root alone is writable and stays the confinement root whatever directory
+    the primary sits in. Exactly one confined invocation runs. Any failure
+    raises :class:`AdapterExecutionError` (or propagates
     :class:`CapabilityUnavailable` when no confinement resolves); there
     is no retry and no fallback to another transport. A zero exit whose
     stderr reports ``Failed to load`` also fails: WeasyPrint logs denied
@@ -626,6 +648,7 @@ def run_cli_conversion(
         workspace = Path(temporary).resolve()
         try:
             _stage_resources(workspace, resources)
+            primary = _stage_primary(workspace, document_uri, xhtml)
             wrapper = _write_wrapper(workspace, cli)
             _prepare_workspace_dirs(workspace)
             output_limit = _output_limit(budgets)
@@ -646,15 +669,13 @@ def run_cli_conversion(
                 executable=str(wrapper),
                 argv=(
                     "--base-url",
-                    f"{workspace}/",
-                    "{input}",
+                    primary.as_uri(),
+                    str(primary),
                     str(workspace / _OUTPUT_NAME),
                 ),
                 workspace=workspace,
                 environment=_curated_environment(workspace),
                 enforcement=profile.kind,
-                input_mode="file",
-                input_name=_INPUT_NAME,
             )
             confined = confine_local(invocation, profile, workspace=workspace)
         except (CapabilityUnavailable, AdapterExecutionError):
@@ -667,7 +688,7 @@ def run_cli_conversion(
                 reason="conversion",
             ) from exc
         try:
-            result = run_local(confined, input=xhtml, limits=limits)
+            result = run_local(confined, input=b"", limits=limits)
         except LocalProcessError as exc:
             raise AdapterExecutionError(
                 f"WeasyPrint CLI did not complete: {exc}; {confinement_remediation().summary}",

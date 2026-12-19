@@ -35,7 +35,7 @@ from pyxsd.catalog import (
 )
 from pyxsd.catalog.ids import CatalogId
 from pyxsd.document import Document
-from pyxsd.formats.xhtml import XhtmlPackageError, inspect_xhtml_package
+from pyxsd.formats.xhtml import XhtmlPackageError, compose_xhtml, inspect_xhtml_package
 from pyxsd.pipeline import (
     AdapterContext,
     AdapterExecutionError,
@@ -162,6 +162,30 @@ def xhtml_document(*, base_uri=BASE_URI, xml=XHTML):
         (XdmDocument.parse(xml.encode()),),
         FormatRef("application/xhtml+xml", representation="xdm-document"),
         provenance=DocumentProvenance(SourceRef("invoice", base_uri)),
+    )
+
+
+def package_document(
+    *,
+    xml=XHTML,
+    member="invoice.xhtml",
+    base_uri=None,
+    stylesheet=CSS,
+    stylesheet_uri="styles/invoice.css",
+):
+    """A coherent package whose retained tree and primary bytes agree.
+
+    Every WeasyPrint transport inspects its input, so a bare XHTML document
+    is composed first with the supported core operation.
+    """
+    stylesheet_resource = PipelineResource.from_bytes(
+        stylesheet_uri, stylesheet, media_type="text/css", origin=SourceRef("stylesheet")
+    )
+    return compose_xhtml(
+        xhtml_document(xml=xml),
+        document_uri=member,
+        stylesheet=stylesheet_resource,
+        base_uri=base_uri,
     )
 
 
@@ -1065,52 +1089,65 @@ def test_weasyprint_renderer_loading_response_types(adapters, monkeypatch):
     assert response_factory is None
 
 
-def test_weasyprint_default_fetcher_is_unreachable(adapters):
+def test_weasyprint_takes_the_package_base_and_bytes(adapters):
+    # The fetcher's own base URI is a decoy: the renderer sees the logical
+    # base and the primary bytes of the inspected package only.
+    package = package_document()
     html = FakeHTML()
     transform = adapters.weasyprint.WeasyPrintTransform(
         html_factory=html,
         fetcher=adapters.weasyprint.PolicyUrlFetcher(base_uri=BASE_URI),
     )
-    document = xhtml_document()
-    result = run_transform(transform, document)
-    assert html.base_url == BASE_URI
+    result = run_transform(transform, package)
+    assert html.base_url == PACKAGE_BASE_URI
+    assert html.xhtml == inspect_xhtml_package(package).primary_bytes
     assert html.xhtml.startswith(b"\xef\xbb\xbf")
     assert b"<p>Invoice</p>" in html.xhtml
     assert result.format == PDF_FORMAT
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
-    assert result.provenance.parents == (document.provenance,)
+    assert result.provenance.parents == (package.provenance,)
     assert result.provenance.action_id == "publish"
 
 
-def test_weasyprint_serialization_keeps_prefixed_xhtml_readable(adapters):
-    document = xhtml_document(
-        xml='<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:p>\u20ac125</h:p></h:html>'
+def test_weasyprint_renders_prefixed_xhtml_from_the_package(adapters):
+    package = package_document(
+        xml='<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:head><h:title>T</h:title></h:head>'
+        "<h:p>\u20ac125</h:p></h:html>"
     )
     html = FakeHTML()
     run_transform(
         adapters.weasyprint.WeasyPrintTransform(
             html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
         ),
-        document,
+        package,
     )
+    assert html.xhtml == inspect_xhtml_package(package).primary_bytes
     assert html.xhtml.startswith(b"\xef\xbb\xbf")
     assert "<p>\u20ac125</p>" in html.xhtml.decode("utf-8-sig")
 
 
-def test_weasyprint_accepts_a_bare_root_node(adapters):
+def test_weasyprint_accepts_a_package_composed_from_a_bare_root_node(adapters):
     parsed = XdmDocument.parse(XHTML.encode())
     document = PipelineDocument(
         (parsed.root_element,),
         FormatRef("application/xhtml+xml", representation="xdm-document"),
         provenance=DocumentProvenance(SourceRef("invoice", BASE_URI)),
     )
+    package = compose_xhtml(
+        document,
+        document_uri="invoice.xhtml",
+        stylesheet=PipelineResource.from_bytes(
+            "styles/invoice.css", CSS, media_type="text/css", origin=SourceRef("stylesheet")
+        ),
+    )
     html = FakeHTML()
     result = run_transform(
         adapters.weasyprint.WeasyPrintTransform(
             html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
         ),
-        document,
+        package,
     )
+    assert html.xhtml == inspect_xhtml_package(package).primary_bytes
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
 
 
@@ -1127,6 +1164,51 @@ def test_weasyprint_rejects_invalid_xhtml_before_rendering(adapters, value):
         )
     assert caught.value.reason == "shape"
     assert caught.value.adapter_id == "pyxsd-catalog-weasyprint"
+    assert not hasattr(html, "xhtml")
+
+
+def test_weasyprint_rejects_a_stale_tree_before_rendering(adapters):
+    package = package_document()
+    # replace_xdm() retains the bag, so the retained bytes are no longer the
+    # serialization of the tree. No transport serializes the tree itself.
+    stale = package.replace_xdm(
+        (XdmDocument.parse(XHTML.replace("<p>Invoice</p>", "<p>Edited</p>").encode()),),
+        action_id="edit",
+    )
+    assert stale.resources is package.resources
+    html = FakeHTML()
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_transform(
+            adapters.weasyprint.WeasyPrintTransform(
+                html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
+            ),
+            stale,
+        )
+    assert caught.value.reason == "shape"
+    assert caught.value.adapter_id == "pyxsd-catalog-weasyprint"
+    assert "primary bytes disagree with the retained tree; recompose" in str(caught.value)
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
+    assert not hasattr(html, "xhtml")
+
+
+@pytest.mark.parametrize(
+    ("cause", "reason"),
+    [(None, "shape"), (XsltSerializationError("boom", code="SERE0023"), "conversion")],
+)
+def test_weasyprint_inspection_failures_map_to_adapter_errors(adapters, monkeypatch, cause, reason):
+    def fail(document):
+        raise XhtmlPackageError("not a package") from cause
+
+    monkeypatch.setattr(adapters.weasyprint, "inspect_xhtml_package", fail)
+    html = FakeHTML()
+    transform = adapters.weasyprint.WeasyPrintTransform(
+        html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
+    )
+    with pytest.raises(AdapterExecutionError, match="not a package") as caught:
+        run_transform(transform, package_document())
+    assert caught.value.adapter_id == "pyxsd-catalog-weasyprint"
+    assert caught.value.reason == reason
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
     assert not hasattr(html, "xhtml")
 
 
@@ -1166,7 +1248,7 @@ def test_weasyprint_provider_honours_a_custom_pdf_target(adapters, monkeypatch):
         resources={},
         context=ProviderExecutionContext(output_format=target),
     )
-    result = run_transform(transform, xhtml_document())
+    result = run_transform(transform, package_document())
     assert result.format is target
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
 
@@ -1186,7 +1268,17 @@ def test_weasyprint_modern_response_factory_is_used(adapters):
         fetcher=adapters.weasyprint.PolicyUrlFetcher(resource_bag=css_bag(), base_uri=BASE_URI),
         _response_factory=factory,
     )
-    result = run_transform(transform, xhtml_document())
+    # The member sits below the nested document's own directory; the URL
+    # names its path under the package origin.
+    result = run_transform(
+        transform,
+        package_document(
+            xml=XHTML.replace("styles/invoice.css", "assets/main.css"),
+            member="invoices/2026-4.xhtml",
+            base_uri=BASE_URI,
+            stylesheet_uri="invoices/assets/main.css",
+        ),
+    )
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
     assert calls == [(url, CSS, {"Content-Type": "text/css"})]
 
@@ -1244,7 +1336,9 @@ def test_weasyprint_renderer_disappearing_after_probe(adapters, monkeypatch):
 
 def test_fetcher_bag_hit_precedes_policy_and_other_hosts_are_denied(adapters):
     fetcher = adapters.weasyprint.PolicyUrlFetcher(
-        policy=LocalCSS("/unrelated.css"), resource_bag=css_bag(), base_uri=BASE_URI
+        policy=LocalCSS("/unrelated.css"),
+        resource_bag=css_bag(uri="invoices/assets/main.css"),
+        base_uri=BASE_URI,
     )
     url = "https://invoice.test/invoices/assets/main.css"
     assert fetcher.fetch(url + "#style") == {
@@ -1255,6 +1349,23 @@ def test_fetcher_bag_hit_precedes_policy_and_other_hosts_are_denied(adapters):
     assert fetcher.policy.reads == []
     with pytest.raises(ResourcePolicyError):
         fetcher.fetch("https://other.test/invoices/assets/main.css")
+
+
+def test_fetcher_addresses_members_below_the_package_origin(adapters):
+    base = "https://articles.test/articles/guide/index.xhtml"
+    bag = css_bag(uri="assets/main.css")
+    # A nested document's "../assets/main.css" resolves below the origin root.
+    fetcher = adapters.weasyprint.PolicyUrlFetcher(resource_bag=bag, base_uri=base)
+    assert fetcher.fetch("https://articles.test/assets/main.css")["string"] == CSS
+    # The same member name read relative to the document's own directory
+    # names no bag member: it is not a package hit and never reads the disk.
+    policy = LocalCSS("/unrelated.css")
+    fetcher = adapters.weasyprint.PolicyUrlFetcher(policy=policy, resource_bag=bag, base_uri=base)
+    with pytest.raises(ResourcePolicyError, match="denied"):
+        fetcher.fetch("https://articles.test/articles/guide/assets/main.css")
+    with pytest.raises(ResourcePolicyError, match="denied"):
+        fetcher.fetch("https://articles.test/assets/main.css?v=1")
+    assert policy.reads == []
 
 
 def test_fetcher_anonymous_base_serves_only_bag_members(adapters):
@@ -1472,7 +1583,7 @@ def test_weasyprint_catalog_cache_miss_is_not_a_partial_render(adapters, cached_
         html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher(policy=empty_policy)
     )
     with pytest.raises(AdapterExecutionError, match="fetch") as caught:
-        run_transform(transform, xhtml_document())
+        run_transform(transform, package_document())
     assert isinstance(caught.value.__cause__, ResourceUnavailable)
 
 
@@ -1482,13 +1593,13 @@ def test_weasyprint_changed_catalog_bytes_are_fatal_even_if_swallowed(adapters, 
     policy, url, _final, record, cache = cached_css
     cache._object_path(record.sha256).write_bytes(b"changed")
     html = FakeHTML()
-    html.fetch_urls = (url, "assets/main.css")
+    html.fetch_urls = (url, "styles/invoice.css")
     html.swallow_fetch_error = True
     fetcher = adapters.weasyprint.PolicyUrlFetcher(policy=policy, resource_bag=css_bag())
     with pytest.raises(AdapterExecutionError, match="fetch") as caught:
         run_transform(
             adapters.weasyprint.WeasyPrintTransform(html_factory=html, fetcher=fetcher),
-            xhtml_document(),
+            package_document(),
         )
     assert isinstance(caught.value.__cause__, ResourceVerificationError)
     assert not html.responses
@@ -1499,9 +1610,9 @@ def test_weasyprint_changed_catalog_bytes_are_fatal_even_if_swallowed(adapters, 
     [
         ("max_input_bytes", 1, ()),
         ("max_output_bytes", 1, ()),
-        ("max_resource_fetches", 1, ("assets/main.css", "assets/main.css")),
-        ("max_resource_bytes", len(CSS) - 1, ("assets/main.css",)),
-        ("max_total_resource_bytes", len(CSS), ("assets/main.css", "assets/main.css")),
+        ("max_resource_fetches", 1, ("styles/invoice.css", "styles/invoice.css")),
+        ("max_resource_bytes", len(CSS) - 1, ("styles/invoice.css",)),
+        ("max_total_resource_bytes", len(CSS), ("styles/invoice.css", "styles/invoice.css")),
     ],
 )
 def test_weasyprint_budgets_are_operational_failures(adapters, budget, limit, fetches):
@@ -1512,20 +1623,22 @@ def test_weasyprint_budgets_are_operational_failures(adapters, budget, limit, fe
         fetcher=adapters.weasyprint.PolicyUrlFetcher(resource_bag=css_bag()),
     )
     with pytest.raises(AdapterExecutionError, match=budget) as caught:
-        run_transform(transform, xhtml_document(), budgets={budget: limit})
+        run_transform(transform, package_document(), budgets={budget: limit})
     assert isinstance(caught.value.__cause__, ResourceLimitError)
 
 
 def test_weasyprint_fetch_budget_is_fresh_and_run_budgets_win(adapters):
     html = FakeHTML()
-    html.fetch_urls = ("assets/main.css",)
+    html.fetch_urls = ("styles/invoice.css",)
     fetcher = adapters.weasyprint.PolicyUrlFetcher(
         resource_bag=css_bag(), budgets={"max_resource_fetches": 0}
     )
     transform = adapters.weasyprint.WeasyPrintTransform(html_factory=html, fetcher=fetcher)
     for _ in range(2):
         result = run_transform(
-            transform, xhtml_document(), budgets={"max_resource_fetches": 1, "max_output_bytes": 9}
+            transform,
+            package_document(),
+            budgets={"max_resource_fetches": 1, "max_output_bytes": 9},
         )
         assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
     assert len(html.responses) == 2
@@ -1539,7 +1652,7 @@ def test_weasyprint_renderer_exception_stays_operational(adapters):
             adapters.weasyprint.WeasyPrintTransform(
                 html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
             ),
-            xhtml_document(),
+            package_document(),
         )
     assert caught.value.__cause__ is html.error
 
@@ -1553,7 +1666,7 @@ def test_weasyprint_missing_or_non_bytes_pdf_is_not_success(adapters, payload):
             adapters.weasyprint.WeasyPrintTransform(
                 html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
             ),
-            xhtml_document(),
+            package_document(),
         )
 
 
