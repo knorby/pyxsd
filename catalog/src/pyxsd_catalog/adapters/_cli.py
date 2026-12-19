@@ -14,7 +14,11 @@ The staged workspace also carries a small runtime hook
 Inside the WeasyPrint CLI process it resolves packaged member URLs that the
 CLI's file-base URL resolution cannot express (root-relative paths and URLs
 at the logical package origin) to their staged files, refuses other file
-reads, and removes the renderer's ``/Producer`` marker from the PDF.
+reads, and removes the renderer's ``/Producer`` marker from the PDF. When the
+patched renderer finishes writing a PDF, the hook records a per-run activation
+token; the parent refuses any CLI result without that proof, so an isolated
+Python or wrapper that skips the hook—or renders in an unpatched child—cannot
+return an unpatched PDF.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import sys
 from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
@@ -69,6 +74,7 @@ _OUTPUT_NAME = "output.pdf"
 _HOOK_DIR = ".pyxsd-cli-hook"
 _HOOK_MODULE = "_cli_hook"
 _SITECUSTOMIZE = "sitecustomize.py"
+_ACTIVE_NAME = "active"
 _RESERVED_NAMES = frozenset({_WRAPPER_NAME, _OUTPUT_NAME})
 _CONVERSION_TIMEOUT_SECONDS = 60.0
 _PROBE_TIMEOUT_SECONDS = 5.0
@@ -583,7 +589,12 @@ _SITECUSTOMIZE_SOURCE = """import sys
 try:
     import _cli_hook
 
-    _cli_hook.configure(workspace={workspace!r}, base_uri={base_uri!r}, members={members!r})
+    _cli_hook.configure(
+        workspace={workspace!r},
+        base_uri={base_uri!r},
+        members={members!r},
+        activation={activation!r},
+    )
     _cli_hook.install()
 except BaseException as error:
     sys.stderr.write(f"pyxsd-catalog WeasyPrint CLI hook failed: {{error}}\\n")
@@ -591,18 +602,28 @@ except BaseException as error:
 """
 
 
-def _write_cli_hook(workspace: Path, *, base_uri: str, members: tuple[str, ...]) -> Path:
+def _write_cli_hook(
+    workspace: Path, *, base_uri: str, members: tuple[str, ...], activation_token: str
+) -> Path:
     """Stage the CLI URL-resolution and metadata hook for this package.
 
     The returned directory goes on the child's ``PYTHONPATH`` so the CLI's
-    Python process imports the generated ``sitecustomize`` at startup.
+    Python process imports the generated ``sitecustomize`` at startup. Only
+    the patched renderer's successful PDF write records *activation_token* in
+    the marker file the parent checks after the CLI exits.
     """
     directory = workspace / _HOOK_DIR
     directory.mkdir()
     source = Path(__file__).with_name(f"{_HOOK_MODULE}.py").read_text(encoding="utf-8")
     (directory / f"{_HOOK_MODULE}.py").write_text(source, encoding="utf-8")
+    activation = (str(directory / _ACTIVE_NAME), activation_token)
     (directory / _SITECUSTOMIZE).write_text(
-        _SITECUSTOMIZE_SOURCE.format(workspace=str(workspace), base_uri=base_uri, members=members),
+        _SITECUSTOMIZE_SOURCE.format(
+            workspace=str(workspace),
+            base_uri=base_uri,
+            members=members,
+            activation=activation,
+        ),
         encoding="utf-8",
     )
     return directory
@@ -682,12 +703,15 @@ def run_cli_conversion(
     directory the primary sits in. Exactly one confined invocation runs. Any
     failure raises :class:`AdapterExecutionError` (or propagates
     :class:`CapabilityUnavailable` when no confinement resolves); there
-    is no retry and no fallback to another transport. A zero exit whose
-    stderr reports ``Failed to load`` also fails: WeasyPrint logs denied
-    or missing resource loads but still exits zero, and a package asset
-    failure must not silently produce an unstyled PDF.
+    is no retry and no fallback to another transport. A successful exit is
+    accepted only when the patched renderer recorded its activation token for
+    this run. A
+    zero exit whose stderr reports ``Failed to load`` also fails: WeasyPrint
+    logs denied or missing resource loads but still exits zero, and a
+    package asset failure must not silently produce an unstyled PDF.
     """
     resources = tuple(resources)
+    activation_token = token_hex(16)
     with TemporaryDirectory() as temporary:
         # One canonical workspace identity for staging, the invocation,
         # the profile text, and the curated environment alike.
@@ -700,6 +724,7 @@ def run_cli_conversion(
                 workspace,
                 base_uri=base_uri,
                 members=(document_uri, *(resource.uri for resource in resources)),
+                activation_token=activation_token,
             )
             _prepare_workspace_dirs(workspace)
             output_limit = _output_limit(budgets)
@@ -749,6 +774,19 @@ def run_cli_conversion(
         if result.returncode != 0:
             raise AdapterExecutionError(
                 f"WeasyPrint CLI exited with status {result.returncode}: "
+                f"{_stderr_tail(result.stderr)}; {cli_remediation().summary}",
+                adapter_id=_ADAPTER_ID,
+                reason="conversion",
+            )
+        try:
+            activated = (hook / _ACTIVE_NAME).read_bytes() == activation_token.encode("ascii")
+        except OSError:
+            activated = False
+        if not activated:
+            raise AdapterExecutionError(
+                "WeasyPrint CLI exited without activating the package hook; an "
+                "isolated Python or wrapper skipped PYTHONPATH/sitecustomize, so "
+                "package references and output metadata cannot be verified: "
                 f"{_stderr_tail(result.stderr)}; {cli_remediation().summary}",
                 adapter_id=_ADAPTER_ID,
                 reason="conversion",

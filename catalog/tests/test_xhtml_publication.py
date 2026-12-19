@@ -351,13 +351,29 @@ class RunLog:
         return len(self.path.read_text(encoding="utf-8").splitlines()) if self.path.exists() else 0
 
 
+def activate_staged_hook(workspace: Path) -> None:
+    """Emulate the staged sitecustomize writing its activation proof."""
+    source = (workspace / ".pyxsd-cli-hook" / "sitecustomize.py").read_text(encoding="utf-8")
+    match = re.search(r"activation=\('([^']+)', '([0-9a-f]+)'\)", source)
+    assert match is not None
+    (workspace / ".pyxsd-cli-hook" / "active").write_text(match.group(2), encoding="utf-8")
+
+
 class FakeCli:
     """A fake confined ``run_local`` reading the staged package like WeasyPrint."""
 
-    def __init__(self, *, stderr: bytes = b"", output: bytes | None = FAKE_PDF, error=None):
+    def __init__(
+        self,
+        *,
+        stderr: bytes = b"",
+        output: bytes | None = FAKE_PDF,
+        error=None,
+        skip_hook: bool = False,
+    ):
         self.stderr = stderr
         self.output = output
         self.error = error
+        self.skip_hook = skip_hook
         self.calls: list[dict] = []
         self.reads: list[tuple[str, bytes]] = []
 
@@ -373,6 +389,8 @@ class FakeCli:
             raise self.error
         if "--version" in spec.argv:
             return ProcessResult(0, b"WeasyPrint version 0-fake\n", b"")
+        if not self.skip_hook:
+            activate_staged_hook(workspace)
         argv = spec.argv
         base_url = argv[argv.index("--base-url") + 1]
         source, output_path = Path(argv[-2]), Path(argv[-1])
@@ -803,6 +821,50 @@ def test_cli_stages_nested_primary_without_changing_base(monkeypatch, tmp_path):
     ]
 
 
+def test_cli_fails_closed_when_an_isolated_wrapper_skips_the_hook(monkeypatch, tmp_path):
+    # A wrapper that executes an isolated Python ignores PYTHONPATH and never
+    # imports sitecustomize. Even though the CLI exits 0 and writes a branded
+    # PDF, the transport requires hook activation proof and refuses it.
+    script = tmp_path / "isolated_cli.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "pathlib.Path(sys.argv[-1]).write_bytes(b'%PDF-1.7\\n/Producer (WeasyPrint 0)\\n')\n",
+        encoding="utf-8",
+    )
+    cli = tmp_path / "isolated-weasyprint"
+    cli.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{script}" "$@"\n', encoding="utf-8")
+    cli.chmod(0o755)
+    observed: list[tuple[int, bytes]] = []
+
+    def run_isolated(spec, *, input, limits):
+        wrapper = next(item for item in spec.argv if item.endswith(".pyxsd-weasyprint-cli"))
+        index = spec.argv.index(wrapper)
+        completed = subprocess.run(
+            [wrapper, *spec.argv[index + 1 :]],
+            cwd=spec.workspace,
+            env=dict(spec.environment),
+            input=b"",
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        output = Path(spec.argv[-1])
+        observed.append((completed.returncode, output.read_bytes() if output.exists() else b""))
+        return ProcessResult(completed.returncode, completed.stdout, completed.stderr)
+
+    monkeypatch.setattr(cli_adapter, "run_local", run_isolated)
+    monkeypatch.setattr(cli_adapter, "platform_name", lambda: "darwin")
+    monkeypatch.setattr(cli_adapter, "_sandbox_exec", lambda: "/usr/bin/sandbox-exec")
+    transform = weasy_adapter.WeasyPrintCliTransform(cli=str(cli), profile_file=None, path_env=None)
+    with pytest.raises(
+        AdapterExecutionError, match="without activating the package hook"
+    ) as caught:
+        run(transform, article_package())
+    assert caught.value.reason == "conversion"
+    assert "isolated Python" in str(caught.value)
+    assert observed == [(0, b"%PDF-1.7\n/Producer (WeasyPrint 0)\n")]
+
+
 def test_provider_prepared_cli_consumes_the_staged_package(monkeypatch, tmp_path):
     package = article_package()
     transform, calls = build_transport("cli", monkeypatch, tmp_path)
@@ -1145,6 +1207,22 @@ def test_cli_hook_refuses_packaged_urls_outside_the_staged_members(monkeypatch, 
         hook.resolve(url)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file://other.example/styles/site.css",
+        "file://localhost/styles/site.css",
+    ],
+)
+def test_cli_hook_refuses_a_non_local_file_authority(monkeypatch, tmp_path, url):
+    # A network-path reference resolves against the staged file base to a
+    # file URL with an authority. Package inspection treats that as
+    # cross-origin, so the hook must not substitute the staged member.
+    hook, _workspace = staged_hook(monkeypatch, tmp_path)
+    with pytest.raises(hook.PackageUrlDenied, match="non-local authority"):
+        hook.resolve(url)
+
+
 def test_cli_hook_refuses_unconfigured_and_non_member_staged_files(monkeypatch, tmp_path):
     from pyxsd_catalog.adapters import _cli_hook
 
@@ -1250,12 +1328,64 @@ def test_cli_hook_install_imports_and_patches_weasyprint(monkeypatch):
 
     seen = []
     monkeypatch.setattr(_cli_hook, "_patch", lambda urls, html: seen.append((urls, html)))
+    monkeypatch.setattr(_cli_hook, "_state", None)
     fake_urls = SimpleNamespace()
     fake_weasyprint = SimpleNamespace()
     monkeypatch.setitem(sys.modules, "weasyprint", fake_weasyprint)
     monkeypatch.setitem(sys.modules, "weasyprint.urls", fake_urls)
     _cli_hook.install()
     assert seen == [(fake_urls, fake_weasyprint)]
+
+
+def test_cli_hook_patch_records_activation_after_write_pdf(monkeypatch, tmp_path):
+    from pyxsd_catalog.adapters import _cli_hook
+
+    marker = tmp_path / "active"
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+    urls = SimpleNamespace(
+        URLFetcher=SimpleNamespace(fetch=lambda *args, **kwargs: None),
+        URLFetcherResponse=lambda *args: None,
+    )
+
+    class FirstHTML:
+        def write_pdf(self, target=None, zoom=1, finisher=None, *args, **kwargs):
+            return "first"
+
+    _cli_hook.configure(
+        workspace=str(workspace),
+        base_uri=ARTICLE_BASE_URI,
+        members=(ARTICLE_MEMBER,),
+        activation=(str(marker), "token-1"),
+    )
+    _cli_hook._patch(urls, SimpleNamespace(HTML=FirstHTML))
+    assert not marker.exists()
+    assert FirstHTML().write_pdf() == "first"
+    assert marker.read_text(encoding="utf-8") == "token-1"
+
+    # Rendering without a configured activation marker writes nothing.
+    marker.unlink()
+
+    class SecondHTML:
+        def write_pdf(self, target=None, zoom=1, finisher=None, *args, **kwargs):
+            return "second"
+
+    _cli_hook.configure(
+        workspace=str(workspace), base_uri=ARTICLE_BASE_URI, members=(ARTICLE_MEMBER,)
+    )
+    _cli_hook._patch(urls, SimpleNamespace(HTML=SecondHTML))
+    assert SecondHTML().write_pdf() == "second"
+    assert not marker.exists()
+
+    # An unconfigured hook writes nothing either.
+    class ThirdHTML:
+        def write_pdf(self, target=None, zoom=1, finisher=None, *args, **kwargs):
+            return "third"
+
+    monkeypatch.setattr(_cli_hook, "_state", None)
+    _cli_hook._patch(urls, SimpleNamespace(HTML=ThirdHTML))
+    assert ThirdHTML().write_pdf() == "third"
+    assert not marker.exists()
 
 
 def test_cli_hook_staged_sitecustomize_installs_in_a_fresh_interpreter(renderer_python, tmp_path):
@@ -1270,12 +1400,16 @@ def test_cli_hook_staged_sitecustomize_installs_in_a_fresh_interpreter(renderer_
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     members = (ARTICLE_MEMBER, "styles/site.css", "assets/images/figure.svg")
-    hook_dir = cli_adapter._write_cli_hook(workspace, base_uri=ARTICLE_BASE_URI, members=members)
+    hook_dir = cli_adapter._write_cli_hook(
+        workspace, base_uri=ARTICLE_BASE_URI, members=members, activation_token="test-token"
+    )
     script = (
+        "import weasyprint\n"
         "import weasyprint.urls\n"
         "import _cli_hook\n"
         "print(_cli_hook.resolve('https://pyxsd.invalid/styles/site.css').name)\n"
         "print(weasyprint.urls.URLFetcher.fetch.__module__)\n"
+        "weasyprint.HTML(string='<html><body>x</body></html>').write_pdf()\n"
     )
     completed = subprocess.run(
         [renderer_python, "-c", script],
@@ -1286,6 +1420,7 @@ def test_cli_hook_staged_sitecustomize_installs_in_a_fresh_interpreter(renderer_
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.splitlines() == ["site.css", "_cli_hook"]
+    assert (hook_dir / "active").read_text(encoding="utf-8") == "test-token"
 
 
 @pytest.mark.parametrize(("xml", "stylesheet_href", "figure_href"), REFERENCE_FORMS)
@@ -1618,6 +1753,19 @@ def _real_weasyprint_cli() -> str:
         "rerun the catalog suite in the provisioned environment"
     )
     return found
+
+
+@_REAL_CLI_SKIP
+def test_real_confined_cli_refuses_a_cross_origin_network_path(tmp_path):
+    network_path = (
+        b'<link rel="stylesheet" type="text/css" href="//other.example/styles/site.css"/>'
+    )
+    package = article_package(xml=ARTICLE_XHTML.replace(b"</head>", network_path + b"</head>"))
+    transform = weasy_adapter.WeasyPrintCliTransform(
+        cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
+    )
+    with pytest.raises(AdapterExecutionError, match="Failed to load"):
+        run(transform, package)
 
 
 @_REAL_CLI_SKIP

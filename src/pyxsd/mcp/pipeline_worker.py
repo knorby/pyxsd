@@ -470,6 +470,28 @@ def _origin(parts: SplitResult) -> tuple[str, str | None, int | None]:
     return parts.scheme.lower(), parts.hostname, port
 
 
+def _same_origin(
+    target: SplitResult,
+    origin: SplitResult,
+    origin_key: tuple[str, str | None, int | None] | None,
+) -> bool:
+    """Return whether *target* matches *origin*, tolerating a malformed base port.
+
+    A malformed explicit base must still select its stylesheet so composition
+    reports the base error; comparing raw scheme and authority lets the
+    relative link match without evaluating the bad port.
+    """
+    if origin_key is None:
+        return (target.scheme.lower(), target.netloc.lower()) == (
+            origin.scheme.lower(),
+            origin.netloc.lower(),
+        )
+    try:
+        return _origin(target) == origin_key
+    except ValueError:
+        return False
+
+
 def _compose_captured_xhtml(
     document: PipelineDocument,
     resources: ResourceBag,
@@ -533,16 +555,16 @@ def _compose_captured_xhtml(
     base = origin._replace(path="/" + quote(primary), query="", fragment="").geturl()
     linked: list[str] = []
     unmatched: list[str] = []
-    origin_key = _origin(origin)
+    try:
+        origin_key = _origin(origin)
+    except ValueError:
+        origin_key = None
     for href in _head_stylesheet_hrefs(inspection):
         reference = href.strip()
         target = urlsplit(reference if urlsplit(reference).scheme else urljoin(base, reference))
         member = None
-        try:
-            if _origin(target) == origin_key:
-                member = unquote(target.path.removeprefix("/"))
-        except ValueError:
-            member = None
+        if _same_origin(target, origin, origin_key):
+            member = unquote(target.path.removeprefix("/"))
         if member is not None and member in members and member != primary:
             if member not in linked:
                 linked.append(member)

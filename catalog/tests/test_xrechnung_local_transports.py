@@ -22,6 +22,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1932,7 +1933,17 @@ def _write_executable(path: Path, *, executable: bool = True) -> Path:
     return path
 
 
-def _record_cli_run(calls, *, returncode=0, stderr=b"", output=FAKE_CLI_PDF, error=None):
+def _activate_staged_hook(workspace: Path) -> None:
+    """Emulate the staged sitecustomize writing its activation proof."""
+    source = (workspace / ".pyxsd-cli-hook" / "sitecustomize.py").read_text(encoding="utf-8")
+    match = re.search(r"activation=\('([^']+)', '([0-9a-f]+)'\)", source)
+    assert match is not None
+    (workspace / ".pyxsd-cli-hook" / "active").write_text(match.group(2), encoding="utf-8")
+
+
+def _record_cli_run(
+    calls, *, returncode=0, stderr=b"", output=FAKE_CLI_PDF, error=None, skip_hook=False
+):
     """A fake ``run_local`` recording each confined invocation it receives."""
 
     def fake(spec, *, input, limits):
@@ -1960,6 +1971,8 @@ def _record_cli_run(calls, *, returncode=0, stderr=b"", output=FAKE_CLI_PDF, err
             raise error
         if "--version" in spec.argv:
             return ProcessResult(returncode, b"WeasyPrint version 0-fake\n", stderr)
+        if not skip_hook:
+            _activate_staged_hook(workspace)
         if output is not None:
             Path(spec.argv[-1]).write_bytes(output)
         return ProcessResult(returncode, b"", stderr)
@@ -2434,6 +2447,19 @@ def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
         "export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib\n"
         f'exec "{cli}" "$@"\n'
     )
+
+
+def test_cli_conversion_fails_closed_without_hook_activation(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, skip_hook=True)
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(
+        AdapterExecutionError, match="without activating the package hook"
+    ) as caught:
+        run_adapter_transform(transform, package_document())
+    assert caught.value.reason == "conversion"
+    assert len(calls) == 1
 
 
 def test_cli_conversion_denied_root_in_profile(monkeypatch, tmp_path):

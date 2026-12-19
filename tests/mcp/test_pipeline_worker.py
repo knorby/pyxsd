@@ -1445,6 +1445,24 @@ def test_xhtml_package_intake_preserves_an_explicit_absolute_base(tmp_path):
     assert inspect_xhtml_package(built.document).base_uri == "https://pyxsd.invalid/guide.xhtml"
 
 
+def test_xhtml_package_intake_defers_a_malformed_explicit_base_port(tmp_path):
+    # A malformed explicit base must still reach composition, whose located
+    # error is deferred to execution instead of failing scene construction.
+    external = (
+        b'<link rel="stylesheet" type="text/css" href="https://other.example/styles/site.css"/>'
+    )
+    built, _scene, _config = build_package(
+        tmp_path,
+        xhtml=PACKAGE_XHTML.replace(STYLESHEET_LINK, STYLESHEET_LINK + b"\n" + external),
+        document_base_uri="https://docs.example:bad/guide.xhtml",
+    )
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert "XHTML package for document 'docs/guide.xhtml' could not be composed" in str(error)
+    assert "invalid document base URI" in str(error)
+    assert error.fault.details["member_path"] == "guide.xhtml"
+
+
 def test_xhtml_package_intake_rejects_an_explicit_base_for_another_member(tmp_path):
     built, _scene, _config = build_package(
         tmp_path, document_base_uri="https://docs.example/docs/guide.xhtml"

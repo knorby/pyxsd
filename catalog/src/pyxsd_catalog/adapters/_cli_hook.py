@@ -12,7 +12,13 @@ child's ``PYTHONPATH``. Inside the WeasyPrint CLI Python process the hook
   it is written, keeping the document's title and subject.
 
 A generated ``sitecustomize`` exits the child when installation fails, so the
-CLI can never fall back to its own resolver or metadata writer.
+CLI can never fall back to its own resolver or metadata writer. When the
+patched renderer finishes writing a PDF, the hook writes a configuration
+token to the staged workspace; the parent transport requires that token
+before accepting any output, so a CLI wrapper that skips
+``PYTHONPATH``/``sitecustomize`` (for example isolated Python) or renders in
+an unpatched child process fails closed instead of returning an unpatched
+PDF.
 """
 
 from __future__ import annotations
@@ -36,6 +42,7 @@ class _Staged:
     workspace: Path
     origin: tuple[str, str | None, int | None] | None
     members: frozenset[str]
+    activation: tuple[str, str] | None = None
 
 
 _state: _Staged | None = None
@@ -49,12 +56,22 @@ def _origin(parts: Any) -> tuple[str, str | None, int | None]:
     return parts.scheme.lower(), parts.hostname, port
 
 
-def configure(*, workspace: str, base_uri: str, members: Iterable[str]) -> None:
-    """Point the hook at the staged workspace and the logical package base."""
+def configure(
+    *,
+    workspace: str,
+    base_uri: str,
+    members: Iterable[str],
+    activation: tuple[str, str] | None = None,
+) -> None:
+    """Point the hook at the staged workspace and the logical package base.
+
+    ``activation`` optionally carries ``(marker_path, token)``; installation
+    writes the token there so the parent can verify the hook ran.
+    """
     global _state
     base = urlsplit(base_uri)
     origin = None if base.scheme.lower() == "file" else _origin(base)
-    _state = _Staged(Path(workspace).resolve(), origin, frozenset(members))
+    _state = _Staged(Path(workspace).resolve(), origin, frozenset(members), activation)
 
 
 def _member_path(path: str) -> str | None:
@@ -79,14 +96,16 @@ def _member_path(path: str) -> str | None:
 def resolve(url: str) -> Path | None:
     """Return the staged file for *url*, or ``None`` to use the CLI fetcher.
 
-    A ``file`` URL below the staged workspace or a root-relative ``file`` path
-    names a member from the package root. An HTTP(S) URL at the logical
-    package origin names a member from the package root, ignoring any query
-    as package inspection does. Any other URL is left to the default fetcher.
+    A ``file`` URL below the staged workspace with no authority or a
+    root-relative local ``file`` path names a member from the package root; a
+    ``file`` URL with an authority (such as ``file://other.example/...``) is
+    cross-origin and refused. An HTTP(S) URL at the logical package origin
+    names a member from the package root, ignoring any query as package
+    inspection does. Any other URL is left to the default fetcher.
 
-    :raises PackageUrlDenied: The hook is not configured, the URL directly
-        addresses the staged workspace but names no staged member, or an
-        HTTP(S) URL at the package origin names no staged member.
+    :raises PackageUrlDenied: The hook is not configured, a file URL names a
+        non-local authority or no staged member, or an HTTP(S) URL at the
+        package origin names no staged member.
     """
     state = _state
     if state is None:
@@ -94,6 +113,8 @@ def resolve(url: str) -> Path | None:
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     if scheme == "file":
+        if parts.netloc:
+            raise PackageUrlDenied(f"refused file URL with a non-local authority: {url!r}")
         path = unquote(parts.path)
         prefix = str(state.workspace) + "/"
         relative = path[len(prefix) :] if path.startswith(prefix) else _member_path(parts.path)
@@ -144,7 +165,14 @@ def _patch(urls: Any, html: Any) -> None:
             if finisher is not None:
                 finisher(document, pdf)
 
-        return original_write_pdf(self, target, zoom, finish, *args, **kwargs)
+        result = original_write_pdf(self, target, zoom, finish, *args, **kwargs)
+        # Writing the token only after the renderer produced a PDF proves the
+        # patched process rendered this output, not merely that it started.
+        state = _state
+        if state is not None and state.activation is not None:
+            marker, token = state.activation
+            Path(marker).write_text(token, encoding="utf-8")
+        return result
 
     html.HTML.write_pdf = write_pdf
 
