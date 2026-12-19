@@ -125,23 +125,34 @@ def test_composition_keeps_tree_primary_and_provenance_in_one_snapshot(article, 
     ]
 
 
-def test_existing_effective_stylesheet_is_preserved_once(stylesheet):
+@pytest.mark.parametrize(
+    ("persistent", "expected_href"),
+    [
+        (
+            b'<link href="../../styles/site.css?persistent" rel="stylesheet"/>'
+            b'<link href="/styles/site.css?duplicate" rel="stylesheet"/>',
+            "../../styles/site.css?persistent",
+        ),
+        (b"", "../../styles/site.css"),
+    ],
+)
+def test_alternate_stylesheet_is_preserved_alongside_one_persistent_link(
+    stylesheet, figure, persistent, expected_href
+):
     source = _document(
         b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
-        b'<link href="/styles/./site.css?rev=1" rel="StyleSheet alternate" title="print"/>'
-        b'<link href="../../styles/site.css" rel="stylesheet"/>'
-        b"</head></html>"
+        b'<link href="/styles/./site.css?rev=1" rel="StyleSheet ALTERNATE" title="print"/>'
+        + persistent
+        + b"</head></html>"
     )
-    document = compose_xhtml(source, document_uri=_MEMBER, stylesheet=stylesheet)
-    (link,) = inspect_xhtml(document).stylesheet_links
-    assert link.href == "/styles/./site.css?rev=1"
-    assert (
-        b'title="print"'
-        in inspect_xhtml_package(
-            compose_xhtml(document, document_uri=_MEMBER, stylesheet=_resource(_STYLE))
-        ).primary_bytes
-    )
-    assert len(inspect_xhtml(source).stylesheet_links) == 2
+    document = compose_xhtml(source, document_uri=_MEMBER, stylesheet=stylesheet, assets=(figure,))
+    assert [link.href for link in inspect_xhtml(document).stylesheet_links] == [
+        "/styles/./site.css?rev=1",
+        expected_href,
+    ]
+    primary = inspect_xhtml_package(document).primary_bytes
+    assert b'rel="StyleSheet ALTERNATE" title="print"' in primary
+    assert primary.count(b'rel="stylesheet"') == 1
 
 
 @pytest.mark.parametrize("uri", [_MEMBER, "STYLES/site.css", _STYLE])

@@ -159,9 +159,9 @@ def _root(document: PipelineDocument) -> XdmNode:
     raise XhtmlPackageError("supply a strict XHTML tree with one html root", location=location)
 
 
-def _stylesheet(node: XdmNode) -> bool:
+def _link_rel_tokens(node: XdmNode) -> list[str]:
     rel = node.attribute("rel")
-    return rel is not None and "stylesheet" in rel.string_value.lower().split()
+    return [] if rel is None else rel.string_value.lower().split()
 
 
 def _markup_references(root: XdmNode) -> Iterator[tuple[XdmNode, XhtmlReference]]:
@@ -170,7 +170,11 @@ def _markup_references(root: XdmNode) -> Iterator[tuple[XdmNode, XhtmlReference]
             attribute = node.attribute(name)
             if attribute is None:
                 continue
-            kind = "stylesheet" if node.name == _XHTML + "link" and _stylesheet(node) else "asset"
+            kind = (
+                "stylesheet"
+                if node.name == _XHTML + "link" and "stylesheet" in _link_rel_tokens(node)
+                else "asset"
+            )
             yield node, XhtmlReference(attribute.string_value, kind, attribute.source_location())
 
 
@@ -311,7 +315,11 @@ def _matching_links(
 ) -> list[XdmNode]:
     matches = []
     for node, reference in _markup_references(head):
-        if node.parent is head and reference.kind == "stylesheet":
+        if (
+            node.parent is head
+            and reference.kind == "stylesheet"
+            and "alternate" not in _link_rel_tokens(node)
+        ):
             resolved = _resolve_reference(reference, base, member)
             if _find_member(resources, resolved.member_path) is stylesheet:
                 matches.append(node)
@@ -409,9 +417,11 @@ def compose_xhtml(
     ``document_uri`` is a relative member path. The logical base is its URI at
     ``https://pyxsd.invalid/`` unless an absolute HTTP(S) or file URI with the
     same path is supplied. A direct ``head`` is required. The first matching
-    stylesheet link is retained, or a relative link is appended. Other links
-    remain intact. The input's provenance becomes a parent of the new source;
-    its previous resource bag is not an input to composition.
+    non-alternate stylesheet link is retained and its duplicates are removed.
+    If none matches, a relative stylesheet link is appended. Alternate
+    stylesheets and links to other resources are preserved. The input's
+    provenance becomes a parent of the new source; its previous resource bag
+    is not an input to composition.
 
     :raises XhtmlPackageError: If the tree, member paths, base or resources
         cannot form a strict XHTML snapshot.
