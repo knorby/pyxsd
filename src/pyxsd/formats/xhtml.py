@@ -402,6 +402,16 @@ def _find_member(resources: ResourceBag, member: str | None) -> PipelineResource
     return None
 
 
+def _reject_markup_base(root: XdmNode, member: str) -> None:
+    for node in root.descendants:
+        if (node.name or "").lower() == _XHTML + "base":
+            raise XhtmlPackageError(
+                "remove the XHTML base element; the caller-selected logical base is authoritative",
+                member_path=member,
+                location=node.source_location() or IssueLocation(member, ()),
+            )
+
+
 def compose_xhtml(
     document: PipelineDocument,
     *,
@@ -416,7 +426,8 @@ def compose_xhtml(
 
     ``document_uri`` is a relative member path. The logical base is its URI at
     ``https://pyxsd.invalid/`` unless an absolute HTTP(S) or file URI with the
-    same path is supplied. A direct ``head`` is required. The first matching
+    same path is supplied. This logical base is authoritative: XHTML ``base``
+    elements are rejected. A direct ``head`` is required. The first matching
     non-alternate stylesheet link is retained and its duplicates are removed.
     If none matches, a relative stylesheet link is appended. Alternate
     stylesheets and links to other resources are preserved. The input's
@@ -430,6 +441,7 @@ def compose_xhtml(
     """
     inspection = inspect_xhtml(document)
     root, head = inspection.root, inspection.head
+    _reject_markup_base(root, document_uri)
     if head is None:
         raise XhtmlPackageError(
             "supply an XHTML tree with a direct head element",
@@ -516,7 +528,8 @@ def inspect_xhtml_package(document: PipelineDocument) -> XhtmlPackageInspection:
 
     :raises XhtmlPackageError: If the tree and primary bytes do not agree, the
         package source or URI is unsafe, a reserved-origin member is missing,
-        or an admitted stylesheet cannot be decoded.
+        the tree contains an XHTML ``base`` element, or an admitted stylesheet
+        cannot be decoded.
     """
     inspection = inspect_xhtml(document)
     source = document.provenance.source
@@ -533,6 +546,7 @@ def inspect_xhtml_package(document: PipelineDocument) -> XhtmlPackageInspection:
             "cannot locate the primary member; recompose the XHTML package",
             member_path=member,
         ) from exc
+    _reject_markup_base(inspection.root, member)
     content = primary.read_bytes()
     if content != _encode(document.tree, member):
         raise XhtmlPackageError(

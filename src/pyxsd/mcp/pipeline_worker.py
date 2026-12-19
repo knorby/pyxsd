@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from pyxsd.pipeline.facade import Pipeline
     from pyxsd.pipeline.formats import FormatSelection
     from pyxsd.pipeline.presentation import SurfaceLimits
-    from pyxsd.pipeline.resources import ResourceBag
+    from pyxsd.pipeline.resources import PipelineResource, ResourceBag
     from pyxsd.pipeline.values import FormatRef, SourceRef
     from pyxsd.resource_policy import ResourceData, ResourcePurpose
     from pyxsd.xdm.nodes import XdmNode
@@ -520,6 +520,7 @@ def _compose_captured_xhtml(
         compose_xhtml,
         inspect_xhtml,
     )
+    from pyxsd.pipeline.errors import ResourceUriError
 
     if (
         fmt.representation != XHTML_PACKAGE_FORMAT.representation
@@ -561,7 +562,7 @@ def _compose_captured_xhtml(
     # against the member and reports a mismatch.
     origin = explicit_origin if base_uri is not None else urlsplit(_XHTML_PACKAGE_ORIGIN)
     base = origin._replace(path="/" + quote(primary), query="", fragment="").geturl()
-    linked: list[str] = []
+    linked: dict[str, PipelineResource] = {}
     unmatched: list[str] = []
     try:
         origin_key = _origin(origin)
@@ -577,21 +578,23 @@ def _compose_captured_xhtml(
                 f"document {path!r} links an invalid stylesheet URI {href!r}: {exc}",
                 details={**details, "member_path": primary, "stylesheet": href},
             ) from exc
-        member = None
         if _same_origin(target, origin, origin_key):
-            member = unquote(target.path.removeprefix("/"))
-        if member is not None and member in members and member != primary:
-            if member not in linked:
-                linked.append(member)
-        else:
-            unmatched.append(href)
+            try:
+                member = resources.get(unquote(target.path.removeprefix("/"), errors="strict"))
+            except (KeyError, ResourceUriError, UnicodeDecodeError):
+                pass
+            else:
+                if member.uri != primary:
+                    linked[member.uri] = member
+                    continue
+        unmatched.append(href)
     if len(linked) > 1:
         names = ", ".join(repr(member) for member in linked)
         raise ToolError(
             "invalid_package",
             f"document {path!r} links {len(linked)} package stylesheets: {names}; "
             "link exactly one stylesheet and import the others from it",
-            details={**details, "stylesheets": _jsonable(linked)},
+            details={**details, "stylesheets": _jsonable(list(linked))},
         )
     if not linked:
         raise ToolError(
@@ -599,14 +602,16 @@ def _compose_captured_xhtml(
             _missing_stylesheet_message(path, unmatched),
             details={**details, "stylesheets": _jsonable(unmatched)},
         )
-    (stylesheet,) = linked
+    (stylesheet,) = linked.values()
     try:
         return compose_xhtml(
             document,
             document_uri=primary,
-            stylesheet=members[stylesheet],
+            stylesheet=stylesheet,
             assets=tuple(
-                resource for name, resource in members.items() if name not in (primary, stylesheet)
+                resource
+                for name, resource in members.items()
+                if name not in (primary, stylesheet.uri)
             ),
             base_uri=base_uri,
             output_format=fmt,

@@ -238,6 +238,19 @@ def test_missing_head_is_located(stylesheet):
     assert caught.value.location.source == "article-source.xhtml"
 
 
+def test_composition_rejects_a_document_base_with_a_location(stylesheet):
+    document = _document(
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head>\n'
+        b'<base href="https://outside.example/"/>\n'
+        b"</head><body/></html>"
+    )
+    with pytest.raises(XhtmlPackageError, match="logical base") as caught:
+        compose_xhtml(document, document_uri=_MEMBER, stylesheet=stylesheet)
+    assert caught.value.member_path == _MEMBER
+    assert caught.value.location.source == "article-source.xhtml"
+    assert caught.value.location.path[-1].name == _NS + "base"
+
+
 @pytest.mark.parametrize("markup", [b"<html/>", b'<body xmlns="http://www.w3.org/1999/xhtml"/>'])
 def test_malformed_xhtml_root_is_located(markup):
     with pytest.raises(XhtmlPackageError, match=r"XHTML.*html") as caught:

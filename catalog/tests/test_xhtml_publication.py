@@ -63,6 +63,7 @@ from pyxsd.pipeline.providers import ProviderExecutionContext
 from pyxsd.providers.local import LocalProcessError, ProcessResult
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.xslt import SerializationParameters, encode_xdm
 
 NS = "catalog:pyxsd.official"
 WEASY_CAPABILITY = "render.xhtml.pdf"
@@ -705,6 +706,7 @@ RUNNER_MUTATIONS = {
     "base-uri-with-bad-port": _set(
         "base_uri", "https://pyxsd.invalid:bad/articles/guide/index.xhtml"
     ),
+    "base-uri-with-broken-ipv6": _set("base_uri", "https://[broken/articles/guide/index.xhtml"),
     "file-base-uri-with-host": _set("base_uri", "file://host/articles/guide/index.xhtml"),
     "http-base-uri-without-host": _set("base_uri", "https:///articles/guide/index.xhtml"),
     "base-uri-noncanonical-path": _set(
@@ -982,10 +984,27 @@ def test_provider_prepared_cli_consumes_the_staged_package(monkeypatch, tmp_path
         "a//b.xhtml",
         "output.pdf",
         ".pyxsd-weasyprint-cli",
+        "OUTPUT.PDF",
+        ".PyXSD-WeasyPrint-CLI",
+        ".PyXSD-CLI-Hook/asset.xhtml",
+        "\uff2futput.pdf",
         "",
         7,
     ],
-    ids=["parent", "absolute", "dot", "empty-segment", "output", "wrapper", "blank", "numeric"],
+    ids=[
+        "parent",
+        "absolute",
+        "dot",
+        "empty-segment",
+        "output",
+        "wrapper",
+        "output-case",
+        "wrapper-case",
+        "hook-case",
+        "output-compatibility",
+        "blank",
+        "numeric",
+    ],
 )
 def test_cli_rejects_an_unsafe_primary_member_before_run(monkeypatch, tmp_path, member):
     fake, cli = install_fake_cli(monkeypatch, tmp_path)
@@ -1062,6 +1081,47 @@ def test_each_transport_rejects_a_stale_tree_before_running(monkeypatch, tmp_pat
     assert caught.value.reason == "shape"
     assert caught.value.adapter_id == "pyxsd-catalog-weasyprint"
     assert "primary bytes disagree with the retained tree; recompose" in str(caught.value)
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
+    assert len(runs) == 0
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_each_transport_rejects_a_document_base_before_running(monkeypatch, tmp_path, transport):
+    package = article_package()
+    # Simulate a package assembled outside compose_xhtml with matching bytes and tree.
+    tree = xdm_tree(
+        primary_bytes(package).replace(
+            b"</head>", b'<base href="https://outside.example/"/></head>'
+        )
+    )
+    markup = encode_xdm(
+        (tree,),
+        SerializationParameters(
+            method="xhtml",
+            html_version="5.0",
+            omit_xml_declaration=True,
+            encoding="UTF-8",
+            byte_order_mark=True,
+            include_content_type=False,
+        ),
+    )
+    primary = PipelineResource.from_bytes(
+        ARTICLE_MEMBER, markup, media_type="application/xhtml+xml", origin=package.provenance.source
+    )
+    package = PipelineDocument(
+        (tree,),
+        package.format,
+        provenance=package.provenance,
+        resources=package.resources.replace(primary),
+    )
+    transform, runs = build_transport(transport, monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        weasy_adapter.PolicyUrlFetcher,
+        "fetch",
+        lambda _fetcher, url: pytest.fail(f"unexpected fetch: {url}"),
+    )
+    with pytest.raises(AdapterExecutionError, match="logical base") as caught:
+        run(transform, package)
     assert isinstance(caught.value.__cause__, XhtmlPackageError)
     assert len(runs) == 0
 
@@ -1263,6 +1323,8 @@ def test_cli_hook_resolves_packaged_member_urls(monkeypatch, tmp_path):
         "https://pyxsd.invalid/styles/site.css",
         "https://pyxsd.invalid:443/styles/site.css",
         "https://pyxsd.invalid/styles/site.css?v=2",
+        "https://pyxsd.invalid/STYLES/SITE.css",
+        "https://pyxsd.invalid/styles/%EF%BD%93ite.css",
     ):
         assert hook.resolve(url) == workspace / "styles/site.css"
     # An explicit default port in the logical base matches the omitted one.
@@ -1414,7 +1476,8 @@ def test_cli_hook_patch_serves_members_and_strips_the_producer(monkeypatch, tmp_
     assert response.url == stylesheet_url
     assert response.body == b"member:styles/site.css"
     assert response.headers == {"Content-Type": "text/css"}
-    figure = fetcher.fetch("https://pyxsd.invalid/assets/figure")
+    figure = fetcher.fetch("https://pyxsd.invalid/ASSETS/%EF%BD%86igure")
+    assert figure.body == b"member:assets/figure"
     assert figure.headers == {"Content-Type": "image/svg+xml"}
     unknown = fetcher.fetch("https://pyxsd.invalid/assets/blob.bin")
     assert unknown.headers == {"Content-Type": "application/octet-stream"}
@@ -1992,6 +2055,18 @@ def test_real_confined_cli_resolves_every_reference_form(xml, stylesheet_href, f
     result = run(transform, article_package(xml=xml))
     assert result.format == PDF_FORMAT
     assert_article_pdf(pdf_of(result), figure=True)
+
+
+@_REAL_CLI_SKIP
+def test_real_confined_cli_resolves_normalized_members():
+    xml = NO_IMG.replace(ARTICLE_STYLESHEET.encode(), b"/STYLES/site.css")
+    css = ARTICLE_CSS.replace(b"figure.svg", b"%EF%BD%86igure.svg")
+    package = article_package(xml=xml, css=css)
+    transform = weasy_adapter.WeasyPrintCliTransform(
+        cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
+    )
+    # The page width and figure colour require both alias lookups to succeed.
+    assert_article_pdf(pdf_of(run(transform, package)), figure=True)
 
 
 @_REAL_CLI_SKIP

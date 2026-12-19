@@ -45,6 +45,8 @@ from pyxsd.providers.local import (
     run_local,
 )
 
+from ._cli_hook import _member_key
+
 if TYPE_CHECKING:
     from pyxsd.pipeline.resources import PipelineResource
 
@@ -76,7 +78,7 @@ _HOOK_DIR = ".pyxsd-cli-hook"
 _HOOK_MODULE = "_cli_hook"
 _SITECUSTOMIZE = "sitecustomize.py"
 _ACTIVE_NAME = "active"
-_RESERVED_NAMES = frozenset({_WRAPPER_NAME, _OUTPUT_NAME})
+_RESERVED_NAMES = frozenset({_WRAPPER_NAME, _OUTPUT_NAME, _HOOK_DIR})
 _CONVERSION_TIMEOUT_SECONDS = 60.0
 _PROBE_TIMEOUT_SECONDS = 5.0
 _MAX_STREAM_BYTES = 1 << 20
@@ -550,8 +552,7 @@ def _member_parts(uri: object) -> list[str]:
         or "\\" in uri
         or "\x00" in uri
         or any(part in {"", ".", ".."} for part in parts)
-        or uri in _RESERVED_NAMES
-        or parts[0] == _HOOK_DIR
+        or _member_key(uri).partition("/")[0] in _RESERVED_NAMES
     ):
         raise AdapterExecutionError(
             f"WeasyPrint CLI refused unsafe resource URI for staging: {uri!r}; "

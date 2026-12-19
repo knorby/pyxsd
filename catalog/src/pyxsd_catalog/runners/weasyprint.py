@@ -70,8 +70,8 @@ def _check_base_uri(base_uri: str, document_uri: str) -> None:
     """
     if _URL_CONTROL.search(base_uri):
         raise ProtocolError("invalid-request")
-    parts = urlsplit(base_uri)
     try:
+        parts = urlsplit(base_uri)
         _ = parts.port
     except ValueError as exc:
         raise ProtocolError("invalid-request") from exc

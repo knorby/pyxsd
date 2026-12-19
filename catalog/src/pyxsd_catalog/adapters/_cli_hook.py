@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unicodedata import normalize
 from urllib.parse import unquote, urlsplit
 
 __all__ = ["PackageUrlDenied", "configure", "install", "resolve"]
@@ -45,11 +46,16 @@ class _Staged:
     primary_url: str
     base_uri: str
     origin: tuple[str, str | None, int | None]
-    members: Mapping[str, str | None]
+    members: Mapping[str, tuple[str, str | None]]
     activation: tuple[str, str] | None = None
 
 
 _state: _Staged | None = None
+
+
+def _member_key(uri: str) -> str:
+    """Match ResourceBag's member key without importing core in the CLI."""
+    return normalize("NFKC", uri).casefold()
 
 
 def _origin(parts: Any) -> tuple[str, str | None, int | None]:
@@ -101,7 +107,8 @@ def configure(
     root = Path(workspace).resolve()
     # Inspection guarantees the logical base path identifies the primary member.
     primary = root / unquote(base.path.removeprefix("/"))
-    _state = _Staged(root, primary.as_uri(), base_uri, _origin(base), dict(members), activation)
+    index = {_member_key(uri): (uri, media_type) for uri, media_type in members.items()}
+    _state = _Staged(root, primary.as_uri(), base_uri, _origin(base), index, activation)
 
 
 def _member_path(path: str) -> str | None:
@@ -155,8 +162,10 @@ def _resolve_member(url: str) -> tuple[Path, str | None] | None:
             raise PackageUrlDenied(f"refused cross-origin file URL: {url!r}")
         return None
     relative = _member_path(parts.path)
-    if relative is not None and relative in state.members:
-        return state.workspace / relative, state.members[relative]
+    member = state.members.get(_member_key(relative)) if relative is not None else None
+    if member is not None:
+        uri, media_type = member
+        return state.workspace / uri, media_type
     raise PackageUrlDenied(f"refused packaged URL outside the staged members: {url!r}")
 
 

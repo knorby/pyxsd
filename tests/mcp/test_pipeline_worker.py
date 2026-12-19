@@ -1642,6 +1642,45 @@ def test_xhtml_package_intake_resolves_a_query_stylesheet_by_path(tmp_path):
     assert b'href="styles/site.css?v=2"' in inspect_xhtml_package(built.document).primary_bytes
 
 
+@pytest.mark.parametrize(
+    ("href", "canonical_path"),
+    [
+        ("STYLES/stra%C3%9Fe.css", "styles/strasse.css"),
+        ("styles/%EF%BD%93ite.css", "styles/site.css"),
+    ],
+    ids=["casefold", "compatibility"],
+)
+def test_xhtml_package_intake_uses_the_canonical_stylesheet(tmp_path, href, canonical_path):
+    # Two names for the same captured member still select exactly one stylesheet.
+    link = f'<link rel="stylesheet" href="{href}"/>'.encode()
+    xml = PACKAGE_XHTML.replace(STYLESHEET_LINK, link).replace(
+        b"</head>", f'<link rel="stylesheet" href="{href}?v=2"/></head>'.encode()
+    )
+    built, _, _ = build_package(
+        tmp_path,
+        xhtml=xml,
+        members=("guide.xhtml", canonical_path, "assets/images/figure.svg"),
+        files={f"docs/{canonical_path}": SITE_CSS},
+    )
+    assert built.intake_error is None
+    snapshot = inspect_xhtml_package(built.document)
+    assert list(package_members_of(built)) == [
+        "guide.xhtml",
+        canonical_path,
+        "assets/images/figure.svg",
+    ]
+    assert snapshot.primary_bytes.count(b'rel="stylesheet"') == 1
+    assert f'href="{href}"'.encode() in snapshot.primary_bytes
+
+
+@pytest.mark.parametrize("href", [b"%EF%BC%8Fstyles/site.css", b"styles/%ff.css"])
+def test_xhtml_package_intake_does_not_match_an_unsafe_stylesheet(tmp_path, href):
+    xml = PACKAGE_XHTML.replace(b"styles/site.css", href)
+    built, _, _ = build_package(tmp_path, xhtml=xml)
+    assert built.intake_error.fault.code == "invalid_package"
+    assert "no captured package member" in str(built.intake_error)
+
+
 def test_xhtml_package_intake_matches_persistent_head_stylesheet_by_link(tmp_path):
     # A shared href on an alternate link or an unrelated rel="alternate"
     # element must not hide the persistent head stylesheet.

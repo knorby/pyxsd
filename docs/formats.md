@@ -271,8 +271,10 @@ The package retains a fresh XHTML tree and its primary bytes together. The
 primary uses XHTML 5, UTF-8 with a BOM, and no XML declaration. Editing the
 tree requires recomposition: `inspect_xhtml_package` rejects stale bytes. The
 document member and logical base identify the same path; neither is a
-filesystem staging location. References resolve against their owning response
-URI, so a stylesheet at `styles/site.css` can refer to `../assets/figure.svg`.
+filesystem staging location. The caller-selected logical base is authoritative.
+Composition and package inspection reject XHTML `<base>` elements. References
+resolve against their owning response URI, so a stylesheet at `styles/site.css`
+can refer to `../assets/figure.svg`.
 Inspection covers literal asset attributes and literal `url()` and `@import`
 references in linked UTF-8 stylesheets. It does not evaluate CSS escapes,
 inline CSS, or responsive image lists. Unresolved references at

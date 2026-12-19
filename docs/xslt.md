@@ -472,9 +472,11 @@ encoded = encode_xdm(
 )  # b"\xef\xbb\xbf42"
 ```
 
-Neither function performs file or network I/O. Invalid parameters, unsupported
-methods or versions, sequences disallowed by the selected method, and
-characters unrepresentable in the requested encoding raise
+Neither function performs file or network I/O. A top-level `parameters` argument
+other than `None`, a `SerializationParameters` instance, or a mapping raises
+`TypeError`. Invalid parameter values, unsupported methods or versions,
+sequences disallowed by the selected method, and characters unrepresentable
+in the requested encoding raise
 `XsltSerializationError` with the same validation and error codes as
 stylesheet output. The internal `pyxsd.xslt.serialization` modules and their
 classes remain private and are not part of the supported API.

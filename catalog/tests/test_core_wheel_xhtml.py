@@ -165,7 +165,10 @@ def test_publication_imports_use_public_core_modules(filename: str) -> None:
     assert_public_core_imports(path.read_text(encoding="utf-8"), filename)
 
 
-@pytest.mark.skipif(not os.environ.get("PYXSD_WHEEL"), reason="set PYXSD_WHEEL for wheel proof")
+@pytest.mark.skipif(
+    not (os.environ.get("PYXSD_WHEEL") and os.environ.get("PYXSD_CATALOG_WHEEL")),
+    reason="set both PYXSD_WHEEL and PYXSD_CATALOG_WHEEL for wheel proof",
+)
 def test_xhtml_publication_from_wheels(tmp_path: Path) -> None:
     core_wheel = Path(os.environ["PYXSD_WHEEL"]).resolve(strict=True)
     catalog_wheel = Path(os.environ["PYXSD_CATALOG_WHEEL"]).resolve(strict=True)
