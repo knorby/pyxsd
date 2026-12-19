@@ -13,12 +13,14 @@ pytest.importorskip("anyio")
 import anyio
 
 from pydantic import ValidationError
+from pyxsd.formats.xhtml import inspect_xhtml_package
 from pyxsd.mcp.captures import CaptureFile, InputCapture, InputPolicyError
 from pyxsd.mcp.config import Limits
 from pyxsd.mcp.contracts import FileRef
 from pyxsd.mcp.errors import ToolError
 from pyxsd.mcp.pipeline_contracts import PipelineConfig
 from pyxsd.mcp.pipeline_worker import (
+    _build_scene,
     _CapturePolicy,
     _ScopedDirectory,
     _to_fault,
@@ -27,6 +29,8 @@ from pyxsd.mcp.pipeline_worker import (
 )
 from pyxsd.mcp.worker_protocol import PipelineOperation
 from pyxsd.mcp.workers import WorkerPool, capture_to_wire
+from pyxsd.pipeline.documents import DocumentProvenance
+from pyxsd.pipeline.values import FormatRef, SourceRef
 from pyxsd.resource_policy import ResourcePolicyError
 
 XSD_BYTES = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -1304,3 +1308,339 @@ def test_direct_enforced_limits_surface_bounds(tmp_path):
     assert result["inspection"]["source"]["source_id"] == "invoice.xml"
     result = direct(make_operation(scene, make_config(scene), "inspect"))
     assert result["inspection"]["associations"]["total_associations"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Raw XHTML resource-package intake
+# ---------------------------------------------------------------------------
+
+XHTML_PACKAGE_ID = "catalog:demo/format/xhtml-package@1"
+DATA_PACKAGE_ID = "catalog:demo/format/data-package@1"
+PACKAGE_XHTML = b"""<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Guide</title>
+<link rel="stylesheet" type="text/css" href="styles/site.css"/>
+</head><body><article><p>Guide</p><img src="assets/images/figure.svg" alt=""/></article></body></html>"""
+STYLESHEET_LINK = b'<link rel="stylesheet" type="text/css" href="styles/site.css"/>'
+ALTERNATE_LINK = b'<link rel="alternate stylesheet" type="text/css" href="styles/print.css"/>'
+SITE_CSS = (
+    b"@page { size: 8cm 8cm; }\narticle { background-image: url('../assets/images/figure.svg'); }\n"
+)
+PRINT_CSS = b"@page { margin: 4mm; }\n"
+FIGURE_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8"/></svg>'
+)
+PACKAGE_MEMBERS = ("guide.xhtml", "styles/site.css", "assets/images/figure.svg")
+PACKAGE_FORMAT = FormatRef(
+    "application/vnd.pyxsd.xhtml-package",
+    catalog_id=XHTML_PACKAGE_ID,
+    representation="resource-package",
+)
+
+
+def package_manifest(members, *, extra=""):
+    declared = ", ".join(f'"{member}"' for member in members)
+    return (
+        "\ncatalog_version = 1\n"
+        'namespace = "demo"\n'
+        'manifest_revision = "1"\n\n'
+        "[formats.xhtml-package]\n"
+        'revision = "1"\n'
+        'representation = "resource-package"\n'
+        'media_type = "application/vnd.pyxsd.xhtml-package"\n'
+        f"package_members = [{declared}]\n" + extra
+    ).encode()
+
+
+def package_scene(
+    tmp_path,
+    *,
+    name="capture",
+    document="docs/guide.xhtml",
+    xhtml=PACKAGE_XHTML,
+    members=PACKAGE_MEMBERS,
+    files=None,
+    extra="",
+    source_format=XHTML_PACKAGE_ID,
+    **config_fields,
+):
+    """A capture holding one raw package beside the workspace catalog.
+
+    The document sits in ``docs/`` so its members are nested below that
+    directory. A ``None`` file content leaves the member absent.
+    """
+    contents = {
+        "catalog.toml": package_manifest(members, extra=extra),
+        document: xhtml,
+        "docs/styles/site.css": SITE_CSS,
+        "docs/assets/images/figure.svg": FIGURE_SVG,
+    }
+    contents.update(files or {})
+    contents = {path: data for path, data in contents.items() if data is not None}
+    scene = make_scene(
+        tmp_path,
+        name=name,
+        files=contents,
+        drop=("invoice.xml", "invoice.xsd", "view.xsl", "hint.xsd"),
+    )
+    config = make_config(scene, document=document, source_format=source_format, **config_fields)
+    return scene, config
+
+
+def build_package(tmp_path, **kwargs):
+    """Build the worker scene for one captured package."""
+    scene, config = package_scene(tmp_path, **kwargs)
+    built = _build_scene(make_operation(scene, config, "inspect"), Limits(enforced=True, workers=1))
+    return built, scene, config
+
+
+def package_members_of(scene):
+    return {member.uri: member.read_bytes() for member in scene.document.resources.resources}
+
+
+def test_xhtml_package_intake_composes_one_coherent_package(tmp_path):
+    built, _scene, _config = build_package(tmp_path)
+    assert built.intake_error is None
+    package = built.document
+    # The retained tree and the primary bytes agree, and the primary member
+    # is the fixed serialization rather than the raw captured file.
+    inspection = inspect_xhtml_package(package)
+    assert inspection.member_path == "guide.xhtml"
+    assert inspection.primary_bytes.startswith(b"\xef\xbb\xbf<!DOCTYPE html>")
+    assert inspection.primary_bytes != PACKAGE_XHTML
+    assert package_members_of(built) == {
+        "guide.xhtml": inspection.primary_bytes,
+        "styles/site.css": SITE_CSS,
+        "assets/images/figure.svg": FIGURE_SVG,
+    }
+    assert package.format == PACKAGE_FORMAT
+    # The logical base is the reserved default under the declared member; the
+    # workspace pseudo-path survives only as the parent provenance.
+    source = package.provenance.source
+    assert source.base_uri == "https://pyxsd.invalid/guide.xhtml"
+    assert source.source_id == "https://pyxsd.invalid/guide.xhtml"
+    assert source.sha256 == sha(inspection.primary_bytes)
+    (parent,) = package.provenance.parents
+    assert parent.source == SourceRef(
+        "docs/guide.xhtml", "/workspace/docs/guide.xhtml", sha(PACKAGE_XHTML)
+    )
+    assert parent.parents == ()
+
+
+def test_xhtml_package_intake_preserves_an_explicit_absolute_base(tmp_path):
+    built, _scene, _config = build_package(
+        tmp_path, document_base_uri="https://docs.example/guide.xhtml"
+    )
+    assert built.intake_error is None
+    assert inspect_xhtml_package(built.document).base_uri == "https://docs.example/guide.xhtml"
+    # A base that is not absolute is never the package's logical base.
+    built, _scene, _config = build_package(
+        tmp_path, name="relative", document_base_uri="/workspace/docs/guide.xhtml"
+    )
+    assert built.intake_error is None
+    assert inspect_xhtml_package(built.document).base_uri == "https://pyxsd.invalid/guide.xhtml"
+
+
+def test_xhtml_package_intake_rejects_an_explicit_base_for_another_member(tmp_path):
+    built, _scene, _config = build_package(
+        tmp_path, document_base_uri="https://docs.example/docs/guide.xhtml"
+    )
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert "could not be composed" in str(error)
+    assert "supply an absolute URI for the member" in str(error)
+    assert error.fault.details["member_path"] == "guide.xhtml"
+
+
+NO_STYLESHEET_LINK = PACKAGE_XHTML.replace(STYLESHEET_LINK, b"")
+
+
+@pytest.mark.parametrize(
+    ("xhtml", "files", "fragment", "captured", "stylesheets"),
+    [
+        (
+            PACKAGE_XHTML,
+            {"docs/styles/site.css": None},
+            "links stylesheet 'styles/site.css' but no captured package member "
+            "has that path; add the stylesheet beside the document and declare it "
+            "in the format's package_members",
+            ["guide.xhtml", "assets/images/figure.svg"],
+            ["styles/site.css"],
+        ),
+        (
+            NO_STYLESHEET_LINK,
+            {},
+            "links no stylesheet; link the package stylesheet from the document head",
+            list(PACKAGE_MEMBERS),
+            [],
+        ),
+    ],
+    ids=["absent-stylesheet", "no-stylesheet-link"],
+)
+def test_xhtml_package_intake_defers_a_missing_stylesheet_error_to_the_run(
+    tmp_path, xhtml, files, fragment, captured, stylesheets
+):
+    built, scene, config = build_package(tmp_path, xhtml=xhtml, files=files, target_format=PDF_ID)
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert f"document 'docs/guide.xhtml' {fragment}" in str(error)
+    assert error.fault.details == {
+        "document": "docs/guide.xhtml",
+        "format": XHTML_PACKAGE_ID,
+        "members": captured,
+        "stylesheets": stylesheets,
+    }
+    # The incomplete package keeps its raw tree for inspection and route
+    # listing; nothing is guessed or composed.
+    assert package_members_of(built)["guide.xhtml"] == xhtml
+    assert direct(make_operation(scene, config, "inspect"))["action"] == "inspect"
+    # Executing it fails with the located error and writes nothing.
+    output = scoped(tmp_path)
+    run = make_operation(
+        scene,
+        config,
+        "run",
+        route_id="route-" + "a" * 64,
+        outputs=("guide.pdf",),
+        output_directory=str(output),
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(run)
+    assert raised.value.fault.code == "invalid_package"
+    assert raised.value.fault.message == error.fault.message
+    assert list(output.iterdir()) == []
+
+
+def test_xhtml_package_intake_reports_ambiguous_linked_stylesheets(tmp_path):
+    xhtml = PACKAGE_XHTML.replace(
+        STYLESHEET_LINK,
+        b'<link rel="stylesheet" type="text/css" href="styles/print.css"/>\n' + STYLESHEET_LINK,
+    )
+    built, _scene, _config = build_package(
+        tmp_path,
+        xhtml=xhtml,
+        files={"docs/styles/print.css": PRINT_CSS},
+        members=("guide.xhtml", "styles/site.css", "styles/print.css", "assets/images/figure.svg"),
+    )
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert (
+        "document 'docs/guide.xhtml' links 2 package stylesheets: 'styles/print.css', "
+        "'styles/site.css'; link exactly one stylesheet"
+    ) in str(error)
+    assert error.fault.details["stylesheets"] == ["styles/print.css", "styles/site.css"]
+
+
+def test_xhtml_package_intake_keeps_an_alternate_stylesheet_as_an_asset(tmp_path):
+    built, _scene, _config = build_package(
+        tmp_path,
+        xhtml=PACKAGE_XHTML.replace(STYLESHEET_LINK, ALTERNATE_LINK + b"\n" + STYLESHEET_LINK),
+        files={"docs/styles/print.css": PRINT_CSS},
+        members=("guide.xhtml", "styles/site.css", "styles/print.css", "assets/images/figure.svg"),
+    )
+    assert built.intake_error is None
+    inspection = inspect_xhtml_package(built.document)
+    assert [(reference.href, reference.member_path) for reference in inspection.references] == [
+        ("styles/print.css", "styles/print.css"),
+        ("styles/site.css", "styles/site.css"),
+        ("assets/images/figure.svg", "assets/images/figure.svg"),
+        ("../assets/images/figure.svg", "assets/images/figure.svg"),
+    ]
+    assert b'rel="alternate stylesheet"' in inspection.primary_bytes
+    assert package_members_of(built)["styles/print.css"] == PRINT_CSS
+
+
+def test_xhtml_package_intake_never_adopts_an_external_or_query_stylesheet(tmp_path):
+    # A cross-origin stylesheet link is preserved as a document reference,
+    # never treated as a captured member.
+    external = b'<link rel="stylesheet" type="text/css" href="https://styles.example/site.css"/>'
+    built, _scene, _config = build_package(
+        tmp_path, xhtml=PACKAGE_XHTML.replace(STYLESHEET_LINK, STYLESHEET_LINK + b"\n" + external)
+    )
+    assert built.intake_error is None
+    assert (
+        b'href="https://styles.example/site.css"'
+        in inspect_xhtml_package(built.document).primary_bytes
+    )
+    # A query string names no package member either.
+    query = PACKAGE_XHTML.replace(b'href="styles/site.css"', b'href="styles/site.css?v=2"')
+    built, _scene, _config = build_package(tmp_path, name="query", xhtml=query)
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert (
+        "links stylesheet 'styles/site.css?v=2' but no captured package member has that path"
+        in str(error)
+    )
+
+
+def test_xhtml_package_intake_accepts_repeated_links_to_one_stylesheet(tmp_path):
+    link = b'<link rel="stylesheet" type="text/css" href="styles/site.css"/>'
+    built, _scene, _config = build_package(
+        tmp_path, xhtml=PACKAGE_XHTML.replace(b"</head>", link + b"</head>")
+    )
+    assert built.intake_error is None
+    primary = inspect_xhtml_package(built.document).primary_bytes
+    assert primary.count(b'href="styles/site.css"') == 1
+
+
+def test_xhtml_package_intake_requires_a_declared_primary_member(tmp_path):
+    built, _scene, _config = build_package(tmp_path, members=("styles/site.css",))
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert (
+        "document 'docs/guide.xhtml' is not a declared member of its package format; "
+        "declare 'guide.xhtml' in package_members"
+    ) in str(error)
+
+
+def test_xhtml_package_intake_skips_members_the_capture_lacks(tmp_path):
+    built, _scene, _config = build_package(tmp_path, members=(*PACKAGE_MEMBERS, "assets/logo.svg"))
+    assert built.intake_error is None
+    assert list(package_members_of(built)) == list(PACKAGE_MEMBERS)
+
+
+def test_xhtml_package_intake_reports_why_composition_failed(tmp_path):
+    # The stylesheet is linked, but outside the head composition requires.
+    built, _scene, _config = build_package(
+        tmp_path,
+        xhtml=b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        + STYLESHEET_LINK
+        + b"<p>Guide</p></body></html>",
+    )
+    error = built.intake_error
+    assert error is not None and error.fault.code == "invalid_package"
+    assert "XHTML package for document 'docs/guide.xhtml' could not be composed" in str(error)
+    assert "supply an XHTML tree with a direct head element" in str(error)
+
+
+def test_non_xhtml_resource_package_keeps_its_raw_tree_and_members(tmp_path):
+    extra = (
+        "[formats.data-package]\n"
+        'revision = "1"\n'
+        'representation = "xdm-document"\n'
+        'media_type = "application/xml"\n'
+        'root_local_names = ["data"]\n'
+        'package_members = ["style.css"]\n'
+    )
+    raw = b"<data><item>1</item></data>"
+    for base in (None, "https://docs.example/input.xml"):
+        built, _scene, _config = build_package(
+            tmp_path,
+            name="capture" if base is None else "explicit",
+            document="input.xml",
+            xhtml=raw,
+            members=("style.css",),
+            files={
+                "style.css": b"body { color: teal }",
+                "docs/styles/site.css": None,
+                "docs/assets/images/figure.svg": None,
+            },
+            extra=extra,
+            source_format=DATA_PACKAGE_ID,
+            document_base_uri=base,
+        )
+        assert built.intake_error is None
+        document = built.document
+        assert document.provenance == DocumentProvenance(
+            SourceRef("input.xml", base or "/workspace/input.xml", sha(raw))
+        )
+        assert package_members_of(built) == {"style.css": b"body { color: teal }"}
+        assert document.xdm[0].root_element.string_value == "1"

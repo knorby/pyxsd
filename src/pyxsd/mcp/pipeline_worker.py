@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 from urllib.request import url2pathname
 from xml.etree import ElementTree as ET
 
@@ -53,13 +53,16 @@ if TYPE_CHECKING:
     from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.sources import ManifestOffer, ManifestStream
+    from pyxsd.formats.xhtml import XhtmlInspection
     from pyxsd.namespaces import NamespaceContext
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.facade import Pipeline
     from pyxsd.pipeline.formats import FormatSelection
     from pyxsd.pipeline.presentation import SurfaceLimits
-    from pyxsd.pipeline.values import FormatRef
+    from pyxsd.pipeline.resources import ResourceBag
+    from pyxsd.pipeline.values import FormatRef, SourceRef
     from pyxsd.resource_policy import ResourceData, ResourcePurpose
+    from pyxsd.xdm.nodes import XdmNode
 
     from .execution import ProviderEnvironmentSlice
 
@@ -71,6 +74,10 @@ _PACKAGE_MEDIA_TYPES = {
     ".css": "text/css",
     ".svg": "image/svg+xml",
 }
+# The reserved origin pyxsd.formats.xhtml uses for a package's logical base.
+_XHTML_PACKAGE_ORIGIN = "https://pyxsd.invalid/"
+# XHTML attribute names are unqualified; only element names are namespaced.
+_HREF = "href"
 
 _POLICY_CODES = {
     "schema_limit": "limit_exceeded",
@@ -223,6 +230,7 @@ class _Scene:
     catalog_policy: CatalogResourcePolicy
     pipeline: Pipeline
     document: PipelineDocument
+    intake_error: ToolError | None = None
 
 
 def _bounded_message(message: str, limits: Limits) -> str:
@@ -334,7 +342,15 @@ def _format_ref(catalog: Catalog, value: str | CatalogRef) -> FormatRef:
 
 def _load_document(
     policy: _CapturePolicy, config: PipelineConfig, catalog: Catalog
-) -> PipelineDocument:
+) -> tuple[PipelineDocument, ToolError | None]:
+    """Return the captured source document and the package error deferred to it.
+
+    A raw XHTML resource package is composed into one inspected snapshot here,
+    so no renderer transport serializes the captured file on its own. When that
+    package cannot be composed the raw document is returned together with a
+    located error; the caller raises it for an action that would execute the
+    document, while inspection and route listing still work.
+    """
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
     from pyxsd.xdm import as_xdm
@@ -352,8 +368,9 @@ def _load_document(
     base = config.document_base_uri or f"/workspace/{config.document.path}"
     source = SourceRef(config.document.path, base, config.document_digest)
     if declared is not None and declared.representation == "binary":
-        return PipelineDocument(
-            as_xdm(data.content), declared, provenance=DocumentProvenance(source)
+        return (
+            PipelineDocument(as_xdm(data.content), declared, provenance=DocumentProvenance(source)),
+            None,
         )
     fmt = declared or FormatRef("application/xml", representation="xdm-document")
     try:
@@ -364,40 +381,192 @@ def _load_document(
                 "invalid_xml", "pipeline source document is not well-formed XML"
             ) from None
         fallback = declared or FormatRef("application/octet-stream", representation="binary")
-        return PipelineDocument(
-            as_xdm(data.content), fallback, provenance=DocumentProvenance(source)
+        return (
+            PipelineDocument(as_xdm(data.content), fallback, provenance=DocumentProvenance(source)),
+            None,
         )
-    resources = None
-    if package_members:
-        # A declared resource package carries its members beside the
-        # document in the capture. Attach them as the document bag so
-        # every transport (in-process fetcher, prepared runner request,
-        # confined CLI staging) resolves assets from the same verified
-        # captured bytes. Members the capture does not hold stay absent;
-        # adapters then fail that fetch closed instead of reading the
-        # host filesystem.
-        from pyxsd.pipeline.resources import PipelineResource, ResourceBag
+    provenance = DocumentProvenance(source)
+    if not package_members:
+        return PipelineDocument((tree,), fmt, provenance=provenance), None
+    resources = _capture_package(policy, config, package_members, source)
+    document = PipelineDocument((tree,), fmt, provenance=provenance, resources=resources)
+    try:
+        return _compose_captured_xhtml(document, resources, config, fmt), None
+    except ToolError as error:
+        # Inspection and route listing still work on the raw document; the
+        # error is raised for an action that would execute it.
+        return document, error
 
-        directory = PurePosixPath(config.document.path).parent
-        members = []
-        for member in package_members:
-            try:
-                captured = policy.read(str(directory / member), base=None, purpose="instance")
-            except (FileNotFoundError, InputPolicyError):
-                continue
-            members.append(
-                PipelineResource.from_bytes(
-                    member,
-                    captured.content,
-                    media_type=_PACKAGE_MEDIA_TYPES.get(
-                        Path(member).suffix.lower(), "application/octet-stream"
-                    ),
-                    origin=source,
-                )
+
+def _capture_package(
+    policy: _CapturePolicy,
+    config: PipelineConfig,
+    package_members: tuple[str, ...],
+    source: SourceRef,
+) -> ResourceBag:
+    """Attach the declared package members the capture holds beside the document.
+
+    Every transport (in-process fetcher, prepared runner request, confined CLI
+    staging) then resolves assets from the same verified captured bytes.
+    Members the capture does not hold stay absent; adapters fail that fetch
+    closed instead of reading the host filesystem.
+    """
+    from pyxsd.pipeline.resources import PipelineResource, ResourceBag
+
+    directory = PurePosixPath(config.document.path).parent
+    members = []
+    for member in package_members:
+        try:
+            captured = policy.read(str(directory / member), base=None, purpose="instance")
+        except (FileNotFoundError, InputPolicyError):
+            continue
+        members.append(
+            PipelineResource.from_bytes(
+                member,
+                captured.content,
+                media_type=_PACKAGE_MEDIA_TYPES.get(
+                    Path(member).suffix.lower(), "application/octet-stream"
+                ),
+                origin=source,
             )
-        resources = ResourceBag(members)
-    return PipelineDocument(
-        (tree,), fmt, provenance=DocumentProvenance(source), resources=resources
+        )
+    return ResourceBag(members)
+
+
+def _rel_tokens(node: XdmNode) -> list[str]:
+    rel = node.attribute("rel")
+    return [] if rel is None else rel.string_value.lower().split()
+
+
+def _stylesheet_links(inspection: XhtmlInspection) -> list[tuple[str, bool]]:
+    """Return ``(href, alternate)`` for each stylesheet link, in document order.
+
+    ``inspect_xhtml`` reports every stylesheet link. Composition preserves a
+    ``rel="alternate stylesheet"`` link instead of treating it as the package
+    stylesheet, so a link whose href carries an ``alternate`` rel token is
+    flagged here and is never a candidate.
+    """
+    alternate: set[str] = set()
+    for node in inspection.root.descendants:
+        if "alternate" not in _rel_tokens(node):
+            continue
+        for attribute in node.attributes:
+            if attribute.name == _HREF:
+                alternate.add(attribute.string_value)
+    return [
+        (reference.href, reference.href in alternate) for reference in inspection.stylesheet_links
+    ]
+
+
+def _compose_captured_xhtml(
+    document: PipelineDocument,
+    resources: ResourceBag,
+    config: PipelineConfig,
+    fmt: FormatRef,
+) -> PipelineDocument:
+    """Compose a raw XHTML resource package into one inspected snapshot.
+
+    The declared member that is the document becomes the primary. The one
+    captured stylesheet it links becomes the package stylesheet and every
+    other captured member an asset. An explicitly supplied absolute
+    ``document_base_uri`` stays the logical base; otherwise the reserved
+    default applies, never the ``/workspace/...`` capture pseudo-path. Another
+    resource-package format, whose document is not an XHTML ``html`` root,
+    is returned unchanged.
+
+    :raises ToolError: ``invalid_package`` when the linked stylesheet is
+        missing or ambiguous, the document is not a declared member, or
+        composition fails.
+    """
+    from pyxsd.formats.xhtml import XhtmlPackageError, compose_xhtml, inspect_xhtml
+
+    try:
+        inspection = inspect_xhtml(document)
+    except XhtmlPackageError:
+        return document
+    members = {resource.uri: resource for resource in resources.resources}
+    path = config.document.path
+    directory = PurePosixPath(path).parent
+    primary = next((name for name in members if directory / name == PurePosixPath(path)), None)
+    details: dict[str, JsonValue] = {
+        "document": path,
+        "format": str(fmt.catalog_id or fmt.media_type),
+        "members": _jsonable(list(members)),
+    }
+    if primary is None:
+        raise ToolError(
+            "invalid_package",
+            f"document {path!r} is not a declared member of its package format; "
+            f"declare {PurePosixPath(path).name!r} in package_members",
+            details=details,
+        )
+    explicit = config.document_base_uri
+    base_uri = explicit if explicit is not None and urlsplit(explicit).scheme else None
+    # References resolve below the package origin at the member's own path,
+    # whatever path an explicit base carries: composition validates that path
+    # against the member and reports a mismatch.
+    origin = urlsplit(base_uri if base_uri is not None else _XHTML_PACKAGE_ORIGIN)
+    base = origin._replace(path="/" + quote(primary), query="", fragment="").geturl()
+    linked: list[str] = []
+    unmatched: list[str] = []
+    for href, alternate in _stylesheet_links(inspection):
+        if alternate:
+            continue
+        reference = href.strip()
+        target = urlsplit(reference if urlsplit(reference).scheme else urljoin(base, reference))
+        member = None
+        if (target.scheme.lower(), target.netloc.lower()) == (
+            origin.scheme.lower(),
+            origin.netloc.lower(),
+        ) and not target.query:
+            member = unquote(target.path.removeprefix("/"))
+        if member is not None and member in members and member != primary:
+            if member not in linked:
+                linked.append(member)
+        else:
+            unmatched.append(href)
+    if len(linked) > 1:
+        names = ", ".join(repr(member) for member in linked)
+        raise ToolError(
+            "invalid_package",
+            f"document {path!r} links {len(linked)} package stylesheets: {names}; "
+            "link exactly one stylesheet and import the others from it",
+            details={**details, "stylesheets": _jsonable(linked)},
+        )
+    if not linked:
+        raise ToolError(
+            "invalid_package",
+            _missing_stylesheet_message(path, unmatched),
+            details={**details, "stylesheets": _jsonable(unmatched)},
+        )
+    (stylesheet,) = linked
+    try:
+        return compose_xhtml(
+            document,
+            document_uri=primary,
+            stylesheet=members[stylesheet],
+            assets=tuple(
+                resource for name, resource in members.items() if name not in (primary, stylesheet)
+            ),
+            base_uri=base_uri,
+            output_format=fmt,
+        )
+    except XhtmlPackageError as exc:
+        raise ToolError(
+            "invalid_package",
+            f"XHTML package for document {path!r} could not be composed: {exc}",
+            details={**details, "member_path": exc.member_path},
+        ) from exc
+
+
+def _missing_stylesheet_message(path: str, unmatched: list[str]) -> str:
+    if not unmatched:
+        return f"document {path!r} links no stylesheet; link the package stylesheet from the document head"
+    names = ", ".join(repr(href) for href in unmatched)
+    kind = "stylesheet" if len(unmatched) == 1 else "stylesheets"
+    return (
+        f"document {path!r} links {kind} {names} but no captured package member has that path; "
+        "add the stylesheet beside the document and declare it in the format's package_members"
     )
 
 
@@ -523,7 +692,7 @@ def _build_scene(
         resource_policy=catalog_policy,
         _trusted_formula_probes=trusted,
     )
-    document = _load_document(policy, config, catalog)
+    document, intake_error = _load_document(policy, config, catalog)
     return _Scene(
         operation=operation,
         limits=limits,
@@ -534,6 +703,7 @@ def _build_scene(
         catalog_policy=catalog_policy,
         pipeline=pipeline,
         document=document,
+        intake_error=intake_error,
     )
 
 
@@ -805,6 +975,10 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
     from pyxsd.pipeline.routes import RoutePlanningError
 
     config = operation.config
+    if scene.intake_error is not None:
+        # A package that could not be composed is never executed, however its
+        # routes were listed.
+        raise scene.intake_error
     source = _select_source(scene)
     settings = _settings(config, "off")
     profile = _profile_arg(config)
