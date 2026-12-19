@@ -35,6 +35,18 @@ XHTML_LEGACY = (
 )
 
 
+def test_xslt_serialization_guide_example() -> None:
+    guide = Path(__file__).resolve().parents[2] / "docs" / "xslt.md"
+    source = guide.read_text(encoding="utf-8")
+    marker = "[example: xslt-serialization]: #\n```python\n"
+    assert marker in source
+    example = source.split(marker, 1)[1].split("\n```", 1)[0]
+    namespace = {}
+    exec(compile(example, str(guide), "exec"), namespace)
+    assert namespace["text"] == "hello"
+    assert namespace["encoded"] == b"\xef\xbb\xbf42"
+
+
 def test_public_encoding_uses_requested_bom_and_preserves_tree():
     encoded = encode_xdm(
         (document.root,),

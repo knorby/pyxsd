@@ -460,18 +460,16 @@ attribute names to values, or no parameters for the default XML output. Set
 contain more than one top-level element. The supported output methods are
 `xml`, `xhtml`, `html`, `text`, `json`, and `adaptive`.
 
+[example: xslt-serialization]: #
 ```python
 from pyxsd.xdm import XdmAtomic
 from pyxsd.xslt import SerializationParameters, encode_xdm, serialize_xdm
 
-assert serialize_xdm((XdmAtomic.string("hello"),), {"method": "text"}) == "hello"
-assert (
-    encode_xdm(
-        (XdmAtomic.integer(42),),
-        SerializationParameters(method="json", encoding="utf-8", byte_order_mark=True),
-    )
-    == b"\xef\xbb\xbf42"
-)
+text = serialize_xdm((XdmAtomic.string("hello"),), {"method": "text"})  # "hello"
+encoded = encode_xdm(
+    (XdmAtomic.integer(42),),
+    SerializationParameters(method="json", encoding="utf-8", byte_order_mark=True),
+)  # b"\xef\xbb\xbf42"
 ```
 
 Neither function performs file or network I/O. Invalid parameters, unsupported
