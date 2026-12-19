@@ -57,6 +57,32 @@ def frame_of(value):
     return json.dumps(value.model_dump(mode="json"), separators=(",", ":")).encode() + b"\n"
 
 
+def test_config_serializes_exact_catalog_overrides():
+    ids = (*(f"catalog:demo/format/name-{index}@1" for index in range(31)), TRANSFORM_ID)
+    original = operation(config=config(catalog_overrides=ids))
+    decoded = decode_operation(frame_of(original), max_bytes=None, role="clean")
+    assert isinstance(decoded, PipelineOperation)
+    assert decoded.config.catalog_overrides == ids
+    assert config().catalog_overrides == ()
+
+
+@pytest.mark.parametrize(
+    "ids, error_type",
+    [
+        ((FORMAT_ID, FORMAT_ID), "value_error"),
+        (("catalog:demo/format/ubl",), "string_pattern_mismatch"),
+        (("format/ubl@1",), "string_pattern_mismatch"),
+        ((f"{FORMAT_ID}\n",), "string_pattern_mismatch"),
+        ((42,), "string_type"),
+        (tuple(f"catalog:demo/format/name-{index}@1" for index in range(33)), "too_long"),
+    ],
+)
+def test_config_rejects_invalid_catalog_overrides(ids, error_type):
+    with pytest.raises(ValidationError) as exc:
+        config(catalog_overrides=ids)
+    assert exc.value.errors()[0]["type"] == error_type
+
+
 def test_config_defaults_are_strict_and_bounded():
     parsed = config()
     assert parsed.hints is None

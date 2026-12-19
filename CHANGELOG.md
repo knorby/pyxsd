@@ -106,6 +106,15 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   confined CLI, prepared-runner, and MCP paths consume the same inspected
   package bytes and resource policy. Legacy `xhtml-package@1` invoice bytes,
   members, provenance, and locks remain compatible.
+- [Local catalog extensions and schema-backed Pandoc XML](https://pyxsd.knorby.com/catalog.html):
+  explicitly select installed catalogs and override exact versioned IDs in
+  local sources through Python, the `pyxsd pipeline` CLI, and MCP without
+  persistent preferences; compose private formulas with official
+  implementations and review explicit lock changes. The official catalog adds
+  RELAX NG-validated Pandoc XML AST (`format/pandoc-ast@2`) transforms and an
+  XHTML-to-DOCX formula while keeping legacy JSON records. Supported facades
+  cover catalog adapter imports, and real-Pandoc plus isolated candidate-wheel
+  proofs run in CI.
 
 ### Changed
 

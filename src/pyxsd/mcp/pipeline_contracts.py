@@ -10,13 +10,15 @@ serialized program object can cross this boundary.
 import re
 from typing import Annotated
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AfterValidator, Field, field_validator, model_validator
 
 from .contracts import FileRef, Nonempty, WireModel
 
 __all__ = [
     "MAX_CANONICAL_ID_LENGTH",
     "MAX_OUTPUT_NAME_LENGTH",
+    "CatalogOverrides",
+    "CatalogRefId",
     "FormatCatalogId",
     "FormulaCatalogId",
     "ImplementationCatalogId",
@@ -51,6 +53,28 @@ _OUTPUT_NAME_RE = re.compile(_OUTPUT_NAME_PATTERN)
 
 def _catalog_id_pattern(kind: str) -> str:
     return rf"^catalog:{_TOKEN}/{kind}/{_TOKEN}@{_TOKEN}$"
+
+
+CatalogRefId = Annotated[
+    str,
+    Field(
+        pattern=_catalog_id_pattern(
+            "(?:resource|schema|format|profile|transform|provider|formula|implementation|requirement)"
+        ),
+        max_length=MAX_CANONICAL_ID_LENGTH,
+    ),
+]
+
+
+def _unique_overrides(ids: tuple[str, ...]) -> tuple[str, ...]:
+    if len(set(ids)) != len(ids):
+        raise ValueError("catalog_overrides must not contain duplicate IDs")
+    return ids
+
+
+CatalogOverrides = Annotated[
+    tuple[CatalogRefId, ...], Field(max_length=32), AfterValidator(_unique_overrides)
+]
 
 
 FormatCatalogId = Annotated[
@@ -132,6 +156,7 @@ class PipelineConfig(WireModel):
     document: FileRef
     document_digest: Digest
     catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=_MAX_MANIFESTS)] = ()
+    catalog_overrides: CatalogOverrides = ()
     document_base_uri: Annotated[str | None, Field(max_length=_DOCUMENT_BASE_URI_MAX)] = None
     source_format: FormatCatalogId | None = None
     target_format: FormatCatalogId | None = None

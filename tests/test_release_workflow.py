@@ -189,6 +189,21 @@ def test_suite_setup_is_scoped_to_the_group_that_needs_it():
             assert step["if"].startswith("matrix.group == 'examples'"), name
 
 
+def test_catalog_unit_tests_run_in_the_shared_python_matrix():
+    job = _workflow("ci.yml")["jobs"]["test"]
+    (step,) = (step for step in job["steps"] if step.get("name") == "Run catalog unit tests")
+    assert step["if"] == "matrix.group == 'data'"
+    assert "working-directory" not in step
+    command = step["run"]
+    assert command.startswith(
+        "uv run --locked --extra mcp --reinstall-package pyxsd-catalog pytest "
+    )
+    assert {
+        "catalog/tests/test_pandoc_formulas.py",
+        "catalog/tests/test_private_extension.py",
+    } <= set(command.split())
+
+
 @pytest.mark.parametrize("filename", ["ci.yml", "release.yml"])
 def test_distribution_checks_run_the_offline_xslt_install_test(filename):
     steps = [

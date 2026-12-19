@@ -33,6 +33,8 @@ from .inputs import SessionInputs
 from .output_store import OutputRef, OutputStore
 from .pagination import PageTokens
 from .pipeline_contracts import (
+    CatalogOverrides,
+    CatalogRefId,
     FormatCatalogId,
     FormulaCatalogId,
     ImplementationCatalogId,
@@ -68,16 +70,6 @@ _TOKEN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _MAX_MANIFESTS = 32
 _MAX_REFS = 32
 
-CatalogRefId = Annotated[
-    str,
-    Field(
-        pattern=(
-            rf"^catalog:{_TOKEN}/(?:resource|schema|format|profile|transform|provider"
-            rf"|formula|implementation|requirement)/{_TOKEN}@{_TOKEN}$"
-        ),
-        max_length=256,
-    ),
-]
 ProviderCatalogId = Annotated[
     str,
     Field(
@@ -102,6 +94,7 @@ CatalogKindValue = Literal[
 class _CatalogRequest(WireModel):
     workspace_id: Nonempty
     catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=_MAX_MANIFESTS)] = ()
+    catalog_overrides: CatalogOverrides = ()
 
 
 class CatalogRecordsRequest(_CatalogRequest):
@@ -154,6 +147,7 @@ class _PipelineRequest(WireModel):
     workspace_id: Nonempty
     document: FileRef
     catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=_MAX_MANIFESTS)] = ()
+    catalog_overrides: CatalogOverrides = ()
     source_format: FormatCatalogId | None = None
     hints: HintModeValue | None = None
     group: Annotated[str | None, Field(min_length=1, max_length=256)] = None
@@ -241,10 +235,9 @@ def _artifact(reference: OutputRef) -> ArtifactRef:
 class _BytesSource:
     """Catalog source yielding exact manifest snapshots already verified."""
 
-    overrides: tuple[str, ...] = ()
-
-    def __init__(self, offers: Iterable[Any]) -> None:
+    def __init__(self, offers: Iterable[Any], overrides: tuple[str, ...]) -> None:
         self._offers = tuple(offers)
+        self.overrides = overrides
 
     def manifests(self) -> Iterator[Any]:
         return iter(self._offers)
@@ -334,7 +327,9 @@ class PipelineService:
             total=total,
         )
 
-    def _build_catalog(self, capture: InputCapture, manifests: tuple[FileRef, ...]) -> Any:
+    def _build_catalog(
+        self, capture: InputCapture, manifests: tuple[FileRef, ...], overrides: CatalogOverrides
+    ) -> Any:
         from pyxsd.catalog.registry import Catalog
         from pyxsd.catalog.sources import ManifestOffer
 
@@ -349,7 +344,7 @@ class PipelineService:
                         base_directory=str((capture.root / ref.path).parent),
                     )
                 )
-        catalog = Catalog.discover(sources=[_BytesSource(offers)])
+        catalog = Catalog.discover(sources=[_BytesSource(offers, overrides)])
         check_workspace_catalog(catalog, [offer.source_id for offer in offers])
         return catalog
 
@@ -528,7 +523,7 @@ class PipelineService:
     ) -> AsyncIterator[tuple[CatalogCacheGrant, tuple[ProviderEnvironmentSlice, ...]]]:
         try:
             catalog = await anyio.to_thread.run_sync(
-                self._build_catalog, capture, config.catalog_manifests
+                self._build_catalog, capture, config.catalog_manifests, config.catalog_overrides
             )
         except BaseException as exc:
             raise _fault(exc) from exc
@@ -551,7 +546,9 @@ class PipelineService:
         try:
             from pyxsd.pipeline_cli import _record_dict
 
-            catalog = self._build_catalog(capture, request.catalog_manifests)
+            catalog = self._build_catalog(
+                capture, request.catalog_manifests, request.catalog_overrides
+            )
             if request.action == "show":
                 if request.ref is None:
                     raise ToolError("invalid_argument", "Showing a record requires ref")
@@ -582,7 +579,9 @@ class PipelineService:
             from pyxsd.pipeline_cli import _probe_dict, _record_dict
             from pyxsd.providers.registry import ProviderRegistry
 
-            catalog = self._build_catalog(capture, request.catalog_manifests)
+            catalog = self._build_catalog(
+                capture, request.catalog_manifests, request.catalog_overrides
+            )
             registry = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
             for record in catalog.records.values():
                 if isinstance(record, ProviderRecord) and "transform.xslt" in (record.capabilities):
@@ -628,7 +627,9 @@ class PipelineService:
         self, capture: InputCapture, request: CatalogFetchRequest
     ) -> dict[str, JsonValue]:
         try:
-            catalog = self._build_catalog(capture, request.catalog_manifests)
+            catalog = self._build_catalog(
+                capture, request.catalog_manifests, request.catalog_overrides
+            )
             views = self._fetch_views(
                 catalog, list(request.refs), allow_network=request.allow_network
             )
@@ -650,7 +651,9 @@ class PipelineService:
         try:
             from pyxsd.catalog.records import ResourceRecord, SchemaRecord
 
-            catalog = self._build_catalog(capture, request.catalog_manifests)
+            catalog = self._build_catalog(
+                capture, request.catalog_manifests, request.catalog_overrides
+            )
             entries: list[dict[str, JsonValue]] = []
             for ref in request.refs:
                 record = catalog.resolve(ref)
@@ -704,7 +707,9 @@ class PipelineService:
         try:
             from pyxsd.catalog.lock import CatalogLock, select_lock
 
-            catalog = self._build_catalog(capture, request.catalog_manifests)
+            catalog = self._build_catalog(
+                capture, request.catalog_manifests, request.catalog_overrides
+            )
             if request.action == "create":
                 formula = request.formula
                 if request.profile is not None and formula is not None:
@@ -847,6 +852,7 @@ class PipelineService:
                 document=request.document,
                 document_digest=entries[request.document.path].digest,
                 catalog_manifests=request.catalog_manifests,
+                catalog_overrides=request.catalog_overrides,
                 document_base_uri=request.document_base_uri,
                 source_format=request.source_format,
                 target_format=getattr(request, "target_format", None),

@@ -7,13 +7,21 @@ import json
 import os
 import sys
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from tests.providers.provider_fakes import catalog_for
 
-from pyxsd.catalog import CatalogId, ProviderRecord, TransformRecord
+from pyxsd.catalog import (
+    Catalog,
+    CatalogId,
+    ProviderRecord,
+    ResourceCache,
+    TransformRecord,
+    VerifiedResourceStore,
+)
 from pyxsd.pipeline import (
     AdapterContext,
     AdapterExecutionError,
@@ -32,6 +40,8 @@ from pyxsd.schemaless.json_xdm import xdm_to_native
 from pyxsd.xdm import XdmAtomic, as_xdm
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xsd_data_types import Base64Binary
+from pyxsd.xslt import XsltSerializationError
+from pyxsd.xslt.runtime.builder import build_result_tree
 
 CATALOG_SRC = Path(__file__).resolve().parents[2] / "catalog" / "src"
 pytestmark = pytest.mark.skipif(not CATALOG_SRC.is_dir(), reason="catalog/ is not present")
@@ -52,6 +62,17 @@ AST = {"pandoc-api-version": [1, 23], "meta": {}, "blocks": []}
 AST_BYTES = json.dumps(AST).encode()
 IMPORT = {"from": "markdown", "to": "json"}
 EXPORT = {"from": "json", "to": "html"}
+XML_AST_FORMAT = FormatRef(
+    "application/vnd.pandoc.ast+xml",
+    catalog_id="catalog:pyxsd.official/format/pandoc-ast@2",
+    representation="xdm-document",
+)
+XML_SCHEMA_ID = "catalog:pyxsd.official/resource/pandoc-xml-validation-rnc@1"
+XML_AST = b'<Pandoc api-version="1,23"><meta/><blocks><Para>Hello</Para></blocks></Pandoc>'
+XML_IMPORT = {"from": "html", "to": "xml", "schema": "resource/pandoc-xml-validation-rnc@1"}
+XML_EXPORT = {"from": "xml", "to": "docx", "schema": "resource/pandoc-xml-validation-rnc@1"}
+XML_READERS = {"stdout": b"html\njson\nxml\n".hex()}
+XML_WRITERS = {"stdout": b"docx\njson\nxml\n".hex()}
 
 
 @pytest.fixture
@@ -124,10 +145,10 @@ def transform_record(settings, *, exporting=False):
     )
 
 
-def build(module, settings, target=AST_FORMAT, *, exporting=False, **context):
+def build(module, settings, target=AST_FORMAT, *, exporting=False, resources=None, **context):
     return module.PandocProvider().transform(
         transform_record(settings, exporting=exporting),
-        resources={},
+        resources={} if resources is None else resources,
         context=ProviderExecutionContext(output_format=target, **{"transport": "cli", **context}),
     )
 
@@ -327,6 +348,7 @@ def test_rejects_non_allowlisted_settings_before_any_process(pandoc_module, fake
         ({"from": "markdown", "to": "html"}, XHTML),
         ({"from": "json", "to": "json"}, AST_FORMAT),
         (EXPORT, AST_FORMAT),
+        (EXPORT, XML_AST_FORMAT),
         (IMPORT, replace(AST_FORMAT, representation="binary")),
         (IMPORT, XHTML),
         (EXPORT, FormatRef("application/pdf", representation="binary")),
@@ -572,3 +594,299 @@ def test_real_pandoc_round_trip(pandoc_module):
     assert isinstance(item, XdmDocument)
     assert item.root_element.name == "{http://www.w3.org/1999/xhtml}html"
     assert "Café" in item.string_value
+
+
+@pytest.fixture
+def xml_resources(pandoc_module, tmp_path):
+    record = Catalog.discover().get(XML_SCHEMA_ID)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "resources"))
+    return {"schema": store.read_local(record, provenance=record.provenance)}
+
+
+def xml_document(payload=XML_AST, version=None):
+    return document(
+        (XdmDocument.parse(payload, source_name="source.xml"),),
+        replace(XML_AST_FORMAT, version=version),
+    )
+
+
+def respond_xml(fake_pandoc, payload, **overrides):
+    fake_pandoc.respond(
+        **{
+            "--list-input-formats": XML_READERS,
+            "--list-output-formats": XML_WRITERS,
+            "conversion": {"stdout": payload.hex()},
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "schema", [XML_IMPORT["schema"], XML_SCHEMA_ID], ids=["relative", "absolute"]
+)
+def test_xml_round_trip_preserves_version_schema_and_source(
+    pandoc_module, fake_pandoc, xml_resources, schema
+):
+    respond_xml(fake_pandoc, XML_AST)
+    source = document((XdmDocument.parse(b"<p>Hello</p>"),), XHTML)
+    ast = convert(
+        build(
+            pandoc_module,
+            {**XML_IMPORT, "extensions": ["-raw_html"], "schema": schema},
+            XML_AST_FORMAT,
+            resources=xml_resources,
+        ),
+        source,
+    )
+    assert ast.format == replace(XML_AST_FORMAT, version="1.23")
+    assert ast.tree.root_element.name == "Pandoc"
+    assert ast.tree.root_element.attributes[0].string_value == "1,23"
+    assert ast.tree.root_element.source_span().start == 0
+    assert ast.provenance.parents == (source.provenance,)
+    assert fake_pandoc.calls()[-1][0] == [
+        "--sandbox",
+        "--from=html-raw_html",
+        "--to=xml",
+        "-o",
+        "-",
+        "--standalone",
+    ]
+
+    respond_xml(fake_pandoc, b"PK\x00\xff")
+    result = convert(
+        build(
+            pandoc_module,
+            {**XML_EXPORT, "schema": schema},
+            DOCX,
+            exporting=True,
+            resources=xml_resources,
+        ),
+        ast,
+    )
+    assert result.xdm[0].value.to_bytes() == b"PK\x00\xff"
+    assert result.provenance.parents == (ast.provenance,)
+    for snapshot in (ast, result):
+        assert snapshot.provenance.source == source.provenance.source
+        assert snapshot.provenance.details == {
+            "pandoc-version": "3.14",
+            "pandoc-api-version": "1,23",
+            "schema": XML_SCHEMA_ID,
+            "schema-sha256": "c235e604439803494bcac5c0a5c236ab87496fe28d49fe21d8670174369cc08b",
+        }
+    args, stdin, *_ = fake_pandoc.calls()[-1]
+    assert args == ["--sandbox", "--from=xml", "--to=docx", "-o", "-"]
+    assert XdmDocument.parse(bytes.fromhex(stdin)).root_element.name == "Pandoc"
+
+
+@pytest.mark.parametrize(
+    ("payload", "version", "message"),
+    [
+        (b"<Pandoc>", None, "XML"),
+        (AST_BYTES, None, "XML"),
+        (b'<Pandoc xmlns="urn:wrong"/>', None, "unnamespaced Pandoc"),
+        (
+            b'<Pandoc api-version="1,23">\n<meta/><blocks><Invalid/></blocks></Pandoc>',
+            None,
+            r"<Pandoc output>/.*/Invalid\[1\].*schema",
+        ),
+        (XML_AST.replace(b"1,23", b"invalid"), None, "api-version"),
+        (XML_AST, "2.0", r"1\.23.*2\.0"),
+    ],
+)
+def test_xml_import_fails_without_fallback(
+    pandoc_module, fake_pandoc, xml_resources, payload, version, message
+):
+    respond_xml(fake_pandoc, payload)
+    adapter = build(
+        pandoc_module,
+        XML_IMPORT,
+        replace(XML_AST_FORMAT, version=version),
+        resources=xml_resources,
+    )
+    with pytest.raises(AdapterExecutionError, match=message) as caught:
+        convert(adapter, document(as_xdm("hello")))
+    assert "<Pandoc output>" in str(caught.value)
+    assert [call[0][2] for call in fake_pandoc.calls() if "--sandbox" in call[0]] == ["--to=xml"]
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (lambda: document(as_xdm("<Pandoc>"), XML_AST_FORMAT), "XDM document"),
+        (ast_document, "Pandoc XML AST"),
+        (lambda: xml_document(b"<wrong/>"), "unnamespaced Pandoc"),
+        (
+            lambda: xml_document(
+                b'<Pandoc api-version="1,23">\n<meta/><blocks><Invalid/></blocks></Pandoc>'
+            ),
+            r"source.xml/.*/Invalid\[1\].*schema",
+        ),
+        (lambda: xml_document(XML_AST.replace(b"1,23", b"invalid")), "api-version"),
+        (lambda: xml_document(version="2.0"), r"1\.23.*2\.0"),
+    ],
+)
+def test_xml_export_rejects_invalid_input_before_pandoc(
+    pandoc_module, fake_pandoc, xml_resources, source, message
+):
+    adapter = build(pandoc_module, XML_EXPORT, DOCX, exporting=True, resources=xml_resources)
+    with pytest.raises(AdapterExecutionError, match=message) as caught:
+        convert(adapter, source())
+    assert "source" in str(caught.value)
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize("exporting", [False, True])
+@pytest.mark.parametrize(
+    ("option", "reported", "message"),
+    [
+        ("--list-input-formats", b"html\njson\n", "reader 'xml'"),
+        ("--list-output-formats", b"docx\njson\n", "writer 'xml'"),
+        ("--version", b"pandoc 3.7.9\n", "Pandoc 3.8"),
+    ],
+)
+def test_xml_routes_require_both_xml_formats_and_minimum_version(
+    pandoc_module, fake_pandoc, xml_resources, exporting, option, reported, message
+):
+    respond_xml(fake_pandoc, XML_AST, **{option: {"stdout": reported.hex()}})
+    adapter = build(
+        pandoc_module,
+        XML_EXPORT if exporting else XML_IMPORT,
+        DOCX if exporting else XML_AST_FORMAT,
+        exporting=exporting,
+        resources=xml_resources,
+    )
+    source = xml_document() if exporting else document(as_xdm("hello"))
+    with pytest.raises(CapabilityUnavailable, match=message) as caught:
+        convert(adapter, source)
+    assert "source" in str(caught.value)
+    assert all("--sandbox" not in call[0] for call in fake_pandoc.calls())
+
+
+def test_xml_requires_verified_schema_and_canonical_import_target(pandoc_module, fake_pandoc):
+    with pytest.raises(AdapterExecutionError, match=r"verified.*schema"):
+        build(pandoc_module, XML_IMPORT, XML_AST_FORMAT)
+    with pytest.raises(AdapterExecutionError, match="XDM document target"):
+        build(pandoc_module, XML_IMPORT, AST_FORMAT)
+    with pytest.raises(AdapterExecutionError, match="exactly one 'xml' endpoint"):
+        build(pandoc_module, {**XML_IMPORT, "from": "xml"}, XML_AST_FORMAT)
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("writer", "target"),
+    [
+        ("docx", None),
+        ("docx", XHTML),
+        ("docx", FormatRef("application/epub+zip", representation="binary")),
+        ("epub", DOCX),
+    ],
+)
+def test_xml_export_requires_an_explicit_binary_docx_target(
+    pandoc_module, fake_pandoc, xml_resources, writer, target
+):
+    with pytest.raises(AdapterExecutionError, match="binary DOCX target"):
+        build(
+            pandoc_module,
+            {**XML_EXPORT, "to": writer},
+            target,
+            exporting=True,
+            resources=xml_resources,
+        )
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("reader", "writer", "target"),
+    [("json", "xml", XML_AST_FORMAT), ("xml", "json", AST_FORMAT)],
+)
+def test_rejects_mixed_json_and_xml_ast_endpoints(
+    pandoc_module, fake_pandoc, reader, writer, target
+):
+    with pytest.raises(AdapterExecutionError, match="cannot combine 'xml' and 'json'"):
+        build(pandoc_module, {"from": reader, "to": writer}, target, exporting=reader == "json")
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("schema", "record_name", "suffix"),
+    [
+        pytest.param("resource/foreign@1", "pandoc-xml-validation-rnc", b"", id="wrong-setting"),
+        pytest.param(XML_SCHEMA_ID, "foreign", b"", id="wrong-record-id"),
+        pytest.param(XML_SCHEMA_ID, "pandoc-xml-validation-rnc", b"\n", id="wrong-digest"),
+    ],
+)
+def test_xml_import_rejects_mismatched_schema_pin(
+    pandoc_module, fake_pandoc, xml_resources, tmp_path, schema, record_name, suffix
+):
+    record = Catalog.discover().get(XML_SCHEMA_ID)
+    content = xml_resources["schema"].read_bytes() + suffix
+    altered = replace(
+        record,
+        name=record_name,
+        path=str(tmp_path / "grammar.rnc"),
+        provenance=None,
+        sha256=sha256(content).hexdigest(),
+        byte_size=len(content),
+    )
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    resource = store.read_local(altered, content=content)
+    with pytest.raises(AdapterExecutionError, match=r"verified.*schema"):
+        build(
+            pandoc_module,
+            {**XML_IMPORT, "schema": schema},
+            XML_AST_FORMAT,
+            resources={"schema": resource},
+        )
+    assert fake_pandoc.calls() == []
+
+
+def test_xml_import_rejects_corrupt_pinned_schema(pandoc_module, fake_pandoc, tmp_path):
+    catalog = Catalog.discover()
+    record = catalog.get(XML_SCHEMA_ID)
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    path = tmp_path / "failed.rnc"
+    path.write_bytes(b" " * record.byte_size)
+    source = store.read_local(replace(record, path=str(path), provenance=None))
+    with pytest.raises(AdapterExecutionError, match=r"could not load .* schema: .*SHA-256"):
+        build(pandoc_module, XML_IMPORT, XML_AST_FORMAT, resources={"schema": source})
+    assert fake_pandoc.calls() == []
+
+
+def test_xml_export_reports_structural_conversion_depth(pandoc_module, fake_pandoc, xml_resources):
+    depth = sys.getrecursionlimit() + 1
+    nested = XML_AST.replace(b"<Para>Hello</Para>", b"<Div>" * depth + b"</Div>" * depth)
+    adapter = build(pandoc_module, XML_EXPORT, DOCX, exporting=True, resources=xml_resources)
+    with pytest.raises(AdapterExecutionError, match=r"source.xml.*could not validate") as caught:
+        convert(adapter, xml_document(nested))
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert fake_pandoc.calls() == []
+
+
+def test_xml_export_reports_serialization_failure(
+    pandoc_module, fake_pandoc, xml_resources, monkeypatch
+):
+    def fail_serialization(*args):
+        raise XsltSerializationError("cannot serialize", code="SERE0008")
+
+    monkeypatch.setattr(pandoc_module, "encode_xdm", fail_serialization)
+    adapter = build(pandoc_module, XML_EXPORT, DOCX, exporting=True, resources=xml_resources)
+    with pytest.raises(AdapterExecutionError, match="source: Pandoc could not encode the XML AST"):
+        convert(adapter, xml_document())
+    assert fake_pandoc.calls() == []
+
+
+@pytest.mark.parametrize("content", ["empty", "multiple-roots", "outside-text"])
+def test_xml_export_requires_one_xml_root_in_a_constructed_document(
+    pandoc_module, fake_pandoc, xml_resources, content
+):
+    root = XdmDocument.parse(XML_AST).root_element
+    nodes = {
+        "empty": (),
+        "multiple-roots": (root, root),
+        "outside-text": (*as_xdm("content outside the root"), root),
+    }
+    tree = build_result_tree(nodes[content])
+    adapter = build(pandoc_module, XML_EXPORT, DOCX, exporting=True, resources=xml_resources)
+    with pytest.raises(AdapterExecutionError, match=r"<result>.*one XML root"):
+        convert(adapter, document((tree,), XML_AST_FORMAT))
+    assert fake_pandoc.calls() == []

@@ -359,7 +359,8 @@ Python dependency:
 
 The provider entry point is `pyxsd_catalog.adapters.pandoc:provider`, exported
 as `PandocProvider`; `PandocProvider`, `PandocLimits`, `PandocImportAdapter`,
-`PandocExportAdapter`, and `PANDOC_AST_FORMAT` are its public module names.
+`PandocExportAdapter`, `PANDOC_AST_FORMAT`, and `PANDOC_XML_AST_FORMAT` are its
+public module names.
 `PandocProvider` probes an explicit absolute `paths["pandoc"]` or `pandoc` on
 `PATH` with bounded `--version`, `--list-input-formats`, and
 `--list-output-formats` commands. It requires Pandoc 3 or later and reports
@@ -373,9 +374,9 @@ setting failures are operational errors.
 Conversion uses only `--sandbox`, `--from=<reader>`, `--to=<writer>`, `-o -`,
 and optional `--standalone`. The child process runs without a shell in a fresh
 temporary working directory with an empty curated environment, and stdin
-receives the exact source bytes or AST JSON. A conversion must name exactly
-one endpoint: `json` on one side. Import reads the configured source format and asks
-Pandoc to write `json`, producing a XDM map with `PANDOC_AST_FORMAT` and the
+receives the source bytes or serialized AST. A JSON AST conversion names
+`json` as exactly one endpoint. Import reads the configured source format and asks
+Pandoc to write `json`, producing an XDM map with `PANDOC_AST_FORMAT` and the
 observed `pandoc-api-version` such as `1.23`. Export requires a Pandoc AST map
 whose API version matches any declared target version, serializes it through
 native JSON conversion, and asks Pandoc to write the caller's target format.
@@ -396,8 +397,9 @@ Allowed `TransformRecord.settings` are restricted to:
 | --- | --- |
 | `from` and `to` | Explicit lowercase format tokens `[a-z][a-z0-9_]*`; readers and writers must be observed by the probe |
 | `standalone` | Boolean, default `false`, adding `--standalone` |
-| `extensions` | Tuple/list of `+name` or `-name` tokens, appended to the non-JSON endpoint |
+| `extensions` | Tuple/list of `+name` or `-name` tokens, appended to the source reader on import or target writer on export |
 | `limits` | Mapping of `PandocLimits` field names; execution budgets may only lower them |
+| `schema` | Verified validation grammar resource reference for the XML AST path |
 
 Unknown settings, filters, Lua filters, templates, defaults files, includes,
 `extract-media`, resource paths, URLs, extra arguments, non-boolean
@@ -417,6 +419,36 @@ raise operational `AdapterExecutionError` or `CapabilityUnavailable` values,
 never document invalidity. Catalog routing still applies its ordinary
 planning, provenance, and policy checks; no document resources or network are
 passed to Pandoc, and there is no automatic installation.
+
+### XHTML to DOCX through a validated XML AST
+
+The `catalog:pyxsd.official/formula/xhtml-docx@1` formula converts XHTML to
+DOCX. Its `catalog:pyxsd.official/implementation/xhtml-docx-pandoc@1`
+implementation uses the sandboxed `cli` transport with
+`catalog:pyxsd.official/requirement/pandoc-xml@1`: Pandoc 3.8 or later with
+both the `xml` reader and writer.
+
+1. `catalog:pyxsd.official/transform/xhtml-to-pandoc-ast@1` reads `html` and
+   writes standalone `xml`. The intermediate
+   `catalog:pyxsd.official/format/pandoc-ast@2` is an `xdm-document`
+   (`application/vnd.pandoc.ast+xml`) with an unnamespaced `Pandoc` root and
+   its original `api-version` attribute.
+2. `catalog:pyxsd.official/transform/pandoc-ast-to-docx@1` reads `xml` and
+   writes `docx`. The result `catalog:pyxsd.official/format/docx@1` is `binary`
+   (`application/vnd.openxmlformats-officedocument.wordprocessingml.document`).
+
+Both steps validate the AST against
+`catalog:pyxsd.official/resource/pandoc-xml-validation-rnc@1`
+(`application/relax-ng-compact-syntax`). This grammar adjusts the overlapping
+attribute wildcards in the byte-exact upstream
+`catalog:pyxsd.official/resource/pandoc-xml-rnc@3.8`, which the catalog
+retains for provenance under the same GPL-2.0-or-later license.
+The formula lock records the validation grammar pin. Each step records the
+grammar identity and digest, the Pandoc executable version, and the exact
+root API version in document provenance. `FormatRef.version` holds the
+dot-separated equivalent for the intermediate. Invalid XML, an invalid AST,
+a declared API-version mismatch, or missing XML support fails operationally
+without a JSON fallback.
 
 ```python
 from pyxsd.catalog import CatalogId

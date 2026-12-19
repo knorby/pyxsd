@@ -11,7 +11,18 @@ pytest.importorskip("defusedxml")
 
 import anyio
 from tests.mcp.test_pipeline_execution import _InProcessTrusted, pdf_files
-from tests.mcp.test_pipeline_tools import call, upload_files
+from tests.mcp.test_pipeline_tools import (
+    PIPELINE_EXPLORATION,
+    PIPELINE_WORKSPACES,
+    PROFILE_ID,
+    SCHEMA_RES,
+    UBL_ID,
+    XHTML_ID,
+    base_files,
+    call,
+    manifest_text,
+    upload_files,
+)
 from tests.mcp.test_pipeline_worker import direct, make_config, make_operation, make_scene
 from tests.mcp.test_server import connected, create_workspace, structured
 from tests.pipeline.test_formula_routes import (
@@ -29,8 +40,114 @@ from tests.pipeline.test_formula_routes import (
     formula_files,
 )
 from tests.providers.provider_fakes import Point, entry_point
+from tests.test_pipeline_cli import install_catalog, simple_catalog
 
 from pyxsd import pipeline_cli
+
+
+def test_mcp_catalog_overrides_are_per_call_and_reach_each_operation(tmp_path, monkeypatch):
+    install_catalog(monkeypatch, simple_catalog("ubl"))
+
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            for tool in (await client.list_tools()).tools:
+                if tool.name in PIPELINE_EXPLORATION | PIPELINE_WORKSPACES:
+                    assert tool.input_schema["properties"]["catalog_overrides"]["maxItems"] == 32
+
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, base_files())
+            workspace_args = {
+                "workspace_id": workspace,
+                "catalog_manifests": [{"path": "catalog.toml"}],
+            }
+            common = dict(workspace_args, catalog_overrides=[UBL_ID, PROFILE_ID])
+            shown = {"action": "show", "ref": UBL_ID}
+
+            async def ok(name, args, **fields):
+                result = await client.call_tool(name, dict(args, **fields))
+                assert not result.is_error, result.content
+                return structured(result)["data"]
+
+            record = await ok("pyxsd_catalog_records", common, **shown)
+            assert record["record"]["media_type"] == "application/xml"
+            await ok("pyxsd_providers", common)
+            await ok("pyxsd_catalog_fetch", common, refs=[SCHEMA_RES])
+            await ok("pyxsd_catalog_verify", common, refs=[SCHEMA_RES])
+            created = await ok(
+                "pyxsd_catalog_lock", common, action="create", profile=PROFILE_ID, refs=[SCHEMA_RES]
+            )
+            lock = created["lock_json"]
+            verified = await ok("pyxsd_catalog_lock", common, action="verify", lock_json=lock)
+            assert verified["changes"] == []
+            await upload_files(client, workspace, {"catalog.toml": manifest_text(revision="2")})
+            updated = await ok(
+                "pyxsd_catalog_lock", common, action="update", lock_json=lock, refs=[SCHEMA_RES]
+            )
+            assert updated["changes"]
+            await ok("pyxsd_catalog_lock", common, action="verify", lock_json=updated["lock_json"])
+            result, payload = await call(
+                client, "pyxsd_catalog_lock", dict(workspace_args, action="verify", lock_json=lock)
+            )
+            assert result.is_error
+            assert "competing definitions" in payload["data"]["fault"]["message"]
+
+            original_run = services.pipeline.pool.run
+
+            async def capture_config(operation, *, deadline):
+                assert operation.config.catalog_overrides == (UBL_ID, PROFILE_ID)
+                reply = await original_run(operation, deadline=deadline)
+                assert reply.role == "clean"
+                return reply
+
+            monkeypatch.setattr(services.pipeline.pool, "run", capture_config)
+            pipeline = dict(common, document={"path": "invoice.xml"})
+            inspected = await ok("pyxsd_pipeline_inspect", pipeline, source_format=UBL_ID)
+            assert inspected["inspection"]["selected"] is not None
+            await ok("pyxsd_pipeline_compile", pipeline, profile=PROFILE_ID)
+            route_args = dict(pipeline, source_format=UBL_ID, target_format=XHTML_ID)
+            routes = await ok("pyxsd_pipeline_routes", route_args)
+            (route,) = routes["routes"]["available"]
+            await ok("pyxsd_pipeline_run", route_args, route_id=route["id"], outputs=["out.xml"])
+
+            result, payload = await call(
+                client, "pyxsd_catalog_records", dict(workspace_args, **shown)
+            )
+            assert result.is_error
+            assert "competing definitions" in payload["data"]["fault"]["message"]
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("installed_claims_override", [False, True])
+def test_mcp_rejects_overrides_on_installed_definitions(
+    tmp_path, monkeypatch, installed_claims_override
+):
+    installed_id = "catalog:demo/format/installed@1"
+    install_catalog(
+        monkeypatch, simple_catalog(), overrides=[installed_id] if installed_claims_override else []
+    )
+
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, base_files())
+            result, payload = await call(
+                client,
+                "pyxsd_catalog_records",
+                {
+                    "workspace_id": workspace,
+                    "catalog_manifests": [{"path": "catalog.toml"}],
+                    "catalog_overrides": [installed_id],
+                },
+            )
+            assert result.is_error
+            message = payload["data"]["fault"]["message"]
+            if installed_claims_override:
+                assert "installed sources must not declare overrides" in message
+            else:
+                assert "does not define it" in message
+
+    anyio.run(scenario)
 
 
 def test_clean_formula_route_blocks_trusted_adapter_without_loading(tmp_path, monkeypatch, capsys):

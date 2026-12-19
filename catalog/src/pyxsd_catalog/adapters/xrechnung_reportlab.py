@@ -31,10 +31,10 @@ from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from pyxsd.document import Document
+from pyxsd import Document
 from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, Remediation
 from pyxsd.pipeline.values import FormatRef
-from pyxsd.providers.base import ProviderProbe
+from pyxsd.providers import ProviderProbe
 from pyxsd.providers.local import (
     LocalInvocation,
     LocalProcessError,
@@ -51,8 +51,7 @@ from pyxsd_catalog.runners._protocol import (
 )
 
 if TYPE_CHECKING:
-    from pyxsd.catalog.records import TransformRecord
-    from pyxsd.catalog.resources import ResolvedResource
+    from pyxsd.catalog import ResolvedResource, TransformRecord
     from pyxsd.pipeline.adapters import (
         AdapterContext,
         BindingView,
@@ -61,7 +60,7 @@ if TYPE_CHECKING:
     )
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.providers import ProviderExecutionContext
-    from pyxsd.providers.base import ProviderContext
+    from pyxsd.providers import ProviderContext
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = [
@@ -872,7 +871,7 @@ def _bind_document(binding: BindingView | None, adapter_id: str) -> Document:
     rendering its partial facts. The returned document's
     ``to_dict(typed=False)`` export keeps exact lexical values.
     """
-    from pyxsd.schema import Schema
+    from pyxsd import Schema
 
     view = binding.validated_view if binding is not None else None
     schema = view.schema_pool if view is not None else None
@@ -885,11 +884,10 @@ def _bind_document(binding: BindingView | None, adapter_id: str) -> Document:
     try:
         from io import StringIO
 
-        from pyxsd.xslt.serialization.parameters import SerializationParameters
-        from pyxsd.xslt.serialization.serializer import Serializer
+        from pyxsd.xslt import SerializationParameters, encode_xdm
 
         parameters = SerializationParameters(method="xml", encoding="UTF-8")
-        serialized = Serializer.encode(Serializer.serialize((view.xdm,), parameters), parameters)
+        serialized = encode_xdm((view.xdm,), parameters)
         document = schema.parse(StringIO(serialized.decode("utf-8")))
     except Exception as exc:
         raise AdapterExecutionError(

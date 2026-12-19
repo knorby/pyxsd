@@ -27,8 +27,8 @@ import json
 import math
 import os
 import sys
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, fields, is_dataclass, replace
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from datetime import date, datetime, time
 from hashlib import sha256
 from io import BytesIO
@@ -64,6 +64,7 @@ from pyxsd.resource_refs import resolve_reference
 
 if TYPE_CHECKING:
     from pyxsd.catalog.preflight import SetupReport
+    from pyxsd.catalog.sources import CatalogSource, FileCatalogSource, ManifestStream
 
 __all__ = ["main"]
 
@@ -194,6 +195,22 @@ def _make_provider_registry(catalog, settings):
     return registry
 
 
+@dataclass(frozen=True)
+class _LocalCatalogSources:
+    """Treat explicitly named paths as one source for override selection."""
+
+    primary: FileCatalogSource
+    additional: tuple[FileCatalogSource, ...]
+
+    @property
+    def overrides(self) -> tuple[str, ...]:
+        return self.primary.overrides
+
+    def manifests(self) -> Iterator[ManifestStream]:
+        for source in (self.primary, *self.additional):
+            yield from source.manifests()
+
+
 class _Context:
     """Lazily built catalog, store, policies, and pipeline for one command."""
 
@@ -220,13 +237,27 @@ class _Context:
             from pyxsd.catalog.registry import Catalog
             from pyxsd.catalog.sources import FileCatalogSource
 
-            if self.args.catalog_paths:
-                self._catalog = Catalog.load(
-                    [FileCatalogSource(path) for path in self.args.catalog_paths],
-                    settings=self.settings,
+            paths = self.args.catalog_paths
+            sources: Sequence[CatalogSource]
+            if self.args.catalog_overrides:
+                path, *additional = paths
+                primary = FileCatalogSource(path, overrides=self.args.catalog_overrides)
+                if additional:
+                    sources = [
+                        _LocalCatalogSources(
+                            primary, tuple(FileCatalogSource(p) for p in additional)
+                        )
+                    ]
+                else:
+                    sources = [primary]
+            else:
+                sources = [FileCatalogSource(path) for path in paths]
+            if not paths or self.args.installed_catalogs:
+                self._catalog = Catalog.discover(
+                    sources=sources, installed=True, settings=self.settings
                 )
             else:
-                self._catalog = Catalog.discover(settings=self.settings)
+                self._catalog = Catalog.load(sources, settings=self.settings)
         return self._catalog
 
     def store(self):
@@ -1399,6 +1430,19 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Catalog manifest file or directory; repeatable",
     )
+    parent.add_argument(
+        "--installed-catalogs",
+        action="store_true",
+        help="Include installed catalogs alongside explicitly supplied manifests",
+    )
+    parent.add_argument(
+        "--catalog-override",
+        dest="catalog_overrides",
+        action="append",
+        default=[],
+        metavar="FULL_ID",
+        help="Select the local definition of a full catalog ID; repeatable, requires --catalog",
+    )
     parent.add_argument("--cache-root", metavar="PATH", help="Verified resource cache root")
     parent.add_argument(
         "--max-source-bytes",
@@ -1655,6 +1699,8 @@ def main(argv: Sequence[str]) -> int:
     parser = _build_parser()
     try:
         args = parser.parse_args(arguments)
+        if args.catalog_overrides and not args.catalog_paths:
+            raise _UsageError("--catalog-override requires --catalog")
         _validate_remote_options(args)
     except SystemExit as error:
         return int(error.code) if isinstance(error.code, int) else 0

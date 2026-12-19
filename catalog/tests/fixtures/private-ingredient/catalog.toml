@@ -1,0 +1,70 @@
+# A synthetic private inactive-ingredient publication project.
+#
+# The records live in one private namespace. The formula maps the project's XML
+# vocabulary to the official strict XHTML format and then nests the installed
+# official XHTML-to-DOCX implementation by its full catalog ID, so no Pandoc
+# record, resource, requirement, or mode is copied or restated here. Each
+# implementation declares a transport only for its own XSLT step.
+catalog_version = 2
+namespace = "example.ingredients"
+manifest_revision = "1"
+
+[formats.ingredient]
+revision = "1"
+description = "A synthetic inactive-ingredient publication."
+representation = "xdm-document"
+media_type = "application/xml"
+root_namespaces = ["urn:example:ingredients"]
+root_local_names = ["Publication"]
+
+[resources.ingredient-xhtml-xsl]
+revision = "1"
+description = "Project vocabulary mapping to strict XHTML."
+path = "ingredient-xhtml.xsl"
+sha256 = "8e944d5422b47b01be16c5723c24362d26d8f2c8e2ccb9c02ce11f162411ed70"
+media_type = "application/xslt+xml"
+
+[resources.ingredient-editorial-xhtml-xsl]
+revision = "1"
+description = "Editorial mapping to strict XHTML, used only by the alternative implementation."
+path = "ingredient-editorial-xhtml.xsl"
+sha256 = "85fbb8d238bdd41c7f15fec73991f1ac812612d2eb10df0a38d75955677906f0"
+media_type = "application/xslt+xml"
+
+[transforms.ingredient-xhtml]
+revision = "1"
+description = "Map an ingredient publication to strict XHTML."
+input = "format/ingredient@1"
+output = "catalog:pyxsd.official/format/xhtml@1"
+provider = "catalog:pyxsd.official/provider/xslt@builtin-1"
+capability = "transform.xslt"
+settings = { stylesheet = "resource/ingredient-xhtml-xsl@1" }
+
+[transforms.ingredient-editorial-xhtml]
+revision = "1"
+description = "Map an ingredient publication to editorial strict XHTML."
+input = "format/ingredient@1"
+output = "catalog:pyxsd.official/format/xhtml@1"
+provider = "catalog:pyxsd.official/provider/xslt@builtin-1"
+capability = "transform.xslt"
+settings = { stylesheet = "resource/ingredient-editorial-xhtml-xsl@1" }
+
+[formulas.ingredient-docx]
+revision = "1"
+description = "Publish an ingredient document as DOCX through the official XHTML route."
+input = "format/ingredient@1"
+output = "catalog:pyxsd.official/format/docx@1"
+
+[implementations.ingredient-docx-standard]
+revision = "1"
+description = "Map with the project stylesheet, then run the official XHTML to DOCX implementation."
+formula = "formula/ingredient-docx@1"
+steps = ["transform/ingredient-xhtml@1", "catalog:pyxsd.official/implementation/xhtml-docx-pandoc@1"]
+modes = [{ transport = "in-process" }]
+
+[implementations.ingredient-docx-editorial]
+revision = "1"
+description = "Map with the editorial stylesheet, then run the official XHTML to DOCX implementation."
+formula = "formula/ingredient-docx@1"
+steps = ["transform/ingredient-editorial-xhtml@1", "catalog:pyxsd.official/implementation/xhtml-docx-pandoc@1"]
+modes = [{ transport = "in-process" }]
