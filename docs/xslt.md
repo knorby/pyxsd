@@ -449,6 +449,38 @@ URI.
 Producing a result performs no file or network write. Secondary results live in
 memory until the caller writes them or the CLI or MCP route materializes them.
 
+## Serializing arbitrary XDM values
+
+`serialize_xdm(sequence, parameters=None, *, result_tree=False)` serializes an
+XDM sequence to a string, and `encode_xdm(...)` returns the encoded bytes of
+the same serialization with the declared encoding and byte-order mark applied.
+Both accept a `SerializationParameters` value, a mapping of `xsl:output`
+attribute names to values, or no parameters for the default XML output. Set
+`result_tree=True` when the sequence is a delivered result tree that may
+contain more than one top-level element. The supported output methods are
+`xml`, `xhtml`, `html`, `text`, `json`, and `adaptive`.
+
+```python
+from pyxsd.xdm import XdmAtomic
+from pyxsd.xslt import SerializationParameters, encode_xdm, serialize_xdm
+
+assert serialize_xdm((XdmAtomic.string("hello"),), {"method": "text"}) == "hello"
+assert (
+    encode_xdm(
+        (XdmAtomic.integer(42),),
+        SerializationParameters(method="json", encoding="utf-8", byte_order_mark=True),
+    )
+    == b"\xef\xbb\xbf42"
+)
+```
+
+Neither function performs file or network I/O. Invalid parameters, unsupported
+methods or versions, sequences disallowed by the selected method, and
+characters unrepresentable in the requested encoding raise
+`XsltSerializationError` with the same validation and error codes as
+stylesheet output. The internal `pyxsd.xslt.serialization` modules and their
+classes remain private and are not part of the supported API.
+
 ## Namespaces and resolvers
 
 XSLT namespace bindings come from the stylesheet modules. Elements and

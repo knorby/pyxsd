@@ -6,7 +6,7 @@ binding of the packaged XSLT schemas; it never decides acceptance or compiles
 the stylesheet.
 """
 
-from pyxsd.xslt.errors import XsltDynamicError, XsltInspectionError
+from pyxsd.xslt.errors import XsltDynamicError, XsltInspectionError, XsltSerializationError
 from pyxsd.xslt.extensions import (
     ExtensionInstruction,
     ExtensionSignature,
@@ -33,6 +33,7 @@ from pyxsd.xslt.results import (
     TransformationResult,
 )
 from pyxsd.xslt.runtime.frames import ExecutionLimits
+from pyxsd.xslt.serialize import SerializationParameters, encode_xdm, serialize_xdm
 
 __all__ = [
     "CompiledStylesheet",
@@ -46,6 +47,7 @@ __all__ = [
     "PythonRules",
     "ResultEntry",
     "ResultShapeError",
+    "SerializationParameters",
     "StylesheetInspection",
     "TransformationResult",
     "XsltDynamicError",
@@ -53,7 +55,10 @@ __all__ = [
     "XsltInspectionError",
     "XsltInvocationError",
     "XsltProcessor",
+    "XsltSerializationError",
+    "encode_xdm",
     "inspect_stylesheet",
     "no_args",
+    "serialize_xdm",
     "xs_integer_to_integer",
 ]
