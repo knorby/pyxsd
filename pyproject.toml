@@ -60,6 +60,8 @@ path = "src/pyxsd/__init__.py"
 dev = [
     "pytest>=8.4",
     "pytest-cov>=7",
+    # Inspect rendered PDFs in the catalog contract tests.
+    "pypdf>=6",
     "hypothesis>=6.140",
     "mypy>=1.18",
     "ruff==0.17.7",

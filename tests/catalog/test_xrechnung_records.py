@@ -57,6 +57,7 @@ MANIFEST_FILES = (
     "providers.toml",
     "transforms.toml",
     "ubl.toml",
+    "xhtml-publication.toml",
     "xrechnung.toml",
 )
 CSS_ACCENT = "#b00020"
@@ -289,6 +290,7 @@ EXPECTED_RECORDS = {
     cid("format", "opendrive"),
     cid("format", "xhtml"),
     cid("format", "xhtml-package"),
+    cid("format", "xhtml-package", "2"),
     cid("format", "html"),
     cid("format", "musicxml"),
     cid("format", "mxl"),
@@ -314,7 +316,9 @@ EXPECTED_RECORDS = {
     cid("transform", "xrechnung-reportlab-pdf"),
     cid("transform", "ubl-invoice-xhtml"),
     cid("transform", "xhtml-resources"),
+    cid("transform", "xhtml-resources", "2"),
     cid("transform", "xhtml-pdf"),
+    cid("transform", "xhtml-pdf", "2"),
     cid("requirement", "ubl-invoice-xsd"),
     cid("requirement", "en16931-validation"),
     cid("requirement", "xrechnung-validation"),
@@ -330,12 +334,14 @@ EXPECTED_RECORDS = {
     cid("implementation", "xhtml-pdf-weasyprint", "adapter-1"),
     cid("implementation", "xrechnung-reportlab"),
     cid("implementation", "xrechnung-xhtml-weasyprint"),
+    cid("implementation", "xrechnung-xhtml-weasyprint", "2"),
 }
 
 XRECHNUNG_FORMULA = cid("formula", "xrechnung-invoice-pdf")
 XHTML_PDF_FORMULA = cid("formula", "xhtml-pdf")
 DIRECT_IMPLEMENTATION = cid("implementation", "xrechnung-reportlab")
 CHAINED_IMPLEMENTATION = cid("implementation", "xrechnung-xhtml-weasyprint")
+CHAINED_IMPLEMENTATION_V2 = cid("implementation", "xrechnung-xhtml-weasyprint", "2")
 NESTED_IMPLEMENTATION = cid("implementation", "xhtml-pdf-weasyprint", "adapter-1")
 PACKAGE_RESOURCE_IDS = tuple(PACKAGE_RESOURCES)
 UPSTREAM_RESOURCE_IDS = tuple(UPSTREAM_RESOURCES)
@@ -427,6 +433,12 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
     assert package_format.representation == "resource-package"
     assert package_format.media_type == "application/vnd.pyxsd.xhtml-package"
     assert package_format.package_members == ("invoice.xhtml", "styles/invoice.css")
+    package_format_v2 = get(catalog, cid("format", "xhtml-package", "2"))
+    assert isinstance(package_format_v2, FormatRecord)
+    assert package_format_v2.revision == "2"
+    assert package_format_v2.representation == "resource-package"
+    assert package_format_v2.media_type == "application/vnd.pyxsd.xhtml-package"
+    assert package_format_v2.package_members == ()
     html_format = get(catalog, cid("format", "html"))
     assert isinstance(html_format, FormatRecord)
     assert html_format.revision == "1"
@@ -509,7 +521,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
         assert list(provider.capabilities) == capabilities
 
     transforms = {
-        "xrechnung-reportlab-pdf": (
+        ("xrechnung-reportlab-pdf", "1"): (
             cid("format", "ubl-invoice"),
             cid("format", "pdf"),
             cid("provider", "xrechnung-reportlab", "adapter-1"),
@@ -517,7 +529,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             ("ubl",),
             {},
         ),
-        "ubl-invoice-xhtml": (
+        ("ubl-invoice-xhtml", "1"): (
             cid("format", "ubl-invoice"),
             cid("format", "xhtml"),
             cid("provider", "xslt", "builtin-1"),
@@ -525,7 +537,7 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             (),
             {"stylesheet": "resource/ubl-invoice-xhtml-xsl@1"},
         ),
-        "xhtml-resources": (
+        ("xhtml-resources", "1"): (
             cid("format", "xhtml"),
             cid("format", "xhtml-package"),
             cid("provider", "xhtml-resources", "formula-1"),
@@ -533,7 +545,19 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             (),
             {"stylesheet": "resource/xrechnung-invoice-css@1"},
         ),
-        "xhtml-pdf": (
+        ("xhtml-resources", "2"): (
+            cid("format", "xhtml"),
+            cid("format", "xhtml-package", "2"),
+            cid("provider", "xhtml-resources", "formula-1"),
+            "compose.xhtml.resources",
+            (),
+            {
+                "document_uri": "invoice.xhtml",
+                "stylesheet": "resource/xrechnung-invoice-css@1",
+                "stylesheet_uri": "styles/invoice.css",
+            },
+        ),
+        ("xhtml-pdf", "1"): (
             cid("format", "xhtml-package"),
             cid("format", "pdf"),
             cid("provider", "weasyprint", "adapter-1"),
@@ -541,11 +565,26 @@ def test_formats_schemas_profile_providers_transforms_and_requirements(official_
             (),
             {},
         ),
+        ("xhtml-pdf", "2"): (
+            cid("format", "xhtml-package", "2"),
+            cid("format", "pdf"),
+            cid("provider", "weasyprint", "adapter-1"),
+            "render.xhtml.pdf",
+            (),
+            {},
+        ),
     }
-    for name, (source, target, provider_id, capability, bindings, settings) in transforms.items():
-        transform = get(catalog, cid("transform", name))
+    for (name, revision), (
+        source,
+        target,
+        provider_id,
+        capability,
+        bindings,
+        settings,
+    ) in transforms.items():
+        transform = get(catalog, cid("transform", name, revision))
         assert isinstance(transform, TransformRecord)
-        assert transform.revision == "1"
+        assert transform.revision == revision
         assert ref_id(transform.input) == source
         assert ref_id(transform.output) == target
         assert ref_id(transform.provider) == provider_id
@@ -675,15 +714,19 @@ def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(of
     assert [str(item.id) for item in resolved.implementations] == [
         DIRECT_IMPLEMENTATION,
         CHAINED_IMPLEMENTATION,
+        CHAINED_IMPLEMENTATION_V2,
     ]
     assert list(resolved.requirements) == [
         cid("requirement", "en16931-validation"),
         cid("requirement", "reportlab-python"),
         cid("requirement", "reportlab-runner"),
         cid("requirement", "ubl-invoice-xsd"),
+        cid("requirement", "weasyprint-cli"),
+        cid("requirement", "weasyprint-python"),
+        cid("requirement", "weasyprint-runner"),
         cid("requirement", "xrechnung-validation"),
     ]
-    direct, chained = resolved.implementations
+    direct, chained, chained_v2 = resolved.implementations
     assert isinstance(direct, ImplementationRecord)
     assert isinstance(chained, ImplementationRecord)
     assert [ref_id(step) for step in direct.steps] == [cid("transform", "xrechnung-reportlab-pdf")]
@@ -701,6 +744,20 @@ def test_both_formulas_resolve_with_direct_chained_and_nested_implementations(of
     ]
     assert chained.guarantees == ("valid-invoice", "preserves-lexical-values")
     assert chained.modes == ()
+    assert ref_id(chained_v2.formula) == XRECHNUNG_FORMULA
+    assert chained_v2.guarantees == ("valid-invoice", "preserves-lexical-values")
+    assert [ref_id(step) for step in chained_v2.steps] == [
+        cid("transform", "ubl-invoice-xhtml"),
+        cid("transform", "xhtml-resources", "2"),
+        cid("transform", "xhtml-pdf", "2"),
+    ]
+    assert [
+        (mode.transport, [ref_id(item) for item in mode.requirements]) for mode in chained_v2.modes
+    ] == [
+        ("in-process", [cid("requirement", "weasyprint-python")]),
+        ("cli", [cid("requirement", "weasyprint-cli")]),
+        ("runner", [cid("requirement", "weasyprint-runner")]),
+    ]
 
     nested = get(catalog, NESTED_IMPLEMENTATION)
     assert isinstance(nested, ImplementationRecord)
@@ -741,6 +798,7 @@ def test_catalog_lock_covers_both_formulas_and_every_implementation(official_cat
         (XRECHNUNG_FORMULA, None),
         (XRECHNUNG_FORMULA, DIRECT_IMPLEMENTATION),
         (XRECHNUNG_FORMULA, CHAINED_IMPLEMENTATION),
+        (XRECHNUNG_FORMULA, CHAINED_IMPLEMENTATION_V2),
         (XHTML_PDF_FORMULA, None),
         (XHTML_PDF_FORMULA, NESTED_IMPLEMENTATION),
     )
@@ -749,8 +807,14 @@ def test_catalog_lock_covers_both_formulas_and_every_implementation(official_cat
         assert document["lock_version"] == 2
         assert document["formula"] == formula
         assert document["implementation"] == implementation
+        assert document["manifests"]
         assert lock.verify(catalog) == ()
-    for implementation in (None, DIRECT_IMPLEMENTATION, CHAINED_IMPLEMENTATION):
+    for implementation in (
+        None,
+        DIRECT_IMPLEMENTATION,
+        CHAINED_IMPLEMENTATION,
+        CHAINED_IMPLEMENTATION_V2,
+    ):
         _, document = lock_document(catalog, XRECHNUNG_FORMULA, implementation)
         assert set(document["resources"]) >= set(PACKAGE_RESOURCE_IDS)
         assert set(document["resources"]) >= {
@@ -770,6 +834,25 @@ def test_catalog_lock_covers_both_formulas_and_every_implementation(official_cat
         ],
         NESTED_IMPLEMENTATION: [cid("transform", "xhtml-pdf")],
     }
+    assert cid("format", "xhtml-package") in chained["records"]
+    assert cid("format", "xhtml-package", "2") not in chained["records"]
+    assert cid("implementation", "xrechnung-xhtml-weasyprint", "2") not in chained["records"]
+    assert NESTED_IMPLEMENTATION in chained["records"]
+    _, chained_v2 = lock_document(catalog, XRECHNUNG_FORMULA, CHAINED_IMPLEMENTATION_V2)
+    assert chained_v2["steps"] == {
+        CHAINED_IMPLEMENTATION_V2: [
+            cid("transform", "ubl-invoice-xhtml"),
+            cid("transform", "xhtml-resources", "2"),
+            cid("transform", "xhtml-pdf", "2"),
+        ],
+    }
+    assert cid("format", "xhtml-package", "2") in chained_v2["records"]
+    assert cid("format", "xhtml-package") not in chained_v2["records"]
+    assert cid("transform", "xhtml-resources", "2") in chained_v2["records"]
+    assert cid("transform", "xhtml-pdf", "2") in chained_v2["records"]
+    assert cid("transform", "xhtml-resources") not in chained_v2["records"]
+    assert cid("implementation", "xrechnung-xhtml-weasyprint") not in chained_v2["records"]
+    assert NESTED_IMPLEMENTATION not in chained_v2["records"]
     _, renderer = lock_document(catalog, XHTML_PDF_FORMULA, NESTED_IMPLEMENTATION)
     assert renderer["steps"] == {NESTED_IMPLEMENTATION: [cid("transform", "xhtml-pdf")]}
     assert renderer["resources"] == {}

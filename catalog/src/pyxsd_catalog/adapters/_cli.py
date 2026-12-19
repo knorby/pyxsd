@@ -8,6 +8,18 @@ never run unconstrained: when no supported confinement profile resolves
 (darwin ``sandbox-exec`` or linux ``bwrap``), the transport is unavailable.
 No ``os.environ`` value is merged into the child environment, and the
 parent ``PATH`` is never consulted for resolution.
+
+The staged workspace also carries a small runtime hook
+(``_cli_hook``/``sitecustomize``) put first on the child's ``PYTHONPATH``.
+Inside the WeasyPrint CLI process it resolves packaged member URLs that the
+CLI's file-base URL resolution cannot express (root-relative paths and URLs
+at the logical package origin) to their staged files, refuses other file
+reads, and removes the renderer's ``/Producer`` marker from the PDF. Each PDF
+the patched renderer produces is recorded with a per-run activation token and
+its digest; the parent refuses any CLI result whose returned PDF does not
+match a recorded digest, so an isolated Python or wrapper that skips the
+hook—or renders a preview while an unpatched child writes the output—cannot
+return an unpatched PDF.
 """
 
 from __future__ import annotations
@@ -19,6 +31,7 @@ import sys
 from collections.abc import Iterable, Mapping
 from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
@@ -31,6 +44,8 @@ from pyxsd.providers.local import (
     confine_local,
     run_local,
 )
+
+from ._cli_hook import _member_key
 
 if TYPE_CHECKING:
     from pyxsd.pipeline.resources import PipelineResource
@@ -58,9 +73,12 @@ _CAPABILITY = "render.xhtml.pdf"
 _DOCS = "https://doc.courtbouillon.org/weasyprint/stable/first_steps.html"
 _SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
 _WRAPPER_NAME = ".pyxsd-weasyprint-cli"
-_INPUT_NAME = "input.html"
 _OUTPUT_NAME = "output.pdf"
-_RESERVED_NAMES = frozenset({_WRAPPER_NAME, _INPUT_NAME, _OUTPUT_NAME})
+_HOOK_DIR = ".pyxsd-cli-hook"
+_HOOK_MODULE = "_cli_hook"
+_SITECUSTOMIZE = "sitecustomize.py"
+_ACTIVE_NAME = "active"
+_RESERVED_NAMES = frozenset({_WRAPPER_NAME, _OUTPUT_NAME, _HOOK_DIR})
 _CONVERSION_TIMEOUT_SECONDS = 60.0
 _PROBE_TIMEOUT_SECONDS = 5.0
 _MAX_STREAM_BYTES = 1 << 20
@@ -525,28 +543,93 @@ def _write_wrapper(workspace: Path, cli: str) -> Path:
     return path
 
 
+def _member_parts(uri: object) -> list[str]:
+    """Return the path segments of a safe relative member URI."""
+    parts = uri.split("/") if isinstance(uri, str) else []
+    if (
+        not isinstance(uri, str)
+        or not uri
+        or "\\" in uri
+        or "\x00" in uri
+        or any(part in {"", ".", ".."} for part in parts)
+        or _member_key(uri).partition("/")[0] in _RESERVED_NAMES
+    ):
+        raise AdapterExecutionError(
+            f"WeasyPrint CLI refused unsafe resource URI for staging: {uri!r}; "
+            f"{cli_remediation().summary}",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    return parts
+
+
+def _write_member(workspace: Path, parts: list[str], data: bytes) -> Path:
+    target = workspace.joinpath(*parts)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return target
+
+
 def _stage_resources(workspace: Path, resources: Iterable[PipelineResource]) -> None:
     """Write every resource under its safe relative workspace path."""
     for resource in resources:
-        uri = resource.uri
-        parts = uri.split("/") if isinstance(uri, str) else []
-        if (
-            not isinstance(uri, str)
-            or not uri
-            or "\\" in uri
-            or "\x00" in uri
-            or any(part in {"", ".", ".."} for part in parts)
-            or uri in _RESERVED_NAMES
-        ):
-            raise AdapterExecutionError(
-                f"WeasyPrint CLI refused unsafe resource URI for staging: {uri!r}; "
-                f"{cli_remediation().summary}",
-                adapter_id=_ADAPTER_ID,
-                reason="conversion",
-            )
-        target = workspace.joinpath(*parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(resource.read_bytes())
+        _write_member(workspace, _member_parts(resource.uri), resource.read_bytes())
+
+
+def _stage_primary(workspace: Path, document_uri: object, xhtml: bytes) -> Path:
+    """Write the inspected primary at its own member path.
+
+    The file keeps the member path the package gave it, so a nested primary
+    such as ``articles/guide/index.xhtml`` is staged below its directories
+    and never renamed to a root-level input document.
+    """
+    return _write_member(workspace, _member_parts(document_uri), xhtml)
+
+
+_SITECUSTOMIZE_SOURCE = """import sys
+
+try:
+    import _cli_hook
+
+    _cli_hook.configure(
+        workspace={workspace!r},
+        base_uri={base_uri!r},
+        members={members!r},
+        activation={activation!r},
+    )
+    _cli_hook.install()
+except BaseException as error:
+    sys.stderr.write(f"pyxsd-catalog WeasyPrint CLI hook failed: {{error}}\\n")
+    raise SystemExit(1)
+"""
+
+
+def _write_cli_hook(
+    workspace: Path, *, base_uri: str, members: dict[str, str | None], activation_token: str
+) -> Path:
+    """Stage the CLI URL-resolution and metadata hook for this package.
+
+    The returned directory goes on the child's ``PYTHONPATH`` so the CLI's
+    Python process imports the generated ``sitecustomize`` at startup. Only
+    PDFs produced by the patched renderer record *activation_token* and their
+    digest in the marker file the parent checks against ``output.pdf`` after
+    the CLI exits.
+    """
+    directory = workspace / _HOOK_DIR
+    directory.mkdir()
+    source = Path(__file__).with_name(f"{_HOOK_MODULE}.py").read_text(encoding="utf-8")
+    (directory / f"{_HOOK_MODULE}.py").write_text(source, encoding="utf-8")
+    activation = (str(directory / _ACTIVE_NAME), activation_token)
+    (directory / _SITECUSTOMIZE).write_text(
+        _SITECUSTOMIZE_SOURCE.format(
+            workspace=str(workspace),
+            base_uri=base_uri,
+            members=members,
+            activation=activation,
+        ),
+        encoding="utf-8",
+    )
+    return directory
 
 
 def _output_limit(budgets: Mapping[str, object]) -> int:
@@ -603,30 +686,51 @@ def run_cli_conversion(
     profile_file: str | None,
     denied_roots: Iterable[str],
     path_env: str | None,
+    base_uri: str,
+    document_uri: str,
+    document_media_type: str | None,
     xhtml: bytes,
     resources: Iterable[PipelineResource],
     budgets: Mapping[str, object],
 ) -> bytes:
-    """Run the confined CLI once for one serialized XHTML package.
+    """Run the confined CLI once for one inspected XHTML package.
 
-    The workspace stages every resource under its safe relative path, the
-    wrapper script, and writable ``tmp``/``home``/``cache`` directories;
-    the XHTML itself is staged by ``run_local`` in file mode. Exactly one
-    confined invocation runs. Any failure raises
-    :class:`AdapterExecutionError` (or propagates
+    The workspace stages the primary at its member path, every resource
+    under its own safe relative path, the wrapper script, the runtime URL
+    hook, and writable ``tmp``/``home``/``cache`` directories. The CLI is
+    invoked on the staged primary with that file's own URL as its base. The
+    runtime hook supplies the logical base before the renderer resolves
+    references, serves same-origin members from the staged files, and refuses
+    other file reads. The workspace root alone is writable and remains the
+    confinement root even for a nested primary. Exactly one invocation runs. Any
+    failure raises :class:`AdapterExecutionError` (or propagates
     :class:`CapabilityUnavailable` when no confinement resolves); there
-    is no retry and no fallback to another transport. A zero exit whose
-    stderr reports ``Failed to load`` also fails: WeasyPrint logs denied
-    or missing resource loads but still exits zero, and a package asset
-    failure must not silently produce an unstyled PDF.
+    is no retry and no fallback to another transport. A successful exit is
+    accepted only when the patched renderer recorded its activation token and
+    the digest of the exact returned PDF. A
+    zero exit whose stderr reports ``Failed to load`` also fails: WeasyPrint
+    logs denied or missing resource loads but still exits zero, and a
+    package asset failure must not silently produce an unstyled PDF.
     """
+    resources = tuple(resources)
+    activation_token = token_hex(16)
     with TemporaryDirectory() as temporary:
         # One canonical workspace identity for staging, the invocation,
         # the profile text, and the curated environment alike.
         workspace = Path(temporary).resolve()
         try:
             _stage_resources(workspace, resources)
+            primary = _stage_primary(workspace, document_uri, xhtml)
             wrapper = _write_wrapper(workspace, cli)
+            hook = _write_cli_hook(
+                workspace,
+                base_uri=base_uri,
+                members={
+                    document_uri: document_media_type,
+                    **{resource.uri: resource.media_type for resource in resources},
+                },
+                activation_token=activation_token,
+            )
             _prepare_workspace_dirs(workspace)
             output_limit = _output_limit(budgets)
             profile = build_profile(
@@ -646,15 +750,13 @@ def run_cli_conversion(
                 executable=str(wrapper),
                 argv=(
                     "--base-url",
-                    f"{workspace}/",
-                    "{input}",
+                    primary.as_uri(),
+                    str(primary),
                     str(workspace / _OUTPUT_NAME),
                 ),
                 workspace=workspace,
-                environment=_curated_environment(workspace),
+                environment={**_curated_environment(workspace), "PYTHONPATH": str(hook)},
                 enforcement=profile.kind,
-                input_mode="file",
-                input_name=_INPUT_NAME,
             )
             confined = confine_local(invocation, profile, workspace=workspace)
         except (CapabilityUnavailable, AdapterExecutionError):
@@ -667,7 +769,7 @@ def run_cli_conversion(
                 reason="conversion",
             ) from exc
         try:
-            result = run_local(confined, input=xhtml, limits=limits)
+            result = run_local(confined, input=b"", limits=limits)
         except LocalProcessError as exc:
             raise AdapterExecutionError(
                 f"WeasyPrint CLI did not complete: {exc}; {confinement_remediation().summary}",
@@ -681,6 +783,37 @@ def run_cli_conversion(
                 adapter_id=_ADAPTER_ID,
                 reason="conversion",
             )
+        try:
+            recorded = (hook / _ACTIVE_NAME).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            recorded = []
+        # Every hooked render appends one ``(token, digest)`` pair. Requiring
+        # the exact token proves the hook ran; requiring the returned PDF's
+        # digest proves that render, not a preview or an unpatched child,
+        # produced output.pdf.
+        pairs = list(zip(recorded[0::2], recorded[1::2], strict=False))
+        if not any(token == activation_token for token, _digest in pairs):
+            raise AdapterExecutionError(
+                "WeasyPrint CLI exited without activating the package hook; an "
+                "isolated Python or wrapper skipped PYTHONPATH/sitecustomize, so "
+                "package references and output metadata cannot be verified: "
+                f"{_stderr_tail(result.stderr)}; {cli_remediation().summary}",
+                adapter_id=_ADAPTER_ID,
+                reason="conversion",
+            )
+        output = _read_output(workspace, output_limit)
+        if not any(
+            token == activation_token and digest == sha256(output).hexdigest()
+            for token, digest in pairs
+        ):
+            raise AdapterExecutionError(
+                "WeasyPrint CLI returned a PDF that was not produced through the "
+                "activated package hook; a preview render or an unpatched child "
+                f"process wrote output.pdf: {_stderr_tail(result.stderr)}; "
+                f"{cli_remediation().summary}",
+                adapter_id=_ADAPTER_ID,
+                reason="conversion",
+            )
         if b"Failed to load" in result.stderr:
             raise AdapterExecutionError(
                 "WeasyPrint CLI could not load a required resource: "
@@ -688,7 +821,7 @@ def run_cli_conversion(
                 adapter_id=_ADAPTER_ID,
                 reason="conversion",
             )
-        return _read_output(workspace, output_limit)
+        return output
 
 
 def probe_cli(*, cli: str, profile_file: str | None, path_env: str | None) -> bool:

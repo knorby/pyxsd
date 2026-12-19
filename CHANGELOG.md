@@ -97,6 +97,15 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   `--sandbox` CLI, strict Pandoc AST JSON (`application/vnd.pandoc.ast+json`,
   `xdm-map`), and bounded time and byte streams without PDF or `chunkedhtml`
   output, network, or automatic installation.
+- [General XHTML publication](https://pyxsd.knorby.com/formats.html):
+  `pyxsd.formats.xhtml` composes and inspects XHTML resource packages with
+  caller-selected member names, logical base URIs, stylesheets, and nested
+  assets, while `pyxsd.xslt.serialize_xdm` and `encode_xdm` expose supported
+  arbitrary-XDM serialization. The official catalog adds generalized
+  `xhtml-package@2` composition and rendering records, and its in-process,
+  confined CLI, prepared-runner, and MCP paths consume the same inspected
+  package bytes and resource policy. Legacy `xhtml-package@1` invoice bytes,
+  members, provenance, and locks remain compatible.
 
 ### Changed
 

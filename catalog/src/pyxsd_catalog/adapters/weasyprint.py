@@ -4,8 +4,12 @@ This adapter ports the policy-mediated in-memory rendering formerly kept in
 the core pipeline. WeasyPrint itself is an optional dependency of the
 ``pyxsd-catalog[weasyprint]`` extra and is imported lazily, only when the
 provider is probed or a transform is prepared; importing this module never
-imports the renderer. Resource requests made by the renderer are resolved
-against the input document's resource bag first and the caller's resource
+imports the renderer. Every transport (in-process, confined CLI, and prepared
+runner) starts from one ``inspect_xhtml_package`` snapshot of the input
+document: its verified primary bytes, primary member path, logical base, and
+package bag. No transport serializes the tree on its own, carries invoice
+member names, or falls back to another transport after a failure. Resource
+requests are resolved against that bag first and the caller's resource
 policy second, under the same budgets and denials as the former core path.
 In particular, misses at the reserved ``pyxsd.invalid`` package origin are
 denied rather than fetched, and there is no default renderer fetcher.
@@ -15,12 +19,14 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import sys
 from base64 import b64decode, b64encode
 from binascii import Error as BinasciiError
 from collections.abc import Mapping
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
@@ -28,12 +34,12 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Protocol, cast
-from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, cast
+from urllib.parse import SplitResult, unquote, urldefrag, urljoin, urlsplit
 from urllib.request import url2pathname
 
-from pyxsd.catalog.policy import CatalogResourcePolicy
-from pyxsd.catalog.records import ResourceRecord
+from pyxsd.catalog import CatalogResourcePolicy, ResourceRecord
+from pyxsd.formats.xhtml import XhtmlPackageError, XhtmlPackageInspection, inspect_xhtml_package
 from pyxsd.pipeline.errors import (
     AdapterExecutionError,
     CapabilityUnavailable,
@@ -42,7 +48,7 @@ from pyxsd.pipeline.errors import (
     ResourceUriError,
 )
 from pyxsd.pipeline.values import FormatRef
-from pyxsd.providers.base import ProviderProbe
+from pyxsd.providers import ProviderProbe
 from pyxsd.providers.local import (
     LocalInvocation,
     LocalProcessError,
@@ -51,9 +57,9 @@ from pyxsd.providers.local import (
     run_local,
 )
 from pyxsd.resource_policy import ResourcePolicyError, policy_compilation
-from pyxsd.resource_refs import MEMORY_SOURCE, classify_resource
-from pyxsd.xslt.serialization.serializer import Serializer
+from pyxsd.xslt import XsltSerializationError
 from pyxsd_catalog.adapters import _cli as _cli_transport
+from pyxsd_catalog.adapters._pdf import PDF_MAGIC, strip_generator_marker
 from pyxsd_catalog.runners._protocol import (
     MAX_REPLY_BYTES,
     ProtocolError,
@@ -64,13 +70,12 @@ from pyxsd_catalog.runners._protocol import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pyxsd.catalog.records import CatalogRecord, TransformRecord
-    from pyxsd.catalog.resources import ResolvedResource
+    from pyxsd.catalog import CatalogRecord, ResolvedResource, TransformRecord
     from pyxsd.pipeline.adapters import AdapterContext, TransformAdapter, TransformInput
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.providers import ProviderExecutionContext
     from pyxsd.pipeline.resources import PipelineResource, ResourceBag
-    from pyxsd.providers.base import ProviderContext
+    from pyxsd.providers import ProviderContext
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = [
@@ -89,6 +94,9 @@ _PDF_FORMAT = FormatRef("application/pdf", representation="binary")
 # A base makes relative requests reach the fetcher even for an anonymous input.
 # Misses at this reserved origin are never passed to the underlying policy.
 _MEMORY_BASE = "https://pyxsd.invalid/"
+# A one-letter designator is a Windows drive, not a URI scheme.
+_URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
+_NON_FILE_SOURCE = re.compile(r"<memory>\Z|" + _URI_SCHEME.pattern)
 _RESOURCE_TYPES = {".css": "text/css", ".svg": "image/svg+xml"}
 _RUNNER_MODULE = "pyxsd_catalog.runners.weasyprint"
 _PROBE_TIMEOUT_SECONDS = 5.0
@@ -104,6 +112,14 @@ def _check_budget(budgets: Mapping[str, int], name: str, value: int) -> None:
 
 def _media_type(path: str) -> str:
     return _RESOURCE_TYPES.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
+def _origin(parts: SplitResult) -> tuple[str, str | None, int | None]:
+    """Return the origin key package inspection compares, with default ports."""
+    port = parts.port
+    if port is None:
+        port = {"https": 443, "http": 80}.get(parts.scheme.lower())
+    return parts.scheme.lower(), parts.hostname, port
 
 
 def _local_path(uri: str) -> str:
@@ -127,7 +143,9 @@ class PolicyUrlFetcher:
     """Resolve URLs through one document's in-memory bag and resource policy.
 
     Relative requests use ``base_uri``, or a reserved in-memory base when no
-    URI is given. A matching bag member takes precedence. Remaining local
+    URI is given. Bag members are addressed by their member paths below the
+    origin of that base, whatever directory the primary member sits in, and a
+    matching member takes precedence over every other source. Remaining local
     file reads require an explicit policy; remote reads require a matching
     pinned record in a catalog resource policy.
 
@@ -148,20 +166,30 @@ class PolicyUrlFetcher:
     def base_url(self) -> str:
         """Return the URI used for renderer-relative resource requests."""
         base = self.base_uri
-        if base is None or base == MEMORY_SOURCE:
+        if base is None or base == "<memory>":
             return _MEMORY_BASE
-        if classify_resource(base).kind == "local":
+        if not _URI_SCHEME.match(base):
             return Path(base).absolute().as_uri()
         return base
 
     def _bag_member(self, url: str) -> PipelineResource | None:
+        """Return the bag member *url* names below the package origin root.
+
+        Member paths are relative to that root, not to the primary member's
+        directory, so a nested document's ``..`` references stay in the bag.
+        Origin equality matches package inspection: an explicit default port
+        equals an omitted one, and a query names no different member.
+        """
         if self.resource_bag is None:
             return None
-        directory = urljoin(self.base_url, ".")
-        if not url.startswith(directory):
+        parts = urlsplit(url)
+        try:
+            if _origin(parts) != _origin(urlsplit(self.base_url)):
+                return None
+        except ValueError:
             return None
         try:
-            return self.resource_bag.get(unquote(url[len(directory) :]))
+            return self.resource_bag.get(unquote(parts.path.removeprefix("/")))
         except (KeyError, ResourceUriError):
             return None
 
@@ -181,7 +209,7 @@ class PolicyUrlFetcher:
         elif urlsplit(self.base_url).scheme == "file":
             base = _local_path(self.base_url)
         if parts.scheme == "file":
-            if base is not None and classify_resource(base).kind == "remote":
+            if base is not None and _URI_SCHEME.match(base):
                 raise ResourcePolicyError(
                     f"WeasyPrint denied local file URI from remote input: {url!r}"
                 )
@@ -209,7 +237,7 @@ class PolicyUrlFetcher:
             raise ResourcePolicyError(f"WeasyPrint denied resource {url!r} without a catalog pin")
         data = policy.read(str(record.id), base=base, purpose="text")
         final_url = data.source_id
-        if classify_resource(final_url).kind == "local":
+        if not _NON_FILE_SOURCE.match(final_url):
             final_url = Path(final_url).as_uri()
         return data.content, record.media_type, final_url
 
@@ -244,7 +272,7 @@ class _StopRendering(BaseException):
 
 
 class _HtmlRenderer(Protocol):
-    def write_pdf(self) -> object: ...
+    def write_pdf(self, *, finisher: Callable[[object, object], None] | None = None) -> object: ...
 
 
 class _HtmlFactory(Protocol):
@@ -437,13 +465,20 @@ def _parse_runner_reply(stdout: bytes) -> bytes:
             reason="conversion",
         )
     try:
-        return b64decode(encoded, validate=True)
+        pdf = b64decode(encoded, validate=True)
     except (BinasciiError, ValueError) as exc:
         raise AdapterExecutionError(
             "prepared runner reply pdf is not valid base64",
             adapter_id=_ADAPTER_ID,
             reason="conversion",
         ) from exc
+    if not pdf.startswith(PDF_MAGIC):
+        raise AdapterExecutionError(
+            "prepared runner reply does not start with %PDF magic",
+            adapter_id=_ADAPTER_ID,
+            reason="conversion",
+        )
+    return pdf
 
 
 def _convert_with_runner(
@@ -497,34 +532,40 @@ def _convert_with_runner(
     return _parse_runner_reply(result.stdout)
 
 
-def _xhtml_root(document: object, adapter_id: str) -> None:
-    """Require *document* to carry an XHTML ``html`` root element."""
-    from pyxsd.xdm.nodes import XdmDocument
+def _inspect_package(document: object, adapter_id: str) -> XhtmlPackageInspection:
+    """Verify *document* is one coherent XHTML package for a transport boundary.
 
+    This is the only place a transport reads the primary bytes, member path,
+    logical base, and bag. A stale tree, a package without its bag or
+    primary member, or a missing reserved-origin reference fails here,
+    before any renderer, process, or staging directory exists.
+
+    :raises AdapterExecutionError: ``shape`` when the input is not an
+        inspectable XHTML package; ``conversion`` when the retained tree
+        cannot be serialized.
+    """
     try:
-        tree = document.tree  # type: ignore[attr-defined]
-    except TypeError as exc:
-        raise AdapterExecutionError(
-            "WeasyPrint requires an XHTML document", adapter_id=adapter_id, reason="shape"
-        ) from exc
-    root = tree.root_element if isinstance(tree, XdmDocument) else tree
-    if getattr(root, "name", None) != "{http://www.w3.org/1999/xhtml}html":
-        raise AdapterExecutionError(
-            "WeasyPrint requires an XHTML html element",
-            adapter_id=adapter_id,
-            reason="shape",
+        return inspect_xhtml_package(cast("PipelineDocument", document))
+    except XhtmlPackageError as exc:
+        reason: Literal["shape", "conversion"] = (
+            "conversion" if isinstance(exc.__cause__, XsltSerializationError) else "shape"
         )
+        raise AdapterExecutionError(
+            f"WeasyPrint requires an inspected XHTML package: {exc}",
+            adapter_id=adapter_id,
+            reason=reason,
+        ) from exc
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class WeasyPrintTransform:
-    """Serialize the input XHTML package and derive a binary PDF in memory.
+    """Render one inspected XHTML package and derive a binary PDF in memory.
 
     ``html_factory`` is the renderer's HTML constructor. ``fetcher`` supplies
-    the policy configuration taken from the package document's resource bag
-    and base URI; each render starts a fresh fetch budget.
-    ``max_input_bytes`` and ``max_output_bytes`` bound serialized XHTML and
-    returned PDF sizes when supplied as run budgets.
+    the resource policy configuration; at run time its bag and base URI are
+    replaced by the inspected package's, and each render starts a fresh fetch
+    budget. ``max_input_bytes`` and ``max_output_bytes`` bound the primary
+    bytes and returned PDF sizes when supplied as run budgets.
     """
 
     html_factory: _HtmlFactory
@@ -537,13 +578,16 @@ class WeasyPrintTransform:
     def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
         """Return a fresh PDF document or raise an operational adapter error."""
         from pyxsd.xdm import as_xdm
-        from pyxsd.xslt.serialization.parameters import SerializationParameters
-        from pyxsd.xslt.serialization.serializer import Serializer
 
         document = input.document
-        _xhtml_root(document, self.adapter_id)
+        package = _inspect_package(document, self.adapter_id)
         budgets = {**self.fetcher.budgets, **context.budgets}
-        fetcher = replace(self.fetcher, budgets=budgets)
+        fetcher = replace(
+            self.fetcher,
+            resource_bag=package.resources,
+            base_uri=package.base_uri,
+            budgets=budgets,
+        )
         fetch_failure: tuple[str, Exception] | None = None
 
         def fetch_url(url: str) -> object:
@@ -564,17 +608,16 @@ class WeasyPrintTransform:
                 raise _StopRendering from exc
 
         try:
-            parameters = SerializationParameters(
-                method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
-            )
-            xhtml = Serializer.encode(Serializer.serialize(document.xdm, parameters), parameters)
+            xhtml = package.primary_bytes
             _check_budget(budgets, "max_input_bytes", len(xhtml))
             with policy_compilation(fetcher.policy, root_read=False):
                 pdf = self.html_factory(
                     string=xhtml, base_url=fetcher.base_url, url_fetcher=fetch_url
-                ).write_pdf()
+                ).write_pdf(finisher=strip_generator_marker)
             if not isinstance(pdf, bytes) or not pdf:
                 raise TypeError("WeasyPrint write_pdf() must return nonempty bytes")
+            if not pdf.startswith(PDF_MAGIC):
+                raise TypeError("WeasyPrint write_pdf() must return PDF bytes")
             _check_budget(budgets, "max_output_bytes", len(pdf))
         except Exception as exc:
             raise AdapterExecutionError(
@@ -595,38 +638,30 @@ class WeasyPrintTransform:
         )
 
 
-def _runner_request(document, budgets: Mapping[str, object], adapter_id: str) -> dict:
-    """Build the runner request for one XHTML package document."""
-    from pyxsd.xslt.serialization.parameters import SerializationParameters
+def _runner_request(package: XhtmlPackageInspection) -> dict[str, object]:
+    """Build the version-1 request that carries one inspected package.
 
-    _xhtml_root(document, adapter_id)
-    parameters = SerializationParameters(
-        method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
-    )
-    try:
-        xhtml = Serializer.encode(Serializer.serialize(document.xdm, parameters), parameters)
-    except Exception as exc:
-        raise AdapterExecutionError(
-            f"WeasyPrint runner could not serialize the XHTML document: {exc}",
-            adapter_id=adapter_id,
-            reason="conversion",
-        ) from exc
-    _check_budget(budgets, "max_input_bytes", len(xhtml))  # type: ignore[arg-type]
-    resources = []
-    if document.resources is not None:
-        for member in document.resources.resources:
-            resources.append(
-                {
-                    "uri": member.uri,
-                    "media_type": member.media_type,
-                    "data": b64encode(member.read_bytes()).decode("ascii"),
-                }
-            )
+    The request names the primary member and the logical base, carries the
+    verified primary bytes with their digest, and lists every bag member.
+    The runner reconstructs the same logical package from these values; no
+    transport-side path or invoice member name is sent.
+    """
+    resources = [
+        {
+            "uri": member.uri,
+            "media_type": member.media_type,
+            "data": b64encode(member.read_bytes()).decode("ascii"),
+        }
+        for member in package.resources.resources
+    ]
     return {
         "protocol": 1,
         "capability": _CAPABILITY,
         "input": {
-            "xhtml": b64encode(xhtml).decode("ascii"),
+            "document_uri": package.member_path,
+            "base_uri": package.base_uri,
+            "xhtml": b64encode(package.primary_bytes).decode("ascii"),
+            "sha256": sha256(package.primary_bytes).hexdigest(),
             "resources": resources,
         },
     }
@@ -646,12 +681,13 @@ class WeasyPrintRunnerTransform:
         object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
 
     def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
-        """Send the serialized package to the runner once; no fallback occurs."""
+        """Send the inspected package to the runner once; no fallback occurs."""
         from pyxsd.xdm import as_xdm
 
         budgets: dict[str, object] = {**self.budgets, **context.budgets}
-        request = _runner_request(input.document, budgets, self.adapter_id)
-        pdf = _convert_with_runner(self.python, request, budgets)
+        package = _inspect_package(input.document, self.adapter_id)
+        _check_budget(budgets, "max_input_bytes", len(package.primary_bytes))  # type: ignore[arg-type]
+        pdf = _convert_with_runner(self.python, _runner_request(package), budgets)
         _check_budget(budgets, "max_output_bytes", len(pdf))  # type: ignore[arg-type]
         return input.document.replace_xdm(
             as_xdm(pdf), action_id=context.action_id, format=self.output_format
@@ -684,33 +720,27 @@ class WeasyPrintCliTransform:
         object.__setattr__(self, "denied_roots", tuple(self.denied_roots))
 
     def transform(self, input: TransformInput, context: AdapterContext) -> PipelineDocument:
-        """Stage the package and run the confined CLI once; no fallback occurs."""
+        """Stage the inspected package and run the confined CLI once; no fallback occurs."""
         from pyxsd.xdm import as_xdm
-        from pyxsd.xslt.serialization.parameters import SerializationParameters
 
         document = input.document
-        _xhtml_root(document, self.adapter_id)
+        package = _inspect_package(document, self.adapter_id)
         budgets: dict[str, object] = {**self.budgets, **context.budgets}
-        parameters = SerializationParameters(
-            method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
-        )
-        try:
-            xhtml = Serializer.encode(Serializer.serialize(document.xdm, parameters), parameters)
-        except Exception as exc:
-            raise AdapterExecutionError(
-                f"WeasyPrint CLI could not serialize the XHTML document: {exc}",
-                adapter_id=self.adapter_id,
-                reason="conversion",
-            ) from exc
-        _check_budget(budgets, "max_input_bytes", len(xhtml))  # type: ignore[arg-type]
-        resources = document.resources.resources if document.resources is not None else ()
+        _check_budget(budgets, "max_input_bytes", len(package.primary_bytes))  # type: ignore[arg-type]
+        # The primary is staged by its member path below; every other bag
+        # member is staged beside it under its own path.
+        primary = package.resources.get(package.member_path)
+        members = tuple(member for member in package.resources.resources if member is not primary)
         pdf = _cli_transport.run_cli_conversion(
             cli=self.cli,
             profile_file=self.profile_file,
             denied_roots=self.denied_roots,
             path_env=self.path_env,
-            xhtml=xhtml,
-            resources=resources,
+            base_uri=package.base_uri,
+            document_uri=package.member_path,
+            document_media_type=primary.media_type,
+            xhtml=package.primary_bytes,
+            resources=members,
             budgets=budgets,
         )
         return document.replace_xdm(
@@ -721,9 +751,11 @@ class WeasyPrintCliTransform:
 class WeasyPrintProvider:
     """Probe an installed WeasyPrint and prepare a policy-mediated PDF transform.
 
-    The transform renders ``format/xhtml-package@1`` documents: the XHTML
-    tree, the package resource bag, and the package base URI all come from
-    the input document through the execution context.
+    The transform renders inspected ``format/xhtml-package`` documents: the
+    primary bytes, the package resource bag, and the logical base URI all
+    come from the input document itself, whichever package revision
+    composed it. The execution context contributes only the resource policy
+    and run budgets.
     """
 
     def __init__(self) -> None:
@@ -842,8 +874,9 @@ class WeasyPrintProvider:
     ) -> TransformAdapter:
         """Prepare in-memory or prepared-runner rendering with caller budgets.
 
-        Renderer resource URLs are resolved against the package's resource
-        bag and policy rather than interpreted as named transform resources.
+        Renderer resource URLs are resolved against the input document's
+        inspected package bag and the caller's policy rather than
+        interpreted as named transform resources.
 
         :raises CapabilityUnavailable: The renderer cannot be imported, the
             selected transport is unsupported, or no prepared interpreter
@@ -933,8 +966,6 @@ class WeasyPrintProvider:
             html_factory=html,
             fetcher=PolicyUrlFetcher(
                 policy=context.resource_policy,
-                resource_bag=context.resource_bag,
-                base_uri=context.base_uri,
                 budgets=context.budgets,
             ),
             output_format=target,

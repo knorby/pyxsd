@@ -220,6 +220,67 @@ representations and media types, so `.mxl` or `mimetype` evidence never
 selects the score format. Detection returns ranked evidence only; select a
 candidate explicitly or pass `source_format=`, as described in {doc}`pipelines`.
 
+## Compose a strict XHTML resource package
+
+Use `pyxsd.formats.xhtml` to inspect an XHTML tree and package it with a
+stylesheet and caller-supplied assets. This works with the base installation;
+no official catalog or renderer is required. Recognition identifies an
+`html` root in the XHTML namespace and reports the head, title, metadata, and
+literal references with available source locations. It does not validate XHTML
+conformance. Parse the input as XML; use the separate HTML5 recovery adapter
+when the input needs recovery.
+
+```python
+from pyxsd.formats.xhtml import compose_xhtml, inspect_xhtml, inspect_xhtml_package
+from pyxsd.pipeline import (
+    DocumentProvenance,
+    FormatRef,
+    PipelineDocument,
+    PipelineResource,
+    SourceRef,
+)
+
+source = SourceRef("article.xhtml")
+markup = PipelineResource.from_bytes(
+    "article.xhtml",
+    b'<html xmlns="http://www.w3.org/1999/xhtml">'
+    b"<head><title>Cloud guide</title></head><body><p>Look up.</p></body></html>",
+    media_type="application/xhtml+xml",
+    origin=source,
+)
+article = PipelineDocument(
+    (markup.to_xdm(),),
+    FormatRef("application/xhtml+xml", representation="xdm-document"),
+    provenance=DocumentProvenance(source),
+)
+stylesheet = PipelineResource.from_bytes(
+    "styles/site.css",
+    b"p { color: navy; }",
+    media_type="text/css",
+    origin=SourceRef("site.css"),
+)
+assert inspect_xhtml(article).title == "Cloud guide"
+package = compose_xhtml(article, document_uri="articles/guide/index.xhtml", stylesheet=stylesheet)
+snapshot = inspect_xhtml_package(package)
+assert snapshot.base_uri == "https://pyxsd.invalid/articles/guide/index.xhtml"
+assert snapshot.resources.get("styles/site.css") is stylesheet
+assert snapshot.primary_bytes.startswith(b"\xef\xbb\xbf")
+```
+
+The package retains a fresh XHTML tree and its primary bytes together. The
+primary uses XHTML 5, UTF-8 with a BOM, and no XML declaration. Editing the
+tree requires recomposition: `inspect_xhtml_package` rejects stale bytes. The
+document member and logical base identify the same path; neither is a
+filesystem staging location. The caller-selected logical base is authoritative.
+Composition and package inspection reject XHTML `<base>` elements. References
+resolve against their owning response URI, so a stylesheet at `styles/site.css`
+can refer to `../assets/figure.svg`.
+Inspection covers literal asset attributes and literal `url()` and `@import`
+references in linked UTF-8 stylesheets. It does not evaluate CSS escapes,
+inline CSS, or responsive image lists. Unresolved references at
+`pyxsd.invalid` raise a located error; other unresolved references are reported
+without reading the filesystem or the network.
+
 ## Recover HTML5 through the catalog
 
 `HtmlImportAdapter` in `pyxsd_catalog.adapters.html5lib` is the catalog's
@@ -394,7 +455,8 @@ else:
 - {doc}`pipelines` and {doc}`providers`: format inspection, route selection,
   and provider probes.
 - {doc}`pyxsd.formats API <autoapi/pyxsd/formats/index>`: generated signatures
-  and reference pages for `pyxsd.formats.package`, `docx`, `epub`, and `mxl`.
+  and reference pages for `pyxsd.formats.package`, `docx`, `epub`, `mxl`, and
+  `xhtml`.
 
 ## Verify these paths
 

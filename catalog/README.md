@@ -30,6 +30,84 @@ EN 16931, and XRechnung checks to pass. If the invoice fails a required
 check, rendering is blocked and the native validation reports remain
 available.
 
+## Publish an XHTML article
+
+Compose a package from strict XHTML and a stylesheet, then use the installed
+catalog's `xhtml-pdf@2` transform with the `weasyprint` extra. Member paths
+belong to the package; the logical URL resolves relative references without
+reading a checkout or fetching anything from `pyxsd.invalid`.
+
+```python
+from base64 import b64decode
+from pathlib import Path
+
+from pyxsd.catalog import Catalog
+from pyxsd.formats.xhtml import compose_xhtml, inspect_xhtml_package
+from pyxsd.pipeline import (
+    DocumentProvenance,
+    FormatRef,
+    Pipeline,
+    PipelineDocument,
+    PipelineResource,
+    SourceRef,
+)
+
+ns = "catalog:pyxsd.official"
+source = SourceRef("clouds")
+xhtml = PipelineResource.from_bytes(
+    "article.xhtml",
+    b'<html xmlns="http://www.w3.org/1999/xhtml">'
+    b"<head><title>Clouds</title></head>"
+    b"<body><h1>A field guide to clouds</h1></body></html>",
+    media_type="application/xhtml+xml",
+    origin=source,
+)
+stylesheet = PipelineResource.from_bytes(
+    "styles/site.css",
+    b"@page { size: 8cm 8cm; margin: 1cm; } h1 { color: #004488; }",
+    media_type="text/css",
+    origin=source,
+)
+document = PipelineDocument(
+    (xhtml.to_xdm(),),
+    FormatRef("application/xhtml+xml", representation="xdm-document"),
+    provenance=DocumentProvenance(source),
+)
+package_format = FormatRef(
+    "application/vnd.pyxsd.xhtml-package",
+    catalog_id=f"{ns}/format/xhtml-package@2",
+    representation="resource-package",
+)
+package = compose_xhtml(
+    document,
+    document_uri="articles/clouds/index.xhtml",
+    stylesheet=stylesheet,
+    output_format=package_format,
+)
+inspection = inspect_xhtml_package(package)
+assert inspection.base_uri == "https://pyxsd.invalid/articles/clouds/index.xhtml"
+assert inspection.primary_bytes == inspection.resources.get(inspection.member_path).read_bytes()
+
+pipeline = Pipeline(catalog=Catalog.discover())
+result = pipeline.run_transforms(package, [f"{ns}/transform/xhtml-pdf@2"], source=package.format)
+Path("article.pdf").write_bytes(b64decode(result.final_document.xdm[0].lexical))
+```
+
+To verify the article and both XHTML invoice revisions against candidate
+wheels, run this from the pyxsd repository root. The check installs both
+wheels with the `xrechnung` extra in a fresh environment, runs the example,
+and fetches the pinned invoice fixtures before running the invoice routes
+offline. WeasyPrint's native libraries must be available.
+
+```sh
+wheel_dir="$(mktemp -d)"
+uv build --wheel --out-dir "$wheel_dir/core"
+uv build --wheel catalog --out-dir "$wheel_dir/catalog"
+PYXSD_WHEEL="$(find "$wheel_dir/core" -maxdepth 1 -name '*.whl')" \
+PYXSD_CATALOG_WHEEL="$(find "$wheel_dir/catalog" -maxdepth 1 -name '*.whl')" \
+  uv run pytest catalog/tests/test_core_wheel_xhtml.py -q
+```
+
 ## Run the XRechnung invoice formula
 
 With the `xrechnung` extra installed and the pinned validation archives in a

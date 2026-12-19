@@ -15,9 +15,11 @@ def test_legacy_initialize_session_uses_tools_and_resources(tmp_path):
     async def scenario():
         async with connected(tmp_path, modern=False) as (client, _services, initialized):
             assert initialized.protocol_version == "2025-11-25"
-            # Legacy capabilities do not carry the modern extensions map, but
-            # ordinary resources and tools remain fully available.
-            assert initialized.capabilities.extensions is None
+            # MCP 2.3 omits capabilities.extensions on legacy initialize, while
+            # MCP 2.4 carries this server's skills extension there. Accept only
+            # those two exact shapes; ordinary resources and tools remain
+            # fully available in both protocol versions.
+            assert initialized.capabilities.extensions in (None, {IDENTIFIER: {}})
             tools = await client.list_tools()
             names = {tool.name for tool in tools.tools}
             assert {"pyxsd_manage_workspace", "pyxsd_put_files", "pyxsd_validate_document"} <= names

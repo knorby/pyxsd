@@ -13,6 +13,7 @@ import importlib
 import sys
 import tomllib
 from base64 import b64decode
+from dataclasses import replace
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError
 from io import BytesIO
@@ -34,6 +35,7 @@ from pyxsd.catalog import (
 )
 from pyxsd.catalog.ids import CatalogId
 from pyxsd.document import Document
+from pyxsd.formats.xhtml import XhtmlPackageError, compose_xhtml, inspect_xhtml_package
 from pyxsd.pipeline import (
     AdapterContext,
     AdapterExecutionError,
@@ -56,6 +58,7 @@ from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.validation import ValidationReport as DocumentReport
 from pyxsd.xdm import as_xdm
 from pyxsd.xdm.nodes import XdmDocument
+from pyxsd.xslt import XsltSerializationError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CATALOG_SRC = REPO_ROOT / "catalog" / "src"
@@ -79,6 +82,42 @@ XHTML = (
     '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
     '<link rel="stylesheet" type="text/css" href="styles/invoice.css"/></head>'
     "<body><p>Invoice</p></body></html>"
+)
+LEGACY_XHTML_BYTES = (
+    b'\xef\xbb\xbf<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head>'
+    b'<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />'
+    b'<link rel="stylesheet" type="text/css" href="styles/invoice.css" />'
+    b"</head><body><p>Invoice</p></body></html>"
+)
+ARTICLE_CSS = b"body { color: navy }"
+ARTICLE_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">'
+    b'<rect width="4" height="4"/></svg>'
+)
+ARTICLE_XHTML = (
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+    "<title>Article</title>"
+    '<link rel="stylesheet" type="text/css" href="../../styles/site.css"/></head>'
+    "<body><p>Article</p>"
+    '<img src="../../assets/images/figure.svg" alt="Figure"/></body></html>'
+)
+ARTICLE_SETTINGS = {
+    "document_uri": "articles/guide/index.xhtml",
+    "base_uri": "https://articles.test/articles/guide/index.xhtml",
+    "stylesheet": "resource/article-css@1",
+    "stylesheet_uri": "styles/site.css",
+    "assets": {"assets/images/figure.svg": "figure"},
+    "figure": "resource/article-svg@1",
+}
+GENERAL_SETTINGS = {
+    "document_uri": "invoice.xhtml",
+    "stylesheet": "resource/xrechnung-invoice-css@1",
+    "stylesheet_uri": "styles/invoice.css",
+}
+PACKAGE_FORMAT_V2 = FormatRef(
+    "application/vnd.pyxsd.xhtml-package",
+    catalog_id="catalog:pyxsd.official/format/xhtml-package@2",
+    representation="resource-package",
 )
 PDF_FORMAT = FormatRef("application/pdf", representation="binary")
 CBC = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
@@ -109,9 +148,13 @@ def provider_context(provider_id: str) -> ProviderContext:
     return ProviderContext(CatalogId.parse(provider_id), {}, (), {}, 10.0, "adapter-test")
 
 
-def record_stub(provider_id: str):
-    """A minimal transform-record stand-in carrying only ``provider``."""
-    return SimpleNamespace(provider=CatalogId.parse(provider_id))
+def record_stub(provider_id: str, *, revision: str = "1", settings=None):
+    """A minimal transform-record stand-in carrying provider, revision, and settings."""
+    return SimpleNamespace(
+        provider=CatalogId.parse(provider_id),
+        revision=revision,
+        settings={} if settings is None else settings,
+    )
 
 
 def xhtml_document(*, base_uri=BASE_URI, xml=XHTML):
@@ -119,6 +162,30 @@ def xhtml_document(*, base_uri=BASE_URI, xml=XHTML):
         (XdmDocument.parse(xml.encode()),),
         FormatRef("application/xhtml+xml", representation="xdm-document"),
         provenance=DocumentProvenance(SourceRef("invoice", base_uri)),
+    )
+
+
+def package_document(
+    *,
+    xml=XHTML,
+    member="invoice.xhtml",
+    base_uri=None,
+    stylesheet=CSS,
+    stylesheet_uri="styles/invoice.css",
+):
+    """A coherent package whose retained tree and primary bytes agree.
+
+    Every WeasyPrint transport inspects its input, so a bare XHTML document
+    is composed first with the supported core operation.
+    """
+    stylesheet_resource = PipelineResource.from_bytes(
+        stylesheet_uri, stylesheet, media_type="text/css", origin=SourceRef("stylesheet")
+    )
+    return compose_xhtml(
+        xhtml_document(xml=xml),
+        document_uri=member,
+        stylesheet=stylesheet_resource,
+        base_uri=base_uri,
     )
 
 
@@ -198,6 +265,7 @@ class FakeHTML:
         self.responses = []
         self.error = None
         self.swallow_fetch_error = False
+        self.info = None
 
     def __call__(self, *, string, base_url, url_fetcher):
         self.xhtml = string
@@ -205,7 +273,7 @@ class FakeHTML:
         self.url_fetcher = url_fetcher
         return self
 
-    def write_pdf(self):
+    def write_pdf(self, finisher=None):
         for url in self.fetch_urls:
             try:
                 response = self.url_fetcher(url)
@@ -216,6 +284,10 @@ class FakeHTML:
                 self.responses.append(response)
         if self.error is not None:
             raise self.error
+        info = {"Producer": "WeasyPrint fake", "Title": "Invoice"}
+        if finisher is not None:
+            finisher(self, SimpleNamespace(info=info))
+        self.info = info
         return self.pdf
 
 
@@ -393,23 +465,54 @@ def test_provider_entry_points_resolve_through_the_registry(adapters, monkeypatc
 # ---------------------------------------------------------------------------
 
 
-def stylesheet_resource(data=CSS, error=None):
+def stylesheet_resource(data=CSS, error=None, *, source="package:test:styles/invoice.css"):
     def read_bytes():
         if error is not None:
             raise error
         return data
 
-    return SimpleNamespace(read_bytes=read_bytes)
+    return SimpleNamespace(read_bytes=read_bytes, source=source, digest=sha256(data).hexdigest())
 
 
-def compose(adapters, document, *, resources=None, context=None, action_id="compose"):
+def asset_resource(data, *, source):
+    return SimpleNamespace(read_bytes=lambda: data, source=source, digest=sha256(data).hexdigest())
+
+
+def compose(
+    adapters,
+    document,
+    *,
+    resources=None,
+    context=None,
+    action_id="compose",
+    revision="1",
+    settings=None,
+):
     provider = adapters.xhtml.provider()
     transform = provider.transform(
-        record_stub("catalog:pyxsd.official/provider/xhtml-resources@formula-1"),
+        record_stub(
+            "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+            revision=revision,
+            settings=settings,
+        ),
         resources={"stylesheet": stylesheet_resource()} if resources is None else resources,
         context=ProviderExecutionContext() if context is None else context,
     )
     return transform, run_transform(transform, document, action_id=action_id)
+
+
+def general_compose(
+    adapters, document, *, settings=None, resources=None, context=None, action_id="compose"
+):
+    return compose(
+        adapters,
+        document,
+        resources=resources,
+        context=context,
+        action_id=action_id,
+        revision="2",
+        settings=GENERAL_SETTINGS if settings is None else settings,
+    )
 
 
 def test_composition_probe_and_package(adapters):
@@ -425,13 +528,13 @@ def test_composition_probe_and_package(adapters):
     transform, package = compose(adapters, document)
     assert transform.adapter_id == "pyxsd-catalog-xhtml-resources"
     assert transform.config_digest is None
-    assert package.format == adapters.xhtml._PACKAGE_FORMAT
+    assert package.format == adapters.xhtml._LEGACY_PACKAGE_FORMAT
     assert package.format.catalog_id == "catalog:pyxsd.official/format/xhtml-package@1"
     assert package.format.media_type == "application/vnd.pyxsd.xhtml-package"
     assert package.format.representation == "resource-package"
-    # The original XDM tree object is retained unchanged.
-    assert package.xdm[0] is document.xdm[0]
-    assert package.tree is document.tree
+    # The retained tree is parsed from the legacy bytes, not the input tree.
+    assert package.xdm[0] is not document.xdm[0]
+    assert isinstance(package.xdm[0], XdmDocument)
     source = package.provenance.source
     assert source.source_id == PACKAGE_BASE_URI
     assert source.base_uri == PACKAGE_BASE_URI
@@ -441,9 +544,7 @@ def test_composition_probe_and_package(adapters):
     members = package.resources.resources
     assert [member.uri for member in members] == ["invoice.xhtml", "styles/invoice.css"]
     xhtml_member, css_member = members
-    assert xhtml_member.read_bytes().startswith(b"\xef\xbb\xbf")
-    assert b"styles/invoice.css" in xhtml_member.read_bytes()
-    assert b"<p>Invoice</p>" in xhtml_member.read_bytes()
+    assert xhtml_member.read_bytes() == LEGACY_XHTML_BYTES
     assert css_member.read_bytes() == CSS
     assert css_member.media_type == "text/css"
     assert xhtml_member.media_type == "application/xhtml+xml"
@@ -454,10 +555,57 @@ def test_composition_probe_and_package(adapters):
     assert "reportlab" not in sys.modules
 
 
+def test_legacy_invoice_package_contract_is_unchanged(adapters):
+    document = xhtml_document()
+    transform, package = compose(adapters, document, action_id="legacy-publish")
+    assert transform.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert transform.config_digest is None
+    assert package.format == FormatRef(
+        "application/vnd.pyxsd.xhtml-package",
+        catalog_id="catalog:pyxsd.official/format/xhtml-package@1",
+        representation="resource-package",
+    )
+    assert package.resources is not None
+    members = package.resources.resources
+    assert [member.uri for member in members] == ["invoice.xhtml", "styles/invoice.css"]
+    xhtml_member, css_member = members
+    assert xhtml_member.read_bytes() == LEGACY_XHTML_BYTES
+    assert css_member.read_bytes() == CSS
+    assert xhtml_member.media_type == "application/xhtml+xml"
+    assert css_member.media_type == "text/css"
+    source = package.provenance.source
+    assert source == SourceRef(
+        PACKAGE_BASE_URI,
+        PACKAGE_BASE_URI,
+        sha256(LEGACY_XHTML_BYTES).hexdigest(),
+    )
+    assert xhtml_member.origin == source
+    assert css_member.origin == source
+    assert package.provenance == DocumentProvenance(
+        source, parents=(document.provenance,), action_id="legacy-publish"
+    )
+    assert package.xdm[0] is not document.xdm[0]
+    assert isinstance(package.xdm[0], XdmDocument)
+    assert package.xdm[0].root_element.name == "{http://www.w3.org/1999/xhtml}html"
+
+
+def test_legacy_invoice_package_passes_package_inspection(adapters):
+    _transform, package = compose(adapters, xhtml_document())
+    inspection = inspect_xhtml_package(package)
+    assert inspection.primary_bytes == LEGACY_XHTML_BYTES
+    assert inspection.member_path == "invoice.xhtml"
+    assert inspection.base_uri == PACKAGE_BASE_URI
+    assert inspection.resources is package.resources
+    assert [
+        (reference.href, reference.kind, reference.member_path)
+        for reference in inspection.references
+    ] == [("styles/invoice.css", "stylesheet", "styles/invoice.css")]
+
+
 def test_composition_honours_an_explicit_output_format(adapters):
     custom = FormatRef(
         "application/vnd.pyxsd.xhtml-package",
-        catalog_id="catalog:pyxsd.official/format/xhtml-package@1",
+        catalog_id="catalog:pyxsd.official/format/xhtml-package@2",
         representation="resource-package",
     )
     _transform, package = compose(
@@ -496,16 +644,10 @@ def test_composition_unreadable_stylesheet_is_an_adapter_error(adapters):
 
 
 def test_composition_serialization_failure_is_an_adapter_error(adapters, monkeypatch):
-    class BoomSerializer:
-        @staticmethod
-        def serialize(sequence, parameters):
-            raise RuntimeError("cannot serialize")
+    def fail(sequence, parameters):
+        raise RuntimeError("cannot serialize")
 
-        @staticmethod
-        def encode(value, parameters):
-            return b""
-
-    monkeypatch.setattr(adapters.xhtml, "Serializer", BoomSerializer)
+    monkeypatch.setattr(adapters.xhtml, "encode_xdm", fail)
     transform = adapters.xhtml.provider().transform(
         record_stub("catalog:pyxsd.official/provider/xhtml-resources@formula-1"),
         resources={"stylesheet": stylesheet_resource()},
@@ -515,6 +657,300 @@ def test_composition_serialization_failure_is_an_adapter_error(adapters, monkeyp
         run_transform(transform, xhtml_document())
     assert caught.value.reason == "conversion"
     assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+def test_general_composition_uses_transform_settings(adapters):
+    document = PipelineDocument(
+        (XdmDocument.parse(ARTICLE_XHTML.encode()),),
+        FormatRef("application/xhtml+xml", representation="xdm-document"),
+        provenance=DocumentProvenance(SourceRef("article", "https://articles.test/source.xhtml")),
+    )
+    resources = {
+        "stylesheet": stylesheet_resource(ARTICLE_CSS, source="package:test:styles/site.css"),
+        "figure": asset_resource(ARTICLE_SVG, source="package:test:assets/images/figure.svg"),
+    }
+    transform, package = general_compose(
+        adapters,
+        document,
+        settings=ARTICLE_SETTINGS,
+        resources=resources,
+        action_id="publish",
+    )
+    assert transform.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert transform.config_digest is None
+    assert transform.output_format == PACKAGE_FORMAT_V2
+    assert package.format == PACKAGE_FORMAT_V2
+    assert package.format.catalog_id == "catalog:pyxsd.official/format/xhtml-package@2"
+    assert package.format.media_type == "application/vnd.pyxsd.xhtml-package"
+    assert package.format.representation == "resource-package"
+    assert package.xdm[0] is not document.xdm[0]
+    assert isinstance(package.xdm[0], XdmDocument)
+    source = package.provenance.source
+    assert source.source_id == ARTICLE_SETTINGS["base_uri"]
+    assert source.base_uri == ARTICLE_SETTINGS["base_uri"]
+    assert package.provenance.parents == (document.provenance,)
+    assert package.provenance.action_id == "publish"
+    assert package.resources is not None
+    members = package.resources.resources
+    assert [member.uri for member in members] == [
+        "articles/guide/index.xhtml",
+        "styles/site.css",
+        "assets/images/figure.svg",
+    ]
+    primary, stylesheet, figure = members
+    assert primary.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert b"Content-Type" not in primary.read_bytes()
+    assert b"<title>Article</title>" in primary.read_bytes()
+    assert b'<img src="../../assets/images/figure.svg" alt="Figure" />' in primary.read_bytes()
+    assert primary.media_type == "application/xhtml+xml"
+    assert primary.origin == source
+    assert stylesheet.read_bytes() == ARTICLE_CSS
+    assert stylesheet.media_type == "text/css"
+    assert stylesheet.origin == SourceRef(
+        "package:test:styles/site.css", sha256=sha256(ARTICLE_CSS).hexdigest()
+    )
+    assert figure.read_bytes() == ARTICLE_SVG
+    assert figure.media_type == "image/svg+xml"
+    assert figure.origin == SourceRef(
+        "package:test:assets/images/figure.svg", sha256=sha256(ARTICLE_SVG).hexdigest()
+    )
+    inspection = inspect_xhtml_package(package)
+    assert inspection.primary_bytes == primary.read_bytes()
+    assert inspection.member_path == "articles/guide/index.xhtml"
+    assert inspection.base_uri == ARTICLE_SETTINGS["base_uri"]
+    assert [
+        (reference.href, reference.kind, reference.member_path)
+        for reference in inspection.references
+    ] == [
+        ("../../styles/site.css", "stylesheet", "styles/site.css"),
+        ("../../assets/images/figure.svg", "asset", "assets/images/figure.svg"),
+    ]
+
+
+def test_general_composition_uses_the_xrechnung_invoice_members(adapters):
+    document = xhtml_document()
+    transform, package = general_compose(adapters, document)
+    assert transform.output_format == PACKAGE_FORMAT_V2
+    assert package.format == PACKAGE_FORMAT_V2
+    assert package.resources is not None
+    members = package.resources.resources
+    assert [member.uri for member in members] == ["invoice.xhtml", "styles/invoice.css"]
+    primary, stylesheet = members
+    assert primary.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert b"styles/invoice.css" in primary.read_bytes()
+    assert b"Content-Type" not in primary.read_bytes()
+    assert primary.read_bytes() != LEGACY_XHTML_BYTES
+    assert stylesheet.read_bytes() == CSS
+    assert stylesheet.media_type == "text/css"
+    inspection = inspect_xhtml_package(package)
+    assert inspection.member_path == "invoice.xhtml"
+    assert inspection.base_uri == PACKAGE_BASE_URI
+
+
+def test_general_composition_honours_an_explicit_output_format(adapters):
+    custom = replace(PACKAGE_FORMAT_V2, version="custom")
+    _transform, package = general_compose(
+        adapters, xhtml_document(), context=ProviderExecutionContext(output_format=custom)
+    )
+    assert package.format is custom
+
+
+def test_general_composition_missing_stylesheet_is_an_adapter_error(adapters):
+    transform = adapters.xhtml.provider().transform(
+        record_stub(
+            "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+            revision="2",
+            settings=GENERAL_SETTINGS,
+        ),
+        resources={},
+        context=ProviderExecutionContext(),
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_transform(transform, xhtml_document())
+    assert "stylesheet" in str(caught.value)
+    assert caught.value.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert caught.value.reason == "shape"
+
+
+def test_general_composition_unreadable_stylesheet_is_an_adapter_error(adapters):
+    error = OSError("stylesheet gone")
+    transform = adapters.xhtml.provider().transform(
+        record_stub(
+            "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+            revision="2",
+            settings=GENERAL_SETTINGS,
+        ),
+        resources={"stylesheet": stylesheet_resource(error=error)},
+        context=ProviderExecutionContext(),
+    )
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_transform(transform, xhtml_document())
+    assert "stylesheet" in str(caught.value)
+    assert caught.value.reason == "conversion"
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"document_uri": None}, "document_uri"),
+        ({"document_uri": ""}, "document_uri"),
+        ({"stylesheet_uri": None}, "stylesheet_uri"),
+        ({"stylesheet_uri": ""}, "stylesheet_uri"),
+        ({"stylesheet": None}, "stylesheet"),
+        ({"stylesheet": ""}, "stylesheet"),
+        ({"base_uri": 1}, "base_uri"),
+        ({"assets": []}, "assets"),
+        ({"assets": {1: "figure"}}, "assets"),
+        ({"assets": {"figure.svg": 1}}, "assets"),
+        ({"assets": {"": "figure"}}, "assets"),
+        ({"assets": {"figure.svg": ""}}, "assets"),
+    ],
+)
+def test_general_composition_rejects_invalid_settings(adapters, change, message):
+    settings = {**GENERAL_SETTINGS, **change}
+    with pytest.raises(AdapterExecutionError, match=message) as caught:
+        adapters.xhtml.provider().transform(
+            record_stub(
+                "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+                revision="2",
+                settings=settings,
+            ),
+            resources={},
+            context=ProviderExecutionContext(),
+        )
+    assert caught.value.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert caught.value.reason == "shape"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {**ARTICLE_SETTINGS, "stylesheet_uri": "../escape.css"},
+        {**ARTICLE_SETTINGS, "assets": {"../escape.svg": "figure"}},
+    ],
+)
+def test_general_composition_rejects_unsafe_member_paths(adapters, settings):
+    resources = {
+        "stylesheet": stylesheet_resource(ARTICLE_CSS, source="package:test:site.css"),
+        "figure": asset_resource(ARTICLE_SVG, source="package:test:figure.svg"),
+    }
+    transform = adapters.xhtml.provider().transform(
+        record_stub(
+            "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+            revision="2",
+            settings=settings,
+        ),
+        resources=resources,
+        context=ProviderExecutionContext(),
+    )
+    with pytest.raises(AdapterExecutionError, match="member") as caught:
+        run_transform(transform, xhtml_document())
+    assert caught.value.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert caught.value.reason == "shape"
+
+
+def test_general_composition_missing_asset_resource_is_an_adapter_error(adapters):
+    transform = adapters.xhtml.provider().transform(
+        record_stub(
+            "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+            revision="2",
+            settings=ARTICLE_SETTINGS,
+        ),
+        resources={"stylesheet": stylesheet_resource(ARTICLE_CSS)},
+        context=ProviderExecutionContext(),
+    )
+    with pytest.raises(AdapterExecutionError, match="asset") as caught:
+        run_transform(transform, xhtml_document())
+    assert caught.value.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert caught.value.reason == "shape"
+
+
+def test_general_composition_unreadable_asset_is_an_adapter_error(adapters):
+    error = OSError("asset gone")
+
+    def broken():
+        raise error
+
+    transform = adapters.xhtml.provider().transform(
+        record_stub(
+            "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+            revision="2",
+            settings=ARTICLE_SETTINGS,
+        ),
+        resources={
+            "stylesheet": stylesheet_resource(ARTICLE_CSS),
+            "figure": SimpleNamespace(
+                read_bytes=broken,
+                source="package:test:figure.svg",
+                digest=sha256(ARTICLE_SVG).hexdigest(),
+            ),
+        },
+        context=ProviderExecutionContext(),
+    )
+    with pytest.raises(AdapterExecutionError, match="asset") as caught:
+        run_transform(transform, xhtml_document())
+    assert caught.value.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert caught.value.reason == "conversion"
+    assert caught.value.__cause__ is error
+
+
+def test_general_composition_unknown_asset_media_type_is_none(adapters):
+    settings = {
+        **GENERAL_SETTINGS,
+        "assets": {"data/blob.bin": "blob"},
+        "blob": "resource/blob@1",
+    }
+    resources = {
+        "stylesheet": stylesheet_resource(),
+        "blob": asset_resource(b"\x00\x01", source="package:test:blob.bin"),
+    }
+    _transform, package = general_compose(
+        adapters,
+        PipelineDocument(
+            (
+                XdmDocument.parse(
+                    b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                    b'<link rel="stylesheet" href="styles/invoice.css"/></head>'
+                    b'<body><a href="data/blob.bin">blob</a></body></html>'
+                ),
+            ),
+            FormatRef("application/xhtml+xml", representation="xdm-document"),
+            provenance=DocumentProvenance(SourceRef("invoice")),
+        ),
+        settings=settings,
+        resources=resources,
+    )
+    assert package.resources is not None
+    blob = package.resources.get("data/blob.bin")
+    assert blob.media_type is None
+
+
+@pytest.mark.parametrize(
+    ("cause", "reason"),
+    [(None, "shape"), (XsltSerializationError("boom", code="SERE0023"), "conversion")],
+)
+def test_general_composition_package_errors_map_to_adapter_error(
+    adapters, monkeypatch, cause, reason
+):
+    def fail(*args, **kwargs):
+        raise XhtmlPackageError("composition failed") from cause
+
+    monkeypatch.setattr(adapters.xhtml, "compose_xhtml", fail)
+    transform = adapters.xhtml.provider().transform(
+        record_stub(
+            "catalog:pyxsd.official/provider/xhtml-resources@formula-1",
+            revision="2",
+            settings=GENERAL_SETTINGS,
+        ),
+        resources={"stylesheet": stylesheet_resource()},
+        context=ProviderExecutionContext(),
+    )
+    with pytest.raises(AdapterExecutionError, match="composition failed") as caught:
+        run_transform(transform, xhtml_document())
+    assert caught.value.adapter_id == "pyxsd-catalog-xhtml-resources"
+    assert caught.value.reason == reason
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
 
 
 @pytest.mark.parametrize(
@@ -658,52 +1094,67 @@ def test_weasyprint_renderer_loading_response_types(adapters, monkeypatch):
     assert response_factory is None
 
 
-def test_weasyprint_default_fetcher_is_unreachable(adapters):
+def test_weasyprint_takes_the_package_base_and_bytes(adapters):
+    # The fetcher's own base URI is a decoy: the renderer sees the logical
+    # base and the primary bytes of the inspected package only.
+    package = package_document()
     html = FakeHTML()
     transform = adapters.weasyprint.WeasyPrintTransform(
         html_factory=html,
         fetcher=adapters.weasyprint.PolicyUrlFetcher(base_uri=BASE_URI),
     )
-    document = xhtml_document()
-    result = run_transform(transform, document)
-    assert html.base_url == BASE_URI
+    result = run_transform(transform, package)
+    assert html.base_url == PACKAGE_BASE_URI
+    assert html.xhtml == inspect_xhtml_package(package).primary_bytes
     assert html.xhtml.startswith(b"\xef\xbb\xbf")
     assert b"<p>Invoice</p>" in html.xhtml
     assert result.format == PDF_FORMAT
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
-    assert result.provenance.parents == (document.provenance,)
+    assert result.provenance.parents == (package.provenance,)
     assert result.provenance.action_id == "publish"
+    # The renderer's generator marker is removed in flight.
+    assert html.info == {"Title": "Invoice"}
 
 
-def test_weasyprint_serialization_keeps_prefixed_xhtml_readable(adapters):
-    document = xhtml_document(
-        xml='<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:p>\u20ac125</h:p></h:html>'
+def test_weasyprint_renders_prefixed_xhtml_from_the_package(adapters):
+    package = package_document(
+        xml='<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:head><h:title>T</h:title></h:head>'
+        "<h:p>\u20ac125</h:p></h:html>"
     )
     html = FakeHTML()
     run_transform(
         adapters.weasyprint.WeasyPrintTransform(
             html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
         ),
-        document,
+        package,
     )
+    assert html.xhtml == inspect_xhtml_package(package).primary_bytes
     assert html.xhtml.startswith(b"\xef\xbb\xbf")
     assert "<p>\u20ac125</p>" in html.xhtml.decode("utf-8-sig")
 
 
-def test_weasyprint_accepts_a_bare_root_node(adapters):
+def test_weasyprint_accepts_a_package_composed_from_a_bare_root_node(adapters):
     parsed = XdmDocument.parse(XHTML.encode())
     document = PipelineDocument(
         (parsed.root_element,),
         FormatRef("application/xhtml+xml", representation="xdm-document"),
         provenance=DocumentProvenance(SourceRef("invoice", BASE_URI)),
     )
+    package = compose_xhtml(
+        document,
+        document_uri="invoice.xhtml",
+        stylesheet=PipelineResource.from_bytes(
+            "styles/invoice.css", CSS, media_type="text/css", origin=SourceRef("stylesheet")
+        ),
+    )
     html = FakeHTML()
     result = run_transform(
         adapters.weasyprint.WeasyPrintTransform(
             html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
         ),
-        document,
+        package,
     )
+    assert html.xhtml == inspect_xhtml_package(package).primary_bytes
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
 
 
@@ -720,6 +1171,51 @@ def test_weasyprint_rejects_invalid_xhtml_before_rendering(adapters, value):
         )
     assert caught.value.reason == "shape"
     assert caught.value.adapter_id == "pyxsd-catalog-weasyprint"
+    assert not hasattr(html, "xhtml")
+
+
+def test_weasyprint_rejects_a_stale_tree_before_rendering(adapters):
+    package = package_document()
+    # replace_xdm() retains the bag, so the retained bytes are no longer the
+    # serialization of the tree. No transport serializes the tree itself.
+    stale = package.replace_xdm(
+        (XdmDocument.parse(XHTML.replace("<p>Invoice</p>", "<p>Edited</p>").encode()),),
+        action_id="edit",
+    )
+    assert stale.resources is package.resources
+    html = FakeHTML()
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_transform(
+            adapters.weasyprint.WeasyPrintTransform(
+                html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
+            ),
+            stale,
+        )
+    assert caught.value.reason == "shape"
+    assert caught.value.adapter_id == "pyxsd-catalog-weasyprint"
+    assert "primary bytes disagree with the retained tree; recompose" in str(caught.value)
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
+    assert not hasattr(html, "xhtml")
+
+
+@pytest.mark.parametrize(
+    ("cause", "reason"),
+    [(None, "shape"), (XsltSerializationError("boom", code="SERE0023"), "conversion")],
+)
+def test_weasyprint_inspection_failures_map_to_adapter_errors(adapters, monkeypatch, cause, reason):
+    def fail(document):
+        raise XhtmlPackageError("not a package") from cause
+
+    monkeypatch.setattr(adapters.weasyprint, "inspect_xhtml_package", fail)
+    html = FakeHTML()
+    transform = adapters.weasyprint.WeasyPrintTransform(
+        html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
+    )
+    with pytest.raises(AdapterExecutionError, match="not a package") as caught:
+        run_transform(transform, package_document())
+    assert caught.value.adapter_id == "pyxsd-catalog-weasyprint"
+    assert caught.value.reason == reason
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
     assert not hasattr(html, "xhtml")
 
 
@@ -759,7 +1255,7 @@ def test_weasyprint_provider_honours_a_custom_pdf_target(adapters, monkeypatch):
         resources={},
         context=ProviderExecutionContext(output_format=target),
     )
-    result = run_transform(transform, xhtml_document())
+    result = run_transform(transform, package_document())
     assert result.format is target
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
 
@@ -779,7 +1275,17 @@ def test_weasyprint_modern_response_factory_is_used(adapters):
         fetcher=adapters.weasyprint.PolicyUrlFetcher(resource_bag=css_bag(), base_uri=BASE_URI),
         _response_factory=factory,
     )
-    result = run_transform(transform, xhtml_document())
+    # The member sits below the nested document's own directory; the URL
+    # names its path under the package origin.
+    result = run_transform(
+        transform,
+        package_document(
+            xml=XHTML.replace("styles/invoice.css", "assets/main.css"),
+            member="invoices/2026-4.xhtml",
+            base_uri=BASE_URI,
+            stylesheet_uri="invoices/assets/main.css",
+        ),
+    )
     assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
     assert calls == [(url, CSS, {"Content-Type": "text/css"})]
 
@@ -837,7 +1343,9 @@ def test_weasyprint_renderer_disappearing_after_probe(adapters, monkeypatch):
 
 def test_fetcher_bag_hit_precedes_policy_and_other_hosts_are_denied(adapters):
     fetcher = adapters.weasyprint.PolicyUrlFetcher(
-        policy=LocalCSS("/unrelated.css"), resource_bag=css_bag(), base_uri=BASE_URI
+        policy=LocalCSS("/unrelated.css"),
+        resource_bag=css_bag(uri="invoices/assets/main.css"),
+        base_uri=BASE_URI,
     )
     url = "https://invoice.test/invoices/assets/main.css"
     assert fetcher.fetch(url + "#style") == {
@@ -848,6 +1356,23 @@ def test_fetcher_bag_hit_precedes_policy_and_other_hosts_are_denied(adapters):
     assert fetcher.policy.reads == []
     with pytest.raises(ResourcePolicyError):
         fetcher.fetch("https://other.test/invoices/assets/main.css")
+
+
+def test_fetcher_addresses_members_below_the_package_origin(adapters):
+    base = "https://articles.test/articles/guide/index.xhtml"
+    bag = css_bag(uri="assets/main.css")
+    # A nested document's "../assets/main.css" resolves below the origin root,
+    # and a query names the same member as package inspection resolves it.
+    fetcher = adapters.weasyprint.PolicyUrlFetcher(resource_bag=bag, base_uri=base)
+    assert fetcher.fetch("https://articles.test/assets/main.css")["string"] == CSS
+    assert fetcher.fetch("https://articles.test/assets/main.css?v=1")["string"] == CSS
+    # The same member name read relative to the document's own directory
+    # names no bag member: it is not a package hit and never reads the disk.
+    policy = LocalCSS("/unrelated.css")
+    fetcher = adapters.weasyprint.PolicyUrlFetcher(policy=policy, resource_bag=bag, base_uri=base)
+    with pytest.raises(ResourcePolicyError, match="denied"):
+        fetcher.fetch("https://articles.test/articles/guide/assets/main.css")
+    assert policy.reads == []
 
 
 def test_fetcher_anonymous_base_serves_only_bag_members(adapters):
@@ -1065,7 +1590,7 @@ def test_weasyprint_catalog_cache_miss_is_not_a_partial_render(adapters, cached_
         html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher(policy=empty_policy)
     )
     with pytest.raises(AdapterExecutionError, match="fetch") as caught:
-        run_transform(transform, xhtml_document())
+        run_transform(transform, package_document())
     assert isinstance(caught.value.__cause__, ResourceUnavailable)
 
 
@@ -1075,13 +1600,13 @@ def test_weasyprint_changed_catalog_bytes_are_fatal_even_if_swallowed(adapters, 
     policy, url, _final, record, cache = cached_css
     cache._object_path(record.sha256).write_bytes(b"changed")
     html = FakeHTML()
-    html.fetch_urls = (url, "assets/main.css")
+    html.fetch_urls = (url, "styles/invoice.css")
     html.swallow_fetch_error = True
     fetcher = adapters.weasyprint.PolicyUrlFetcher(policy=policy, resource_bag=css_bag())
     with pytest.raises(AdapterExecutionError, match="fetch") as caught:
         run_transform(
             adapters.weasyprint.WeasyPrintTransform(html_factory=html, fetcher=fetcher),
-            xhtml_document(),
+            package_document(),
         )
     assert isinstance(caught.value.__cause__, ResourceVerificationError)
     assert not html.responses
@@ -1092,9 +1617,9 @@ def test_weasyprint_changed_catalog_bytes_are_fatal_even_if_swallowed(adapters, 
     [
         ("max_input_bytes", 1, ()),
         ("max_output_bytes", 1, ()),
-        ("max_resource_fetches", 1, ("assets/main.css", "assets/main.css")),
-        ("max_resource_bytes", len(CSS) - 1, ("assets/main.css",)),
-        ("max_total_resource_bytes", len(CSS), ("assets/main.css", "assets/main.css")),
+        ("max_resource_fetches", 1, ("styles/invoice.css", "styles/invoice.css")),
+        ("max_resource_bytes", len(CSS) - 1, ("styles/invoice.css",)),
+        ("max_total_resource_bytes", len(CSS), ("styles/invoice.css", "styles/invoice.css")),
     ],
 )
 def test_weasyprint_budgets_are_operational_failures(adapters, budget, limit, fetches):
@@ -1105,20 +1630,22 @@ def test_weasyprint_budgets_are_operational_failures(adapters, budget, limit, fe
         fetcher=adapters.weasyprint.PolicyUrlFetcher(resource_bag=css_bag()),
     )
     with pytest.raises(AdapterExecutionError, match=budget) as caught:
-        run_transform(transform, xhtml_document(), budgets={budget: limit})
+        run_transform(transform, package_document(), budgets={budget: limit})
     assert isinstance(caught.value.__cause__, ResourceLimitError)
 
 
 def test_weasyprint_fetch_budget_is_fresh_and_run_budgets_win(adapters):
     html = FakeHTML()
-    html.fetch_urls = ("assets/main.css",)
+    html.fetch_urls = ("styles/invoice.css",)
     fetcher = adapters.weasyprint.PolicyUrlFetcher(
         resource_bag=css_bag(), budgets={"max_resource_fetches": 0}
     )
     transform = adapters.weasyprint.WeasyPrintTransform(html_factory=html, fetcher=fetcher)
     for _ in range(2):
         result = run_transform(
-            transform, xhtml_document(), budgets={"max_resource_fetches": 1, "max_output_bytes": 9}
+            transform,
+            package_document(),
+            budgets={"max_resource_fetches": 1, "max_output_bytes": 9},
         )
         assert b64decode(result.xdm[0].lexical) == b"%PDF-fake"
     assert len(html.responses) == 2
@@ -1132,9 +1659,21 @@ def test_weasyprint_renderer_exception_stays_operational(adapters):
             adapters.weasyprint.WeasyPrintTransform(
                 html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
             ),
-            xhtml_document(),
+            package_document(),
         )
     assert caught.value.__cause__ is html.error
+
+
+def test_weasyprint_non_pdf_bytes_are_not_success(adapters):
+    html = FakeHTML()
+    html.pdf = b"not a pdf"
+    with pytest.raises(AdapterExecutionError, match="PDF bytes"):
+        run_transform(
+            adapters.weasyprint.WeasyPrintTransform(
+                html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
+            ),
+            package_document(),
+        )
 
 
 @pytest.mark.parametrize("payload", [None, bytearray(b"%PDF-fake"), "%PDF-fake", b""])
@@ -1146,7 +1685,7 @@ def test_weasyprint_missing_or_non_bytes_pdf_is_not_success(adapters, payload):
             adapters.weasyprint.WeasyPrintTransform(
                 html_factory=html, fetcher=adapters.weasyprint.PolicyUrlFetcher()
             ),
-            xhtml_document(),
+            package_document(),
         )
 
 

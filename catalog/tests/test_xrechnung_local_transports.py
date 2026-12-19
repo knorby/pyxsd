@@ -6,6 +6,11 @@ selection, ``run_local`` integration against fake runner modules, error
 mapping with no transport fallback, and a real prepared-runner proof that
 renders the pinned XRechnung sample through ``sys.executable``.
 
+Every WeasyPrint transport here consumes one inspected package. The invoice
+fixtures are composed through the catalog's legacy ``@1`` adapter, so the
+retained tree and the primary bytes agree before any transport runs; general
+article packages are covered by ``test_xhtml_publication.py``.
+
 The real-runner tests never skip: when the catalog extras are missing from
 the test environment they fail with setup guidance.
 """
@@ -17,10 +22,12 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +36,7 @@ from typing import ClassVar
 import pytest
 import pyxsd_catalog.adapters._cli as cli_adapter
 import pyxsd_catalog.adapters.weasyprint as weasy_adapter
+import pyxsd_catalog.adapters.xhtml as xhtml_adapter
 import pyxsd_catalog.adapters.xrechnung_reportlab as reportlab_adapter
 
 from conftest import (
@@ -43,23 +51,24 @@ from conftest import (
     pdf_bytes,
     pdf_text,
 )
-from pyxsd.catalog.ids import CatalogId
+from pyxsd.catalog import CatalogId
 from pyxsd.document import Document
+from pyxsd.formats.xhtml import XhtmlPackageError
 from pyxsd.pipeline import (
     AdapterContext,
+    AdapterExecutionError,
     BindingView,
     CapabilityUnavailable,
     DocumentProvenance,
     FormatRef,
     PipelineDocument,
     PipelineResource,
-    ResourceBag,
     SourceRef,
     TransformInput,
     Validity,
 )
 from pyxsd.pipeline.providers import ProviderExecutionContext, _supports_transport
-from pyxsd.providers.base import ProviderContext
+from pyxsd.providers import ProviderContext
 from pyxsd.providers.local import (
     LocalProcessError,
     ProcessCancelledError,
@@ -70,6 +79,7 @@ from pyxsd.providers.local import (
 )
 from pyxsd.validation import ValidationReport as DocumentReport
 from pyxsd.xdm.nodes import XdmDocument
+from pyxsd.xslt import XsltSerializationError
 
 WEASY_CAPABILITY = "render.xhtml.pdf"
 REPORTLAB_CAPABILITY = "render.xrechnung.pdf"
@@ -167,27 +177,47 @@ def write_fake_runner_root(tmp_path: Path, *, mode: str = "ok"):
     return root, record
 
 
-def package_document(*, bag_uri="styles/invoice.css"):
-    """An XHTML package document carrying XHTML and CSS bag members."""
-    source = SourceRef("invoice", PACKAGE_BASE_URI)
-    bag = ResourceBag(
+def legacy_invoice_package(*, xhtml=XHTML_BYTES, css=CSS_BYTES):
+    """The legacy ``@1`` invoice package, composed by the catalog adapter.
+
+    Its retained tree is parsed from the serialized primary, so package
+    inspection accepts the snapshot every WeasyPrint transport requires.
+    """
+    stylesheet = SimpleNamespace(
+        read_bytes=lambda: css,
+        source="package:test:styles/invoice.css",
+        digest=sha256(css).hexdigest(),
+    )
+    source = PipelineDocument(
         (
             PipelineResource.from_bytes(
-                "invoice.xhtml", XHTML_BYTES, media_type="application/xhtml+xml", origin=source
-            ),
-            PipelineResource.from_bytes(bag_uri, CSS_BYTES, media_type="text/css", origin=source),
-        )
-    )
-    return PipelineDocument(
-        (XdmDocument.parse(XHTML_BYTES),),
-        FormatRef(
-            "application/vnd.pyxsd.xhtml-package",
-            catalog_id=f"{NS}/format/xhtml-package@1",
-            representation="resource-package",
+                "invoice.xhtml",
+                xhtml,
+                media_type="application/xhtml+xml",
+                origin=SourceRef("invoice"),
+            ).to_xdm(),
         ),
-        provenance=DocumentProvenance(source),
-        resources=bag,
+        FormatRef("application/xhtml+xml", representation="xdm-document"),
+        provenance=DocumentProvenance(SourceRef("invoice")),
     )
+    record = SimpleNamespace(
+        provider=CatalogId.parse(f"{NS}/provider/xhtml-resources@formula-1"),
+        revision="1",
+        settings={},
+    )
+    transform = xhtml_adapter.XhtmlResourcesProvider().transform(
+        record, resources={"stylesheet": stylesheet}, context=ProviderExecutionContext()
+    )
+    return transform.transform(TransformInput(source, {}, {}), AdapterContext("compose"))
+
+
+INVOICE_PACKAGE = legacy_invoice_package()
+INVOICE_PRIMARY = INVOICE_PACKAGE.resources.get("invoice.xhtml").read_bytes()
+
+
+def package_document():
+    """The legacy XHTML package document carrying XHTML and CSS bag members."""
+    return INVOICE_PACKAGE
 
 
 def bound_invoice_document(root: dict) -> Document:
@@ -217,8 +247,8 @@ def ubl_pipeline_document() -> PipelineDocument:
     )
 
 
-def provider_stub(provider_id: str):
-    return SimpleNamespace(provider=CatalogId.parse(provider_id))
+def provider_stub(provider_id: str, *, revision="1"):
+    return SimpleNamespace(provider=CatalogId.parse(provider_id), revision=revision, settings={})
 
 
 def runner_context(**overrides):
@@ -369,11 +399,12 @@ class FakeHTML:
         self.base_url = base_url
         self.url_fetcher = url_fetcher
         self.responses = []
+        self.info = None
         FakeHTML.instances.append(self)
 
     instances: ClassVar[list[FakeHTML]] = []
 
-    def write_pdf(self):
+    def write_pdf(self, finisher=None):
         for url in self.fetch_urls:
             try:
                 self.responses.append(self.url_fetcher(url))
@@ -382,6 +413,10 @@ class FakeHTML:
                     raise
         if self.error is not None:
             raise self.error
+        info = {"Producer": "WeasyPrint 0-fake", "Title": "Invoice INV-42"}
+        if finisher is not None:
+            finisher(self, SimpleNamespace(info=info))
+        self.info = info
         return self.pdf
 
 
@@ -393,18 +428,34 @@ class FakeResponse:
 
 
 def weasy_request(**input_overrides):
+    """A version-1 runner request carrying the legacy invoice package."""
     payload = {
-        "xhtml": base64.b64encode(XHTML_BYTES).decode("ascii"),
+        "document_uri": "invoice.xhtml",
+        "base_uri": PACKAGE_BASE_URI,
+        "xhtml": base64.b64encode(INVOICE_PRIMARY).decode("ascii"),
+        "sha256": sha256(INVOICE_PRIMARY).hexdigest(),
         "resources": [
+            {
+                "uri": "invoice.xhtml",
+                "media_type": "application/xhtml+xml",
+                "data": base64.b64encode(INVOICE_PRIMARY).decode("ascii"),
+            },
             {
                 "uri": "styles/invoice.css",
                 "media_type": "text/css",
                 "data": base64.b64encode(CSS_BYTES).decode("ascii"),
-            }
+            },
         ],
     }
     payload.update(input_overrides)
     return {"protocol": 1, "capability": WEASY_CAPABILITY, "input": payload}
+
+
+def serialization_failure(*args, **kwargs):
+    """Stand in for package inspection when the retained tree cannot serialize."""
+    raise XhtmlPackageError("cannot serialize strict XHTML") from XsltSerializationError(
+        "boom", code="SERE0023"
+    )
 
 
 def _weasy_runner(monkeypatch, *, response_factory=None, **fake_overrides):
@@ -426,7 +477,10 @@ def test_weasyprint_runner_render_fetches_supplied_resources_only(monkeypatch):
     pdf = runner.render(weasy_request())
     assert pdf == b"%PDF-fake"
     (html,) = FakeHTML.instances
-    assert html.string == XHTML_BYTES
+    # The renderer receives the request's verified primary bytes unchanged.
+    assert html.info == {"Title": "Invoice INV-42"}
+    assert html.string == INVOICE_PRIMARY
+    assert html.string.startswith(b"\xef\xbb\xbf<!DOCTYPE html>")
     assert html.base_url == PACKAGE_BASE_URI
     (response,) = html.responses
     assert response["string"] == CSS_BYTES
@@ -467,7 +521,7 @@ def test_weasyprint_runner_render_reports_swallowed_fetch_failure(monkeypatch):
         runner.render(weasy_request())
 
 
-@pytest.mark.parametrize("pdf", [b"", "text", None])
+@pytest.mark.parametrize("pdf", [b"", "text", None, b"not-a-pdf"])
 def test_weasyprint_runner_render_rejects_bad_pdf(monkeypatch, pdf):
     runner = _weasy_runner(monkeypatch, pdf=pdf)
     from pyxsd_catalog.runners._protocol import ProtocolError
@@ -518,6 +572,15 @@ def test_weasyprint_runner_render_reports_unavailable_renderer(monkeypatch):
             "invalid-request",
         ),
         (weasy_request(resources=[{"uri": "/absolute.css", "data": "eA=="}]), "invalid-request"),
+        # The primary member, logical base, and digest must agree with the bytes.
+        (weasy_request(document_uri=None), "invalid-request"),
+        (weasy_request(document_uri=7), "invalid-request"),
+        (weasy_request(document_uri="other.xhtml"), "invalid-request"),
+        (weasy_request(base_uri=None), "invalid-request"),
+        (weasy_request(base_uri=""), "invalid-request"),
+        (weasy_request(sha256=None), "invalid-request"),
+        (weasy_request(sha256="0" * 64), "invalid-request"),
+        (weasy_request(resources=weasy_request()["input"]["resources"][1:]), "invalid-request"),
         (
             weasy_request(
                 resources=[
@@ -1284,17 +1347,17 @@ def test_weasyprint_runner_transform_sends_exact_xhtml_and_css(monkeypatch, tmp_
     assert request["protocol"] == 1
     assert request["capability"] == WEASY_CAPABILITY
 
-    from pyxsd.xslt.serialization.parameters import SerializationParameters
-    from pyxsd.xslt.serialization.serializer import Serializer
-
-    parameters = SerializationParameters(
-        method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
-    )
-    expected_xhtml = Serializer.encode(
-        Serializer.serialize(package_document().xdm, parameters), parameters
-    )
-    assert base64.b64decode(request["input"]["xhtml"]) == expected_xhtml
-    resources = {item["uri"]: item for item in request["input"]["resources"]}
+    # The request carries the inspected package exactly: its primary bytes
+    # are the legacy snapshot, not an independent serialization of the tree.
+    payload = request["input"]
+    assert set(payload) == {"document_uri", "base_uri", "xhtml", "sha256", "resources"}
+    assert payload["document_uri"] == "invoice.xhtml"
+    assert payload["base_uri"] == PACKAGE_BASE_URI
+    assert base64.b64decode(payload["xhtml"]) == INVOICE_PRIMARY
+    assert payload["sha256"] == sha256(INVOICE_PRIMARY).hexdigest()
+    resources = {item["uri"]: item for item in payload["resources"]}
+    assert base64.b64decode(resources["invoice.xhtml"]["data"]) == INVOICE_PRIMARY
+    assert resources["invoice.xhtml"]["media_type"] == "application/xhtml+xml"
     assert base64.b64decode(resources["styles/invoice.css"]["data"]) == CSS_BYTES
     assert resources["styles/invoice.css"]["media_type"] == "text/css"
 
@@ -1390,6 +1453,9 @@ def test_weasyprint_in_process_transform_and_shape_guard(monkeypatch, tmp_path):
     )
     result = run_adapter_transform(transform, package_document())
     assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-inprocess"
+    # The renderer's generator marker is removed in flight; document
+    # metadata stays.
+    assert FakeHTML.instances[-1].info == {"Title": "Invoice INV-42"}
 
     runner_transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
     multi_node_document = PipelineDocument(
@@ -1655,19 +1721,11 @@ def test_weasyprint_runner_serialization_failure_before_process(monkeypatch, tmp
 
     transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
 
-    class BoomSerializer:
-        @staticmethod
-        def serialize(sequence, parameters):
-            raise RuntimeError("cannot serialize")
-
-        @staticmethod
-        def encode(value, parameters):
-            return b""
-
-    monkeypatch.setattr(weasy_adapter, "Serializer", BoomSerializer)
+    monkeypatch.setattr(weasy_adapter, "inspect_xhtml_package", serialization_failure)
     with pytest.raises(AdapterExecutionError) as caught:
         run_adapter_transform(transform, package_document())
     assert caught.value.reason == "conversion"
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
     assert not record.exists()
 
 
@@ -1758,7 +1816,9 @@ def test_reportlab_runner_facts_failure_maps_to_adapter_error(monkeypatch, tmp_p
     assert not record.exists()
 
 
-def test_weasyprint_runner_without_resource_bag(monkeypatch, tmp_path):
+def test_weasyprint_runner_rejects_a_document_without_a_bag(monkeypatch, tmp_path):
+    # A bare XHTML document is not a package: no independent serialization
+    # path exists, and the runner is never started.
     transform, record = _weasy_runner_transform(monkeypatch, tmp_path)
     document = PipelineDocument(
         (XdmDocument.parse(XHTML_BYTES),),
@@ -1770,10 +1830,11 @@ def test_weasyprint_runner_without_resource_bag(monkeypatch, tmp_path):
         provenance=DocumentProvenance(SourceRef("invoice", PACKAGE_BASE_URI)),
     )
     assert document.resources is None
-    result = run_adapter_transform(transform, document)
-    assert base64.b64decode(result.xdm[0].lexical) == b"%PDF-1.7 fake runner"
-    recorded = json.loads(record.read_text(encoding="utf-8"))
-    assert recorded["request"]["input"]["resources"] == []
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, document)
+    assert caught.value.reason == "shape"
+    assert "no resource bag; recompose the XHTML package" in str(caught.value)
+    assert not record.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1872,7 +1933,18 @@ def _write_executable(path: Path, *, executable: bool = True) -> Path:
     return path
 
 
-def _record_cli_run(calls, *, returncode=0, stderr=b"", output=FAKE_CLI_PDF, error=None):
+def _activate_staged_hook(workspace: Path, pdf: bytes | None = None) -> None:
+    """Emulate the hooked renderer writing its activation token and PDF digest."""
+    source = (workspace / ".pyxsd-cli-hook" / "sitecustomize.py").read_text(encoding="utf-8")
+    match = re.search(r"activation=\('([^']+)', '([0-9a-f]+)'\)", source)
+    assert match is not None
+    lines = [match.group(2), sha256(pdf if pdf is not None else b"%PDF-1.7 fake").hexdigest()]
+    (workspace / ".pyxsd-cli-hook" / "active").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _record_cli_run(
+    calls, *, returncode=0, stderr=b"", output=FAKE_CLI_PDF, error=None, skip_hook=False
+):
     """A fake ``run_local`` recording each confined invocation it receives."""
 
     def fake(spec, *, input, limits):
@@ -1900,6 +1972,8 @@ def _record_cli_run(calls, *, returncode=0, stderr=b"", output=FAKE_CLI_PDF, err
             raise error
         if "--version" in spec.argv:
             return ProcessResult(returncode, b"WeasyPrint version 0-fake\n", stderr)
+        if not skip_hook:
+            _activate_staged_hook(workspace, output)
         if output is not None:
             Path(spec.argv[-1]).write_bytes(output)
         return ProcessResult(returncode, b"", stderr)
@@ -1946,30 +2020,16 @@ def _direct_cli_transform(cli, *, denied_roots=(), budgets=None, profile_file=No
 
 
 def _package_document_with_css(css: bytes):
-    source = SourceRef("invoice", PACKAGE_BASE_URI)
-    bag = ResourceBag(
-        (
-            PipelineResource.from_bytes(
-                "invoice.xhtml", XHTML_BYTES, media_type="application/xhtml+xml", origin=source
-            ),
-            PipelineResource.from_bytes(
-                "styles/invoice.css", css, media_type="text/css", origin=source
-            ),
-        )
-    )
-    return PipelineDocument(
-        (XdmDocument.parse(XHTML_BYTES),),
-        FormatRef(
-            "application/vnd.pyxsd.xhtml-package",
-            catalog_id=f"{NS}/format/xhtml-package@1",
-            representation="resource-package",
-        ),
-        provenance=DocumentProvenance(source),
-        resources=bag,
-    )
+    return legacy_invoice_package(css=css)
+
+
+def _package_document_with_external_link(xhtml: bytes):
+    """A legacy package whose document also links a stylesheet outside the bag."""
+    return legacy_invoice_package(xhtml=xhtml, css=INSIDE_CSS)
 
 
 def _bare_package_document(xhtml: bytes):
+    """A package-format document without any bag; no transport accepts it."""
     return PipelineDocument(
         (XdmDocument.parse(xhtml),),
         FormatRef(
@@ -2284,17 +2344,29 @@ def test_probe_cli_network_profile_is_false(monkeypatch, tmp_path):
         "a/./b.css",
         "https://example.invalid/a.css",
         ".pyxsd-weasyprint-cli",
-        "input.html",
         "output.pdf",
+        ".pyxsd-cli-hook",
+        ".pyxsd-cli-hook/sitecustomize.py",
         7,
     ],
 )
-def test_stage_resources_rejects_unsafe_uri(tmp_path, uri):
+@pytest.mark.parametrize("stage", ["resources", "primary"])
+def test_stage_members_rejects_unsafe_uri(tmp_path, uri, stage):
     from pyxsd.pipeline.errors import AdapterExecutionError
 
     resource = SimpleNamespace(uri=uri, read_bytes=lambda: b"x")
     with pytest.raises(AdapterExecutionError, match="unsafe"):
-        cli_adapter._stage_resources(tmp_path, [resource])
+        if stage == "resources":
+            cli_adapter._stage_resources(tmp_path, [resource])
+        else:
+            cli_adapter._stage_primary(tmp_path, uri, b"<html/>")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_stage_primary_keeps_the_nested_member_path(tmp_path):
+    staged = cli_adapter._stage_primary(tmp_path, "articles/guide/index.xhtml", b"<html/>")
+    assert staged == tmp_path / "articles" / "guide" / "index.xhtml"
+    assert staged.read_bytes() == b"<html/>"
 
 
 def test_stage_resources_writes_relative_paths(tmp_path):
@@ -2321,9 +2393,6 @@ def test_write_wrapper_contents_and_mode(tmp_path):
 
 
 def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
-    from pyxsd.xslt.serialization.parameters import SerializationParameters
-    from pyxsd.xslt.serialization.serializer import Serializer
-
     calls, cli = _install_fake_cli(monkeypatch, tmp_path)
     transform = _cli_provider_transform(cli)
     result = run_adapter_transform(transform, package_document())
@@ -2334,6 +2403,7 @@ def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
     (call,) = calls
     spec = call["spec"]
     workspace = spec.workspace
+    staged = workspace / "invoice.xhtml"
     assert spec.executable == "/usr/bin/sandbox-exec"
     assert spec.argv[0] == "-p"
     profile_text = spec.argv[1]
@@ -2341,14 +2411,10 @@ def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
     assert f'(allow file-write* (subpath "{workspace.resolve()}"))' in profile_text
     assert spec.argv[2] == "--"
     assert spec.argv[3].endswith(".pyxsd-weasyprint-cli")
-    assert spec.argv[4:] == (
-        "--base-url",
-        f"{workspace}/",
-        "{input}",
-        f"{workspace}/output.pdf",
-    )
-    assert spec.input_mode == "file"
-    assert spec.input_name == "input.html"
+    # The CLI is invoked on the staged primary with that file's own URL as
+    # its base; stdin carries nothing.
+    assert spec.argv[4:] == ("--base-url", staged.as_uri(), str(staged), f"{workspace}/output.pdf")
+    assert spec.input_mode == "stdin"
     assert spec.enforcement == "sandbox-exec"
     assert dict(spec.environment) == {
         "TMPDIR": str(workspace / "tmp"),
@@ -2357,26 +2423,47 @@ def test_cli_conversion_happy_path_staging(monkeypatch, tmp_path):
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "PYTHONIOENCODING": "utf-8",
+        "PYTHONPATH": str(workspace / ".pyxsd-cli-hook"),
     }
     assert call["limits"].timeout_seconds == 60.0
     assert call["limits"].max_stdout_bytes == 1 << 20
     assert call["limits"].max_stderr_bytes == 1 << 20
 
-    parameters = SerializationParameters(
-        method="xhtml", html_version="5.0", omit_xml_declaration=True, byte_order_mark=True
-    )
-    expected_xhtml = Serializer.encode(
-        Serializer.serialize(package_document().xdm, parameters), parameters
-    )
-    assert call["input"] == expected_xhtml
-    assert call["files"]["input.html"] == expected_xhtml
+    # The staged primary is the inspected package snapshot, byte for byte.
+    assert call["input"] == b""
+    assert call["files"]["invoice.xhtml"] == INVOICE_PRIMARY
     assert call["files"]["styles/invoice.css"] == CSS_BYTES
+    # The CLI runtime hook is staged inside the workspace with the package.
+    assert call["files"][".pyxsd-cli-hook/_cli_hook.py"] == (
+        Path(cli_adapter.__file__).with_name("_cli_hook.py").read_bytes()
+    )
+    sitecustomize = call["files"][".pyxsd-cli-hook/sitecustomize.py"].decode("utf-8")
+    assert "base_uri='https://pyxsd.invalid/invoice.xhtml'" in sitecustomize
+    assert (
+        "members={'invoice.xhtml': 'application/xhtml+xml', 'styles/invoice.css': 'text/css'}"
+        in sitecustomize
+    )
+    assert f"workspace={str(workspace)!r}" in sitecustomize
+    assert "raise SystemExit(1)" in sitecustomize
     assert call["modes"][".pyxsd-weasyprint-cli"] == 0o700
     assert call["files"][".pyxsd-weasyprint-cli"].decode("utf-8") == (
         "#!/bin/sh\n"
         "export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib\n"
         f'exec "{cli}" "$@"\n'
     )
+
+
+def test_cli_conversion_fails_closed_without_hook_activation(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path, skip_hook=True)
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(
+        AdapterExecutionError, match="without activating the package hook"
+    ) as caught:
+        run_adapter_transform(transform, package_document())
+    assert caught.value.reason == "conversion"
+    assert len(calls) == 1
 
 
 def test_cli_conversion_denied_root_in_profile(monkeypatch, tmp_path):
@@ -2391,15 +2478,35 @@ def test_cli_conversion_denied_root_in_profile(monkeypatch, tmp_path):
     assert call["spec"].enforcement == "sandbox-exec"
 
 
-def test_cli_conversion_without_resource_bag(monkeypatch, tmp_path):
+def test_cli_conversion_rejects_a_document_without_a_bag(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    # A bare XHTML document is not a package: nothing is staged or run.
     calls, cli = _install_fake_cli(monkeypatch, tmp_path)
     transform = _direct_cli_transform(cli)
-    document = _bare_package_document(XHTML_BYTES)
-    result = run_adapter_transform(transform, document)
-    assert base64.b64decode(result.xdm[0].lexical) == FAKE_CLI_PDF
-    (call,) = calls
-    # The fake snapshots staged files before writing the output itself.
-    assert set(call["files"]) == {".pyxsd-weasyprint-cli", "input.html"}
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, _bare_package_document(XHTML_BYTES))
+    assert caught.value.reason == "shape"
+    assert "no resource bag; recompose the XHTML package" in str(caught.value)
+    assert calls == []
+
+
+def test_cli_reserved_origin_miss_never_stages_or_runs(monkeypatch, tmp_path):
+    from pyxsd.pipeline.errors import AdapterExecutionError
+
+    # A reserved-origin reference the bag lacks is not an external fetch the
+    # CLI could attempt: inspection rejects the package before staging.
+    calls, cli = _install_fake_cli(monkeypatch, tmp_path)
+    xhtml = XHTML_BYTES.replace(
+        b"</head>",
+        b'<link rel="stylesheet" type="text/css" href="https://pyxsd.invalid/remote.css"/></head>',
+    )
+    transform = _direct_cli_transform(cli)
+    with pytest.raises(AdapterExecutionError) as caught:
+        run_adapter_transform(transform, legacy_invoice_package(xhtml=xhtml))
+    assert caught.value.reason == "shape"
+    assert "missing package reference 'https://pyxsd.invalid/remote.css'" in str(caught.value)
+    assert calls == []
 
 
 def test_cli_conversion_nonzero_exit(monkeypatch, tmp_path):
@@ -2542,6 +2649,9 @@ def test_cli_conversion_unsafe_resource_rejected_before_run(monkeypatch, tmp_pat
             profile_file=None,
             denied_roots=(),
             path_env=None,
+            base_uri=PACKAGE_BASE_URI,
+            document_uri="invoice.xhtml",
+            document_media_type="application/xhtml+xml",
             xhtml=b"<html/>",
             resources=[resource],
             budgets={},
@@ -2564,6 +2674,9 @@ def test_cli_conversion_staging_oserror_wrapped(monkeypatch, tmp_path):
             profile_file=None,
             denied_roots=(),
             path_env=None,
+            base_uri=PACKAGE_BASE_URI,
+            document_uri="invoice.xhtml",
+            document_media_type="application/xhtml+xml",
             xhtml=b"<html/>",
             resources=[resource],
             budgets={},
@@ -2588,20 +2701,12 @@ def test_cli_transform_serialization_failure_before_run(monkeypatch, tmp_path):
 
     calls, cli = _install_fake_cli(monkeypatch, tmp_path)
 
-    class BoomSerializer:
-        @staticmethod
-        def serialize(sequence, parameters):
-            raise RuntimeError("cannot serialize")
-
-        @staticmethod
-        def encode(value, parameters):
-            return b""
-
-    monkeypatch.setattr(weasy_adapter, "Serializer", BoomSerializer)
+    monkeypatch.setattr(weasy_adapter, "inspect_xhtml_package", serialization_failure)
     transform = _direct_cli_transform(cli)
     with pytest.raises(AdapterExecutionError) as caught:
         run_adapter_transform(transform, package_document())
     assert caught.value.reason == "conversion"
+    assert isinstance(caught.value.__cause__, XhtmlPackageError)
     assert calls == []
 
 
@@ -2893,8 +2998,10 @@ def test_real_weasyprint_cli_denied_asset(tmp_path):
         path_env=os.environ.get("PATH"),
         denied_roots=(str(outside.resolve()),),
     )
+    # The package itself is complete; its document additionally links a
+    # stylesheet at an absolute file URI that confinement denies.
     with pytest.raises(AdapterExecutionError) as caught:
-        run_adapter_transform(transform, _bare_package_document(xhtml))
+        run_adapter_transform(transform, _package_document_with_external_link(xhtml))
     assert "Failed to load" in str(caught.value)
 
 
@@ -2905,14 +3012,16 @@ def test_real_weasyprint_cli_network_denied():
     xhtml = (
         b'<html xmlns="http://www.w3.org/1999/xhtml"><head>'
         b'<link rel="stylesheet" type="text/css" '
-        b'href="https://pyxsd.invalid/remote.css"/></head>'
+        b'href="https://example.invalid/remote.css"/></head>'
         b"<body><p>Network asset</p></body></html>"
     )
     transform = weasy_adapter.WeasyPrintCliTransform(
         cli=_real_weasyprint_cli(), profile_file=None, path_env=os.environ.get("PATH")
     )
+    # An external reference is reported by inspection but never fetched by
+    # it; only the CLI tries, and the confinement profile denies the network.
     with pytest.raises(AdapterExecutionError) as caught:
-        run_adapter_transform(transform, _bare_package_document(xhtml))
+        run_adapter_transform(transform, _package_document_with_external_link(xhtml))
     assert "Failed to load" in str(caught.value)
 
 
@@ -3119,8 +3228,10 @@ def test_cli_conversion_canonical_workspace(monkeypatch, tmp_path):
     spec = call["spec"]
     assert spec.workspace == spec.workspace.resolve()
     assert f'(allow file-write* (subpath "{spec.workspace}"))' in spec.argv[1]
+    # The base is the staged primary's own URL inside that workspace.
     assert spec.argv[4] == "--base-url"
-    assert spec.argv[5] == f"{spec.workspace}/"
+    assert spec.argv[5] == (spec.workspace / "invoice.xhtml").as_uri()
+    assert spec.argv[6] == str(spec.workspace / "invoice.xhtml")
 
 
 def test_supplied_profile_semicolon_in_quoted_root(tmp_path, monkeypatch):

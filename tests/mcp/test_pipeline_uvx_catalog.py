@@ -515,8 +515,9 @@ def test_uvx_separate_cli_transport_pdf(tmp_path, uvx_path, wheels, uv_cache_dir
                 # The staged workspace CSS (10cm page) was applied under
                 # confinement; the A4 default would render at 595pt.
                 assert _pdf_css_applied(content)
-                # A remote stylesheet is denied by the confinement profile:
-                # the conversion fails with no partial artifact.
+                # A stylesheet outside the package is never fetched: package
+                # inspection rejects it before the CLI runs, and the
+                # conversion fails with no partial artifact.
                 remote = await _workspace(client, xhtml=XHTML_REMOTE_CSS)
                 remote_routes = await _routes(client, _common(remote))
                 remote_run = await _run(client, _common(remote), _blocked(remote_routes)["id"])
@@ -856,22 +857,34 @@ def _package_scene(tmp_path, *, with_css):
     return scene, config
 
 
-def test_worker_bag_assembles_declared_package_members(tmp_path):
+def test_worker_composes_the_captured_xhtml_package(tmp_path):
     from tests.mcp.test_pipeline_worker import make_operation
 
+    from pyxsd.formats.xhtml import inspect_xhtml_package
     from pyxsd.mcp.config import Limits
     from pyxsd.mcp.pipeline_worker import _build_scene
 
     scene, config = _package_scene(tmp_path, with_css=True)
     operation = make_operation(scene, config, "routes")
     built = _build_scene(operation, Limits(enforced=True, workers=1))
+    # The package every transport consumes is composed at intake: its primary
+    # bytes are the fixed serialization of the retained tree, never the raw
+    # file a transport would otherwise serialize on its own.
+    assert built.intake_error is None
+    inspection = inspect_xhtml_package(built.document)
+    assert inspection.member_path == "invoice.xhtml"
+    assert inspection.base_uri == "https://pyxsd.invalid/invoice.xhtml"
+    assert inspection.primary_bytes.startswith(b"\xef\xbb\xbf<!DOCTYPE html>")
+    assert inspection.primary_bytes != XHTML.encode()
     assert built.document.resources is not None
     members = {member.uri: member.read_bytes() for member in built.document.resources.resources}
-    assert members["invoice.xhtml"] == XHTML.encode()
-    assert members["styles/invoice.css"] == CSS.encode()
+    assert members == {
+        "invoice.xhtml": inspection.primary_bytes,
+        "styles/invoice.css": CSS.encode(),
+    }
 
 
-def test_worker_bag_skips_absent_package_members(tmp_path):
+def test_worker_defers_a_missing_package_stylesheet_to_the_run(tmp_path):
     from tests.mcp.test_pipeline_worker import make_operation
 
     from pyxsd.mcp.config import Limits
@@ -880,6 +893,11 @@ def test_worker_bag_skips_absent_package_members(tmp_path):
     scene, config = _package_scene(tmp_path, with_css=False)
     operation = make_operation(scene, config, "routes")
     built = _build_scene(operation, Limits(enforced=True, workers=1))
+    # An absent stylesheet leaves the raw package inspectable and listable.
+    # The located error is raised for the run instead of a renderer guessing.
+    assert built.intake_error is not None
+    assert built.intake_error.fault.code == "invalid_package"
+    assert "links stylesheet 'styles/invoice.css'" in str(built.intake_error)
     assert built.document.resources is not None
     members = {member.uri for member in built.document.resources.resources}
     assert members == {"invoice.xhtml"}

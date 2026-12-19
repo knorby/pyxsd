@@ -1,0 +1,39 @@
+catalog_version = 2
+namespace = "pyxsd.official"
+manifest_revision = "2026-12-13"
+
+[formats.xhtml-package]
+revision = "2"
+representation = "resource-package"
+media_type = "application/vnd.pyxsd.xhtml-package"
+
+[transforms.xhtml-resources]
+revision = "2"
+input = "format/xhtml@1"
+output = "format/xhtml-package@2"
+provider = "provider/xhtml-resources@formula-1"
+capability = "compose.xhtml.resources"
+settings = { document_uri = "invoice.xhtml", stylesheet = "resource/xrechnung-invoice-css@1", stylesheet_uri = "styles/invoice.css" }
+
+[transforms.xhtml-pdf]
+revision = "2"
+input = "format/xhtml-package@2"
+output = "format/pdf@1"
+provider = "provider/weasyprint@adapter-1"
+capability = "render.xhtml.pdf"
+
+[implementations.xrechnung-xhtml-weasyprint]
+revision = "2"
+description = "XHTML composition and WeasyPrint implementation of the XRechnung invoice PDF formula."
+formula = "formula/xrechnung-invoice-pdf@1"
+steps = [
+  "transform/ubl-invoice-xhtml@1",
+  "transform/xhtml-resources@2",
+  "transform/xhtml-pdf@2",
+]
+guarantees = ["valid-invoice", "preserves-lexical-values"]
+modes = [
+  { transport = "in-process", requirements = ["requirement/weasyprint-python@1"] },
+  { transport = "cli", requirements = ["requirement/weasyprint-cli@1"] },
+  { transport = "runner", requirements = ["requirement/weasyprint-runner@1"] },
+]

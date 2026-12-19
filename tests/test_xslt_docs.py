@@ -130,15 +130,18 @@ MCP_CASES = ("xslt-mcp-results", "xslt-mcp-source-less")
 
 
 def test_xslt_example_inventory() -> None:
+    separately_executed = {
+        "xslt-json": "python",  # Executed by xslt/test_json_documentation.py.
+        "xslt-serialization": "python",  # Executed by xslt/test_public_serialization.py.
+    }
     assert {name: lang for name, (lang, _) in examples("xslt").items()} == {
         **dict.fromkeys(PYTHON_CASES, "python"),
-        "xslt-json": "python",  # Executed by xslt/test_json_documentation.py.
+        **separately_executed,
         **dict.fromkeys(CLI_CASES, "bash"),
         **dict.fromkeys(MCP_CASES, "json"),
     }
-    assert len(PYTHON_CASES) + 1 == (DOCS / "xslt.md").read_text(encoding="utf-8").count(
-        "\n```python\n"
-    )
+    guide = (DOCS / "xslt.md").read_text(encoding="utf-8")
+    assert len(PYTHON_CASES) + len(separately_executed) == guide.count("\n```python\n")
     total = 0
     for page in PAGES:
         text = (DOCS / page).read_text(encoding="utf-8")
