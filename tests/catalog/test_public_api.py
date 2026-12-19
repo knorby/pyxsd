@@ -419,23 +419,33 @@ def test_supported_core_facades_export_required_names(module_name):
         assert getattr(module, name) is not None, (module_name, name)
 
 
-def test_supported_core_facade_objects_have_public_docs_and_type_hints():
-    objects = []
+def _supported_core_facade_members():
     for module_name, names in sorted(SUPPORTED_CORE_FACADES.items()):
         module = importlib.import_module(module_name)
         for name in sorted(names - CORE_TYPE_ALIASES):
-            member = getattr(module, name)
-            if inspect.isclass(member) or inspect.isfunction(member):
-                _assert_summary(member)
-                # These pre-existing exports reference TYPE_CHECKING-only
-                # helpers in historic annotations; the mypy check below covers
-                # the supported facade import surface.
-                if name not in {"Document", "from_json"}:
-                    get_type_hints(member)
-                objects.append(member)
-            elif name == "XSD_NS":
-                assert isinstance(member, str)
-    _assert_rst_publishes(objects)
+            yield name, getattr(module, name)
+
+
+def test_supported_core_facade_objects_have_public_docs_and_type_hints():
+    for name, member in _supported_core_facade_members():
+        if inspect.isclass(member) or inspect.isfunction(member):
+            _assert_summary(member)
+            # These pre-existing exports reference TYPE_CHECKING-only
+            # helpers in historic annotations; the mypy check below covers
+            # the supported facade import surface.
+            if name not in {"Document", "from_json"}:
+                get_type_hints(member)
+        elif name == "XSD_NS":
+            assert isinstance(member, str)
+
+
+def test_supported_core_facade_docstrings_publish_as_rst():
+    pytest.importorskip("docutils", reason="docstrings are checked where docs are installed")
+    _assert_rst_publishes(
+        member
+        for _, member in _supported_core_facade_members()
+        if inspect.isclass(member) or inspect.isfunction(member)
+    )
 
 
 def test_supported_core_facade_imports_type_check(tmp_path):
