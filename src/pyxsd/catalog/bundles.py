@@ -20,10 +20,10 @@ from urllib.parse import urlsplit
 
 from pyxsd.catalog.errors import CatalogError, CatalogIdentityError, ResourceUnavailable
 from pyxsd.catalog.formulas import ResolvedFormula, formula_closure
-from pyxsd.catalog.ids import CatalogId, CatalogKind
+from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
 from pyxsd.catalog.lock import CatalogLock
 from pyxsd.catalog.policy import CatalogResourcePolicy
-from pyxsd.catalog.records import FormulaRecord, ResourceRecord
+from pyxsd.catalog.records import FormulaRecord, ImplementationRecord, ResourceRecord
 from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore, _package_path
 from pyxsd.catalog.settings import FetchMode
@@ -361,20 +361,31 @@ def build_bundle(
     destination: Path,
     *,
     catalog: Catalog,
+    implementation: str | CatalogRef | CatalogId | ImplementationRecord | None = None,
 ) -> BundleIndex:
     """Write the declared content closure of one resolved formula as a verified bundle.
+
+    Without ``implementation`` the bundle carries the formula's full
+    declared closure: every resource its implementations reach. With one,
+    it carries only what that implementation and what it nests reach.
+    The selection is not written to the version 1 index; the matching
+    :class:`~pyxsd.catalog.CatalogLock` records it.
 
     Only verified cache bytes are read; nothing is fetched, installed, or
     executed. Archive-backed resources are bundled as their complete
     verified source archives, and identical bytes are stored once by
     digest. Package-backed resources are verified against their local
     package reads and included in the closure with a null ``source_url``,
-    so a bundle always carries the formula's full declared content.
+    so a bundle always carries the whole declared content of its selection.
     The destination is replaced atomically only after the whole
     bundle is written.
 
     :raises TypeError: An argument has an unsupported type.
+    :raises CatalogIdentityError: ``implementation`` is relative or malformed.
     :raises BundleCodecUnavailable: The Zstandard codec is not installed.
+    :raises KeyError: ``implementation`` names no catalog record.
+    :raises ValueError: ``implementation`` is a copy of a catalog record, is
+        not an implementation record, or does not implement the formula.
     :raises BundleError: A closure resource is neither URL-backed nor
         package-backed, or is not in the verified cache, the formula lacks
         manifest provenance, or the bundle cannot be written.
@@ -392,7 +403,7 @@ def build_bundle(
     if provenance is None:
         raise BundleError(f"formula {formula.formula.id} has no manifest provenance to bundle")
     _load_codec()
-    closure = formula_closure(formula, catalog=catalog)
+    closure = formula_closure(formula, implementation, catalog=catalog)
 
     with TemporaryDirectory(prefix="pyxsd-bundle-") as stage_dir:
         stage = Path(stage_dir)

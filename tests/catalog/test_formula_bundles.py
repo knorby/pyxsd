@@ -86,6 +86,82 @@ SHARED_A = "catalog:demo/resource/shared-a@1"
 SHARED_B = "catalog:demo/resource/shared-b@1"
 LOCAL_ID = "catalog:demo/resource/local-schema@1"
 ALL_RESOURCE_IDS = [PROFILE_XSD_ID, SHARED_A, SHARED_B, ZIP_ID]
+# A formula whose stylesheets no formula resource or data requirement names:
+# each step's transform settings declare them. The direct implementation
+# nests the implementation whose step names the CSS resource.
+DIRECT_STYLE = b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"/>\n'
+NESTED_STYLE = b"body { color: black }\n"
+ALTERNATIVE_STYLE = b"/* the other implementation only */\n"
+DIRECT_STYLE_ID = "catalog:demo/resource/direct-style@1"
+NESTED_STYLE_ID = "catalog:demo/resource/nested-style@1"
+ALTERNATIVE_STYLE_ID = "catalog:demo/resource/alternative-style@1"
+SKINNED = "catalog:demo/formula/skinned-formula@1"
+SKINNED_DIRECT = "catalog:demo/implementation/skinned-direct@1"
+SKINNED_STYLES = {
+    "direct-style": ("https://example.invalid/skinned/direct-style.xsl", DIRECT_STYLE),
+    "nested-style": ("https://example.invalid/skinned/nested-style.css", NESTED_STYLE),
+    "alternative-style": (
+        "https://example.invalid/skinned/alternative-style.xsl",
+        ALTERNATIVE_STYLE,
+    ),
+}
+SKINS = (
+    "".join(
+        f'[resources.{name}]\nrevision = "1"\nurl = "{url}"\n'
+        f'sha256 = "{sha256(data).hexdigest()}"\n'
+        f'media_type = "{"text/css" if url.endswith(".css") else "application/xslt+xml"}"\n\n'
+        for name, (url, data) in SKINNED_STYLES.items()
+    )
+    + """[transforms.skinned-to-html]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = { stylesheet = "resource/direct-style@1" }
+
+[transforms.skinned-html-to-foo]
+revision = "1"
+input = "format/foo-html@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "render"
+settings = { stylesheet = "resource/nested-style@1" }
+
+[transforms.skinned-whole]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = { stylesheet = "resource/alternative-style@1" }
+
+[formulas.skinned-html-to-foo]
+revision = "1"
+input = "format/foo-html@1"
+output = "format/foo@1"
+
+[formulas.skinned-formula]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+
+[implementations.skinned-nested]
+revision = "1"
+formula = "formula/skinned-html-to-foo@1"
+steps = ["transform/skinned-html-to-foo@1"]
+
+[implementations.skinned-direct]
+revision = "1"
+formula = "formula/skinned-formula@1"
+steps = ["transform/skinned-to-html@1", "implementation/skinned-nested@1"]
+
+[implementations.skinned-whole]
+revision = "1"
+formula = "formula/skinned-formula@1"
+steps = ["transform/skinned-whole@1"]
+"""
+)
 
 
 def ref(kind, name):
@@ -669,6 +745,81 @@ def test_build_empty_formula_bundle(tmp_path, catalog, store):
     fresh = VerifiedResourceStore(ResourceCache(tmp_path / "fresh"))
     report = import_bundle(destination, catalog=catalog, store=fresh)
     assert report.resources == () and report.imported == () and report.existing == ()
+
+
+def test_build_bundle_selects_one_implementation(tmp_path, store):
+    path = tmp_path / "skinned.toml"
+    path.write_text(manifest_text() + SKINS, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(path)])
+    for name, (url, data) in SKINNED_STYLES.items():
+        record = catalog.get(ref("resource", name))
+        assert isinstance(record, ResourceRecord)
+        store.put(record, ResourceData(url, data), provenance=record.provenance)
+    resolved = resolve_formula(catalog, SKINNED)
+    selected = CatalogLock.create(catalog, SKINNED, implementation=SKINNED_DIRECT)
+    destination = tmp_path / "selected.tar.zst"
+
+    index = build_bundle(
+        resolved, store, destination, catalog=catalog, implementation=SKINNED_DIRECT
+    )
+
+    # The bundle carries exactly what the selected closure reaches.
+    closure = formula_closure(resolved, SKINNED_DIRECT)
+    assert (
+        [item.resource_id for item in index.resources]
+        == [str(record.id) for record in closure.resources]
+        == sorted([DIRECT_STYLE_ID, NESTED_STYLE_ID])
+    )
+    members = members_by_name(destination)
+    assert members[f"objects/{sha256(DIRECT_STYLE).hexdigest()}"] == DIRECT_STYLE
+    assert members[f"objects/{sha256(NESTED_STYLE).hexdigest()}"] == NESTED_STYLE
+    assert ALTERNATIVE_STYLE not in members.values()
+    # The selection stays in the lock: bundle format version 1 gains no field.
+    document = json.loads(members["bundle.json"])
+    assert document["version"] == 1
+    assert "implementation" not in document and SKINNED_DIRECT not in document["records"]
+    assert tuple(document["records"]) == tuple(json.loads(selected.to_json())["records"])
+
+    # The same selection is deterministic and accepts the catalog's own record.
+    repeated = tmp_path / "repeated.tar.zst"
+    again = build_bundle(
+        resolved, store, repeated, catalog=catalog, implementation=catalog.get(SKINNED_DIRECT)
+    )
+    assert again == index
+    assert repeated.read_bytes() == destination.read_bytes()
+
+    # It imports offline against the selected lock and publishes nothing else.
+    fresh = VerifiedResourceStore(ResourceCache(tmp_path / "fresh"))
+    report = import_bundle(destination, catalog=catalog, store=fresh, lock=selected)
+    assert report.resources == tuple(sorted([DIRECT_STYLE_ID, NESTED_STYLE_ID]))
+    assert report.imported == report.resources
+    assert report.existing == ()
+    for name in ("direct-style", "nested-style"):
+        record = catalog.get(ref("resource", name))
+        assert isinstance(record, ResourceRecord)
+        assert fresh.cached(record, authorize=allow) is not None
+    alternative = catalog.get(ALTERNATIVE_STYLE_ID)
+    assert isinstance(alternative, ResourceRecord)
+    assert fresh.cached(alternative, authorize=allow) is None
+
+    # A bundle of the whole formula carries what the selected lock does not
+    # record: here the selection itself, which the lock keeps in its own field.
+    whole = tmp_path / "whole.tar.zst"
+    build_bundle(resolved, store, whole, catalog=catalog)
+    with pytest.raises(BundleError) as caught:
+        import_bundle(
+            whole,
+            catalog=catalog,
+            store=VerifiedResourceStore(ResourceCache(tmp_path / "whole-cache")),
+            lock=selected,
+        )
+    assert str(caught.value) == f"lock does not record bundle record {SKINNED_DIRECT}"
+    # An implementation of another formula does not select this one.
+    with pytest.raises(ValueError, match="outside formula"):
+        build_bundle(
+            resolved, store, tmp_path / "absent.tar.zst", catalog=catalog, implementation=PARENT
+        )
+    assert not (tmp_path / "absent.tar.zst").exists()
 
 
 # -- import --------------------------------------------------------------------

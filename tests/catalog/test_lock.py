@@ -1114,3 +1114,145 @@ def test_package_resource_locks_declared_path_and_explicit_identity(tmp_path, mo
     assert (locked["path"], locked["url"], locked["origins"]) == ("local.xsd", None, [])
     assert f"package:{anchor}:local.xsd" not in lock.to_json()
     assert lock.resolve(catalog, policy=policy).resources[0].read_bytes() == DIRECT
+
+
+# -- formula selections -----------------------------------------------------------
+
+SKINNED = "catalog:demo/formula/skinned@1"
+SKINNED_DIRECT = "catalog:demo/implementation/skinned-direct@1"
+SKIN_XSL = b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"/>\n'
+SKIN_CSS = b"body { color: black }\n"
+OTHER_SKIN = b"/* the other implementation only */\n"
+SKIN_STYLE_ID = "catalog:demo/resource/skinned-style@1"
+SKIN_CSS_ID = "catalog:demo/resource/skinned-css@1"
+OTHER_SKIN_ID = "catalog:demo/resource/other-skin@1"
+SKIN_SERVED = {
+    "https://example.invalid/skinned-style.xsl": SKIN_XSL,
+    "https://example.invalid/skinned-css.css": SKIN_CSS,
+    "https://example.invalid/other-skin.xsl": OTHER_SKIN,
+}
+# A formula whose stylesheets no formula resource or data requirement names:
+# each step's transform settings declare them. The direct implementation
+# nests the implementation whose step names the CSS resource.
+SKINNED_MANIFEST = (
+    'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "1"\n'
+    + f"""
+[resources.skinned-style]
+revision = "1"
+url = "https://example.invalid/skinned-style.xsl"
+sha256 = "{sha256(SKIN_XSL).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[resources.skinned-css]
+revision = "1"
+url = "https://example.invalid/skinned-css.css"
+sha256 = "{sha256(SKIN_CSS).hexdigest()}"
+media_type = "text/css"
+
+[resources.other-skin]
+revision = "1"
+url = "https://example.invalid/other-skin.xsl"
+sha256 = "{sha256(OTHER_SKIN).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[formats.skinned-xml]
+revision = "1"
+representation = "xdm-document"
+
+[formats.skinned-html]
+revision = "1"
+representation = "xdm-document"
+media_type = "text/html"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[transforms.skinned-to-html]
+revision = "1"
+input = "format/skinned-xml@1"
+output = "format/skinned-html@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "resource/skinned-style@1" }}
+
+[transforms.skinned-html-to-xml]
+revision = "1"
+input = "format/skinned-html@1"
+output = "format/skinned-xml@1"
+provider = "provider/demo@1"
+capability = "render"
+settings = {{ stylesheet = "resource/skinned-css@1" }}
+
+[transforms.skinned-whole]
+revision = "1"
+input = "format/skinned-xml@1"
+output = "format/skinned-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "resource/other-skin@1" }}
+
+[formulas.skinned-html-to-xml]
+revision = "1"
+input = "format/skinned-html@1"
+output = "format/skinned-xml@1"
+
+[formulas.skinned]
+revision = "1"
+input = "format/skinned-xml@1"
+output = "format/skinned-xml@1"
+
+[implementations.skinned-nested]
+revision = "1"
+formula = "formula/skinned-html-to-xml@1"
+steps = ["transform/skinned-html-to-xml@1"]
+
+[implementations.skinned-direct]
+revision = "1"
+formula = "formula/skinned@1"
+steps = ["transform/skinned-to-html@1", "implementation/skinned-nested@1"]
+
+[implementations.skinned-whole]
+revision = "1"
+formula = "formula/skinned@1"
+steps = ["transform/skinned-whole@1"]
+"""
+)
+
+
+def test_a_selected_formula_lock_records_the_resources_transform_settings_name(tmp_path):
+    catalog = _catalog(SKINNED_MANIFEST.encode(), source_id="skinned.toml")
+    selected = CatalogLock.create(catalog, SKINNED, implementation=SKINNED_DIRECT)
+    document = json.loads(selected.to_json())
+    assert (document["lock_version"], document["implementation"]) == (2, SKINNED_DIRECT)
+    assert list(document["resources"]) == sorted([SKIN_CSS_ID, SKIN_STYLE_ID])
+    assert document["resource_refs"] == {}
+    assert CatalogLock.from_json(selected.to_json()).verify(catalog) == ()
+    # The whole formula also locks the stylesheet of its other implementation.
+    full = json.loads(CatalogLock.create(catalog, SKINNED).to_json())
+    assert list(full["resources"]) == sorted([OTHER_SKIN_ID, SKIN_CSS_ID, SKIN_STYLE_ID])
+    # A lock written without a settings resource no longer matches the selection.
+    incomplete = CatalogLock.from_json(
+        _modified(selected.to_json(), ("resources", SKIN_CSS_ID), _DELETE)
+    )
+    with pytest.raises(CatalogLockError) as caught:
+        incomplete.verify(catalog)
+    assert caught.value.pointer == "/resources"
+    assert f"now requires the resource {SKIN_CSS_ID}" in caught.value.message
+    # Offline resolution reads exactly the locked selection from the cache.
+    store = _store(tmp_path / "store")
+    transport = FakeTransport({url: response(url, data) for url, data in SKIN_SERVED.items()})
+    policy = _policy(catalog, store, transport)
+    catalog.fetch([OTHER_SKIN_ID, SKIN_CSS_ID, SKIN_STYLE_ID], store, policy)
+    requested = list(transport.requests)
+    assert sorted(requested) == sorted(SKIN_SERVED)
+    resolved = selected.resolve(catalog, policy=policy)
+    assert resolved.implementation is catalog.get(SKINNED_DIRECT)
+    assert [(str(view.record_id), view.read_bytes()) for view in resolved.resources] == [
+        (SKIN_CSS_ID, SKIN_CSS),
+        (SKIN_STYLE_ID, SKIN_XSL),
+    ]
+    assert transport.requests == requested

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import cast
 
-from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError, ResourceVerificationError
+from pyxsd.catalog.errors import CatalogError, ResourceVerificationError
 from pyxsd.catalog.fetch import _resolve_record
 from pyxsd.catalog.formulas import (
     ResolvedFormula,
@@ -19,8 +19,9 @@ from pyxsd.catalog.formulas import (
     _profile_dependencies,
     _requirement,
     _target,
+    _transform_resources,
 )
-from pyxsd.catalog.ids import CatalogId, CatalogRef
+from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.preflight import FormulaPreflight, _Outcome
 from pyxsd.catalog.records import (
@@ -104,32 +105,6 @@ class _FormulaChain:
         )
 
 
-def _step_resources(
-    catalog: Catalog, record: TransformRecord, named: Mapping[str, ResourceRecord]
-) -> dict[str, ResourceRecord]:
-    resources = dict(named)
-    for name, value in record.settings.items():
-        if not isinstance(value, str):
-            continue
-        # Only typed catalog resource references are passed to providers.
-        if name != "stylesheet" and not (
-            value.startswith("resource/")
-            or (value.startswith("catalog:") and "/resource/" in value)
-        ):
-            continue
-        ref = CatalogRef.parse(value, record.namespace)
-        target = _target(catalog, ref)
-        if not isinstance(target, ResourceRecord):
-            raise CatalogDefinitionError(f"{record.id} setting {name!r} must name a resource")
-        if name in named and named[name].id != target.id:
-            raise CatalogDefinitionError(
-                f"{record.id} setting {target.id} conflicts with formula input "
-                f"{name!r} pinned to {named[name].id}"
-            )
-        resources[name] = target
-    return resources
-
-
 def _expand_formula(
     catalog: Catalog, resolved: ResolvedFormula, root: ImplementationRecord, limit: int
 ) -> tuple[_FormulaChain | None, int]:
@@ -146,7 +121,9 @@ def _expand_formula(
         remaining -= 1
         record, owner, resources = pending.pop()
         if isinstance(record, TransformRecord):
-            steps.append(_FormulaStep(record, owner, _step_resources(catalog, record, resources)))
+            steps.append(
+                _FormulaStep(record, owner, _transform_resources(catalog, record, resources))
+            )
         else:
             node = resolved._nodes[record.id]
             owners[record.id] = None

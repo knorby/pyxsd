@@ -57,7 +57,7 @@ from pyxsd.catalog import (
     VerifiedResourceStore,
     resolve_formula,
 )
-from pyxsd.catalog.formulas import _closure
+from pyxsd.catalog.formulas import _closure, formula_closure
 from pyxsd.remote import RemoteResourcePolicy
 
 FIXTURES = Path(__file__).parent / "fixtures" / "formulas"
@@ -347,6 +347,97 @@ style = "resource/remote-style@1"
 revision = "1"
 formula = "formula/bar-to-foo-remote@1"
 steps = ["transform/bar-to-foo-direct@1"]
+"""
+
+# A formula whose stylesheets are declared only by transform settings: no
+# formula resource or data requirement names them. The direct implementation
+# styles its own step and nests an implementation whose step names a CSS
+# resource; the other implementation names a different stylesheet.
+DIRECT_STYLE = b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"/>\n'
+NESTED_STYLE = b"body { color: black }\n"
+ALTERNATIVE_STYLE = b"/* the other implementation only */\n"
+DIRECT_STYLE_ID = ref("resource", "direct-style")
+NESTED_STYLE_ID = ref("resource", "nested-style")
+ALTERNATIVE_STYLE_ID = ref("resource", "alternative-style")
+SKINNED = ref("formula", "skinned")
+SKINNED_FORMULA = ref("formula", "skinned-html-to-foo")
+SKINNED_DIRECT = ref("implementation", "skinned-direct")
+SKINNED_NESTED = ref("implementation", "skinned-nested")
+SKINNED_ALTERNATIVE = ref("implementation", "skinned-alternative")
+T_SKINNED_NESTED = ref("transform", "skinned-html-to-foo")
+T_SKINNED_ALTERNATIVE = ref("transform", "skinned-alternative")
+SKINS = f"""
+[resources.direct-style]
+revision = "1"
+url = "https://example.invalid/direct-style.xsl"
+sha256 = "{sha256(DIRECT_STYLE).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[resources.nested-style]
+revision = "1"
+url = "https://example.invalid/nested-style.css"
+sha256 = "{sha256(NESTED_STYLE).hexdigest()}"
+media_type = "text/css"
+
+[resources.alternative-style]
+revision = "1"
+url = "https://example.invalid/alternative-style.xsl"
+sha256 = "{sha256(ALTERNATIVE_STYLE).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[formats.skinned-html]
+revision = "1"
+representation = "xdm-document"
+media_type = "text/html"
+
+[transforms.skinned-direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/skinned-html@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "catalog:demo/resource/direct-style@1" }}
+
+[transforms.skinned-html-to-foo]
+revision = "1"
+input = "format/skinned-html@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "render"
+settings = {{ styles = "resource/nested-style@1", title = "Skinned" }}
+
+[transforms.skinned-alternative]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "resource/alternative-style@1" }}
+
+[formulas.skinned-html-to-foo]
+revision = "1"
+input = "format/skinned-html@1"
+output = "format/foo@1"
+
+[formulas.skinned]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+
+[implementations.skinned-nested]
+revision = "1"
+formula = "formula/skinned-html-to-foo@1"
+steps = ["transform/skinned-html-to-foo@1"]
+
+[implementations.skinned-direct]
+revision = "1"
+formula = "formula/skinned@1"
+steps = ["transform/skinned-direct@1", "implementation/skinned-nested@1"]
+
+[implementations.skinned-alternative]
+revision = "1"
+formula = "formula/skinned@1"
+steps = ["transform/skinned-alternative@1"]
 """
 
 
@@ -1728,6 +1819,44 @@ def test_a_bundle_requirement_brings_its_formula_into_the_lock():
         build((source("base.toml"), BUNDLED), (source("a.toml"), CONTRIBUTOR_A))
 
 
+def test_a_selected_closure_carries_the_resources_transform_settings_name():
+    catalog = build((source("base.toml"), BASE), ("skins.toml", SKINS))
+    resolved = resolve_formula(catalog, SKINNED)
+    closure = formula_closure(resolved, SKINNED_DIRECT, catalog=catalog)
+    resources = {str(item.id) for item in closure.resources}
+    assert resources == {DIRECT_STYLE_ID, NESTED_STYLE_ID}
+    records = {str(item.id) for item in closure.records}
+    assert {SKINNED_FORMULA, SKINNED_NESTED, T_SKINNED_NESTED} <= records
+    # Nothing of the other implementation is reachable from this selection.
+    assert (records | resources).isdisjoint(
+        {SKINNED_ALTERNATIVE, T_SKINNED_ALTERNATIVE, ALTERNATIVE_STYLE_ID}
+    )
+    # Without a selection, every implementation of the formula is in scope.
+    full = formula_closure(resolved)
+    assert [str(item.id) for item in full.resources] == sorted(
+        [ALTERNATIVE_STYLE_ID, DIRECT_STYLE_ID, NESTED_STYLE_ID]
+    )
+    assert {T_SKINNED_ALTERNATIVE, SKINNED_ALTERNATIVE} <= {str(item.id) for item in full.records}
+    # A nested implementation selected on its own reaches only its own stylesheet.
+    nested = formula_closure(resolved, SKINNED_NESTED)
+    assert [str(item.id) for item in nested.resources] == [NESTED_STYLE_ID]
+    # A setting that names another record kind fails the closure, as it fails execution.
+    broken = changed(
+        SKINS,
+        'settings = { stylesheet = "catalog:demo/resource/direct-style@1" }',
+        'settings = { stylesheet = "format/foo@1" }',
+    )
+    with pytest.raises(CatalogDefinitionError) as caught:
+        formula_closure(
+            resolve_formula(build((source("base.toml"), BASE), ("skins.toml", broken)), SKINNED),
+            SKINNED_DIRECT,
+        )
+    assert str(caught.value) == (
+        f"{ref('transform', 'skinned-direct')} setting 'stylesheet' must name a resource"
+    )
+    assert (caught.value.pointer, caught.value.path) == (None, ())
+
+
 def test_step_bindings_must_be_supplied_by_the_formula():
     base = (source("base.toml"), BASE)
     # The ports and guarantees are exact, but nothing supplies the binding.
@@ -2585,6 +2714,8 @@ def test_lock_records_resource_views_and_remote_origins(tmp_path):
         [BAR, FOO, PROVIDER, T_DIRECT, ref("implementation", "bar-to-foo-remote")]
     )
     assert document["resource_refs"] == {"style": REMOTE_ID}
+    # The implementation's transform names the base stylesheet in its settings.
+    assert list(document["resources"]) == [REMOTE_ID, STYLESHEET]
     with pytest.raises(ResourceUnavailable, match="not in the verified cache"):
         lock.resolve(catalog, policy=policy_for(catalog, store_at(tmp_path / "empty")))
     store = store_at(tmp_path / "store")
@@ -2600,16 +2731,19 @@ def test_lock_records_resource_views_and_remote_origins(tmp_path):
         store=store,
         fetch_mode=FetchMode.ON_DEMAND,
     )
-    view = catalog.fetch([REMOTE_ID], store, on_demand)[0]
+    view, stylesheet = catalog.fetch([REMOTE_ID, STYLESHEET], store, on_demand)
     change = LockChange(f"{at}/origins", "changed", "[]", f'[["{ROOT}","{FINAL}"]]')
     assert lock.verify(catalog, resources=[view]) == (change,)
-    updated = lock.update(catalog, resources=[view])
+    updated = lock.update(catalog, resources=[view, stylesheet])
     assert updated.changes == (change,)
     assert json.loads(updated.lock.to_json())["resources"][REMOTE_ID]["origins"] == [[ROOT, FINAL]]
     assert lock.to_json() == text
     offline = policy_for(catalog, store)
     first = lock.resolve(catalog, policy=offline)
-    assert [view.read_bytes() for view in first.resources] == [REMOTE_CSS]
+    assert [(str(item.record_id), item.read_bytes()) for item in first.resources] == [
+        (REMOTE_ID, REMOTE_CSS),
+        (STYLESHEET, (FIXTURES / "bar-to-foo.xsl").read_bytes()),
+    ]
     assert lock.resolve(catalog, policy=offline) == first
     assert redirected.requests == [ROOT, FINAL]
     with pytest.raises(CatalogConflict, match="verified against"):
@@ -2628,7 +2762,7 @@ def test_lock_records_resource_views_and_remote_origins(tmp_path):
     with pytest.raises(KeyError, match="resource/bar-xsd"):
         lock.verify(catalog, resources=[foreign])
     with pytest.raises(ValueError, match="is not locked"):
-        lock.update(catalog, resources=[view, foreign])
+        lock.update(catalog, resources=[view, stylesheet, foreign])
 
 
 @pytest.mark.parametrize("edited_source", ["formula.toml", "implementation.toml"])
@@ -2834,9 +2968,21 @@ def test_v2_review_update_drops_former_resource_and_supports_empty_closure(tmp_p
     settings = CatalogSettings(aliases={alias: STYLESHEET})
     before = build(("base.toml", BASE), settings=settings)
     lock = CatalogLock.create(before, FORMULA, implementation=DIRECT, aliases=[alias])
-    smaller = BASE.replace('stylesheet = "resource/stylesheet@1"\n', "")
-    after = build(("base.toml", smaller))
     store = store_at(tmp_path / "store")
+    named = 'stylesheet = "resource/stylesheet@1"\n'
+    # A stylesheet the selected transform still names in its settings stays locked.
+    unnamed = build(("base.toml", BASE.replace(named, "")), settings=settings)
+    views = unnamed.fetch([BAR_XSD, STYLESHEET], store, policy_for(unnamed, store))
+    kept = lock.update(unnamed, resources=views).lock
+    document = json.loads(kept.to_json())
+    assert set(document["resources"]) == {BAR_XSD, STYLESHEET}
+    assert (document["aliases"], document["resource_refs"]) == ({alias: STYLESHEET}, {})
+    assert kept.verify(unnamed) == ()
+    # Once nothing names it, update drops the resource and its alias.
+    smaller = BASE.replace(named, "").replace(
+        'settings = { stylesheet = "resource/stylesheet@1" }\n', ""
+    )
+    after = build(("base.toml", smaller))
     view = after.fetch([BAR_XSD], store, policy_for(after, store))[0]
     updated = lock.update(after, resources=(view,)).lock
     assert set(json.loads(updated.to_json())["resources"]) == {BAR_XSD}
