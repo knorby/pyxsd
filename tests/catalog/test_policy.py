@@ -597,6 +597,112 @@ def test_on_demand_relative_non_catalog_read_delegates_source_or_candidate(catal
     assert locations.calls == [("uri", logical), ("system", logical), ("uri", logical)]
 
 
+def test_offline_relative_import_reads_declared_record_after_base_resolution(tmp_path, store):
+    types_doc = TYPES_DOC.encode()
+    root_doc = ROOT_DOC.encode()
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=ROOT, content=root_doc),
+        entry("second", url=TYPES, content=types_doc),
+    )
+    cached(store, catalog, content=root_doc)
+    cached(store, catalog, SECOND, final=TYPES, content=types_doc)
+    transport = FakeTransport({})
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+    )
+    assert policy.read("types.xsd", base=ROOT, purpose="schema") == ResourceData(TYPES, types_doc)
+    assert pyxsd.compile(REF, resource_policy=policy) is not None
+    with pytest.raises(ResourceUnavailable) as caught:
+        policy.read("missing.xsd", base=ROOT, purpose="schema")
+    assert caught.value.remediation.summary == (
+        "https://a.example/missing.xsd is not a catalog resource; "
+        "declare it in a manifest and run Catalog.fetch"
+    )
+    assert transport.requests == []
+
+
+def test_offline_relative_import_keeps_cross_origin_denial(tmp_path, store):
+    root_doc = ROOT_DOC.replace("types.xsd", "//b.example/types.xsd").encode()
+    types_doc = TYPES_DOC.encode()
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=ROOT, content=root_doc),
+        entry("second", url=OTHER, content=types_doc),
+    )
+    cached(store, catalog, content=root_doc)
+    cached(store, catalog, SECOND, final=OTHER, content=types_doc)
+    transport = FakeTransport({})
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+    )
+    with pytest.raises(ResourcePolicyError, match="cross-origin"):
+        pyxsd.compile(REF, resource_policy=policy)
+    assert transport.requests == []
+
+
+def test_offline_relative_import_keeps_verification_denial(tmp_path, store):
+    types_doc = TYPES_DOC.encode()
+    root_doc = ROOT_DOC.encode()
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=ROOT, content=root_doc),
+        entry("second", url=TYPES, content=types_doc),
+    )
+    cached(store, catalog, content=root_doc)
+    cached(store, catalog, SECOND, final=TYPES, content=types_doc)
+    record = catalog.resolve(SECOND)
+    store.cache._object_path(record.sha256).write_bytes(b"tampered")
+    transport = FakeTransport({})
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+    )
+    with pytest.raises(ResourceVerificationError, match="SHA-256"):
+        pyxsd.compile(REF, resource_policy=policy)
+    assert transport.requests == []
+
+
+def test_offline_relative_candidate_reads_declared_record_without_recursion(catalog, store):
+    cached(store, catalog, SECOND, final=TYPES)
+    transport = FakeTransport({})
+    locations = Locations(system="types.xsd")
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+        location_resolver=locations,
+    )
+    location = "https://a.example/import.xsd"
+    assert policy.read(location, base=None, purpose="schema") == ResourceData(TYPES, XSD)
+    assert locations.calls[:2] == [("uri", location), ("system", location)]
+    assert locations.calls.count(("uri", location)) == 1
+    assert transport.requests == []
+
+
+def test_offline_self_mapping_candidate_does_not_recurse(catalog, store):
+    locations = Locations(uri=OTHER)
+    transport = FakeTransport({})
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+        location_resolver=locations,
+    )
+    with pytest.raises(ResourceUnavailable) as caught:
+        policy.read(OTHER, base=None, purpose="schema")
+    assert caught.value.remediation.summary == (
+        f"{OTHER} is not a catalog resource; declare it in a manifest and run Catalog.fetch"
+    )
+    assert locations.calls == [("uri", OTHER)]
+    assert transport.requests == []
+
+
 @pytest.mark.parametrize(("candidate", "requested"), [(None, ROOT), (MID, MID)])
 def test_location_mapping_records_logical_url_and_fallback(catalog, store, candidate, requested):
     locations = Locations(system=candidate)

@@ -10,6 +10,7 @@ from tests.catalog.test_oasis_entries import catalog_xml
 from tests.catalog.test_policy import entry, load_catalog
 from tests.test_remote_policy import FakeTransport, Resolver
 
+import pyxsd
 from pyxsd.catalog import (
     Catalog,
     CatalogLock,
@@ -17,7 +18,10 @@ from pyxsd.catalog import (
     FetchMode,
     ManifestOffer,
     ResourceCache,
+    ResourceUnavailable,
+    ResourceVerificationError,
     VerifiedResourceStore,
+    XmlCatalog,
     XmlCatalogResolver,
 )
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
@@ -28,6 +32,21 @@ PUBLIC_ID = "-//EXAMPLE//DTD Demo//EN"
 SYSTEM_ID = "https://original.invalid/demo.dtd"
 DTD_REF = "catalog:demo/resource/dtd@1"
 OASIS_REF = "catalog:demo/resource/oasis@1"
+IMPORT_URL = "https://lookup.invalid/types.xsd"
+ROOT_URL = "https://source.invalid/root.xsd"
+TARGET_URL = "https://source.invalid/types.xsd"
+TARGET_REF = "catalog:demo/resource/types@1"
+TYPES_DOC = (
+    b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:types">'
+    b'<xs:simpleType name="Number"><xs:restriction base="xs:int"/></xs:simpleType>'
+    b"</xs:schema>"
+)
+ROOT_DOC = (
+    b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+    b'xmlns:t="urn:types" targetNamespace="urn:root">'
+    b'<xs:import namespace="urn:types" schemaLocation="https://lookup.invalid/types.xsd"/>'
+    b'<xs:element name="root" type="t:Number"/></xs:schema>'
+)
 DTD = b'<!ELEMENT root EMPTY><!ATTLIST root seen CDATA "loaded"><!ENTITY external "loaded">'
 INSTANCE = f'<!DOCTYPE root PUBLIC "{PUBLIC_ID}" "{SYSTEM_ID}"><root>invalid</root>'.encode()
 EXTERNAL_ENTITY = (
@@ -115,6 +134,81 @@ def test_default_parser_still_ignores_external_dtds_and_does_not_validate():
     assert "seen" not in root.attrib
     with pytest.raises(ET.ParseError, match="undefined entity"):
         parse_with_namespaces(BytesIO(EXTERNAL_ENTITY), NamespaceContext())
+
+
+def _offline_oasis_policy(
+    tmp_path,
+    mapping_uri,
+    *,
+    target_url=TARGET_URL,
+    tamper=False,
+):
+    catalog = load_catalog(
+        tmp_path,
+        entry("root", url=ROOT_URL, content=ROOT_DOC),
+        entry("types", url=target_url, content=TYPES_DOC),
+    )
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    for name, url, content in (
+        ("root", ROOT_URL, ROOT_DOC),
+        ("types", target_url, TYPES_DOC),
+    ):
+        record = catalog.get(f"catalog:demo/resource/{name}@1")
+        store.put(record, ResourceData(url, content), provenance=record.provenance)
+    if tamper:
+        record = catalog.resolve(TARGET_REF)
+        store.cache._object_path(record.sha256).write_bytes(b"tampered")
+    resolver = XmlCatalogResolver(
+        XmlCatalog.parse(
+            catalog_xml(f'<uri name="{IMPORT_URL}" uri="{mapping_uri}"/>'),
+            uri="https://source.invalid/catalog.xml",
+        )
+    )
+    transport = FakeTransport({})
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+        location_resolver=resolver,
+    )
+    return policy, transport
+
+
+@pytest.mark.parametrize("mapping_uri", [TARGET_REF, TARGET_URL])
+def test_offline_oasis_mapping_reads_catalog_or_declared_candidate(tmp_path, mapping_uri):
+    policy, transport = _offline_oasis_policy(tmp_path, mapping_uri)
+    assert policy.read(IMPORT_URL, base=ROOT_URL, purpose="schema") == ResourceData(
+        TARGET_URL, TYPES_DOC
+    )
+    assert pyxsd.compile("catalog:demo/resource/root@1", resource_policy=policy) is not None
+    assert transport.requests == []
+
+
+def test_offline_oasis_mapping_to_undeclared_url_still_fails(tmp_path):
+    policy, transport = _offline_oasis_policy(tmp_path, "https://unknown.invalid/types.xsd")
+    with pytest.raises(ResourceUnavailable) as caught:
+        policy.read(IMPORT_URL, base=ROOT_URL, purpose="schema")
+    assert caught.value.remediation.summary == (
+        f"{IMPORT_URL} is not a catalog resource; declare it in a manifest and run Catalog.fetch"
+    )
+    assert transport.requests == []
+
+
+def test_offline_oasis_candidate_keeps_cross_origin_denial(tmp_path):
+    target = "https://other.invalid/types.xsd"
+    policy, transport = _offline_oasis_policy(tmp_path, target, target_url=target)
+    with pytest.raises(ResourcePolicyError, match="cross-origin"):
+        pyxsd.compile("catalog:demo/resource/root@1", resource_policy=policy)
+    assert transport.requests == []
+
+
+@pytest.mark.parametrize("mapping_uri", [TARGET_REF, TARGET_URL])
+def test_offline_oasis_candidate_keeps_verification_denial(tmp_path, mapping_uri):
+    policy, transport = _offline_oasis_policy(tmp_path, mapping_uri, tamper=True)
+    with pytest.raises(ResourceVerificationError, match="SHA-256"):
+        pyxsd.compile("catalog:demo/resource/root@1", resource_policy=policy)
+    assert transport.requests == []
 
 
 @pytest.mark.parametrize(

@@ -135,6 +135,24 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Fixed
 
+- Selected formula locks, bundles, preflight, and runtime now share the
+  selected implementation closure, including stylesheet and CSS resources that
+  only transform settings name while excluding resources reached only through
+  alternative implementations. Existing version-2 locks that omit these
+  settings-only resources now fail `/resources` verification and are not
+  rewritten silently; refresh them explicitly with
+  `CatalogLock.update(..., resources=views)`.
+- Executing a selected formula route under an `ON_DEMAND` policy now fetches
+  that selected closure's verified resources once into the store, creating the
+  cache directories first for CLI runs, and reports acquisition failures as
+  route remediation. Route inspection and `OFFLINE` execution never fetch.
+- Offline catalog resource resolution now reads a declared resource after
+  resolving a relative reference against a remote base, and reads a location
+  resolver candidate that names a catalog resource or declared URL through the
+  same policy, including OASIS catalog mappings. Relative candidates resolve
+  against the current location without re-entering the resolver, while origin
+  and verification denials, archive-member binding, and undeclared offline
+  failures keep their existing behavior.
 - The XSLT conformance assertion harness now reports an adapter gap for
   zero-argument context-dependent functions such as `data()` and
   `generate-id()` when a result-variable assertion has no context item,
