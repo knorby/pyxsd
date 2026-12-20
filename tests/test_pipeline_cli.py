@@ -1471,6 +1471,198 @@ def test_run_unknown_route_id(cli, workspace, fake_providers, capsys):
     assert payload["error"]["code"] == "route-unknown"
 
 
+def test_run_formula_route_allow_network_acquires_resource_on_fresh_cache(
+    cli, tmp_path, monkeypatch, capsys
+):
+    url = "https://example.test/formula-style.xsl"
+    stylesheet = b"remote formula stylesheet bytes"
+    root = tmp_path / "formula-cli"
+    root.mkdir()
+    manifest = root / "catalog.toml"
+    manifest.write_text(
+        f"""
+catalog_version = 2
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["bar"]
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[resources.style]
+revision = "1"
+url = "{url}"
+sha256 = "{sha256(stylesheet).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "not-installed"
+entry_point = "demo:provider"
+capabilities = ["convert"]
+
+[transforms.convert]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "resource/style@1" }}
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+
+[implementations.direct]
+revision = "1"
+formula = "formula/bar-to-foo@1"
+steps = ["transform/convert@1"]
+modes = [{{ transport = "in-process", requirements = [] }}]
+""",
+        encoding="utf-8",
+    )
+    document = root / "input.xml"
+    document.write_text("<bar><value>2</value></bar>", encoding="utf-8")
+    cache = tmp_path / "formula-cache"
+    transport = FakeTransport({url: RemoteResponse(url, 200, {}, stylesheet)})
+    calls = []
+
+    class FormulaProvider:
+        adapter_id = "test.formula"
+
+        def probe(self, context):
+            return ProviderProbe(
+                context.provider_id,
+                True,
+                frozenset({"convert"}),
+                "formula",
+                "1",
+                {},
+                None,
+            )
+
+        def supports_transport(self, transport_name, policy):
+            return transport_name == "in-process"
+
+        def transform(self, record, *, resources, context):
+            calls.append(resources["stylesheet"].read_bytes())
+            return SimpleNamespace(
+                adapter_id=self.adapter_id,
+                transform=lambda input, action: input.document.replace_xdm(
+                    (XdmDocument.parse(b"<foo/>"),),
+                    action_id=action.action_id,
+                    format=context.output_format,
+                ),
+            )
+
+    def make_registry(catalog, settings):
+        registry = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: ())
+        registry.register(catalog.resolve("catalog:demo/provider/demo@1"), FormulaProvider)
+        return registry
+
+    def make_policy(network, *, response_bytes=None, allowed_origins=()):
+        return RemoteResourcePolicy(
+            transport=transport,
+            resolver=lambda host, port: ["93.184.216.34"],
+            allowed_origins=allowed_origins,
+            limits=(
+                RemoteLimits()
+                if response_bytes is None
+                else RemoteLimits(response_bytes=response_bytes)
+            ),
+        )
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", make_registry)
+    monkeypatch.setattr(pipeline_cli, "_make_policy", make_policy)
+    common = [
+        str(document),
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(cache),
+        "--format",
+        "catalog:demo/format/bar-xml@1",
+        "--to",
+        "catalog:demo/format/foo@1",
+    ]
+    listing = [
+        "pipeline",
+        "routes",
+        *common,
+        "--formula",
+        "catalog:demo/formula/bar-to-foo@1",
+        "--implementation",
+        "catalog:demo/implementation/direct@1",
+        "--json",
+    ]
+    assert cli(listing) == 0
+    routes = read_stdout_json(capsys)
+    assert routes["available"] == []
+    (blocked,) = routes["blocked"]
+    assert transport.requests == []
+    assert not cache.exists()
+    offline_out = root / "foo-offline-blocked.xml"
+    blocked_run = [
+        "pipeline",
+        "run",
+        *common,
+        "--route",
+        blocked["id"],
+        "--output",
+        f"out={offline_out}",
+        "--json",
+    ]
+    assert cli(blocked_run) == 3
+    assert read_stderr_json(capsys)["error"]["code"] == "route-blocked"
+    assert transport.requests == []
+    assert not cache.exists()
+    assert not offline_out.exists()
+    out = root / "foo.xml"
+    run = [
+        "pipeline",
+        "run",
+        *common,
+        "--route",
+        blocked["id"],
+        "--output",
+        f"out={out}",
+        "--allow-network",
+        "--json",
+    ]
+    assert cli(run) == 0
+    read_stdout_json(capsys)
+    assert transport.requests == [url]
+    assert calls == [stylesheet]
+    assert out.is_file()
+    assert (cache / "objects" / "sha256").is_dir()
+    transport.requests.clear()
+    offline_out = root / "foo-offline.xml"
+    offline_run = [
+        "pipeline",
+        "run",
+        *common,
+        "--route",
+        blocked["id"],
+        "--output",
+        f"out={offline_out}",
+        "--json",
+    ]
+    assert cli(offline_run) == 0
+    read_stdout_json(capsys)
+    assert transport.requests == []
+    assert calls == [stylesheet, stylesheet]
+    assert offline_out.is_file()
+
+
 def test_run_destination_grammar(cli, workspace, fake_providers, capsys):
     argv = run_argv(workspace, "--transform", DIRECT_ID, "--format", UBL_ID)
     argv += ["--output", "missing-equals"]
