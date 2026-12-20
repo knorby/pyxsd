@@ -20,6 +20,7 @@ from pyxsd.catalog.formulas import (
     _requirement,
     _target,
     _transform_resources,
+    formula_closure,
 )
 from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.policy import CatalogResourcePolicy
@@ -41,9 +42,11 @@ from pyxsd.pipeline.errors import Remediation
 from pyxsd.pipeline.providers import _ProviderSnapshot, _transport_failures
 from pyxsd.providers.base import ProviderProbe
 from pyxsd.providers.registry import ProviderRegistry
+from pyxsd.remote import RemoteTransportError
 from pyxsd.resource_policy import ResourcePolicyError
 
 _RESOURCE_ERRORS = (CatalogError, ResourcePolicyError, OSError, TypeError)
+_ACQUISITION_ERRORS = (*_RESOURCE_ERRORS, RemoteTransportError)
 _FORMULA_ROUTE_PREFIX = "formula-route-"
 _TRUSTED_REQUIREMENTS = frozenset({"executable", "native-library"})
 _EXECUTABLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
@@ -161,6 +164,31 @@ def _offline_policy(policy: CatalogResourcePolicy) -> CatalogResourcePolicy:
     offline = copy(policy)
     object.__setattr__(offline, "fetch_mode", FetchMode.OFFLINE)
     return offline
+
+
+def _acquire_formula_resources(
+    chain: _FormulaChain, policy: CatalogResourcePolicy
+) -> tuple[Remediation, ...]:
+    """Fetch a selected formula's closure only for an authorized on-demand run.
+
+    An ``OFFLINE`` policy performs no fetch. An ``ON_DEMAND`` policy explicitly
+    fetches the resources of the selected implementation closure into the
+    policy's verified store, converting retrieval failures to route
+    remediation. Preparation and preflight remain offline and run afterwards.
+    """
+    if policy.fetch_mode is not FetchMode.ON_DEMAND:
+        return ()
+    catalog = policy.catalog
+    resources = formula_closure(chain.resolved, chain.root, catalog=catalog).resources
+    try:
+        catalog.fetch(
+            [record.id for record in resources],
+            policy.store,
+            policy,
+        )
+    except _ACQUISITION_ERRORS as error:
+        return (Remediation(f"selected formula resource acquisition failed: {error}"),)
+    return ()
 
 
 class _RoutePreflight(FormulaPreflight):
