@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import cast
 
-from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError, ResourceVerificationError
+from pyxsd.catalog.errors import CatalogError, ResourceVerificationError
 from pyxsd.catalog.fetch import _resolve_record
 from pyxsd.catalog.formulas import (
     ResolvedFormula,
@@ -19,8 +19,10 @@ from pyxsd.catalog.formulas import (
     _profile_dependencies,
     _requirement,
     _target,
+    _transform_resources,
+    formula_closure,
 )
-from pyxsd.catalog.ids import CatalogId, CatalogRef
+from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.preflight import FormulaPreflight, _Outcome
 from pyxsd.catalog.records import (
@@ -40,9 +42,11 @@ from pyxsd.pipeline.errors import Remediation
 from pyxsd.pipeline.providers import _ProviderSnapshot, _transport_failures
 from pyxsd.providers.base import ProviderProbe
 from pyxsd.providers.registry import ProviderRegistry
+from pyxsd.remote import RemoteTransportError
 from pyxsd.resource_policy import ResourcePolicyError
 
 _RESOURCE_ERRORS = (CatalogError, ResourcePolicyError, OSError, TypeError)
+_ACQUISITION_ERRORS = (*_RESOURCE_ERRORS, RemoteTransportError)
 _FORMULA_ROUTE_PREFIX = "formula-route-"
 _TRUSTED_REQUIREMENTS = frozenset({"executable", "native-library"})
 _EXECUTABLE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
@@ -104,32 +108,6 @@ class _FormulaChain:
         )
 
 
-def _step_resources(
-    catalog: Catalog, record: TransformRecord, named: Mapping[str, ResourceRecord]
-) -> dict[str, ResourceRecord]:
-    resources = dict(named)
-    for name, value in record.settings.items():
-        if not isinstance(value, str):
-            continue
-        # Only typed catalog resource references are passed to providers.
-        if name != "stylesheet" and not (
-            value.startswith("resource/")
-            or (value.startswith("catalog:") and "/resource/" in value)
-        ):
-            continue
-        ref = CatalogRef.parse(value, record.namespace)
-        target = _target(catalog, ref)
-        if not isinstance(target, ResourceRecord):
-            raise CatalogDefinitionError(f"{record.id} setting {name!r} must name a resource")
-        if name in named and named[name].id != target.id:
-            raise CatalogDefinitionError(
-                f"{record.id} setting {target.id} conflicts with formula input "
-                f"{name!r} pinned to {named[name].id}"
-            )
-        resources[name] = target
-    return resources
-
-
 def _expand_formula(
     catalog: Catalog, resolved: ResolvedFormula, root: ImplementationRecord, limit: int
 ) -> tuple[_FormulaChain | None, int]:
@@ -146,7 +124,9 @@ def _expand_formula(
         remaining -= 1
         record, owner, resources = pending.pop()
         if isinstance(record, TransformRecord):
-            steps.append(_FormulaStep(record, owner, _step_resources(catalog, record, resources)))
+            steps.append(
+                _FormulaStep(record, owner, _transform_resources(catalog, record, resources))
+            )
         else:
             node = resolved._nodes[record.id]
             owners[record.id] = None
@@ -184,6 +164,31 @@ def _offline_policy(policy: CatalogResourcePolicy) -> CatalogResourcePolicy:
     offline = copy(policy)
     object.__setattr__(offline, "fetch_mode", FetchMode.OFFLINE)
     return offline
+
+
+def _acquire_formula_resources(
+    chain: _FormulaChain, policy: CatalogResourcePolicy
+) -> tuple[Remediation, ...]:
+    """Fetch a selected formula's closure only for an authorized on-demand run.
+
+    An ``OFFLINE`` policy performs no fetch. An ``ON_DEMAND`` policy explicitly
+    fetches the resources of the selected implementation closure into the
+    policy's verified store, converting retrieval failures to route
+    remediation. Preparation and preflight remain offline and run afterwards.
+    """
+    if policy.fetch_mode is not FetchMode.ON_DEMAND:
+        return ()
+    catalog = policy.catalog
+    resources = formula_closure(chain.resolved, chain.root, catalog=catalog).resources
+    try:
+        catalog.fetch(
+            [record.id for record in resources],
+            policy.store,
+            policy,
+        )
+    except _ACQUISITION_ERRORS as error:
+        return (Remediation(f"selected formula resource acquisition failed: {error}"),)
+    return ()
 
 
 class _RoutePreflight(FormulaPreflight):

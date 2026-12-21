@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.records import FormulaRecord, ImplementationRecord
     from pyxsd.pipeline._formula_setup import _FormulaChain, _FormulaSetup
+    from pyxsd.pipeline.errors import Remediation
     from pyxsd.pipeline.formats import FormatCandidate, FormatRegistry, FormatSelection
     from pyxsd.pipeline.routes import RouteCandidate, RoutePlanner, RouteStep
     from pyxsd.pipeline.values import FormatRef
@@ -474,6 +475,15 @@ class Pipeline:
             ),
         )
 
+    def _acquire_formula_route(self, chain: _FormulaChain) -> tuple[Remediation, ...]:
+        from pyxsd.pipeline._formula_setup import _acquire_formula_resources
+
+        planner = self._planner_required()
+        policy = planner.resource_policy
+        if policy.catalog is not self._catalog:
+            return ()
+        return _acquire_formula_resources(chain, policy)
+
     def _prepare_formula_route(self, chain: _FormulaChain, *, refresh: bool) -> _FormulaSetup:
         from pyxsd.pipeline._formula_setup import _FormulaSetup, _prepare_formula
         from pyxsd.pipeline.errors import Remediation
@@ -654,10 +664,12 @@ class Pipeline:
         if formula is not None:
             if candidate.status != "available":
                 raise self._blocked_error(candidate)
+            acquisition = self._acquire_formula_route(formula)
             setup = self._prepare_formula_route(formula, refresh=True)
-            if setup.remediation:
+            remediation = tuple(dict.fromkeys((*acquisition, *setup.remediation)))
+            if remediation:
                 raise self._blocked_error(
-                    replace(candidate, remediation=setup.remediation),
+                    replace(candidate, remediation=remediation),
                     requires_trusted=setup.requires_trusted,
                 )
         _Run(candidate.plan, document, self._policy).preflight(destinations)

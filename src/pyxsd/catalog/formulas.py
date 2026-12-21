@@ -395,6 +395,42 @@ def _profile_dependencies(catalog: Catalog, profile: ProfileRecord) -> Iterator[
             yield _target(catalog, ref)
 
 
+def _transform_resources(
+    catalog: Catalog, record: TransformRecord, named: Mapping[str, ResourceRecord]
+) -> dict[str, ResourceRecord]:
+    """Return the resources a transform's settings name, over its named inputs.
+
+    ``named`` holds the resources an enclosing formula already pins by name.
+    Only typed catalog resource references are passed to providers: the
+    ``stylesheet`` setting, and any string setting that names a resource
+    record. Other settings are left to the provider. Nothing is read.
+
+    :raises CatalogDefinitionError: A resource setting names a record of
+        another kind, or disagrees with a pinned input of the same name.
+    """
+    resources = dict(named)
+    for name, value in record.settings.items():
+        if not isinstance(value, str):
+            continue
+        # Only typed catalog resource references are passed to providers.
+        if name != "stylesheet" and not (
+            value.startswith("resource/")
+            or (value.startswith("catalog:") and "/resource/" in value)
+        ):
+            continue
+        ref = CatalogRef.parse(value, record.namespace)
+        target = _target(catalog, ref)
+        if not isinstance(target, ResourceRecord):
+            raise CatalogDefinitionError(f"{record.id} setting {name!r} must name a resource")
+        if name in named and named[name].id != target.id:
+            raise CatalogDefinitionError(
+                f"{record.id} setting {target.id} conflicts with formula input "
+                f"{name!r} pinned to {named[name].id}"
+            )
+        resources[name] = target
+    return resources
+
+
 def _dependencies(
     catalog: Catalog, record: CatalogRecord, nodes: Mapping[CatalogId, _Node]
 ) -> Iterator[CatalogRecord]:
@@ -411,6 +447,10 @@ def _dependencies(
             yield from mode
     elif isinstance(record, TransformRecord):
         yield from (_target(catalog, ref) for ref in (record.input, record.output, record.provider))
+        # A setting may pin a resource that no formula or requirement names.
+        # The named inputs of an execution are not known here, so settings
+        # only declare what they reach; execution checks them for conflicts.
+        yield from _transform_resources(catalog, record, {}).values()
     elif isinstance(record, ProfileRecord):
         yield from _profile_dependencies(catalog, record)
     elif isinstance(record, SchemaRecord):
@@ -439,8 +479,10 @@ def _closure(
     formula's ports and profile, the in-scope implementations with their
     steps, nested formulas, and declared requirements. Follow profile
     actions and bundle requirements to their declared dependencies; a
-    bundle target does not select its implementations. Nothing is read
-    or probed.
+    bundle target does not select its implementations. Resources are the
+    content those records name: formula resources, data requirements,
+    profile schemas, and the resources a step's transform settings pin.
+    Nothing is read or probed.
     """
     selections: tuple[CatalogRecord, ...] = (
         (resolved.formula,) if implementation is None else (resolved.formula, implementation)

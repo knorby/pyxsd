@@ -171,14 +171,73 @@ class CatalogResourcePolicy:
             raise TypeError("location_resolver must return a string or None")
         return candidate
 
+    def _declared_record(self, location: str) -> ResourceRecord | None:
+        return min(
+            (
+                record
+                for record in self.catalog.records.values()
+                if isinstance(record, ResourceRecord) and record.url == location
+            ),
+            key=lambda record: str(record.id),
+            default=None,
+        )
+
+    def _source_record(self, source: str) -> ResourceRecord | None:
+        if source.startswith("catalog:"):
+            resolved = self.catalog.resolve(source)
+            if not isinstance(resolved, ResourceRecord):
+                raise CatalogDefinitionError(
+                    f"policy reads require a resource record; {resolved.id} is a {resolved.id.kind.value}"
+                )
+            return resolved
+        return self._declared_record(source)
+
+    def _read_record(
+        self,
+        record: ResourceRecord,
+        *,
+        base: str | None,
+        purpose: ResourcePurpose,
+        allow_network: bool,
+    ) -> ResourceData:
+        from pyxsd.catalog.fetch import _resolve_record
+
+        view = _resolve_record(
+            self, record, base=base, purpose=purpose, refresh=False, allow_network=allow_network
+        )
+        if record.url is not None:
+            if view.archive is not None and record.archive_entry is not None:
+                # Name the selected member by its archive-relative URL
+                # plus the archive record identity as fragment, so a
+                # relative include resolves against this member and
+                # _archive_member binds the lookup to this archive.
+                source_id = f"{urljoin(record.url, record.archive_entry)}#{record.id}"
+            else:
+                final_url = view.final_url
+                assert final_url is not None
+                source_id = final_url
+        else:
+            source_id = view.source
+        return ResourceData(source_id, view.read_bytes())
+
+    @staticmethod
+    def _resolve_candidate(candidate: str, location: str) -> str:
+        if candidate.startswith("catalog:"):
+            return candidate
+        return resolve_reference(candidate, base=location, resolve_symlinks=False)
+
     def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
         """Read a catalog ID, declared URL, or reference handled by the underlying policy.
 
         A verified remote record reports its final URL as its source identity.
-        An archive member reports its archive-relative member URL plus the
-        archive record's ID as fragment; a reference resolved against that
-        identity returns the named sibling member's verified bytes from
-        the same archive, and nothing else is opened for the lookup.
+        A relative reference resolved against a remote base reads a declared
+        resource whose URL matches the resolved location. An archive member
+        reports its archive-relative member URL plus the archive record's ID as
+        fragment; a reference resolved against that identity returns the named
+        sibling member's verified bytes from the same archive, and nothing else
+        is opened for the lookup. A location resolver candidate naming a
+        catalog resource or declared URL is read through this policy, with a
+        relative candidate resolved against the current location.
         Authorization and delegated read errors propagate.
 
         :raises ValueError: The purpose is unknown.
@@ -191,44 +250,12 @@ class CatalogResourcePolicy:
         :raises ResourceVerificationError: The source fails a pin or resource limit.
         """
         validate_purpose(purpose)
-        if source.startswith("catalog:"):
-            resolved = self.catalog.resolve(source)
-            if not isinstance(resolved, ResourceRecord):
-                raise CatalogDefinitionError(
-                    f"policy reads require a resource record; {resolved.id} is a {resolved.id.kind.value}"
-                )
-            record: ResourceRecord | None = resolved
-        else:
-            record = min(
-                (
-                    record
-                    for record in self.catalog.records.values()
-                    if isinstance(record, ResourceRecord) and record.url == source
-                ),
-                key=lambda record: str(record.id),
-                default=None,
-            )
         allow_network = self.fetch_mode is FetchMode.ON_DEMAND
+        record = self._source_record(source)
         if record is not None:
-            from pyxsd.catalog.fetch import _resolve_record
-
-            view = _resolve_record(
-                self, record, base=base, purpose=purpose, refresh=False, allow_network=allow_network
+            return self._read_record(
+                record, base=base, purpose=purpose, allow_network=allow_network
             )
-            if record.url is not None:
-                if view.archive is not None and record.archive_entry is not None:
-                    # Name the selected member by its archive-relative URL
-                    # plus the archive record identity as fragment, so a
-                    # relative include resolves against this member and
-                    # _archive_member binds the lookup to this archive.
-                    source_id = f"{urljoin(record.url, record.archive_entry)}#{record.id}"
-                else:
-                    final_url = view.final_url
-                    assert final_url is not None
-                    source_id = final_url
-            else:
-                source_id = view.source
-            return ResourceData(source_id, view.read_bytes())
 
         location = source
         if base is not None and classify_resource(base).kind == "remote":
@@ -240,13 +267,28 @@ class CatalogResourcePolicy:
         )
         if member is not None:
             return member
+        record = self._declared_record(location)
+        if record is not None:
+            return self._read_record(
+                record, base=base, purpose=purpose, allow_network=allow_network
+            )
         candidate = self._candidate(location)
+        if candidate is not None:
+            candidate_location = self._resolve_candidate(candidate, location)
+            if candidate_location.startswith("catalog:"):
+                record = self._source_record(candidate_location)
+            else:
+                record = self._declared_record(candidate_location)
+            if record is not None:
+                return self._read_record(
+                    record, base=base, purpose=purpose, allow_network=allow_network
+                )
+            if allow_network:
+                return self.policy.read(candidate_location, base=base, purpose=purpose)
         if not allow_network:
             summary = f"{location} is not a catalog resource; declare it in a manifest and run Catalog.fetch"
             raise ResourceUnavailable(summary, remediation=Remediation(summary))
-        return self.policy.read(
-            source if candidate is None else candidate, base=base, purpose=purpose
-        )
+        return self.policy.read(source, base=base, purpose=purpose)
 
     def parse(self, data: ResourceData, context: NamespaceContext) -> Element:
         """Delegate XML parsing and namespace evidence to the underlying policy."""

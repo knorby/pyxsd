@@ -10,10 +10,19 @@ from typing import Any, cast
 
 import pytest
 from tests.catalog.test_formula_records import BASE, DIRECT, FIXTURES, FORMULA, ref
+from tests.test_remote_policy import FakeTransport, Resolver, response
 
 from pyxsd import pipeline_cli
 from pyxsd.associations import AssociationCompiler, AssociationSettings, HintMode
-from pyxsd.catalog import Catalog, CatalogDefinitionError, CatalogResourcePolicy, FileCatalogSource
+from pyxsd.catalog import (
+    Catalog,
+    CatalogDefinitionError,
+    CatalogResourcePolicy,
+    FetchMode,
+    FileCatalogSource,
+    ResourceCache,
+    VerifiedResourceStore,
+)
 from pyxsd.pipeline import (
     DocumentProvenance,
     FileDestination,
@@ -1445,3 +1454,305 @@ def test_delegating_parent_direct_steps_use_the_nested_transport(scene, tmp_path
     assert result.provenance.step_transports == ("in-process", "in-process")
     assert [call[0] for call in scene.calls] == [ref("transform", "prepare"), ALT_STEP]
     assert [call[1] for call in scene.calls] == ["in-process", "in-process"]
+
+
+REMOTE_OUTER_STYLE = ref("resource", "remote-outer-style")
+REMOTE_NESTED_STYLE = ref("resource", "remote-nested-style")
+REMOTE_ALTERNATIVE_STYLE = ref("resource", "remote-alternative-style")
+REMOTE_URLS = {
+    str(REMOTE_OUTER_STYLE): "https://resources.example/outer.xsl",
+    str(REMOTE_NESTED_STYLE): "https://resources.example/nested.css",
+    str(REMOTE_ALTERNATIVE_STYLE): "https://resources.example/alternative.xsl",
+}
+REMOTE_URL_IDS = {url: identity for identity, url in REMOTE_URLS.items()}
+REMOTE_CONTENT = {
+    str(REMOTE_OUTER_STYLE): b"remote outer stylesheet",
+    str(REMOTE_NESTED_STYLE): b"remote nested styles",
+    str(REMOTE_ALTERNATIVE_STYLE): b"remote alternative stylesheet",
+}
+EXPECTED_SELECTED_RESOURCES = [str(REMOTE_NESTED_STYLE), str(REMOTE_OUTER_STYLE)]
+REMOTE_FORMULA = ref("formula", "remote-settings")
+REMOTE_DIRECT = ref("implementation", "remote-settings-direct")
+REMOTE_REQUIREMENT = ref("implementation", "remote-settings-requirement")
+REMOTE_OUTER_STEP = ref("transform", "remote-outer")
+REMOTE_NESTED_STEP = ref("transform", "remote-nested")
+REMOTE_SETTINGS = (
+    CATALOG
+    + f"""
+[resources.remote-outer-style]
+revision = "1"
+url = "{REMOTE_URLS[str(REMOTE_OUTER_STYLE)]}"
+sha256 = "{sha256(REMOTE_CONTENT[str(REMOTE_OUTER_STYLE)]).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[resources.remote-nested-style]
+revision = "1"
+url = "{REMOTE_URLS[str(REMOTE_NESTED_STYLE)]}"
+sha256 = "{sha256(REMOTE_CONTENT[str(REMOTE_NESTED_STYLE)]).hexdigest()}"
+media_type = "text/css"
+
+[resources.remote-alternative-style]
+revision = "1"
+url = "{REMOTE_URLS[str(REMOTE_ALTERNATIVE_STYLE)]}"
+sha256 = "{sha256(REMOTE_CONTENT[str(REMOTE_ALTERNATIVE_STYLE)]).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[formats.remote-mid]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.remote-mid+xml"
+
+[transforms.remote-outer]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/remote-mid@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "resource/remote-outer-style@1" }}
+
+[transforms.remote-nested]
+revision = "1"
+input = "format/remote-mid@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ styles = "resource/remote-nested-style@1", title = "Remote" }}
+
+[transforms.remote-alternative]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "resource/remote-alternative-style@1" }}
+
+[formulas.remote-nested]
+revision = "1"
+input = "format/remote-mid@1"
+output = "format/foo@1"
+
+[formulas.remote-settings]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+
+[implementations.remote-nested]
+revision = "1"
+formula = "formula/remote-nested@1"
+steps = ["transform/remote-nested@1"]
+modes = [{{ transport = "in-process", requirements = [] }}]
+
+[implementations.remote-settings-direct]
+revision = "1"
+formula = "formula/remote-settings@1"
+steps = ["transform/remote-outer@1", "implementation/remote-nested@1"]
+
+[implementations.remote-settings-requirement]
+revision = "1"
+formula = "formula/remote-settings@1"
+steps = ["transform/remote-outer@1", "transform/remote-nested@1"]
+modes = [
+  {{ transport = "in-process", requirements = ["requirement/alternate-enabled@1"] }},
+]
+
+[implementations.remote-settings-alternative]
+revision = "1"
+formula = "formula/remote-settings@1"
+steps = ["transform/remote-alternative@1"]
+modes = [{{ transport = "in-process", requirements = [] }}]
+"""
+)
+
+
+def remote_responses():
+    return {
+        REMOTE_URLS[identity]: response(REMOTE_URLS[identity], content)
+        for identity, content in REMOTE_CONTENT.items()
+    }
+
+
+def remote_scene(tmp_path, monkeypatch, *, mode=FetchMode.ON_DEMAND, responses=None):
+    monkeypatch.delenv(ENABLE_ALT, raising=False)
+    monkeypatch.delenv(ENABLE_CLI, raising=False)
+    files = formula_files()
+    files["catalog.toml"] = REMOTE_SETTINGS
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
+    calls: Calls = []
+    converter = Converter(calls)
+    providers = registry(catalog, converter)
+    transport = FakeTransport(remote_responses() if responses is None else responses)
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=mode)
+    pipeline = Pipeline(catalog=catalog, providers=providers, resource_policy=policy)
+    document = PipelineDocument(
+        (XdmDocument.parse(XML.encode()),),
+        SOURCE,
+        provenance=DocumentProvenance(
+            SourceRef("input.xml", sha256=sha256(XML.encode()).hexdigest())
+        ),
+    )
+    return SimpleNamespace(
+        pipeline=pipeline,
+        document=document,
+        catalog=catalog,
+        providers=providers,
+        converter=converter,
+        calls=calls,
+        source=SOURCE,
+        target=TARGET,
+        transport=transport,
+        remote=remote,
+        store=store,
+        policy=policy,
+    )
+
+
+def requested_resource_ids(transport):
+    return [REMOTE_URL_IDS[url] for url in transport.requests]
+
+
+def test_on_demand_execution_acquires_selected_formula_resources_once(tmp_path, monkeypatch):
+    scene = remote_scene(tmp_path, monkeypatch)
+    listing = scene.pipeline.routes(
+        scene.document,
+        scene.target,
+        source=scene.source,
+        formula=REMOTE_FORMULA,
+        implementation=REMOTE_DIRECT,
+    )
+    assert listing.available == ()
+    (selected_route,) = listing.blocked
+    assert scene.transport.requests == []
+    assert not scene.calls
+    result = scene.pipeline.run_route(selected_route, scene.document)
+    assert result.final_document is not None
+    requested_ids = requested_resource_ids(scene.transport)
+    assert requested_ids == EXPECTED_SELECTED_RESOURCES
+    assert str(REMOTE_ALTERNATIVE_STYLE) not in requested_ids
+    assert [call[0] for call in scene.calls] == [
+        str(REMOTE_OUTER_STEP),
+        str(REMOTE_NESTED_STEP),
+    ]
+    assert scene.calls[0][2]["stylesheet"] == REMOTE_CONTENT[str(REMOTE_OUTER_STYLE)]
+    assert scene.calls[1][2]["styles"] == REMOTE_CONTENT[str(REMOTE_NESTED_STYLE)]
+    assert {item[1] for item in result.provenance.formula_resources} == set(
+        EXPECTED_SELECTED_RESOURCES
+    )
+
+    offline_policy = CatalogResourcePolicy(
+        scene.catalog, scene.remote, store=scene.store, fetch_mode=FetchMode.OFFLINE
+    )
+    offline = Pipeline(
+        catalog=scene.catalog, providers=scene.providers, resource_policy=offline_policy
+    )
+    offline_listing = offline.routes(
+        scene.document,
+        scene.target,
+        source=scene.source,
+        formula=REMOTE_FORMULA,
+        implementation=REMOTE_DIRECT,
+    )
+    (offline_route,) = offline_listing.available
+    requests = list(scene.transport.requests)
+    calls = len(scene.calls)
+    offline_result = offline.run_route(offline_route, scene.document)
+    assert offline_result.final_document is not None
+    assert scene.transport.requests == requests
+    assert len(scene.calls) == calls + 2
+
+
+def test_offline_execution_never_fetches_or_runs_adapter(tmp_path, monkeypatch):
+    scene = remote_scene(tmp_path, monkeypatch, mode=FetchMode.OFFLINE)
+    listing = scene.pipeline.routes(
+        scene.document,
+        scene.target,
+        source=scene.source,
+        formula=REMOTE_FORMULA,
+        implementation=REMOTE_DIRECT,
+    )
+    (blocked,) = listing.blocked
+    assert scene.transport.requests == []
+    with pytest.raises(RoutePlanningError) as error:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert error.value.code == "route-blocked"
+    assert str(REMOTE_NESTED_STYLE) in error.value.remediation.summary
+    assert scene.transport.requests == []
+    assert not scene.calls
+
+
+def test_on_demand_policy_for_another_catalog_never_fetches(tmp_path, monkeypatch):
+    scene = remote_scene(tmp_path, monkeypatch)
+    other = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
+    assert other is not scene.catalog
+    policy = CatalogResourcePolicy(
+        other, scene.remote, store=scene.store, fetch_mode=FetchMode.ON_DEMAND
+    )
+    pipeline = Pipeline(catalog=scene.catalog, providers=scene.providers, resource_policy=policy)
+    listing = pipeline.routes(
+        scene.document,
+        scene.target,
+        source=scene.source,
+        formula=REMOTE_FORMULA,
+        implementation=REMOTE_DIRECT,
+    )
+    (blocked,) = listing.blocked
+    with pytest.raises(RoutePlanningError) as error:
+        pipeline.run_route(blocked, scene.document)
+    assert error.value.code == "route-blocked"
+    assert "belonging to the selected catalog" in error.value.remediation.summary
+    assert scene.transport.requests == []
+    assert not scene.calls
+
+
+def test_acquisition_failure_becomes_route_remediation(tmp_path, monkeypatch):
+    missing = REMOTE_URLS[str(REMOTE_NESTED_STYLE)]
+    responses = remote_responses()
+    del responses[missing]
+    scene = remote_scene(tmp_path, monkeypatch, responses=responses)
+    listing = scene.pipeline.routes(
+        scene.document,
+        scene.target,
+        source=scene.source,
+        formula=REMOTE_FORMULA,
+        implementation=REMOTE_DIRECT,
+    )
+    (blocked,) = listing.blocked
+    with pytest.raises(RoutePlanningError) as error:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert error.value.code == "route-blocked"
+    assert f"no fake response for {missing}" in error.value.remediation.summary
+    assert requested_resource_ids(scene.transport) == [str(REMOTE_NESTED_STYLE)]
+    assert not scene.calls
+
+
+@pytest.mark.parametrize(
+    ("failure", "implementation", "reason"),
+    [
+        ("provider", REMOTE_DIRECT, "Restore the fixture provider."),
+        ("requirement", REMOTE_REQUIREMENT, "Configure the alternate fixture."),
+    ],
+)
+def test_execution_after_acquisition_still_gates_blocked_routes(
+    tmp_path, monkeypatch, failure, implementation, reason
+):
+    scene = remote_scene(tmp_path, monkeypatch)
+    listing = scene.pipeline.routes(
+        scene.document,
+        scene.target,
+        source=scene.source,
+        formula=REMOTE_FORMULA,
+        implementation=implementation,
+    )
+    (blocked,) = listing.blocked
+    if failure == "provider":
+        scene.converter.available = False
+    with pytest.raises(RoutePlanningError) as error:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert error.value.code == "route-blocked"
+    assert reason in error.value.remediation.summary
+    assert requested_resource_ids(scene.transport) == EXPECTED_SELECTED_RESOURCES
+    assert str(REMOTE_ALTERNATIVE_STYLE) not in requested_resource_ids(scene.transport)
+    assert not scene.calls

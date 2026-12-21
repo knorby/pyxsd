@@ -138,6 +138,14 @@ MANIFEST_FIELDS = (
     "sha256",
     "source_id",
 )
+RESOURCE_FIELDS = (
+    "archive_entry",
+    "member_sha256",
+    "origins",
+    "path",
+    "sha256",
+    "url",
+)
 # Transform settings keep a stylesheet reference exactly as the manifest spells it.
 STANDARD_SETTING = {"stylesheet": "resource/ingredient-xhtml-xsl@1"}
 EDITORIAL_SETTING = {"stylesheet": "resource/ingredient-editorial-xhtml-xsl@1"}
@@ -463,7 +471,9 @@ class Scene:
         return CatalogLock.create(self.catalog, FORMULA, implementation=implementation)
 
     def views(self):
-        return self.catalog.fetch([GRAMMAR], self.store, policy_for(self.catalog, self.store))
+        return self.catalog.fetch(
+            [GRAMMAR, STANDARD_STYLESHEET], self.store, policy_for(self.catalog, self.store)
+        )
 
 
 def make_scene(catalog: Catalog, store: VerifiedResourceStore, document=None) -> Scene:
@@ -786,7 +796,7 @@ def test_baseline_reuses_the_official_downstream_implementation(tmp_path, store,
     document = assert_lock(lock, STANDARD)
     assert document["steps"] == {STANDARD: [STANDARD_STEP, NESTED], NESTED: list(NESTED_STEPS)}
     assert sorted(document["records"]) == sorted(LOCKED_RECORDS)
-    assert set(document["resources"]) == {GRAMMAR}
+    assert set(document["resources"]) == {GRAMMAR, STANDARD_STYLESHEET}
     assert set(document["manifests"]) == {PRIVATE_MANIFEST, *OFFICIAL_MANIFESTS_LOCKED}
 
 
@@ -909,10 +919,13 @@ def test_explicit_alternative_selection_runs_and_locks_its_chain(tmp_path, store
     )
     assert set(document["records"]) ^ set(standard["records"]) == {EDITORIAL_STEP, STANDARD_STEP}
     assert document["steps"] == {EDITORIAL: [EDITORIAL_STEP, NESTED], NESTED: list(NESTED_STEPS)}
-    shared = ("records", "implementation", "steps")
+    assert set(document["resources"]) == {GRAMMAR, EDITORIAL_STYLESHEET}
+    assert set(standard["resources"]) == {GRAMMAR, STANDARD_STYLESHEET}
+    shared = ("records", "implementation", "steps", "resources")
     assert {key: value for key, value in document.items() if key not in shared} == {
         key: value for key, value in standard.items() if key not in shared
     }
+    assert document["resources"][GRAMMAR] == standard["resources"][GRAMMAR]
     assert editorial_lock.verify(scene.catalog) == ()
     # Selection is exact: nothing else answers for the editorial implementation.
     # A selection error carries no Remediation; its code and message are the
@@ -1148,16 +1161,17 @@ def test_removed_override_stales_the_lock_until_it_is_reviewed(tmp_path, store, 
     }
     assert text != baseline_lock.to_json()
 
-    # The project stops supplying its override source. The lock error carries
-    # the manifest and its pointer, not a Remediation; the reviewed update
-    # below is the remedy.
-    with pytest.raises(CatalogLockError, match="no longer contributes") as error:
-        override_lock.verify(second.catalog)
+    # The project stops supplying its override source. The selected closure now
+    # needs the release stylesheet the override lock does not record; the
+    # reviewed update below is the remedy.
     pointer = f"/manifests/{OVERRIDE_MANIFEST.replace('/', '~1')}"
+    with pytest.raises(CatalogLockError, match="now requires the resource") as error:
+        override_lock.verify(second.catalog)
     assert error.value.message == (
-        f"the locked manifest {OVERRIDE_MANIFEST} no longer contributes to this selection"
+        f"the formula selection now requires the resource {STANDARD_STYLESHEET}, "
+        "which the lock does not record"
     )
-    assert error.value.pointer == pointer
+    assert error.value.pointer == "/resources"
     assert override_lock.to_json() == text
     # A new resolution is the baseline again, from the release and with the
     # release stylesheet; history is not rewritten.
@@ -1178,8 +1192,22 @@ def test_removed_override_stales_the_lock_until_it_is_reviewed(tmp_path, store, 
     update = override_lock.update(second.catalog, resources=second.views())
     assert_lock(update.lock, STANDARD)
     assert update.lock.to_json() == baseline_lock.to_json()
+
+    def _escape(identity):
+        return identity.replace("~", "~0").replace("/", "~1")
+
     assert sorted((change.pointer, change.kind) for change in update.changes) == sorted(
-        (f"{pointer}/{field}", "removed") for field in MANIFEST_FIELDS
+        [
+            *((f"{pointer}/{field}", "removed") for field in MANIFEST_FIELDS),
+            *(
+                (f"/resources/{_escape(LOCAL_STYLESHEET)}/{field}", "removed")
+                for field in RESOURCE_FIELDS
+            ),
+            *(
+                (f"/resources/{_escape(STANDARD_STYLESHEET)}/{field}", "added")
+                for field in RESOURCE_FIELDS
+            ),
+        ]
     )
     assert update.lock.verify(second.catalog) == () and override_lock.to_json() == text
 
@@ -1236,7 +1264,9 @@ def test_installed_manifest_upgrade_stales_the_lock(tmp_path, store, monkeypatch
     assert upgraded.get(NESTED).provenance.distribution_version == f"{OFFICIAL_VERSION}+build.1"
     refreshed = lock.update(
         upgraded,
-        resources=upgraded.fetch([GRAMMAR], scene.store, policy_for(upgraded, scene.store)),
+        resources=upgraded.fetch(
+            [GRAMMAR, STANDARD_STYLESHEET], scene.store, policy_for(upgraded, scene.store)
+        ),
     )
     assert_lock(refreshed.lock, STANDARD)
     assert sorted(change.pointer for change in refreshed.changes) == sorted(
@@ -1282,7 +1312,9 @@ def test_installed_manifest_upgrade_stales_the_lock(tmp_path, store, monkeypatch
     assert changed.pandoc.calls == NESTED_CALLS
     update = lock.update(
         next_catalog,
-        resources=next_catalog.fetch([GRAMMAR], scene.store, policy_for(next_catalog, scene.store)),
+        resources=next_catalog.fetch(
+            [GRAMMAR, STANDARD_STYLESHEET], scene.store, policy_for(next_catalog, scene.store)
+        ),
     )
     assert_lock(update.lock, STANDARD)
     assert sorted((change.pointer, change.kind) for change in update.changes) == sorted(
@@ -1322,7 +1354,9 @@ def test_installed_manifest_upgrade_stales_the_lock(tmp_path, store, monkeypatch
         irrelevant,
         FORMULA,
         implementation=STANDARD,
-        resources=irrelevant.fetch([GRAMMAR], scene.store, policy_for(irrelevant, scene.store)),
+        resources=irrelevant.fetch(
+            [GRAMMAR, STANDARD_STYLESHEET], scene.store, policy_for(irrelevant, scene.store)
+        ),
     )
     assert_lock(stable, STANDARD)
     assert stable.verify(irrelevant) == ()
@@ -1708,8 +1742,9 @@ def test_cli_exact_override_applies_to_one_invocation(tmp_path, capsys, monkeypa
     assert baseline["provenance"]["source_id"] == RELEASE_SOURCE
     assert cli(["catalog", "lock", "verify", str(lock), *plain, "--json"]) == 3
     error = read_json(capsys, "err")["error"]
-    assert error["code"] == "lock-stale" and "no longer contributes" in error["message"]
-    assert OVERRIDE_MANIFEST in error["message"] and error["remediation"] is None
+    assert error["code"] == "lock-stale"
+    assert "now requires the resource" in error["message"]
+    assert STANDARD_STYLESHEET in error["message"] and error["remediation"] is None
     # An installed definition cannot be replaced from the same opt-in.
     assert cli([*show, *override, "--catalog-override", NESTED]) == 3
     error = read_json(capsys, "err")["error"]
@@ -2095,7 +2130,8 @@ def test_mcp_override_is_per_call_and_leaves_a_second_project_unchanged(tmp_path
             )
             fault = stale["data"]["fault"]
             assert result.is_error and fault["code"] == "lock-stale"
-            assert "the locked manifest catalog.toml no longer contributes" in fault["message"]
+            assert "now requires the resource" in fault["message"]
+            assert STANDARD_STYLESHEET in fault["message"]
             result, updated = await call(
                 client,
                 "pyxsd_catalog_lock",
@@ -2103,11 +2139,11 @@ def test_mcp_override_is_per_call_and_leaves_a_second_project_unchanged(tmp_path
                     **second_request,
                     "action": "update",
                     "lock_json": lock_json,
-                    "refs": [GRAMMAR],
+                    "refs": [GRAMMAR, STANDARD_STYLESHEET],
                 },
             )
             assert not result.is_error, updated
             assert updated["data"]["lock_json"] == before["data"]["lock_json"]
-            assert {change["kind"] for change in updated["data"]["changes"]} == {"removed"}
+            assert {change["kind"] for change in updated["data"]["changes"]} == {"removed", "added"}
 
     anyio.run(scenario)

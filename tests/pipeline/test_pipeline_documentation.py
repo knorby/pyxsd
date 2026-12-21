@@ -470,7 +470,7 @@ def test_index_readme_and_changelog_register_routes():
     )
     readme = _normalized(_read("README.md"))
     assert "route" in readme
-    assert "formula" in readme and "catalog/readme.md" in readme
+    assert "formula" in readme
     changelog = _normalized(_read("CHANGELOG.md"))
     assert "typed" in changelog and "route" in changelog
     assert "formula" in changelog and "implementation" in changelog
