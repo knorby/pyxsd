@@ -247,7 +247,11 @@ def test_public_api_modules_pin_only_supported_pipeline_roots():
 
 def test_documented_cli_commands_match_parser_and_cover_every_leaf():
     documented = _documented_commands(
-        "docs/pipelines.md", "docs/catalog.md", "docs/providers.md", "docs/mcp.md"
+        "docs/pipelines.md",
+        "docs/catalog.md",
+        "docs/providers.md",
+        "docs/mcp.md",
+        "docs/cli.md",
     )
     assert documented, "expected documented pipeline CLI commands"
     parser = _build_parser()
@@ -255,6 +259,13 @@ def test_documented_cli_commands_match_parser_and_cover_every_leaf():
         # Executing the documented command words against the real parser
         # proves every documented command and option exists.
         parser.parse_args(argv)
+        if argv[:2] == ["operations", "call"]:
+            assert any(flag in argv for flag in ("--select", "--pointer"))
+            assert "--operation" in argv
+        if "--select" in argv:
+            from pyxsd.schemaless.tree import _XmlPath
+
+            _XmlPath.parse(argv[argv.index("--select") + 1].strip("'\""))
     # Normalize: pipeline/providers/catalog leaves are (root, leaf) except
     # catalog lock and bundle leaves are (catalog, group, leaf).
     normalized = set()

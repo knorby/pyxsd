@@ -180,7 +180,7 @@ its `methods` inventory and claims. For example:
 pyxsd catalog list --installed-catalogs --json
 pyxsd catalog show catalog:demo/schema/shapes@1 --installed-catalogs
 pyxsd operations describe --target catalog:demo/schema/shapes@1 --installed-catalogs
-pyxsd operations call drawing.xml --target catalog:demo/schema/shapes@1 --installed-catalogs
+pyxsd operations call drawing.xml --target catalog:demo/schema/shapes@1 --select '/drawing/rect' --many --operation 'demo:shapes@1#operation:direct:scaled' --arg factor=1.50 --installed-catalogs --trust-extension demo:shapes@1=shapes.bindings:registrations
 pyxsd validate drawing.xml --target catalog:demo/schema/shapes@1 --installed-catalogs
 ```
 

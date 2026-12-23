@@ -422,7 +422,7 @@ pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --
 pyxsd providers list --catalog catalog.toml
 pyxsd providers show catalog:example/provider/xslt@1 --catalog catalog.toml
 pyxsd operations describe --target catalog:example/schema/invoice@1 --catalog catalog.toml
-pyxsd operations call invoice.xml --target catalog:example/schema/invoice@1 --catalog catalog.toml
+pyxsd operations call invoice.xml --target catalog:example/schema/invoice@1 --select '/invoice' --operation 'example:invoice@1#operation:direct:total' --catalog catalog.toml
 pyxsd validate invoice.xml --target catalog:example/schema/invoice@1 --catalog catalog.toml
 ```
 

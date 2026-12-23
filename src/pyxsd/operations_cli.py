@@ -72,7 +72,9 @@ def _policy_dict(policy: ExtensionPolicy) -> dict[str, object]:
     }
 
 
-def _claim_dict(claim: ExtensionClaim) -> dict[str, object]:
+def _claim_dict(claim: ExtensionClaim, decision: Any = None) -> dict[str, object]:
+    blocked = bool(getattr(decision, "blocked", False))
+    reason = str(decision.reason) if blocked else claim.reason
     return {
         "collection": claim.collection,
         "target": str(claim.target),
@@ -82,7 +84,11 @@ def _claim_dict(claim: ExtensionClaim) -> dict[str, object]:
         "default": claim.default,
         "selected": claim.selected,
         "status": claim.status,
-        "reason": claim.reason,
+        "reason": reason,
+        "authorized": None if decision is None else bool(decision.authorized),
+        "effective": None if decision is None else bool(decision.effective),
+        "blocked": None if decision is None else blocked,
+        "remediation": None if decision is None else decision.remediation,
         "operations_enabled": claim.operations_enabled,
         "validation_enabled": claim.validation_enabled,
         "requirements": [str(item) for item in claim.requirements],
@@ -91,8 +97,38 @@ def _claim_dict(claim: ExtensionClaim) -> dict[str, object]:
     }
 
 
+def _decision_map(
+    catalog: Catalog,
+    record: SchemaRecord | FormatRecord,
+    policy: ExtensionPolicy,
+    binding: str | None = None,
+) -> dict[str, Any]:
+    try:
+        resolution = catalog.extension_selection(
+            record.id, extension_policy=policy, binding=binding
+        )
+    except CatalogDefinitionError:
+        return {}
+    return {decision.collection.key: decision for decision in resolution.claims}
+
+
+def _claims_for(
+    catalog: Catalog,
+    record: SchemaRecord | FormatRecord,
+    policy: ExtensionPolicy,
+    binding: str | None = None,
+) -> list[dict[str, object]]:
+    decisions = _decision_map(catalog, record, policy, binding)
+    inventory = catalog.methods_for(record.id, extension_policy=policy)
+    return [_claim_dict(claim, decisions.get(claim.collection)) for claim in inventory.claims]
+
+
 def _inventory_dict(
-    inventory: ExtensionInventory, *, target: object, policy: ExtensionPolicy
+    inventory: ExtensionInventory,
+    *,
+    target: object,
+    policy: ExtensionPolicy,
+    decisions: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
     operations = []
     for spec in inventory.operations:
@@ -156,8 +192,22 @@ def _inventory_dict(
         "rules": rules,
         "members": members,
         "prerequisites": list(inventory.prerequisites),
-        "claims": [_claim_dict(claim) for claim in inventory.claims],
+        "claims": [
+            _claim_dict(claim, None if decisions is None else decisions.get(claim.collection))
+            for claim in inventory.claims
+        ],
     }
+
+
+def _issue_location(source: Any) -> Any:
+    from pyxsd.locations import DataLocation, IssueLocation
+    from pyxsd.pipeline.adapters import ValidationLocation
+
+    if not isinstance(source, IssueLocation):
+        return ValidationLocation(native=source)
+    if isinstance(source, DataLocation):
+        return ValidationLocation(pointer=source.pointer, native=source)
+    return ValidationLocation(path=source.path, native=source)
 
 
 def _present_report(report: Any) -> ValidationReportDTO:
@@ -166,17 +216,24 @@ def _present_report(report: Any) -> ValidationReportDTO:
 
     if isinstance(report, PipelineReport):
         return present_validation_report(report)
-    from pyxsd.pipeline.adapters import ValidationLocation
-
     converted = PipelineReport(
-        PipelineIssue(issue.code, issue.message, location=ValidationLocation(), native=issue)
+        PipelineIssue(
+            issue.code,
+            issue.message,
+            location=_issue_location(issue.location),
+            native=issue,
+        )
         for issue in report
     )
     return present_validation_report(converted)
 
 
 def _validation_dict(
-    validation: ExtensionValidation, *, target: object, policy: ExtensionPolicy | None = None
+    validation: ExtensionValidation,
+    *,
+    target: object,
+    policy: ExtensionPolicy | None = None,
+    claims: list[dict[str, object]],
 ) -> dict[str, object]:
     from pyxsd.pipeline.adapters import project_rule_diagnostics
 
@@ -193,10 +250,36 @@ def _validation_dict(
         "complete": validation.complete,
         "required_incomplete": validation.required_incomplete,
         "policy": _policy_dict(policy if policy is not None else validation.policy),
+        "claims": claims,
         "report": asdict(rule_report),
         "base_report": base_payload,
     }
     return _json_value(payload)  # type: ignore[return-value]
+
+
+def _location_address(location: Any) -> str:
+    if not isinstance(location, Mapping):
+        return ""
+    if location.get("pointer") is not None:
+        return f"pointer={location['pointer']}"
+    path = location.get("path")
+    if not path:
+        return ""
+    return "path=" + "".join(
+        f"/{step['name']}[{step['index']}]" if step["index"] != 1 else f"/{step['name']}"
+        for step in path
+    )
+
+
+def _print_claims(claims: Sequence[Mapping[str, Any]]) -> None:
+    for claim in claims:
+        state = "selected" if claim["selected"] else claim["status"]
+        if claim.get("blocked"):
+            state = "blocked"
+        print(f"collection: {claim['collection']} ({state})")
+        print(f"  reason: {claim['reason']}")
+        if claim.get("remediation"):
+            print(f"  remediation: {claim['remediation']}")
 
 
 def _print_validation(payload: Mapping[str, Any]) -> None:
@@ -216,13 +299,16 @@ def _print_validation(payload: Mapping[str, Any]) -> None:
         "policy: operations="
         f"{policy['operations']} extension_validation={policy['extension_validation']}"
     )
-    report = payload["report"]
-    for issue in report["issues"]:
-        location = issue.get("pointer") or issue.get("path") or issue.get("location")
-        suffix = "" if not location else f" at {location}"
-        print(f"  {issue['code']}: {issue['message']}{suffix}")
-    if report.get("issues_truncated"):
-        print(f"  ({report['total_issues']} findings total; output truncated)")
+    _print_claims(payload["claims"])
+    for report in (payload.get("base_report"), payload["report"]):
+        if not isinstance(report, Mapping):
+            continue
+        for issue in report["issues"]:
+            address = _location_address(issue.get("location"))
+            suffix = "" if not address else f" at {address}"
+            print(f"  {issue['code']}: {issue['message']}{suffix}")
+        if report.get("issues_truncated"):
+            print(f"  ({report['total_issues']} findings total; output truncated)")
 
 
 def _print_inventory(payload: Mapping[str, Any]) -> None:
@@ -232,10 +318,7 @@ def _print_inventory(payload: Mapping[str, Any]) -> None:
         "policy: operations="
         f"{policy['operations']} extension_validation={policy['extension_validation']}"
     )
-    for claim in payload["claims"]:
-        state = "selected" if claim["selected"] else claim["status"]
-        print(f"collection: {claim['collection']} ({state})")
-        print(f"  reason: {claim['reason']}")
+    _print_claims(payload["claims"])
     for operation in payload["operations"]:
         print(f"operation: {operation['operation_id']}")
         print(f"  selector: {operation['selector']['label']}")
@@ -452,7 +535,7 @@ def _load_xml_document(
     resource_record = catalog.resolve(record.resource)
     resource = ctx.catalog_policy().read(str(resource_record.id), base=None, purpose="schema")
     data = Path(path).read_bytes()
-    source_uri = Path(path).absolute().as_uri()
+    source_uri = getattr(ctx.args, "base_uri", None) or Path(path).absolute().as_uri()
     source = SourceRef(path, source_uri, sha256(data).hexdigest())
     tree = XdmDocument.parse(data, document_uri=source_uri, base_uri=source_uri)
     document = PipelineDocument(
@@ -478,6 +561,21 @@ def _load_xml_document(
     return outcome, binding
 
 
+def _json_schema_settings(record: SchemaRecord) -> tuple[bool, bool]:
+    from pyxsd.catalog.errors import CatalogDefinitionError
+
+    settings = record.engine_settings
+    for name, value in settings.items():
+        if name not in ("format_assertion", "format_typing") or type(value) is not bool:
+            raise CatalogDefinitionError(
+                f"json-schema: unsupported or mistyped schema option {name!r}"
+            )
+    return (
+        bool(settings.get("format_assertion", False)),
+        bool(settings.get("format_typing", False)),
+    )
+
+
 def _load_native_document(
     ctx: _Context,
     catalog: Catalog,
@@ -496,26 +594,31 @@ def _load_native_document(
             resource = ctx.catalog_policy().read(
                 str(resource_record.id), base=None, purpose="schema"
             )
+            format_assertion, format_typing = _json_schema_settings(record)
             if builder is None:
                 document = from_json(
                     data,
                     json_schema=resource.content.decode("utf-8-sig"),
-                    base_uri=str(resource_record.id),
+                    base_uri=resource.source_id,
                     resource_policy=ctx.catalog_policy(),
+                    format_assertion=format_assertion,
+                    format_typing=format_typing,
                     extension_policy="off",
                 )
             else:
                 document = from_json(
                     data,
                     json_schema=resource.content.decode("utf-8-sig"),
-                    base_uri=str(resource_record.id),
+                    base_uri=resource.source_id,
                     resource_policy=ctx.catalog_policy(),
+                    format_assertion=format_assertion,
+                    format_typing=format_typing,
                     extensions=builder,
                 )
         elif builder is None:
-            document = from_json(data, extension_policy="off")
+            document = from_json(data, resource_policy=ctx.catalog_policy(), extension_policy="off")
         else:
-            document = from_json(data, extensions=builder)
+            document = from_json(data, resource_policy=ctx.catalog_policy(), extensions=builder)
         return document, binding
     if binding == "toml":
         if builder is None:
@@ -624,16 +727,20 @@ def _cmd_operations_describe(ctx: _Context, args: argparse.Namespace) -> int:
             describe_operations(catalog.methods_for(record.id, extension_policy=policy)),
             target=record.id,
             policy=policy,
+            decisions=_decision_map(catalog, record, policy),
         )
     else:
         binding = _binding_for(record)
         selection = _document_selection(args, binding)
         document, _ = _load_operation_document(ctx, catalog, record, policy, args.input)
-        inventory = (
-            describe_operations(document)
-            if selection is None
-            else describe_operations(document, selection=selection)
-        )
+        try:
+            inventory = (
+                describe_operations(document)
+                if selection is None
+                else describe_operations(document, selection=selection)
+            )
+        except (TypeError, ValueError, KeyError) as error:
+            raise pc._UsageError(str(error)) from error
         payload = _inventory_dict(inventory, target=record.id, policy=policy)
     if args.json:
         pc._emit(payload)
@@ -734,15 +841,18 @@ def _cmd_validate(ctx: _Context, args: argparse.Namespace) -> int:
         raise pc._UsageError(str(error)) from error
     assert policy is not None
     record = _resolve_target(ctx, args.target)
-    validation, _ = _validate_document(ctx, record, policy, args.input)
-    payload = _validation_dict(validation, target=record.id, policy=validation.policy)
+    catalog = ctx.catalog()
+    validation, binding = _validate_document(ctx, record, policy, args.input)
+    claims = _claims_for(catalog, record, policy, binding)
+    payload = _validation_dict(
+        validation, target=record.id, policy=validation.policy, claims=claims
+    )
     if args.json:
         pc._emit(payload)
     else:
         _print_validation(payload)
-    if args.strict:
-        if payload["operational_gate_failure"]:
-            return 3
-        if payload["effective_valid"] is False:
-            return 1
+    if payload["operational_gate_failure"]:
+        return 3
+    if args.strict and payload["effective_valid"] is False:
+        return 1
     return 0

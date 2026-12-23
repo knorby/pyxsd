@@ -637,6 +637,7 @@ def _cmd_catalog_list(ctx: _Context, args: argparse.Namespace) -> int:
 def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
     from pyxsd.operation_service import describe_operations
     from pyxsd.operations_cli import (
+        _decision_map,
         _inventory_dict,
         _print_inventory,
         policy_from_args,
@@ -651,10 +652,14 @@ def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {"record": _record_dict(record)}
     methods = None
     if isinstance(record, (SchemaRecord, FormatRecord)):
-        inventory = describe_operations(
-            ctx.catalog().methods_for(record.id, extension_policy=policy)
+        catalog = ctx.catalog()
+        inventory = describe_operations(catalog.methods_for(record.id, extension_policy=policy))
+        methods = _inventory_dict(
+            inventory,
+            target=record.id,
+            policy=policy,
+            decisions=_decision_map(catalog, record, policy),
         )
-        methods = _inventory_dict(inventory, target=record.id, policy=policy)
         payload["methods"] = methods
     if args.json:
         _emit(payload)

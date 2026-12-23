@@ -31,9 +31,7 @@ If the local manifest defines the same record as an installed catalog, select
 the local definition with its full, versioned ID:
 
 ```bash
-pyxsd catalog show catalog:demo/format/invoice@1 \
-  --catalog ./project/catalog.toml --installed-catalogs \
-  --catalog-override catalog:demo/format/invoice@1
+pyxsd catalog show catalog:demo/format/invoice@1 --catalog ./project/catalog.toml --installed-catalogs --catalog-override catalog:demo/format/invoice@1
 ```
 
 Repeat `--catalog-override` for distinct IDs. Each ID must have exactly one
@@ -77,24 +75,23 @@ the base report and additive rule findings stay separate.
 
 ```bash
 pyxsd validate drawing.xml --target catalog:svg/schema/tiny@1 --installed-catalogs
-pyxsd validate drawing.xml --target catalog:svg/schema/tiny@1 --strict \
-  --extension-validation enforce --trust-extension svg:tiny@1=svg.bindings:registrations
+pyxsd validate drawing.xml --target catalog:svg/schema/tiny@1 --strict --extension-validation enforce --trust-extension svg:tiny@1=svg.bindings:registrations
 ```
 
 `pyxsd operations describe` lists advertised operations and checks from
 metadata without importing a supplier or fetching resources. With an input
 document and `--select PATH` (XML) or repeated `--pointer POINTER` (native),
-it resolves concrete receivers. `pyxsd operations call INPUT --target REF
---operation ID` invokes one operation; choose exactly one occurrence or add
-`--many`. Named inputs use `--arg NAME=VALUE` according to the advertised
-operation contract. Every call returns per-item values or attributed
-failures with exact locations and revisions.
+it resolves concrete receivers. XML selectors use Clark names and optional
+one-based sibling indices, such as `/{http://www.w3.org/2000/svg}svg/{http://www.w3.org/2000/svg}rect[2]`;
+prefix syntax such as `svg:rect` is rejected. `pyxsd operations call INPUT
+--target REF --operation ID` invokes one operation; choose exactly one
+occurrence or add `--many`. Named inputs use `--arg NAME=VALUE` according to
+the advertised operation contract. Every call returns per-item values or
+attributed failures with exact locations and revisions.
 
 ```bash
 pyxsd operations describe --target catalog:svg/schema/tiny@1 --installed-catalogs
-pyxsd operations call drawing.xml --target catalog:svg/schema/tiny@1 \
-  --select '/svg:svg/svg:rect' --many --operation 'svg:tiny@1#operation:direct:contains_point' \
-  --arg x=35 --arg y=80 --installed-catalogs
+pyxsd operations call drawing.xml --target catalog:svg/schema/tiny@1 --select '/{http://www.w3.org/2000/svg}svg/{http://www.w3.org/2000/svg}rect' --many --operation 'svg:tiny@1#operation:direct:contains_point' --arg x=35 --arg y=80 --installed-catalogs --trust-extension svg:tiny@1=svg.bindings:registrations
 ```
 
 Extension controls are independent of parse mode and schema language:

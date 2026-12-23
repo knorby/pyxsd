@@ -38,6 +38,8 @@ RNG_BYTES = b"""<element name="drawing" xmlns="http://relaxng.org/ns/structure/1
 </element>"""
 JSON_SCHEMA = b"""{"type": "object", "required": ["items"],
   "properties": {"items": {"type": "array"}}}"""
+FORMAT_SCHEMA = b"""{"type": "object", "properties": {
+  "d": {"type": "string", "format": "date-time"}}}"""
 
 
 class Rectangle:
@@ -172,6 +174,12 @@ path = "data.schema.json"
 sha256 = "{sha256(JSON_SCHEMA).hexdigest()}"
 media_type = "application/schema+json"
 
+[resources.format-schema]
+revision = "1"
+path = "format.schema.json"
+sha256 = "{sha256(FORMAT_SCHEMA).hexdigest()}"
+media_type = "application/schema+json"
+
 [schemas.shapes]
 revision = "1"
 language = "xsd"
@@ -186,6 +194,54 @@ resource = "resource/rng@1"
 revision = "1"
 language = "json-schema"
 resource = "resource/json-schema@1"
+
+[schemas.data-format]
+revision = "1"
+language = "json-schema"
+resource = "resource/format-schema@1"
+engine_settings = {{ format_assertion = true }}
+
+[schemas.bad-settings]
+revision = "1"
+language = "xsd"
+resource = "resource/shapes@1"
+engine_settings = {{ nope = true }}
+
+[schemas.bad-type-settings]
+revision = "1"
+language = "xsd"
+resource = "resource/shapes@1"
+engine_settings = {{ xsd_version = 1 }}
+
+[schemas.shapes-v10]
+revision = "1"
+language = "xsd"
+resource = "resource/shapes@1"
+engine_settings = {{ xsd_version = "1.0" }}
+
+[schemas.shapes-v09]
+revision = "1"
+language = "xsd"
+resource = "resource/shapes@1"
+engine_settings = {{ xsd_version = "9.0" }}
+
+[schemas.rng-settings]
+revision = "1"
+language = "rng"
+resource = "resource/rng@1"
+engine_settings = {{ nope = true }}
+
+[schemas.data-bad-settings]
+revision = "1"
+language = "json-schema"
+resource = "resource/json-schema@1"
+engine_settings = {{ nope = true }}
+
+[schemas.data-wrong-settings]
+revision = "1"
+language = "json-schema"
+resource = "resource/json-schema@1"
+engine_settings = {{ format_assertion = "yes" }}
 
 [schemas.unsupported]
 revision = "1"
@@ -228,6 +284,7 @@ actions = [{{ id = "check-shapes", kind = "validate", schema = "schema/shapes@1"
     (package / "shapes.xsd").write_bytes(XSD)
     (package / "shapes.rng").write_bytes(RNG_BYTES)
     (package / "data.schema.json").write_bytes(JSON_SCHEMA)
+    (package / "format.schema.json").write_bytes(FORMAT_SCHEMA)
     info = tmp_path / "t16_extension_fixture-1.0.dist-info"
     info.mkdir()
     (info / "METADATA").write_text("Name: t16-extension-fixture\nVersion: 1.0\n", encoding="ascii")
@@ -246,6 +303,7 @@ actions = [{{ id = "check-shapes", kind = "validate", schema = "schema/shapes@1"
                 "shapes.xsd",
                 "shapes.rng",
                 "data.schema.json",
+                "format.schema.json",
             )
         ),
         encoding="ascii",
@@ -264,6 +322,7 @@ actions = [{{ id = "check-shapes", kind = "validate", schema = "schema/shapes@1"
     native = tmp_path / "data.json"
     native.write_bytes(b'{"items": [{"name": "A"}, {"name": "B"}]}')
     (tmp_path / "invalid.json").write_bytes(b'{"items": 3}')
+    (tmp_path / "datetime.json").write_bytes(b'{"d": "not-a-datetime"}')
     (tmp_path / "data.yaml").write_text("- name: A\n- name: B\n", encoding="utf-8")
     (tmp_path / "data.toml").write_text("[[items]]\nname = 'A'\n", encoding="utf-8")
     try:
@@ -1551,3 +1610,369 @@ def test_pipeline_extension_policy_options(workspace, capsys):
         "--json",
     )
     assert status == 2 and "--transform" in json.loads(error)["error"]["message"]
+
+
+def test_incomplete_required_rules_fail_without_strict(workspace, capsys):
+    _, _, _, native = workspace
+    for machine in (False, True):
+        args = [
+            "validate",
+            str(native),
+            "--target",
+            JSON,
+            "--installed-catalogs",
+            "--include-rule",
+            "needs-typed",
+            "--extension-validation",
+            "enforce",
+            *_trust("data"),
+        ]
+        if machine:
+            args.append("--json")
+        status, text, error = _run(capsys, *args)
+        assert status == 3, (error, text)
+        if machine:
+            payload = json.loads(text)
+            assert payload["required_incomplete"] is True
+            assert payload["operational_gate_failure"] is True
+        else:
+            assert "effective_valid: not_applicable" in text
+            assert "status: incomplete" in text
+
+
+def test_validation_claims_report_ungranted_optional_default(workspace, capsys):
+    _, _, drawing, _ = workspace
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 0, error
+    payload = json.loads(text)
+    assert payload["base_valid"] is True
+    claim = payload["claims"][0]
+    assert claim["collection"] == "demo:shapes@1"
+    assert claim["blocked"] is True and claim["authorized"] is False
+    assert "host grant" in claim["reason"]
+    assert claim["remediation"]
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+    )
+    assert status == 0, error
+    assert "collection: demo:shapes@1 (blocked)" in text
+    assert "no matching host grant" in text
+    assert "remediation:" in text
+
+
+def test_describe_selection_errors_are_usage_errors(workspace, capsys):
+    _, _, drawing, native = workspace
+    for machine in (False, True):
+        tail = ["--json"] if machine else []
+        status, _, error = _run(
+            capsys,
+            "operations",
+            "describe",
+            str(drawing),
+            "--target",
+            XML,
+            "--installed-catalogs",
+            "--select",
+            "/t:rect",
+            *tail,
+        )
+        assert status == 2
+        if machine:
+            assert json.loads(error)["error"]["exit_code"] == 2
+        else:
+            assert "pyxsd: error:" in error
+        status, _, error = _run(
+            capsys,
+            "operations",
+            "describe",
+            str(native),
+            "--target",
+            JSON,
+            "--installed-catalogs",
+            "--pointer",
+            "/items/99",
+            *tail,
+        )
+        assert status == 2
+        if machine:
+            assert json.loads(error)["error"]["exit_code"] == 2
+        else:
+            assert "pyxsd: error:" in error
+
+
+def test_base_report_locations_and_human_addresses(workspace, capsys):
+    _, _, drawing, native = workspace
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(native.with_name("invalid.json")),
+        "--target",
+        NATIVE_SCHEMA,
+        "--installed-catalogs",
+        "--strict",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 1, error
+    issue = json.loads(text)["base_report"]["issues"][0]
+    assert issue["location"]["pointer"] == "/items"
+    assert issue["location"]["native_present"] is True
+
+    malformed = drawing.with_name("invalid.xml")
+    malformed.write_bytes(b'<drawing><rect width="oops"/></drawing>')
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(malformed),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--strict",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+    )
+    assert status == 1, error
+    assert "at path=/drawing/rect" in text
+    assert "{'path'" not in text
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(malformed),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    issue = json.loads(text)["base_report"]["issues"][0]
+    assert issue["location"]["path"][-1] == {"name": "rect", "index": 1}
+    assert issue["location"]["native_present"] is True
+
+
+def test_json_schema_format_assertion_and_relative_ref(workspace, capsys, tmp_path):
+    _, _, _, native = workspace
+    datetime_file = native.with_name("datetime.json")
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(datetime_file),
+        "--target",
+        "catalog:demo/schema/data-format@1",
+        "--installed-catalogs",
+        "--strict",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 1, error
+    payload = json.loads(text)
+    assert payload["base_valid"] is False
+    assert payload["base_report"]["issues"][0]["location"]["pointer"] == "/d"
+
+    for target in (
+        "catalog:demo/schema/data-bad-settings@1",
+        "catalog:demo/schema/data-wrong-settings@1",
+    ):
+        status, _, error = _run(
+            capsys,
+            "validate",
+            str(native),
+            "--target",
+            target,
+            "--installed-catalogs",
+            "--json",
+        )
+        assert (
+            status == 3
+            and "unsupported or mistyped schema option" in json.loads(error)["error"]["message"]
+        )
+
+    root = tmp_path / "refcatalog"
+    root.mkdir()
+    root_schema = b'{"$ref": "defs.json#/$defs/value"}'
+    defs_schema = b'{"$defs": {"value": {"type": "integer"}}}'
+    (root / "root.json").write_bytes(root_schema)
+    (root / "defs.json").write_bytes(defs_schema)
+    manifest = root / "catalog.toml"
+    manifest.write_text(
+        'catalog_version = 1\nnamespace = "local"\nmanifest_revision = "1"\n\n'
+        "[resources.root]\n"
+        'revision = "1"\n'
+        'path = "root.json"\n'
+        f'sha256 = "{sha256(root_schema).hexdigest()}"\n'
+        'media_type = "application/schema+json"\n\n'
+        "[resources.defs]\n"
+        'revision = "1"\n'
+        'path = "defs.json"\n'
+        f'sha256 = "{sha256(defs_schema).hexdigest()}"\n'
+        'media_type = "application/schema+json"\n\n'
+        "[schemas.root]\n"
+        'revision = "1"\n'
+        'language = "json-schema"\n'
+        'resource = "resource/root@1"\n',
+        encoding="utf-8",
+    )
+    instance = root / "instance.json"
+    instance.write_text("3", encoding="utf-8")
+    args = [
+        "validate",
+        str(instance),
+        "--target",
+        "catalog:local/schema/root@1",
+        "--catalog",
+        str(manifest),
+        "--strict",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    ]
+    status, text, error = _run(capsys, *args)
+    assert status == 0, error
+    assert json.loads(text)["base_valid"] is True
+    instance.write_text('"wrong"', encoding="utf-8")
+    status, text, error = _run(capsys, *args)
+    assert status == 1, error
+    assert json.loads(text)["base_valid"] is False
+
+
+def test_describe_metadata_exposes_blocked_claims_without_loading(workspace, capsys):
+    _, marker, _, _ = workspace
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 0, error
+    payload = json.loads(text)
+    assert any(item["operation_id"] == OP for item in payload["operations"])
+    assert payload["claims"][0]["blocked"] is True
+    assert "host grant" in payload["claims"][0]["reason"]
+    assert not marker.exists()
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--include-operation",
+        OP,
+        "--json",
+    )
+    assert status == 0, error
+    assert any(item["operation_id"] == OP for item in json.loads(text)["operations"])
+
+
+def test_base_uri_and_stub_engine_settings(workspace, capsys):
+    _, _, drawing, _ = workspace
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--base-uri",
+        "https://example.test/input/drawing.xml",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--base-uri",
+        "https://example.test/input/drawing.xml",
+        "--select",
+        "/drawing/rect[1]",
+        *_trust("shapes"),
+        "--operation",
+        OP,
+        "--arg",
+        "factor=2",
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["items"][0]["value"] == "4"
+    for target, expected in (
+        ("catalog:demo/schema/shapes-v10@1", 0),
+        ("catalog:demo/schema/shapes-v09@1", 3),
+        ("catalog:demo/schema/bad-settings@1", 3),
+        ("catalog:demo/schema/bad-type-settings@1", 3),
+        ("catalog:demo/schema/rng-settings@1", 3),
+    ):
+        status, _, error = _run(
+            capsys,
+            "--emit-stubs",
+            "--target",
+            target,
+            "--installed-catalogs",
+            "--json",
+        )
+        assert status == expected, (target, error)
+        if expected:
+            assert json.loads(error)["error"]["exit_code"] == 3
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        "catalog:demo/schema/bad-settings@1",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert (
+        status == 3
+        and "unsupported or mistyped schema option" in json.loads(error)["error"]["message"]
+    )
+
+
+def test_location_address_helpers():
+    from pyxsd.operations_cli import _issue_location, _location_address
+
+    assert _location_address(None) == ""
+    assert _location_address({"path": []}) == ""
+    assert _location_address({"pointer": "/a"}) == "pointer=/a"
+    assert (
+        _location_address({"path": [{"name": "a", "index": 1}, {"name": "b", "index": 2}]})
+        == "path=/a/b[2]"
+    )
+    assert _issue_location(None).native is None
