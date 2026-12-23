@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import FunctionType
 from typing import TypeVar
@@ -159,14 +159,14 @@ class OperationSpec:
 
 @dataclass(frozen=True, slots=True)
 class ExtensionInventory:
-    """A data-only inventory of a builder's current registrations.
+    """A data-only inventory of extension members and published operations.
 
     ``selectors`` preserves registration order and access metadata without
-    exposing executable predicates. ``members`` and ``operations`` record
-    the winners for registrations with identical selection criteria.
-    Different selectors can overlap: the binding must resolve the real
-    winners and core member precedence on each receiver. ``rules`` and
-    ``prerequisites`` are empty for an operation-only registry.
+    exposing executable predicates. A builder inventory groups winners by
+    identical selection criteria. A document inventory resolves winners
+    separately on the actual direct and view receivers, identified by
+    ``member.selector.receiver``. ``rules`` and ``prerequisites`` are empty
+    for an operation-only registry.
     """
 
     members: tuple[ExtensionMember, ...]
@@ -264,19 +264,34 @@ def _merged_mro(mixins: tuple[type, ...]) -> list[type]:
 
 
 def _inventory(entries: tuple[ExtensionRegistration, ...]) -> ExtensionInventory:
-    selectors = []
     groups: dict[tuple[object, ...], list[int]] = {}
     for index, entry in enumerate(entries):
         selector = entry.selector
-        arguments = tuple("predicate" if callable(arg) else arg for arg in selector.arguments)
-        selectors.append(replace(selector, arguments=arguments))
         key = tuple(id(arg) if callable(arg) else arg for arg in selector.arguments)
         groups.setdefault((selector.kind, selector.receiver, key), []).append(index)
+    surfaces = (
+        (_merged_mro(_winning_mixins(entries[index] for index in reversed(indices))), indices)
+        for indices in groups.values()
+    )
+    return _member_inventory(entries, surfaces)
 
+
+def _member_inventory(
+    entries: tuple[ExtensionRegistration, ...],
+    surfaces: Iterable[tuple[Iterable[type], Iterable[int]]],
+) -> ExtensionInventory:
+    selectors = tuple(
+        replace(
+            entry.selector,
+            arguments=tuple(
+                "predicate" if callable(arg) else arg for arg in entry.selector.arguments
+            ),
+        )
+        for entry in entries
+    )
     members, operations = [], []
-    for indices in groups.values():
-        matched = [entries[index] for index in reversed(indices)]
-        mixins = _winning_mixins(matched)
+    for owners, indices in surfaces:
+        indices = tuple(indices)
         registrations: dict[int, int] = {}
         for index in indices:
             for owner in _mro(entries[index].mixin):
@@ -285,13 +300,15 @@ def _inventory(entries: tuple[ExtensionRegistration, ...]) -> ExtensionInventory
             registrations[id(entries[index].mixin)] = index
 
         seen = set()
-        for owner in _merged_mro(mixins):
+        for owner in owners:
             namespace = _class_dict(owner)
             for name, value in sorted(namespace.items()):
                 if name.startswith("_") or name in seen:
                     continue
                 seen.add(name)
-                index = registrations[id(owner)]
+                registration = registrations.get(id(owner))
+                if registration is None:
+                    continue
                 if type(value) is FunctionType:
                     kind = "method"
                     declaration = f"{value.__module__}.{value.__qualname__}"
@@ -299,8 +316,10 @@ def _inventory(entries: tuple[ExtensionRegistration, ...]) -> ExtensionInventory
                     kind = "property" if issubclass(type(value), property) else "attribute"
                     qualified = type.__dict__["__qualname__"].__get__(owner)
                     declaration = f"{namespace.get('__module__')}.{qualified}.{name}"
-                member = ExtensionMember(name, declaration, kind, index, selectors[index])
+                member = ExtensionMember(
+                    name, declaration, kind, registration, selectors[registration]
+                )
                 members.append(member)
                 if type(value) is FunctionType and _is_operation(value):
                     operations.append(_operation_spec(member, value))
-    return ExtensionInventory(tuple(members), tuple(operations), tuple(selectors))
+    return ExtensionInventory(tuple(members), tuple(operations), selectors)

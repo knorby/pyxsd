@@ -16,7 +16,7 @@ from pyxsd._extension_selection import (
 )
 from pyxsd.exceptions import PyXSDError
 from pyxsd.namespaces import clark, local_name, local_part, namespace_of
-from pyxsd.operations import ExtensionInventory, _inventory, _is_operation
+from pyxsd.operations import ExtensionInventory, _inventory, _is_operation, _mro
 from pyxsd.schema_context import active_report
 from pyxsd.validation import IssueSeverity, ValidationIssue, report_or_log
 
@@ -421,6 +421,10 @@ class Extensions:
                         "/".join(selector.bindings), "register", kind, "mixin must be a class"
                     )
                 )
+            if kind == "for_occurrence":
+                from pyxsd.extension_views import _check_xml_view_mixin
+
+                _check_xml_view_mixin(cls, "/".join(selector.bindings), selector._label())
             self._entries.append(ExtensionRegistration(matcher, cls, selector))
             return cls
 
@@ -434,10 +438,20 @@ class _XsdSelection:
     """Resolve one frozen selection against an owning XSD declaration tree."""
 
     def __init__(self, snapshot: ExtensionSnapshot, path_cache: _PathCache) -> None:
+        from pyxsd.extension_views import _XmlViewSelection
+
         self.snapshot = snapshot
-        self._declarations = tuple(
-            entry for entry in snapshot.registrations if entry.selector.receiver == "direct"
+        self._declaration_indices = tuple(
+            index
+            for index, entry in enumerate(snapshot.registrations)
+            if entry.selector.receiver == "direct"
         )
+        self._declarations = tuple(
+            snapshot.registrations[index] for index in self._declaration_indices
+        )
+        self._building_matches: dict[int, tuple[int, ...]] = {}
+        self._class_matches: dict[int, tuple[int, ...]] = {}
+        self.xml_views = _XmlViewSelection(snapshot, self._direct_matches)
         self._path_entries = tuple(
             (path, entry.selector)
             for entry in self._declarations
@@ -472,8 +486,26 @@ class _XsdSelection:
     def mixins_for(self, er: Any, schema: Any) -> tuple[type, ...]:
         paths = self._resolve_paths(schema)
         # Evaluate legacy predicates in registration order, then apply precedence.
-        matches = [entry for entry in self._declarations if self._matches(entry, er, paths)]
-        return _winning_mixins(reversed(matches))
+        matches = tuple(
+            index
+            for index, entry in zip(self._declaration_indices, self._declarations, strict=True)
+            if self._matches(entry, er, paths)
+        )
+        self._building_matches.setdefault(id(er), matches)
+        entries = self.snapshot.registrations
+        return _winning_mixins(entries[index] for index in reversed(matches))
+
+    def class_created(self, er: Any, cls: type) -> None:
+        # Keep the selection made during construction. Inspection must not
+        # re-run a declaration predicate or infer a match from a shared mixin.
+        self._class_matches[id(cls)] = self._building_matches.pop(id(er))
+
+    def _direct_matches(self, cls: type) -> tuple[int, ...]:
+        return tuple(
+            sorted(
+                {index for owner in _mro(cls) for index in self._class_matches.get(id(owner), ())}
+            )
+        )
 
     def prepare(self, schema: Any) -> None:
         self._schema = schema

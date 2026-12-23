@@ -1153,6 +1153,7 @@ class Schema:
                 from pyxsd.xdm.document import capture_document
 
                 xdm_capture = capture_document(xdm_source, root, annotations=capture)
+        selection = getattr(host, "extensions", None)
         return Document(
             schema=self,
             root=root,
@@ -1161,6 +1162,7 @@ class Schema:
             provenance=provenance,
             declarations=declarations,
             xdm_capture=xdm_capture,
+            _xml_extensions=None if selection is None else selection.xml_views,
         )
 
 

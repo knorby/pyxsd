@@ -138,6 +138,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.introspection",
         "pyxsd.locations",
         "pyxsd.nvdl",
+        "pyxsd.extension_views",
         "pyxsd.operations",
         "pyxsd.pipeline",
         "pyxsd.pipeline.actions",
@@ -234,6 +235,7 @@ PREFERRED_AMBIGUOUS_TARGETS = {
     "BundleError": "pyxsd.catalog.bundles",
     "CapabilityUnavailable": "pyxsd.pipeline.errors",
     "ExecutableProviderAdapter": "pyxsd.pipeline.providers",
+    "ExtensionInventory": "pyxsd.operations",
     "NodeKind": "pyxsd.xdm",
     "PlanDefinitionError": "pyxsd.pipeline.errors",
     "Remediation": "pyxsd.pipeline.errors",
@@ -241,6 +243,7 @@ PREFERRED_AMBIGUOUS_TARGETS = {
     "ResourcePolicyError": "pyxsd.resource_policy",
     "XdmDocument": "pyxsd.xdm",
     "XdmNode": "pyxsd.xdm",
+    "XmlView": "pyxsd.extension_views",
 }
 
 

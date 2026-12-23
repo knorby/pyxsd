@@ -1500,10 +1500,10 @@ class XsdType(ElementRepresentative):
         self, host: Any, bases: tuple[type, ...], populate: Callable[[dict[str, Any]], None]
     ) -> type:
         """Construct a class, adding selector context for mixin base conflicts."""
+        selection = _extensionSelection(host)
         try:
-            return types.new_class(self.name, bases, {}, populate)
+            cls = types.new_class(self.name, bases, {}, populate)
         except TypeError as exc:
-            selection = _extensionSelection(host)
             if selection is not None and (message := selection.class_error(self, bases, exc)):
                 # The immutable selection cannot recover on another parse.
                 # Record the failure for alternatives, which may catch the
@@ -1512,6 +1512,9 @@ class XsdType(ElementRepresentative):
                 self._report_ref_error(message, code="extension-class")
                 raise PyXSDError(message) from exc
             raise
+        if selection is not None:
+            selection.class_created(self, cls)
+        return cls
 
     def _stampOwnerSchema(self, cls) -> None:
         """Stamps the owning compiled schema onto a lazily built class.

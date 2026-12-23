@@ -41,8 +41,10 @@ __all__ = [
     "XPathError",
     "XmlLimits",
     "XmlParserPolicy",
+    "XmlView",
     "__version__",
     "compile",
+    "lexical_attribute",
     "operation",
     "parse",
 ]
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
         ValidationError,
         XPathError,
     )
+    from pyxsd.extension_views import XmlView, lexical_attribute
     from pyxsd.extensions import (
         ExtensionRegistration,
         Extensions,
@@ -118,6 +121,10 @@ def __getattr__(name: str):
         from pyxsd import extensions
 
         return getattr(extensions, name)
+    if name in ("XmlView", "lexical_attribute"):
+        from pyxsd import extension_views
+
+        return getattr(extension_views, name)
     if name in (
         "ExtensionInventory",
         "ExtensionMember",

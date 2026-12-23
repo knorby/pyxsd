@@ -29,6 +29,8 @@ from pyxsd.writers.xml_tree_writer import XmlTreeWriter
 if TYPE_CHECKING:
     from pyxsd.data_conversion.contracts import Fidelity, FormatName, JsonValue
     from pyxsd.dtd_declarations import DocumentDeclarations
+    from pyxsd.extension_views import XmlView
+    from pyxsd.operations import ExtensionInventory
     from pyxsd.schema import Schema
     from pyxsd.xdm.nodes import XdmDocument
 
@@ -82,6 +84,7 @@ class Document:
         provenance: ParseProvenance | None = None,
         declarations: DocumentDeclarations | None = None,
         xdm_capture: Any = None,
+        _xml_extensions: Any = None,
     ) -> None:
         self.schema = schema
         self.root = root
@@ -90,6 +93,9 @@ class Document:
         self._provenance = provenance
         self._declarations = declarations
         self._xdm_capture = xdm_capture
+        self._xml_extensions = _xml_extensions
+        if _xml_extensions is not None:
+            _xml_extensions.validate_required(self)
 
     def locate(self, location: IssueLocation) -> NodeLookup:
         """Resolve a source occurrence in this parse, not by value or local name.
@@ -101,6 +107,32 @@ class Document:
         if self._provenance is None:
             return NodeLookup(location, None, "missing")
         return self._provenance.locate(location)
+
+    def view_at(self, address: str) -> XmlView:
+        """Return a read-only view of one element in the current bound tree.
+
+        Use an absolute path of expanded names, with one-based indices
+        counted among siblings of the same name. If any index is supplied,
+        omitted indices mean one. Otherwise the full path must match exactly
+        one element. The view is available even without registered mixins.
+
+        :raises KeyError: If no element matches.
+        :raises ValueError: If the address is ambiguous, malformed or names an attribute.
+        """
+        from pyxsd.extension_views import _view_at
+
+        return _view_at(self, address)
+
+    def methods_at(self, address: str) -> ExtensionInventory:
+        """Describe the winning registered members and operations at *address*.
+
+        Direct and view members resolve independently and retain their
+        receiver kind. Inspection does not read descriptors or invoke the
+        members. Address rules and errors are the same as :meth:`view_at`.
+        """
+        from pyxsd.extension_views import _methods_at
+
+        return _methods_at(self, address)
 
     @property
     def report(self) -> ValidationReport:
