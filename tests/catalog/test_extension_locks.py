@@ -33,7 +33,9 @@ from pyxsd.resource_policy import ResourceData
 FORMULA = "catalog:demo/formula/f@1"
 PROFILE = "catalog:demo/profile/p@1"
 TARGET = "catalog:demo/schema/s@1"
+OTHER_TARGET = "catalog:demo/schema/other@1"
 KEY = "demo:svg@1"
+OTHER_KEY = "demo:other@1"
 FIRST = "catalog:demo/implementation/i@1"
 SECOND = "catalog:demo/implementation/second@1"
 CHILD = "catalog:demo/implementation/child@1"
@@ -89,6 +91,10 @@ def selection(owner, keys, **policy):
     return {"owner": owner, "binding": "doc", "policy": {"collections": list(keys), **policy}}
 
 
+def action_selection(owner, action, keys, **policy):
+    return {"owner": owner, "action": action, "policy": {"collections": list(keys), **policy}}
+
+
 def make_catalog(
     tmp_path,
     *,
@@ -101,22 +107,27 @@ def make_catalog(
     defaults=(),
     mixed=False,
     external_alternative=False,
+    other_collection=False,
     edit=None,
     overrides=(),
     host=None,
 ):
+    collection_entries = [
+        entry(
+            implementation_revision=implementation_revision,
+            mixin=Revised if revised else Rectangle,
+        ),
+        entry(key=SECOND_KEY, requirements=[REQUIREMENT]),
+    ]
+    if other_collection:
+        collection_entries.append(entry(key=OTHER_KEY, target=OTHER_TARGET))
     factories = factories or {
         KEY: (lambda: builder(mixin=Revised)) if revised else builder,
         SECOND_KEY: lambda: builder(key=SECOND_KEY),
+        **({OTHER_KEY: lambda: builder(key=OTHER_KEY)} if other_collection else {}),
     }
     payload = {
-        "collections": [
-            entry(
-                implementation_revision=implementation_revision,
-                mixin=Revised if revised else Rectangle,
-            ),
-            entry(key=SECOND_KEY, requirements=[REQUIREMENT]),
-        ],
+        "collections": collection_entries,
         "selections": list(selections),
     }
     if defaults:
@@ -478,6 +489,106 @@ def test_shared_validation_rejects_incompatible_nested_choices(tmp_path):
         [SECOND, CHILD],
         [SECOND, other],
     ]
+
+
+def test_disjoint_sibling_action_selections_do_not_conflict(tmp_path):
+    other = "catalog:demo/implementation/other-child@1"
+    catalog = make_catalog(
+        tmp_path,
+        mixed=True,
+        other_collection=True,
+        selections=(
+            selection(CHILD, (KEY,)),
+            action_selection(other, "other-check", (OTHER_KEY,)),
+        ),
+    )
+    lock = CatalogLock.create(catalog, FORMULA, implementation=SECOND)
+    rows = json.loads(lock.to_json())["extensions"]
+    assert [(row["action"], row["target"]) for row in rows] == [
+        ("check", TARGET),
+        ("other-check", OTHER_TARGET),
+    ]
+    one_sided = make_catalog(
+        tmp_path,
+        mixed=True,
+        other_collection=True,
+        selections=(selection(CHILD, (KEY,)),),
+    )
+    lock = CatalogLock.create(one_sided, FORMULA, implementation=SECOND)
+    rows = json.loads(lock.to_json())["extensions"]
+    assert [row["action"] for row in rows] == ["check"]
+
+
+def test_host_collection_floor_is_scoped_to_the_action_target(tmp_path):
+    catalog = make_catalog(
+        tmp_path,
+        other_collection=True,
+        host=ExtensionPolicy(collections=(KEY,)),
+        selections=(action_selection(PROFILE, "other-check", (OTHER_KEY,)),),
+    )
+    lock = CatalogLock.create(catalog, PROFILE)
+    rows = {
+        row["action"]: [item["key"] for item in row["collections"]]
+        for row in json.loads(lock.to_json())["extensions"]
+    }
+    assert rows == {"check": [KEY], "other-check": [OTHER_KEY]}
+    assert lock.verify(catalog) == ()
+    assert catalog.extension_selection(OTHER_TARGET).collections == ()
+    selected_host = make_catalog(
+        tmp_path,
+        other_collection=True,
+        host=ExtensionPolicy(
+            operations="selected",
+            operation_ids=(f"{KEY}#area",),
+            collections=(KEY,),
+        ),
+        selections=(action_selection(PROFILE, "other-check", (OTHER_KEY,)),),
+    )
+    lock = CatalogLock.create(selected_host, PROFILE)
+    rows = {
+        row["action"]: (row["operations_mode"], [item["key"] for item in row["collections"]])
+        for row in json.loads(lock.to_json())["extensions"]
+    }
+    assert rows == {"check": ("selected", [KEY]), "other-check": ("auto", [OTHER_KEY])}
+
+
+def test_exclusions_are_scoped_to_each_action_row(tmp_path):
+    selections = (
+        action_selection(PROFILE, "check", (KEY,)),
+        action_selection(PROFILE, "other-check", (OTHER_KEY,)),
+    )
+    catalog = make_catalog(tmp_path, other_collection=True, selections=selections)
+    base = ExtensionPolicy(collections=(KEY, OTHER_KEY))
+    excluded = ExtensionPolicy(collections=(KEY, OTHER_KEY), exclude=(f"{OTHER_KEY}#shape",))
+    before_lock = CatalogLock.create(catalog, PROFILE, extension_policy=base)
+    before = json.loads(before_lock.to_json())
+    after = json.loads(CatalogLock.create(catalog, PROFILE, extension_policy=excluded).to_json())
+    left = {row["action"]: row for row in before["extensions"]}
+    right = {row["action"]: row for row in after["extensions"]}
+    assert left["check"] == right["check"]
+    assert left["other-check"]["exclude"] == []
+    assert right["other-check"]["exclude"] == [f"{OTHER_KEY}#shape"]
+    assert json.loads(before_lock.update(catalog, extension_policy=base).lock.to_json()) == before
+
+
+def test_profile_locks_keep_supplied_verified_views(tmp_path):
+    catalog = make_catalog(tmp_path)
+    policy = ExtensionPolicy(collections=(KEY,))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    record = catalog.get(DATA)
+    assert isinstance(record, ResourceRecord)
+    store.put(record, ResourceData(str(record.url), EXTRA), provenance=record.provenance)
+    data_view = store.cached(record, provenance=record.provenance, authorize=lambda *_: True)
+    assert data_view is not None
+    plain = CatalogLock.create(catalog, PROFILE, resources=[data_view])
+    extended = CatalogLock.create(catalog, PROFILE, resources=[data_view], extension_policy=policy)
+    assert set(json.loads(plain.to_json())["resources"]) == {DATA}
+    assert set(json.loads(extended.to_json())["resources"]) == {DATA, GRAMMAR}
+    assert extended.verify(catalog, resources=[data_view], extension_policy=policy) == ()
+    updated = extended.update(catalog, extension_policy="off").lock
+    assert set(json.loads(updated.to_json())["resources"]) == {DATA}
+    supplied = extended.update(catalog, extension_policy="off", resources=[data_view]).lock
+    assert set(json.loads(supplied.to_json())["resources"]) == {DATA}
 
 
 def test_profile_choice_gates_implementation_choice(tmp_path):

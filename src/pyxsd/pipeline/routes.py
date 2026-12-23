@@ -1348,6 +1348,14 @@ class RoutePlanner:
                         None,
                     )
             transforms.append((step.transform_id, step.provider_id, synthetic))
+        try:
+            extensions = self._extension_identity(resolved, _formula, extension_policy)
+        except CatalogDefinitionError as error:
+            raise RoutePlanningError(
+                "route-blocked",
+                str(error),
+                remediation=Remediation(str(error)),
+            ) from error
         return self._identity(
             document,
             resolved,
@@ -1356,7 +1364,7 @@ class RoutePlanner:
             list(gate_actions),
             target,
             formula=_formula,
-            extensions=self._extension_identity(resolved, _formula, extension_policy),
+            extensions=extensions,
         )
 
     def _route_id(
@@ -1378,7 +1386,6 @@ class RoutePlanner:
             target,
             formula=formula,
             extensions=context.extensions,
-            extension_error=context.extension_error,
         )
 
     def _identity(
@@ -1392,7 +1399,6 @@ class RoutePlanner:
         *,
         formula: _FormulaChain | None = None,
         extensions: str = "",
-        extension_error: Remediation | None = None,
     ) -> str:
         source = document.provenance.source
         payload: dict[str, object] = {
@@ -1447,8 +1453,6 @@ class RoutePlanner:
             payload["formula"] = formula.identity()
         if extensions:
             payload["extensions"] = extensions
-        if extension_error is not None:
-            payload["extension_blocker"] = extension_error.summary
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8", errors="surrogatepass")

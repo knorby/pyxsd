@@ -140,10 +140,13 @@ class Pipeline:
         with ``pyxsd.nvdl``.
 
         :raises ~pyxsd.pipeline.errors.PlanDefinitionError: A program is
-            compiled without a document.
+            compiled without a document, or selected extensions need
+            extension-aware adapters not provided by this pipeline.
         :raises ~pyxsd.pipeline.routes.RoutePlanningError: A catalog-backed
             source was compiled without a catalog, or a profile cannot be
             combined with independent association validations.
+        :raises ~pyxsd.catalog.errors.CatalogDefinitionError: A catalog
+            extension selection is invalid or incompatible.
         :raises TypeError: The source is unsupported, or an option is not
             documented for the source type.
         """
@@ -654,30 +657,20 @@ class Pipeline:
 
         Invalidity is returned as a result. An operational failure raises
         :class:`~pyxsd.pipeline.errors.PipelineExecutionError` with a partial
-        result. ``extension_policy``, when supplied, must match the compiled
-        workflow's effective selection.
+        result. Supplying a non-off ``extension_policy`` is unsupported for a
+        plain plan without captured extension evidence.
+
+        :raises TypeError: ``plan`` is not a processing plan.
+        :raises ~pyxsd.pipeline.errors.PlanDefinitionError: A non-off
+            ``extension_policy`` was supplied for a plain plan.
         """
+        from pyxsd.pipeline.errors import PlanDefinitionError
         from pyxsd.pipeline.executor import execute_plan
 
         if not isinstance(plan, _pipeline.ProcessingPlan):
             raise TypeError("plan must be a ProcessingPlan")
-        selection = plan._extension_selection
-        if selection is not None or (extension_policy is not None and extension_policy != "off"):
-            from pyxsd.catalog.formulas import _profile_extensions
-            from pyxsd.catalog.lock import _extension_text
-            from pyxsd.pipeline.errors import PlanDefinitionError
-
-            if selection is None:
-                raise PlanDefinitionError("extension_policy requires a catalog-compiled profile")
-            catalog = self._require_catalog()
-            current = _profile_extensions(
-                catalog,
-                selection.profile,
-                selection.policy if extension_policy is None else extension_policy,
-            )
-            if _extension_text(catalog, current) != selection.evidence:
-                raise PlanDefinitionError("the extension selection differs from the compiled plan")
-            self._require_extension_adapters(current)
+        if extension_policy is not None and extension_policy != "off":
+            raise PlanDefinitionError("extension_policy requires a catalog-compiled profile")
         return execute_plan(plan, document, resource_policy=self._policy, destinations=destinations)
 
     def _execute_candidate(self, candidate, document, *, destinations, context):
@@ -831,8 +824,6 @@ class Pipeline:
             )
         nodes = {}
         if base_plan is not None:
-            if base_plan._extension_selection is not None:
-                self._require_extension_adapters(base_plan._extension_selection.rows)
             nodes = {
                 node_id: node
                 for node_id, node in base_plan.nodes.items()
@@ -903,13 +894,11 @@ class Pipeline:
 
         policy = self._catalog_policy_required() if policy is None else policy
         selection = _profile_extensions(policy.catalog, profile, extension_policy)
-        plan = ProfileCompiler(
+        self._require_extension_adapters(selection)
+        return ProfileCompiler(
             resource_policy=policy,
             actions=self._actions_registry(),
-        ).compile(profile, document=document, materialize=not selection)
-        if not selection:
-            return plan
-        return plan._with_extension_selection(policy.catalog, profile, extension_policy, selection)
+        ).compile(profile, document=document)
 
     def _compile_program(
         self,

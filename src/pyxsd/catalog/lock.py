@@ -23,6 +23,7 @@ from pyxsd.catalog.formulas import (
     ResolvedFormula,
     _closure,
     _closure_extensions,
+    _dependencies,
     _extension_dependencies,
     _profile_extensions,
     resolve_formula,
@@ -317,7 +318,7 @@ class CatalogLock:
             and not (version == _EXTENSION_VERSION and "extensions" in data)
         ):
             raise CatalogLockError(
-                f"unsupported lock version {version!r}; this pyxsd reads lock versions 1 and 2",
+                f"unsupported lock version {version!r}; this pyxsd reads lock versions 1, 2 and 3",
                 pointer="/lock_version",
             )
         extended = version == _EXTENSION_VERSION
@@ -382,7 +383,8 @@ class CatalogLock:
         :raises TypeError: An argument has an unsupported type.
         :raises KeyError: A selected record, alias or alias target is absent.
         :raises CatalogIdentityError: A reference is invalid.
-        :raises CatalogDefinitionError: A selected record has the wrong kind.
+        :raises CatalogDefinitionError: A selected record has the wrong kind,
+            or an extension selection is invalid or incompatible.
         :raises CatalogConflict: The overlay, a resource pin or the manifest
             evidence conflicts.
         :raises ValueError: ``implementation`` is given with a profile, does
@@ -405,7 +407,7 @@ class CatalogLock:
         overlay: ProfileOverlay | None,
         views: tuple[ResolvedResource, ...],
         extension_policy: _PolicyInput = None,
-        filter_views: bool = False,
+        previous: CatalogLock | None = None,
     ) -> CatalogLock:
         profile = target.profile
         if profile is None:
@@ -429,17 +431,7 @@ class CatalogLock:
         locked_aliases = _read_aliases(_locked_aliases(catalog, aliases), legacy=not extensions)
         locked_resources: dict[str, _Resource] = {}
         dependencies = _extension_dependencies(catalog, rows)
-        required_resources = {
-            str(record.id) for record in dependencies if isinstance(record, ResourceRecord)
-        }
-        indexed = _index_views(views)
-        if filter_views or extensions:
-            indexed = {
-                identity: view
-                for identity, view in indexed.items()
-                if identity in required_resources
-            }
-        for identity, view in indexed.items():
+        for identity, view in _index_views(views).items():
             record = catalog.get(identity)
             if not isinstance(record, ResourceRecord):
                 raise CatalogDefinitionError(
@@ -451,6 +443,11 @@ class CatalogLock:
                     f"the catalog records {record.sha256}"
                 )
             locked_resources[identity] = _resource_entry(record, view)
+        if previous is not None and previous._extensions:
+            old_dependencies = _locked_extension_resources(catalog, previous._extensions)
+            for identity, locked in previous._resources.items():
+                if identity not in locked_resources and identity not in old_dependencies:
+                    locked_resources[identity] = locked
         for record in dependencies:
             if isinstance(record, ResourceRecord) and str(record.id) not in locked_resources:
                 locked_resources[str(record.id)] = _resource_entry(record, None)
@@ -968,12 +965,14 @@ class CatalogLock:
         Supply the same overlay ID and current resource views. A version-1
         lock keeps its resource IDs. A formula lock keeps its formula and
         implementation. ``extension_policy`` may change the version and
-        pinned dependencies. Update preserves the original lock
-        and refreshes informational fields in the returned lock.
+        pinned dependencies; supplied verified views are retained and only
+        obsolete extension dependency pins are pruned. Update preserves the
+        original lock and refreshes informational fields in the returned lock.
 
         :raises ValueError: The overlay or resource selection differs.
         :raises TypeError: An argument has an unsupported type.
         :raises KeyError: A selected record, alias or alias target is absent.
+        :raises CatalogDefinitionError: An extension selection is invalid or incompatible.
         :raises CatalogConflict: The overlay, resource pin or manifest evidence conflicts.
         """
         _check_catalog(catalog)
@@ -1000,7 +999,7 @@ class CatalogLock:
                 overlay,
                 views,
                 extension_policy,
-                filter_views=bool(self._extensions),
+                previous=self if self._extensions else None,
             )
         else:
             target = select_lock(catalog, formula, self._implementation)
@@ -1740,6 +1739,27 @@ def _contributing_manifests(
                 f"the manifest identity {identity!r} denotes two different manifests"
             )
     return manifests
+
+
+def _locked_extension_resources(catalog: Catalog, extensions: str) -> set[str]:
+    pending: list[CatalogRecord] = []
+    for row in json.loads(extensions):
+        identities = [row["target"]]
+        identities.extend(
+            requirement
+            for collection in row["collections"]
+            for requirement in collection["requirements"]
+        )
+        pending.extend(catalog.get(CatalogId.parse(identity)) for identity in identities)
+    records: dict[CatalogId, CatalogRecord] = {}
+    while pending:
+        record = pending.pop()
+        if record.id not in records:
+            records[record.id] = record
+            pending.extend(_dependencies(catalog, record, {}))
+    return {
+        str(identity) for identity, record in records.items() if isinstance(record, ResourceRecord)
+    }
 
 
 def _extension_document(catalog: Catalog, row: ResolvedExtensions) -> dict[str, object]:

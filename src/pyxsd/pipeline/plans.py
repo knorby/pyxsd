@@ -9,15 +9,9 @@ from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum, auto
 from graphlib import CycleError, TopologicalSorter
 from types import MappingProxyType, NoneType
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, TypeAlias, cast
+from typing import ClassVar, TypeAlias, cast
 
 from pyxsd.pipeline.errors import PlanDefinitionError
-
-if TYPE_CHECKING:
-    from pyxsd.catalog.extension_resolution import ResolvedExtensions
-    from pyxsd.catalog.overlays import ResolvedProfile
-    from pyxsd.catalog.registry import Catalog
-    from pyxsd.extension_policy import _PolicyInput
 
 __all__ = [
     "BindNode",
@@ -511,13 +505,6 @@ def _plan_identity(nodes: Mapping[str, PlanNode], terminal: str) -> str:
     return hashlib.sha256(payload.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
-class _CompiledExtensionSelection(NamedTuple):
-    profile: ResolvedProfile
-    policy: _PolicyInput
-    rows: tuple[ResolvedExtensions, ...]
-    evidence: str
-
-
 @dataclass(frozen=True, slots=True, init=False)
 class ProcessingPlan:
     """A checked, immutable graph of processing nodes with one terminal.
@@ -538,38 +525,9 @@ class ProcessingPlan:
     nodes: Mapping[str, PlanNode]
     terminal: str
     identity: str = field(init=False)
-    _extension_selection: _CompiledExtensionSelection | None = field(
-        init=False, repr=False, default=None, compare=False
-    )
 
     def __init__(self, nodes: Mapping[str, PlanNode], terminal: str) -> None:
         self._freeze(_normalize_node_table(nodes), terminal, {})
-
-    def _with_extension_selection(
-        self,
-        catalog: Catalog,
-        profile: ResolvedProfile,
-        policy: _PolicyInput,
-        rows: tuple[ResolvedExtensions, ...],
-    ) -> ProcessingPlan:
-        from pyxsd.catalog.lock import _extension_text
-
-        plan = type(self).__new__(type(self))
-        object.__setattr__(plan, "nodes", self.nodes)
-        object.__setattr__(plan, "terminal", self.terminal)
-        evidence = _extension_text(catalog, rows)
-        object.__setattr__(
-            plan,
-            "_extension_selection",
-            _CompiledExtensionSelection(profile, policy, rows, evidence),
-        )
-        identity = (
-            hashlib.sha256(f"{self.identity}\n{evidence}".encode()).hexdigest()
-            if evidence
-            else self.identity
-        )
-        object.__setattr__(plan, "identity", identity)
-        return plan
 
     @classmethod
     def _with_authored_gates(
@@ -596,7 +554,6 @@ class ProcessingPlan:
         object.__setattr__(self, "nodes", MappingProxyType(nodes))
         object.__setattr__(self, "terminal", terminal)
         object.__setattr__(self, "identity", _plan_identity(nodes, terminal))
-        object.__setattr__(self, "_extension_selection", None)
 
 
 def _group_matches_source(group: GroupNode, source: str, nodes: Mapping[str, PlanNode]) -> bool:

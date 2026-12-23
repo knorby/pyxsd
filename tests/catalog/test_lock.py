@@ -378,7 +378,7 @@ def test_read_order_and_existing_validator_messages():
         CatalogLock.from_json(json.dumps(doc))
     assert caught.value.pointer == "/lock_version"
     assert str(caught.value) == (
-        "unsupported lock version False; this pyxsd reads lock versions 1 and 2"
+        "unsupported lock version False; this pyxsd reads lock versions 1, 2 and 3"
     )
     doc["lock_version"] = 1
     with pytest.raises(CatalogLockError) as caught:

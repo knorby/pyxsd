@@ -12,9 +12,9 @@ from pyxsd.catalog.extension_resolution import (
     _SCHEMA_BINDING,
     ResolvedExtensions,
     _action_schema,
-    _op_identifiers,
+    _candidate_identifiers,
     _policy,
-    _rule_identifiers,
+    _scoped_exclude,
     _workflow,
 )
 from pyxsd.catalog.extensions import _profile_actions
@@ -482,6 +482,17 @@ class _Closure:
     extensions: tuple[ResolvedExtensions, ...]
 
 
+def _canonical_profile(
+    profile: ProfileRecord | ResolvedProfile,
+) -> tuple[ProfileRecord, CatalogId | ResolvedProfile]:
+    record = profile.profile if isinstance(profile, ResolvedProfile) else profile
+    if isinstance(profile, ResolvedProfile) and not (
+        profile.overlay_id in ("pipeline", "route") and profile.actions == record.actions
+    ):
+        return record, profile
+    return record, record.id
+
+
 def _profile_extensions(
     catalog: Catalog,
     profile: ProfileRecord | ResolvedProfile,
@@ -489,8 +500,7 @@ def _profile_extensions(
     path: tuple[CatalogId, ...] = (),
 ) -> tuple[ResolvedExtensions, ...]:
     """Resolve each validation action once, targeting workflow-wide choices by grammar."""
-    record = profile.profile if isinstance(profile, ResolvedProfile) else profile
-    ref = profile if isinstance(profile, ResolvedProfile) else profile.id
+    record, ref = _canonical_profile(profile)
     owners = (record.id, *path)
     declared = any(catalog.extension_index.selections_for(owner) for owner in owners)
     host = catalog.settings.extension_policy
@@ -506,6 +516,7 @@ def _profile_extensions(
     actions = [
         action for action in _profile_actions(record.actions).values() if action.kind == "validate"
     ]
+    resolved_actions = []
     for action in actions:
         target = _action_schema(catalog, record, action)
         binding = _SCHEMA_BINDING.get(target.language)
@@ -514,18 +525,24 @@ def _profile_extensions(
             for collection in catalog.extension_index.collections.values()
             if collection.target == target.id and collection.binding == binding
         )
-        available = {collection.key for collection in candidates}
-        for collection in candidates:
-            for operation in collection.inventory.operations:
-                available.update(_op_identifiers(collection.key, operation))
-            for names in _rule_identifiers(collection):
-                available.update(names)
+        available = _candidate_identifiers(candidates)
         matches = requested & available
         unmatched -= matches
+        resolved_actions.append((action, target, binding, candidates, available, matches))
+    if unmatched:
+        raise CatalogDefinitionError(
+            f"extension selection has no matching validation action for {', '.join(sorted(unmatched))}"
+        )
+    if declared and not actions:
+        raise CatalogDefinitionError(
+            f"extension selection for {record.id} has no validation action"
+        )
+    for action, target, binding, candidates, available, matches in resolved_actions:
+        scope = ExtensionScope(ref, action.id, path)
         policy = request
         if requested:
-            policy = (
-                replace(
+            if matches:
+                policy = replace(
                     raw,
                     collections=raw.collections
                     if raw.collections == "defaults"
@@ -533,12 +550,18 @@ def _profile_extensions(
                     operation_ids=tuple(name for name in raw.operation_ids if name in matches),
                     rule_ids=tuple(name for name in raw.rule_ids if name in matches),
                 )
-                if matches
-                else None
-            )
+            elif declared and _workflow(catalog, scope)[-1]:
+                policy = replace(
+                    raw,
+                    collections="defaults",
+                    operation_ids=(),
+                    rule_ids=(),
+                    operations="auto" if raw.operations == "selected" else raw.operations,
+                )
+            else:
+                continue
         if not declared and (policy is None or not candidates):
             continue
-        scope = ExtensionScope(ref, action.id, path)
         # An explicit choice of defaults opts in for unconfigured actions.
         if (
             policy is not None
@@ -552,17 +575,10 @@ def _profile_extensions(
                     policy, collections=tuple(key for key in defaults if key in available)
                 )
         result = catalog.extension_selection(scope, extension_policy=policy)
-        excluded_here = any(value in available for value in result.policy.exclude)
-        if binding is not None and (result.collections or excluded_here):
+        excluded = _scoped_exclude(result.policy.exclude, candidates)
+        result = replace(result, policy=replace(result.policy, exclude=excluded))
+        if binding is not None and (result.collections or excluded):
             selections.append(result)
-    if unmatched:
-        raise CatalogDefinitionError(
-            f"extension selection has no matching validation action for {', '.join(sorted(unmatched))}"
-        )
-    if declared and not actions:
-        raise CatalogDefinitionError(
-            f"extension selection for {record.id} has no validation action"
-        )
     return tuple(selections)
 
 
@@ -589,7 +605,15 @@ def _formula_extensions(
         return ()
 
     selections: list[ResolvedExtensions] = []
+    seen: set[tuple[object, ...]] = set()
     invocations: dict[tuple[CatalogId, ...], dict[str, ResolvedExtensions]] = {}
+
+    def add_rows(rows: tuple[ResolvedExtensions, ...]) -> None:
+        for row in rows:
+            scope = (row.target, row.action, row.owners, row.implementations)
+            if scope not in seen:
+                seen.add(scope)
+                selections.append(row)
 
     def select(
         active: ProfileRecord | None, path: tuple[CatalogId, ...], invocation: tuple[CatalogId, ...]
@@ -598,23 +622,29 @@ def _formula_extensions(
             if any(catalog.extension_index.selections_for(owner) for owner in path):
                 raise CatalogDefinitionError(f"extension selection for {path[-1]} needs a profile")
             if profile is not None:
-                selections.extend(_profile_extensions(catalog, profile, extension_policy))
+                add_rows(_profile_extensions(catalog, profile, extension_policy))
             elif _policy(extension_policy) != _OFF and extension_policy is not None:
                 raise CatalogDefinitionError("extension selection needs a validation profile")
             return
         scoped = profile if profile is not None and profile.base_id == active.id else active
         rows = _profile_extensions(catalog, scoped, extension_policy, path)
         by_action = {cast(str, row.action): row for row in rows}
-        previous = invocations.setdefault(invocation, by_action)
-        if previous.keys() != by_action.keys() or any(
+        previous = invocations.setdefault(invocation, {})
+        if any(
             (row.target, row.policy, row.collections)
-            != (previous[action].target, previous[action].policy, previous[action].collections)
+            != (
+                previous[action].target,
+                previous[action].policy,
+                previous[action].collections,
+            )
             for action, row in by_action.items()
+            if action in previous
         ):
             raise CatalogDefinitionError(
                 f"incompatible extension selections share validation actions in {active.id}"
             )
-        selections.extend(rows)
+        previous.update(by_action)
+        add_rows(rows)
 
     pending: list[
         tuple[CatalogId, tuple[CatalogId, ...], tuple[CatalogId, ...], ProfileRecord | None]

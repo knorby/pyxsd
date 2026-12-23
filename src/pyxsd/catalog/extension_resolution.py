@@ -454,6 +454,30 @@ def _rule_identifiers(collection: ExtensionCollection) -> Iterable[tuple[str, ..
     )
 
 
+def _candidate_identifiers(candidates: Sequence[ExtensionCollection]) -> set[str]:
+    identifiers = {candidate.key for candidate in candidates}
+    for candidate in candidates:
+        for operation in candidate.inventory.operations:
+            identifiers.update(_op_identifiers(candidate.key, operation))
+        for spellings in _rule_identifiers(candidate):
+            identifiers.update(spellings)
+    return identifiers
+
+
+def _scoped_exclude(
+    values: Iterable[str], candidates: Sequence[ExtensionCollection]
+) -> tuple[str, ...]:
+    identifiers = _candidate_identifiers(candidates)
+    keys = {candidate.key for candidate in candidates}
+    return tuple(
+        value
+        for value in values
+        if value in identifiers
+        or any(value.startswith(f"{key}#") for key in keys)
+        or any(identifier.startswith(f"{value}#") for identifier in identifiers)
+    )
+
+
 def _op_identifiers(key: str, operation: OperationSpec) -> tuple[str, ...]:
     return _member_identifiers("operation", operation.name, operation.selector.receiver, key)
 
@@ -573,7 +597,34 @@ def _selected_policy(
         )
 
     host = catalog.settings.extension_policy
-    raw = request if request is not None else host or _DEFAULT
+    host_scoped: ExtensionPolicy | None = None
+    neutral_collections = False
+    if host is not None:
+        compatible = {candidate.key for candidate in candidates}
+        if host.collections != "defaults":
+            host_keys = tuple(key for key in host.collections if key in compatible)
+            neutral_collections = not host_keys
+            host_scoped = replace(host, collections=host_keys)
+        else:
+            host_scoped = host
+        identifiers = _candidate_identifiers(candidates)
+        kept_operations = tuple(value for value in host.operation_ids if value in identifiers)
+        kept_rules = tuple(value for value in host.rule_ids if value in identifiers)
+        kept_exclude = _scoped_exclude(host.exclude, candidates)
+        if (
+            kept_operations != host.operation_ids
+            or kept_rules != host.rule_ids
+            or kept_exclude != host.exclude
+        ):
+            host_scoped = replace(
+                host_scoped,
+                operation_ids=kept_operations,
+                rule_ids=kept_rules,
+                exclude=kept_exclude,
+            )
+        if host.operations == "selected" and host.operation_ids and not kept_operations:
+            host_scoped = replace(host_scoped, operations="auto")
+    raw = request if request is not None else host_scoped or _DEFAULT
     if request is None and effective is not None:
         policy = effective
     else:
@@ -583,9 +634,10 @@ def _selected_policy(
     if effective is not None:
         policy = _constrain(policy, effective)
     if host is not None:
-        _check_collections(catalog, host.collections, target, binding)
-        host_floor = _expand(host, candidates, defaults)
-        if host.collections == "defaults":
+        assert host_scoped is not None
+        _check_collections(catalog, host_scoped.collections, target, binding)
+        host_floor = _expand(host_scoped, candidates, defaults)
+        if host.collections == "defaults" or neutral_collections:
             host_floor = replace(host_floor, collections="defaults")
         policy = _constrain(policy, host_floor)
     policy = replace(

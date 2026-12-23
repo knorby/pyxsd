@@ -1,5 +1,7 @@
 """Route selection is reproducible and does not activate other alternatives."""
 
+import json
+
 import pytest
 from tests.catalog.test_extension_locks import (
     CHILD,
@@ -21,6 +23,7 @@ from pyxsd import ExtensionPolicy
 from pyxsd.associations import AssociationCompiler
 from pyxsd.catalog import (
     CatalogId,
+    CatalogLock,
     CatalogResourcePolicy,
     FetchMode,
     ResourceCache,
@@ -42,6 +45,11 @@ from pyxsd.xdm.nodes import XdmDocument
 FORMAT = FormatRef(
     "application/octet-stream",
     catalog_id="catalog:demo/format/data@1",
+    representation="xdm-document",
+)
+CONVERTED = FormatRef(
+    "application/octet-stream",
+    catalog_id="catalog:demo/format/converted@1",
     representation="xdm-document",
 )
 
@@ -126,20 +134,17 @@ def test_blocked_implementation_cannot_substitute_another(tmp_path):
     assert provider.probes == probes
 
 
-def test_profile_compile_captures_policy_and_detects_a_different_run(tmp_path):
+def test_compile_rejects_selected_extensions_before_invoking_adapters(tmp_path):
     pipeline, document, _provider = setup(make_catalog(tmp_path))
     profile = CatalogId.parse(PROFILE)
-    report = ExtensionPolicy(collections=(KEY,), extension_validation="report")
-    enforce = ExtensionPolicy(collections=(KEY,), extension_validation="enforce")
-    first = pipeline.compile(profile, document=document, extension_policy=report)
-    second = pipeline.compile(profile, document=document, extension_policy=enforce)
-    assert first.identity != second.identity
-    with pytest.raises(PlanDefinitionError, match="differs from the compiled plan"):
-        pipeline.run(first, document, extension_policy=enforce)
-    with pytest.raises(PlanDefinitionError, match="extension-aware validation adapters"):
-        pipeline.run(first, document)
+    for mode in ("report", "enforce"):
+        policy = ExtensionPolicy(collections=(KEY,), extension_validation=mode)
+        with pytest.raises(PlanDefinitionError, match="extension-aware validation adapters"):
+            pipeline.compile(profile, document=document, extension_policy=policy)
     plain = pipeline.compile(profile, document=document)
     assert pipeline.run(plain, document, extension_policy="off").validity == "valid"
+    with pytest.raises(PlanDefinitionError, match="catalog-compiled profile"):
+        pipeline.run(plain, document, extension_policy=ExtensionPolicy(collections=(KEY,)))
 
 
 def test_programs_without_catalog_profiles_cannot_add_extensions(tmp_path):
@@ -171,6 +176,24 @@ def test_formula_can_use_caller_profile_when_no_profile_is_declared(tmp_path):
     assert extended.id != plain.id
 
 
+def test_repeated_sibling_rows_are_deduplicated_by_scope(tmp_path):
+    catalog = make_catalog(tmp_path, edit=without_profile, mixed=True)
+    pipeline, document, _ = setup(catalog)
+    request = ExtensionPolicy(collections=(KEY,))
+    (route,) = pipeline.routes(
+        document,
+        FORMAT,
+        source=FORMAT,
+        formula=FORMULA,
+        implementation=SECOND,
+        profile=CatalogId.parse(PROFILE),
+        extension_policy=request,
+    ).available
+    rows = pipeline._contexts[route.id].formula.extensions
+    assert len(rows) == 1
+    assert [(row.action, row.implementations) for row in rows] == [("check", ())]
+
+
 def test_on_demand_selected_route_acquires_only_its_extension_content(tmp_path):
     catalog = make_catalog(tmp_path, selections=(choose(CHILD, (SECOND_KEY,)),))
     url = "https://example.invalid/extension-data"
@@ -195,14 +218,9 @@ def test_generic_route_identity_uses_catalog_profile_selection(tmp_path):
     pipeline, document, provider = setup(make_catalog(tmp_path))
     profile = CatalogId.parse(PROFILE)
     selected = ExtensionPolicy(collections=(KEY,))
-    target = FormatRef(
-        "application/octet-stream",
-        catalog_id="catalog:demo/format/converted@1",
-        representation="xdm-document",
-    )
-    plain = pipeline.routes(document, target, source=FORMAT, profile=profile)
+    plain = pipeline.routes(document, CONVERTED, source=FORMAT, profile=profile)
     extended = pipeline.routes(
-        document, target, source=FORMAT, profile=profile, extension_policy=selected
+        document, CONVERTED, source=FORMAT, profile=profile, extension_policy=selected
     )
     (first,) = plain.available
     (second,) = extended.available
@@ -212,9 +230,54 @@ def test_generic_route_identity_uses_catalog_profile_selection(tmp_path):
     with pytest.raises(PlanDefinitionError, match="extension-aware validation adapters"):
         pipeline.run_route(second, document)
     probes = provider.probes
-    blocked = pipeline.routes(document, target, source=FORMAT, extension_policy=selected)
+    blocked = pipeline.routes(document, CONVERTED, source=FORMAT, extension_policy=selected)
     assert (
         blocked.blocked[0].remediation[0].summary
         == "extension selection needs a validation profile"
     )
     assert provider.probes == probes
+
+
+def test_pipeline_extension_evidence_matches_locks_for_plain_profiles(tmp_path):
+    catalog = make_catalog(tmp_path)
+    pipeline, document, _ = setup(catalog)
+    policy = ExtensionPolicy(collections=(KEY,))
+    lock = CatalogLock.create(catalog, FORMULA, implementation=FIRST, extension_policy=policy)
+    row = json.loads(lock.to_json())["extensions"][0]
+    assert row["overlay_sha256"] is None
+    (route,) = pipeline.routes(
+        document,
+        FORMAT,
+        source=FORMAT,
+        formula=FORMULA,
+        implementation=FIRST,
+        extension_policy=policy,
+    ).available
+    assert pipeline._contexts[route.id].formula.extensions[0].overlay_sha256 is None
+
+
+def test_blocked_route_identity_is_canonical_and_selection_errors_are_planning_errors(tmp_path):
+    pipeline, document, _ = setup(make_catalog(tmp_path))
+    selected = ExtensionPolicy(collections=(KEY,))
+    (blocked,) = pipeline.routes(
+        document, CONVERTED, source=FORMAT, extension_policy=selected
+    ).blocked
+    planner = pipeline._planner_required()
+    assert (
+        planner.route_identity(
+            document,
+            profile=None,
+            steps=blocked.steps,
+            target=CONVERTED,
+            extension_policy="off",
+        )
+        == blocked.id
+    )
+    with pytest.raises(RoutePlanningError, match="validation profile"):
+        planner.route_identity(
+            document,
+            profile=None,
+            steps=blocked.steps,
+            target=CONVERTED,
+            extension_policy=selected,
+        )
