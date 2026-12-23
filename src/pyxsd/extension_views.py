@@ -1,24 +1,34 @@
-"""Exact XML occurrence views and portable lexical reads."""
+"""Exact XML and native data occurrence views and portable lexical reads."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from functools import wraps
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from pyxsd._extension_selection import ExtensionSnapshot, _diagnostic, _winning_mixins
+from pyxsd._extension_selection import (
+    ExtensionSelector,
+    ExtensionSnapshot,
+    _diagnostic,
+    _winning_mixins,
+)
 from pyxsd._lexical import LexicalElement
 from pyxsd.exceptions import PyXSDError
-from pyxsd.locations import IssueLocation, PathStep
+from pyxsd.locations import DataLocation, IssueLocation, PathStep
 from pyxsd.namespaces import local_name
 from pyxsd.operations import ExtensionInventory, _class_dict, _member_inventory, _mro
-from pyxsd.schemaless.tree import _XmlPath
 from pyxsd.xsi import xsi_attr_key
 
 if TYPE_CHECKING:
     from pyxsd.document import Document
+    from pyxsd.extensions import Extensions
+    from pyxsd.schemaless.json_document import JsonDocument
+    from pyxsd.schemaless.toml_document import TomlDocument
+    from pyxsd.schemaless.tree import _XmlPath
+    from pyxsd.schemaless.yaml_document import YamlDocument
 
-__all__ = ["XmlView", "lexical_attribute"]
+__all__ = ["NativeLocation", "NativeView", "XmlView", "lexical_attribute"]
 
 
 class XmlView:
@@ -69,6 +79,8 @@ class XmlView:
         raise AttributeError("XML views are read-only")
 
     def _check_current(self) -> None:
+        from pyxsd.schemaless.tree import _XmlPath
+
         path = _XmlPath(tuple((step.name, step.index) for step in self._location.path))
         if (
             self._document.root is not self._root
@@ -127,7 +139,7 @@ class XmlView:
 _VIEW_ACCESSORS = frozenset(
     name for name, value in vars(XmlView).items() if isinstance(value, property)
 )
-_VIEW_PROTECTED = frozenset(name for name in vars(XmlView) if not name.startswith("__")) | {
+_VIEW_SPECIAL_METHODS = {
     "__class__",
     "__del__",
     "__delattr__",
@@ -137,6 +149,9 @@ _VIEW_PROTECTED = frozenset(name for name in vars(XmlView) if not name.startswit
     "__new__",
     "__setattr__",
 }
+_VIEW_PROTECTED = (
+    frozenset(name for name in vars(XmlView) if not name.startswith("__")) | _VIEW_SPECIAL_METHODS
+)
 
 
 def _check_xml_view_mixin(mixin: type, binding: str, selector: str) -> None:
@@ -246,6 +261,8 @@ def _new_view(document: Document, node: Any, path: tuple[PathStep, ...]) -> XmlV
 
 
 def _view_at(document: Document, address: str) -> XmlView:
+    from pyxsd.schemaless.tree import _XmlPath
+
     path = _XmlPath.parse(address)
     if path.attribute is not None:
         raise ValueError(f"invalid XML element address {address!r}: attributes are not elements")
@@ -283,6 +300,8 @@ class _XmlViewSelection:
     def __init__(
         self, snapshot: ExtensionSnapshot, direct_matches: Callable[[type], tuple[int, ...]]
     ) -> None:
+        from pyxsd.schemaless.tree import _XmlPath
+
         self.snapshot = snapshot
         self.direct_matches = direct_matches
         self._paths = tuple(
@@ -309,20 +328,204 @@ class _XmlViewSelection:
         return tuple(index for index, selector in self._paths if selector.matches(path, None))
 
     def class_for(self, path: tuple[PathStep, ...]) -> type[XmlView]:
-        entries = self.snapshot.registrations
-        indices = self.matches(path)
-        if not indices:
-            return XmlView
-        mixins = _winning_mixins(entries[index] for index in reversed(indices))
-        key = tuple(map(id, mixins))
-        if key not in self._classes:
+        return _occurrence_view_class(
+            "XmlOccurrenceView", XmlView, self.snapshot, self.matches(path), self._classes
+        )
+
+
+_View = TypeVar("_View")
+
+
+def _occurrence_view_class(
+    name: str,
+    base: type[_View],
+    snapshot: ExtensionSnapshot,
+    indices: tuple[int, ...],
+    cache: dict[tuple[int, ...], type[_View]],
+) -> type[_View]:
+    if not indices:
+        return base
+    entries = snapshot.registrations
+    mixins = _winning_mixins(entries[index] for index in reversed(indices))
+    key = tuple(map(id, mixins))
+    if key not in cache:
+        try:
+            cls = type(name, (*mixins, base), {"__slots__": ()})
+        except TypeError as exc:
+            selectors = ", ".join(entries[index].selector._label() for index in indices)
+            reason = " ".join(str(exc).split())
+            raise PyXSDError(_diagnostic(snapshot.binding, "load", selectors, reason)) from exc
+        return cache.setdefault(key, cls)
+    return cache[key]
+
+
+@dataclass(frozen=True)
+class NativeLocation(DataLocation):
+    """An exact RFC 6901 occurrence in a native JSON, TOML, or YAML document.
+
+    ``document_index`` is the zero-based YAML stream member index (also ``0``
+    for single-document YAML) and ``None`` for JSON and TOML. The empty
+    ``pointer`` identifies the whole value of that member or document.
+    """
+
+    document_index: int | None = None
+
+
+class NativeView:
+    """A read-only receiver for the exact occurrence selected by ``view_at``.
+
+    Methods are attached to the address, even if another address reaches an
+    equal value or the same YAML alias target. :meth:`value` reads the data
+    through its owning document and returns independent copies of containers.
+    """
+
+    __slots__ = ("_document", "_location")
+
+    _document: JsonDocument | TomlDocument | YamlDocument
+    _location: NativeLocation
+
+    def __init__(
+        self, document: JsonDocument | TomlDocument | YamlDocument, location: NativeLocation
+    ) -> None:
+        object.__setattr__(self, "_document", document)
+        object.__setattr__(self, "_location", location)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("native views are read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("native views are read-only")
+
+    @property
+    def document(self) -> JsonDocument | TomlDocument | YamlDocument:
+        """The native document that owns this occurrence."""
+        return self._document
+
+    @property
+    def location(self) -> NativeLocation:
+        """The source and exact occurrence address, including YAML member index."""
+        return self._location
+
+    @property
+    def pointer(self) -> str:
+        """The exact RFC 6901 pointer relative to this document's root."""
+        return self._location.pointer
+
+    def value(self, *, typed: bool = False) -> Any:
+        """Read the native value or apply the owning JSON or TOML type policy.
+
+        YAML has no typed reads; passing ``typed=True`` for it raises
+        :exc:`TypeError`. JSON and TOML use their current policies and propagate
+        scalar errors from their ``value_at`` methods.
+        """
+        if not typed:
+            return self._document.value_at(self.pointer)
+
+        from pyxsd.schemaless.yaml_document import YamlDocument
+
+        if isinstance(self._document, YamlDocument):
+            raise TypeError("YAML views do not support typed reads")
+        return self._document.value_at(self.pointer, typed=True)
+
+
+_NATIVE_VIEW_PROTECTED = (
+    frozenset(name for name in vars(NativeView) if not name.startswith("__"))
+    | _VIEW_SPECIAL_METHODS
+)
+
+
+class _NativeViewSelection:
+    """Exact pointer selectors and a class cache for one frozen native selection."""
+
+    def __init__(self, snapshot: ExtensionSnapshot) -> None:
+        self.snapshot = snapshot
+        self._classes: dict[tuple[int, ...], type[NativeView]] = {}
+        self._required: dict[str, ExtensionSelector] = {}
+        pointers: dict[str, list[int]] = {}
+        for index, entry in enumerate(snapshot.registrations):
+            selector = entry.selector
+            if selector.kind != "for_pointer":
+                continue
+            for owner in _mro(entry.mixin)[:-1]:
+                if names := _NATIVE_VIEW_PROTECTED.intersection(_class_dict(owner)):
+                    raise PyXSDError(
+                        _diagnostic(
+                            snapshot.binding,
+                            "load",
+                            selector._label(),
+                            f"protected native view names: {sorted(names)}",
+                        )
+                    )
+            pointer = cast(str, selector.arguments[0])
+            pointers.setdefault(pointer, []).append(index)
+            if selector.required:
+                self._required.setdefault(pointer, selector)
+        self._pointers = {pointer: tuple(indices) for pointer, indices in pointers.items()}
+
+    def validate_required(self, select: Callable[[str], object]) -> None:
+        for pointer, selector in self._required.items():
             try:
-                cls = type("XmlOccurrenceView", (*mixins, XmlView), {"__slots__": ()})
-            except TypeError as exc:
-                selectors = ", ".join(entries[index].selector._label() for index in indices)
-                reason = " ".join(str(exc).split())
+                select(pointer)
+            except ValueError as exc:
                 raise PyXSDError(
-                    _diagnostic(self.snapshot.binding, "load", selectors, reason)
+                    _diagnostic(
+                        self.snapshot.binding,
+                        "load",
+                        selector._label(),
+                        "no required occurrence matched",
+                    )
                 ) from exc
-            return self._classes.setdefault(key, cast("type[XmlView]", cls))
-        return self._classes[key]
+
+    def matches(self, pointer: str) -> tuple[int, ...]:
+        return self._pointers.get(pointer, ())
+
+    def class_for(self, pointer: str) -> type[NativeView]:
+        return _occurrence_view_class(
+            "NativeOccurrenceView", NativeView, self.snapshot, self.matches(pointer), self._classes
+        )
+
+
+def _snapshot_native_extensions(
+    extensions: Extensions | None, binding: str
+) -> _NativeViewSelection | None:
+    if extensions is None:
+        return None
+    from pyxsd.extensions import Extensions
+
+    if not isinstance(extensions, Extensions):
+        raise TypeError("extensions must be an Extensions value or None")
+    return _NativeViewSelection(extensions.snapshot(binding))
+
+
+def _attach_native_extensions(
+    document: JsonDocument | TomlDocument | YamlDocument,
+    selection: _NativeViewSelection | None,
+) -> None:
+    if selection is not None:
+        selection.validate_required(document._select)
+    document._native_extensions = selection
+
+
+def _native_view_at(
+    document: JsonDocument | TomlDocument | YamlDocument,
+    pointer: str,
+    *,
+    document_index: int | None = None,
+) -> NativeView:
+    document._select(pointer)
+    selection = document._native_extensions
+    cls = NativeView if selection is None else selection.class_for(pointer)
+    return cls(document, NativeLocation(document.source, pointer, document_index=document_index))
+
+
+def _native_methods_at(
+    document: JsonDocument | TomlDocument | YamlDocument, pointer: str
+) -> ExtensionInventory:
+    view = document.view_at(pointer)
+    selection = document._native_extensions
+    if selection is None:
+        return _EMPTY_INVENTORY
+    return _member_inventory(
+        selection.snapshot.registrations,
+        ((_mro(type(view)), selection.matches(pointer)),),
+    )

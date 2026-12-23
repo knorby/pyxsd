@@ -6,6 +6,7 @@ so the native XML, native JSON, native TOML, and explicit mapping paths have
 no optional import.
 """
 
+from pyxsd.extension_views import NativeLocation, NativeView
 from pyxsd.schemaless.document import SchemalessDocument
 from pyxsd.schemaless.errors import (
     JsonLimitError,
@@ -52,7 +53,9 @@ __all__ = [
     "JsonSchemaError",
     "MappingRule",
     "NativeJsonValue",
+    "NativeLocation",
     "NativeTomlValue",
+    "NativeView",
     "NativeYamlValue",
     "NodeMapping",
     "PathProfile",
