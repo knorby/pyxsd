@@ -17,7 +17,7 @@ spelling, and the untyped data export never change because of a policy.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import IO, TYPE_CHECKING, Any, Literal, overload
 
 from pyxsd.exceptions import ValidationError
@@ -35,6 +35,7 @@ from pyxsd.schemaless.json_values import (
     JsonLimits,
     NativeJsonValue,
     _AliasExpansion,
+    _container_items,
     _copy_alias_data,
     copy_native_data,
     decode_json,
@@ -46,6 +47,7 @@ from pyxsd.schemaless.json_xdm import (
     _scalar_text,
     _ScalarValue,
     _schema_scalar_text,
+    escape_pointer_segment,
     json_to_xdm,
 )
 from pyxsd.schemaless.types import (
@@ -63,7 +65,7 @@ from pyxsd.xsd_data_types import qname_context
 if TYPE_CHECKING:
     from referencing.jsonschema import SchemaRegistry
 
-    from pyxsd.extension_views import NativeView, _NativeViewSelection
+    from pyxsd.extension_views import AppliedSchema, NativeView, _NativeViewSelection
     from pyxsd.extensions import Extensions
     from pyxsd.operations import ExtensionInventory
     from pyxsd.resource_policy import ResourcePolicy
@@ -432,6 +434,52 @@ class JsonDocument:
             return ()
         return self._applied_schema.occurrences_at(pointer)
 
+    def _schema_applications_at(self, pointer: str) -> tuple[tuple[AppliedSchema, ...], bool]:
+        if self._applied_schema is None or not self.is_valid:
+            return (), False
+        occurrences = self._applied_schema.occurrences_at(pointer)
+        if self._applied_schema.has_application_gaps(pointer):
+            return (), False
+        applications = dict.fromkeys(
+            occurrence._application
+            for occurrence in occurrences
+            if occurrence._application is not None
+        )
+        return tuple(applications), True
+
+    def _missing_schema_applications(
+        self, required: set[AppliedSchema]
+    ) -> tuple[set[AppliedSchema], bool]:
+        if self._applied_schema is None or not self.is_valid:
+            return required, False
+        self._check_alias_expansion()
+        complete = True
+        for pointer in self._occurrence_pointers():
+            applications, covered = self._schema_applications_at(pointer)
+            required.difference_update(applications)
+            complete &= covered
+            if not required:
+                break
+        return required, complete
+
+    def _occurrence_pointers(self) -> Iterator[str]:
+        """Visit occurrences in document order without copying native containers."""
+        yield ""
+        stack = (
+            [("", _container_items(self._value))] if isinstance(self._value, (dict, list)) else []
+        )
+        while stack:
+            parent, members = stack[-1]
+            try:
+                key, value = next(members)
+            except StopIteration:
+                stack.pop()
+                continue
+            pointer = f"{parent}/{escape_pointer_segment(str(key))}"
+            yield pointer
+            if isinstance(value, (dict, list)):
+                stack.append((pointer, _container_items(value)))
+
     def _schema_candidates(self, pointer: str, value: _ScalarValue) -> tuple[str, ...]:
         return tuple(
             dict.fromkeys(
@@ -607,8 +655,10 @@ def from_json(
     and unsupported or rejected values keep their native interpretation.
 
     *extensions* freezes the JSON selection before reading input and binds
-    mixins to exact pointers on :meth:`JsonDocument.view_at`. An absent required
-    pointer raises :class:`~pyxsd.PyXSDError` at load.
+    mixins to exact pointers or proven schema applications on
+    :meth:`JsonDocument.view_at`. A required selector with no proven match
+    raises :class:`~pyxsd.PyXSDError` at load; incomplete schema coverage is
+    reported separately from a definite miss.
     """
     selection = _snapshot_native_extensions(extensions, "json")
     source_name = _source_name(source)
@@ -660,6 +710,8 @@ def _build_document(
         )
         document._report, document._applied_schema = guidance._evaluate(value)
     _attach_native_extensions(document, selection)
+    if selection is not None:
+        selection.validate_required_schemas(document)
     return document
 
 

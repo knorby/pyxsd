@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from pyxsd.schemaless.tree import _XmlPath
     from pyxsd.schemaless.yaml_document import YamlDocument
 
-__all__ = ["NativeLocation", "NativeView", "XmlView", "lexical_attribute"]
+__all__ = ["AppliedSchema", "NativeLocation", "NativeView", "XmlView", "lexical_attribute"]
 
 
 class XmlView:
@@ -371,6 +371,19 @@ class NativeLocation(DataLocation):
     document_index: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class AppliedSchema:
+    """The exact address of a schema applied to a JSON occurrence.
+
+    ``resource`` is the resolved, fragment-free resource identifier (``None``
+    for an anonymous root). ``schema_pointer`` is an RFC 6901 pointer relative
+    to that resource's root.
+    """
+
+    resource: str | None
+    schema_pointer: str
+
+
 class NativeView:
     """A read-only receiver for the exact occurrence selected by ``view_at``.
 
@@ -403,13 +416,42 @@ class NativeView:
 
     @property
     def location(self) -> NativeLocation:
-        """The source and exact occurrence address, including YAML member index."""
+        """The exact occurrence address, including YAML member index.
+
+        For JSON, the location includes a schema pointer when exactly one
+        schema identity is proven. See :attr:`applied_schemas` for all identities.
+        """
+        applications = self.applied_schemas
+        if len(applications) == 1:
+            return replace(self._location, schema_pointer=applications[0].schema_pointer)
         return self._location
 
     @property
     def pointer(self) -> str:
         """The exact RFC 6901 pointer relative to this document's root."""
         return self._location.pointer
+
+    @property
+    def applied_schemas(self) -> tuple[AppliedSchema, ...]:
+        """Return distinct JSON Schema applications in guidance order.
+
+        Invalid JSON, unavailable or incomplete guidance, and non-JSON views
+        yield an empty tuple. See :attr:`schema_coverage_complete` to tell an
+        incomplete result from a definite absence of applications.
+        """
+        return self._schema_evidence()[0]
+
+    @property
+    def schema_coverage_complete(self) -> bool:
+        """Whether application guidance for this exact JSON pointer is complete."""
+        return self._schema_evidence()[1]
+
+    def _schema_evidence(self) -> tuple[tuple[AppliedSchema, ...], bool]:
+        from pyxsd.schemaless.json_document import JsonDocument
+
+        if isinstance(self._document, JsonDocument):
+            return self._document._schema_applications_at(self.pointer)
+        return (), False
 
     def value(self, *, typed: bool = False) -> Any:
         """Read the native value or apply the owning JSON or TOML type policy.
@@ -435,17 +477,17 @@ _NATIVE_VIEW_PROTECTED = (
 
 
 class _NativeViewSelection:
-    """Exact pointer selectors and a class cache for one frozen native selection."""
+    """Pointer and schema selectors and a class cache for one frozen selection."""
 
     def __init__(self, snapshot: ExtensionSnapshot) -> None:
         self.snapshot = snapshot
         self._classes: dict[tuple[int, ...], type[NativeView]] = {}
         self._required: dict[str, ExtensionSelector] = {}
+        self._required_schemas: dict[AppliedSchema, ExtensionSelector] = {}
         pointers: dict[str, list[int]] = {}
+        schemas: dict[AppliedSchema, list[int]] = {}
         for index, entry in enumerate(snapshot.registrations):
             selector = entry.selector
-            if selector.kind != "for_pointer":
-                continue
             for owner in _mro(entry.mixin)[:-1]:
                 if names := _NATIVE_VIEW_PROTECTED.intersection(_class_dict(owner)):
                     raise PyXSDError(
@@ -456,11 +498,19 @@ class _NativeViewSelection:
                             f"protected native view names: {sorted(names)}",
                         )
                     )
-            pointer = cast(str, selector.arguments[0])
-            pointers.setdefault(pointer, []).append(index)
-            if selector.required:
-                self._required.setdefault(pointer, selector)
+            if selector.kind == "for_pointer":
+                pointer = cast(str, selector.arguments[0])
+                pointers.setdefault(pointer, []).append(index)
+                if selector.required:
+                    self._required.setdefault(pointer, selector)
+            else:
+                resource, pointer = cast(tuple[str | None, str], selector.arguments)
+                application = AppliedSchema(resource, pointer)
+                schemas.setdefault(application, []).append(index)
+                if selector.required:
+                    self._required_schemas.setdefault(application, selector)
         self._pointers = {pointer: tuple(indices) for pointer, indices in pointers.items()}
+        self._schemas = {application: tuple(indices) for application, indices in schemas.items()}
 
     def validate_required(self, select: Callable[[str], object]) -> None:
         for pointer, selector in self._required.items():
@@ -476,12 +526,39 @@ class _NativeViewSelection:
                     )
                 ) from exc
 
-    def matches(self, pointer: str) -> tuple[int, ...]:
-        return self._pointers.get(pointer, ())
+    def validate_required_schemas(self, document: JsonDocument) -> None:
+        if not self._required_schemas:
+            return
+        missing, complete = document._missing_schema_applications(set(self._required_schemas))
+        for application, selector in self._required_schemas.items():
+            if application in missing:
+                reason = (
+                    "no required occurrence matched"
+                    if complete
+                    else "JSON Schema application coverage is incomplete; required match unproven"
+                )
+                raise PyXSDError(_diagnostic("json", "load", selector._label(), reason))
 
-    def class_for(self, pointer: str) -> type[NativeView]:
+    def matches(
+        self, document: JsonDocument | TomlDocument | YamlDocument, pointer: str
+    ) -> tuple[int, ...]:
+        pointers = self._pointers.get(pointer, ())
+        if not self._schemas:
+            return pointers
+        applications, _ = cast("JsonDocument", document)._schema_applications_at(pointer)
+        return tuple(
+            sorted((*pointers, *(i for item in applications for i in self._schemas.get(item, ()))))
+        )
+
+    def class_for(
+        self, document: JsonDocument | TomlDocument | YamlDocument, pointer: str
+    ) -> type[NativeView]:
         return _occurrence_view_class(
-            "NativeOccurrenceView", NativeView, self.snapshot, self.matches(pointer), self._classes
+            "NativeOccurrenceView",
+            NativeView,
+            self.snapshot,
+            self.matches(document, pointer),
+            self._classes,
         )
 
 
@@ -514,7 +591,7 @@ def _native_view_at(
 ) -> NativeView:
     document._select(pointer)
     selection = document._native_extensions
-    cls = NativeView if selection is None else selection.class_for(pointer)
+    cls = NativeView if selection is None else selection.class_for(document, pointer)
     return cls(document, NativeLocation(document.source, pointer, document_index=document_index))
 
 
@@ -527,5 +604,5 @@ def _native_methods_at(
         return _EMPTY_INVENTORY
     return _member_inventory(
         selection.snapshot.registrations,
-        ((_mro(type(view)), selection.matches(pointer)),),
+        ((_mro(type(view)), selection.matches(document, pointer)),),
     )
