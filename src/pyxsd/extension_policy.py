@@ -80,9 +80,10 @@ class ExtensionPolicy:
         """Whether a published *operation_id* is enabled by this policy.
 
         If supplied, *collection* is its revision-qualified collection key;
-        operation includes and exclusions may name ``collection#operation``.
-        Set *default* to false for an operation offered only by explicit
-        inclusion. Bound registry operations are defaults.
+        operation includes and exclusions may name either ``operation`` or
+        ``collection@revision#operation``. Set *default* to false for an
+        operation offered only by explicit inclusion. Bound registry
+        operations are defaults.
         This does not establish host authorization or a matching receiver.
         """
         identifiers = (

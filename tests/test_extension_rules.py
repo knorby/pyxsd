@@ -449,20 +449,23 @@ def test_selected_operations_and_revisioned_rules_are_independent():
     assert isinstance(described.rules[0], ExtensionRule)
     assert described.rules[0].qualified_id == "sample:package@1#quality"
     assert described.rules[2].selector is None
-    with pytest.raises(ValueError, match="ambiguous published operation"):
-        from_json(
-            "12",
-            extensions=all_extensions,
-            extension_policy=ExtensionPolicy(operation_ids=("read",)),
-        )
+    assert [(op.name, op.registration) for op in described.operations] == [
+        ("also_read", 1),
+        ("read", 1),
+    ]
+    bare = from_json(
+        "12",
+        extensions=all_extensions,
+        extension_policy=ExtensionPolicy(operation_ids=("read",)),
+    )
+    assert [op.name for op in bare.methods_at("").operations] == ["also_read", "read"]
     doc = from_json(
         "12",
         extensions=all_extensions,
         extension_policy=ExtensionPolicy(
-            "selected",
+            "off",
             "enforce",
             ("sample:package@1",),
-            operation_ids=("sample:package@1#read",),
             rule_ids=("sample:package@1#quality",),
         ),
     )
@@ -1200,6 +1203,81 @@ def test_rule_identity_components_cannot_contain_delimiters(collection, revision
         Extensions(collection=collection, revision=revision)
     with pytest.raises(ValueError, match="reserved"):
         validation_rule("a#b")
+
+
+def test_operation_includes_reject_ambiguous_published_definitions():
+    class First:
+        @operation
+        def shared(self) -> int:
+            return 1
+
+    class Second:
+        @operation
+        def shared(self) -> int:
+            return 2
+
+    primary = Extensions(collection="c1", revision="1")
+    primary.for_pointer("", mixin=First)
+    secondary = Extensions(collection="c2", revision="1")
+    secondary.for_pointer("/other", mixin=Second)
+    combined = Extensions()
+    combined.include(primary)
+    combined.include(secondary)
+    assert len(combined.describe().operations) == 2
+    with pytest.raises(ValueError, match=r"ambiguous published operation 'shared'"):
+        from_json(
+            "{}",
+            extensions=combined,
+            extension_policy=ExtensionPolicy(operation_ids=("shared",)),
+        )
+
+
+def test_operation_includes_ignore_undecorated_overrides():
+    class Base:
+        @operation
+        def foo(self) -> int:
+            return 1
+
+    class Sub(Base):
+        def foo(self):
+            return 2
+
+    extensions = Extensions(collection="c2", revision="1")
+    extensions.for_pointer("", mixin=Sub)
+    assert extensions.describe().operations == ()
+    with pytest.raises(ValueError, match=r"unknown published operation 'c2@1#foo'"):
+        from_json(
+            "{}",
+            extensions=extensions,
+            extension_policy=ExtensionPolicy(operation_ids=("c2@1#foo",)),
+        )
+
+
+def test_operation_includes_resolve_only_published_overrides():
+    class Base:
+        @operation
+        def foo(self) -> int:
+            return 1
+
+    class Sub(Base):
+        def foo(self):
+            return 2
+
+    primary = Extensions(collection="c1", revision="1")
+    primary.for_pointer("", mixin=Base)
+    secondary = Extensions(collection="c2", revision="1")
+    secondary.for_pointer("/sub", mixin=Sub)
+    combined = Extensions()
+    combined.include(primary)
+    combined.include(secondary)
+    described = combined.describe()
+    assert [(op.name, op.registration) for op in described.operations] == [("foo", 0)]
+    doc = from_json(
+        '{"sub":{}}',
+        extensions=combined,
+        extension_policy=ExtensionPolicy("auto", "off", operation_ids=("foo",)),
+    )
+    assert [op.name for op in doc.methods_at("").operations] == ["foo"]
 
 
 def test_floor_limits_selected_operations_collections_and_exclusions():

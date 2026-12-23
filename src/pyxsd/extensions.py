@@ -19,7 +19,7 @@ from pyxsd.exceptions import PyXSDError
 from pyxsd.extension_policy import ExtensionPolicy, _id_component
 from pyxsd.extension_validation import _make_rule, _mixin_rules, _Rule
 from pyxsd.namespaces import clark, local_name, local_part, namespace_of
-from pyxsd.operations import ExtensionInventory, _class_dict, _inventory, _is_operation, _mro
+from pyxsd.operations import ExtensionInventory, _inventory, _is_operation, _mro
 from pyxsd.schema_context import active_report
 from pyxsd.validation import IssueSeverity, ValidationIssue, report_or_log
 
@@ -103,12 +103,9 @@ class Extensions:
 
     def _check_operation_includes(self, policy: ExtensionPolicy) -> None:
         declared: dict[str, set[str]] = {}
-        for entry, (collection, revision) in zip(self._entries, self._origins, strict=True):
-            key = f"{collection}@{revision}"
-            for owner in _mro(entry.mixin)[:-1]:
-                for name, member in _class_dict(owner).items():
-                    if not name.startswith("_") and _is_operation(member):
-                        declared.setdefault(name, set()).add(key)
+        for operation in _inventory(tuple(self._entries)).operations:
+            collection, revision = self._origins[operation.registration]
+            declared.setdefault(operation.name, set()).add(f"{collection}@{revision}")
         for requested in policy.operation_ids:
             collection, delimiter, local = requested.rpartition("#")
             candidates = declared.get(local, set())
