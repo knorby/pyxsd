@@ -21,6 +21,8 @@ from collections.abc import Iterator, Mapping
 from typing import IO, TYPE_CHECKING, Any, Literal, overload
 
 from pyxsd.exceptions import ValidationError
+from pyxsd.extension_policy import ExtensionPolicy, _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation, _ValidationOwner
 from pyxsd.extension_views import (
     _attach_native_extensions,
     _native_methods_at,
@@ -118,7 +120,7 @@ def _typed_scalar(
         ) from exc
 
 
-class JsonDocument:
+class JsonDocument(_ValidationOwner):
     """One native JSON value with an optional JSON Schema validation report.
 
     ``source`` is the recorded input name (``"<memory>"`` for anonymous text,
@@ -134,6 +136,7 @@ class JsonDocument:
     _types: TypePolicy
     _report: ValidationReport
     _applied_schema: _AppliedSchema | None = None
+    _has_json_schema: bool = False
     _format_typing: bool = False
     _alias_expansion: _AliasExpansion | None = None
     _native_extensions: _NativeViewSelection | None = None
@@ -174,6 +177,9 @@ class JsonDocument:
     def report(self) -> ValidationReport:
         """The document's report, empty when built without JSON Schema guidance."""
         return self._report
+
+    def _extension_base_report(self) -> ValidationReport | None:
+        return self._report if self._has_json_schema else None
 
     @property
     def is_valid(self) -> bool:
@@ -573,6 +579,7 @@ def from_data(
     format_assertion: bool = False,
     format_typing: bool = False,
     extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> JsonDocument:
     """Copy host data into a new native JSON document.
 
@@ -588,6 +595,7 @@ def from_data(
     :meth:`~pyxsd.schemaless.types.TypePolicy.native`, which preserves every
     native scalar kind. For schema and pointer view options, see :func:`from_json`.
     """
+    policy = _resolve_policy(extension_policy, registered=extensions is not None)
     selection = _snapshot_native_extensions(extensions, "json")
     data = copy_native_data(value, limits=limits)
     return _build_document(
@@ -602,6 +610,7 @@ def from_data(
         format_assertion,
         format_typing,
         selection,
+        policy,
     )
 
 
@@ -617,6 +626,7 @@ def from_json(
     format_assertion: bool = False,
     format_typing: bool = False,
     extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> JsonDocument:
     """Decode JSON text, bytes, or a stream into a new native JSON document.
 
@@ -659,7 +669,10 @@ def from_json(
     :meth:`JsonDocument.view_at`. A required selector with no proven match
     raises :class:`~pyxsd.PyXSDError` at load; incomplete schema coverage is
     reported separately from a definite miss.
+    *extension_policy* controls published operations and additive validation.
+    JSON Schema diagnostics remain in :attr:`JsonDocument.report`.
     """
+    policy = _resolve_policy(extension_policy, registered=extensions is not None)
     selection = _snapshot_native_extensions(extensions, "json")
     source_name = _source_name(source)
     try:
@@ -678,6 +691,7 @@ def from_json(
         format_assertion,
         format_typing,
         selection,
+        policy,
     )
 
 
@@ -693,6 +707,7 @@ def _build_document(
     format_assertion: bool,
     format_typing: bool,
     selection: _NativeViewSelection | None,
+    policy: ExtensionPolicy,
 ) -> JsonDocument:
     document = JsonDocument._from_owned(value, source=source, types=types)
     document._format_typing = format_typing
@@ -709,9 +724,16 @@ def _build_document(
             format_assertion=format_assertion,
         )
         document._report, document._applied_schema = guidance._evaluate(value)
+        document._has_json_schema = True
     _attach_native_extensions(document, selection)
     if selection is not None:
         selection.validate_required_schemas(document)
+    _attach_validation(
+        document,
+        None if selection is None else selection.snapshot,
+        policy,
+        typed=document._applied_schema is not None,
+    )
     return document
 
 

@@ -19,6 +19,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import IO, TYPE_CHECKING, Any
 
+from pyxsd.extension_policy import _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation, _ValidationOwner
 from pyxsd.extension_views import (
     _attach_native_extensions,
     _native_methods_at,
@@ -76,7 +78,7 @@ class _TomlPointerError(TypeError, ValueError):
         self.code = code
 
 
-class TomlDocument:
+class TomlDocument(_ValidationOwner):
     """One native TOML root table with pointer, data, TOML, and XDM views.
 
     ``source`` is the recorded input name: a stream's string ``name``, or
@@ -469,6 +471,7 @@ def from_toml(
     limits: TomlLimits | None = None,
     types: TypePolicy | None = None,
     extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> TomlDocument:
     """Decode TOML text, bytes, or a stream into a new native TOML document.
 
@@ -489,17 +492,25 @@ def from_toml(
     *extensions* freezes the TOML selection before reading input and binds
     mixins to exact pointers on :meth:`TomlDocument.view_at`. An absent required
     pointer raises :class:`~pyxsd.PyXSDError` at load.
+    *extension_policy* controls published operations and additive validation.
+    A TOML document has no base schema verdict.
 
     :raises TomlParseError: The text is malformed, has a duplicate key or an
         integer outside the signed 64-bit range, or is not UTF-8.
     :raises TomlLimitError: The input exceeds a byte, depth, or value budget,
         or is too deeply nested for the host parser.
     """
+    policy = _resolve_policy(extension_policy, registered=extensions is not None)
     selection = _snapshot_native_extensions(extensions, "toml")
     source_name = _source_name(source)
     value = _decode_toml(source, limits, source_name)
     document = TomlDocument._from_owned(value, source=source_name, types=types)
     _attach_native_extensions(document, selection)
+    _attach_validation(
+        document,
+        None if selection is None else selection.snapshot,
+        policy,
+    )
     return document
 
 
@@ -509,6 +520,7 @@ def from_toml_data(
     limits: TomlLimits | None = None,
     types: TypePolicy | None = None,
     extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> TomlDocument:
     """Copy host data into a new native TOML document.
 
@@ -524,9 +536,15 @@ def from_toml_data(
     :raises TomlParseError: A value is outside the native TOML model.
     :raises TomlLimitError: The data exceeds ``max_depth`` or ``max_values``.
     """
+    policy = _resolve_policy(extension_policy, registered=extensions is not None)
     selection = _snapshot_native_extensions(extensions, "toml")
     document = TomlDocument(value, limits=limits, types=types)
     _attach_native_extensions(document, selection)
+    _attach_validation(
+        document,
+        None if selection is None else selection.snapshot,
+        policy,
+    )
     return document
 
 

@@ -21,6 +21,7 @@ from typing import IO, TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError, ValidationError
+from pyxsd.extension_validation import _ValidationOwner
 from pyxsd.locations import IssueLocation, NodeLookup, ParseProvenance
 from pyxsd.tree import iter_tree
 from pyxsd.validation import ValidationReport
@@ -56,7 +57,7 @@ def write_tree(root: Any, output: str | Path | os.PathLike[str] | IO[str]) -> No
     logger.debug("Data sent to the writer...")
 
 
-class Document:
+class Document(_ValidationOwner):
     """A schema-bound instance document: the interaction hub.
 
     ``schema`` is ``None`` for a schemaless document. Schema-dependent
@@ -138,6 +139,36 @@ class Document:
     def report(self) -> ValidationReport:
         """The merged report: schema-phase issues, then instance-phase."""
         return self._report
+
+    def _extension_base_report(self) -> ValidationReport | None:
+        return self.report if self.schema is not None else None
+
+    def _location_token(self) -> object:
+        if self._provenance is not None:
+            return self._provenance._location_owner
+        from pyxsd._lexical.tree import LexicalElement
+
+        if isinstance(self.root, LexicalElement):
+            source = self.root.source_location
+            if source is not None and source._owner is not None:
+                return source._owner
+        return super()._location_token()
+
+    def _extension_freshness(self) -> Callable[[], bool]:
+        from pyxsd.xdm.document import _bound_snapshot, _InvalidBoundTree
+
+        baseline, nodes = _bound_snapshot(self.root)
+
+        def current() -> bool:
+            try:
+                signature, live_nodes = _bound_snapshot(self.root)
+            except _InvalidBoundTree:
+                return False
+            return signature == baseline and all(
+                original is live for original, live in zip(nodes, live_nodes, strict=True)
+            )
+
+        return current
 
     @property
     def is_valid(self) -> bool:
@@ -335,13 +366,15 @@ class Document:
         from pyxsd.schema_base import SchemaBase
 
         if isinstance(root, SchemaBase):
-            return Document(
+            transformed = Document(
                 schema=self.schema,
                 root=root,
                 source=self.source,
                 report=self._report,
                 declarations=self._declarations,
             )
+            transformed._inherit_stale_validation(self)
+            return transformed
         return root
 
     def revalidate(self) -> Document:

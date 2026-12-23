@@ -15,9 +15,13 @@ __all__ = [
     "Document",
     "ExtensionInventory",
     "ExtensionMember",
+    "ExtensionPolicy",
     "ExtensionRegistration",
+    "ExtensionRule",
     "ExtensionSelector",
     "ExtensionSnapshot",
+    "ExtensionValidation",
+    "ExtensionValidationIncompleteError",
     "Extensions",
     "HttpClientTransport",
     "LexicalValue",
@@ -47,6 +51,7 @@ __all__ = [
     "lexical_attribute",
     "operation",
     "parse",
+    "validation_rule",
 ]
 
 if TYPE_CHECKING:
@@ -58,6 +63,13 @@ if TYPE_CHECKING:
         PyXSDWarning,
         ValidationError,
         XPathError,
+    )
+    from pyxsd.extension_policy import ExtensionPolicy
+    from pyxsd.extension_validation import (
+        ExtensionRule,
+        ExtensionValidation,
+        ExtensionValidationIncompleteError,
+        validation_rule,
     )
     from pyxsd.extension_views import XmlView, lexical_attribute
     from pyxsd.extensions import (
@@ -121,6 +133,19 @@ def __getattr__(name: str):
         from pyxsd import extensions
 
         return getattr(extensions, name)
+    if name == "ExtensionPolicy":
+        from pyxsd.extension_policy import ExtensionPolicy
+
+        return ExtensionPolicy
+    if name in (
+        "ExtensionRule",
+        "ExtensionValidation",
+        "ExtensionValidationIncompleteError",
+        "validation_rule",
+    ):
+        from pyxsd import extension_validation
+
+        return getattr(extension_validation, name)
     if name in ("XmlView", "lexical_attribute"):
         from pyxsd import extension_views
 

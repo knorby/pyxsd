@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from typing import Any, NamedTuple
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pyxsd.exceptions import PyXSDError
+
+if TYPE_CHECKING:
+    from pyxsd.extension_validation import _Rule
 
 _BINDINGS = ("xsd", "rng", "xml", "json", "toml", "yaml")
 _SELECTOR_BINDINGS = {
@@ -84,6 +87,8 @@ class ExtensionSnapshot:
 
     binding: str
     registrations: tuple[ExtensionRegistration, ...]
+    _rules: tuple[_Rule, ...] = field(default=(), kw_only=True, repr=False)
+    _origins: tuple[tuple[str, str], ...] = field(default=(), kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         if self.binding not in _BINDINGS:

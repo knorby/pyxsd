@@ -36,6 +36,8 @@ from pyxsd.element_representatives.element_representative import (
 )
 from pyxsd.element_representatives.xsd_type import OWNER_SCHEMA_ATTRIBUTE
 from pyxsd.exceptions import PyXSDError, PyXSDWarning
+from pyxsd.extension_policy import _OFF, _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation
 from pyxsd.extensions import ExtensionRegistration, Extensions, ExtensionSnapshot, _XsdSelection
 from pyxsd.import_visibility import audit_direct_imports
 from pyxsd.instance_binding import bind_instance
@@ -363,6 +365,7 @@ class Schema:
         self.source = source
         self._schema_context = schema_context
         self._host = None
+        self._extension_policy = _OFF
         # Lazily computed: whether any generated class can validate
         # ENTITY/ENTITIES values. ``None`` means "not computed yet";
         # ``load_overlay_classes`` resets it so late overlays re-activate.
@@ -385,6 +388,7 @@ class Schema:
         namespace_context: NamespaceContext | None = None,
         schema_location_pairs: list[tuple[str | None, str]] | None = None,
         extensions: Extensions | None = None,
+        extension_policy: _PolicyInput = None,
         resource_policy: ResourcePolicy | None = None,
         xml_policy: XmlParserPolicy | None = None,
         xml_limits: XmlLimits | None = None,
@@ -439,6 +443,11 @@ class Schema:
           snapshotted before reading the schema. The snapshot selects mixins
           for generated classes, including types built lazily by a later parse.
 
+        - ``extension_policy`` - a :class:`~pyxsd.ExtensionPolicy` or
+          ``"off"``. Explicit registries report additive rules by default.
+          The combined verdict is available on the resulting document's
+          ``validation`` property; legacy hooks still contribute to ``report``.
+
         - ``resource_policy`` - a trusted application resource policy.
           Its ``parse()`` owns XML parsing, so ``xml_policy`` and
           ``xml_limits`` cannot be combined with it.
@@ -473,6 +482,7 @@ class Schema:
         """
         if xsd_version not in ("1.0", "1.1"):
             raise ValueError(f"xsd_version must be '1.0' or '1.1', not {xsd_version!r}")
+        policy = _resolve_policy(extension_policy, registered=extensions is not None)
         selection = extensions._for_xsd() if extensions is not None else None
         purpose = validate_purpose(_source_purpose)
         reject_parser_override(resource_policy, xml_policy, xml_limits)
@@ -561,6 +571,7 @@ class Schema:
             host = _CompileHost(ctx)
             schema = _compile_into_context(ctx, source, host, base_uri=base_uri)
             schema.source = original_source
+            schema._extension_policy = policy
             if overlay:
                 load_overlay_classes(schema, overlay, fallback_dir=overlay_dir)
             return schema
@@ -1154,7 +1165,7 @@ class Schema:
 
                 xdm_capture = capture_document(xdm_source, root, annotations=capture)
         selection = getattr(host, "extensions", None)
-        return Document(
+        document = Document(
             schema=self,
             root=root,
             source=source,
@@ -1164,6 +1175,13 @@ class Schema:
             xdm_capture=xdm_capture,
             _xml_extensions=None if selection is None else selection.xml_views,
         )
+        _attach_validation(
+            document,
+            None if selection is None else selection.snapshot,
+            self._extension_policy,
+            typed=root is not None,
+        )
+        return document
 
 
 #: :meth:`Schema.compile` exposed as a module-level function.

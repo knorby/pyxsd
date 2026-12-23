@@ -1,0 +1,104 @@
+"""Independent controls for published operations and additive validation."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Literal, TypeAlias
+
+__all__ = ["ExtensionPolicy"]
+
+
+def _ids(values: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(values, str):
+        raise TypeError("extension IDs must be an iterable of strings, not a string")
+    ids = tuple(values)
+    if any(
+        not isinstance(value, str) or not value or any(map(str.isspace, value)) for value in ids
+    ):
+        raise ValueError("extension IDs must be nonempty strings without whitespace")
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate extension ID")
+    return ids
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionPolicy:
+    """Select published operations and additive checks independently.
+
+    ``operations`` controls external calls, leaving explicitly bound Python
+    methods callable. ``extension_validation`` selects whether rules are
+    disabled, reported separately or enforced by the combined gate.
+    ``collections`` is ``"defaults"`` or an ordered iterable of collection IDs.
+    Explicit ``rule_ids`` require evaluation; ``exclude`` cannot remove them.
+    An explicit Python registry is already authorized by its caller.
+    """
+
+    operations: Literal["off", "auto", "selected"] = "auto"
+    extension_validation: Literal["off", "report", "enforce"] = "report"
+    collections: Literal["defaults"] | tuple[str, ...] = "defaults"
+    operation_ids: tuple[str, ...] = field(default=(), kw_only=True)
+    rule_ids: tuple[str, ...] = field(default=(), kw_only=True)
+    exclude: tuple[str, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.operations not in ("off", "auto", "selected"):
+            raise ValueError("operations must be 'off', 'auto', or 'selected'")
+        if self.extension_validation not in ("off", "report", "enforce"):
+            raise ValueError("extension_validation must be 'off', 'report', or 'enforce'")
+        if self.collections != "defaults":
+            object.__setattr__(self, "collections", _ids(self.collections))
+        operation_ids, rule_ids, exclude = map(
+            _ids, (self.operation_ids, self.rule_ids, self.exclude)
+        )
+        if set(exclude).intersection((*operation_ids, *rule_ids)):
+            raise ValueError("an explicitly selected extension ID cannot be excluded")
+        if self.operations == "off" and operation_ids:
+            raise ValueError("operation IDs conflict with operations='off'")
+        if self.extension_validation == "off" and rule_ids:
+            raise ValueError("rule IDs conflict with extension_validation='off'")
+        object.__setattr__(self, "operation_ids", operation_ids)
+        object.__setattr__(self, "rule_ids", rule_ids)
+        object.__setattr__(self, "exclude", exclude)
+
+    def allows_operation(self, operation_id: str, *, collection: str | None = None) -> bool:
+        """Whether a published *operation_id* is enabled by this policy.
+
+        If supplied, *collection* is its revision-qualified collection key;
+        operation includes and exclusions may name ``collection#operation``.
+        This does not establish host authorization or a matching receiver.
+        """
+        identifiers = (
+            (operation_id,)
+            if collection is None
+            else (operation_id, f"{collection}#{operation_id}")
+        )
+        return (
+            self.operations != "off"
+            and (collection is None or self._allows_collection(collection))
+            and not any(identifier in self.exclude for identifier in identifiers)
+            and (
+                self.operations == "auto"
+                or any(identifier in self.operation_ids for identifier in identifiers)
+            )
+        )
+
+    def _allows_collection(self, key: str) -> bool:
+        return key not in self.exclude and (
+            self.collections == "defaults" or key in self.collections
+        )
+
+
+_PolicyInput: TypeAlias = ExtensionPolicy | Literal["off"] | None
+_OFF = ExtensionPolicy("off", "off")
+_DEFAULT = ExtensionPolicy()
+
+
+def _resolve_policy(policy: _PolicyInput, *, registered: bool) -> ExtensionPolicy:
+    if policy is None:
+        return _DEFAULT if registered else _OFF
+    if policy == "off":
+        return _OFF
+    if not isinstance(policy, ExtensionPolicy):
+        raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
+    return policy

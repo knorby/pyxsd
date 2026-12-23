@@ -1,6 +1,7 @@
 """Register mixins for bound types, nodes and occurrence views."""
 
 from collections.abc import Callable, Iterable
+from dataclasses import replace as _replace
 from typing import Any
 from weakref import WeakKeyDictionary, ref
 
@@ -15,6 +16,8 @@ from pyxsd._extension_selection import (
     _winning_mixins,
 )
 from pyxsd.exceptions import PyXSDError
+from pyxsd.extension_policy import _ids
+from pyxsd.extension_validation import _make_rule, _mixin_rules, _Rule
 from pyxsd.namespaces import clark, local_name, local_part, namespace_of
 from pyxsd.operations import ExtensionInventory, _inventory, _is_operation, _mro
 from pyxsd.schema_context import active_report
@@ -66,8 +69,15 @@ class Extensions:
     requires a resolvable declaration.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, collection: str = "python", revision: str = "unversioned") -> None:
+        """Start a registry with an optional stable rule collection and revision."""
+        _ids((collection,))
+        _ids((revision,))
+        self._origin = (collection, revision)
         self._entries: list[ExtensionRegistration] = []
+        self._origins: list[tuple[str, str]] = []
+        self._document_rules: list[_Rule] = []
+        self._replacements: dict[str, Callable[..., object]] = {}
         # This cache preserves legacy path lookup by declaration tree.
         # Neither the keys nor the predicates keep a compiled schema alive.
         self._resolved_paths: _PathCache = WeakKeyDictionary()
@@ -97,7 +107,13 @@ class Extensions:
         if only is not None and included & excluded:
             raise ValueError("a mixin cannot appear in both only and exclude filters")
         selected = included - excluded
-        self._entries.extend(entry for entry in entries if id(entry.mixin) in selected)
+        for entry, origin in zip(entries, tuple(other._origins), strict=True):
+            if id(entry.mixin) in selected:
+                self._entries.append(entry)
+                self._origins.append(origin)
+        if only is None:
+            self._document_rules.extend(tuple(other._document_rules))
+        self._replacements.update(other._replacements)
 
     def snapshot(self, binding: str) -> ExtensionSnapshot:
         """Freeze these registrations for ``xsd``, ``rng``, ``xml``, ``json``,
@@ -108,7 +124,9 @@ class Extensions:
         :class:`~pyxsd.PyXSDError`. Select a target-specific group before
         snapshotting a library with variants for multiple bindings.
         """
-        return ExtensionSnapshot(binding, tuple(self._entries))
+        return ExtensionSnapshot(
+            binding, tuple(self._entries), _rules=self._rules(), _origins=tuple(self._origins)
+        )
 
     def describe(self) -> ExtensionInventory:
         """Describe this builder's public members and published operations.
@@ -119,7 +137,67 @@ class Extensions:
         concrete binding. An unsupported annotation, signature or default
         on a winning operation raises :exc:`TypeError`.
         """
-        return _inventory(tuple(self._entries))
+        inventory = _inventory(tuple(self._entries))
+        rules = tuple(
+            _replace(rule.spec, selector=inventory.selectors[rule.registration])
+            if rule.registration is not None
+            else rule.spec
+            for rule in self._rules()
+        )
+        return _replace(
+            inventory,
+            rules=rules,
+            prerequisites=tuple(dict.fromkeys(rule.requires for rule in rules)),
+        )
+
+    def for_document(
+        self, function: Callable[..., object], *, replace: bool = False
+    ) -> Callable[..., object]:
+        """Register a decorated rule receiving the whole document.
+
+        Registering the same function again is harmless. Use ``replace=True``
+        to replace an existing definition with the same qualified ID.
+        """
+        rule = _make_rule(function, self._origin, None, None)
+        for index, prior in enumerate(self._document_rules):
+            if rule.spec.qualified_id == prior.spec.qualified_id:
+                if function is not prior.function and not replace:
+                    raise ValueError(f"duplicate validation rule {rule.spec.qualified_id}")
+                self._document_rules[index] = rule
+                break
+        else:
+            self._document_rules.append(rule)
+        return function
+
+    def replace_rule(self, function: Callable[..., object]) -> None:
+        """Prefer a registered definition for its qualified ID.
+
+        Other definitions for that ID become inactive, including where the
+        replacement's selector does not match. The replacement must be
+        registered in this collection before the next snapshot.
+        """
+        rule = _make_rule(function, self._origin, None, None)
+        self._replacements[rule.spec.qualified_id] = function
+
+    def _rules(self) -> tuple[_Rule, ...]:
+        by_id: dict[str, Callable[..., object]] = {}
+        rules = [
+            rule
+            for index, (entry, origin) in enumerate(zip(self._entries, self._origins, strict=True))
+            for rule in _mixin_rules(entry.mixin, origin, entry.selector, index)
+        ]
+        rules.extend(self._document_rules)
+        selected = []
+        for rule in rules:
+            key = rule.spec.qualified_id
+            if self._replacements.get(key, rule.function) is not rule.function:
+                continue
+            if by_id.setdefault(key, rule.function) is not rule.function:
+                raise ValueError(f"duplicate validation rule {key}")
+            selected.append(rule)
+        if missing := self._replacements.keys() - by_id.keys():
+            raise ValueError(f"unregistered replacement rule {min(missing)}")
+        return tuple(selected)
 
     def register_operation(
         self, selector: ExtensionSelector, function: Callable[..., object]
@@ -426,6 +504,7 @@ class Extensions:
 
                 _check_xml_view_mixin(cls, "/".join(selector.bindings), selector._label())
             self._entries.append(ExtensionRegistration(matcher, cls, selector))
+            self._origins.append(self._origin)
             return cls
 
         if mixin is None:

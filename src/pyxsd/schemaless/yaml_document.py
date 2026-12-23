@@ -23,6 +23,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import IO, TYPE_CHECKING, Any, overload
 
+from pyxsd.extension_policy import _OFF, ExtensionPolicy, _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation, _ValidationOwner
 from pyxsd.extension_views import (
     _attach_native_extensions,
     _native_methods_at,
@@ -87,7 +89,7 @@ class _YamlPointerError(TypeError, ValueError):
         self.code = code
 
 
-class YamlDocument:
+class YamlDocument(_ValidationOwner):
     """One owned safe native YAML value with source and data views.
 
     ``source`` is the recorded input name (``"<memory>"`` for anonymous text,
@@ -122,6 +124,7 @@ class YamlDocument:
         report: YamlDocumentReport,
         max_projection_values: int | None = None,
         selection: _NativeViewSelection | None = None,
+        extension_policy: ExtensionPolicy = _OFF,
     ) -> YamlDocument:
         document = cls.__new__(cls)
         document._value = value
@@ -130,6 +133,9 @@ class YamlDocument:
         document.index = index
         document._report = report
         _attach_native_extensions(document, selection)
+        _attach_validation(
+            document, None if selection is None else selection.snapshot, extension_policy
+        )
         return document
 
     @property
@@ -307,6 +313,7 @@ def from_yaml(
     *,
     limits: YamlLimits | None = None,
     extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> YamlDocument:
     """Decode exactly one YAML document from text, bytes, or a stream.
 
@@ -329,6 +336,8 @@ def from_yaml(
     *extensions* freezes the YAML selection before reading input and binds
     mixins to exact pointers on :meth:`YamlDocument.view_at`. An absent required
     pointer raises :class:`~pyxsd.PyXSDError` at load.
+    *extension_policy* applies independently to published operations and
+    additive rules. The YAML source report remains unchanged.
 
     :raises YamlParseError: The input is malformed, has zero or more than one
         document, or contains a duplicate key, unsupported tag, complex key,
@@ -337,6 +346,7 @@ def from_yaml(
         scalar-byte budget is exceeded, or the host parser runs out of
         recursion depth.
     """
+    policy = _resolve_policy(extension_policy, registered=extensions is not None)
     selection = _snapshot_native_extensions(extensions, "yaml")
     source_name, decoded = _decode_yaml_documents(source, limits=limits, single=True)
     only = decoded[0]
@@ -349,6 +359,7 @@ def from_yaml(
         report=report,
         max_projection_values=max_projection_values,
         selection=selection,
+        extension_policy=policy,
     )
 
 
@@ -357,6 +368,7 @@ def from_yaml_stream(
     *,
     limits: YamlLimits | None = None,
     extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> YamlStream:
     """Decode every document in a YAML stream from text, bytes, or a stream.
 
@@ -374,6 +386,7 @@ def from_yaml_stream(
 
     *extensions* is frozen once before reading input and applied separately
     to each member. Required pointers must exist in every member.
+    *extension_policy* is shared by the stream's independent rule evaluations.
 
     :raises YamlParseError: The input is malformed or contains a duplicate
         key, unsupported tag, complex key, recursive alias, or invalid scalar.
@@ -381,6 +394,7 @@ def from_yaml_stream(
         mapping-entry, or scalar-byte budget is exceeded, or the host parser
         runs out of recursion depth.
     """
+    policy = _resolve_policy(extension_policy, registered=extensions is not None)
     selection = _snapshot_native_extensions(extensions, "yaml")
     source_name, decoded = _decode_yaml_documents(source, limits=limits, single=False)
     documents: list[YamlDocument] = []
@@ -399,6 +413,7 @@ def from_yaml_stream(
                 report=report,
                 max_projection_values=max_projection_values,
                 selection=selection,
+                extension_policy=policy,
             )
         )
         reports.append(report)

@@ -60,6 +60,7 @@ class IssueLocation:
     path: tuple[PathStep, ...]
     attribute: str | None = None
     span: SourceTextSpan | None = field(default=None, kw_only=True)
+    _owner: object | None = field(default=None, kw_only=True, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -102,13 +103,14 @@ class ParseProvenance:
     def __init__(self, root: Any, source: str | None) -> None:
         self.source = source
         self._sources: dict[int, IssueLocation] = {}
+        self._location_owner = object()
         self._attributes: dict[tuple[PathStep, ...], dict[str, str]] = {}
         self._bound: dict[tuple[PathStep, ...], Any] = {}
         self._bound_locations: dict[int, IssueLocation] = {}
         stack: list[tuple[Any, tuple[PathStep, ...]]] = [(root, (PathStep(root.tag, 1),))]
         while stack:
             node, path = stack.pop()
-            self._sources[id(node)] = IssueLocation(source, path)
+            self._sources[id(node)] = IssueLocation(source, path, _owner=self._location_owner)
             self._attributes[path] = dict(node.attrib)
             counts: dict[str, int] = {}
             for child in node:

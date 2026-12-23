@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -245,16 +245,21 @@ def _address(path: tuple[PathStep, ...]) -> str:
     return "".join(f"/{step.name}[{step.index}]" for step in path)
 
 
-def _new_view(document: Document, node: Any, path: tuple[PathStep, ...]) -> XmlView:
+def _xml_location(document: Document, node: Any, path: tuple[PathStep, ...]) -> IssueLocation:
     provenance = document._provenance
-    source = None
-    if isinstance(node, LexicalElement):
-        recorded = node.source_location
-        if recorded is not None:
-            source = recorded.source
-    elif provenance is not None:
-        source = provenance.source
-    location = IssueLocation(source, path)
+    recorded = node.source_location if isinstance(node, LexicalElement) else None
+    if recorded is not None and recorded.path == path:
+        return replace(recorded, _owner=document._location_token())
+    source = (
+        recorded.source
+        if recorded is not None
+        else (None if provenance is None else provenance.source)
+    )
+    return IssueLocation(source, path, _owner=document._location_token())
+
+
+def _new_view(document: Document, node: Any, path: tuple[PathStep, ...]) -> XmlView:
+    location = _xml_location(document, node, path)
     selection = document._xml_extensions
     cls = XmlView if selection is None else selection.class_for(path)
     return cls(document, location, node)
@@ -280,17 +285,32 @@ _EMPTY_INVENTORY = ExtensionInventory((), (), ())
 
 
 def _methods_at(document: Document, address: str) -> ExtensionInventory:
+    from pyxsd.extension_policy import _DEFAULT
+    from pyxsd.extension_validation import _extension_inventory
+
     view = _view_at(document, address)
     selection = document._xml_extensions
     if selection is None:
         return _EMPTY_INVENTORY
     node = view.node
-    return _member_inventory(
+    direct = (
+        selection.direct_matches_for(node)
+        if selection.snapshot.binding == "xml"
+        else selection.direct_matches(type(node))
+    )
+    viewed = selection.matches(view.location.path)
+    inventory = _member_inventory(
         selection.snapshot.registrations,
         (
-            (_mro(type(node)), selection.direct_matches(type(node))),
-            (_mro(type(view)), selection.matches(view.location.path)),
+            (_mro(type(node)), direct),
+            (_mro(type(view)), viewed),
         ),
+    )
+    return _extension_inventory(
+        inventory,
+        selection.snapshot,
+        getattr(document, "_extension_policy", _DEFAULT),
+        (*direct, *viewed),
     )
 
 
@@ -585,17 +605,32 @@ def _native_view_at(
     document._select(pointer)
     selection = document._native_extensions
     cls = NativeView if selection is None else selection.class_for(document, pointer)
-    return cls(document, NativeLocation(document.source, pointer, document_index=document_index))
+    return cls(document, _native_location(document, pointer, document_index=document_index))
+
+
+def _native_location(
+    document: JsonDocument | TomlDocument | YamlDocument,
+    pointer: str,
+    *,
+    document_index: int | None,
+) -> NativeLocation:
+    return NativeLocation(
+        document.source, pointer, document_index=document_index, _owner=document._location_token()
+    )
 
 
 def _native_methods_at(
     document: JsonDocument | TomlDocument | YamlDocument, pointer: str
 ) -> ExtensionInventory:
+    from pyxsd.extension_validation import _extension_inventory
+
     view = document.view_at(pointer)
     selection = document._native_extensions
     if selection is None:
         return _EMPTY_INVENTORY
-    return _member_inventory(
+    indices = selection.matches(document, pointer)
+    inventory = _member_inventory(
         selection.snapshot.registrations,
-        ((_mro(type(view)), selection.matches(document, pointer)),),
+        ((_mro(type(view)), indices),),
     )
+    return _extension_inventory(inventory, selection.snapshot, document._extension_policy, indices)

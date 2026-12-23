@@ -11,6 +11,8 @@ from typing import IO
 from xml.etree import ElementTree as ET
 from xml.parsers import expat
 
+from pyxsd.extension_policy import _OFF, ExtensionPolicy, _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation
 from pyxsd.extensions import Extensions
 from pyxsd.locations import IssueLocation, PathStep, SourceTextSpan
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
@@ -44,6 +46,7 @@ def parse_xml(
     types: TypePolicy | None = None,
     node_mapping: NodeMapping | None = None,
     extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> SchemalessDocument:
     """Read XML from a path, bytes, stream, or caller-built element.
 
@@ -60,11 +63,14 @@ def parse_xml(
     node mapping machinery, after *node_mapping* in registration order.
     ``for_occurrence`` selectors attach read-only occurrence views. Required
     direct and occurrence selectors fail at load when no element matches.
+    Use *extension_policy* to control published operations and additive
+    validation independently; the ``"off"`` preset disables both.
     """
     if node_mapping is not None and not isinstance(node_mapping, NodeMapping):
         raise TypeError("node_mapping must be a NodeMapping or None")
     if extensions is not None and not isinstance(extensions, Extensions):
         raise TypeError("extensions must be an Extensions value or None")
+    policy = _resolve_policy(extension_policy, registered=extensions is not None)
     compiled = None if node_mapping is None else node_mapping._compiled
     extension_config: _SchemalessSelection | None = None
     if extensions is not None:
@@ -81,6 +87,7 @@ def parse_xml(
             types=types,
             node_mapping=compiled,
             _extension_config=extension_config,
+            _extension_policy=policy,
         )
     max_bytes = xml_limits.max_bytes if xml_limits is not None else None
     captured = CaptureSource.from_input(source, max_bytes=max_bytes)
@@ -91,6 +98,7 @@ def parse_xml(
         types=types,
         node_mapping=compiled,
         _extension_config=extension_config,
+        _extension_policy=policy,
     )
 
 
@@ -102,6 +110,7 @@ def _parse_captured_xml(
     types: TypePolicy | None,
     node_mapping: _CompiledNodeMapping | None = None,
     _extension_config: _SchemalessSelection | None = None,
+    _extension_policy: ExtensionPolicy = _OFF,
 ) -> SchemalessDocument:
     """Parse a byte revision with an already resolved source name and URI."""
     limits = xml_limits or XmlLimits()
@@ -128,6 +137,7 @@ def _parse_captured_xml(
         types=types,
         node_mapping=node_mapping,
         _extension_config=_extension_config,
+        _extension_policy=_extension_policy,
     )
 
 
@@ -142,6 +152,7 @@ def _bind_xml(
     types: TypePolicy | None,
     node_mapping: _CompiledNodeMapping | None = None,
     _extension_config: _SchemalessSelection | None = None,
+    _extension_policy: ExtensionPolicy = _OFF,
 ) -> SchemalessDocument:
     source_name = captured.source_name if captured is not None else "<memory>"
     base_uri = captured.document_uri if captured is not None else None
@@ -156,7 +167,7 @@ def _bind_xml(
         types=types,
         record=None if selection is None else selection.record,
     )
-    return SchemalessDocument(
+    document = SchemalessDocument(
         root,
         source_name,
         ValidationReport(diagnostics_complete=True),
@@ -168,6 +179,12 @@ def _bind_xml(
         _extension_config=_extension_config,
         _xml_extensions=selection,
     )
+    _attach_validation(
+        document,
+        document.extension_snapshot,
+        _extension_policy,
+    )
+    return document
 
 
 class _StopAtEntityReference(Exception):

@@ -139,6 +139,8 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.locations",
         "pyxsd.nvdl",
         "pyxsd.extension_views",
+        "pyxsd.extension_policy",
+        "pyxsd.extension_validation",
         "pyxsd.operations",
         "pyxsd.pipeline",
         "pyxsd.pipeline.actions",

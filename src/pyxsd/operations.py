@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import FunctionType
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from pyxsd._extension_selection import (
     ExtensionRegistration,
@@ -22,6 +22,9 @@ from pyxsd._operation_types import (
     _convert,
     _function_annotations,
 )
+
+if TYPE_CHECKING:
+    from pyxsd.extension_validation import ExtensionRule
 
 __all__ = [
     "ExtensionInventory",
@@ -172,8 +175,8 @@ class ExtensionInventory:
     members: tuple[ExtensionMember, ...]
     operations: tuple[OperationSpec, ...]
     selectors: tuple[ExtensionSelector, ...]
-    rules: tuple[()] = ()
-    prerequisites: tuple[()] = ()
+    rules: tuple[ExtensionRule, ...] = ()
+    prerequisites: tuple[str, ...] = ()
 
 
 def _is_operation(member: object) -> bool:

@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import replace
 from io import StringIO
@@ -479,6 +479,10 @@ class RelaxNGDocument(Document):
             and snapshot_current
         )
 
+    def _extension_freshness(self) -> Callable[[], bool]:
+        root = self.root
+        return lambda: self.root is root and self.interpretations_current
+
     @property
     def annotations(self) -> AnnotationTable:
         """Return this parse revision's immutable pattern annotations.
@@ -694,6 +698,7 @@ class RelaxNGDocument(Document):
         # revalidation through the same compiled schema reattaches the frozen
         # selection to fresh nodes.
         stale._xml_extensions = None
+        stale._inherit_stale_validation(self)
         if self.typed:
             stale._attach_typed_interpretation()
         return stale
@@ -739,7 +744,12 @@ class RelaxNGDocument(Document):
         canonical identifier is not restored.
         """
         cloned = clone_relaxng(self.root)
-        again = self.schema._parse_guarded_instance(
+
+        def restore(document: RelaxNGDocument) -> None:
+            document.source = self.source
+            _restore_lexical_frames(cloned, document.root)
+
+        return self.schema._parse_guarded_instance(
             _RevalidationSource(serialize_relaxng(cloned), source_identifier(self.source)),
             xml_policy=None,
             xml_limits=None,
@@ -748,10 +758,8 @@ class RelaxNGDocument(Document):
             capture_xdm=self._xdm_requested,
             limits=self._limits,
             declarations=self._declarations,
+            _after_binding=restore,
         )
-        again.source = self.source
-        _restore_lexical_frames(cloned, again.root)
-        return again
 
     def locate(self, location: IssueLocation) -> NodeLookup:
         """Resolve one parse-specific occurrence to its lexical node.

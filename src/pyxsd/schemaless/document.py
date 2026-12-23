@@ -15,12 +15,15 @@ them explicitly without rewriting the lexical stores.
 from __future__ import annotations
 
 import os.path
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, cast
 
 from pyxsd._lexical.xml_writer import serialize_lexical
 from pyxsd.document import Document
 from pyxsd.exceptions import PyXSDError
+from pyxsd.extension_policy import _OFF
+from pyxsd.locations import IssueLocation, NodeLookup
 from pyxsd.schemaless.errors import ScalarTypeError
 from pyxsd.schemaless.profile import DocumentProfile, ProfileLimits, _xml_profile
 from pyxsd.schemaless.tree import SchemalessElement, _pinned_value, _XmlPath
@@ -38,7 +41,6 @@ from pyxsd.xdm.nodes import XdmDocument
 if TYPE_CHECKING:
     from pyxsd._extension_selection import ExtensionRegistration, ExtensionSnapshot
     from pyxsd.data_conversion.contracts import Fidelity, FormatName, JsonValue
-    from pyxsd.operations import ExtensionInventory
     from pyxsd.schemaless.nodes import (
         _CompiledNodeMapping,
         _SchemalessSelection,
@@ -147,29 +149,28 @@ class SchemalessDocument(Document):
             and index not in matched
         )
 
-    def methods_at(self, address: str) -> ExtensionInventory:
-        """Describe direct and view extension members at one exact address.
+    def _extension_freshness(self) -> Callable[[], bool]:
+        root = self.root
+        types = root.revision.types
+        return lambda: self.root is root and self.report_current and root.revision.types is types
 
-        Inherits :meth:`~pyxsd.document.Document.methods_at` address handling.
-        Direct members use the registration indices that matched the queried
-        node occurrence, while occurrence views resolve independently against
-        the current element path.
-        """
-        from pyxsd.extension_views import _EMPTY_INVENTORY, _view_at
-        from pyxsd.operations import _member_inventory, _mro
+    def locate(self, location: IssueLocation) -> NodeLookup:
+        """Resolve an exact element or lexical attribute of the current parse."""
+        from pyxsd.extension_views import _address, lexical_attribute
 
-        view = _view_at(self, address)
-        selection = self._xml_extensions
-        if selection is None:
-            return _EMPTY_INVENTORY
-        node = view.node
-        return _member_inventory(
-            selection.snapshot.registrations,
-            (
-                (_mro(type(node)), selection.direct_matches_for(node)),
-                (_mro(type(view)), selection.matches(view.location.path)),
-            ),
-        )
+        if self.report_current and location._owner in (None, self._location_token()):
+            try:
+                view = self.view_at(_address(location.path))
+            except (KeyError, ValueError):
+                pass
+            else:
+                if view.location.source == location.source:
+                    if location.attribute is None:
+                        return NodeLookup(location, view.node, "bound")
+                    value = lexical_attribute(view, location.attribute)
+                    if value is not None:
+                        return NodeLookup(location, value, "attribute")
+        return NodeLookup(location, None, "missing")
 
     @property
     def report_current(self) -> bool:
@@ -274,6 +275,7 @@ class SchemalessDocument(Document):
             types=self.root.revision.types,
             node_mapping=self._node_mapping,
             _extension_config=self._extension_config,
+            _extension_policy=getattr(self, "_extension_policy", _OFF),
         )
         again.source = self.source
         return again
@@ -371,7 +373,7 @@ class SchemalessDocument(Document):
         if not isinstance(root, SchemalessElement):
             return root
         unchanged = root is self.root
-        return SchemalessDocument(
+        transformed = SchemalessDocument(
             root,
             cast("str | None", self.source) if unchanged else None,
             self._report,
@@ -385,3 +387,5 @@ class SchemalessDocument(Document):
             _extension_config=self._extension_config,
             _xml_extensions=None,
         )
+        transformed._inherit_stale_validation(self)
+        return transformed
