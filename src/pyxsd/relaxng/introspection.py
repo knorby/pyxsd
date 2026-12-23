@@ -25,7 +25,7 @@ import json
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pyxsd.locations import IssueLocation
 from pyxsd.relaxng.contracts import pattern_identity, scalar_contract
@@ -54,6 +54,7 @@ from pyxsd.relaxng.simplify import CompiledGrammar
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pyxsd._extension_selection import ExtensionSelector
     from pyxsd.relaxng.contracts import ScalarContract
     from pyxsd.relaxng.projection import ProjectionPlan, RouteContract
     from pyxsd.relaxng.schema import RelaxNGSchema
@@ -647,3 +648,42 @@ def _route_contracts(route: RouteContract) -> tuple[ScalarContract, ...]:
         *(contract for wildcard in route.wildcards for contract in wildcard.scalar_contracts),
     ]
     return tuple(dict.fromkeys(contracts))
+
+
+def _route_mixin_shapes(schema: RelaxNGSchema, route: RouteContract, cls: type) -> list:
+    """Resolve direct mixin members on one stable route's runtime class."""
+    selection = schema._extension_selection
+    if selection is None:
+        return []
+    indices = selection.route_indices(route)
+    if not indices:
+        return []
+    from pyxsd.introspection import _resolved_members
+
+    return _resolved_members(selection.snapshot.registrations, tuple(cls.__mro__), indices)
+
+
+def _conditional_view_groups(
+    schema: RelaxNGSchema,
+) -> list[tuple[ExtensionSelector, list[Any]]]:
+    """Return view-only selector shapes for occurrence and fallback views."""
+    selection = schema._extension_selection
+    if selection is None:
+        return []
+    entries = selection.snapshot.registrations
+    if not any(
+        entry.selector.receiver == "view"
+        or (entry.selector.kind == "for_element" and entry.selector.arguments[1] == "view")
+        for entry in entries
+    ):
+        return []
+    from pyxsd.introspection import _view_member_groups
+
+    groups = _view_member_groups(
+        entries,
+        lambda selector: (
+            selector.receiver == "view"
+            or (selector.kind == "for_element" and selector.arguments[1] == "view")
+        ),
+    )
+    return [(entries[indices[0]].selector, shapes) for indices, shapes in groups if shapes]

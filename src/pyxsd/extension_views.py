@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from functools import wraps
+from sys import modules as _sys_modules
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pyxsd._extension_selection import (
@@ -176,14 +177,13 @@ def lexical_attribute(receiver: object, name: str) -> str | None:
     :raises TypeError: If *receiver* is not a supported XML receiver.
     :raises ~pyxsd.PyXSDError: If the view is stale or lexical evidence is unavailable.
     """
-    from pyxsd.schema_base import SchemaBase
-
     node = cast(object, receiver.node) if isinstance(receiver, XmlView) else receiver
     attributes: object = None
+    schema_base_module = _sys_modules.get("pyxsd.schema_base")
     if isinstance(node, LexicalElement):
         attributes = node._attribs_
         key = name
-    elif isinstance(node, SchemaBase):
+    elif schema_base_module is not None and isinstance(node, schema_base_module.SchemaBase):
         attributes = getattr(node, "_attribs_", None)
         key = name
         if isinstance(attributes, Mapping) and name not in attributes:

@@ -253,6 +253,91 @@ Codes are stable strings. `ERROR`-level codes fail under `--strict` or
 | `extension-error` | ERROR | A mixin's `__pyxsd_validate__` hook raised, or returned a finding other than a bare `str` or a `ValidationIssue`. One issue naming the failure is recorded and binding continues. See {doc}`extensions`. |
 | `internal` | WARNING | Parser internal inconsistency — please report. |
 
+## Additive extension validation and policy
+
+Python `@pyxsd.validation_rule` checks run after base grammar/source validation
+and binding and attach their result to `doc.validation`, leaving `doc.report`,
+`doc.is_valid` and `doc.require_valid()` with their original standards meanings.
+Explicit `Extensions` registries supplied in Python default to reporting extra
+checks without changing base verdicts; no automatic library rules run unless
+selected.
+
+`extension_policy` on compile/load entry points (or `ExtensionPolicy` on
+`Extensions`) controls two independent axes:
+
+- `operations` (`"off"`, `"auto"`, `"selected"`): whether published
+  `@operation` methods are externally callable (`methods_at().operations`
+  reflects this filter). Ordinary Python calls and direct Python methods are
+  unaffected.
+- `extension_validation` (`"off"`, `"report"`, `"enforce"`): `"off"` runs no
+  decorated checks (`rules_valid` is `None`); `"report"` populates
+  `doc.validation.report` and `rules_valid` while leaving `effective_valid`
+  equal to `base_valid`; `"enforce"` also fails `effective_valid` and the
+  `doc.validation.require_valid()` gate on `ERROR`-severity rule findings.
+  Warnings alone do not fail `"enforce"`.
+
+Rules with `requires="typed"` skip occurrences lacking current valid typed
+binding evidence (optional gaps remain incomplete only for mandatory
+includes); `requires="lexical"` checks inspect available lexical input.
+`rule_ids` adds mandatory rule evaluations by local name (must be unique
+across selected collections) or `collection@revision#rule` ID; a mandatory
+evaluation that cannot complete sets `required_incomplete=True` and blocks
+`require_valid()` in **both** `"report"` and `"enforce"` modes by raising
+`pyxsd.extension_validation.ExtensionValidationIncompleteError` (carrying
+`.validation` and `.report`), without inventing an invalid grammar report.
+Base failures and enforced rule violations raise `ValidationError` from
+`doc.validation.require_valid()`. Base schema validation remains a grammar
+verdict, not a semantic verdict.
+
+`doc.validation` is computed once per binding/revalidation (not re-run by
+`methods_at` or inspection) and tracks document freshness via `status` and
+`current`. After a bound XML tree edit an old result reports `"stale"` with
+`rules_valid=None` and `effective_valid=None`; `revalidate()` produces a fresh
+document with fresh locations and a fresh check run. Legacy XSD
+`__pyxsd_validate__` mixins still write `extension-validation`/`extension-error`
+findings into `doc.report` as described in {doc}`extensions` and are not
+replayed as `ExtensionValidation` rules.
+
+```python
+def _policy_gate_example():
+    from io import StringIO
+    from pyxsd import ExtensionPolicy, Extensions, Schema, validation_rule
+    from pyxsd.validation import IssueSeverity, ValidationIssue
+
+    class NonEmpty:
+        __slots__ = ()
+
+        @validation_rule("nonempty")
+        def check_nonempty(self):
+            if self.code == "":
+                return [ValidationIssue(IssueSeverity.ERROR, "empty-code", "code is empty")]
+            return []
+
+    XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="C"><xs:attribute name="code" type="xs:string" use="required"/></xs:complexType>
+      <xs:element name="doc" type="C"/>
+    </xs:schema>"""
+    ext = Extensions(collection="rules-demo", revision="1")
+    ext.for_type("C", mixin=NonEmpty)
+    results = []
+    for mode in ("off", "report", "enforce"):
+        schema = Schema.compile(
+            StringIO(XSD),
+            extensions=ext,
+            extension_policy=ExtensionPolicy(extension_validation=mode),
+        )
+        doc = schema.parse(StringIO('<doc code=""/>'))
+        results.append((doc.is_valid, doc.validation.rules_valid, doc.validation.effective_valid))
+    assert results == [(True, None, True), (True, False, True), (True, False, False)]
+    # doc.report holds only base XSD findings; rule findings live on doc.validation.report.
+
+
+_policy_gate_example()
+```
+
+_policy_gate_example()
+```
+
 ## Strict mode
 
 `pyxsd --strict` exits with status 1 when the report contains any

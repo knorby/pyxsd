@@ -73,6 +73,87 @@ defaults are emitted as their repr and may not type-check; schema types named
 `Any` or `SchemaBase` collide with generated imports. These limits do not change
 runtime XML validation.
 
+## Mixin methods and conditional view members
+
+When `schema` was compiled with `extensions=...`, both `schema.stub()` and
+`schema.stub(compact=True)` (and `pyxsd.stubs.emit_stub` /
+`pyxsd.relaxng.stubs.emit_relaxng_stub`) include the winning direct mixin
+methods on the generated class blocks:
+
+- Ordinary undecorated public methods are typed too; a method does not need
+  `@operation` to appear in a typing stub. Conversely, `@operation` publication
+  does not override typing facts: an undecorated override stays typed as its
+  own Python method and revokes operation publication in `describe()` and
+  `methods_at`. `extension_policy` (such as `operations="off"`) controls external
+  calls, not Python method types in stubs.
+- Generated descriptors (XSD elements and attributes, RELAX NG route fields)
+  and overlay members win over a same-named mixin method on that class block,
+  matching `doc.methods_at(...)`. Inheritance follows the stub class bases: a
+  mixin method inherited from a base class that is itself emitted in the stub is
+  not duplicated on the derived block. If `component_ids`/`depth` excludes that
+  base block, the method is still emitted on the derived block so filtering
+  never drops an available method.
+- Properties render `@property` + `def` in full mode and a `name: Type` value
+  line in compact mode; getters are never called. Plain non-callable mixin
+  attributes render as field annotations (`int`, `bool`, `float`, `str` where
+  exact, otherwise `Any` with a comment).
+- **Safe structural signatures only.** Parameter and return annotations accept
+  builtins, rendered stub classes, XSD builtin classes, `Any`, simple typing
+  generics (normalized to `list`/`dict`/`X | None` unions) and `datetime.`/
+  `decimal.` qualifiers. Annotation text is never evaluated (`eval` is never
+  called); an unknown type or non-type expression annotates `Any` with a comment
+  naming the identifier. Literal defaults render as literals; non-literal
+  defaults render as `...` so arbitrary repr strings never enter the stub.
+  Unannotated returns become `Any` with a comment. `methods_at` and `describe()`
+  apply stricter `@operation` wire contracts separately from typing.
+- **Conditional view members are separate.** `for_occurrence` view mixins — and
+  for RELAX NG `for_element(name, fallback="view")` on generic
+  `RelaxNGElement` occurrences — never claim methods on universal class types.
+  They appear in a trailing `# Conditional view members ...` comment section
+  with their selector and signatures. A `fallback="view"` mixin whose selector
+  directly matched a stable RELAX NG route *does* appear on that route's class
+  (direct receiver), matching `methods_at` on that occurrence.
+
+`doc.methods_at(address)` is the runtime cross-check: its direct `members`
+(`selector.receiver == "direct"`) match the mixin members on the corresponding
+generated class, while view `members` (`selector.receiver == "view"`) belong on
+`doc.view_at(address)`. Schemaless XML and native JSON/TOML/YAML documents do not
+have `.pyi` class stubs; inspect their per-occurrence members with `methods_at`.
+
+```python
+def _extension_stub_example():
+    from io import StringIO
+    from pyxsd import Extensions, Schema, operation
+
+    class RectOps:
+        __slots__ = ()
+
+        @operation
+        def area(self, scale: float = 1.0) -> float:
+            return scale * scale
+
+        def ordinary_label(self) -> str:
+            return "rect"
+
+    ext = Extensions()
+    ext.for_type("Shape", mixin=RectOps)
+    compiled = Schema.compile(
+        StringIO("""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:complexType name="Shape"><xs:attribute name="w" type="xs:int"/></xs:complexType>
+      <xs:element name="shape" type="Shape"/>
+    </xs:schema>"""),
+        extensions=ext,
+    )
+    full = compiled.stub()
+    compact = compiled.stub(compact=True)
+    assert "def area(self, scale: float = 1.0) -> float" in full
+    assert "def area(self, scale: float = 1.0) -> float" in compact
+    assert "def ordinary_label(" in full and "def ordinary_label(" in compact
+
+
+_extension_stub_example()
+```
+
 ## Regenerate after overlays
 
 Stub rendering reads the live class table at call time. After loading an

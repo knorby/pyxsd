@@ -15,7 +15,8 @@ so legal XML member and start names such as ``list``, ``str``, or
 ``RelaxNGElement`` cannot shadow the types a class body names.  Compact mode is
 the agent-oriented description: a two-line header with an alias
 legend, one line per class and member, generic-route comments, and a trailing
-start line.  Neither mode calls :meth:`RelaxNGSchema.require_valid`; a schema
+start line.  Neither mode calls
+:meth:`~pyxsd.relaxng.schema.RelaxNGSchema.require_valid`; a schema
 whose report has errors emits a deterministic explanatory comment instead.
 
 Component filtering matches the linear XSD stub workflow: ``component_ids``
@@ -42,7 +43,7 @@ from __future__ import annotations
 
 import keyword
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from unicodedata import normalize
 
@@ -56,6 +57,8 @@ from pyxsd.relaxng.datatypes import (
     datatype_supports_decode,
 )
 from pyxsd.relaxng.introspection import (
+    _conditional_view_groups,
+    _route_mixin_shapes,
     describe_component,
     describe_schema,
     related_components,
@@ -76,10 +79,31 @@ from pyxsd.relaxng.patterns import (
 from pyxsd.relaxng.projection import ContentContract, RouteContract
 
 if TYPE_CHECKING:
+    from pyxsd.introspection import _MethodStub
     from pyxsd.relaxng.projection import ProjectionPlan
     from pyxsd.relaxng.schema import RelaxNGSchema
 
 __all__ = ["emit_relaxng_stub"]
+
+#: Python builtin names spelled unqualified in RELAX NG extension signatures;
+#: full mode rewrites each to its private ``builtins`` module alias.
+_RNG_BUILTIN_NAMES = frozenset(
+    {
+        "bool",
+        "bytes",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "object",
+        "set",
+        "str",
+        "tuple",
+        "type",
+    }
+)
+_RNG_EXTRA_NAMES = frozenset({"RelaxNGElement"})
 
 #: Expanded-name local type names whose XSD 1.0 decoder returns a lexical
 #: ``str`` subclass rather than the shared calendar class.  The public
@@ -162,6 +186,7 @@ class _ClassBlock:
     route_id: str
     comments: tuple[str, ...]
     members: tuple[_Member, ...]
+    methods: tuple[_MethodStub, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -234,6 +259,17 @@ def emit_relaxng_stub(
     raise ``KeyError`` and negative depths raise ``ValueError``.  A non-route
     component is only an inventory seed; it never becomes a class itself.
 
+    Stable route classes carry their winning direct mixin methods and
+    properties (including ordinary undecorated Python methods) in both full
+    and compact output, alongside field descriptors.  Mixin attributes
+    render as field annotations.  ``for_occurrence`` view members and
+    ``for_element(..., fallback='view')`` fallback members are described in
+    separate conditional-view guidance comments: generic-occurrence view
+    members are never claimed on universal route classes, and fallback
+    members are also noted on generic ``RelaxNGElement`` views.  Signatures
+    never evaluate annotations, call getters or invoke descriptors, and
+    external operation policy never removes a Python method from typing.
+
     The schema's error report is never turned into an exception here.  An
     invalid schema emits deterministic explanatory text and its projection
     plan is never accessed.  Selection never mutates the schema.
@@ -271,20 +307,24 @@ def emit_relaxng_stub(
                 _GenericRoute(route_id, _route_label(route), _comment_text(route.generic_reason))
             )
 
+    type_names = _mixin_type_names(classes)
     full_names = _full_names(plan, selected_routes, class_names, classes)
     used: set[str] = set()
     blocks = tuple(
-        _class_block(
+        _extended_class_block(
+            schema,
             plan,
             plan.routes[route_id],
             classes[route_id],
             class_names,
             depth,
             used,
+            type_names,
         )
         for route_id in selected_routes
         if route_id in class_names
     )
+    view_guidance = _view_guidance_lines(schema, type_names, frozenset(class_names.values()))
     starts = _starts(
         plan,
         class_names,
@@ -296,8 +336,116 @@ def emit_relaxng_stub(
     notice = _empty_notice(plan, class_names, selected_routes, filtered)
 
     if compact:
-        return _render_compact(schema, blocks, generic_routes, starts, notice, used)
-    return _render_full(schema, blocks, generic_routes, starts, notice, full_names, class_names)
+        return _render_compact(
+            schema,
+            blocks,
+            generic_routes,
+            starts,
+            notice,
+            used,
+            view_guidance=view_guidance,
+        )
+    return _render_full(
+        schema,
+        blocks,
+        generic_routes,
+        starts,
+        notice,
+        full_names,
+        class_names,
+        view_guidance=view_guidance,
+    )
+
+
+def _mixin_type_names(classes: dict[str, type[Any]]) -> dict[int, str]:
+    """Map method annotation types to stub-safe names or ``_xsd.`` spellings."""
+    names = {id(xsd_cls): f"_xsd.{name}" for name, xsd_cls in _XSD_TYPE_NAMES.items()}
+    names.update({id(cls): cls.__name__ for cls in classes.values()})
+    return names
+
+
+def _extended_class_block(
+    schema: RelaxNGSchema,
+    plan: ProjectionPlan,
+    route: RouteContract,
+    cls: type[Any],
+    class_names: dict[str, str],
+    depth: int | None,
+    used: set[str],
+    type_names: dict[int, str],
+) -> _ClassBlock:
+    """Extend one route's field block with its winning direct mixin members."""
+    block = _class_block(plan, route, cls, class_names, depth, used)
+    shapes = _route_mixin_shapes(schema, route, cls)
+    if not shapes:
+        return block
+    from pyxsd.introspection import _attribute_annotation, _method_stub
+
+    fields = list(block.members)
+    comments = list(block.comments)
+    methods: list[_MethodStub] = []
+    names_set = frozenset(class_names.values())
+    for shape in shapes:
+        name = shape.member.name
+        if not (name.isidentifier() and not keyword.iskeyword(name)):
+            comments.append(f"mixin member {name!a} is not a Python identifier")
+        elif shape.member.kind == "attribute":
+            annotation, note = _attribute_annotation(shape.value, "_Any")
+            fields.append(_Member(name, _TypeRef(annotation, note)))
+        else:
+            methods.append(
+                _method_stub(
+                    shape,
+                    type_names,
+                    names_set,
+                    builtin_names=_RNG_BUILTIN_NAMES,
+                    extra_names=_RNG_EXTRA_NAMES,
+                    any_token="_Any",
+                )
+            )
+    return replace(
+        block,
+        comments=tuple(comments),
+        members=tuple(fields),
+        methods=tuple(methods),
+    )
+
+
+def _view_guidance_lines(
+    schema: RelaxNGSchema, type_names: dict[int, str], names_set: frozenset[str]
+) -> list[str]:
+    """Format separate view guidance lines shared verbatim by both modes."""
+    groups = _conditional_view_groups(schema)
+    if not groups:
+        return []
+    from pyxsd.introspection import _attribute_annotation, _method_guidance, _method_stub
+
+    lines: list[str] = []
+    for selector, shapes in groups:
+        if selector.kind == "for_element":
+            scope = (
+                "on matching generic RelaxNGElement views via view_at "
+                "(stable route classes carry matched members directly)"
+            )
+        else:
+            scope = "on matching XmlView occurrences via view_at"
+        items: list[str] = []
+        for shape in shapes:
+            if shape.member.kind == "attribute":
+                annotation, _ = _attribute_annotation(shape.value, "Any")
+                items.append(f"{shape.member.name}: {annotation}")
+            else:
+                method = _method_stub(
+                    shape,
+                    type_names,
+                    names_set,
+                    builtin_names=_RNG_BUILTIN_NAMES,
+                    extra_names=_RNG_EXTRA_NAMES,
+                    any_token="Any",
+                )
+                items.append(_method_guidance(method))
+        lines.append(f"{selector._label()} {scope}: {'; '.join(items)}")
+    return lines
 
 
 def _suffixed_name(base: str, taken: set[str]) -> str:
@@ -1005,7 +1153,7 @@ def _uses_token(name: str, text: str) -> bool:
 def _full_annotation(text: str, names: _FullNames, class_names: dict[str, str]) -> str:
     """Rewrite one canonical annotation into collision-proof full spellings."""
     text = re.sub(
-        r"\b(bool|bytes|float|int|list|str|tuple|type)\b",
+        r"\b(bool|bytes|dict|float|frozenset|int|list|object|set|str|tuple|type)\b",
         lambda match: f"{names.builtins}.{match.group(1)}",
         text,
     )
@@ -1042,6 +1190,9 @@ def _full_imports(body: str, names: _FullNames, *, classes: bool) -> list[str]:
         stdlib.append(f"from collections.abc import MutableSequence as {names.mutable}")
     if _uses_token(names.any, body):
         stdlib.append(f"from typing import Any as {names.any}")
+    for module in ("datetime", "decimal"):
+        if re.search(rf"(?<!\w){module}\.", body):
+            stdlib.append(f"import {module}")
     modules: list[str] = []
     if re.search(rf"{re.escape(names.xsd)}\.", body):
         modules.append(f"from pyxsd import xsd_data_types as {names.xsd}")
@@ -1056,6 +1207,32 @@ def _full_imports(body: str, names: _FullNames, *, classes: bool) -> list[str]:
     return lines
 
 
+def _render_method_params(method: _MethodStub, map_annotation: Any) -> tuple[str, str]:
+    from pyxsd.introspection import _render_part
+
+    params = ", ".join(_render_part(part, map_annotation) for part in method.params)
+    return params, map_annotation(method.returns)
+
+
+def _full_method_lines(
+    method: _MethodStub, names: _FullNames, class_names: dict[str, str]
+) -> list[str]:
+    def map_ann(text: str) -> str:
+        return _full_annotation(text, names, class_names)
+
+    params, returns = _render_method_params(method, map_ann)
+    suffix = f"  # {method.comment}" if method.comment is not None else ""
+    if method.is_property:
+        return ["    @property", f"    def {method.name}(self) -> {returns}: ...{suffix}"]
+    return [f"    def {method.name}({params}) -> {returns}: ...{suffix}"]
+
+
+def _render_view_guidance(view_guidance: list[str]) -> str:
+    from pyxsd.introspection import _VIEW_GUIDANCE_HEADER
+
+    return "\n".join([f"# {_VIEW_GUIDANCE_HEADER}", *(f"#   {line}" for line in view_guidance)])
+
+
 def _render_full(
     schema: RelaxNGSchema,
     blocks: tuple[_ClassBlock, ...],
@@ -1064,6 +1241,8 @@ def _render_full(
     notice: str | None,
     names: _FullNames,
     class_names: dict[str, str],
+    *,
+    view_guidance: list[str] | None = None,
 ) -> str:
     """Assemble the full ``.pyi`` document."""
     example = None
@@ -1079,7 +1258,9 @@ def _render_full(
                 lines.append(f"    # {member.annotation.reason}")
             annotation = _full_annotation(member.annotation.text, names, class_names)
             lines.append(f"    {member.name}: {annotation}")
-        if not block.members:
+        for method in block.methods:
+            lines.extend(_full_method_lines(method, names, class_names))
+        if not block.members and not block.methods:
             lines.append("    ...")
         class_blocks.append(f"class {block.name}({names.element}):\n" + "\n".join(lines))
     start_lines: list[str] = []
@@ -1119,7 +1300,20 @@ def _render_full(
             lines.append(f"#   {route.route_id} ({route.label}): {route.reason}")
         sections.append("\n".join(lines))
     sections.append("\n".join(start_lines))
+    if view_guidance:
+        sections.append(_render_view_guidance(view_guidance))
     return "\n\n".join(sections) + "\n"
+
+
+def _block_method_texts(block: _ClassBlock) -> list[str]:
+    return [
+        text
+        for method in block.methods
+        for text in (
+            method.returns,
+            *(part.annotation for part in method.params if part.annotation is not None),
+        )
+    ]
 
 
 def _compact_symbols(
@@ -1130,8 +1324,11 @@ def _compact_symbols(
         {
             match
             for block in blocks
-            for member in block.members
-            for match in re.findall(r"_xsd\.([A-Za-z_][A-Za-z0-9_]*)", member.annotation.text)
+            for text in (
+                *(member.annotation.text for member in block.members),
+                *_block_method_texts(block),
+            )
+            for match in re.findall(r"_xsd\.([A-Za-z_][A-Za-z0-9_]*)", text)
         }
     )
     keys: list[tuple[str, str]] = [
@@ -1202,10 +1399,14 @@ def _render_compact(
     starts: tuple[_Start, ...],
     notice: str | None,
     used: set[str],
+    *,
+    view_guidance: list[str] | None = None,
 ) -> str:
     """Assemble the compact agent view."""
     if blocks:
         used.add("element")
+    if any("_Any" in text for block in blocks for text in _block_method_texts(block)):
+        used.add("any")
     class_names = {block.name for block in blocks}
     symbols = _compact_symbols(class_names, used, blocks)
     sections = [
@@ -1229,6 +1430,15 @@ def _render_compact(
             if member.annotation.reason is not None:
                 line += f"  # {member.annotation.reason}"
             lines.append(line)
+        for method in block.methods:
+            params, returns = _render_method_params(
+                method, lambda text: _compact_annotation(text, symbols)
+            )
+            suffix = f"  # {method.comment}" if method.comment is not None else ""
+            if method.is_property:
+                lines.append(f"  {method.name}: {returns}{suffix}")
+            else:
+                lines.append(f"  def {method.name}({params}) -> {returns}: ...{suffix}")
         class_blocks.append("\n".join(lines))
     if class_blocks:
         sections.append("\n\n".join(class_blocks))
@@ -1240,6 +1450,8 @@ def _render_compact(
             )
         )
     sections.append(_compact_starts(starts))
+    if view_guidance:
+        sections.append(_render_view_guidance(view_guidance))
     return "\n\n".join(sections) + "\n"
 
 

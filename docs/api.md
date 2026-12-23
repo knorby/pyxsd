@@ -346,7 +346,8 @@ XML metadata.
 
 `pyxsd.schemaless` exports `parse_xml`, `from_json`, `from_data`, `from_toml`,
 `from_toml_data`, `from_yaml`, `from_yaml_stream`, `SchemalessDocument`,
-`JsonDocument`, `TomlDocument`, `YamlDocument`, `YamlStream`, `TypePolicy`,
+`JsonDocument`, `TomlDocument`, `YamlDocument`, `YamlStream`, `NativeView`,
+`NativeLocation`, `TypePolicy`,
 `TomlLimits`, `TomlJsonProjection`, `YamlLimits`, `YamlJsonProjection`,
 `XmlMapping`, `MappingRule`, `NodeMapping`, the `attribute`/`text`/`child`/
 `children` descriptors, profile records, scalar adapters, and the family's
@@ -583,11 +584,16 @@ See {doc}`integrations` for the optional adapter entry points and
 ## Type stubs for generated classes
 
 `Schema.stub(*, compact=False, component_ids=None, depth=None) -> str`
-renders the live class table. It does not call `require_valid()`.
-See {doc}`stubs` for consumption, annotations, filtering, and limitations.
+and `RelaxNGSchema.stub(...)` render the live generated classes, including
+effective direct extension mixin methods when the schema was compiled with
+`extensions=`. They do not call `require_valid()`. View-only methods are
+listed separately as conditional-view guidance comments. See {doc}`stubs`
+for consumption, annotations, filtering, and limitations.
 
 ```{eval-rst}
 .. autofunction:: pyxsd.stubs.emit_stub
+
+.. autofunction:: pyxsd.relaxng.stubs.emit_relaxng_stub
 ```
 
 ### Native schema exploration and filtered views
@@ -623,13 +629,52 @@ These descriptions cover shapes the optional data adapters cannot project.
 (example-compact-mode)=
 The stub tutorial previously on this page is in {doc}`stubs`.
 
-## Mixin extensions
+## Mixin extensions, operations, views and additive checks
 
-See {doc}`extensions` for selectors, precedence, and validation hooks.
+See {doc}`extensions` for selectors, precedence, legacy hook behavior, view and
+`methods_at` semantics, and policy rules. Metadata records and inventories are
+data-only; inspecting them or rendering stubs never invokes properties,
+descriptors or supplier functions. The decorators `pyxsd.operation` and
+`pyxsd.validation_rule` and the rule record `ExtensionRule` are documented in
+{doc}`pyxsd.operations <autoapi/pyxsd/operations/index>` (including
+`ExtensionInventory`, `ExtensionMember`, `OperationSpec`, `OperationParameter`
+and `OperationType`) and
+{doc}`pyxsd.extension_validation <autoapi/pyxsd/extension_validation/index>`
+(including `ExtensionRule`).
 
 ```{eval-rst}
 .. autoclass:: pyxsd.extensions.Extensions
    :members:
+
+.. autoclass:: pyxsd.extension_policy.ExtensionPolicy
+   :members:
+
+.. autoclass:: pyxsd.operations.ExtensionMember
+
+.. autoclass:: pyxsd.operations.OperationSpec
+   :members:
+
+.. autoclass:: pyxsd.operations.OperationParameter
+   :members:
+
+.. autoclass:: pyxsd.operations.OperationType
+
+.. autoclass:: pyxsd.extension_validation.ExtensionValidation
+   :members:
+
+.. autoexception:: pyxsd.extension_validation.ExtensionValidationIncompleteError
+
+.. autoclass:: pyxsd.extension_views.XmlView
+   :members:
+
+.. autoclass:: pyxsd.extension_views.NativeView
+   :members:
+
+.. autoclass:: pyxsd.extension_views.NativeLocation
+
+.. autoclass:: pyxsd.extension_views.AppliedSchema
+
+.. autofunction:: pyxsd.extension_views.lexical_attribute
 ```
 
 ## Parser and resource policies
