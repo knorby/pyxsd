@@ -314,19 +314,23 @@ class NodeMapping:
 class _MatchRecorder:
     """Per-document extension registration matches observed during projection."""
 
-    __slots__ = ("by_class", "matched")
+    __slots__ = ("by_node", "matched")
 
     def __init__(self) -> None:
-        self.by_class: dict[type, tuple[int, ...]] = {}
+        # Strong references pin node identity so a collected node's id cannot
+        # be reused by another occurrence in the same document selection.
+        self.by_node: dict[int, tuple[SchemalessElement, tuple[int, ...]]] = {}
         self.matched: set[int] = set()
 
-    def record(self, target: type, indices: tuple[int, ...]) -> None:
-        """Record extension registration *indices* for generated *target*."""
+    def record(self, node: SchemalessElement, indices: tuple[int, ...]) -> None:
+        """Record extension registration *indices* for one projected *node*."""
         self.matched.update(indices)
-        previous = self.by_class.get(target)
-        self.by_class[target] = (
-            indices if previous is None else tuple(sorted(set(previous).union(indices)))
-        )
+        self.by_node[id(node)] = (node, indices)
+
+    def for_node(self, node: SchemalessElement) -> tuple[int, ...]:
+        """Return the registration indices matched by this exact *node*."""
+        entry = self.by_node.get(id(node))
+        return () if entry is None else entry[1]
 
 
 class _ElementName:
@@ -352,14 +356,14 @@ class _CompiledNodeMapping:
     def apply(
         self,
         root: SchemalessElement,
-        record: Callable[[type, tuple[int, ...]], None] | None = None,
+        record: Callable[[SchemalessElement, tuple[int, ...]], None] | None = None,
     ) -> SchemalessElement:
         """Resolve all selectors and classes before changing any lexical node.
 
         Extension rules report their matched registration indices to *record*
-        per generated class and in total for required checks.
+        for each projected node occurrence.
         """
-        selected: list[tuple[SchemalessElement, int, type[SchemalessElement]]] = []
+        selected: list[tuple[SchemalessElement, int, type[SchemalessElement], tuple[int, ...]]] = []
         stack: list[tuple[SchemalessElement, int, tuple[PathStep, ...]]] = [
             (root, 0, (PathStep(root._name_, 1),))
         ]
@@ -382,9 +386,8 @@ class _CompiledNodeMapping:
                 target = self.classes.get(key)
                 if target is None:
                     target = self.classes.setdefault(key, _mixin_class(tuple(mixins.values())))
-                if record is not None and extension_indices:
-                    record(target, tuple(sorted(set(extension_indices))))
-                selected.append((node, position, target))
+                indices = tuple(sorted(set(extension_indices))) if extension_indices else ()
+                selected.append((node, position, target, indices))
 
             counts: dict[str, int] = {}
             children = []
@@ -394,10 +397,12 @@ class _CompiledNodeMapping:
                 children.append((child, index, (*path, PathStep(name, occurrence))))
             stack.extend(reversed(children))
 
-        for node, position, target in selected:
+        for node, position, target, indices in selected:
             projected = _project_class(node, target, position)
             if node is root:
                 root = projected
+            if record is not None and indices:
+                record(projected, indices)
         return root
 
 
@@ -471,7 +476,7 @@ class _SchemalessXmlSelection:
         self._recorder = _MatchRecorder()
         # Share the frozen view-class cache across revalidated documents while
         # keeping matched-registration state on this document alone.
-        self._views = _XmlViewSelection(config.snapshot, self.direct_matches)
+        self._views = _XmlViewSelection(config.snapshot, lambda cls: ())
         self._views._classes = config._view_classes
 
     @property
@@ -479,13 +484,13 @@ class _SchemalessXmlSelection:
         """The frozen extension registrations for this document."""
         return self._config.snapshot
 
-    def record(self, target: type, indices: tuple[int, ...]) -> None:
-        """Record direct extension matches for one generated node class."""
-        self._recorder.record(target, indices)
+    def record(self, node: SchemalessElement, indices: tuple[int, ...]) -> None:
+        """Record direct extension matches for one projected node occurrence."""
+        self._recorder.record(node, indices)
 
-    def direct_matches(self, cls: type) -> tuple[int, ...]:
-        """Return direct registration indices matched for *cls* on this parse."""
-        return self._recorder.by_class.get(cls, ())
+    def direct_matches_for(self, node: SchemalessElement) -> tuple[int, ...]:
+        """Return direct registration indices matched by this exact *node*."""
+        return self._recorder.for_node(node)
 
     @property
     def matched_indices(self) -> frozenset[int]:
@@ -521,7 +526,7 @@ def _apply_node_mapping(
     compiled: _CompiledNodeMapping | None,
     *,
     types: TypePolicy | None = None,
-    record: Callable[[type, tuple[int, ...]], None] | None = None,
+    record: Callable[[SchemalessElement, tuple[int, ...]], None] | None = None,
 ) -> SchemalessElement:
     """Apply compiled mixins and descriptor pins to a lexical *root*."""
     if compiled is not None and compiled.rules:

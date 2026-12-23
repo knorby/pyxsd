@@ -410,6 +410,70 @@ def test_views_inventory_revalidation_and_transform_boundary():
     assert type(restored.view_at("/order")) is view_type
 
 
+def test_methods_at_uses_occurrence_registration_not_shared_class():
+    class Marker:
+        __slots__ = ()
+
+        @operation
+        def label(self) -> str:
+            return "marker"
+
+    extensions = Extensions()
+    extensions.for_node(path="/root/a", mixin=Marker)
+    extensions.for_node(path="/root/b", mixin=Marker)
+    doc = parse_xml(b"<root><a/><b/></root>", extensions=extensions)
+    assert type(doc.root.children[0]) is type(doc.root.children[1])
+    for address, registration in (("/root/a", 0), ("/root/b", 1)):
+        inventory = doc.methods_at(address)
+        assert [
+            (member.name, member.registration, member.selector.arguments)
+            for member in inventory.members
+        ] == [("label", registration, (address, None))]
+        assert [
+            (spec.name, spec.registration, spec.selector.arguments) for spec in inventory.operations
+        ] == [("label", registration, (address, None))]
+
+
+def test_methods_at_shared_composed_class_uses_disjoint_registration_sets():
+    class First:
+        __slots__ = ()
+
+        @operation
+        def label(self) -> str:
+            return "first"
+
+    class Second:
+        __slots__ = ()
+
+        @operation
+        def other(self) -> str:
+            return "second"
+
+    extensions = Extensions()
+    extensions.for_node(path="/root/a", mixin=First)
+    extensions.for_node(path="/root/a", mixin=Second)
+    extensions.for_node(path="/root/b", mixin=First)
+    extensions.for_node(path="/root/b", mixin=Second)
+    doc = parse_xml(b"<root><a/><b/></root>", extensions=extensions)
+    assert type(doc.root.children[0]) is type(doc.root.children[1])
+    for address, label_registration, other_registration in (
+        ("/root/a", 0, 1),
+        ("/root/b", 2, 3),
+    ):
+        inventory = doc.methods_at(address)
+        expected_members = {
+            ("label", label_registration, (address, None)),
+            ("other", other_registration, (address, None)),
+        }
+        assert {
+            (member.name, member.registration, member.selector.arguments)
+            for member in inventory.members
+        } == expected_members
+        assert {
+            (spec.name, spec.registration, spec.selector.arguments) for spec in inventory.operations
+        } == expected_members
+
+
 def test_direct_inventory_reports_actual_winner_registration():
     class First:
         __slots__ = ()

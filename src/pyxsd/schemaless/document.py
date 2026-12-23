@@ -38,7 +38,12 @@ from pyxsd.xdm.nodes import XdmDocument
 if TYPE_CHECKING:
     from pyxsd._extension_selection import ExtensionRegistration, ExtensionSnapshot
     from pyxsd.data_conversion.contracts import Fidelity, FormatName, JsonValue
-    from pyxsd.schemaless.nodes import _CompiledNodeMapping, _SchemalessSelection
+    from pyxsd.operations import ExtensionInventory
+    from pyxsd.schemaless.nodes import (
+        _CompiledNodeMapping,
+        _SchemalessSelection,
+        _SchemalessXmlSelection,
+    )
     from pyxsd.source_spans import SourceIndex
     from pyxsd.xdm.document import _NodeState
     from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
@@ -77,7 +82,7 @@ class SchemalessDocument(Document):
         _xdm_baseline: _BoundSnapshot | None = None,
         _node_mapping: _CompiledNodeMapping | None = None,
         _extension_config: _SchemalessSelection | None = None,
-        _xml_extensions: Any = None,
+        _xml_extensions: _SchemalessXmlSelection | None = None,
     ) -> None:
         self._extension_config = _extension_config
         super().__init__(
@@ -140,6 +145,30 @@ class SchemalessDocument(Document):
             if entry.selector.kind in ("for_element", "for_node")
             and not entry.selector.required
             and index not in matched
+        )
+
+    def methods_at(self, address: str) -> ExtensionInventory:
+        """Describe direct and view extension members at one exact address.
+
+        Inherits :meth:`~pyxsd.document.Document.methods_at` address handling.
+        Direct members use the registration indices that matched the queried
+        node occurrence, while occurrence views resolve independently against
+        the current element path.
+        """
+        from pyxsd.extension_views import _EMPTY_INVENTORY, _view_at
+        from pyxsd.operations import _member_inventory, _mro
+
+        view = _view_at(self, address)
+        selection = self._xml_extensions
+        if selection is None:
+            return _EMPTY_INVENTORY
+        node = view.node
+        return _member_inventory(
+            selection.snapshot.registrations,
+            (
+                (_mro(type(node)), selection.direct_matches_for(node)),
+                (_mro(type(view)), selection.matches(view.location.path)),
+            ),
         )
 
     @property
