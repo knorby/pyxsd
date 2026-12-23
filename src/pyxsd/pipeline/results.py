@@ -379,9 +379,12 @@ class PipelineResult:
     Mappings are read-only snapshots. ``actions`` iterates in evaluation
     completion order, including blocked and skipped actions. Gate nodes
     have no record; they are evaluated at the transform and named in its
-    reason if they block it. ``native_reports`` and ``views`` are keyed by every executed
-    validation action; a validation executed with zero occurrences is keyed
-    with an empty tuple. ``bindings`` holds one binding per bind action that
+    reason if they block it. ``native_reports``, ``views`` and
+    ``validations`` are keyed by every executed validation action; a
+    validation executed with zero occurrences is keyed with an empty tuple,
+    and ``validations`` keeps one optional T09 stage result per fan-out slot
+    with ``None`` when an outcome carries no extension validation.
+    ``bindings`` holds one binding per bind action that
     produced exactly one. ``outputs`` maps each decided sink's node ID to
     its :class:`OutputArtifact`, in ascending ID order.
     """

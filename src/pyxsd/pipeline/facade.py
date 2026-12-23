@@ -677,20 +677,29 @@ class Pipeline:
             if selection is None:
                 raise PlanDefinitionError("extension_policy requires a catalog-compiled profile")
             from pyxsd.catalog.errors import CatalogError
+            from pyxsd.catalog.extension_resolution import _policy
 
             catalog = self._require_catalog()
+            if _extension_text(catalog, selection.rows) != selection.evidence:
+                raise PlanDefinitionError("the extension selection differs from the compiled plan")
+            requested = selection.policy if extension_policy is None else extension_policy
             try:
-                current = _profile_extensions(
-                    catalog,
-                    selection.profile,
-                    selection.policy if extension_policy is None else extension_policy,
-                )
+                current = _profile_extensions(catalog, selection.profile, requested)
             except CatalogError as error:
                 raise PlanDefinitionError(
                     f"the extension selection differs from the compiled plan: {error}"
                 ) from error
-            if _extension_text(catalog, current) != selection.evidence:
-                raise PlanDefinitionError("the extension selection differs from the compiled plan")
+            if current:
+                if _extension_text(catalog, current) != selection.evidence:
+                    raise PlanDefinitionError(
+                        "the extension selection differs from the compiled plan"
+                    )
+            elif selection.rows:
+                effective = _policy(requested)
+                if any(row.policy != effective for row in selection.rows):
+                    raise PlanDefinitionError(
+                        "the extension selection differs from the compiled plan"
+                    )
         return execute_plan(plan, document, resource_policy=self._policy, destinations=destinations)
 
     def _execute_candidate(self, candidate, document, *, destinations, context):

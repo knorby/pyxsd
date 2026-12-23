@@ -578,8 +578,28 @@ actions = [{ id = "ubl", kind = "validate", schema = "schema/ubl@1" }]
         owners=(profile.base_id,),
         action="ubl",
     )
+    from pyxsd.pipeline import Pipeline
+
+    pipeline = Pipeline(catalog=catalog, resource_policy=policy)
     plan = AssociationPlanCompiler(resource_policy=policy).compile(
-        program, document=document, extensions=(row,)
+        program, document=document, extensions=(row,), extension_policy=row.policy
     )
     assert plan._extension_selection is not None
     assert plan._extension_selection.rows == (row,)
+    assert execute_plan(plan, document).validity is Validity.VALID
+    assert pipeline.run(plan, document).validity is Validity.VALID
+    assert pipeline.run(plan, document, extension_policy=row.policy).validity is Validity.VALID
+    with pytest.raises(PlanDefinitionError, match="differs"):
+        pipeline.run(
+            plan,
+            document,
+            extension_policy=ExtensionPolicy(operations="off", extension_validation="enforce"),
+        )
+
+    direct = replace(row, owners=())
+    direct_plan = AssociationPlanCompiler(resource_policy=policy).compile(
+        program, document=document, extensions=(direct,), extension_policy=row.policy
+    )
+    assert direct_plan._extension_selection is None
+    assert execute_plan(direct_plan, document).validity is Validity.VALID
+    assert pipeline.run(direct_plan, document).validity is Validity.VALID

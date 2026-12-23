@@ -616,6 +616,8 @@ class _DraftAdapter:
 @dataclass(frozen=True, slots=True)
 class _ExtensionImportGuard:
     adapter: ImportAdapter
+    extensions: object = None
+    format: object = None
 
     @property
     def adapter_id(self) -> str:
@@ -629,14 +631,42 @@ class _ExtensionImportGuard:
         from pyxsd.pipeline.adapters import ImportOutcome
 
         outcome = self.adapter.import_occurrence(occurrence, context)
-        if type(outcome) is ImportOutcome and (
-            outcome.native is None or not hasattr(outcome.native, "validation")
-        ):
-            raise AdapterExecutionError(
-                "the selected native import did not retain a native document",
-                adapter_id=self.adapter_id,
-                reason="shape",
-            )
+        if type(outcome) is ImportOutcome:
+            native = outcome.native
+            if native is None:
+                raise AdapterExecutionError(
+                    "the selected native import did not retain a native document",
+                    adapter_id=self.adapter_id,
+                    reason="shape",
+                )
+            if self.extensions is not None:
+                validation = getattr(native, "validation", None)
+                expected = getattr(self.extensions, "extension_policy", None)
+                if (
+                    validation is None
+                    or (expected is not None and validation.policy != expected)
+                    or getattr(native, "_native_extensions", None) is None
+                ):
+                    raise AdapterExecutionError(
+                        "the selected native import did not apply its extension selection",
+                        adapter_id=self.adapter_id,
+                        reason="shape",
+                    )
+            if self.format is not None:
+                document_format = outcome.document.format
+                expected_media = getattr(self.format, "media_type", None)
+                expected_representation = getattr(self.format, "representation", None)
+                if (
+                    expected_media is not None and document_format.media_type != expected_media
+                ) or (
+                    document_format.representation is not None
+                    and expected_representation != document_format.representation
+                ):
+                    raise AdapterExecutionError(
+                        "the selected native import does not match the extension target format",
+                        adapter_id=self.adapter_id,
+                        reason="shape",
+                    )
         return outcome
 
 
@@ -750,6 +780,7 @@ class _ProfileActions:
         self.draft = _DraftAdapter()
         self.validate_extensions: dict[str, ResolvedExtensions] = {}
         self.import_extensions: dict[str, ResolvedExtensions] = {}
+        self.import_targets: dict[str, object] = {}
         self._extension_builders: dict[str, object] = {}
 
     def record(self, ref: str | CatalogRef, kind: type[_Record], action_id: str) -> _Record:
@@ -785,9 +816,15 @@ class _ProfileActions:
                     )
                 action_id = matches[0]
             else:
-                action_id = aliases.get(action_id, action_id)
+                if action_id not in self.specs:
+                    action_id = aliases.get(action_id, action_id)
                 if action_id not in self.specs:
                     raise PlanDefinitionError(f"unknown extension action {row.action!r}")
+                if self.specs[action_id].kind == "bind":
+                    source_id = _text(self.specs[action_id], "from")
+                    if source_id not in self.specs:
+                        raise PlanDefinitionError(f"binding {action_id!r} has no validate source")
+                    action_id = source_id
             action = self.specs[action_id]
             if action.kind == "import":
                 if row.binding is not None and row.binding not in ("json", "toml", "yaml"):
@@ -857,6 +894,19 @@ class _ProfileActions:
         row = self.import_extensions.get(action_id)
         if row is None:
             return None
+        from pyxsd.catalog.records import FormatRecord
+
+        try:
+            target = self.policy.catalog.get(row.target)
+        except KeyError:
+            raise PlanDefinitionError(
+                f"{action_id!r}: unknown import extension target {row.target}"
+            ) from None
+        if not isinstance(target, FormatRecord):
+            raise PlanDefinitionError(
+                f"{action_id!r}: import extension target {row.target} is not a format"
+            )
+        self.import_targets[action_id] = target
         kwargs: dict[str, object] = {"extension_policy": row.policy}
         if row.binding is not None:
             kwargs["binding"] = row.binding
@@ -972,7 +1022,11 @@ class _ProfileActions:
                     extension_policy=getattr(builder, "extension_policy", None),
                 )
                 if builder is not None:
-                    return _ExtensionImportGuard(cast("ImportAdapter", adapter))
+                    return _ExtensionImportGuard(
+                        cast("ImportAdapter", adapter),
+                        builder,
+                        self.import_targets.get(action.id),
+                    )
                 return cast("ImportAdapter", adapter)
 
             self.materialize[action_id] = create_import
@@ -1357,13 +1411,8 @@ class AssociationPlanCompiler:
             roots.append(validation.id)
         self._verify_stylesheets(program, document)
         result = graph.build(graph.aggregate(roots))
-        if profile is not None and extensions:
-            result = result._with_extension_selection(
-                cast(CatalogResourcePolicy, self.resource_policy).catalog,
-                profile,
-                extension_policy,
-                extensions,
-            )
+        if profile is not None and plan._extension_selection is not None:
+            result = result._with_selection(plan._extension_selection)
         return result
 
     def _verify_stylesheets(self, program: AssociationProgram, document: PipelineDocument) -> None:

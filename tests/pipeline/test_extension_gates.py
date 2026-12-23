@@ -873,6 +873,47 @@ def test_extension_row_mapping_and_rejections(tmp_path):
     compiler.compile(resolved, document=document, extensions=(replace(row, action="bind-doc"),))
     compiler.compile(resolved, document=document, extensions=(replace(row, action="doc"),))
     compiler.compile(resolved, document=document, extensions=(row, row))
+    with_hidden_exact = ProfileOverlay(
+        str(profile.id),
+        (
+            AddAction(
+                ActionSpec("doc", "validate", {"schema": "schema/s@1"}),
+            ),
+        ),
+        overlay_id="pipeline",
+    ).apply(profile)
+    selected_exact = compiler.compile(
+        with_hidden_exact,
+        document=document,
+        extensions=(replace(row, action="doc"),),
+    )
+    plain_exact = compiler.compile(with_hidden_exact, document=document)
+    assert (
+        selected_exact.nodes["doc"].adapter.config_digest
+        != plain_exact.nodes["doc"].adapter.config_digest
+    )
+    assert (
+        selected_exact.nodes["check"].adapter.config_digest
+        == plain_exact.nodes["check"].adapter.config_digest
+    )
+    from pyxsd.catalog.overlays import ReplaceAction
+
+    broken_bind = ProfileOverlay(
+        str(profile.id),
+        (
+            ReplaceAction(
+                "bind-doc",
+                ActionSpec("bind-doc", "bind", {"from": "missing", "name": "doc"}),
+            ),
+        ),
+        overlay_id="pipeline",
+    ).apply(profile)
+    with pytest.raises(PlanDefinitionError, match="validate source"):
+        compiler.compile(
+            broken_bind,
+            document=document,
+            extensions=(replace(row, action="bind-doc"),),
+        )
     with pytest.raises(PlanDefinitionError, match="conflicting"):
         compiler.compile(
             resolved,
@@ -1034,6 +1075,29 @@ def test_importer_factory_requires_native_document_retention(tmp_path):
         _ExtensionImportGuard(Empty()).import_occurrence(occurrence, AdapterContext("import"))
     assert guard.import_occurrence(occurrence, AdapterContext("import")).native is not None
 
+    class WrongOutcome:
+        adapter_id = "test.wrong"
+        config_digest = None
+
+        def import_occurrence(self, occurrence, context):
+            return object()
+
+    assert (
+        type(
+            _ExtensionImportGuard(WrongOutcome()).import_occurrence(
+                occurrence, AdapterContext("import")
+            )
+        )
+        is object
+    )
+    from types import SimpleNamespace
+
+    mismatched_format = SimpleNamespace(media_type="application/json", representation="xdm-map")
+    with pytest.raises(AdapterExecutionError, match="target format"):
+        _ExtensionImportGuard(YamlImportAdapter(), format=mismatched_format).import_occurrence(
+            occurrence, AdapterContext("import")
+        )
+
     catalog, resolved, row, _native_key = _native_catalog(tmp_path)
     policy = _policy(catalog, tmp_path)
     document = PipelineDocument(
@@ -1068,6 +1132,51 @@ def test_importer_factory_requires_native_document_retention(tmp_path):
     assert type(imported[0].native).__name__ == "YamlDocument"
     assert imported[0].native.validation.evaluated_count == 1
     assert isinstance(plan.nodes["read"].adapter, _ExtensionImportGuard)
+
+    def ignored(*, action, extensions, extension_policy=None):
+        return YamlImportAdapter()
+
+    ignored_plan = ProfileCompiler(
+        resource_policy=policy,
+        actions=ActionAdapterRegistry(importers={"native": ignored}),
+    ).compile(resolved, document=document, extensions=(row,))
+    with pytest.raises(PipelineExecutionError) as caught:
+        execute_plan(ignored_plan, document)
+    assert isinstance(caught.value.cause, AdapterExecutionError)
+    assert "extension selection" in str(caught.value.cause)
+
+    # Import selections require a format target and resolve native binding.
+    demo_catalog = _catalog(tmp_path, selected=False)
+    demo_profile = demo_catalog.get(CatalogId.parse("catalog:demo/profile/p@1"))
+    from pyxsd.catalog.overlays import AddAction, ProfileOverlay
+    from pyxsd.catalog.records import ActionSpec
+
+    with_import = ProfileOverlay(
+        str(demo_profile.id),
+        (AddAction(ActionSpec("read", "import", {"importer": "native"}), before="check"),),
+        overlay_id="pipeline",
+    ).apply(demo_profile)
+    demo_row = demo_catalog.extension_selection(
+        CatalogId.parse("catalog:demo/schema/s@1"),
+        extension_policy=ExtensionPolicy(collections=(KEY,)),
+    )
+    import dataclasses
+
+    import_row = dataclasses.replace(demo_row, action="read", binding="yaml")
+    demo_policy = _policy(demo_catalog, tmp_path)
+    for target, message in (
+        (CatalogId.parse("catalog:demo/schema/s@1"), "not a format"),
+        (CatalogId.parse("catalog:demo/format/missing@1"), "unknown import extension target"),
+    ):
+        with pytest.raises(PlanDefinitionError, match=message):
+            ProfileCompiler(
+                resource_policy=demo_policy,
+                actions=ActionAdapterRegistry(importers={"native": ignored}),
+            ).compile(
+                with_import,
+                document=document,
+                extensions=(dataclasses.replace(import_row, target=target),),
+            )
 
 
 def test_builtin_factories_accept_selection_only_where_supported(tmp_path):
@@ -1175,10 +1284,21 @@ def test_extension_policy_mismatch_without_catalog_error_and_import_binding(tmp_
             destinations={"out": Destination(), "doc": Destination()},
             extension_policy=ExtensionPolicy(collections=(KEY,), extension_validation="enforce"),
         )
-
+    tampered = plan._with_selection(plan._extension_selection._replace(evidence="bad"))
+    with pytest.raises(PlanDefinitionError, match="differs"):
+        pipeline.run(tampered, document, destinations={"out": Destination(), "doc": Destination()})
     # Direct row without an explicit binding resolves the target's native binding.
     compiled_profile = catalog.get(profile)
     resolved = Overlay(str(compiled_profile.id), (), overlay_id="pipeline").apply(compiled_profile)
+    empty_selection = plan._with_extension_selection(catalog, resolved, None, ())
+    assert (
+        pipeline.run(
+            empty_selection,
+            document,
+            destinations={"out": Destination(), "doc": Destination()},
+        ).validity
+        is Validity.VALID
+    )
     row = catalog.extension_selection(
         CatalogId.parse("catalog:demo/schema/s@1"),
         extension_policy=ExtensionPolicy(collections=(KEY,)),
