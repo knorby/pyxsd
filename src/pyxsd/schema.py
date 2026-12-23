@@ -36,7 +36,7 @@ from pyxsd.element_representatives.element_representative import (
 )
 from pyxsd.element_representatives.xsd_type import OWNER_SCHEMA_ATTRIBUTE
 from pyxsd.exceptions import PyXSDError, PyXSDWarning
-from pyxsd.extensions import Extensions
+from pyxsd.extensions import ExtensionRegistration, Extensions, ExtensionSnapshot, _XsdSelection
 from pyxsd.import_visibility import audit_direct_imports
 from pyxsd.instance_binding import bind_instance
 from pyxsd.locations import IssueLocation
@@ -305,7 +305,7 @@ class _CompileHost:
         self.classes = ctx.classes
         self.mode = ctx.mode
         self.processor_version = ctx.processor_version
-        self.extensions = ctx.extensions
+        self.extensions: _XsdSelection | None = ctx.extensions
         self.namespaceContext = ctx.namespace_context
         self.namespaceSchemas = ctx.namespace_schemas
         # Replaced by the pipeline once the schema representative
@@ -435,10 +435,9 @@ class Schema:
           ``schema-hint`` warning (:func:`parse` passes the instance's
           pairs; a schema-only compile has none).
 
-        - ``extensions`` - an optional :class:`~pyxsd.extensions.
-          Extensions` registry selecting mixins to fold into the
-          generated classes' bases at build time (``XsdType.
-          getBaseList``). Without one, class generation is unchanged.
+        - ``extensions`` - an optional :class:`~pyxsd.Extensions` registry
+          snapshotted before reading the schema. The snapshot selects mixins
+          for generated classes, including types built lazily by a later parse.
 
         - ``resource_policy`` - a trusted application resource policy.
           Its ``parse()`` owns XML parsing, so ``xml_policy`` and
@@ -474,6 +473,7 @@ class Schema:
         """
         if xsd_version not in ("1.0", "1.1"):
             raise ValueError(f"xsd_version must be '1.0' or '1.1', not {xsd_version!r}")
+        selection = extensions._for_xsd() if extensions is not None else None
         purpose = validate_purpose(_source_purpose)
         reject_parser_override(resource_policy, xml_policy, xml_limits)
         if overlay is not None and classify_resource(overlay).kind == "remote":
@@ -546,7 +546,7 @@ class Schema:
                 override_origins={},
                 resolved_imports=set(),
                 composed_target_namespaces=set(),
-                extensions=extensions,
+                extensions=selection,
                 resource_policy=resource_policy,
                 source_data=source_data,
                 xml_policy=xml_policy,
@@ -564,6 +564,23 @@ class Schema:
             if overlay:
                 load_overlay_classes(schema, overlay, fallback_dir=overlay_dir)
             return schema
+
+    @property
+    def extension_snapshot(self) -> ExtensionSnapshot | None:
+        """The frozen registrations supplied at compile time, if any."""
+        selection = getattr(self._host, "extensions", None)
+        return None if selection is None else selection.snapshot
+
+    @property
+    def unmatched_extensions(self) -> tuple[ExtensionRegistration, ...]:
+        """Optional XSD declaration registrations that match no type.
+
+        This inspection evaluates declaration selectors, including custom
+        ``where`` predicates, without generating classes or inspecting an
+        instance document. Occurrence selectors are resolved separately.
+        """
+        selection = getattr(self._host, "extensions", None)
+        return () if selection is None else selection.unmatched()
 
     def require_valid(self) -> None:
         """Raises :class:`pyxsd.ValidationError` if the report has errors."""
@@ -1501,6 +1518,9 @@ def _compile_into_context(
         # inherited default), check the open-content derivation rules
         # (mode rank and wildcard subset for restriction/extension).
         report_open_content_derivations(ctx, schemaER, host)
+
+        if host.extensions is not None:
+            host.extensions.prepare(schemaER)
 
         # The schema root is itself the instance class used to dispatch
         # the document root's element declarations.

@@ -13,6 +13,9 @@ __all__ = [
     "Base64Binary",
     "BindingPolicy",
     "Document",
+    "ExtensionRegistration",
+    "ExtensionSelector",
+    "ExtensionSnapshot",
     "Extensions",
     "HttpClientTransport",
     "NamespaceError",
@@ -47,7 +50,12 @@ if TYPE_CHECKING:
         ValidationError,
         XPathError,
     )
-    from pyxsd.extensions import Extensions
+    from pyxsd.extensions import (
+        ExtensionRegistration,
+        Extensions,
+        ExtensionSelector,
+        ExtensionSnapshot,
+    )
     from pyxsd.namespaces import XSD_NS
     from pyxsd.nodes import XMLNode
     from pyxsd.remote import (
@@ -90,10 +98,10 @@ def __getattr__(name: str):
         from pyxsd import exceptions
 
         return getattr(exceptions, name)
-    if name == "Extensions":
-        from pyxsd.extensions import Extensions
+    if name in ("ExtensionRegistration", "ExtensionSelector", "ExtensionSnapshot", "Extensions"):
+        from pyxsd import extensions
 
-        return Extensions
+        return getattr(extensions, name)
     if name in (
         "AddressResolver",
         "HttpClientTransport",
