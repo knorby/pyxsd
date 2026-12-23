@@ -28,6 +28,8 @@ from pyxsd.catalog.errors import (
     ResourceVerificationError,
 )
 from pyxsd.catalog.formulas import (
+    _extension_requirements,
+    _formula_extensions,
     _named_resources,
     _profile,
     _profile_dependencies,
@@ -49,6 +51,7 @@ from pyxsd.catalog.records import (
     TransformRecord,
 )
 from pyxsd.catalog.settings import FetchMode
+from pyxsd.extension_policy import _PolicyInput
 from pyxsd.resource_policy import ResourcePolicyError
 
 if TYPE_CHECKING:
@@ -419,14 +422,23 @@ class FormulaPreflight:
         self._search_paths = search_paths
         self._probe_timeout = probe_timeout
 
-    def describe(self, formula: str | CatalogRef | CatalogId | FormulaRecord) -> SetupReport:
+    def describe(
+        self,
+        formula: str | CatalogRef | CatalogId | FormulaRecord,
+        *,
+        extension_policy: _PolicyInput = None,
+    ) -> SetupReport:
         """Return formula requirements, providers, and modes as declared.
 
         This reads no resource, resolves no executable, and runs no probe.
         Formula reference and definition errors propagate from
         :func:`~pyxsd.catalog.resolve_formula`.
         """
-        return self._report(resolve_formula(self._catalog, formula), describe=True)
+        return self._report(
+            resolve_formula(self._catalog, formula),
+            describe=True,
+            extension_policy=extension_policy,
+        )
 
     def check(
         self,
@@ -434,12 +446,15 @@ class FormulaPreflight:
         *,
         implementation: str | CatalogRef | CatalogId | ImplementationRecord | None = None,
         transport: Literal["in-process", "cli", "runner", "http"] | None = None,
+        extension_policy: _PolicyInput = None,
     ) -> SetupReport:
         """Check local setup for the selected implementation and transport.
 
         A selected implementation includes its nested implementations. The
         transport selects reported modes; their nested requirements still
-        apply. No fetch, installation, or provider transform runs.
+        apply. ``extension_policy`` selects the extension requirements to
+        assess along with the formula requirements. No fetch, installation,
+        supplier or provider transform runs.
 
         :raises ValueError: The implementation is outside the formula, or no
             mode in scope declares the selected transport.
@@ -449,6 +464,7 @@ class FormulaPreflight:
             describe=False,
             implementation=implementation,
             transport=transport,
+            extension_policy=extension_policy,
         )
 
     def _report(
@@ -458,9 +474,47 @@ class FormulaPreflight:
         describe: bool,
         implementation: _ImplementationInput | None = None,
         transport: _Transport | None = None,
+        extension_policy: _PolicyInput = None,
     ) -> SetupReport:
         catalog = self._catalog
         selected = _scope(catalog, resolved, implementation)
+        if (
+            implementation is None
+            and resolved.implementations
+            and (catalog.extension_index.selections or extension_policy is not None)
+        ):
+            alternatives = [
+                root
+                for root in resolved.implementations
+                if transport is None
+                or any(
+                    mode.transport == transport
+                    for identity in _scope(catalog, resolved, root)
+                    for mode in resolved._nodes[identity].implementation.modes
+                )
+            ]
+            if alternatives and any(
+                _formula_extensions(catalog, resolved, root, extension_policy)
+                for root in alternatives
+            ):
+                reports = [
+                    self._report(
+                        resolved,
+                        describe=describe,
+                        implementation=root,
+                        transport=transport,
+                        extension_policy=extension_policy,
+                    )
+                    for root in alternatives
+                ]
+                return SetupReport(
+                    str(resolved.formula.id),
+                    None if resolved.profile is None else str(resolved.profile.id),
+                    self._platform,
+                    tuple(dict.fromkeys(item for report in reports for item in report.candidates)),
+                    tuple(dict.fromkeys(item for report in reports for item in report.providers)),
+                    tuple(dict.fromkeys(item for report in reports for item in report.modes)),
+                )
         declarations: dict[_CandidateKey, RequirementRecord] = {}
         provider_records: dict[CatalogId, ProviderRecord] = {}
         provider_capabilities: dict[CatalogId, set[str]] = {}
@@ -475,6 +529,22 @@ class FormulaPreflight:
             record = _requirement(catalog, ref)
             key = _CandidateKey(None, None, str(record.id), formula.id)
             declarations[key] = resolved.requirements[key.requirement]
+            shared.add(key)
+        root = (
+            None
+            if implementation is None
+            else (
+                implementation
+                if isinstance(implementation, ImplementationRecord)
+                else cast(ImplementationRecord, catalog.resolve(implementation))
+            )
+        )
+        extensions = _formula_extensions(catalog, resolved, root, extension_policy)
+        for record in _extension_requirements(catalog, extensions):
+            key = _CandidateKey(
+                None if root is None else str(root.id), None, str(record.id), formula.id
+            )
+            declarations[key] = record
             shared.add(key)
 
         # The resolver orders nodes children first so the declaration graph is
@@ -547,13 +617,20 @@ class FormulaPreflight:
             subtree_shared[identity] = frozenset(subtree)
             reachable[identity] = frozenset(providers)
 
+        reported_ids = {selection.implementation for selection in reported_modes}
+        needed_nodes = set(selected) if transport is None else set(reported_ids)
+        if transport is not None:
+            for identity, _ in reversed(ordered_nodes):
+                if identity in needed_nodes:
+                    needed_nodes.update(children[identity])
+        needed_providers = set().union(*(reachable[identity] for identity in needed_nodes))
         probes = {
             identity: self._probe(
                 provider_records[identity],
                 describe=describe,
                 capabilities=provider_capabilities[identity],
             )
-            for identity in sorted(provider_records, key=str)
+            for identity in sorted(needed_providers, key=str)
         }
         uses_providers: dict[_CandidateKey, set[CatalogId]] = {}
         for identity, _node in ordered_nodes:
@@ -612,19 +689,6 @@ class FormulaPreflight:
                     for unsupported_id in unsupported:
                         provider_notes.setdefault(unsupported_id, []).append(message)
                 return not unsupported and not errors
-
-            reported_ids = {selection.implementation for selection in reported_modes}
-            if transport is None:
-                needed_nodes = set(selected)
-            else:
-                needed_nodes = set(reported_ids)
-                frontier = set(reported_ids)
-                while frontier:
-                    next_frontier: set[CatalogId] = set()
-                    for identity in frontier:
-                        next_frontier.update(children[identity])
-                    frontier = next_frontier - needed_nodes
-                    needed_nodes.update(next_frontier)
 
             selected_modes: dict[CatalogId, int | None] = {}
             selected_delegated: dict[CatalogId, frozenset[_CandidateKey] | None] = {}

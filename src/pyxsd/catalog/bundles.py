@@ -27,6 +27,7 @@ from pyxsd.catalog.records import FormulaRecord, ImplementationRecord, ResourceR
 from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore, _package_path
 from pyxsd.catalog.settings import FetchMode
+from pyxsd.extension_policy import _PolicyInput
 from pyxsd.pipeline.errors import Remediation
 from pyxsd.resource_policy import ResourceData
 
@@ -362,12 +363,14 @@ def build_bundle(
     *,
     catalog: Catalog,
     implementation: str | CatalogRef | CatalogId | ImplementationRecord | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> BundleIndex:
     """Write the declared content closure of one resolved formula as a verified bundle.
 
     Without ``implementation`` the bundle carries the formula's full
     declared closure: every resource its implementations reach. With one,
     it carries only what that implementation and what it nests reach.
+    ``extension_policy`` selects any additional content requirements.
     The selection is not written to the version 1 index; the matching
     :class:`~pyxsd.catalog.CatalogLock` records it.
 
@@ -403,7 +406,9 @@ def build_bundle(
     if provenance is None:
         raise BundleError(f"formula {formula.formula.id} has no manifest provenance to bundle")
     _load_codec()
-    closure = formula_closure(formula, implementation, catalog=catalog)
+    closure = formula_closure(
+        formula, implementation, catalog=catalog, extension_policy=extension_policy
+    )
 
     with TemporaryDirectory(prefix="pyxsd-bundle-") as stage_dir:
         stage = Path(stage_dir)
@@ -770,6 +775,10 @@ def _check_lock(index: BundleIndex, lock: CatalogLock | None) -> None:
     if missing_records:
         raise BundleError(f"lock does not record bundle record {missing_records[0]}")
     resource_ids = {item.resource_id for item in index.resources}
+    if lock._extensions:
+        omitted = sorted(lock._resources.keys() - resource_ids)
+        if omitted:
+            raise BundleError(f"bundle does not carry locked resource {omitted[0]}")
     for referenced in lock._resource_refs.values():
         if referenced not in resource_ids:
             raise BundleError(

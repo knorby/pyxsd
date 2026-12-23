@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import cast
 
 from pyxsd.catalog.errors import CatalogDefinitionError
+from pyxsd.catalog.extension_resolution import (
+    _SCHEMA_BINDING,
+    ResolvedExtensions,
+    _action_schema,
+    _op_identifiers,
+    _policy,
+    _rule_identifiers,
+    _workflow,
+)
+from pyxsd.catalog.extensions import _profile_actions
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
+from pyxsd.catalog.overlays import ExtensionScope, ResolvedProfile
 from pyxsd.catalog.records import (
     ActionSpec,
     CatalogRecord,
@@ -21,6 +32,7 @@ from pyxsd.catalog.records import (
     TransformRecord,
 )
 from pyxsd.catalog.registry import Catalog
+from pyxsd.extension_policy import _OFF, _PolicyInput
 
 __all__ = ["FormulaClosure", "ResolvedFormula", "formula_closure", "resolve_formula"]
 
@@ -467,10 +479,211 @@ class _Closure:
     resources: tuple[ResourceRecord, ...]
     steps: Mapping[str, tuple[str, ...]]
     selections: tuple[CatalogRecord, ...]
+    extensions: tuple[ResolvedExtensions, ...]
+
+
+def _profile_extensions(
+    catalog: Catalog,
+    profile: ProfileRecord | ResolvedProfile,
+    extension_policy: _PolicyInput,
+    path: tuple[CatalogId, ...] = (),
+) -> tuple[ResolvedExtensions, ...]:
+    """Resolve each validation action once, targeting workflow-wide choices by grammar."""
+    record = profile.profile if isinstance(profile, ResolvedProfile) else profile
+    ref = profile if isinstance(profile, ResolvedProfile) else profile.id
+    owners = (record.id, *path)
+    declared = any(catalog.extension_index.selections_for(owner) for owner in owners)
+    host = catalog.settings.extension_policy
+    if not declared and extension_policy is None and host is None:
+        return ()
+
+    request = extension_policy if extension_policy is not None else host
+    raw = _policy(request)
+    keys = () if raw.collections == "defaults" else raw.collections
+    requested = {*keys, *raw.operation_ids, *raw.rule_ids}
+    unmatched = requested.copy()
+    selections = []
+    actions = [
+        action for action in _profile_actions(record.actions).values() if action.kind == "validate"
+    ]
+    for action in actions:
+        target = _action_schema(catalog, record, action)
+        binding = _SCHEMA_BINDING.get(target.language)
+        candidates = tuple(
+            collection
+            for collection in catalog.extension_index.collections.values()
+            if collection.target == target.id and collection.binding == binding
+        )
+        available = {collection.key for collection in candidates}
+        for collection in candidates:
+            for operation in collection.inventory.operations:
+                available.update(_op_identifiers(collection.key, operation))
+            for names in _rule_identifiers(collection):
+                available.update(names)
+        matches = requested & available
+        unmatched -= matches
+        policy = request
+        if requested:
+            policy = (
+                replace(
+                    raw,
+                    collections=raw.collections
+                    if raw.collections == "defaults"
+                    else tuple(key for key in keys if key in matches),
+                    operation_ids=tuple(name for name in raw.operation_ids if name in matches),
+                    rule_ids=tuple(name for name in raw.rule_ids if name in matches),
+                )
+                if matches
+                else None
+            )
+        if not declared and (policy is None or not candidates):
+            continue
+        scope = ExtensionScope(ref, action.id, path)
+        # An explicit choice of defaults opts in for unconfigured actions.
+        if (
+            policy is not None
+            and policy != "off"
+            and policy.collections == "defaults"
+            and (not declared or not _workflow(catalog, scope)[-1])
+        ):
+            defaults = catalog.extension_index.defaults_for(target.id)
+            if defaults:
+                policy = replace(
+                    policy, collections=tuple(key for key in defaults if key in available)
+                )
+        result = catalog.extension_selection(scope, extension_policy=policy)
+        excluded_here = any(value in available for value in result.policy.exclude)
+        if binding is not None and (result.collections or excluded_here):
+            selections.append(result)
+    if unmatched:
+        raise CatalogDefinitionError(
+            f"extension selection has no matching validation action for {', '.join(sorted(unmatched))}"
+        )
+    if declared and not actions:
+        raise CatalogDefinitionError(
+            f"extension selection for {record.id} has no validation action"
+        )
+    return tuple(selections)
+
+
+def _formula_extensions(
+    catalog: Catalog,
+    resolved: ResolvedFormula,
+    root: ImplementationRecord | None,
+    extension_policy: _PolicyInput,
+    *,
+    profile: ResolvedProfile | None = None,
+) -> tuple[ResolvedExtensions, ...]:
+    """Preserve a root alternative and each nested path to its effective profile."""
+    if root is None:
+        return (
+            ()
+            if resolved.profile is None
+            else _profile_extensions(catalog, resolved.profile, extension_policy)
+        )
+    if (
+        not catalog.extension_index.selections
+        and extension_policy is None
+        and catalog.settings.extension_policy is None
+    ):
+        return ()
+
+    selections: list[ResolvedExtensions] = []
+    invocations: dict[tuple[CatalogId, ...], dict[str, ResolvedExtensions]] = {}
+
+    def select(
+        active: ProfileRecord | None, path: tuple[CatalogId, ...], invocation: tuple[CatalogId, ...]
+    ) -> None:
+        if active is None:
+            if any(catalog.extension_index.selections_for(owner) for owner in path):
+                raise CatalogDefinitionError(f"extension selection for {path[-1]} needs a profile")
+            if profile is not None:
+                selections.extend(_profile_extensions(catalog, profile, extension_policy))
+            elif _policy(extension_policy) != _OFF and extension_policy is not None:
+                raise CatalogDefinitionError("extension selection needs a validation profile")
+            return
+        scoped = profile if profile is not None and profile.base_id == active.id else active
+        rows = _profile_extensions(catalog, scoped, extension_policy, path)
+        by_action = {cast(str, row.action): row for row in rows}
+        previous = invocations.setdefault(invocation, by_action)
+        if previous.keys() != by_action.keys() or any(
+            (row.target, row.policy, row.collections)
+            != (previous[action].target, previous[action].policy, previous[action].collections)
+            for action, row in by_action.items()
+        ):
+            raise CatalogDefinitionError(
+                f"incompatible extension selections share validation actions in {active.id}"
+            )
+        selections.extend(rows)
+
+    pending: list[
+        tuple[CatalogId, tuple[CatalogId, ...], tuple[CatalogId, ...], ProfileRecord | None]
+    ] = [(root.id, (), (), None)]
+    while pending:
+        identity, parents, invocation, active = pending.pop()
+        path = (*parents, identity)
+        node = resolved._nodes[identity]
+        declared = _profile(catalog, node.formula)
+        if declared is not None:
+            if active is not None:
+                select(active, parents, invocation)
+            invocation = path
+            active = declared
+        children = tuple(child.id for _, child in node.nested())
+        if not children:
+            select(active, path, invocation)
+        pending.extend((child, path, invocation, active) for child in reversed(children))
+    return tuple(selections)
+
+
+def _extension_requirements(
+    catalog: Catalog, selections: tuple[ResolvedExtensions, ...]
+) -> tuple[RequirementRecord, ...]:
+    identities = dict.fromkeys(
+        identity
+        for row in selections
+        for collection in row.collections
+        for identity in collection.requirements
+    )
+    return tuple(cast(RequirementRecord, catalog.get(identity)) for identity in identities)
+
+
+def _closure_extensions(
+    catalog: Catalog,
+    resolved: ResolvedFormula,
+    scope: tuple[ImplementationRecord, ...],
+    extension_policy: _PolicyInput,
+) -> tuple[ResolvedExtensions, ...]:
+    return tuple(
+        row
+        for root in scope or (None,)
+        for row in _formula_extensions(catalog, resolved, root, extension_policy)
+    )
+
+
+def _extension_dependencies(
+    catalog: Catalog, rows: tuple[ResolvedExtensions, ...]
+) -> tuple[CatalogRecord, ...]:
+    pending: list[CatalogRecord] = [
+        *(catalog.get(identity) for row in rows for identity in (row.owners[0], row.target)),
+        *_extension_requirements(catalog, rows),
+    ]
+    records: dict[CatalogId, CatalogRecord] = {}
+    while pending:
+        record = pending.pop()
+        if record.id not in records:
+            records[record.id] = record
+            pending.extend(_dependencies(catalog, record, {}))
+    return tuple(records.values())
 
 
 def _closure(
-    catalog: Catalog, resolved: ResolvedFormula, implementation: ImplementationRecord | None = None
+    catalog: Catalog,
+    resolved: ResolvedFormula,
+    implementation: ImplementationRecord | None = None,
+    *,
+    extension_policy: _PolicyInput = None,
+    extensions: tuple[ResolvedExtensions, ...] | None = None,
 ) -> _Closure:
     """Collect the records and content an execution of the selection depends on.
 
@@ -488,7 +701,13 @@ def _closure(
         (resolved.formula,) if implementation is None else (resolved.formula, implementation)
     )
     scope = resolved.implementations if implementation is None else (implementation,)
-    pending: list[CatalogRecord] = [resolved.formula, *scope]
+    if extensions is None:
+        extensions = _closure_extensions(catalog, resolved, scope, extension_policy)
+    pending: list[CatalogRecord] = [
+        resolved.formula,
+        *scope,
+        *_extension_requirements(catalog, extensions),
+    ]
     seen: set[CatalogId] = set()
     records: list[CatalogRecord] = []
     resources: list[ResourceRecord] = []
@@ -511,6 +730,7 @@ def _closure(
         tuple(sorted(resources, key=lambda record: str(record.id))),
         MappingProxyType(steps),
         selections,
+        extensions,
     )
 
 
@@ -561,6 +781,7 @@ def formula_closure(
     implementation: str | CatalogRef | CatalogId | ImplementationRecord | None = None,
     *,
     catalog: Catalog | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> FormulaClosure:
     """Return the declared records and content resources of a formula selection.
 
@@ -568,6 +789,9 @@ def formula_closure(
     formula. With one, only that implementation and what it nests are in
     scope. The optional ``catalog`` must be a :class:`Catalog`; by default
     the catalog that resolved ``formula`` is used.
+    ``extension_policy`` narrows or selects the catalog extension behavior
+    for each validation action. Only effective collections contribute setup
+    and content dependencies.
 
     :raises TypeError: ``formula`` is not a :class:`ResolvedFormula`,
         ``implementation`` has an unsupported type, or no catalog is
@@ -586,5 +810,5 @@ def formula_closure(
     if not isinstance(catalog, Catalog):
         raise TypeError("catalog must be a Catalog")
     chosen = _selected_implementation(catalog, formula, implementation)
-    closure = _closure(catalog, formula, chosen)
+    closure = _closure(catalog, formula, chosen, extension_policy=extension_policy)
     return FormulaClosure(closure.records, closure.resources)

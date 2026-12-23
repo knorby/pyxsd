@@ -10,9 +10,13 @@ from hashlib import sha256
 from typing import cast
 
 from pyxsd.catalog.errors import CatalogError, ResourceVerificationError
+from pyxsd.catalog.extension_resolution import ResolvedExtensions
 from pyxsd.catalog.fetch import _resolve_record
 from pyxsd.catalog.formulas import (
     ResolvedFormula,
+    _closure,
+    _extension_dependencies,
+    _extension_requirements,
     _named_resources,
     _Node,
     _profile,
@@ -20,7 +24,6 @@ from pyxsd.catalog.formulas import (
     _requirement,
     _target,
     _transform_resources,
-    formula_closure,
 )
 from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.policy import CatalogResourcePolicy
@@ -71,6 +74,7 @@ class _FormulaChain:
     steps: tuple[_FormulaStep, ...]
     owners: tuple[CatalogId, ...]
     after_input: frozenset[CatalogId]
+    extensions: tuple[ResolvedExtensions, ...] = ()
 
     @property
     def selection(self) -> tuple[str, str]:
@@ -179,7 +183,7 @@ def _acquire_formula_resources(
     if policy.fetch_mode is not FetchMode.ON_DEMAND:
         return ()
     catalog = policy.catalog
-    resources = formula_closure(chain.resolved, chain.root, catalog=catalog).resources
+    resources = _closure(catalog, chain.resolved, chain.root, extensions=chain.extensions).resources
     try:
         catalog.fetch(
             [record.id for record in resources],
@@ -364,6 +368,22 @@ def _prepare_formula(
     only_trusted = True
     named: set[tuple[str, CatalogId]] = set()
     formulas = {nodes[identity].formula.id: nodes[identity].formula for identity in chain.owners}
+    blocked, needs_trusted = check.requirements(
+        _extension_requirements(catalog, chain.extensions),
+        chain.resolved.formula.id,
+        trusted=trusted,
+    )
+    remediate.extend(blocked)
+    if blocked:
+        only_trusted &= needs_trusted
+    content = check.resources(
+        record
+        for record in _extension_dependencies(catalog, chain.extensions)
+        if isinstance(record, ResourceRecord)
+    )
+    if content:
+        remediate.extend(content)
+        only_trusted = False
     for formula in formulas.values():
         requirements = [_requirement(catalog, ref) for ref in formula.requirements]
         blocked, needs_trusted = check.requirements(requirements, formula.id, trusted=trusted)

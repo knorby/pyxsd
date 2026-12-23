@@ -19,9 +19,10 @@ from typing import Literal, cast
 from pyxsd.associations import HintMode
 from pyxsd.associations.model import AssociationProgram, AssociationValidation, StylesheetCandidate
 from pyxsd.catalog.cache import ResourceCache
-from pyxsd.catalog.errors import CatalogError, CatalogIdentityError
-from pyxsd.catalog.formulas import _target
+from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError, CatalogIdentityError
+from pyxsd.catalog.formulas import _profile_extensions, _target
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
+from pyxsd.catalog.lock import _extension_text
 from pyxsd.catalog.overlays import ProfileOverlay, ResolvedProfile
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import (
@@ -34,6 +35,7 @@ from pyxsd.catalog.records import (
 )
 from pyxsd.catalog.resources import VerifiedResourceStore
 from pyxsd.exceptions import PyXSDError
+from pyxsd.extension_policy import _PolicyInput
 from pyxsd.pipeline._formula_setup import _formula_route_key, _FormulaChain
 from pyxsd.pipeline.actions import (
     ActionAdapterRegistry,
@@ -295,6 +297,8 @@ class _Context:
     trailing_gates: tuple[ActionSpec, ...]
     base_error: Remediation | None
     probes: dict[CatalogId, ProviderProbe]
+    extensions: str
+    extension_error: Remediation | None
 
 
 def _fidelity(record: TransformRecord) -> tuple[str, int]:
@@ -449,6 +453,7 @@ class RoutePlanner:
         preferences: RoutePreferences | None = None,
         association_program: AssociationProgram | None = None,
         association_settings=None,
+        extension_policy: _PolicyInput = None,
     ) -> RouteSet:
         """Enumerate ranked available and blocked routes from ``source`` to ``target``.
 
@@ -463,7 +468,13 @@ class RoutePlanner:
         """
         prefs = RoutePreferences() if preferences is None else preferences
         self._require_program(association_program, association_settings)
-        context = self._context(document, _as_format(source), profile, association_program)
+        context = self._context(
+            document,
+            _as_format(source),
+            profile,
+            association_program,
+            extension_policy=extension_policy,
+        )
         target_format = _as_format(target)
         records, matches, synthetic = self._lazy(context)
         found = self._search(context, records, matches, synthetic, target_format, prefs)
@@ -484,8 +495,11 @@ class RoutePlanner:
         program: AssociationProgram | None,
         chain: _FormulaChain,
         preferences: RoutePreferences,
+        extension_error: Remediation | None,
     ) -> RouteCandidate:
-        context = self._context(document, source, profile, program)
+        context = self._context(
+            document, source, profile, program, formula=chain, extension_error=extension_error
+        )
         # Reuse associated stylesheets only to annotate steps in the authored
         # chain; document hints cannot introduce another transform here.
         matches, _ = self._matches(context, self._transform_records())
@@ -671,12 +685,26 @@ class RoutePlanner:
         return None
 
     def _context(
-        self, document, source: FormatRef, profile, program: AssociationProgram | None
+        self,
+        document,
+        source: FormatRef,
+        profile,
+        program: AssociationProgram | None,
+        *,
+        formula: _FormulaChain | None = None,
+        extension_policy: _PolicyInput = None,
+        extension_error: Remediation | None = None,
     ) -> _Context:
         effective = profile
         if program is not None and program.profile is not None:
             effective = program.profile
         resolved = self._resolve_profile(effective)
+        extensions = ""
+        if extension_error is None:
+            try:
+                extensions = self._extension_identity(resolved, formula, extension_policy)
+            except CatalogDefinitionError as exc:
+                extension_error = Remediation(str(exc))
         profile_actions = _flatten(resolved.actions) if resolved is not None else {}
         base_nodes: dict[str, PlanNode] = {}
         bindings: dict[str, str] = {}
@@ -748,7 +776,25 @@ class RoutePlanner:
             trailing_gates,
             base_error,
             {},
+            extensions,
+            extension_error,
         )
+
+    def _extension_identity(
+        self,
+        profile: ResolvedProfile | None,
+        formula: _FormulaChain | None,
+        extension_policy: _PolicyInput,
+    ) -> str:
+        if formula is not None:
+            rows = formula.extensions
+        elif profile is not None:
+            rows = _profile_extensions(self.catalog, profile, extension_policy)
+        else:
+            if extension_policy is not None and extension_policy != "off":
+                raise CatalogDefinitionError("extension selection needs a validation profile")
+            rows = ()
+        return _extension_text(self.catalog, rows)
 
     def _transform_records(self) -> list[TransformRecord]:
         records = [
@@ -1110,7 +1156,11 @@ class RoutePlanner:
             )
             gate_nodes.extend(gates)
             gate_actions.extend(actions)
-            probe = self._probe(context, edge) if formula is None else None
+            probe = (
+                self._probe(context, edge)
+                if (formula is None and context.extension_error is None)
+                else None
+            )
             step_probes.append(probe)
             if probe is not None and edge.provider_id not in seen_providers:
                 seen_providers.add(edge.provider_id)
@@ -1165,6 +1215,8 @@ class RoutePlanner:
             )
         if context.base_error is not None:
             remediations.append(context.base_error)
+        if context.extension_error is not None:
+            remediations.append(context.extension_error)
         if missing_bindings or missing_views:
             parts = []
             if missing_bindings:
@@ -1174,7 +1226,11 @@ class RoutePlanner:
             if missing_views:
                 parts.append("missing required views: " + ", ".join(sorted(set(missing_views))))
             remediations.append(Remediation("; ".join(parts)))
-        probed_edges = () if formula is not None else zip(path, step_probes, strict=True)
+        probed_edges = (
+            zip(path, step_probes, strict=True)
+            if formula is None and context.extension_error is None
+            else ()
+        )
         for edge, probe in probed_edges:
             if edge.provider_record is None:
                 candidate = cast(StylesheetCandidate, edge.synthetic)
@@ -1257,6 +1313,7 @@ class RoutePlanner:
         gate_actions: Sequence[str] = (),
         target,
         _formula: _FormulaChain | None = None,
+        extension_policy: _PolicyInput = None,
     ) -> str:
         """Recompute a route ID from its claimed identity inputs.
 
@@ -1269,6 +1326,7 @@ class RoutePlanner:
         ``steps`` the ordered route steps, and ``target`` the selected format.
         Provider availability and observed versions never enter the identity,
         so a recomputation over the same inputs yields the planning-time ID.
+        ``extension_policy`` must match the selection used in planning.
 
         :raises RoutePlanningError: A transform record is invalid.
         :raises TypeError: ``profile`` or ``target`` has an unsupported type.
@@ -1298,6 +1356,7 @@ class RoutePlanner:
             list(gate_actions),
             target,
             formula=_formula,
+            extensions=self._extension_identity(resolved, _formula, extension_policy),
         )
 
     def _route_id(
@@ -1318,6 +1377,8 @@ class RoutePlanner:
             gate_actions,
             target,
             formula=formula,
+            extensions=context.extensions,
+            extension_error=context.extension_error,
         )
 
     def _identity(
@@ -1330,6 +1391,8 @@ class RoutePlanner:
         target,
         *,
         formula: _FormulaChain | None = None,
+        extensions: str = "",
+        extension_error: Remediation | None = None,
     ) -> str:
         source = document.provenance.source
         payload: dict[str, object] = {
@@ -1382,6 +1445,10 @@ class RoutePlanner:
             ]
         if formula is not None:
             payload["formula"] = formula.identity()
+        if extensions:
+            payload["extensions"] = extensions
+        if extension_error is not None:
+            payload["extension_blocker"] = extension_error.summary
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8", errors="surrogatepass")

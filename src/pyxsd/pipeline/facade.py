@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import gettempdir
-from typing import TYPE_CHECKING, Any, cast, final
+from typing import TYPE_CHECKING, Any, Literal, cast, final
 
 import pyxsd as _pyxsd
 import pyxsd.pipeline as _pipeline
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.overlays import ResolvedProfile
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.records import FormulaRecord, ImplementationRecord
+    from pyxsd.extension_policy import _PolicyInput
     from pyxsd.pipeline._formula_setup import _FormulaChain, _FormulaSetup
     from pyxsd.pipeline.errors import Remediation
     from pyxsd.pipeline.formats import FormatCandidate, FormatRegistry, FormatSelection
@@ -38,6 +39,7 @@ class _RouteContext:
     # ``Any`` keeps dataclass annotation evaluation from importing the routes
     # module (and the whole processing stack) when ``Pipeline`` is loaded.
     draft: Any = None
+    extension_policy: _PolicyInput = None
 
 
 @final
@@ -121,6 +123,7 @@ class Pipeline:
         source: object,
         *,
         document: _pipeline.PipelineDocument | None = None,
+        extension_policy: _pyxsd.ExtensionPolicy | Literal["off"] | None = None,
         **options: object,
     ) -> _pipeline.ProcessingPlan:
         """Compile a supported program into a processing plan.
@@ -131,7 +134,8 @@ class Pipeline:
         to the association compiler and are never accepted here. A
         ``ResolvedProfile`` or a catalog reference that resolves to a
         profile compiles through the profile compiler under this pipeline's
-        catalog policy. Every non-NVDL source requires ``document``. The
+        catalog policy. ``extension_policy`` selects behavior for catalog
+        validation actions. Every non-NVDL source requires ``document``. The
         NVDL check is a local import so this module gains no import cycle
         with ``pyxsd.nvdl``.
 
@@ -149,6 +153,8 @@ class Pipeline:
         from pyxsd.pipeline.errors import PlanDefinitionError
 
         if isinstance(source, NvdlProgram):
+            if extension_policy is not None:
+                raise TypeError("extension_policy requires a catalog profile")
             if document is None:
                 raise PlanDefinitionError(
                     "compiling an NvdlProgram requires a document; "
@@ -171,7 +177,7 @@ class Pipeline:
                     "unexpected compile options for an AssociationProgram: "
                     f"{', '.join(sorted(options))}"
                 )
-            return self._compile_program(source, document)
+            return self._compile_program(source, document, extension_policy=extension_policy)
         if isinstance(source, ResolvedProfile):
             if document is None:
                 raise PlanDefinitionError(
@@ -183,7 +189,7 @@ class Pipeline:
                     "unexpected compile options for a ResolvedProfile: "
                     f"{', '.join(sorted(options))}"
                 )
-            return self._compile_profile(source, document)
+            return self._compile_profile(source, document, extension_policy=extension_policy)
         from pyxsd.catalog.ids import CatalogId, CatalogRef
 
         if isinstance(source, (CatalogRef, CatalogId)):
@@ -197,7 +203,9 @@ class Pipeline:
                     "unexpected compile options for a catalog profile: "
                     f"{', '.join(sorted(options))}"
                 )
-            return self._compile_profile(self._resolve_catalog_profile(source), document)
+            return self._compile_profile(
+                self._resolve_catalog_profile(source), document, extension_policy=extension_policy
+            )
         raise TypeError(
             f"unsupported compile source {type(source).__name__!r}: "
             "Pipeline.compile accepts an NvdlProgram, AssociationProgram, "
@@ -240,6 +248,7 @@ class Pipeline:
         preferences: _pipeline.RoutePreferences | None = None,
         formula: str | CatalogId | CatalogRef | FormulaRecord | None = None,
         implementation: str | CatalogId | CatalogRef | ImplementationRecord | None = None,
+        extension_policy: _pyxsd.ExtensionPolicy | Literal["off"] | None = None,
     ) -> _pipeline.RouteSet:
         """Enumerate ranked available and blocked routes to ``target``.
 
@@ -254,6 +263,7 @@ class Pipeline:
         chains are considered, with the formula's profile as the default.
         Pass ``implementation`` with ``formula`` to select one such chain.
         The selected eligible transport is advisory until a run rechecks it.
+        ``extension_policy`` contributes the per-action selection to route identity.
 
         :raises ~pyxsd.pipeline.routes.RoutePlanningError: No catalog is
             configured, the search budget was exhausted, or a transform
@@ -273,6 +283,7 @@ class Pipeline:
                 preferences=preferences,
                 formula=formula,
                 implementation=implementation,
+                extension_policy=extension_policy,
             )
         resolved = self._resolve_profile(profile)
         settings = self._settings_or_off(association_settings)
@@ -289,6 +300,7 @@ class Pipeline:
             preferences=preferences,
             association_program=program,
             association_settings=settings,
+            extension_policy=extension_policy,
         )
         for candidate in (*result.available, *result.blocked):
             self._contexts[candidate.id] = _RouteContext(
@@ -296,6 +308,7 @@ class Pipeline:
                 profile=effective,
                 program=program,
                 steps=candidate.steps,
+                extension_policy=extension_policy,
             )
         return result
 
@@ -312,9 +325,10 @@ class Pipeline:
         formula=None,
         implementation=None,
         route_id=None,
+        extension_policy=None,
     ) -> _pipeline.RouteSet:
         from pyxsd.catalog.errors import CatalogError
-        from pyxsd.catalog.formulas import _target, resolve_formula
+        from pyxsd.catalog.formulas import _formula_extensions, _target, resolve_formula
         from pyxsd.catalog.records import FormatRecord, ImplementationRecord
         from pyxsd.pipeline._formula_setup import (
             _expand_formula,
@@ -409,12 +423,31 @@ class Pipeline:
                 if program is not None and program.profile is not None
                 else base_profile
             )
+            extension_error = None
+            try:
+                chain = replace(
+                    chain,
+                    extensions=_formula_extensions(
+                        catalog, resolved, item, extension_policy, profile=effective
+                    ),
+                )
+            except CatalogError as error:
+                extension_error = Remediation(str(error))
             draft = planner._formula_candidate(
-                document, target_format, source_format, effective, program, chain, prefs
+                document,
+                target_format,
+                source_format,
+                effective,
+                program,
+                chain,
+                prefs,
+                extension_error,
             )
             if route_id is not None and draft.id != route_id:
                 continue
-            context = _RouteContext(target_format, effective, program, draft.steps, chain, draft)
+            context = _RouteContext(
+                target_format, effective, program, draft.steps, chain, draft, extension_policy
+            )
             contexts[draft.id] = context
             candidates.append(
                 self._check_formula_route(draft, context) if route_id is None else draft
@@ -435,6 +468,7 @@ class Pipeline:
         association_settings,
         formula,
         implementation,
+        extension_policy=None,
     ) -> _pipeline.RouteCandidate:
         from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
         from pyxsd.pipeline.errors import Remediation
@@ -454,6 +488,7 @@ class Pipeline:
                 formula=formula,
                 implementation=implementation,
                 route_id=route_id,
+                extension_policy=extension_policy,
             )
         else:
             found = self.routes(
@@ -462,6 +497,7 @@ class Pipeline:
                 source=source,
                 profile=profile,
                 association_settings=association_settings,
+                extension_policy=extension_policy,
             )
         for candidate in (*found.available, *found.blocked):
             if candidate.id == route_id:
@@ -519,6 +555,7 @@ class Pipeline:
         document: _pipeline.PipelineDocument,
         *,
         destinations: Mapping[str, _pipeline.Destination] | None = None,
+        extension_policy: _pyxsd.ExtensionPolicy | Literal["off"] | None = None,
     ) -> _pipeline.PipelineResult:
         """Execute one available route returned by :meth:`routes`.
 
@@ -526,7 +563,8 @@ class Pipeline:
         executable plan is rematerialized through the profile and
         association compilers under this pipeline's authorized policy;
         draft planning nodes never execute. Destinations are preflighted
-        before the first transform.
+        before the first transform. If given, ``extension_policy`` must
+        resolve to the same behavior as the planned route.
 
         :raises ~pyxsd.pipeline.routes.RoutePlanningError: The route is
             blocked, unknown to this pipeline, or no longer matches the
@@ -549,6 +587,8 @@ class Pipeline:
                     "the returned candidates to run_route()."
                 ),
             )
+        if extension_policy is not None:
+            context = replace(context, extension_policy=extension_policy)
         return self._execute_candidate(route, document, destinations=destinations, context=context)
 
     def run_transforms(
@@ -608,18 +648,41 @@ class Pipeline:
         document: _pipeline.PipelineDocument,
         *,
         destinations: Mapping[str, _pipeline.Destination] | None = None,
+        extension_policy: _pyxsd.ExtensionPolicy | Literal["off"] | None = None,
     ) -> _pipeline.PipelineResult:
         """Execute the plan once with the supplied destinations.
 
         Invalidity is returned as a result. An operational failure raises
         :class:`~pyxsd.pipeline.errors.PipelineExecutionError` with a partial
-        result.
+        result. ``extension_policy``, when supplied, must match the compiled
+        workflow's effective selection.
         """
         from pyxsd.pipeline.executor import execute_plan
 
+        if not isinstance(plan, _pipeline.ProcessingPlan):
+            raise TypeError("plan must be a ProcessingPlan")
+        selection = plan._extension_selection
+        if selection is not None or (extension_policy is not None and extension_policy != "off"):
+            from pyxsd.catalog.formulas import _profile_extensions
+            from pyxsd.catalog.lock import _extension_text
+            from pyxsd.pipeline.errors import PlanDefinitionError
+
+            if selection is None:
+                raise PlanDefinitionError("extension_policy requires a catalog-compiled profile")
+            catalog = self._require_catalog()
+            current = _profile_extensions(
+                catalog,
+                selection.profile,
+                selection.policy if extension_policy is None else extension_policy,
+            )
+            if _extension_text(catalog, current) != selection.evidence:
+                raise PlanDefinitionError("the extension selection differs from the compiled plan")
+            self._require_extension_adapters(current)
         return execute_plan(plan, document, resource_policy=self._policy, destinations=destinations)
 
     def _execute_candidate(self, candidate, document, *, destinations, context):
+        from pyxsd.catalog.errors import CatalogDefinitionError
+        from pyxsd.catalog.formulas import _formula_extensions
         from pyxsd.pipeline.errors import PipelineExecutionError, Remediation
         from pyxsd.pipeline.executor import _Run, execute_plan
         from pyxsd.pipeline.routes import RoutePlanningError
@@ -641,16 +704,35 @@ class Pipeline:
             )
         if context.draft is not None:
             candidate = cast("RouteCandidate", context.draft)
+        if candidate.status != "available":
+            raise self._blocked_error(candidate)
         gate_actions = tuple(candidate.plan.nodes[gate].action for gate in candidate.gates)
-        actual = self._planner_required().route_identity(
-            document,
-            profile=context.profile,
-            association_program=context.program,
-            steps=candidate.steps,
-            gate_actions=gate_actions,
-            target=context.target,
-            _formula=formula,
-        )
+        try:
+            if formula is not None:
+                formula = replace(
+                    formula,
+                    extensions=_formula_extensions(
+                        self._require_catalog(),
+                        formula.resolved,
+                        formula.root,
+                        context.extension_policy,
+                        profile=context.profile,
+                    ),
+                )
+            actual = self._planner_required().route_identity(
+                document,
+                profile=context.profile,
+                association_program=context.program,
+                steps=candidate.steps,
+                gate_actions=gate_actions,
+                target=context.target,
+                _formula=formula,
+                extension_policy=context.extension_policy,
+            )
+        except CatalogDefinitionError as error:
+            raise RoutePlanningError(
+                "route-blocked", str(error), remediation=Remediation(str(error))
+            ) from error
         if actual != candidate.id:
             raise RoutePlanningError(
                 "route-identity-mismatch",
@@ -662,8 +744,6 @@ class Pipeline:
             )
         setup = None
         if formula is not None:
-            if candidate.status != "available":
-                raise self._blocked_error(candidate)
             acquisition = self._acquire_formula_route(formula)
             setup = self._prepare_formula_route(formula, refresh=True)
             remediation = tuple(dict.fromkeys((*acquisition, *setup.remediation)))
@@ -735,16 +815,24 @@ class Pipeline:
         from pyxsd.pipeline.routes import _prune
 
         base_plan = None
+        if context.formula is not None:
+            self._require_extension_adapters(context.formula.extensions)
         policy = None if setup is None else setup.policy
         if context.program is not None:
             program = context.program
             if program.profile is None and context.profile is not None:
                 program = replace(program, profile=context.profile)
-            base_plan = self._compile_program(program, document, policy=policy)
+            base_plan = self._compile_program(
+                program, document, policy=policy, extension_policy=context.extension_policy
+            )
         elif context.profile is not None:
-            base_plan = self._compile_profile(context.profile, document, policy=policy)
+            base_plan = self._compile_profile(
+                context.profile, document, policy=policy, extension_policy=context.extension_policy
+            )
         nodes = {}
         if base_plan is not None:
+            if base_plan._extension_selection is not None:
+                self._require_extension_adapters(base_plan._extension_selection.rows)
             nodes = {
                 node_id: node
                 for node_id, node in base_plan.nodes.items()
@@ -793,17 +881,54 @@ class Pipeline:
         plan = ProcessingPlan(_prune(nodes, candidate.plan.terminal), candidate.plan.terminal)
         return plan, collector
 
-    def _compile_profile(self, profile, document, *, policy: CatalogResourcePolicy | None = None):
+    @staticmethod
+    def _require_extension_adapters(rows) -> None:
+        from pyxsd.pipeline.errors import PlanDefinitionError
+
+        if rows:
+            raise PlanDefinitionError(
+                "the selected extension workflow needs extension-aware validation adapters"
+            )
+
+    def _compile_profile(
+        self,
+        profile,
+        document,
+        *,
+        policy: CatalogResourcePolicy | None = None,
+        extension_policy: _PolicyInput = None,
+    ):
+        from pyxsd.catalog.formulas import _profile_extensions
         from pyxsd.pipeline.actions import ProfileCompiler
 
-        return ProfileCompiler(
-            resource_policy=self._catalog_policy_required() if policy is None else policy,
+        policy = self._catalog_policy_required() if policy is None else policy
+        selection = _profile_extensions(policy.catalog, profile, extension_policy)
+        plan = ProfileCompiler(
+            resource_policy=policy,
             actions=self._actions_registry(),
-        ).compile(profile, document=document)
+        ).compile(profile, document=document, materialize=not selection)
+        if not selection:
+            return plan
+        return plan._with_extension_selection(policy.catalog, profile, extension_policy, selection)
 
-    def _compile_program(self, program, document, *, policy: CatalogResourcePolicy | None = None):
+    def _compile_program(
+        self,
+        program,
+        document,
+        *,
+        policy: CatalogResourcePolicy | None = None,
+        extension_policy: _PolicyInput = None,
+    ):
+        from pyxsd.catalog.formulas import _profile_extensions
         from pyxsd.pipeline.actions import AssociationPlanCompiler
+        from pyxsd.pipeline.errors import PlanDefinitionError
 
+        if program.profile is not None:
+            self._require_extension_adapters(
+                _profile_extensions(self._require_catalog(), program.profile, extension_policy)
+            )
+        elif extension_policy is not None and extension_policy != "off":
+            raise PlanDefinitionError("extension_policy requires a catalog profile")
         self._check_program_terminal(program, document)
         return AssociationPlanCompiler(
             resource_policy=self._program_policy(program) if policy is None else policy,
