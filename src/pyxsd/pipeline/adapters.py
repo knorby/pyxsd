@@ -12,6 +12,8 @@ from typing import ClassVar, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import pyxsd as _pyxsd
 import pyxsd.pipeline as _pipeline
+from pyxsd.exceptions import PyXSDError
+from pyxsd.locations import DataLocation
 from pyxsd.pipeline.documents import Occurrence, PathStep, PipelineDocument, ValidatedXdmView
 from pyxsd.pipeline.values import DocumentProvenance, Validity, _nonempty_string
 
@@ -32,6 +34,7 @@ __all__ = [
     "ValidationOutcome",
     "ValidationReport",
     "ValidatorAdapter",
+    "project_rule_diagnostics",
 ]
 
 _EMPTY_BUDGETS: tuple[()] = ()
@@ -305,6 +308,8 @@ class ValidationIssue:
 
     ``code`` is non-empty; ``location`` must be an exact
     :class:`ValidationLocation`, even when no address is known.
+    For an additive rule, ``native`` retains the normalized finding with
+    its precision, origin, annotations, and related source occurrences.
     """
 
     code: str
@@ -348,6 +353,28 @@ class ValidationReport:
         return iter(self.issues)
 
 
+def project_rule_diagnostics(validation: _pyxsd.ExtensionValidation) -> ValidationReport:
+    """Project the normalized rule stage without modifying either native report.
+
+    The phase, code, location, and evidence remain those of the rule, even
+    when a report-only policy permits the pipeline to continue.
+
+    :raises ~pyxsd.PyXSDError: If the findings describe a stale revision.
+    """
+    if not validation.current:
+        raise PyXSDError("stale rule diagnostics; revalidate the document")
+    issues = []
+    for issue in validation.report.issues:
+        source = issue.location
+        location = ValidationLocation(
+            path=None if source is None or isinstance(source, DataLocation) else source.path,
+            pointer=source.pointer if isinstance(source, DataLocation) else None,
+            native=source,
+        )
+        issues.append(ValidationIssue(issue.code, issue.message, location=location, native=issue))
+    return ValidationReport(issues)
+
+
 def _check_validity(validity: Validity) -> None:
     if type(validity) is not Validity:
         raise TypeError("validity must be a Validity")
@@ -365,6 +392,7 @@ class ValidationOutcome:
     types. An occurrence may be an exact :class:`Occurrence` or
     :class:`ImportedOccurrence`. ``validation`` optionally retains the
     independent additive stage result attached to the native document.
+    Its findings follow the base diagnostics in ``report``.
     Invalid types raise :exc:`TypeError`;
     :attr:`~pyxsd.pipeline.values.Validity.NOT_EVALUATED` raises :exc:`ValueError`.
     """
@@ -389,6 +417,14 @@ class ValidationOutcome:
 
             if type(self.validation) is not ExtensionValidation:
                 raise TypeError("validation must be an ExtensionValidation or None")
+            if self.validation.policy.extension_validation != "off":
+                projected = project_rule_diagnostics(self.validation)
+                retained = {id(issue.native) for issue in self.report}
+                additional = tuple(issue for issue in projected if id(issue.native) not in retained)
+                if additional:
+                    object.__setattr__(
+                        self, "report", ValidationReport((*self.report, *additional))
+                    )
 
 
 @dataclass(frozen=True, slots=True)

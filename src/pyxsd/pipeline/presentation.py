@@ -31,6 +31,7 @@ generic association code.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, fields
 from math import isfinite
 from typing import TypeVar, cast
@@ -60,8 +61,9 @@ from pyxsd.catalog.errors import (
     ResourceVerificationError,
 )
 from pyxsd.exceptions import ValidationError
-from pyxsd.locations import DataLocation, IssueLocation, SourceTextSpan
-from pyxsd.pipeline.adapters import ValidationLocation, ValidationReport
+from pyxsd.extension_views import NativeLocation
+from pyxsd.locations import ConstraintInfo, DataLocation, IssueLocation, SourceTextSpan
+from pyxsd.pipeline.adapters import ValidationIssue, ValidationLocation, ValidationReport
 from pyxsd.pipeline.errors import (
     AdapterExecutionError,
     CapabilityUnavailable,
@@ -89,6 +91,7 @@ from pyxsd.pipeline.results import ActionResult, OutputArtifact, PipelineResult,
 from pyxsd.pipeline.routes import RouteCandidate, RoutePlanningError, RouteSet, RouteStep
 from pyxsd.pipeline.values import FormatRef, SourceRef
 from pyxsd.providers.base import ProviderProbe
+from pyxsd.validation import ValidationIssue as NativeValidationIssue
 
 __all__ = [
     "ActionDTO",
@@ -121,6 +124,8 @@ __all__ = [
     "RouteDTO",
     "RouteStepDTO",
     "RoutesDTO",
+    "RuleDiagnosticDTO",
+    "RuleLocationDTO",
     "RunProvenanceDTO",
     "SinkReceiptDTO",
     "SourceDTO",
@@ -135,6 +140,7 @@ __all__ = [
     "present_plan",
     "present_result",
     "present_routes",
+    "present_validation_report",
 ]
 
 _MAX_CAUSE_DEPTH = 4
@@ -226,12 +232,14 @@ def _pairs_tuple(value: object, field_name: str) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _nested_tuple(value: object, field_name: str, expected: type[_T]) -> tuple[_T, ...]:
+def _nested_tuple(
+    value: object, field_name: str, expected: type[_T], *, alternative: type[_T] | None = None
+) -> tuple[_T, ...]:
     if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
         raise TypeError(f"{field_name} must be a tuple of {expected.__name__} values")
     entries = tuple(value)
     for entry in entries:
-        if type(entry) is not expected:
+        if type(entry) is not expected and type(entry) is not alternative:
             raise TypeError(f"{field_name} must be a tuple of {expected.__name__} values")
     return cast("tuple[_T, ...]", entries)
 
@@ -965,6 +973,16 @@ class ValidationLocationDTO:
 
 
 @dataclass(frozen=True, slots=True)
+class RuleLocationDTO(ValidationLocationDTO):
+    """Exact source address of a primary or related extension finding."""
+
+    source: str | None = None
+    attribute: str | None = None
+    span: SourceSpanDTO | None = None
+    document_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ValidationIssueDTO:
     """One projected validation diagnostic. The native diagnostic is
     represented only by ``native_present``.
@@ -984,12 +1002,24 @@ class ValidationIssueDTO:
         object.__setattr__(
             self, "message_truncated", _require_bool(self.message_truncated, "message_truncated")
         )
-        object.__setattr__(
-            self, "location", _optional_nested(self.location, "location", ValidationLocationDTO)
-        )
+        if type(self.location) is not RuleLocationDTO:
+            object.__setattr__(
+                self, "location", _optional_nested(self.location, "location", ValidationLocationDTO)
+            )
         object.__setattr__(
             self, "native_present", _require_bool(self.native_present, "native_present")
         )
+
+
+@dataclass(frozen=True, slots=True)
+class RuleDiagnosticDTO(ValidationIssueDTO):
+    """A normalized additive diagnostic and its bounded structured evidence."""
+
+    severity: str = ""
+    location_precision: str = "unknown"
+    related_locations: tuple[RuleLocationDTO, ...] = ()
+    constraint: ConstraintInfo | None = None
+    details: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1001,7 +1031,11 @@ class ValidationReportDTO:
     issues_truncated: bool = False
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "issues", _nested_tuple(self.issues, "issues", ValidationIssueDTO))
+        object.__setattr__(
+            self,
+            "issues",
+            _nested_tuple(self.issues, "issues", ValidationIssueDTO, alternative=RuleDiagnosticDTO),
+        )
         object.__setattr__(self, "total_issues", _require_int(self.total_issues, "total_issues"))
         object.__setattr__(
             self, "issues_truncated", _require_bool(self.issues_truncated, "issues_truncated")
@@ -2019,18 +2053,50 @@ def _validation_location_dto(location: ValidationLocation) -> ValidationLocation
     )
 
 
-def _validation_issue_dto(issue: object, limits: SurfaceLimits) -> ValidationIssueDTO:
-    message, truncated_flag = _bounded_text(issue.message, limits, "message")  # type: ignore[attr-defined]
-    return ValidationIssueDTO(
-        issue.code,  # type: ignore[attr-defined]
-        str(message),
-        message_truncated=truncated_flag,
-        location=_validation_location_dto(issue.location),  # type: ignore[attr-defined]
-        native_present=issue.native is not None,  # type: ignore[attr-defined]
+def _rule_location_dto(location: IssueLocation) -> RuleLocationDTO:
+    data = location if isinstance(location, DataLocation) else None
+    return RuleLocationDTO(
+        path=tuple(PathStepDTO(step.name, step.index) for step in location.path)
+        if data is None
+        else None,
+        pointer=None if data is None else data.pointer,
+        native_present=True,
+        source=location.source,
+        attribute=location.attribute,
+        span=_span_dto(location.span),
+        document_index=location.document_index if isinstance(location, NativeLocation) else None,
     )
 
 
-def _validation_report_dto(report: ValidationReport, limits: SurfaceLimits) -> ValidationReportDTO:
+def _validation_issue_dto(issue: ValidationIssue, limits: SurfaceLimits) -> ValidationIssueDTO:
+    message, truncated_flag = _bounded_text(issue.message, limits, "message")
+    rule = issue.native
+    if isinstance(rule, NativeValidationIssue) and rule.phase == "extension":
+        return RuleDiagnosticDTO(
+            issue.code,
+            str(message),
+            message_truncated=truncated_flag,
+            location=None if rule.location is None else _rule_location_dto(rule.location),
+            native_present=True,
+            severity=rule.severity.value,
+            location_precision=rule.location_precision,
+            related_locations=tuple(map(_rule_location_dto, rule.related_locations)),
+            constraint=deepcopy(rule.constraint),
+            details=deepcopy(rule.details),
+        )
+    return ValidationIssueDTO(
+        issue.code,
+        str(message),
+        message_truncated=truncated_flag,
+        location=_validation_location_dto(issue.location),
+        native_present=issue.native is not None,
+    )
+
+
+def present_validation_report(
+    report: ValidationReport, limits: SurfaceLimits = SurfaceLimits()
+) -> ValidationReportDTO:
+    """Present common diagnostics without retaining native document or report objects."""
     issues, total, truncated_flag = _bounded_dtos(
         tuple(report.issues), limits.max_issues, lambda issue: _validation_issue_dto(issue, limits)
     )
@@ -2084,7 +2150,7 @@ def _action_dto(
         validity=action.validity.value,
         reason=reason,
         reason_truncated=reason_truncated_flag,
-        report=_validation_report_dto(action.report, limits),
+        report=present_validation_report(action.report, limits),
         attempts=tuple(_attempt_dto(attempt) for attempt in action.attempts),
         bindings=bindings_inline,  # type: ignore[arg-type]
         total_bindings=total_bindings_count,
@@ -2220,7 +2286,7 @@ def _result_dto(
         actions=actions,
         total_actions=total_actions_count,
         actions_truncated=actions_flag,
-        report=_validation_report_dto(result.report, limits),
+        report=present_validation_report(result.report, limits),
         bindings=bindings_inline,  # type: ignore[arg-type]
         total_bindings=total_bindings_count,
         bindings_truncated=bindings_flag,

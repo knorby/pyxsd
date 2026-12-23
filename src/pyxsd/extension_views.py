@@ -238,7 +238,8 @@ def _children(node: Any) -> Iterable[Any]:
 
 
 def _elements(document: Document, path: _XmlPath) -> Iterator[tuple[Any, tuple[PathStep, ...]]]:
-    return path.elements(document.root, lambda node: _name(document, node), _children)
+    if document.root is not None:
+        yield from path.elements(document.root, lambda node: _name(document, node), _children)
 
 
 def _address(path: tuple[PathStep, ...]) -> str:
@@ -265,13 +266,17 @@ def _new_view(document: Document, node: Any, path: tuple[PathStep, ...]) -> XmlV
     return cls(document, location, node)
 
 
-def _view_at(document: Document, address: str) -> XmlView:
+def _element_selection(address: str) -> _XmlPath:
     from pyxsd.schemaless.tree import _XmlPath
 
     path = _XmlPath.parse(address)
     if path.attribute is not None:
         raise ValueError(f"invalid XML element address {address!r}: attributes are not elements")
-    matches = _elements(document, path)
+    return path
+
+
+def _view_at(document: Document, address: str) -> XmlView:
+    matches = _elements(document, _element_selection(address))
     match = next(matches, None)
     if match is None:
         raise KeyError(f"no element at XML address {address!r}")
@@ -285,20 +290,24 @@ _EMPTY_INVENTORY = ExtensionInventory((), (), ())
 
 
 def _methods_at(document: Document, address: str) -> ExtensionInventory:
+    return _xml_inventory_at(_view_at(document, address))
+
+
+def _xml_inventory_at(view: XmlView) -> ExtensionInventory:
     from pyxsd.extension_policy import _DEFAULT
     from pyxsd.extension_validation import _extension_inventory
 
-    view = _view_at(document, address)
+    document = view._document
     selection = document._xml_extensions
     if selection is None:
         return _EMPTY_INVENTORY
-    node = view.node
+    node = view._node
     direct = (
         selection.direct_matches_for(node)
         if selection.snapshot.binding == "xml"
         else selection.direct_matches(type(node))
     )
-    viewed = selection.matches(view.location.path)
+    viewed = selection.matches(view._location.path)
     inventory = _member_inventory(
         selection.snapshot.registrations,
         (
@@ -306,6 +315,25 @@ def _methods_at(document: Document, address: str) -> ExtensionInventory:
             (_mro(type(view)), viewed),
         ),
     )
+    # RELAX NG can apply a declared direct selector through an occurrence
+    # view. Apply its actual access form before checking operation policy.
+    fallback = {index for index in viewed if inventory.selectors[index].receiver == "direct"}
+    if fallback:
+        selectors = tuple(
+            replace(selector, receiver="view") if index in fallback else selector
+            for index, selector in enumerate(inventory.selectors)
+        )
+        inventory = replace(
+            inventory,
+            selectors=selectors,
+            members=tuple(
+                replace(item, selector=selectors[item.registration]) for item in inventory.members
+            ),
+            operations=tuple(
+                replace(item, selector=selectors[item.registration])
+                for item in inventory.operations
+            ),
+        )
     return _extension_inventory(
         inventory,
         selection.snapshot,
@@ -622,13 +650,17 @@ def _native_location(
 def _native_methods_at(
     document: JsonDocument | TomlDocument | YamlDocument, pointer: str
 ) -> ExtensionInventory:
+    return _native_inventory_at(document.view_at(pointer))
+
+
+def _native_inventory_at(view: NativeView) -> ExtensionInventory:
     from pyxsd.extension_validation import _extension_inventory
 
-    view = document.view_at(pointer)
+    document = view.document
     selection = document._native_extensions
     if selection is None:
         return _EMPTY_INVENTORY
-    indices = selection.matches(document, pointer)
+    indices = selection.matches(document, view.pointer)
     inventory = _member_inventory(
         selection.snapshot.registrations,
         ((_mro(type(view)), indices),),

@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from types import FunctionType
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from pyxsd._extension_selection import (
     ExtensionRegistration,
@@ -117,6 +117,8 @@ class OperationSpec:
     the cleaned docstring, with ``:example:`` field lines in ``examples``.
     The receiver is not part of ``parameters``. A specification is
     metadata; it does not authorize execution or prove a concrete match.
+    ``operation_id`` is supplied by the shared operation service when the
+    collection's provenance is available; it is not part of the manifest.
     """
 
     name: str
@@ -127,6 +129,7 @@ class OperationSpec:
     examples: tuple[str, ...]
     parameters: tuple[OperationParameter, ...]
     result: OperationType
+    operation_id: str | None = field(default=None, kw_only=True, compare=False)
 
     def validate_arguments(self, arguments: Mapping[str, object]) -> dict[str, object]:
         """Decode named wire *arguments* into Python keyword arguments.
@@ -198,6 +201,15 @@ class ExtensionInventory:
 
 def _is_operation(member: object) -> bool:
     return type(member) is FunctionType and member.__dict__.get(_OPERATION) is True
+
+
+def _operation_function(receiver: object, specification: OperationSpec) -> FunctionType:
+    """Retrieve the declared winner without evaluating any descriptor."""
+    name = specification.name
+    winner = next(
+        _class_dict(owner)[name] for owner in _mro(type(receiver)) if name in _class_dict(owner)
+    )
+    return cast(FunctionType, winner)
 
 
 def _operation_spec(member: ExtensionMember, function: FunctionType) -> OperationSpec:

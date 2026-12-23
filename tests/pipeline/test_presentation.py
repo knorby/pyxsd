@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError, asdict, replace
 from io import BytesIO
 from itertools import pairwise
 
@@ -66,6 +66,7 @@ from pyxsd.pipeline import (
     ValidatedXdmView,
     ValidationIssue,
     ValidationLocation,
+    ValidationOutcome,
     ValidationReport,
     Validity,
     XmlFileSink,
@@ -92,6 +93,7 @@ from pyxsd.pipeline.presentation import (
     present_plan,
     present_result,
     present_routes,
+    present_validation_report,
 )
 from pyxsd.pipeline.routes import RouteCandidate, RoutePlanningError, RouteSet, RouteStep
 from pyxsd.providers.base import ProviderProbe
@@ -382,6 +384,121 @@ def _route(
 
 def _json(dto: object) -> str:
     return json.dumps(asdict(dto), allow_nan=False, sort_keys=True)
+
+
+def test_pipeline_rule_diagnostic_round_trip_preserves_sibling_locations() -> None:
+    from pyxsd import Extensions, validation_rule
+    from pyxsd.locations import ConstraintInfo
+    from pyxsd.schemaless import parse_xml
+    from pyxsd.validation import IssueSeverity
+    from pyxsd.validation import ValidationIssue as Finding
+
+    extensions = Extensions(collection="demo:svg", revision="2")
+
+    @validation_rule("cycle", requires="lexical")
+    def cycle(doc):
+        first = doc.view_at("/svg/use[1]").location
+        return [
+            Finding(
+                IssueSeverity.ERROR,
+                "svg.circular-use",
+                "Reference cycle",
+                location=doc.view_at("/svg/use[2]").location,
+                location_precision="container",
+                related_locations=(first,),
+                constraint=ConstraintInfo("acyclic", [], ["#a", "#b", "#a"]),
+                details={
+                    "link": "https://example.test/svg#refs",
+                    "guidance": "Change one reference.",
+                    "observed": ["#a", "#b", "#a"],
+                    "expected": "x" * 5000,
+                },
+            ),
+            Finding(IssueSeverity.ERROR, "", "Malformed finding"),
+        ]
+
+    extensions.for_document(cycle)
+    doc = parse_xml(b"<svg><use/><use/></svg>", extensions=extensions)
+    base = doc.report.to_dict()
+    native = doc.validation.report.to_dict()
+    outcome = ValidationOutcome(Validity.VALID, ValidationReport(), validation=doc.validation)
+    assert replace(outcome, native_document=doc).report is outcome.report
+    assert outcome.report.issues[0].location.path[-1].index == 2
+    action = _action("v", report=outcome.report, validations=(doc.validation,))
+    result = _result({"v": action}, report=outcome.report)
+    dto = present_validation_report(outcome.report)
+    payload = json.loads(_json(dto))
+    assert payload == json.loads(_json(present_result(result)))["report"]
+    assert payload == json.loads(_json(present_result(result)))["actions"][0]["report"]
+    assert payload["total_issues"] == 2
+    issue, malformed = payload["issues"]
+    assert issue["code"] == "svg.circular-use"
+    assert issue["location_precision"] == "container"
+    assert issue["location"]["path"][-1] == {"name": "use", "index": 2}
+    assert issue["related_locations"][0]["path"][-1] == {"name": "use", "index": 1}
+    assert issue["details"]["rule"] == "cycle"
+    assert issue["details"]["collection"] == "demo:svg"
+    assert issue["details"]["revision"] == "2"
+    assert issue["details"]["policy"] == "report"
+    assert issue["details"]["link"] == "https://example.test/svg#refs"
+    assert issue["details"]["guidance"] == "Change one reference."
+    assert issue["details"]["expected"] == {"truncated": True}
+    assert issue["details"]["observed"] == ["#a", "#b", "#a"]
+    assert issue["details"]["source_byte_spans"] == [[11, 17], [5, 11]]
+    assert issue["constraint"]["actual"] == ["#a", "#b", "#a"]
+    assert malformed["code"] == "extension-rule-error"
+    assert malformed["details"]["status"] == "error"
+    assert doc.report.to_dict() == base
+    assert doc.validation.report.to_dict() == native
+
+
+def test_pipeline_rule_projection_rejects_stale_evidence_and_preserves_unknown_location() -> None:
+    from pyxsd import ExtensionPolicy, Extensions, PyXSDError
+    from pyxsd.schemaless import parse_xml
+
+    doc = parse_xml(
+        b"<rect/>", extensions=Extensions(), extension_policy=ExtensionPolicy(rule_ids=("missing",))
+    )
+    outcome = ValidationOutcome(Validity.VALID, ValidationReport(), validation=doc.validation)
+    issue = json.loads(_json(present_validation_report(outcome.report)))["issues"][0]
+    assert issue["code"] == "extension-rule-unavailable"
+    assert issue["location"] is None
+    assert issue["location_precision"] == "unknown"
+    assert issue["details"]["rule"] == "missing"
+    doc.root.set_attribute("edited", "true")
+    with pytest.raises(PyXSDError, match="stale rule diagnostics"):
+        ValidationOutcome(Validity.VALID, ValidationReport(), validation=doc.validation)
+
+
+def test_pipeline_rule_projection_preserves_native_pointer_and_legacy_shape() -> None:
+    from pyxsd import Extensions, validation_rule
+    from pyxsd.pipeline.presentation import present_validation_report
+    from pyxsd.schemaless import from_yaml, from_yaml_stream
+    from pyxsd.validation import IssueSeverity
+    from pyxsd.validation import ValidationIssue as Finding
+
+    extensions = Extensions()
+
+    @validation_rule("native", requires="lexical")
+    def native(doc):
+        return (
+            Finding(
+                IssueSeverity.WARNING, "example", "Example", location=doc.view_at("/a~1b").location
+            ),
+        )
+
+    extensions.for_document(native)
+    _, doc = tuple(from_yaml_stream("'a/b': 1\n---\n'a/b': 2\n", extensions=extensions))
+    base = ValidationReport([ValidationIssue("old", "", location=ValidationLocation())])
+    outcome = ValidationOutcome(Validity.VALID, base, validation=doc.validation)
+    legacy, selected = json.loads(_json(present_validation_report(outcome.report)))["issues"]
+    assert set(legacy) == {"code", "message", "message_truncated", "location", "native_present"}
+    assert set(legacy["location"]) == {"node_id", "path", "pointer", "native_present"}
+    assert selected["location"]["pointer"] == "/a~1b"
+    assert selected["location"]["document_index"] == 1
+    assert selected["severity"] == "warning"
+    off = ValidationOutcome(Validity.VALID, base, validation=from_yaml("plain: yes").validation)
+    assert off.report is base
 
 
 def _remediation() -> Remediation:
