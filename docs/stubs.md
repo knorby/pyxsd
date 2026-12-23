@@ -100,7 +100,9 @@ methods on the generated class blocks:
   that conflict (compatible signatures, default-value-only changes, widening a
   parameter by adding a default and covariant union-return narrowing emit no
   ignore, so `warn_unused_ignores` stays clean; dropping a default so an optional
-  parameter becomes required does carry `override`). Compact mode omits ignore
+  parameter becomes required, or making a positional parameter keyword-only
+  with `*`, does carry `override`, while removing `*` or changing `/`
+  positional-only markers stays ignore-free). Compact mode omits ignore
   comments. If `component_ids`/`depth` excludes that base block, inherited mixin
   methods are still emitted on the derived block so filtering never drops an
   available method.

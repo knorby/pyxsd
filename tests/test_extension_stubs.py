@@ -383,6 +383,18 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         def type_only(self, x: int) -> int:
             return x
 
+        def add_kw_only_star(self, x: int, y: int) -> int:
+            return x + y
+
+        def remove_kw_only_star(self, x: int, *, y: int) -> int:
+            return x + y
+
+        def add_kw_def_star(self, x: int, y: int = 1) -> int:
+            return x + y
+
+        def add_pos_only(self, x: int) -> int:
+            return x
+
     class ChildOps:
         __slots__ = ()
         limit = "wide"
@@ -434,6 +446,18 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         def type_only(self, x: str) -> int:
             return len(x)
 
+        def add_kw_only_star(self, x: int, *, y: int) -> int:
+            return x - y
+
+        def remove_kw_only_star(self, x: int, y: int) -> int:
+            return x * 10 + y
+
+        def add_kw_def_star(self, x: int, *, y: int = 1) -> int:
+            return x - y
+
+        def add_pos_only(self, x: int, /) -> int:
+            return x + 100
+
     ext = Extensions()
     ext.for_type("Base", mixin=BaseOps)
     ext.for_type("Child", mixin=ChildOps)
@@ -449,6 +473,8 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
     assert doc.root.area(2.0) == 4.0
     assert doc.root.req_opt() == 6
     assert doc.root.type_only("ab") == 2
+    assert doc.root.add_kw_only_star(7, y=2) == 5
+    assert doc.root.remove_kw_only_star(2, 3) == 23
     assert doc.methods_at("/child").operations == ()
     child_members = {m.name: m.declaration for m in doc.methods_at("/child").members}
     assert child_members["foo"].endswith("ChildOps.foo")
@@ -519,6 +545,22 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         line for line in full_lines if "def type_only(" in line and "x: str" in line
     )
     assert "# type: ignore[override]" in type_only_line
+    add_kw_line = next(
+        line for line in full_lines if "def add_kw_only_star(" in line and "*, y" in line
+    )
+    assert "# type: ignore[override]" in add_kw_line
+    rm_kw_line = next(
+        line for line in full_lines if "def remove_kw_only_star(" in line and "*, y" not in line
+    )
+    assert "type: ignore" not in rm_kw_line
+    add_kw_def_line = next(
+        line for line in full_lines if "def add_kw_def_star(" in line and "*, y" in line
+    )
+    assert "# type: ignore[override]" in add_kw_def_line
+    pos_only_line = next(
+        line for line in full_lines if "def add_pos_only(" in line and ", /)" in line
+    )
+    assert "type: ignore" not in pos_only_line
 
     assert "def foo(self, a: str, b: str) -> str" in compact
     child_compact = "\n".join(_compact_class_block(compact, "Child"))
@@ -557,6 +599,11 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         "    ro1: int = c.req_opt()\n"
         "    ro2: int = c.req_opt(5)\n"
         "    to: int = c.type_only('s')\n"
+        "    akw: int = c.add_kw_only_star(7, y=2)\n"
+        "    rkw: int = c.remove_kw_only_star(2, y=3)\n"
+        "    rkw2: int = c.remove_kw_only_star(2, 3)\n"
+        "    akd: int = c.add_kw_def_star(1)\n"
+        "    apo: int = c.add_pos_only(4)\n"
         "    return s\n",
         encoding="utf-8",
     )

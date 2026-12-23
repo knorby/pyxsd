@@ -1382,11 +1382,7 @@ def _xsd_shape_member(
         extra_names=frozenset({"SchemaBase"}),
         any_token="Any",
     )
-    params_key = tuple(
-        (part.left, part.annotation, part.right != "")
-        for part in method.params
-        if part.left not in ("/", "*")
-    )
+    params_key = _method_params_key(method)
     return (
         _Member(
             name=key,
@@ -1397,6 +1393,37 @@ def _xsd_shape_member(
         ),
         ("call", method.is_property, params_key, method.returns),
     )
+
+
+def _method_params_key(
+    method: Any,
+) -> tuple[tuple[str, str, str | None, bool], ...]:
+    """Return ``(kind_tag, left, annotation, has_default)`` per parameter.
+
+    Marker parts ``/`` and bare ``*`` are folded into a keyword-only tag on the
+    following parameters rather than dropped, so keyword-only boundary
+    transitions survive comparison while ``/`` positional-only boundaries stay
+    compatible (mypy treats both ``/`` directions as compatible in overrides).
+    """
+    entries: list[tuple[str, str, str | None, bool]] = []
+    seen_star = False
+    for part in method.params:
+        left: str = part.left
+        if left in ("/", "*"):
+            if left == "*":
+                seen_star = True
+            continue
+        if left.startswith("**"):
+            tag = "varkw"
+        elif left.startswith("*"):
+            tag = "varpos"
+            seen_star = True
+        elif seen_star:
+            tag = "kwonly"
+        else:
+            tag = "pos"
+        entries.append((tag, left, part.annotation, part.right != ""))
+    return tuple(entries)
 
 
 def _union_arms(annotation: str) -> frozenset[str]:
@@ -1419,24 +1446,28 @@ def _return_narrows(child_ret: str, base_ret: str) -> bool:
 
 
 def _params_incompatible(
-    child_params: tuple[tuple[str, str | None, bool], ...],
-    base_params: tuple[tuple[str, str | None, bool], ...],
+    child_params: tuple[tuple[str, str, str | None, bool], ...],
+    base_params: tuple[tuple[str, str, str | None, bool], ...],
 ) -> bool:
     """Whether child parameter shapes conflict with base under mypy overrides.
 
-    Each entry is ``(left, annotation, has_default)``. Default values themselves
-    are excluded (changing ``= 1`` to ``= 2`` is compatible), adding a default
-    widens the accepted calls, and only dropping a default from a base-optional
-    parameter (or changing arity, name, kind or annotation) is incompatible.
+    Each entry is ``(kind_tag, left, annotation, has_default)``. Default values
+    themselves are excluded (changing ``= 1`` to ``= 2`` is compatible), adding a
+    default widens the accepted calls, and removing ``*`` (keyword-only to
+    positional) or adding/removing ``/`` is compatible per mypy. Dropping a
+    default from a base-optional parameter or making a positional parameter
+    keyword-only narrows accepted calls and is incompatible.
     """
     if len(child_params) != len(base_params):
         return True
-    for (child_left, child_ann, child_opt), (base_left, base_ann, base_opt) in zip(
+    for (c_tag, c_left, c_ann, c_opt), (b_tag, b_left, b_ann, b_opt) in zip(
         child_params, base_params, strict=True
     ):
-        if (child_left, child_ann) != (base_left, base_ann):
+        if (c_left, c_ann) != (b_left, b_ann):
             return True
-        if base_opt and not child_opt:
+        if b_opt and not c_opt:
+            return True
+        if b_tag == "pos" and c_tag == "kwonly":
             return True
     return False
 
