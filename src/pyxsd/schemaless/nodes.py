@@ -15,8 +15,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, TypeVar, cast, overload
 
+from pyxsd._extension_selection import ExtensionSnapshot, _diagnostic
 from pyxsd._lexical import LexicalElement
 from pyxsd._lexical.tree import _check_name
+from pyxsd.exceptions import PyXSDError
 from pyxsd.locations import PathStep
 from pyxsd.schemaless.tree import (
     SchemalessElement,
@@ -29,7 +31,7 @@ from pyxsd.schemaless.types import ScalarAdapter, TypePolicy, TypeRef
 
 _Mixin = TypeVar("_Mixin", bound=type)
 _Predicate = Callable[[SchemalessElement], bool]
-_Rule = tuple[type, _XmlPath | _Predicate]
+_Rule = tuple[type, _XmlPath | _Predicate, int | None]
 _Reader = Callable[[SchemalessElement], Any]
 _AdapterPin = tuple[str, ScalarAdapter]
 _DescriptorField = tuple["_NodeDescriptor", type]
@@ -220,6 +222,11 @@ def _lexical_write(adapter: ScalarAdapter | None, value: Any) -> str:
     return adapter.format(value)
 
 
+def _check_mixin_class(cls: object) -> None:
+    if not isinstance(cls, type) or issubclass(cls, LexicalElement):
+        raise TypeError("a node mapping mixin must be a class, not a lexical element type")
+
+
 class NodeMapping:
     """Register Python mixins for XML element occurrences.
 
@@ -287,12 +294,11 @@ class NodeMapping:
             )
 
         def register_class(cls: _Mixin) -> _Mixin:
-            if not isinstance(cls, type) or issubclass(cls, LexicalElement):
-                raise TypeError("a node mapping mixin must be a class, not a lexical element type")
+            _check_mixin_class(cls)
             pins = _descriptor_pins(cls, path)
             target = _mixin_class((cls,))
             compiled = _CompiledNodeMapping(
-                ((cls, selector), *self._compiled.rules),
+                ((cls, selector, None), *self._compiled.rules),
                 (*self._compiled.pins, *pins),
             )
             compiled.classes[(id(cls),)] = target
@@ -305,6 +311,36 @@ class NodeMapping:
         return None
 
 
+class _MatchRecorder:
+    """Per-document extension registration matches observed during projection."""
+
+    __slots__ = ("by_class", "matched")
+
+    def __init__(self) -> None:
+        self.by_class: dict[type, tuple[int, ...]] = {}
+        self.matched: set[int] = set()
+
+    def record(self, target: type, indices: tuple[int, ...]) -> None:
+        """Record extension registration *indices* for generated *target*."""
+        self.matched.update(indices)
+        previous = self.by_class.get(target)
+        self.by_class[target] = (
+            indices if previous is None else tuple(sorted(set(previous).union(indices)))
+        )
+
+
+class _ElementName:
+    """Predicate matching one exact expanded element name anywhere in a tree."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __call__(self, node: SchemalessElement) -> bool:
+        return node._name_ == self.name
+
+
 class _CompiledNodeMapping:
     """An immutable rule sequence with its own generated class cache."""
 
@@ -313,8 +349,16 @@ class _CompiledNodeMapping:
         self.pins = pins
         self.classes: dict[tuple[int, ...], type[SchemalessElement]] = {}
 
-    def apply(self, root: SchemalessElement) -> SchemalessElement:
-        """Resolve all selectors and classes before changing any lexical node."""
+    def apply(
+        self,
+        root: SchemalessElement,
+        record: Callable[[type, tuple[int, ...]], None] | None = None,
+    ) -> SchemalessElement:
+        """Resolve all selectors and classes before changing any lexical node.
+
+        Extension rules report their matched registration indices to *record*
+        per generated class and in total for required checks.
+        """
         selected: list[tuple[SchemalessElement, int, type[SchemalessElement]]] = []
         stack: list[tuple[SchemalessElement, int, tuple[PathStep, ...]]] = [
             (root, 0, (PathStep(root._name_, 1),))
@@ -322,7 +366,8 @@ class _CompiledNodeMapping:
         while stack:
             node, position, path = stack.pop()
             mixins: dict[int, type] = {}
-            for mixin, selector in self.rules:
+            extension_indices: list[int] = []
+            for mixin, selector, extension in self.rules:
                 matches = (
                     selector.matches(path, None)
                     if isinstance(selector, _XmlPath)
@@ -330,11 +375,15 @@ class _CompiledNodeMapping:
                 )
                 if matches:
                     mixins.setdefault(id(mixin), mixin)
+                    if extension is not None:
+                        extension_indices.append(extension)
             if mixins:
                 key = tuple(mixins)
                 target = self.classes.get(key)
                 if target is None:
                     target = self.classes.setdefault(key, _mixin_class(tuple(mixins.values())))
+                if record is not None and extension_indices:
+                    record(target, tuple(sorted(set(extension_indices))))
                 selected.append((node, position, target))
 
             counts: dict[str, int] = {}
@@ -350,6 +399,139 @@ class _CompiledNodeMapping:
             if node is root:
                 root = projected
         return root
+
+
+class _SchemalessSelection:
+    """One frozen XML extension selection and its translated node rules."""
+
+    __slots__ = ("_view_classes", "compiled", "required_direct", "snapshot")
+
+    def __init__(
+        self,
+        snapshot: ExtensionSnapshot,
+        mapping: _CompiledNodeMapping | None,
+    ) -> None:
+        self.snapshot = snapshot
+        self._view_classes: dict[tuple[int, ...], type] = {}
+        extension_rules: list[_Rule] = []
+        pins: list[_AdapterPin] = [] if mapping is None else list(mapping.pins)
+        required_direct: list[int] = []
+        targets: dict[int, type] = {}
+        for index, entry in enumerate(snapshot.registrations):
+            selector = entry.selector
+            if selector.kind == "for_occurrence":
+                continue
+            _check_mixin_class(entry.mixin)
+            if selector.kind == "for_element":
+                node_selector: _XmlPath | _Predicate = _ElementName(
+                    cast(str, selector.arguments[0])
+                )
+                pin_path = None
+            else:
+                path, predicate = selector.arguments
+                if path is not None:
+                    node_selector = _XmlPath.parse(cast(str, path))
+                    pin_path = cast(str, path)
+                else:
+                    node_selector = cast(_Predicate, predicate)
+                    pin_path = None
+            mapping_id = id(entry.mixin)
+            if mapping_id not in targets:
+                targets[mapping_id] = _mixin_class((entry.mixin,))
+            pins.extend(_descriptor_pins(entry.mixin, pin_path))
+            if selector.required:
+                required_direct.append(index)
+            extension_rules.append((entry.mixin, node_selector, index))
+        mapping_rules = () if mapping is None else mapping.rules
+        compiled = _CompiledNodeMapping(
+            tuple(reversed(extension_rules)) + mapping_rules,
+            tuple(pins),
+        )
+        if mapping is not None:
+            compiled.classes.update(mapping.classes)
+        for mapping_id, target in targets.items():
+            compiled.classes.setdefault((mapping_id,), target)
+        self.compiled = compiled
+        self.required_direct = tuple(required_direct)
+
+    def document_selection(self) -> _SchemalessXmlSelection:
+        """Return a fresh per-document selection over this frozen configuration."""
+        return _SchemalessXmlSelection(self)
+
+
+class _SchemalessXmlSelection:
+    """Per-document view lookup and matched direct registrations."""
+
+    __slots__ = ("_config", "_recorder", "_views")
+
+    def __init__(self, config: _SchemalessSelection) -> None:
+        from pyxsd.extension_views import _XmlViewSelection
+
+        self._config = config
+        self._recorder = _MatchRecorder()
+        # Share the frozen view-class cache across revalidated documents while
+        # keeping matched-registration state on this document alone.
+        self._views = _XmlViewSelection(config.snapshot, self.direct_matches)
+        self._views._classes = config._view_classes
+
+    @property
+    def snapshot(self) -> ExtensionSnapshot:
+        """The frozen extension registrations for this document."""
+        return self._config.snapshot
+
+    def record(self, target: type, indices: tuple[int, ...]) -> None:
+        """Record direct extension matches for one generated node class."""
+        self._recorder.record(target, indices)
+
+    def direct_matches(self, cls: type) -> tuple[int, ...]:
+        """Return direct registration indices matched for *cls* on this parse."""
+        return self._recorder.by_class.get(cls, ())
+
+    @property
+    def matched_indices(self) -> frozenset[int]:
+        """Every direct selector registration index that matched this parse."""
+        return frozenset(self._recorder.matched)
+
+    def matches(self, path: tuple[PathStep, ...]) -> tuple[int, ...]:
+        """Return occurrence registration indices matching *path*."""
+        return self._views.matches(path)
+
+    def class_for(self, path: tuple[PathStep, ...]) -> type:
+        """Return the cached T04 XmlView subclass for *path*."""
+        return self._views.class_for(path)
+
+    def validate_required(self, document: object) -> None:
+        """Check required direct selectors, then inherited occurrence selectors."""
+        for index in self._config.required_direct:
+            selector = self._config.snapshot.registrations[index].selector
+            if index not in self._recorder.matched:
+                raise PyXSDError(
+                    _diagnostic(
+                        self._config.snapshot.binding,
+                        "load",
+                        selector._label(),
+                        "no required occurrence matched",
+                    )
+                )
+        self._views.validate_required(document)  # type: ignore[arg-type]
+
+
+def _apply_node_mapping(
+    root: SchemalessElement,
+    compiled: _CompiledNodeMapping | None,
+    *,
+    types: TypePolicy | None = None,
+    record: Callable[[type, tuple[int, ...]], None] | None = None,
+) -> SchemalessElement:
+    """Apply compiled mixins and descriptor pins to a lexical *root*."""
+    if compiled is not None and compiled.rules:
+        root = compiled.apply(root, record)
+    if types is not None or (compiled is not None and compiled.pins):
+        policy = types if types is not None else TypePolicy.lexical()
+        if compiled is not None:
+            policy = policy._with_default_pins(compiled.pins)
+        root.revision._set_types(policy)
+    return root
 
 
 def _declared_descriptors(mixin: type) -> dict[str, _DescriptorField]:

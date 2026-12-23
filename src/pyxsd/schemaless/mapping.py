@@ -41,7 +41,7 @@ from pyxsd.schemaless.format_types import schema_format_adapter
 from pyxsd.schemaless.json_document import _typed_scalar
 from pyxsd.schemaless.json_values import NativeJsonValue, encode_json
 from pyxsd.schemaless.json_xdm import _ScalarValue, _schema_scalar_text, escape_pointer_segment
-from pyxsd.schemaless.nodes import NodeMapping
+from pyxsd.schemaless.nodes import NodeMapping, _apply_node_mapping
 from pyxsd.schemaless.toml_document import TomlDocument
 from pyxsd.schemaless.toml_values import NativeTomlValue
 from pyxsd.schemaless.toml_xdm import _TomlScalar
@@ -1109,13 +1109,10 @@ def _project_document(
     root = _Projector(mapping, document.source, report, applied, lexical_forms).build(
         document._value
     )
-    compiled: _CompiledNodeMapping | None = None
-    if node_mapping is not None:
-        compiled = node_mapping._compiled
-        if compiled.rules:
-            root = compiled.apply(root)
-        if compiled.pins:
-            root.revision._set_types(TypePolicy.lexical()._with_default_pins(compiled.pins))
+    compiled: _CompiledNodeMapping | None = None if node_mapping is None else node_mapping._compiled
+    # Projection accepts only explicit node mappings; frozen XML extension
+    # selections stay on parsed documents and are never transferred here.
+    root = _apply_node_mapping(root, compiled)
     return SchemalessDocument._from_caller_tree(root, report, node_mapping=compiled)
 
 
