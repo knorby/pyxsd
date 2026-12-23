@@ -69,7 +69,10 @@ __all__ = [
     "CollectionSelection",
     "ExtensionClaim",
     "ExtensionCollection",
+    "ExtensionDecision",
+    "ExtensionGrant",
     "ExtensionIndex",
+    "ExtensionScope",
     "FetchMode",
     "FileCatalogSource",
     "FormatRecord",
@@ -102,6 +105,7 @@ __all__ = [
     "RequirementRecord",
     "ResolutionStep",
     "ResolvedArchive",
+    "ResolvedExtensions",
     "ResolvedFormula",
     "ResolvedProfile",
     "ResolvedResource",
@@ -121,6 +125,7 @@ __all__ = [
     "SetupReport",
     "TransformRecord",
     "UnsupportedCatalogEntry",
+    "VerifiedGrammar",
     "VerifiedResourceStore",
     "XmlCatalog",
     "XmlCatalogLimits",
@@ -161,6 +166,11 @@ if TYPE_CHECKING:
         ResourceVerificationError,
         UnsupportedCatalogEntry,
     )
+    from pyxsd.catalog.extension_resolution import (
+        ExtensionDecision,
+        ResolvedExtensions,
+        VerifiedGrammar,
+    )
     from pyxsd.catalog.extensions import (
         CollectionDefault,
         CollectionSelection,
@@ -182,6 +192,7 @@ if TYPE_CHECKING:
     )
     from pyxsd.catalog.overlays import (
         AddAction,
+        ExtensionScope,
         ProfileOverlay,
         RemoveAction,
         ReplaceAction,
@@ -228,6 +239,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.settings import (
         CatalogLayer,
         CatalogSettings,
+        ExtensionGrant,
         FetchMode,
         LayeredSettings,
         SettingsOverride,
@@ -270,6 +282,10 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import extensions
 
         return getattr(extensions, name)
+    if name in ("ExtensionDecision", "ResolvedExtensions", "VerifiedGrammar"):
+        from pyxsd.catalog import extension_resolution
+
+        return getattr(extension_resolution, name)
     if name == "CatalogResourcePolicy":
         from pyxsd.catalog import policy
 
@@ -321,7 +337,14 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import manifest
 
         return getattr(manifest, name)
-    if name in ("AddAction", "ProfileOverlay", "RemoveAction", "ReplaceAction", "ResolvedProfile"):
+    if name in (
+        "AddAction",
+        "ExtensionScope",
+        "ProfileOverlay",
+        "RemoveAction",
+        "ReplaceAction",
+        "ResolvedProfile",
+    ):
         from pyxsd.catalog import overlays
 
         return getattr(overlays, name)
@@ -379,6 +402,7 @@ def __getattr__(name: str) -> Any:
     if name in (
         "CatalogLayer",
         "CatalogSettings",
+        "ExtensionGrant",
         "FetchMode",
         "LayeredSettings",
         "SettingsOverride",

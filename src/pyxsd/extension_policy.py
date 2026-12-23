@@ -53,6 +53,8 @@ class ExtensionPolicy:
     operation_ids: tuple[str, ...] = field(default=(), kw_only=True)
     rule_ids: tuple[str, ...] = field(default=(), kw_only=True)
     exclude: tuple[str, ...] = field(default=(), kw_only=True)
+    _required_operations: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
+    _required_rule_selections: tuple[str, ...] = field(default=(), kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         if self.operations not in ("off", "auto", "selected"):
@@ -148,9 +150,29 @@ def _constrain(policy: ExtensionPolicy, floor: ExtensionPolicy) -> ExtensionPoli
         collections = floor.collections
     elif floor.collections != "defaults" and set(collections) - set(floor.collections):
         raise ValueError("caller collections exceed the builder's selection")
-    return replace(
+    effective = replace(
         policy,
         collections=collections,
         rule_ids=tuple(dict.fromkeys((*floor.rule_ids, *policy.rule_ids))),
         exclude=tuple(dict.fromkeys((*floor.exclude, *policy.exclude))),
+        _required_operations=tuple(
+            dict.fromkeys((*floor._required_operations, *policy._required_operations))
+        ),
+        _required_rule_selections=tuple(
+            dict.fromkeys((*floor._required_rule_selections, *policy._required_rule_selections))
+        ),
     )
+    for identifier in effective._required_operations:
+        collection, _, local = identifier.partition("#")
+        if not effective.allows_operation(local, collection=collection):
+            raise ValueError(f"caller cannot remove required operation {identifier!r}")
+    for identifier in dict.fromkeys((*effective._required_rule_selections, *effective.rule_ids)):
+        collection, separator, local = identifier.rpartition("#")
+        if (
+            effective.extension_validation == "off"
+            or (separator and not effective._allows_collection(collection))
+            or identifier in effective.exclude
+            or local in effective.exclude
+        ):
+            raise ValueError(f"caller cannot remove required rule {identifier!r}")
+    return effective

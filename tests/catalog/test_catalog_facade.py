@@ -8,6 +8,7 @@ from pyxsd.catalog import (
     bundles,
     cache,
     errors,
+    extension_resolution,
     extensions,
     fetch,
     formulas,
@@ -59,6 +60,7 @@ EXPORTS = {
         "ExtensionCollection",
         "ExtensionIndex",
     ),
+    extension_resolution: ("ExtensionDecision", "ResolvedExtensions", "VerifiedGrammar"),
     errors: (
         "CatalogCompatibilityError",
         "CatalogConflict",
@@ -82,7 +84,14 @@ EXPORTS = {
         "XmlCatalogLimits",
         "XmlCatalogResolver",
     ),
-    overlays: ("AddAction", "ProfileOverlay", "RemoveAction", "ReplaceAction", "ResolvedProfile"),
+    overlays: (
+        "AddAction",
+        "ExtensionScope",
+        "ProfileOverlay",
+        "RemoveAction",
+        "ReplaceAction",
+        "ResolvedProfile",
+    ),
     records: (
         "ActionSpec",
         "ActionValue",
@@ -115,6 +124,7 @@ EXPORTS = {
     settings: (
         "CatalogLayer",
         "CatalogSettings",
+        "ExtensionGrant",
         "FetchMode",
         "LayeredSettings",
         "SettingsOverride",
