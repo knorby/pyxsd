@@ -8,6 +8,7 @@ from pyxsd.catalog import (
     bundles,
     cache,
     errors,
+    extensions,
     fetch,
     formulas,
     ids,
@@ -50,6 +51,13 @@ EXPORTS = {
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+    ),
+    extensions: (
+        "CollectionDefault",
+        "CollectionSelection",
+        "ExtensionClaim",
+        "ExtensionCollection",
+        "ExtensionIndex",
     ),
     errors: (
         "CatalogCompatibilityError",

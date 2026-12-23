@@ -15,6 +15,11 @@ from pyxsd.catalog.errors import (
     CatalogDefinitionError,
     CatalogIdentityError,
 )
+from pyxsd.catalog.extensions import (
+    BINDINGS_NAMESPACE,
+    ManifestBindings,
+    parse_bindings_namespace,
+)
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef, _token
 from pyxsd.catalog.records import (
     ActionInput,
@@ -108,7 +113,9 @@ class Manifest:
     Obtain a manifest through :meth:`ManifestReader.read`; direct construction
     raises :exc:`TypeError`. Records retain document order and share this
     snapshot's provenance and extension mapping. Alias targets are parsed
-    but have not been resolved.
+    but have not been resolved. ``extension_bindings`` is the parsed
+    ``pyxsd.bindings.v1`` contract when the reader supports it and the
+    manifest carries that namespace, otherwise ``None``.
     """
 
     namespace: str
@@ -118,6 +125,7 @@ class Manifest:
     required_extensions: tuple[str, ...]
     extension_data: Mapping[str, Mapping[str, NativeValue]]
     records: Mapping[CatalogId, CatalogRecord]
+    extension_bindings: ManifestBindings | None
 
     def __init__(self) -> None:
         raise TypeError("obtain a Manifest through ManifestReader.read()")
@@ -131,6 +139,7 @@ def _new_manifest(
     required_extensions: tuple[str, ...],
     extension_data: _Extensions,
     records: Mapping[CatalogId, CatalogRecord],
+    extension_bindings: ManifestBindings | None = None,
 ) -> Manifest:
     manifest = object.__new__(Manifest)
     object.__setattr__(manifest, "namespace", namespace)
@@ -140,6 +149,7 @@ def _new_manifest(
     object.__setattr__(manifest, "required_extensions", required_extensions)
     object.__setattr__(manifest, "extension_data", extension_data)
     object.__setattr__(manifest, "records", records)
+    object.__setattr__(manifest, "extension_bindings", extension_bindings)
     return manifest
 
 
@@ -152,7 +162,7 @@ class ManifestReader:
         *,
         source_id: str,
         base_directory: str | None = None,
-        supported_extensions: Collection[str] = (),
+        supported_extensions: Collection[str] | None = None,
         limits: TomlLimits | None = None,
         package: PackageLocator | None = None,
         distribution: str | None = None,
@@ -176,7 +186,11 @@ class ManifestReader:
         ``distribution_version``, and ``entry_point`` are informational.
         Required extensions must occur as whole names in the collection
         ``supported_extensions``; optional extension data is preserved
-        regardless of support.
+        regardless of support. ``supported_extensions=None`` (the default)
+        supports ``pyxsd.bindings.v1``, parsing and validating its namespace
+        contract once per manifest; pass an explicit collection such as
+        ``()`` to simulate a reader unaware of that namespace, which rejects
+        manifests requiring it and ignores it when optional.
 
         Default budgets are 4,194,304 source bytes, 64 levels and 100,000
         values. Non-``None`` fields in ``limits`` override those defaults
@@ -235,7 +249,7 @@ def _read_manifest_bytes(
     *,
     source_id: str,
     base_directory: str | None = None,
-    supported_extensions: Collection[str] = (),
+    supported_extensions: Collection[str] | None = None,
     budgets: _Budgets,
     package: PackageLocator | None = None,
     distribution: str | None = None,
@@ -263,9 +277,8 @@ def _read_manifest_bytes(
     revision_value = _required(root, "manifest_revision", "")
     namespace = _identity_token(namespace_value, "namespace", "/namespace")
     revision = _identity_token(revision_value, "manifest_revision", "/manifest_revision")
-    required_extensions = _required_extensions(
-        root.get("required_extensions", []), _supported_names(supported_extensions)
-    )
+    supported_names = _supported_names(supported_extensions)
+    required_extensions = _required_extensions(root.get("required_extensions", []), supported_names)
     extension_data = _extensions(root.get("extensions", {}))
     aliases = _aliases(root.get("aliases", {}), namespace, legacy=version == 1)
     provenance = ManifestProvenance(
@@ -279,9 +292,22 @@ def _read_manifest_bytes(
         entry_point=entry_point,
         manifest_path=manifest_path,
     )
+    raw_extensions = _table(root.get("extensions", {}), "/extensions")
+    extension_bindings: ManifestBindings | None = None
+    if BINDINGS_NAMESPACE in raw_extensions and BINDINGS_NAMESPACE in supported_names:
+        extension_bindings = parse_bindings_namespace(
+            raw_extensions[BINDINGS_NAMESPACE], namespace=namespace, provenance=provenance
+        )
     records = _records(root, namespace, provenance, extension_data)
     return _new_manifest(
-        namespace, revision, provenance, aliases, required_extensions, extension_data, records
+        namespace,
+        revision,
+        provenance,
+        aliases,
+        required_extensions,
+        extension_data,
+        records,
+        extension_bindings,
     )
 
 
@@ -290,7 +316,7 @@ def _read_manifest_stream(
     *,
     source_id: str,
     base_directory: str | None = None,
-    supported_extensions: Collection[str] = (),
+    supported_extensions: Collection[str] | None = None,
     limits: TomlLimits | None = None,
     package: PackageLocator | None = None,
     distribution: str | None = None,
@@ -392,7 +418,9 @@ def _identity_token(value: NativeTomlValue, part: str, pointer: str) -> str:
         return _token(value, part)
 
 
-def _supported_names(supported: Collection[str]) -> set[str]:
+def _supported_names(supported: Collection[str] | None) -> set[str]:
+    if supported is None:
+        return {BINDINGS_NAMESPACE}
     if isinstance(supported, (str, bytes, bytearray)):
         raise TypeError("supported_extensions must be a collection of strings")
     supported_names = set()

@@ -7,12 +7,17 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from operator import attrgetter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 from pyxsd.catalog.errors import (
     CatalogConflict,
     CatalogDefinitionError,
     CatalogIdentityError,
+)
+from pyxsd.catalog.extensions import (
+    ExtensionIndex,
+    build_extension_index,
+    methods_for_target,
 )
 from pyxsd.catalog.ids import CatalogId, CatalogRef
 from pyxsd.catalog.manifest import (
@@ -25,7 +30,9 @@ from pyxsd.catalog.manifest import (
 from pyxsd.catalog.records import (
     _REFERENCE_FIELDS,
     CatalogRecord,
+    FormatRecord,
     ManifestProvenance,
+    SchemaRecord,
     _Record,
     _reference_label,
 )
@@ -36,6 +43,8 @@ from pyxsd.catalog.sources import (
     ManifestOffer,
     ManifestStream,
 )
+from pyxsd.extension_policy import ExtensionPolicy
+from pyxsd.operations import ExtensionInventory
 from pyxsd.schemaless.toml_values import TomlLimits
 
 if TYPE_CHECKING:
@@ -79,6 +88,7 @@ class _IndexResult:
     overrides: Mapping[str, str]
     sources: tuple[str, ...]
     evidence: _LockEvidence
+    extension_index: ExtensionIndex
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -101,7 +111,10 @@ class Catalog:
     manifest once, explicit sources in the order given and installed sources
     in sorted order. ``configured_aliases`` lists the sorted
     :attr:`CatalogSettings.aliases` keys this catalog holds, and ``settings``
-    is the settings value the catalog was built with.
+    is the settings value the catalog was built with. ``extension_index``
+    holds data-only ``pyxsd.bindings.v1`` collections, target defaults, and
+    owner selections indexed against the finished records, exposed for
+    read-only method inspection by :meth:`methods_for`.
     """
 
     records: Mapping[CatalogId, CatalogRecord]
@@ -110,6 +123,7 @@ class Catalog:
     sources: tuple[str, ...]
     configured_aliases: tuple[str, ...]
     settings: CatalogSettings
+    extension_index: ExtensionIndex
     _lock_evidence: _LockEvidence = field(repr=False, compare=False)
 
     def __init__(self) -> None:
@@ -121,16 +135,18 @@ class Catalog:
         sources: Iterable[CatalogSource],
         *,
         settings: CatalogSettings | None = None,
-        supported_extensions: Collection[str] = (),
+        supported_extensions: Collection[str] | None = None,
         limits: TomlLimits | None = None,
     ) -> Catalog:
         """Build an index from explicit *sources* only.
 
         Entry points are never enumerated; use :meth:`discover` for installed
-        sources. ``settings`` defaults to :class:`CatalogSettings`, and
-        ``supported_extensions`` and ``limits`` are passed to every manifest
-        read. All arguments are validated before any source is read, and every
-        source is read exactly once.
+        sources. ``settings`` defaults to :class:`CatalogSettings`; ``limits`` is passed
+        to every manifest read. ``supported_extensions=None``
+        (the default) recognizes ``pyxsd.bindings.v1`` and indexes its
+        collections, defaults and selections. Pass an explicit collection to
+        replace the supported names. All arguments are validated before any
+        source is read, and every source is read exactly once.
 
         :raises TypeError: ``sources`` is one source or is not iterable, a
             member is not a :class:`CatalogSource`, ``settings`` is not a
@@ -165,7 +181,7 @@ class Catalog:
         installed: bool = True,
         entry_points: Callable[[], Iterable[importlib.metadata.EntryPoint]] | None = None,
         settings: CatalogSettings | None = None,
-        supported_extensions: Collection[str] = (),
+        supported_extensions: Collection[str] | None = None,
         limits: TomlLimits | None = None,
     ) -> Catalog:
         """Build an index from explicit *sources* and installed sources.
@@ -294,6 +310,55 @@ class Catalog:
             )
         return ResourceFetcher(policy).fetch(refs, refresh=refresh)
 
+    def methods_for(
+        self,
+        ref: str | CatalogRef | CatalogId,
+        *,
+        extension_policy: ExtensionPolicy | Literal["off"] | None = None,
+    ) -> ExtensionInventory:
+        """Return advertised claims and policy availability for a target.
+
+        ``ref`` follows :meth:`resolve` (canonical versioned reference, alias
+        reference, :class:`CatalogId`, or versioned :class:`CatalogRef`) and
+        must name a schema or format record. Returns an
+        :class:`~pyxsd.operations.ExtensionInventory` rebuilt from static
+        collection descriptors: it is not an ``Extensions`` builder, imports
+        no supplier Python, and runs no factory, transport or probe.
+
+        ``extension_policy`` defaults to :class:`ExtensionPolicy` (target
+        default collections, or all candidate collections when the target
+        declares no defaults); ``"off"`` disables operations and rules while
+        still reporting ``claims``. Policy ``collections`` selects explicit
+        collection keys ``namespace:name@revision``, ``operations`` filters
+        published operations, ``extension_validation`` controls rules, and
+        ``exclude`` accepts bare member names, ``collection#member``, or
+        disambiguated ``kind:receiver:name`` and ``collection#kind:receiver:name``
+        (where rule kinds use ``rule`` and document rules use receiver
+        ``document``). ``.claims`` on the result lists every matching
+        collection with its selection status, reason and provenance.
+
+        :raises TypeError: ``ref`` or ``extension_policy`` has an unsupported type.
+        :raises KeyError: ``ref`` names no record or alias target.
+        :raises CatalogIdentityError: ``ref`` is relative or malformed.
+        :raises CatalogDefinitionError: ``ref`` is not a schema or format record.
+        """
+        if extension_policy is None:
+            policy = ExtensionPolicy()
+        elif isinstance(extension_policy, str):
+            if extension_policy != "off":
+                raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
+            policy = ExtensionPolicy("off", "off")
+        elif isinstance(extension_policy, ExtensionPolicy):
+            policy = extension_policy
+        else:
+            raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
+        target = self.resolve(ref)
+        if not isinstance(target, (SchemaRecord, FormatRecord)):
+            raise CatalogDefinitionError(
+                f"methods_for target {target.id} must be a schema or format record"
+            )
+        return methods_for_target(self.extension_index, target, policy)
+
 
 def _new_catalog(
     result: _IndexResult, configured: tuple[str, ...], settings: CatalogSettings
@@ -305,6 +370,7 @@ def _new_catalog(
     object.__setattr__(catalog, "sources", result.sources)
     object.__setattr__(catalog, "configured_aliases", configured)
     object.__setattr__(catalog, "settings", settings)
+    object.__setattr__(catalog, "extension_index", result.extension_index)
     object.__setattr__(catalog, "_lock_evidence", result.evidence)
     return catalog
 
@@ -513,6 +579,15 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
         manifests=tuple(sorted(contributing, key=_evidence_key)),
         aliases=MappingProxyType(alias_declarers),
     )
+    bindings = tuple(
+        manifest.extension_bindings
+        for entry in loaded
+        for manifest in entry.manifests
+        if manifest.extension_bindings is not None
+    )
+    extension_index = build_extension_index(
+        bindings, selected=selected, aliases=aliases, overrides=overrides
+    )
     records = {CatalogId.parse(identity): selected[identity] for identity in sorted(selected)}
     return _IndexResult(
         records=MappingProxyType(records),
@@ -520,6 +595,7 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
         overrides=MappingProxyType(overrides),
         sources=tuple(dict.fromkeys(source_ids)),
         evidence=evidence,
+        extension_index=extension_index,
     )
 
 

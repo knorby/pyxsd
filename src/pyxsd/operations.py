@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import FunctionType
 from typing import TYPE_CHECKING, TypeVar
 
@@ -24,6 +24,7 @@ from pyxsd._operation_types import (
 )
 
 if TYPE_CHECKING:
+    from pyxsd.catalog.extensions import ExtensionClaim
     from pyxsd.extension_validation import ExtensionRule
 
 __all__ = [
@@ -169,7 +170,9 @@ class ExtensionInventory:
     identical selection criteria. A document inventory resolves winners
     separately on the actual direct and view receivers, identified by
     ``member.selector.receiver``. ``rules`` and ``prerequisites`` are empty
-    for an operation-only registry.
+    for an operation-only registry. ``claims`` carries optional catalog
+    availability metadata attached by catalog inspection; it is excluded
+    from equality and :meth:`to_manifest` serialization.
     """
 
     members: tuple[ExtensionMember, ...]
@@ -177,6 +180,20 @@ class ExtensionInventory:
     selectors: tuple[ExtensionSelector, ...]
     rules: tuple[ExtensionRule, ...] = ()
     prerequisites: tuple[str, ...] = ()
+    claims: tuple[ExtensionClaim, ...] = field(default=(), compare=False)
+
+    def to_manifest(self) -> str:
+        """Return a deterministic native TOML fragment of this inventory.
+
+        The fragment is a table of ``members``, ``operations``, ``selectors``,
+        ``rules``, and ``prerequisites`` key assignments for a catalog
+        ``pyxsd.bindings.v1`` collection ``inventory`` table. Absent optional
+        fields are omitted and explicit null defaults are tagged values.
+        Serialization is data-only and imports no supplier Python.
+        """
+        from pyxsd.catalog.extensions import _encode_inventory_toml
+
+        return _encode_inventory_toml(self)
 
 
 def _is_operation(member: object) -> bool:

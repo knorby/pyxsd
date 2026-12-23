@@ -65,6 +65,11 @@ __all__ = [
     "CatalogResourcePolicy",
     "CatalogSettings",
     "CatalogSource",
+    "CollectionDefault",
+    "CollectionSelection",
+    "ExtensionClaim",
+    "ExtensionCollection",
+    "ExtensionIndex",
     "FetchMode",
     "FileCatalogSource",
     "FormatRecord",
@@ -155,6 +160,13 @@ if TYPE_CHECKING:
         ResourceUnavailable,
         ResourceVerificationError,
         UnsupportedCatalogEntry,
+    )
+    from pyxsd.catalog.extensions import (
+        CollectionDefault,
+        CollectionSelection,
+        ExtensionClaim,
+        ExtensionCollection,
+        ExtensionIndex,
     )
     from pyxsd.catalog.fetch import ResourceFetcher
     from pyxsd.catalog.formulas import ResolvedFormula, resolve_formula
@@ -248,6 +260,16 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import release
 
         return getattr(release, name)
+    if name in (
+        "CollectionDefault",
+        "CollectionSelection",
+        "ExtensionClaim",
+        "ExtensionCollection",
+        "ExtensionIndex",
+    ):
+        from pyxsd.catalog import extensions
+
+        return getattr(extensions, name)
     if name == "CatalogResourcePolicy":
         from pyxsd.catalog import policy
 

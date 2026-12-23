@@ -28,6 +28,8 @@ __all__ = [
 ]
 
 GROUP = "pyxsd.catalog"
+#: Entry-point group for trusted extension collection factories (used at grant time).
+BINDINGS_GROUP = "pyxsd.bindings"
 _OPTIONAL_TEXT = (
     "base_directory",
     "distribution",

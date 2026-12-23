@@ -109,6 +109,63 @@ Canonical IDs use the form
 `catalog:<namespace>/<kind>/<name>@<record-revision>`. Record revisions version
 the catalog contract, not an installed provider release.
 
+## Index extension collections
+
+`pyxsd.bindings.v1` is a supported optional extension namespace for describing
+Python method libraries and additive checks as data. `pyxsd` readers parse and
+validate `[extensions."pyxsd.bindings.v1"]` once per manifest into
+`Manifest.extension_bindings` and index its declarations after overrides and
+aliases into `Catalog.extension_index`, without importing supplier Python or
+running factories, transports, or provider probes. A reader given an explicit
+`supported_extensions` collection that omits `pyxsd.bindings.v1` treats the
+namespace as unsupported: it rejects manifests that list it in
+`required_extensions` with `CatalogCompatibilityError` and ignores it (leaving
+`extension_data` untouched) when it is optional. Keep mandatory workflows in
+their own manifests declaring `required_extensions = ["pyxsd.bindings.v1"]`;
+leave optional inventories in ordinary manifests.
+
+The namespace table accepts three optional array keys and rejects every other
+key with an RFC 6901 `pointer` on `CatalogDefinitionError`:
+
+- `collections` entries name a collection in the declaring manifest's
+  namespace with `name` and `revision` (collection key `namespace:name@revision`),
+  plus `target` (a `schema` or `format` reference), `binding` (`xsd`, `rng`,
+  `xml`, `json`, `toml`, or `yaml`, compatible with the target's language or
+  format), `supplier`, `implementation_revision`, and `inventory`. Optional
+  `entry_point` names an entry in the `pyxsd.bindings` group for later grant
+  resolution, and optional `requirements` lists setup `requirement` references
+  in declared order. `inventory` is the table emitted by
+  `ExtensionInventory.to_manifest()`: `members`, `operations`, `selectors`,
+  `rules`, and `prerequisites`, with absent optional fields omitted and
+  explicit null parameter defaults encoded as `{ type = "null" }` (a parameter
+  with no `default` key is required).
+- `defaults` entries declare `{ target = ..., keys = [...] }` for a target
+  owned by the declaring namespace and effective in the finished index.
+  `keys` are ordered collection keys (`namespace:name@revision` or relative
+  `name@revision`); their precedence order is preserved and never sorted.
+  Only one defaults entry may exist per resolved target.
+- `selections` entries declare `owner` (a `profile` or `implementation`
+  reference owned by the declaring namespace), exactly one of `action` or
+  `binding`, and `policy` (`operations`, `extension_validation`, `collections`,
+  `operation_ids`, `rule_ids`, `exclude`, matching `ExtensionPolicy` fields).
+  Relative catalog references resolve against the declaring manifest's
+  namespace and the finished index. Policy collection lists keep their
+  declared order and, for profile selections, must target the schema of the
+  selected validate action (a named XML bind resolves back to its `from`
+  validate action first).
+
+`Catalog.methods_for(ref, extension_policy=...)` returns an
+`ExtensionInventory` of matching operations, members, and rules rebuilt from
+stored descriptors (never an `Extensions` builder), with `claims` carrying
+one `ExtensionClaim` per candidate collection (default flag, selection status,
+reason, operation/validation availability, requirements, and provenance).
+Operation and rule member references in policy IDs are `#member` local names,
+`collection#member`, or disambiguated by kind and receiver as
+`kind:receiver:name` and `collection#kind:receiver:name` (`operation` and
+`rule` kinds; `direct`, `view`, or `document` receiver for document rules).
+T12's `Catalog.extension_selection` and `extensions_for` handle host grants
+and factory materialization separately.
+
 ## Inspect formula setup
 
 `catalog info` shows a version-2 formula's declared setup without probing the
