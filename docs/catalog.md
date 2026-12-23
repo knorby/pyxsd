@@ -172,6 +172,27 @@ Operation and rule member references in policy IDs are `#member` local names,
 T12's `Catalog.extension_selection` and `extensions_for` handle host grants
 and factory materialization separately.
 
+`pyxsd catalog list` includes each indexed collection with its target,
+binding, and default flag; `pyxsd catalog show` on a schema or format adds
+its `methods` inventory and claims. For example:
+
+```bash
+pyxsd catalog list --installed-catalogs --json
+pyxsd catalog show catalog:demo/schema/shapes@1 --installed-catalogs
+pyxsd operations describe --target catalog:demo/schema/shapes@1 --installed-catalogs
+pyxsd operations call drawing.xml --target catalog:demo/schema/shapes@1 --installed-catalogs
+pyxsd validate drawing.xml --target catalog:demo/schema/shapes@1 --installed-catalogs
+```
+
+Metadata listing, showing, and `operations describe` without an input run no
+supplier code and read no schema resource. Validation uses
+`pyxsd validate INPUT --target REF`, or `--target REF` with the classic
+`-i` input, and routes native data through its format or JSON Schema target
+rather than an XML reader. `--operations`, `--extension-validation`, and
+collection include/exclude options select policy; `--trust-extension` is the
+only host authorization flag and names an installed binding entry.
+See {doc}`cli`.
+
 ## Inspect formula setup
 
 `catalog info` shows a version-2 formula's declared setup without probing the

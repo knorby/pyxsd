@@ -252,12 +252,44 @@ class _Context:
                     sources = [primary]
             else:
                 sources = [FileCatalogSource(path) for path in paths]
-            if not paths or self.args.installed_catalogs:
-                self._catalog = Catalog.discover(
-                    sources=sources, installed=True, settings=self.settings
+            trust = getattr(self.args, "trust_extensions", None) or ()
+            grant_specs: list[tuple[str, str]] = []
+            if trust:
+                from pyxsd.operations_cli import parse_trust_extensions
+
+                try:
+                    grant_specs = parse_trust_extensions(trust)
+                except ValueError as error:
+                    raise _UsageError(str(error)) from error
+
+            def load(include_grants: tuple[Any, ...] = ()):
+                if not paths or self.args.installed_catalogs:
+                    return Catalog.discover(
+                        sources=sources,
+                        installed=True,
+                        settings=self.settings,
+                        extension_grants=include_grants,
+                    )
+                return Catalog.load(
+                    sources, settings=self.settings, extension_grants=include_grants
                 )
-            else:
-                self._catalog = Catalog.load(sources, settings=self.settings)
+
+            reviewed = load() if grant_specs else None
+            grants: list[Any] = []
+            if reviewed is not None:
+                from pyxsd.catalog.errors import CatalogDefinitionError
+                from pyxsd.catalog.settings import ExtensionGrant
+
+                for collection, entry_point in grant_specs:
+                    try:
+                        grants.append(
+                            ExtensionGrant(reviewed, collection, entry_point_value=entry_point)
+                        )
+                    except KeyError:
+                        raise CatalogDefinitionError(
+                            f"trusted extension collection {collection!r} is absent from the catalog"
+                        ) from None
+            self._catalog = load(tuple(grants))
         return self._catalog
 
     def store(self):
@@ -550,11 +582,38 @@ def _resolve_record(ctx: _Context, text: str):
 # catalog commands
 
 
+def _extension_collection_dicts(catalog) -> list[dict[str, Any]]:
+    extensions = catalog.extension_index
+    entries = []
+    for collection in sorted(extensions.collections.values(), key=lambda item: item.key):
+        defaults = extensions.defaults_for(collection.target)
+        entries.append(
+            {
+                "key": collection.key,
+                "target": str(collection.target),
+                "binding": collection.binding,
+                "supplier": collection.supplier,
+                "implementation_revision": collection.implementation_revision,
+                "default": collection.key in defaults,
+                "requirements": [str(item) for item in collection.requirements],
+                "source_id": collection.provenance.source_id,
+            }
+        )
+    return entries
+
+
 def _cmd_catalog_list(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.operations_cli import policy_from_args
+
+    try:
+        policy_from_args(args, default_policy=True)
+    except ValueError as error:
+        raise _UsageError(str(error)) from error
     catalog = ctx.catalog()
     records = sorted(catalog.records.values(), key=lambda record: str(record.id))
     if args.kind is not None:
         records = [record for record in records if record.id.kind.value == args.kind]
+    collections = _extension_collection_dicts(catalog)
     if args.json:
         _emit(
             {
@@ -562,23 +621,49 @@ def _cmd_catalog_list(ctx: _Context, args: argparse.Namespace) -> int:
                 "total": len(records),
                 "aliases": dict(catalog.aliases),
                 "sources": list(catalog.sources),
+                "extensions": collections,
             }
         )
     else:
         for record in records:
             print(f"{record.id} ({record.id.kind.value})")
+        for collection in collections:
+            print(
+                f"extension {collection['key']} ({collection['binding']}) -> {collection['target']}"
+            )
     return 0
 
 
 def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
+    from pyxsd.operation_service import describe_operations
+    from pyxsd.operations_cli import (
+        _inventory_dict,
+        _print_inventory,
+        policy_from_args,
+    )
+
+    try:
+        policy = policy_from_args(args, default_policy=True)
+        assert policy is not None
+    except ValueError as error:
+        raise _UsageError(str(error)) from error
     record = _resolve_record(ctx, args.ref)
-    payload = {"record": _record_dict(record)}
+    payload: dict[str, Any] = {"record": _record_dict(record)}
+    methods = None
+    if isinstance(record, (SchemaRecord, FormatRecord)):
+        inventory = describe_operations(
+            ctx.catalog().methods_for(record.id, extension_policy=policy)
+        )
+        methods = _inventory_dict(inventory, target=record.id, policy=policy)
+        payload["methods"] = methods
     if args.json:
         _emit(payload)
     else:
         for key, value in payload["record"].items():
             text = str(value)
             print(f"{key}: {text[:200]}")
+        if methods is not None:
+            _print_inventory(methods)
     return 0
 
 
@@ -1123,7 +1208,17 @@ def _routes_human(payload: dict[str, Any]) -> None:
                 print(f"    remediation: {item['summary']}")
 
 
+def _extension_policy(args: argparse.Namespace):
+    from pyxsd.operations_cli import policy_from_args
+
+    try:
+        return policy_from_args(args, default_policy=False)
+    except ValueError as error:
+        raise _UsageError(str(error)) from error
+
+
 def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
+    policy = _extension_policy(args)
     pipeline = ctx.pipeline()
     declared = _format_from_text(ctx, args.format) if args.format is not None else None
     document = _load_document(ctx, args.input, declared)
@@ -1136,6 +1231,7 @@ def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
         source=source,
         profile=profile,
         association_settings=_settings(args, "off"),
+        extension_policy=policy,
         **_formula_filters(ctx, args),
     )
     payload = asdict(present_routes(routes))
@@ -1154,8 +1250,17 @@ def _formula_filters(ctx: _Context, args: argparse.Namespace) -> dict[str, Catal
 
 
 def _cmd_pipeline_compile(ctx: _Context, args: argparse.Namespace) -> int:
+    policy = _extension_policy(args)
     pipeline = ctx.pipeline()
     document = _load_document(ctx, args.input, None)
+    if policy is not None and args.nvdl is not None:
+        raise _UsageError("extension policy options cannot be combined with --nvdl")
+    if policy is not None and (
+        args.association or (args.hints or "off") in ("additive", "document")
+    ):
+        raise _UsageError(
+            "extension policy options require a catalog profile compiled with --profile"
+        )
     if args.nvdl is not None:
         if args.hints in ("additive", "document"):
             raise _UsageError("--hints additive|document cannot be combined with --nvdl")
@@ -1183,7 +1288,11 @@ def _cmd_pipeline_compile(ctx: _Context, args: argparse.Namespace) -> int:
         )
         plan = pipeline.compile(program, document=document)
     else:
-        plan = pipeline.compile(_profile_ref(ctx, args.profile), document=document)
+        plan = pipeline.compile(
+            _profile_ref(ctx, args.profile),
+            document=document,
+            extension_policy=policy,
+        )
     payload = asdict(present_plan(plan))
     if args.json:
         _emit(payload)
@@ -1306,6 +1415,9 @@ def _write_output(document, name: str, path: Path) -> dict[str, Any]:
 
 
 def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
+    policy = _extension_policy(args)
+    if policy is not None and args.transform:
+        raise _UsageError("extension policy options cannot be combined with --transform")
     if args.route is not None and args.transform:
         raise _UsageError(
             "--route and --transform are mutually exclusive execution choices; pass exactly one"
@@ -1330,6 +1442,7 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
             source=source,
             profile=profile,
             association_settings=settings,
+            extension_policy=policy,
             **filters,
         )
         raise _AmbiguousRoute(asdict(present_routes(routes)))
@@ -1341,11 +1454,12 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
             source=source,
             profile=profile,
             association_settings=settings,
+            extension_policy=policy,
             **filters,
         )
         if candidate.formula_id is None or ctx.catalog_policy().fetch_mode is FetchMode.ON_DEMAND:
             ctx.ensure_cache_dirs()
-        result = pipeline.run_route(candidate, document)
+        result = pipeline.run_route(candidate, document, extension_policy=policy)
     else:
         ctx.ensure_cache_dirs()
         _precheck_chain_output(ctx, list(args.transform), target)
@@ -1510,10 +1624,15 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="KIND",
         help="Only list records of this kind",
     )
-    leaf(
+    from pyxsd import operations_cli as operation_cli
+
+    operation_cli._add_policy_options(list_parser)
+    show_parser = leaf(
         catalog_commands.add_parser("show", parents=[parent], help="Show one record"),
         _cmd_catalog_show,
-    ).add_argument("ref", metavar="REF")
+    )
+    show_parser.add_argument("ref", metavar="REF")
+    operation_cli._add_policy_options(show_parser)
     leaf(
         catalog_commands.add_parser(
             "info", parents=[parent], help="Describe declared formula setup"
@@ -1682,6 +1801,73 @@ def _build_parser() -> argparse.ArgumentParser:
         "--overwrite", action="store_true", help="Replace existing output files"
     )
     _add_pipeline_hints(run_parser)
+    for extension_parser in (routes_parser, compile_parser, run_parser):
+        operation_cli._add_policy_options(extension_parser)
+
+    operations = commands.add_parser("operations", help="Inspect and call published operations")
+    operation_commands = operations.add_subparsers(
+        dest="operations_command", required=True, parser_class=_Parser
+    )
+    describe_parser = leaf(
+        operation_commands.add_parser(
+            "describe", parents=[parent], help="Describe published operations and rules"
+        ),
+        operation_cli._cmd_operations_describe,
+    )
+    call_parser = leaf(
+        operation_commands.add_parser(
+            "call", parents=[parent], help="Call one published operation"
+        ),
+        operation_cli._cmd_operations_call,
+    )
+    for operation_parser, input_required in ((describe_parser, False), (call_parser, True)):
+        operation_parser.add_argument(
+            "input", nargs=None if input_required else "?", metavar="INPUT"
+        )
+        operation_parser.add_argument(
+            "--target", required=True, metavar="REF", help="Catalog schema or format target"
+        )
+        operation_parser.add_argument("--select", metavar="PATH", help="XML occurrence path")
+        operation_parser.add_argument(
+            "--pointer",
+            dest="pointers",
+            action="append",
+            default=[],
+            metavar="POINTER",
+            help="Native RFC 6901 pointer; repeatable",
+        )
+        operation_parser.add_argument(
+            "--many", action="store_true", help="Allow zero or many matching occurrences"
+        )
+        operation_parser.add_argument("--operation", metavar="ID", help="Published operation ID")
+        operation_parser.add_argument(
+            "--arg",
+            dest="arguments",
+            action="append",
+            default=[],
+            metavar="NAME=VALUE",
+            help="Named operation argument; repeatable",
+        )
+        operation_cli._add_policy_options(operation_parser)
+
+    validate_parser = leaf(
+        commands.add_parser(
+            "validate",
+            parents=[parent],
+            help="Validate a document through a catalog target and selected rules",
+        ),
+        operation_cli._cmd_validate,
+    )
+    validate_parser.add_argument("input", metavar="INPUT")
+    validate_parser.add_argument(
+        "--target", required=True, metavar="REF", help="Catalog schema or format target"
+    )
+    validate_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 when the selected effective verdict is invalid",
+    )
+    operation_cli._add_policy_options(validate_parser)
     return root
 
 

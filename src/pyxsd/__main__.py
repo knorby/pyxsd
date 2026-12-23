@@ -20,12 +20,12 @@ def main(argv: list[str] | None = None) -> int | None:
         from pyxsd.mcp.__main__ import main as mcp_main
 
         return mcp_main(arguments[1:])
-    if arguments[:1] in (["pipeline"], ["catalog"], ["providers"]):
+    if arguments[:1] in (["pipeline"], ["catalog"], ["providers"], ["operations"], ["validate"]):
         from pyxsd.pipeline_cli import main as pipeline_main
 
         return pipeline_main(arguments)
-    xml_main(arguments)
-    return None
+    result = xml_main(arguments)
+    return None if result is None else int(result)
 
 
 if __name__ == "__main__":

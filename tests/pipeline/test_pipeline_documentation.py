@@ -167,6 +167,8 @@ def _documented_commands(*docs: str) -> list[list[str]]:
                 stripped.startswith("pyxsd pipeline ")
                 or stripped.startswith("pyxsd catalog ")
                 or stripped.startswith("pyxsd providers ")
+                or stripped.startswith("pyxsd operations ")
+                or stripped.startswith("pyxsd validate ")
             ):
                 commands.append(stripped.removeprefix("pyxsd ").split())
     return commands
@@ -259,6 +261,8 @@ def test_documented_cli_commands_match_parser_and_cover_every_leaf():
     for argv in documented:
         if argv[:2] in (["catalog", "lock"], ["catalog", "bundle"]):
             normalized.add(tuple(argv[:3]))
+        elif argv[0] == "validate":
+            normalized.add(("validate",))
         else:
             normalized.add(tuple(argv[:2]))
     leaves = _parser_leaf_commands(parser)

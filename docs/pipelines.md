@@ -421,6 +421,9 @@ pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cach
 pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 pyxsd providers list --catalog catalog.toml
 pyxsd providers show catalog:example/provider/xslt@1 --catalog catalog.toml
+pyxsd operations describe --target catalog:example/schema/invoice@1 --catalog catalog.toml
+pyxsd operations call invoice.xml --target catalog:example/schema/invoice@1 --catalog catalog.toml
+pyxsd validate invoice.xml --target catalog:example/schema/invoice@1 --catalog catalog.toml
 ```
 
 Exit codes are **exit 0** for success or help, **exit 1** for a completed
@@ -451,6 +454,14 @@ to authorize cross-origin redirect hops and remote dependencies during
 routes, run, and compile (inspect defaults to `inspect`; routes and run
 default to `off`). `--allow-document-catalogs` is honored only with
 `additive` or `document` hints. See {doc}`associations` for hint semantics.
+
+`pipeline routes`, `compile`, and `run` accept the shared extension policy
+flags (`--operations`, `--extension-validation`, `--collection`,
+`--include-operation`, `--include-rule`, `--exclude-rule`, and host-only
+`--trust-extension`). The policy contributes to route identity and checked
+gates when a catalog profile is selected; `--transform` chains reject policy
+options because they have no profile action to extend. Metadata commands and
+native validation policy are described in {doc}`catalog` and {doc}`cli`.
 
 ## Failure matrix
 

@@ -1,0 +1,1553 @@
+"""Exercise the catalog-backed CLI, including the installed trust boundary."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import sys
+import tomllib
+from decimal import Decimal
+from hashlib import sha256
+
+import pytest
+from tests.catalog.test_extension_inventory import collection_entry, envelope_toml
+
+from pyxsd import Extensions, operation, validation_rule
+from pyxsd.__main__ import main
+from pyxsd.validation import IssueSeverity, ValidationIssue
+
+XML = "catalog:demo/schema/shapes@1"
+JSON = "catalog:demo/format/data@1"
+OP = "demo:shapes@1#operation:direct:scaled"
+NATIVE_OP = "demo:data@1#operation:view:label"
+RNG = "catalog:demo/schema/rng@1"
+NATIVE_SCHEMA = "catalog:demo/schema/data@1"
+PACKAGE = "t16_extension_fixture"
+XSD = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:complexType name="Rectangle">
+    <xs:attribute name="width" type="xs:integer" use="required"/>
+  </xs:complexType>
+  <xs:element name="drawing">
+    <xs:complexType><xs:sequence>
+      <xs:element name="rect" type="Rectangle" maxOccurs="unbounded"/>
+    </xs:sequence><xs:attribute name="many" type="xs:boolean"/></xs:complexType>
+  </xs:element>
+</xs:schema>"""
+RNG_BYTES = b"""<element name="drawing" xmlns="http://relaxng.org/ns/structure/1.0">
+  <zeroOrMore><element name="rect"><attribute name="width"><data type="integer" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes"/></attribute></element></zeroOrMore>
+</element>"""
+JSON_SCHEMA = b"""{"type": "object", "required": ["items"],
+  "properties": {"items": {"type": "array"}}}"""
+
+
+class Rectangle:
+    @operation
+    def scaled(self, factor: Decimal) -> Decimal:
+        """Scale the rectangle width.
+
+        :example: scaled(factor="2.00")
+        """
+        return Decimal(self.width) * factor
+
+    @operation
+    def approximate(self, scale: float = 2.0) -> float:
+        """Return a float scale."""
+        return scale * self.width
+
+    @operation
+    def fails(self) -> int:
+        """Raise a receiver failure."""
+        raise ValueError("failed inside the receiver")
+
+    @operation
+    def nothing(self, nothing: None = None) -> int:
+        """Accept only a null argument."""
+        return 2
+
+    @operation
+    def plain(self) -> int:
+        return 1
+
+
+class Label:
+    __slots__ = ()
+
+    @operation
+    def label(self, text: str) -> str:
+        """Return the requested label."""
+        return text
+
+    @operation
+    def items(self, values: list[str]) -> list[str]:
+        """Return the JSON list unchanged."""
+        return values
+
+
+def shapes():
+    extensions = Extensions(collection="demo:shapes", revision="1")
+    extensions.for_type("Rectangle", mixin=Rectangle)
+
+    @validation_rule("too-wide", requires="lexical")
+    def check_width(document):
+        return [ValidationIssue(IssueSeverity.ERROR, "too-wide", "The drawing is too wide.")]
+
+    @validation_rule("many-findings", requires="lexical")
+    def many_findings(document):
+        return [
+            ValidationIssue(IssueSeverity.ERROR, f"too-wide-{index}", f"Repeated {index}.")
+            for index in range(70)
+        ]
+
+    extensions.for_document(check_width)
+    extensions.for_document(many_findings)
+    return extensions
+
+
+def data():
+    extensions = Extensions(collection="demo:data", revision="1")
+    for pointer in ("/items/0", "/items/1"):
+        extensions.for_pointer(pointer, mixin=Label)
+
+    @validation_rule("needs-typed", requires="typed")
+    def needs_typed(document):
+        return ()
+
+    extensions.for_document(needs_typed)
+    return extensions
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    package = tmp_path / PACKAGE
+    package.mkdir()
+    (package / "__init__.py").touch()
+    marker = package / "imported"
+    (package / "bindings.py").write_text(
+        "from pathlib import Path\n"
+        f"from {__name__} import data, shapes\n"
+        "Path(__file__).with_name('imported').touch()\n",
+        encoding="ascii",
+    )
+    entries = [
+        collection_entry(
+            name=name,
+            revision="1",
+            target=target,
+            binding=binding,
+            supplier="t16-extension-fixture",
+            entry_point=name,
+            inventory=tomllib.loads(factory().describe().to_manifest()),
+        )
+        for name, target, binding, factory in [
+            ("shapes", XML, "xsd", shapes),
+            ("data", JSON, "json", data),
+        ]
+    ]
+    manifest = (
+        envelope_toml(
+            payload={
+                "collections": entries,
+                "defaults": [
+                    {"target": XML, "keys": ["demo:shapes@1"]},
+                    {"target": JSON, "keys": ["demo:data@1"]},
+                ],
+            }
+        )
+        + f"""
+[resources.shapes]
+revision = "1"
+path = "shapes.xsd"
+sha256 = "{sha256(XSD).hexdigest()}"
+media_type = "application/xml"
+
+[resources.rng]
+revision = "1"
+path = "shapes.rng"
+sha256 = "{sha256(RNG_BYTES).hexdigest()}"
+media_type = "application/xml"
+
+[resources.json-schema]
+revision = "1"
+path = "data.schema.json"
+sha256 = "{sha256(JSON_SCHEMA).hexdigest()}"
+media_type = "application/schema+json"
+
+[schemas.shapes]
+revision = "1"
+language = "xsd"
+resource = "resource/shapes@1"
+
+[schemas.rng]
+revision = "1"
+language = "rng"
+resource = "resource/rng@1"
+
+[schemas.data]
+revision = "1"
+language = "json-schema"
+resource = "resource/json-schema@1"
+
+[schemas.unsupported]
+revision = "1"
+language = "schematron"
+resource = "resource/shapes@1"
+
+[formats.drawing]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["drawing"]
+
+[formats.data]
+revision = "1"
+representation = "xdm-map"
+media_type = "application/json"
+
+[formats.yaml]
+revision = "1"
+representation = "xdm-map"
+media_type = "application/yaml"
+
+[formats.toml]
+revision = "1"
+representation = "xdm-map"
+media_type = "application/toml"
+
+[formats.pdf]
+revision = "1"
+representation = "binary"
+media_type = "application/pdf"
+
+[profiles.check]
+revision = "1"
+source_format = "format/drawing@1"
+actions = [{{ id = "check-shapes", kind = "validate", schema = "schema/shapes@1" }}]
+"""
+    )
+    (package / "catalog.toml").write_text(manifest, encoding="utf-8")
+    (package / "shapes.xsd").write_bytes(XSD)
+    (package / "shapes.rng").write_bytes(RNG_BYTES)
+    (package / "data.schema.json").write_bytes(JSON_SCHEMA)
+    info = tmp_path / "t16_extension_fixture-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: t16-extension-fixture\nVersion: 1.0\n", encoding="ascii")
+    (info / "entry_points.txt").write_text(
+        f"[pyxsd.catalog]\nt16 = {PACKAGE}\n"
+        f"[pyxsd.bindings]\nshapes = {PACKAGE}.bindings:shapes\ndata = {PACKAGE}.bindings:data\n",
+        encoding="ascii",
+    )
+    (info / "RECORD").write_text(
+        "".join(
+            f"{PACKAGE}/{name},,\n"
+            for name in (
+                "__init__.py",
+                "bindings.py",
+                "catalog.toml",
+                "shapes.xsd",
+                "shapes.rng",
+                "data.schema.json",
+            )
+        ),
+        encoding="ascii",
+    )
+    dist = importlib.metadata.Distribution.at(info)
+    points = list(dist.entry_points)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda *, group: tuple(point for point in points if point.group == group),
+    )
+    drawing = tmp_path / "drawing.xml"
+    drawing.write_bytes(b'<drawing><rect width="2"/><rect width="4"/></drawing>')
+    (tmp_path / "many.xml").write_bytes(b'<drawing many="true"><rect width="2"/></drawing>')
+    native = tmp_path / "data.json"
+    native.write_bytes(b'{"items": [{"name": "A"}, {"name": "B"}]}')
+    (tmp_path / "invalid.json").write_bytes(b'{"items": 3}')
+    (tmp_path / "data.yaml").write_text("- name: A\n- name: B\n", encoding="utf-8")
+    (tmp_path / "data.toml").write_text("[[items]]\nname = 'A'\n", encoding="utf-8")
+    try:
+        yield package, marker, drawing, native
+    finally:
+        sys.modules.pop(f"{PACKAGE}.bindings", None)
+        sys.modules.pop(PACKAGE, None)
+
+
+def _run(capsys, *args):
+    try:
+        status = main(list(args))
+    except SystemExit as error:
+        status = error.code
+    output = capsys.readouterr()
+    return status or 0, output.out, output.err
+
+
+def _trust(name):
+    return "--trust-extension", f"demo:{name}@1={PACKAGE}.bindings:{name}"
+
+
+@pytest.mark.parametrize("machine", [False, True], ids=["human", "json"])
+def test_cli_policy_is_not_parse_strictness(workspace, capsys, machine):
+    package, marker, drawing, native = workspace
+    output = ("--json",) if machine else ()
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        *output,
+    )
+    assert status == 0, error
+    assert OP in text and not marker.exists()
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--select",
+        "/drawing/rect",
+        "--many",
+        "--operation",
+        OP,
+        "--arg",
+        "factor=1.50",
+        "--operations",
+        "selected",
+        "--include-operation",
+        OP,
+        *_trust("shapes"),
+        *output,
+    )
+    assert status == 0, (error, text)
+    if machine:
+        batch = json.loads(text)
+        assert batch["total"] == 2 and batch["complete"]
+        assert [item["value"] for item in batch["items"]] == ["3.00", "6.00"]
+        assert [item["location"]["path"][-1]["index"] for item in batch["items"]] == [1, 2]
+    else:
+        assert "3.00" in text and "6.00" in text
+    assert marker.exists()
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(native),
+        "--target",
+        JSON,
+        "--installed-catalogs",
+        "--pointer",
+        "/items/1",
+        "--pointer",
+        "/items/0",
+        "--many",
+        "--operation",
+        NATIVE_OP,
+        "--arg",
+        "text=null",
+        *_trust("data"),
+        *output,
+    )
+    assert status == 0, error
+    if machine:
+        items = json.loads(text)["items"]
+        assert [item["location"]["pointer"] for item in items] == ["/items/1", "/items/0"]
+        assert [item["value"] for item in items] == ["null", "null"]
+    else:
+        assert text.index("/items/1") < text.index("/items/0")
+
+    for policy, expected in (("report", 0), ("enforce", 1)):
+        status, text, error = _run(
+            capsys,
+            "validate",
+            str(drawing),
+            "--target",
+            XML,
+            "--strict",
+            "--installed-catalogs",
+            "--extension-validation",
+            policy,
+            *_trust("shapes"),
+            *output,
+        )
+        assert status == expected, error
+        assert "too-wide" in text
+        if machine:
+            result = json.loads(text)
+            assert result["base_valid"] is True and result["rules_valid"] is False
+            assert result["effective_valid"] is (policy == "report")
+        else:
+            assert "base_valid: true" in text and "rules_valid: false" in text
+
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--include-rule",
+        "too-wide",
+        "--extension-validation",
+        "enforce",
+        *output,
+    )
+    assert status == 3 and "host grant" in error
+    assert _run(
+        capsys,
+        "-s",
+        str(package / "shapes.xsd"),
+        "-i",
+        str(drawing),
+        "--strict",
+    ) == (0, "", "")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("operations", "describe", "--unknown"),
+        ("operations", "describe"),
+        ("operations", "describe", "--target", XML, "--select", "/drawing"),
+        ("operations", "describe", "doc.xml", "--target", XML, "--select", "/", "--pointer", ""),
+        (
+            "validate",
+            "doc.xml",
+            "--target",
+            XML,
+            "--extension-validation",
+            "off",
+            "--include-rule",
+            "too-wide",
+        ),
+        ("validate", "doc.xml", "--target", XML, "--trust-extension", "demo:shapes@1"),
+        (
+            "operations",
+            "call",
+            "doc.xml",
+            "--target",
+            XML,
+            "--select",
+            "/drawing",
+            "--operation",
+            OP,
+            "--operations",
+            "off",
+        ),
+    ],
+)
+def test_extension_cli_usage_errors(capsys, args):
+    status, _, error = _run(capsys, *args, "--json")
+    assert status == 2
+    assert json.loads(error)["error"]["exit_code"] == 2
+
+
+def test_metadata_does_not_load_suppliers_or_download(workspace, capsys, tmp_path):
+    package, marker, drawing, _ = workspace
+    manifest = tmp_path / "remote.toml"
+    manifest.write_text(
+        (package / "catalog.toml")
+        .read_text(encoding="utf-8")
+        .replace(
+            'path = "shapes.xsd"',
+            'url = "https://example.test/shapes.xsd"',
+        ),
+        encoding="utf-8",
+    )
+    cache = tmp_path / "cache"
+    args = ("--catalog", str(manifest), "--cache-root", str(cache))
+    assert _run(capsys, "catalog", "list", *args, "--json")[0] == 0
+    status, text, error = _run(capsys, "catalog", "show", XML, *args)
+    assert status == 0, error
+    assert OP in text
+    status, text, error = _run(
+        capsys, "operations", "describe", "--target", XML, *args, "--allow-network", "--json"
+    )
+    assert status == 0, error
+    operations = json.loads(text)["operations"]
+    assert any(item["operation_id"] == OP for item in operations)
+    assert not cache.exists() and not marker.exists()
+    status, _, error = _run(capsys, "validate", str(drawing), "--target", XML, *args, "--offline")
+    assert status == 3 and "cache" in error
+    assert not cache.exists() and not marker.exists()
+
+
+def test_metadata_descriptions_and_catalog_surfaces(workspace, capsys):
+    _, marker, _, _ = workspace
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        *_trust("shapes"),
+    )
+    assert status == 0, error
+    assert "operation: " + OP in text
+    assert "collection: demo:shapes@1 (selected)" in text
+    assert 'example: scaled(factor="2.00")' in text
+    assert "rule: demo:shapes@1#too-wide (lexical)" in text
+    assert "member: scaled (method" in text
+    assert not marker.exists()
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--collection",
+        "demo:shapes@1",
+        "--exclude-rule",
+        "many-findings",
+        "--json",
+    )
+    assert status == 0, error
+    payload = json.loads(text)
+    assert payload["policy"]["operations"] == "off"
+    assert payload["policy"]["collections"] == ["demo:shapes@1"]
+    assert payload["policy"]["exclude"] == ["many-findings"]
+    assert payload["operations"] == [] and payload["rules"] == []
+    assert payload["claims"][0]["selected"] is True
+    assert payload["claims"][0]["operations_enabled"] is False
+
+    status, text, error = _run(
+        capsys,
+        "catalog",
+        "list",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 0, error
+    listed = json.loads(text)
+    assert [item["key"] for item in listed["extensions"]] == [
+        "demo:data@1",
+        "demo:shapes@1",
+    ]
+    assert listed["extensions"][0]["default"] is True
+    status, text, error = _run(capsys, "catalog", "list", "--installed-catalogs")
+    assert status == 0, error
+    assert "extension demo:shapes@1 (xsd) -> " + XML in text
+
+    status, text, error = _run(
+        capsys,
+        "catalog",
+        "show",
+        XML,
+        "--installed-catalogs",
+        *_trust("shapes"),
+    )
+    assert status == 0, error
+    assert "operation: " + OP in text
+    assert not marker.exists()
+    status, text, error = _run(
+        capsys,
+        "catalog",
+        "show",
+        XML,
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 0, error
+    shown = json.loads(text)
+    assert shown["record"]["id"] == XML
+    assert shown["methods"]["target"] == XML
+    assert [op["name"] for op in shown["methods"]["operations"] if op["name"] == "approximate"]
+    assert any(rule["local_id"] == "too-wide" for rule in shown["methods"]["rules"])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("operations", "describe", "--target", XML, "--many", "--json"),
+        ("operations", "describe", "--target", XML, "--operation", OP, "--json"),
+        ("operations", "describe", "--target", XML, "--arg", "factor=1", "--json"),
+        ("operations", "describe", "--target", XML, "--select", "/drawing", "--json"),
+        ("operations", "describe", "--json"),
+        ("operations", "describe", "--target", "catalog:demo/profile/check@1", "--json"),
+        ("operations", "describe", "--target", "catalog:demo/schema/missing@1", "--json"),
+        (
+            "operations",
+            "describe",
+            "--target",
+            XML,
+            "--extension-validation",
+            "off",
+            "--include-rule",
+            "too-wide",
+            "--json",
+        ),
+        ("operations", "call", "doc.xml", "--target", XML, "--json"),
+        (
+            "operations",
+            "call",
+            "doc.xml",
+            "--target",
+            XML,
+            "--select",
+            "/",
+            "--pointer",
+            "",
+            "--operation",
+            OP,
+            "--json",
+        ),
+        ("operations", "call", "doc.xml", "--target", XML, "--select", "/", "--json"),
+        (
+            "operations",
+            "call",
+            "doc.xml",
+            "--target",
+            XML,
+            "--select",
+            "/",
+            "--operation",
+            OP,
+            "--operations",
+            "off",
+            "--json",
+        ),
+        ("catalog", "list", "--extension-validation", "off", "--include-rule", "x", "--json"),
+        ("catalog", "show", XML, "--extension-validation", "off", "--include-rule", "x", "--json"),
+        ("operations", "describe", "--target", XML, "--trust-extension", "broken", "--json"),
+        (
+            "operations",
+            "describe",
+            "--target",
+            XML,
+            "--trust-extension",
+            "demo:x@1=a:b=c",
+            "--json",
+        ),
+    ],
+)
+def test_extension_cli_usage_and_target_errors(workspace, capsys, args):
+    status, _, error = _run(capsys, *args)
+    if any("missing@1" in item for item in args):
+        assert status == 3
+    else:
+        assert status == 2
+    assert json.loads(error)["error"]["exit_code"] == status
+    status, _, human_error = _run(capsys, "operations", "describe", "--target", XML, "--many")
+    assert status == 2 and "pyxsd: error:" in human_error
+
+
+def test_trust_grant_must_name_a_collection(workspace, capsys):
+    status, _, error = _run(
+        capsys,
+        "catalog",
+        "list",
+        "--installed-catalogs",
+        "--trust-extension",
+        "demo:missing@1=t16_extension_fixture.bindings:shapes",
+        "--json",
+    )
+    assert status == 3
+    assert "demo:missing@1" in json.loads(error)["error"]["message"]
+
+
+def test_occurrence_descriptions_and_policy_surfaces(workspace, capsys):
+    _, _, drawing, native = workspace
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--select",
+        "/drawing/rect",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, error
+    described = json.loads(text)
+    assert described["target"] == XML
+    assert described["operations"][0]["collection"] == "demo:shapes@1"
+    assert any(item["operation_id"] == OP for item in described["operations"])
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(native),
+        "--target",
+        JSON,
+        "--installed-catalogs",
+        "--pointer",
+        "/items/0",
+        *_trust("data"),
+        "--json",
+    )
+    assert status == 0, error
+    assert any(item["operation_id"] == NATIVE_OP for item in json.loads(text)["operations"])
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["operations"] == []
+
+    status, _, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--pointer",
+        "/drawing",
+        "--json",
+    )
+    assert status == 2 and "use --select" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(native),
+        "--target",
+        JSON,
+        "--installed-catalogs",
+        "--select",
+        "/items",
+        "--json",
+    )
+    assert status == 2 and "use --pointer" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(drawing),
+        "--target",
+        "catalog:demo/schema/unsupported@1",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 3 and "schematron" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(drawing),
+        "--target",
+        "catalog:demo/format/pdf@1",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 3 and "native" in json.loads(error)["error"]["message"]
+
+
+def test_call_argument_errors_and_receiver_failures(workspace, capsys):
+    _, _, drawing, native = workspace
+    common = (
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--select",
+        "/drawing/rect[1]",
+        *_trust("shapes"),
+        "--json",
+    )
+    status, _, error = _run(
+        capsys, *common, "--operation", "demo:shapes@1#operation:direct:missing"
+    )
+    assert status == 2 and "not advertised" in json.loads(error)["error"]["message"]
+    status, _, error = _run(capsys, *common, "--operation", OP, "--arg", "broken")
+    assert status == 2 and "NAME=VALUE" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        *common,
+        "--operation",
+        OP,
+        "--arg",
+        "factor=1",
+        "--arg",
+        "factor=2",
+    )
+    assert status == 2 and "more than once" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        *common,
+        "--operation",
+        OP,
+        "--arg",
+        "unknown=1",
+    )
+    assert status == 2 and "not advertised" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        *common,
+        "--operation",
+        "demo:shapes@1#operation:direct:nothing",
+        "--arg",
+        "nothing=oops",
+    )
+    assert status == 2 and "must be null" in json.loads(error)["error"]["message"]
+    status, text, error = _run(
+        capsys,
+        *common,
+        "--operation",
+        "demo:shapes@1#operation:direct:nothing",
+        "--arg",
+        "nothing=null",
+    )
+    assert status == 0, (error, text)
+    assert json.loads(text)["items"][0]["value"] == 2
+    status, text, error = _run(
+        capsys,
+        *common,
+        "--operation",
+        "demo:shapes@1#operation:direct:approximate",
+        "--arg",
+        "scale=1.5",
+    )
+    assert status == 0, (error, text)
+    assert json.loads(text)["items"][0]["value"] == 3.0
+    status, _, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--select",
+        "/drawing/rect",
+        *_trust("shapes"),
+        "--operation",
+        OP,
+        "--arg",
+        "factor=1",
+        "--json",
+    )
+    assert status == 2 and "exactly one" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        *common,
+        "--operation",
+        OP,
+        "--arg",
+        "factor=1",
+        "--extension-validation",
+        "off",
+        "--include-rule",
+        "x",
+        "--json",
+    )
+    assert status == 2 and "extension policy" in json.loads(error)["error"]["message"]
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(native),
+        "--target",
+        JSON,
+        "--installed-catalogs",
+        "--pointer",
+        "/items/0",
+        *_trust("data"),
+        "--operation",
+        "demo:data@1#operation:view:items",
+        "--arg",
+        'values=["a", "b"]',
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["items"][0]["value"] == ["a", "b"]
+    status, _, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(native),
+        "--target",
+        JSON,
+        "--installed-catalogs",
+        "--pointer",
+        "/items/0",
+        *_trust("data"),
+        "--operation",
+        "demo:data@1#operation:view:items",
+        "--arg",
+        "values=not-json",
+        "--json",
+    )
+    assert status == 2 and "JSON value" in json.loads(error)["error"]["message"]
+
+    status, text, error = _run(
+        capsys,
+        *common,
+        "--operation",
+        "demo:shapes@1#operation:direct:fails",
+    )
+    assert status == 1
+    failed = json.loads(text)["items"][0]
+    assert failed["value"] is None and failed["error"]["code"] == "operation-raised"
+    assert "failed inside the receiver" in failed["error"]["message"]
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--select",
+        "/drawing/rect",
+        *_trust("shapes"),
+        "--operation",
+        "demo:shapes@1#operation:direct:fails",
+        "--many",
+    )
+    assert status == 1
+    assert "error operation-raised" in text and "rect[2]" in text
+
+
+def test_native_schema_and_other_format_validation(workspace, capsys):
+    _, _, _, native = workspace
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(native),
+        "--target",
+        NATIVE_SCHEMA,
+        "--installed-catalogs",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    valid = json.loads(text)
+    assert valid["base_valid"] is True and valid["effective_valid"] is True
+    assert valid["base_report"]["issues"] == []
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(native),
+        "--target",
+        NATIVE_SCHEMA,
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["base_valid"] is True
+
+    invalid = native.with_name("invalid.json")
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(invalid),
+        "--target",
+        NATIVE_SCHEMA,
+        "--installed-catalogs",
+        "--strict",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 1, error
+    verdict = json.loads(text)
+    assert verdict["base_valid"] is False
+    assert verdict["base_report"]["total_issues"] == 1
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(native),
+        "--target",
+        "catalog:demo/format/data@1",
+        "--installed-catalogs",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["base_valid"] is None
+
+    yaml = native.with_name("data.yaml")
+    for target, path in (
+        ("catalog:demo/format/yaml@1", yaml),
+        ("catalog:demo/format/toml@1", native.with_name("data.toml")),
+    ):
+        status, text, error = _run(
+            capsys,
+            "validate",
+            str(path),
+            "--target",
+            target,
+            "--installed-catalogs",
+            "--operations",
+            "off",
+            "--extension-validation",
+            "off",
+        )
+        assert status == 0, error
+        assert "base_valid: not_applicable" in text
+        assert "rules_valid: not_applicable" in text
+    for target, path in (
+        ("catalog:demo/format/yaml@1", yaml),
+        ("catalog:demo/format/toml@1", native.with_name("data.toml")),
+    ):
+        status, text, error = _run(
+            capsys,
+            "validate",
+            str(path),
+            "--target",
+            target,
+            "--installed-catalogs",
+            "--json",
+        )
+        assert status == 0, error
+        assert json.loads(text)["base_valid"] is None
+
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(yaml),
+        "--target",
+        "catalog:demo/format/yaml@1",
+        "--installed-catalogs",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["base_valid"] is None
+    assert json.loads(text)["rules_valid"] is None
+
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(native.with_name("drawing.xml")),
+        "--target",
+        RNG,
+        "--installed-catalogs",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["base_valid"] is True
+
+
+def test_rules_reports_incomplete_and_many_findings(workspace, capsys):
+    _, _, drawing, native = workspace
+    many = drawing.with_name("many.xml")
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(many),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--extension-validation",
+        "report",
+        "--strict",
+        *_trust("shapes"),
+    )
+    assert status == 0, (error, text)
+    assert "base_valid: true" in text and "effective_valid: true" in text
+    assert "findings total; output truncated" in text
+
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--extension-validation",
+        "enforce",
+        *_trust("shapes"),
+        "--strict",
+        "--json",
+    )
+    assert status == 1, error
+    assert json.loads(text)["effective_valid"] is False
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--extension-validation",
+        "enforce",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, error
+
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(native),
+        "--target",
+        JSON,
+        "--installed-catalogs",
+        "--include-rule",
+        "needs-typed",
+        "--extension-validation",
+        "enforce",
+        "--strict",
+        *_trust("data"),
+        "--json",
+    )
+    assert status == 3
+    incomplete = json.loads(text)
+    assert incomplete["required_incomplete"] is True
+    assert incomplete["effective_valid"] is None
+    assert incomplete["rules_valid"] is None
+
+
+def test_legacy_validation_route_and_stubs(workspace, capsys, tmp_path):
+    package, marker, drawing, _ = workspace
+    status, text, error = _run(
+        capsys,
+        "-i",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--extension-validation",
+        "report",
+        "--strict",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, error
+    result = json.loads(text)
+    assert result["base_valid"] is True and result["effective_valid"] is True
+    assert marker.exists()
+    status, _, error = _run(
+        capsys,
+        "-i",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--strict",
+        "--extension-validation",
+        "enforce",
+        *_trust("shapes"),
+    )
+    assert status == 1 and error == ""
+
+    malformed = drawing.with_name("invalid.xml")
+    malformed.write_bytes(b'<drawing><rect width="oops"/></drawing>')
+    status, text, error = _run(
+        capsys,
+        "-i",
+        str(malformed),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--strict",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 1, error
+    assert json.loads(text)["base_valid"] is False
+
+    status, _, error = _run(
+        capsys, "-i", str(drawing), "--target", XML, "-s", str(package / "shapes.xsd"), "--json"
+    )
+    assert status == 2 and "--target" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "-i",
+        str(drawing),
+        "--target",
+        XML,
+        "-t",
+        "PrintData()",
+        "--json",
+    )
+    assert status == 2 and "transforms" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "-i",
+        str(drawing),
+        "--target",
+        XML,
+        "-k",
+        "--json",
+    )
+    assert status == 2 and "parsed" in json.loads(error)["error"]["message"]
+    status, _, error = _run(capsys, "-i", str(drawing), "--operations", "off", "--json")
+    assert status == 2 and "--target" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "-i",
+        str(drawing),
+        "--extension-validation",
+        "off",
+        "--include-rule",
+        "x",
+    )
+    assert status == 2 and "--target" in error
+    status, _, error = _run(
+        capsys,
+        "-i",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--extension-validation",
+        "off",
+        "--include-rule",
+        "x",
+        "--json",
+    )
+    assert status == 2 and "extension policy" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "-i/--inputXml" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--extension-validation",
+        "off",
+        "--include-rule",
+        "x",
+        "--json",
+    )
+    assert status == 2 and "extension policy" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "--target",
+        "catalog:demo/schema/missing@1",
+        "-i",
+        str(drawing),
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 3 and json.loads(error)["error"]["exit_code"] == 3
+
+    out = tmp_path / "catalog.pyi"
+    status, text, error = _run(
+        capsys,
+        "--emit-stubs",
+        str(out),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        *_trust("shapes"),
+    )
+    assert status == 0, error
+    stub = out.read_text(encoding="utf-8")
+    assert "class Rectangle" in stub and "scaled" in stub
+
+    status, text, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--stubs-compact",
+        *_trust("shapes"),
+    )
+    assert status == 0, error
+    assert "class Rectangle" in text and "scaled" in text
+
+    status, _, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        RNG,
+        "--installed-catalogs",
+        "--schema-language",
+        "relax-ng",
+    )
+    assert status == 2 and "schema-language" in error
+    status, text, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        RNG,
+        "--installed-catalogs",
+    )
+    assert status == 0, error
+    assert "drawing" in text
+    status, _, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        NATIVE_SCHEMA,
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "does not generate type stubs" in json.loads(error)["error"]["message"]
+    status, _, error = _run(capsys, "--emit-stubs", "--installed-catalogs", "--json")
+    assert status == 2 and "requires a catalog schema" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        XML,
+        "-s",
+        str(package / "shapes.xsd"),
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "cannot be combined" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        "catalog:demo/schema/unsupported@1",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "does not generate type stubs" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        JSON,
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "schema record" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "--emit-stubs",
+        str(tmp_path / "no" / "out.pyi"),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 3 and "No such file" in json.loads(error)["error"]["message"]
+
+
+def test_legacy_cli_forwarding_budget_and_conflicts(capsys):
+    from pyxsd.cli import main as legacy_main
+
+    with pytest.raises(SystemExit) as forwarded:
+        legacy_main(["operations", "describe", "--json"])
+    assert forwarded.value.code == 2
+    for value in ("0", "-2", "abc"):
+        with pytest.raises(SystemExit) as invalid:
+            legacy_main(["--max-source-bytes", value])
+        assert invalid.value.code == 2
+    status, _, error = _run(
+        capsys,
+        "--max-source-bytes",
+        "3",
+    )
+    assert status == 2 and "--target" in error
+    status, _, error = _run(
+        capsys,
+        "-i",
+        "doc.xml",
+        "--catalog-override",
+        XML,
+        "--json",
+    )
+    assert status == 2 and "--catalog-override requires --catalog" in error
+
+
+def test_json_projection_fallback_is_safe():
+    from pyxsd.operations_cli import _json_value
+
+    assert _json_value(1.25) == 1.25
+
+    class Marker:
+        def __str__(self):
+            return "marker"
+
+    assert _json_value(Marker()) == "marker"
+
+
+def test_validate_policy_conflicts_and_plain_route(workspace, capsys):
+    _, _, drawing, _ = workspace
+    for machine in (False, True):
+        args = (
+            "validate",
+            str(drawing),
+            "--target",
+            XML,
+            "--installed-catalogs",
+            "--extension-validation",
+            "off",
+            "--include-rule",
+            "x",
+        )
+        if machine:
+            args += ("--json",)
+        status, _, error = _run(capsys, *args)
+        assert status == 2 and "extension policy" in error
+        assert ("error" in json.loads(error)) if machine else ("pyxsd: error:" in error)
+
+
+def test_pipeline_extension_policy_options(workspace, capsys):
+    _, _, drawing, _ = workspace
+    status, text, error = _run(
+        capsys,
+        "pipeline",
+        "routes",
+        str(drawing),
+        "--to",
+        "format/drawing@1",
+        "--format",
+        "format/drawing@1",
+        "--profile",
+        "profile/check@1",
+        "--installed-catalogs",
+        "--collection",
+        "demo:shapes@1",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, error
+    assert "available" in json.loads(text)
+
+    status, _, error = _run(
+        capsys,
+        "pipeline",
+        "routes",
+        str(drawing),
+        "--to",
+        "format/drawing@1",
+        "--format",
+        "format/drawing@1",
+        "--profile",
+        "profile/check@1",
+        "--installed-catalogs",
+        "--collection",
+        "demo:shapes@1",
+        "--json",
+    )
+    assert status == 0, error
+
+    status, _, error = _run(
+        capsys,
+        "pipeline",
+        "compile",
+        str(drawing),
+        "--profile",
+        "profile/check@1",
+        "--installed-catalogs",
+        "--collection",
+        "demo:shapes@1",
+        "--json",
+    )
+    assert status == 3 and "blocked" in json.loads(error)["error"]["message"]
+    status, text, error = _run(
+        capsys,
+        "pipeline",
+        "compile",
+        str(drawing),
+        "--profile",
+        "profile/check@1",
+        "--installed-catalogs",
+        "--collection",
+        "demo:shapes@1",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, error
+    assert "identity" in json.loads(text)
+
+    status, _, error = _run(
+        capsys,
+        "pipeline",
+        "compile",
+        str(drawing),
+        "--profile",
+        "profile/check@1",
+        "--installed-catalogs",
+        "--extension-validation",
+        "off",
+        "--include-rule",
+        "x",
+        "--json",
+    )
+    assert status == 2 and "extension policy" in json.loads(error)["error"]["message"]
+
+    status, _, error = _run(
+        capsys,
+        "pipeline",
+        "compile",
+        str(drawing),
+        "--nvdl",
+        "missing.nvdl",
+        "--operations",
+        "off",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "--nvdl" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "pipeline",
+        "compile",
+        str(drawing),
+        "--association",
+        "--operations",
+        "off",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "--profile" in json.loads(error)["error"]["message"]
+    status, _, error = _run(
+        capsys,
+        "pipeline",
+        "run",
+        str(drawing),
+        "--transform",
+        "transform/x@1",
+        "--to",
+        "format/drawing@1",
+        "--output",
+        "out=null",
+        "--operations",
+        "off",
+        "--installed-catalogs",
+        "--json",
+    )
+    assert status == 2 and "--transform" in json.loads(error)["error"]["message"]
