@@ -128,8 +128,9 @@ class Catalog:
     settings: CatalogSettings
     extension_index: ExtensionIndex
     _lock_evidence: _LockEvidence = field(repr=False, compare=False)
-    _extension_grants: Mapping[str, ExtensionGrant] = field(repr=False)
-    _installed_manifests: frozenset[ManifestProvenance] = field(repr=False)
+    _extension_grants: Mapping[str, ExtensionGrant] = field(repr=False, compare=False)
+    _installed_manifests: frozenset[ManifestProvenance] = field(repr=False, compare=False)
+    _manifest_sources: Mapping[ManifestProvenance, int] = field(repr=False, compare=False)
 
     def __init__(self) -> None:
         raise TypeError("obtain a Catalog through Catalog.load() or Catalog.discover()")
@@ -439,6 +440,7 @@ def _new_catalog(
     *,
     grants: Mapping[str, ExtensionGrant] = MappingProxyType({}),
     installed: frozenset[ManifestProvenance] = frozenset(),
+    manifest_sources: Mapping[ManifestProvenance, int] = MappingProxyType({}),
 ) -> Catalog:
     catalog = object.__new__(Catalog)
     object.__setattr__(catalog, "records", result.records)
@@ -451,6 +453,7 @@ def _new_catalog(
     object.__setattr__(catalog, "_lock_evidence", result.evidence)
     object.__setattr__(catalog, "_extension_grants", grants)
     object.__setattr__(catalog, "_installed_manifests", installed)
+    object.__setattr__(catalog, "_manifest_sources", manifest_sources)
     return catalog
 
 
@@ -533,8 +536,20 @@ def _build(
         if entry.installed_id is not None
         for manifest in entry.manifests
     )
+    manifest_sources = MappingProxyType(
+        {
+            manifest.provenance: position
+            for position, entry in enumerate(loaded)
+            for manifest in entry.manifests
+        }
+    )
     return _new_catalog(
-        result, tuple(settings.aliases), settings, grants=grants, installed=installed
+        result,
+        tuple(settings.aliases),
+        settings,
+        grants=grants,
+        installed=installed,
+        manifest_sources=manifest_sources,
     )
 
 

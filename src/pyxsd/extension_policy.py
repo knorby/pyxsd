@@ -31,6 +31,15 @@ def _id_component(value: str) -> None:
         raise ValueError("'@' and '#' are reserved delimiters in extension IDs")
 
 
+def _member_identifiers(
+    kind: str, name: str, receiver: str | None, collection: str | None
+) -> tuple[str, ...]:
+    local = (name,) if receiver is None else (name, f"{kind}:{receiver}:{name}")
+    if collection is None:
+        return local
+    return tuple(identifier for item in local for identifier in (item, f"{collection}#{item}"))
+
+
 @dataclass(frozen=True, slots=True)
 class ExtensionPolicy:
     """Select published operations and additive checks independently.
@@ -77,22 +86,25 @@ class ExtensionPolicy:
         object.__setattr__(self, "exclude", exclude)
 
     def allows_operation(
-        self, operation_id: str, *, collection: str | None = None, default: bool = True
+        self,
+        operation_id: str,
+        *,
+        collection: str | None = None,
+        receiver: str | None = None,
+        default: bool = True,
     ) -> bool:
         """Whether a published *operation_id* is enabled by this policy.
 
         If supplied, *collection* is its revision-qualified collection key;
         operation includes and exclusions may name either ``operation`` or
-        ``collection@revision#operation``. Set *default* to false for an
+        ``collection@revision#operation``. When *receiver* is supplied,
+        ``operation:receiver:name`` and its collection-qualified form also
+        match. Set *default* to false for an
         operation offered only by explicit inclusion. Bound registry
         operations are defaults.
         This does not establish host authorization or a matching receiver.
         """
-        identifiers = (
-            (operation_id,)
-            if collection is None
-            else (operation_id, f"{collection}#{operation_id}")
-        )
+        identifiers = _member_identifiers("operation", operation_id, receiver, collection)
         return (
             self.operations != "off"
             and (collection is None or self._allows_collection(collection))
@@ -163,10 +175,23 @@ def _constrain(policy: ExtensionPolicy, floor: ExtensionPolicy) -> ExtensionPoli
         ),
     )
     for identifier in effective._required_operations:
-        collection, _, local = identifier.partition("#")
-        if not effective.allows_operation(local, collection=collection):
+        collection, _, member = identifier.partition("#")
+        _, receiver, local = member.split(":", 2)
+        if not effective.allows_operation(local, collection=collection, receiver=receiver):
             raise ValueError(f"caller cannot remove required operation {identifier!r}")
-    for identifier in dict.fromkeys((*effective._required_rule_selections, *effective.rule_ids)):
+    for identifier in effective._required_rule_selections:
+        collection, _, member = identifier.partition("#")
+        _, receiver, local = member.split(":", 2)
+        if (
+            effective.extension_validation == "off"
+            or not effective._allows_collection(collection)
+            or any(
+                alias in effective.exclude
+                for alias in _member_identifiers("rule", local, receiver, collection)
+            )
+        ):
+            raise ValueError(f"caller cannot remove required rule {identifier!r}")
+    for identifier in effective.rule_ids:
         collection, separator, local = identifier.rpartition("#")
         if (
             effective.extension_validation == "off"

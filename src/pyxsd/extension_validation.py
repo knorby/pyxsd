@@ -9,7 +9,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from pyxsd.exceptions import PyXSDError, ValidationError
-from pyxsd.extension_policy import _OFF, ExtensionPolicy, _id_component
+from pyxsd.extension_policy import _OFF, ExtensionPolicy, _id_component, _member_identifiers
 from pyxsd.locations import ConstraintInfo, DataLocation, IssueLocation, PathStep
 from pyxsd.operations import ExtensionInventory, _class_dict, _mro
 from pyxsd.validation import (
@@ -279,7 +279,11 @@ def _extension_inventory(
     operations = []
     for operation in inventory.operations:
         collection, revision = snapshot._origins[operation.registration]
-        if policy.allows_operation(operation.name, collection=f"{collection}@{revision}"):
+        if policy.allows_operation(
+            operation.name,
+            collection=f"{collection}@{revision}",
+            receiver=operation.selector.receiver,
+        ):
             operations.append(operation)
     return replace(
         inventory,
@@ -290,7 +294,9 @@ def _extension_inventory(
 
 
 def _matches_id(rule: ExtensionRule, ids: tuple[str, ...]) -> bool:
-    return any(value in ids for value in (rule.local_id, rule.qualified_id))
+    receiver = "document" if rule.selector is None else rule.selector.receiver
+    key = f"{rule.collection}@{rule.revision}"
+    return any(value in ids for value in _member_identifiers("rule", rule.local_id, receiver, key))
 
 
 def _selected(rule: ExtensionRule, policy: ExtensionPolicy) -> bool:

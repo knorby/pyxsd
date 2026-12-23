@@ -236,7 +236,7 @@ def test_forged_namespace_cannot_appoint_target_default():
     payload = data()
     target = manifest_text(None)
     forged = envelope_toml(payload=payload)
-    sources = [Source({SOURCE: target, "forged.toml": forged})]
+    sources = [Source({SOURCE: target}), Source({"forged.toml": forged})]
     reviewed = Catalog.load(sources)
     catalog = Catalog.load(
         sources,
@@ -560,7 +560,7 @@ def test_explicit_collection_order_and_additive_includes():
         TARGET, extension_policy=ExtensionPolicy(collections=(), operation_ids=("second_only",))
     )
     assert additive.policy.collections == (second,)
-    assert additive.policy.operation_ids == (f"{second}#second_only",)
+    assert additive.policy.operation_ids == (f"{second}#operation:direct:second_only",)
     with pytest.raises(CatalogDefinitionError, match="excluded"):
         catalog.extension_selection(
             TARGET, extension_policy=ExtensionPolicy(collections=(second,), exclude=(second,))
@@ -586,8 +586,8 @@ def test_private_exact_includes_and_compatible_override():
     )
     ext = catalog.extensions_for(TARGET, extension_policy=choice, extensions=private)
     assert ext.extension_policy.operation_ids == (
-        "python@unversioned#area",
-        "python@unversioned#private_only",
+        "python@unversioned#operation:direct:area",
+        "python@unversioned#operation:direct:private_only",
     )
     doc = Schema.compile(StringIO(XSD), extensions=ext).parse(StringIO("<rect/>"))
     assert {operation.name for operation in doc.methods_at("/rect").operations} == {
@@ -826,16 +826,14 @@ def test_forged_selection_row_does_not_own_the_profile():
     from pyxsd.catalog import CatalogId, ExtensionScope
 
     sources = [
+        Source({SOURCE: manifest_text(None)}),
         Source(
             {
-                SOURCE: manifest_text(None),
                 "forged": envelope_toml(
-                    payload={
-                        "selections": [{"owner": PROFILE, "action": "check", "policy": {}}],
-                    }
+                    payload={"selections": [{"owner": PROFILE, "action": "check", "policy": {}}]}
                 ),
             }
-        )
+        ),
     ]
     with pytest.raises(CatalogDefinitionError, match="owner"):
         Catalog.load(sources).extension_selection(ExtensionScope(CatalogId.parse(PROFILE), "check"))
@@ -982,3 +980,232 @@ def test_host_exact_collection_list_does_not_publish_private_methods():
     doc = Schema.compile(StringIO(XSD), extensions=ext).parse(StringIO("<rect/>"))
     assert doc.root.local_method() == 9
     assert {op.name for op in doc.methods_at("/rect").operations} == {"area"}
+
+
+@pytest.mark.parametrize("spelling", ("operation:view:area", f"{KEY}#operation:view:area"))
+def test_receiver_qualified_include_cannot_publish_the_direct_operation(spelling):
+    class View:
+        @operation
+        def area(self) -> str:
+            return "view area"
+
+    def factory():
+        registrations = builder()
+        registrations.for_occurrence("/rect", mixin=View)
+        return registrations
+
+    payload = data(collections=[entry(registrations=factory())])
+    catalog = local(payload, extension_grants=(grant(local(payload), factory),))
+    requested = ExtensionPolicy(operations="selected", operation_ids=(spelling,))
+    resolved = catalog.extension_selection(TARGET, extension_policy=requested)
+    assert resolved.policy.operation_ids == (f"{KEY}#operation:view:area",)
+    assert [(op.name, op.selector.receiver) for op in resolved.inventory.operations] == [
+        ("area", "view"),
+    ]
+    ext = catalog.extensions_for(TARGET, extension_policy=requested)
+    doc = Schema.compile(StringIO(XSD), extensions=ext).parse(StringIO("<rect/>"))
+    assert doc.root.area() == 12
+    assert doc.view_at("/rect").area() == "view area"
+    assert [(op.name, op.selector.receiver) for op in doc.methods_at("/rect").operations] == [
+        ("area", "view"),
+    ]
+    with pytest.raises(ValueError, match="operations exceed"):
+        Schema.compile(
+            StringIO(XSD),
+            extensions=ext,
+            extension_policy=ExtensionPolicy(operations="selected", operation_ids=(f"{KEY}#area",)),
+        )
+    exact = ExtensionPolicy(
+        operations="selected",
+        operation_ids=(f"{KEY}#operation:view:area",),
+        exclude=("operation:direct:area",),
+    )
+    assert (
+        len(
+            Schema.compile(StringIO(XSD), extensions=ext, extension_policy=exact)
+            .parse(StringIO("<rect/>"))
+            .methods_at("/rect")
+            .operations
+        )
+        == 1
+    )
+    with pytest.raises(ValueError, match="required operation"):
+        Schema.compile(
+            StringIO(XSD),
+            extensions=ext,
+            extension_policy=replace(exact, exclude=("operation:view:area",)),
+        )
+
+
+def test_same_collection_operation_names_on_different_selectors_are_ambiguous():
+    class Circle:
+        @operation
+        def area(self) -> str:
+            return "circle area"
+
+    registrations = builder()
+    registrations.for_type("Circle", mixin=Circle)
+    payload = data(collections=[entry(registrations=registrations)])
+    catalog = local(payload, extension_grants=(grant(local(payload), lambda: registrations),))
+    for spelling in ("area", f"{KEY}#area", f"{KEY}#operation:direct:area"):
+        with pytest.raises(CatalogDefinitionError, match="ambiguous published operation"):
+            catalog.extension_selection(
+                TARGET, extension_policy=ExtensionPolicy(operation_ids=(spelling,))
+            )
+
+
+def test_receiver_exclusion_leaves_view_and_same_named_rule_available():
+    class View:
+        @operation
+        def area(self) -> str:
+            return "view area"
+
+    def factory():
+        registrations = builder()
+        registrations.for_occurrence("/rect", mixin=View)
+
+        @registrations.for_document
+        @validation_rule("area", requires="lexical")
+        def check_area(doc):
+            return ()
+
+        return registrations
+
+    payload = data(collections=[entry(registrations=factory())])
+    catalog = local(payload, extension_grants=(grant(local(payload), factory),))
+    policy = ExtensionPolicy(exclude=("operation:direct:area",))
+    resolved = catalog.extension_selection(TARGET, extension_policy=policy)
+    assert [(op.name, op.selector.receiver) for op in resolved.inventory.operations] == [
+        ("area", "view"),
+    ]
+    doc = Schema.compile(
+        StringIO(XSD), extensions=catalog.extensions_for(TARGET, extension_policy=policy)
+    )
+    parsed = doc.parse(StringIO("<rect/>"))
+    assert [(op.name, op.selector.receiver) for op in parsed.methods_at("/rect").operations] == [
+        ("area", "view"),
+    ]
+    assert parsed.validation.evaluated_count == 2
+    rules_only = ExtensionPolicy(exclude=(f"{KEY}#rule:document:area",))
+    selected = catalog.extensions_for(TARGET, extension_policy=rules_only)
+    parsed = Schema.compile(StringIO(XSD), extensions=selected).parse(StringIO("<rect/>"))
+    assert {op.selector.receiver for op in parsed.methods_at("/rect").operations} == {
+        "direct",
+        "view",
+    }
+    assert parsed.validation.evaluated_count == 1
+
+
+def test_enforcement_preserves_the_qualified_rule_exclusion_boundary():
+    payload = data()
+    catalog = local(payload, extension_grants=(grant(local(payload), builder),))
+    ext = catalog.extensions_for(
+        TARGET,
+        extension_policy=ExtensionPolicy(extension_validation="enforce"),
+    )
+    with pytest.raises(ValueError, match="required rule"):
+        Schema.compile(
+            StringIO(XSD),
+            extensions=ext,
+            extension_policy=ExtensionPolicy(
+                extension_validation="enforce", exclude=(f"{KEY}#rule:document:shape",)
+            ),
+        )
+
+
+def test_companion_manifest_preserves_source_ownership():
+    from pyxsd.catalog import CatalogId, ExtensionScope
+
+    payload = data(
+        selections=(
+            {
+                "owner": PROFILE,
+                "action": "check",
+                "policy": {
+                    "operations": "off",
+                    "extension_validation": "enforce",
+                    "rule_ids": ["shape"],
+                },
+            },
+        )
+    )
+    sources = [
+        Source({"schema.toml": manifest_text(None), "ext.toml": envelope_toml(payload=payload)})
+    ]
+    reviewed = Catalog.load(sources)
+    catalog = Catalog.load(sources, extension_grants=(grant(reviewed, builder),))
+    assert catalog.extension_selection(TARGET).claims[0].effective
+    scoped = catalog.extensions_for(ExtensionScope(CatalogId.parse(PROFILE), "check"))
+    doc = Schema.compile(StringIO(XSD), extensions=scoped).parse(StringIO("<rect/>"))
+    assert doc.validation.policy.extension_validation == "enforce"
+    assert doc.validation.evaluated_count == 1
+    assert not doc.methods_at("/rect").operations
+
+
+def test_caller_auto_policy_does_not_erase_profile_operation_requirement():
+    from pyxsd.catalog import CatalogId, ExtensionScope
+
+    class Hidden:
+        def area(self):
+            return 27
+
+    payload = data(
+        selections=(
+            {
+                "owner": PROFILE,
+                "action": "check",
+                "policy": {"operation_ids": ["area"]},
+            },
+        )
+    )
+    catalog = local(payload, extension_grants=(grant(local(payload), builder),))
+    scope = ExtensionScope(CatalogId.parse(PROFILE), "check")
+    request = ExtensionPolicy()
+    assert catalog.extension_selection(scope, extension_policy=request).policy.operation_ids == (
+        f"{KEY}#operation:direct:area",
+    )
+    private = Extensions()
+    private.for_type("Rect", mixin=Hidden)
+    with pytest.raises(CatalogDefinitionError, match="hidden"):
+        catalog.extensions_for(scope, extension_policy=request, extensions=private)
+
+
+def test_missing_scope_binding_does_not_match_an_unnamed_bind():
+    from pyxsd.catalog import CatalogId, ExtensionScope
+
+    text = manifest_text(None).replace(', name = "doc"', "").replace('bindings = ["doc"]', "")
+    catalog = Catalog.load([Source({SOURCE: text})])
+    with pytest.raises(CatalogDefinitionError, match=r"unknown.*binding"):
+        catalog.extension_selection(ExtensionScope(CatalogId.parse(PROFILE), None))
+
+
+@pytest.mark.parametrize("problem", ("duplicate", "selector"))
+def test_private_composition_errors_use_catalog_contract(problem):
+    private = Extensions()
+    if problem == "selector":
+        private.for_pointer("", mixin=Rectangle)
+    else:
+
+        class First:
+            @validation_rule("duplicate", requires="lexical")
+            def check_first(self):
+                return ()
+
+        class Second:
+            @validation_rule("duplicate", requires="lexical")
+            def check_second(self):
+                return ()
+
+        private.for_type("Rect", mixin=First)
+        private.for_type("Rect", mixin=Second)
+    expected = "duplicate validation rule" if problem == "duplicate" else "for_pointer"
+    with pytest.raises(CatalogDefinitionError, match=expected):
+        local(None).extensions_for(TARGET, extensions=private)
+
+
+def test_catalog_equality_ignores_host_capability_identity():
+    payload = data()
+    reviewed = local(payload)
+    first = local(payload, extension_grants=(grant(reviewed, builder),))
+    second = local(payload, extension_grants=(grant(reviewed, lambda: builder()),))
+    assert first == second == reviewed

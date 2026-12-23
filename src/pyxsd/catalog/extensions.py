@@ -24,7 +24,7 @@ from pyxsd.catalog.records import (
     ProfileRecord,
     SchemaRecord,
 )
-from pyxsd.extension_policy import ExtensionPolicy, _id_component
+from pyxsd.extension_policy import ExtensionPolicy, _id_component, _member_identifiers
 from pyxsd.extension_validation import ExtensionRule
 from pyxsd.operations import (
     ExtensionInventory,
@@ -1337,24 +1337,8 @@ def _check_profile_selection(
 # methods_for projection
 
 
-def _member_identifiers(kind: str, name: str, receiver: str, key: str) -> tuple[str, str, str, str]:
-    qualified_kind = f"{kind}:{receiver}:{name}"
-    return name, f"{key}#{name}", qualified_kind, f"{key}#{qualified_kind}"
-
-
 def _in_any(needles: tuple[str, ...], haystack: tuple[str, ...]) -> bool:
     return any(needle in haystack for needle in needles)
-
-
-def _operation_allowed(op: OperationSpec, key: str, policy: ExtensionPolicy) -> bool:
-    identifiers = _member_identifiers("operation", op.name, op.selector.receiver, key)
-    if _in_any(identifiers, policy.exclude):
-        return False
-    if policy.operations == "off":
-        return False
-    if policy.operations == "auto":
-        return True
-    return _in_any(identifiers, policy.operation_ids)
 
 
 def _rule_receiver(rule: ExtensionRule) -> str:
@@ -1448,7 +1432,9 @@ def methods_for_target(
         offset = len(selectors)
         selectors.extend(collection.inventory.selectors)
         for op in collection.inventory.operations:
-            if _operation_allowed(op, collection.key, policy):
+            if policy.allows_operation(
+                op.name, collection=collection.key, receiver=op.selector.receiver
+            ):
                 position = op.registration + offset
                 operations.append(replace(op, registration=position, selector=selectors[position]))
         for rule in collection.inventory.rules:

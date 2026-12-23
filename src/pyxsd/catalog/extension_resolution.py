@@ -15,7 +15,6 @@ from pyxsd._extension_selection import ExtensionSelector
 from pyxsd.catalog.errors import CatalogDefinitionError
 from pyxsd.catalog.extensions import (
     ExtensionCollection,
-    _member_identifiers,
     _profile_actions,
     _rule_receiver,
     methods_for_target,
@@ -28,12 +27,21 @@ from pyxsd.catalog.records import (
     FormatRecord,
     FormulaRecord,
     ImplementationRecord,
+    ManifestProvenance,
     ProfileRecord,
     ResourceRecord,
     SchemaRecord,
 )
 from pyxsd.catalog.resources import ResolvedResource
-from pyxsd.extension_policy import _DEFAULT, _OFF, ExtensionPolicy, _constrain, _PolicyInput
+from pyxsd.exceptions import PyXSDError
+from pyxsd.extension_policy import (
+    _DEFAULT,
+    _OFF,
+    ExtensionPolicy,
+    _constrain,
+    _member_identifiers,
+    _PolicyInput,
+)
 from pyxsd.extensions import Extensions
 from pyxsd.operations import ExtensionInventory, OperationSpec, _class_dict, _mro
 from pyxsd.schemaless.nodes import _declared_descriptors
@@ -52,6 +60,7 @@ _FACTORY = Callable[[], Extensions] | importlib.metadata.EntryPoint
 _Target = SchemaRecord | FormatRecord
 _ExtensionRef: TypeAlias = "str | CatalogId | CatalogRef | ExtensionScope | VerifiedGrammar"
 _MemberIds: TypeAlias = tuple[tuple[str, ...], ...]
+_OperationRefs: TypeAlias = tuple[tuple[str, OperationSpec], ...]
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -79,7 +88,7 @@ class VerifiedGrammar:
 @dataclass(frozen=True, slots=True)
 class _PrivateLayer:
     keys: tuple[str, ...] = ()
-    operations: _MemberIds = ()
+    operations: _OperationRefs = ()
     rules: _MemberIds = ()
 
 
@@ -89,12 +98,7 @@ def _private_layer(private: Extensions, *, describe_operations: bool) -> _Privat
     keys = tuple(dict.fromkeys((*origins, *(rule.qualified_id.split("#", 1)[0] for rule in rules))))
     return _PrivateLayer(
         keys,
-        tuple(
-            _member_identifiers(
-                "operation", op.name, op.selector.receiver, origins[op.registration]
-            )
-            for op in private.describe().operations
-        )
+        tuple((origins[op.registration], op) for op in private.describe().operations)
         if describe_operations
         else (),
         tuple(
@@ -204,7 +208,9 @@ def _validation_action(
         candidates = [
             item
             for item in actions.values()
-            if item.kind == "bind" and binding in (item.id, item.values.get("name"))
+            if item.kind == "bind"
+            and binding is not None
+            and binding in (item.id, item.values.get("name"))
         ]
         if len(candidates) != 1:
             raise CatalogDefinitionError(f"unknown or ambiguous extension binding {binding!r}")
@@ -280,7 +286,7 @@ def _workflow(
     for owner in owners:
         by_action: dict[str, ExtensionPolicy] = {}
         for row in catalog.extension_index.selections_for(owner.id):
-            if row.provenance != owner.provenance:
+            if not _same_owner(catalog, row.provenance, owner):
                 raise CatalogDefinitionError(
                     f"extension selection for {owner.id} is not from its owner"
                 )
@@ -303,6 +309,14 @@ def _workflow(
         if action.id in by_action:
             layers.append(by_action[action.id])
     return target, action.id, tuple(owner.id for owner in owners), tuple(layers)
+
+
+def _same_owner(catalog: Catalog, declaration: ManifestProvenance, record: CatalogRecord) -> bool:
+    """Compare source ownership; the extension index already checks namespace and overrides."""
+    return (
+        catalog._manifest_sources[declaration]
+        == catalog._manifest_sources[cast(ManifestProvenance, record.provenance)]
+    )
 
 
 def _binding(
@@ -433,35 +447,41 @@ def _supplier(
     return point, None
 
 
-def _inventory_ids(collection: ExtensionCollection, *, rules: bool) -> Iterable[tuple[str, ...]]:
-    key = collection.key
-    if rules:
-        return (
-            _member_identifiers("rule", rule.local_id, _rule_receiver(rule), key)
-            for rule in collection.inventory.rules
-        )
+def _rule_identifiers(collection: ExtensionCollection) -> Iterable[tuple[str, ...]]:
     return (
-        _member_identifiers("operation", op.name, op.selector.receiver, key)
-        for op in collection.inventory.operations
+        _member_identifiers("rule", rule.local_id, _rule_receiver(rule), collection.key)
+        for rule in collection.inventory.rules
     )
+
+
+def _op_identifiers(key: str, operation: OperationSpec) -> tuple[str, ...]:
+    return _member_identifiers("operation", operation.name, operation.selector.receiver, key)
 
 
 def _includes(
     requested: tuple[str, ...],
-    identifiers: _MemberIds,
+    identifiers: tuple[tuple[tuple[str, ...], tuple[object, ...]], ...],
     *,
     kind: str,
+    exact: int,
+    exclude: tuple[str, ...],
 ) -> tuple[str, ...]:
-    exact: dict[str, None] = {}
+    included: dict[str, None] = {}
     for identifier in requested:
-        matches = {spellings[1] for spellings in identifiers if identifier in spellings}
+        matches = {
+            (spellings, selector) for spellings, selector in identifiers if identifier in spellings
+        }
         if len(matches) != 1:
             issue = "unknown" if not matches else "ambiguous"
             raise CatalogDefinitionError(
-                f"{issue} {kind} {identifier!r}; use an exact collection ID"
+                f"{issue} {kind} {identifier!r}; select one collection and matching selector"
             )
-        exact[next(iter(matches))] = None
-    return tuple(exact)
+        ((spellings, _),) = matches
+        resolved = spellings[exact]
+        if any(value in exclude for value in (*spellings, resolved.partition("#")[0])):
+            raise ValueError(f"included extension {resolved!r} cannot be excluded")
+        included[resolved] = None
+    return tuple(included)
 
 
 def _expand(
@@ -470,16 +490,31 @@ def _expand(
     defaults: tuple[str, ...],
     private: _PrivateLayer = _PrivateLayer(),
 ) -> ExtensionPolicy:
-    operation_names = (
-        *(ids for c in candidates for ids in _inventory_ids(c, rules=False)),
+    operation_refs = (
+        *((c.key, op) for c in candidates for op in c.inventory.operations),
         *private.operations,
     )
     rule_names = (
-        *(ids for c in candidates for ids in _inventory_ids(c, rules=True)),
+        *(ids for c in candidates for ids in _rule_identifiers(c)),
         *private.rules,
     )
-    operations = _includes(policy.operation_ids, operation_names, kind="published operation")
-    rules = _includes(policy.rule_ids, rule_names, kind="rule")
+    operations = _includes(
+        policy.operation_ids,
+        tuple(
+            (_op_identifiers(key, op), _selector_key(op.selector, op.name))
+            for key, op in operation_refs
+        ),
+        kind="published operation",
+        exact=-1,
+        exclude=policy.exclude,
+    )
+    rules = _includes(
+        policy.rule_ids,
+        tuple((names, ()) for names in rule_names),
+        kind="rule",
+        exact=1,
+        exclude=policy.exclude,
+    )
     keys = defaults if policy.collections == "defaults" else policy.collections
     if policy.collections != "defaults" and set(keys).intersection(policy.exclude):
         raise ValueError("an explicitly selected collection cannot be excluded")
@@ -488,29 +523,13 @@ def _expand(
             (*keys, *(identifier.split("#", 1)[0] for identifier in (*operations, *rules)))
         )
     )
-    excludes = tuple(
-        dict.fromkeys(
-            (
-                *policy.exclude,
-                *(
-                    spellings[1]
-                    for spellings in (*operation_names, *rule_names)
-                    if set(spellings[2:]).intersection(policy.exclude)
-                ),
-            )
-        )
-    )
-    for identifier in (*operations, *rules):
-        collection, _, local = identifier.partition("#")
-        if {identifier, collection, local}.intersection(excludes):
-            raise ValueError(f"included extension {identifier!r} cannot be excluded")
     return replace(
         policy,
         collections=keys,
         operation_ids=operations,
         rule_ids=rules,
-        exclude=excludes,
         _required_operations=operations,
+        _required_rule_selections=tuple(names[-1] for names in rule_names if names[1] in rules),
     )
 
 
@@ -546,11 +565,10 @@ def _selected_policy(
         protected_rules = (
             _enabled_rules(effective, candidates)
             if effective.extension_validation == "enforce"
-            else ()
+            else effective._required_rule_selections
         )
         effective = replace(
             effective,
-            _required_operations=effective.operation_ids,
             _required_rule_selections=protected_rules,
         )
 
@@ -570,6 +588,10 @@ def _selected_policy(
         if host.collections == "defaults":
             host_floor = replace(host_floor, collections="defaults")
         policy = _constrain(policy, host_floor)
+    policy = replace(
+        policy,
+        operation_ids=tuple(dict.fromkeys((*policy.operation_ids, *policy._required_operations))),
+    )
     return policy, frozenset(required | named), frozenset(named)
 
 
@@ -589,10 +611,10 @@ def _enabled_rules(
 ) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
-            spellings[1]
+            spellings[-1]
             for collection in candidates
             if policy._allows_collection(collection.key)
-            for spellings in _inventory_ids(collection, rules=True)
+            for spellings in _rule_identifiers(collection)
             if not set(spellings).intersection(policy.exclude)
         )
     )
@@ -602,7 +624,7 @@ def _collection_active(collection: ExtensionCollection, policy: ExtensionPolicy)
     if policy.operations == "auto" and collection.inventory.members:
         return True
     if any(
-        policy.allows_operation(op.name, collection=collection.key)
+        policy.allows_operation(op.name, collection=collection.key, receiver=op.selector.receiver)
         for op in collection.inventory.operations
     ):
         return True
@@ -636,7 +658,7 @@ def _required_operations(
         (collection.key, op)
         for collection in selected
         for op in collection.inventory.operations
-        if f"{collection.key}#{op.name}" in policy.operation_ids
+        if _op_identifiers(collection.key, op)[-1] in policy.operation_ids
     )
 
 
@@ -648,7 +670,7 @@ def _check_winners(
 ) -> dict[str, tuple[str, ...]]:
     replacements: dict[str, list[str]] = {}
     for key, operation in required:
-        identifier = f"{key}#{operation.name}"
+        identifier = _op_identifiers(key, operation)[-1]
         winner = winners.get(_selector_key(operation.selector, operation.name))
         if winner is None:
             raise CatalogDefinitionError(f"required operation {identifier!r} is hidden")
@@ -665,7 +687,7 @@ def _check_winners(
             raise CatalogDefinitionError(
                 f"required operation {identifier!r} has an incompatible winner"
             )
-        replacements.setdefault(identifier, []).append(f"{origin}#{operation.name}")
+        replacements.setdefault(identifier, []).append(_op_identifiers(origin, spec)[-1])
     return {name: tuple(winners) for name, winners in replacements.items()}
 
 
@@ -763,7 +785,7 @@ def _resolve_selection(
                 and defaults is not None
                 and key in keys
                 and key not in named
-                and defaults.provenance != target.provenance
+                and not _same_owner(catalog, defaults.provenance, target)
             ):
                 reason = "default declaration is not from the target owner"
             if reason is None:
@@ -800,11 +822,11 @@ def _resolve_selection(
         for key in cast(tuple[str, ...], policy.collections)
         if key in factories or key in private.keys
     )
-    protected_rules = (
-        _enabled_rules(policy, effective)
-        if policy.extension_validation == "enforce"
-        else policy._required_rule_selections
-    )
+    protected_rules = policy._required_rule_selections
+    if policy.extension_validation == "enforce":
+        protected_rules = tuple(
+            dict.fromkeys((*protected_rules, *_enabled_rules(policy, effective)))
+        )
     resolved_policy = replace(
         policy, collections=resolved_keys, _required_rule_selections=protected_rules
     )
@@ -887,18 +909,26 @@ def _materialize_selection(
     if private is not None and not isinstance(private, Extensions):
         raise TypeError("extensions must be an Extensions builder or None")
     raw = _policy(policy)
-    layer = (
-        _PrivateLayer()
-        if private is None
-        else _private_layer(private, describe_operations=bool(raw.operation_ids))
-    )
+    try:
+        layer = (
+            _PrivateLayer()
+            if private is None
+            else _private_layer(private, describe_operations=bool(raw.operation_ids))
+        )
+    except (ValueError, PyXSDError) as exc:
+        raise CatalogDefinitionError(str(exc)) from exc
     resolved, factories = _resolve_selection(catalog, ref, policy, binding, layer)
     effective = resolved.policy
     selected = Extensions()
     for collection in resolved.collections:
         selected.include(_registrations(collection, factories[collection.key]))
     if private is not None:
-        selected.include(private)
+        try:
+            selected.include(private)
+            if resolved.binding is not None:
+                selected.snapshot(resolved.binding)
+        except (ValueError, PyXSDError) as exc:
+            raise CatalogDefinitionError(str(exc)) from exc
         host = catalog.settings.extension_policy
         private_keys = (
             layer.keys
@@ -911,8 +941,6 @@ def _materialize_selection(
                 dict.fromkeys((*cast(tuple[str, ...], effective.collections), *private_keys))
             ),
         )
-        if resolved.binding is not None:
-            selected.snapshot(resolved.binding)
         expected = _required_operations(effective, resolved.collections)
         if expected:
             actual = selected.describe()

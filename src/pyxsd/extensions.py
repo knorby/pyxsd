@@ -16,7 +16,7 @@ from pyxsd._extension_selection import (
     _winning_mixins,
 )
 from pyxsd.exceptions import PyXSDError
-from pyxsd.extension_policy import ExtensionPolicy, _id_component
+from pyxsd.extension_policy import ExtensionPolicy, _id_component, _member_identifiers
 from pyxsd.extension_validation import _make_rule, _mixin_rules, _Rule
 from pyxsd.namespaces import clark, local_name, local_part, namespace_of
 from pyxsd.operations import ExtensionInventory, _inventory, _is_operation, _mro
@@ -102,21 +102,23 @@ class Extensions:
         return self._extension_policy
 
     def _check_operation_includes(self, policy: ExtensionPolicy) -> None:
-        declared: dict[str, set[str]] = {}
+        declared: dict[str, list[tuple[str, str, str]]] = {}
         for operation in _inventory(tuple(self._entries)).operations:
             collection, revision = self._origins[operation.registration]
-            declared.setdefault(operation.name, set()).add(f"{collection}@{revision}")
+            key = f"{collection}@{revision}"
+            receiver = operation.selector.receiver
+            for alias in _member_identifiers("operation", operation.name, receiver, key):
+                declared.setdefault(alias, []).append((operation.name, key, receiver))
         for requested in policy.operation_ids:
-            collection, delimiter, local = requested.rpartition("#")
-            candidates = declared.get(local, set())
-            matches = candidates & {collection} if delimiter else candidates
+            matches = declared.get(requested, ())
             if not matches:
                 raise ValueError(f"unknown published operation {requested!r}")
             if len(matches) != 1:
                 raise ValueError(
-                    f"ambiguous published operation {requested!r}; use its collection ID"
+                    f"ambiguous published operation {requested!r}; select one collection and receiver"
                 )
-            if not policy.allows_operation(local, collection=next(iter(matches)), default=False):
+            local, key, receiver = matches[0]
+            if not policy.allows_operation(local, collection=key, receiver=receiver, default=False):
                 raise ValueError(f"included operation {requested!r} cannot be excluded")
 
     def include(
