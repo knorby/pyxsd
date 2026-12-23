@@ -16,10 +16,10 @@ from pyxsd._extension_selection import (
     _winning_mixins,
 )
 from pyxsd.exceptions import PyXSDError
-from pyxsd.extension_policy import _ids
+from pyxsd.extension_policy import ExtensionPolicy, _id_component
 from pyxsd.extension_validation import _make_rule, _mixin_rules, _Rule
 from pyxsd.namespaces import clark, local_name, local_part, namespace_of
-from pyxsd.operations import ExtensionInventory, _inventory, _is_operation, _mro
+from pyxsd.operations import ExtensionInventory, _class_dict, _inventory, _is_operation, _mro
 from pyxsd.schema_context import active_report
 from pyxsd.validation import IssueSeverity, ValidationIssue, report_or_log
 
@@ -69,10 +69,24 @@ class Extensions:
     requires a resolvable declaration.
     """
 
-    def __init__(self, *, collection: str = "python", revision: str = "unversioned") -> None:
-        """Start a registry with an optional stable rule collection and revision."""
-        _ids((collection,))
-        _ids((revision,))
+    def __init__(
+        self,
+        *,
+        collection: str = "python",
+        revision: str = "unversioned",
+        extension_policy: ExtensionPolicy | None = None,
+    ) -> None:
+        """Start a registry with stable provenance and an optional resolved policy.
+
+        A supplied policy applies when binding omits an override. An override
+        can narrow its permissions but cannot weaken required validation or
+        enable a capability the policy prohibits.
+        """
+        _id_component(collection)
+        _id_component(revision)
+        if extension_policy is not None and not isinstance(extension_policy, ExtensionPolicy):
+            raise TypeError("registry extension_policy must be an ExtensionPolicy or None")
+        self._extension_policy = extension_policy
         self._origin = (collection, revision)
         self._entries: list[ExtensionRegistration] = []
         self._origins: list[tuple[str, str]] = []
@@ -81,6 +95,32 @@ class Extensions:
         # This cache preserves legacy path lookup by declaration tree.
         # Neither the keys nor the predicates keep a compiled schema alive.
         self._resolved_paths: _PathCache = WeakKeyDictionary()
+
+    @property
+    def extension_policy(self) -> ExtensionPolicy | None:
+        """The resolved policy carried into binding, if one was supplied."""
+        return self._extension_policy
+
+    def _check_operation_includes(self, policy: ExtensionPolicy) -> None:
+        declared: dict[str, set[str]] = {}
+        for entry, (collection, revision) in zip(self._entries, self._origins, strict=True):
+            key = f"{collection}@{revision}"
+            for owner in _mro(entry.mixin)[:-1]:
+                for name, member in _class_dict(owner).items():
+                    if not name.startswith("_") and _is_operation(member):
+                        declared.setdefault(name, set()).add(key)
+        for requested in policy.operation_ids:
+            collection, delimiter, local = requested.rpartition("#")
+            candidates = declared.get(local, set())
+            matches = candidates & {collection} if delimiter else candidates
+            if not matches:
+                raise ValueError(f"unknown published operation {requested!r}")
+            if len(matches) != 1:
+                raise ValueError(
+                    f"ambiguous published operation {requested!r}; use its collection ID"
+                )
+            if not policy.allows_operation(local, collection=next(iter(matches)), default=False):
+                raise ValueError(f"included operation {requested!r} cannot be excluded")
 
     def include(
         self,
@@ -94,7 +134,10 @@ class Extensions:
         Filters select classes by identity. Every class listed in ``only``
         or ``exclude`` must be registered in *other*; no class can appear
         in both filters. Invalid filters raise :exc:`ValueError` without
-        changing this builder.
+        changing this builder. Filters affect mixin registrations, so
+        document-level rules are included regardless of the filters.
+        A replacement is copied only when its winning definition is included.
+        Conflicting document rules raise :exc:`ValueError` before any copy.
         """
         entries = tuple(other._entries)
         available = {id(entry.mixin) for entry in entries}
@@ -107,13 +150,28 @@ class Extensions:
         if only is not None and included & excluded:
             raise ValueError("a mixin cannot appear in both only and exclude filters")
         selected = included - excluded
-        for entry, origin in zip(entries, tuple(other._origins), strict=True):
-            if id(entry.mixin) in selected:
-                self._entries.append(entry)
-                self._origins.append(origin)
-        if only is None:
-            self._document_rules.extend(tuple(other._document_rules))
-        self._replacements.update(other._replacements)
+        copied = [
+            (entry, origin)
+            for entry, origin in zip(entries, other._origins, strict=True)
+            if id(entry.mixin) in selected
+        ]
+        document_rules = self._document_rules.copy()
+        for rule in other._document_rules:
+            self._insert_document_rule(document_rules, rule)
+
+        replacements = other._replacements
+        if replacements:
+            surviving = [*other._document_rules]
+            for index, (entry, origin) in enumerate(copied):
+                surviving.extend(_mixin_rules(entry.mixin, origin, entry.selector, index))
+            self._replacements.update(
+                (rule.spec.qualified_id, rule.function)
+                for rule in surviving
+                if replacements.get(rule.spec.qualified_id) is rule.function
+            )
+        self._entries.extend(entry for entry, _ in copied)
+        self._origins.extend(origin for _, origin in copied)
+        self._document_rules = document_rules
 
     def snapshot(self, binding: str) -> ExtensionSnapshot:
         """Freeze these registrations for ``xsd``, ``rng``, ``xml``, ``json``,
@@ -159,15 +217,18 @@ class Extensions:
         to replace an existing definition with the same qualified ID.
         """
         rule = _make_rule(function, self._origin, None, None)
-        for index, prior in enumerate(self._document_rules):
-            if rule.spec.qualified_id == prior.spec.qualified_id:
-                if function is not prior.function and not replace:
-                    raise ValueError(f"duplicate validation rule {rule.spec.qualified_id}")
-                self._document_rules[index] = rule
-                break
-        else:
-            self._document_rules.append(rule)
+        self._insert_document_rule(self._document_rules, rule, replace=replace)
         return function
+
+    @staticmethod
+    def _insert_document_rule(entries: list[_Rule], rule: _Rule, *, replace: bool = False) -> None:
+        for index, prior in enumerate(entries):
+            if rule.spec.qualified_id == prior.spec.qualified_id:
+                if rule.function is not prior.function and not replace:
+                    raise ValueError(f"duplicate validation rule {rule.spec.qualified_id}")
+                entries[index] = rule
+                return
+        entries.append(rule)
 
     def replace_rule(self, function: Callable[..., object]) -> None:
         """Prefer a registered definition for its qualified ID.

@@ -42,32 +42,90 @@ def _verdicts(doc):
 
 
 @pytest.mark.parametrize(
-    ("policy", "expected"),
+    ("scenario", "verdicts"),
     [
-        ("off", (True, None, True)),
-        (None, (True, False, True)),
-        (ExtensionPolicy(extension_validation="enforce"), (True, False, False)),
+        ("violation", ((True, None, True), (True, False, True), (True, False, False))),
+        ("warning", ((True, None, True), (True, True, True), (True, True, True))),
+        ("invalid-lexical", ((False, None, False), (False, False, False), (False, False, False))),
+        ("no-schema", ((None, None, None), (None, True, None), (None, True, True))),
+        ("blocked-typed", ((True, None, True), (True, None, None), (True, None, None))),
+        ("missing-mandatory", ((True, None, True), (True, None, None), (True, None, None))),
     ],
 )
-def test_same_base_three_policies(policy, expected):
+@pytest.mark.parametrize("mode", ["off", "report", "enforce"])
+def test_same_base_three_policies(scenario, verdicts, mode):
     extensions = Extensions()
+    checks = []
+    mandatory = scenario in ("blocked-typed", "missing-mandatory") and mode != "off"
+    policy = ExtensionPolicy("off", mode, rule_ids=("range",) if mandatory else ())
 
-    @extensions.for_document
-    @validation_rule("range")
-    def check(doc):
-        assert doc.root == 5
-        return [ValidationIssue(IssueSeverity.ERROR, "range", "Five is too many")]
+    if scenario in ("no-schema", "missing-mandatory"):
+        address = "" if scenario == "no-schema" else "/missing"
 
-    schema = Schema.compile(StringIO(XSD), extensions=extensions, extension_policy=policy)
-    doc = schema.parse(StringIO("<root>5</root>"))
-    assert _verdicts(doc) == expected
-    assert not doc.report.has_errors
-    doc.require_valid()
-    if expected[-1]:
-        doc.validation.require_valid()
+        @extensions.for_pointer(address)
+        class Checks:
+            @operation
+            def count(self) -> int:
+                return 0
+
+            @validation_rule("range", requires="lexical")
+            def _check(self):
+                checks.append(self.pointer)
+                return [ValidationIssue(IssueSeverity.WARNING, "range", "Check native input")]
+
+        doc = from_json(
+            "{}",
+            json_schema=True if scenario == "missing-mandatory" else None,
+            extensions=extensions,
+            extension_policy=policy,
+        )
+        assert doc.methods_at("").operations == ()
+        if scenario == "no-schema":
+            assert doc.view_at("").count() == 0
+    elif scenario == "blocked-typed":
+
+        @extensions.for_occurrence("/root")
+        class NeedsTyped:
+            @validation_rule("range")
+            def _check(self):
+                pytest.fail("typed prerequisite was not satisfied")
+
+        doc = RelaxNGSchema.compile(
+            StringIO(RNG), extensions=extensions, extension_policy=policy
+        ).parse(StringIO("<root/>"), typed=False)
+        if mandatory:
+            (issue,) = doc.validation.report.issues
+            assert issue.location.path == (PathStep("root", 1),)
+            assert issue.code == "extension-rule-blocked"
+            assert doc.validation.matched_count == 1
     else:
+        severity = IssueSeverity.WARNING if scenario == "warning" else IssueSeverity.ERROR
+
+        @extensions.for_document
+        @validation_rule("range", requires="lexical")
+        def check(doc):
+            checks.append(doc)
+            return [ValidationIssue(severity, "range", "Check lexical input")]
+
+        schema = Schema.compile(StringIO(XSD), extensions=extensions, extension_policy=policy)
+        doc = schema.parse(
+            StringIO("<root>bad</root>" if scenario == "invalid-lexical" else "<root>5</root>")
+        )
+    expected = verdicts[("off", "report", "enforce").index(mode)]
+    assert _verdicts(doc) == expected
+    assert bool(checks) is (
+        mode != "off" and scenario not in ("blocked-typed", "missing-mandatory")
+    )
+    if expected[0] is not False:
+        doc.require_valid()
+    if expected[-1] is False:
         with pytest.raises(ValidationError):
             doc.validation.require_valid()
+    elif mandatory:
+        with pytest.raises(ExtensionValidationIncompleteError):
+            doc.validation.require_valid()
+    else:
+        doc.validation.require_valid()
 
 
 def test_typed_prerequisite_preserves_failed_base_and_lexical_rules():
@@ -345,7 +403,7 @@ def test_invalid_policy_choices_are_rejected(kwargs):
 def test_invalid_policy_and_rule_declarations():
     with pytest.raises(TypeError, match="extension_policy"):
         from_json("null", extension_policy="report")
-    with pytest.raises(ValueError, match="rule ID"):
+    with pytest.raises(ValueError, match="extension IDs"):
         validation_rule(" ")
     with pytest.raises(ValueError, match="requires"):
         validation_rule("ok", requires="none")
@@ -391,6 +449,12 @@ def test_selected_operations_and_revisioned_rules_are_independent():
     assert isinstance(described.rules[0], ExtensionRule)
     assert described.rules[0].qualified_id == "sample:package@1#quality"
     assert described.rules[2].selector is None
+    with pytest.raises(ValueError, match="ambiguous published operation"):
+        from_json(
+            "12",
+            extensions=all_extensions,
+            extension_policy=ExtensionPolicy(operation_ids=("read",)),
+        )
     doc = from_json(
         "12",
         extensions=all_extensions,
@@ -398,15 +462,15 @@ def test_selected_operations_and_revisioned_rules_are_independent():
             "selected",
             "enforce",
             ("sample:package@1",),
-            operation_ids=("read",),
+            operation_ids=("sample:package@1#read",),
             rule_ids=("sample:package@1#quality",),
         ),
     )
     assert _verdicts(doc) == (None, True, True)
-    assert [issue.code for issue in doc.validation.report.issues] == ["1"]
+    assert [issue.code for issue in doc.validation.report.issues] == ["1", "document"]
     assert doc.methods_at("").operations == ()
     assert doc.view_at("").also_read() == 12
-    assert len(doc.methods_at("").rules) == 2
+    assert [rule.qualified_id for rule in doc.methods_at("").rules] == ["sample:package@1#quality"]
     doc.validation.require_valid()
     excluded = from_json(
         "12",
@@ -415,6 +479,7 @@ def test_selected_operations_and_revisioned_rules_are_independent():
     )
     assert [issue.code for issue in excluded.validation.report.issues] == ["document"]
     assert [op.name for op in excluded.methods_at("").operations] == ["also_read"]
+    assert excluded.methods_at("").rules == ()
     kept = from_json(
         "12",
         extensions=all_extensions,
@@ -423,6 +488,7 @@ def test_selected_operations_and_revisioned_rules_are_independent():
         ),
     )
     assert [op.name for op in kept.methods_at("").operations] == ["read"]
+    assert kept.methods_at("").rules == ()
     unavailable = from_json(
         "12", extensions=two, extension_policy=ExtensionPolicy(exclude=("sample:package@2",))
     )
@@ -504,7 +570,7 @@ def test_malformed_findings_are_operational_errors(bad):
         "null",
         json_schema=True,
         extensions=extensions,
-        extension_policy=ExtensionPolicy(extension_validation="enforce"),
+        extension_policy=ExtensionPolicy(extension_validation="enforce", rule_ids=("broken",)),
     )
     assert _verdicts(doc) == (True, None, None)
     assert doc.validation.matched_count == 2
@@ -659,12 +725,12 @@ def test_schema_rule_matches_applications_and_reports_unavailable_guidance():
     assert _verdicts(invalid) == (False, None, False)
     assert [issue.code for issue in invalid.validation.report.issues] == [
         "extension-rule-blocked",
-        "extension-rule-blocked",
     ]
+    assert invalid.validation.report.issues[0].location.pointer == "/0"
     assert isinstance(valid.validation, ExtensionValidation)
 
 
-def test_relaxng_validation_only_blocks_direct_rules_and_runs_lexical_views():
+def test_relaxng_validation_only_cannot_prove_required_direct_rule_and_runs_lexical_views():
     extensions = Extensions()
     calls = []
 
@@ -687,13 +753,14 @@ def test_relaxng_validation_only_blocks_direct_rules_and_runs_lexical_views():
     schema = RelaxNGSchema.compile(
         StringIO(RNG),
         extensions=extensions,
-        extension_policy=ExtensionPolicy(extension_validation="enforce"),
+        extension_policy=ExtensionPolicy(extension_validation="enforce", rule_ids=("direct",)),
     )
     lexical = schema.parse(StringIO("<root/>"), typed=False)
     assert _verdicts(lexical) == (True, None, None)
     assert calls == ["lexical"]
     (issue,) = lexical.validation.report.issues
-    assert issue.code == "extension-rule-blocked"
+    assert issue.code == "extension-rule-unavailable"
+    assert issue.location is None
     assert issue.details["rule"] == "direct"
     with pytest.raises(ExtensionValidationIncompleteError):
         lexical.validation.require_valid()
@@ -762,7 +829,14 @@ def test_unbound_xsd_root_does_not_invent_exact_location():
     @extensions.for_document
     @validation_rule("lexical", requires="lexical")
     def check(doc):
-        return [ValidationIssue(IssueSeverity.WARNING, "partial", "Check incomplete input")]
+        return [
+            ValidationIssue(
+                IssueSeverity.WARNING,
+                "partial",
+                "Check incomplete input",
+                location_precision="exact",
+            )
+        ]
 
     doc = Schema.compile(StringIO(XSD), extensions=extensions).parse(StringIO("<unknown/>"))
     assert _verdicts(doc) == (False, True, False)
@@ -867,3 +941,444 @@ def test_transformed_wrapper_keeps_stale_gate_and_can_refresh():
         with pytest.raises(ExtensionValidationIncompleteError):
             wrapped.validation.require_valid()
         wrapped.revalidate().validation.require_valid()
+
+
+def test_enforce_ignores_optional_unproven_relaxng_route():
+    extensions = Extensions()
+
+    @extensions.for_element("nonexistent")
+    class Absent:
+        __slots__ = ()
+
+        @validation_rule("absent")
+        def _check(self):
+            pytest.fail("a nonexistent route must not run")
+
+    doc = RelaxNGSchema.compile(
+        StringIO(RNG),
+        extensions=extensions,
+        extension_policy=ExtensionPolicy(extension_validation="enforce"),
+    ).parse(StringIO("<root/>"), typed=False)
+    assert doc.validation.complete
+    assert doc.validation.matched_count == 0
+    assert doc.validation.report.issues == []
+    doc.validation.require_valid()
+
+
+@pytest.mark.parametrize("guided", [False, True])
+def test_schema_rules_only_run_at_proven_applications(guided):
+    extensions = Extensions()
+    calls = []
+
+    @extensions.for_schema(None, "/properties/known~1~0/items")
+    class Proven:
+        @validation_rule("proven", requires="lexical")
+        def _check(self):
+            calls.append(self.pointer)
+            return []
+
+    schema = {
+        "properties": {
+            "unknown": {"anyOf": [True, {"$ref": "https://example.test/unavailable"}]},
+            "known/~": {"items": True},
+        }
+    }
+    doc = from_json(
+        '{"unknown":null,"known/~":[null]}',
+        json_schema=schema if guided else None,
+        extensions=extensions,
+        extension_policy=ExtensionPolicy(extension_validation="enforce"),
+    )
+    assert calls == (["/known~1~0/0"] if guided else [])
+    assert doc.validation.matched_count == int(guided)
+    assert doc.validation.complete
+    assert doc.validation.report.issues == []
+    doc.validation.require_valid()
+
+
+@pytest.mark.parametrize("mode", ["report", "enforce"])
+@pytest.mark.parametrize("present", [False, True])
+def test_rule_includes_are_additive_and_mandatory(mode, present):
+    extensions = Extensions()
+    calls = []
+
+    @extensions.for_pointer("/target")
+    class Required:
+        @validation_rule("target", requires="lexical")
+        def _check(self):
+            calls.append("target")
+            return []
+
+    @extensions.for_document
+    @validation_rule("default", requires="lexical")
+    def default(doc):
+        calls.append("default")
+        return []
+
+    doc = from_json(
+        '{"target":null}' if present else "{}",
+        json_schema=True,
+        extensions=extensions,
+        extension_policy=ExtensionPolicy(extension_validation=mode, rule_ids=("target",)),
+    )
+    assert calls == (["target", "default"] if present else ["default"])
+    if present:
+        assert _verdicts(doc) == (True, True, True)
+        doc.validation.require_valid()
+    else:
+        assert _verdicts(doc) == (True, None, None)
+        (issue,) = doc.validation.report.issues
+        assert (issue.code, issue.location) == ("extension-rule-unavailable", None)
+        with pytest.raises(ExtensionValidationIncompleteError) as error:
+            doc.validation.require_valid()
+        assert error.value.validation is doc.validation
+        assert error.value.report is doc.validation.report
+
+
+def test_unknown_required_rule_without_registration_blocks_report_gate():
+    doc = from_json("{}", json_schema=True, extension_policy=ExtensionPolicy(rule_ids=("nope",)))
+    assert _verdicts(doc) == (True, None, None)
+    assert "Unknown required rule 'nope'" in doc.validation.report.issues[0].message
+    with pytest.raises(ExtensionValidationIncompleteError):
+        doc.validation.require_valid()
+
+
+def test_ambiguous_rule_include_requires_provenance():
+    primary = Extensions(collection="sample", revision="1")
+    secondary = Extensions(collection="sample", revision="2")
+
+    @validation_rule("same", requires="lexical")
+    def same(doc):
+        return []
+
+    primary.for_document(same)
+    secondary.for_document(same)
+    primary.include(secondary)
+    with pytest.raises(ValueError, match=r"ambiguous.*same.*sample@1#same.*sample@2#same"):
+        from_json("null", extensions=primary, extension_policy=ExtensionPolicy(rule_ids=("same",)))
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        lambda ext, policy: Schema.compile(
+            StringIO(XSD), extensions=ext, extension_policy=policy
+        ).parse(StringIO("<root>1</root>")),
+        lambda ext, policy: RelaxNGSchema.compile(
+            StringIO(RNG), extensions=ext, extension_policy=policy
+        ).parse(StringIO("<root/>")),
+        lambda ext, policy: parse_xml(b"<root/>", extensions=ext, extension_policy=policy),
+        lambda ext, policy: from_data({}, extensions=ext, extension_policy=policy),
+        lambda ext, policy: from_json("{}", extensions=ext, extension_policy=policy),
+        lambda ext, policy: from_toml("", extensions=ext, extension_policy=policy),
+        lambda ext, policy: from_toml_data({}, extensions=ext, extension_policy=policy),
+        lambda ext, policy: from_yaml("{}", extensions=ext, extension_policy=policy),
+        lambda ext, policy: next(
+            iter(from_yaml_stream("{}", extensions=ext, extension_policy=policy))
+        ),
+    ],
+)
+def test_builder_policy_is_carried_to_each_binding(load):
+    floor = ExtensionPolicy(
+        operations="off", extension_validation="enforce", rule_ids=("required",)
+    )
+    extensions = Extensions(extension_policy=floor)
+
+    @extensions.for_document
+    @validation_rule("required", requires="lexical")
+    def required(doc):
+        return []
+
+    assert extensions.extension_policy is floor
+    assert load(extensions, None).validation.policy is floor
+    with pytest.raises(ValueError, match="operations"):
+        load(extensions, ExtensionPolicy())
+    with pytest.raises(ValueError, match="enforcement"):
+        load(extensions, "off")
+    narrowed = load(extensions, ExtensionPolicy("off", "enforce"))
+    assert narrowed.validation.policy.rule_ids == ("required",)
+    assert narrowed.validation.evaluated_count == 1
+
+
+def test_auto_operation_includes_validate_without_removing_defaults():
+    extensions = Extensions(collection="library", revision="1")
+
+    @extensions.for_pointer("")
+    class Available:
+        @operation
+        def first(self) -> int:
+            return 1
+
+        @operation
+        def second(self) -> int:
+            return 2
+
+    doc = from_json(
+        "{}",
+        extensions=extensions,
+        extension_policy=ExtensionPolicy(operation_ids=("library@1#first",)),
+    )
+    assert {op.name for op in doc.methods_at("").operations} == {"first", "second"}
+    with pytest.raises(ValueError, match=r"unknown.*missing"):
+        from_json(
+            "{}",
+            extensions=extensions,
+            extension_policy=ExtensionPolicy(operation_ids=("missing",)),
+        )
+    with pytest.raises(ValueError, match="excluded"):
+        from_json(
+            "{}",
+            extensions=extensions,
+            extension_policy=ExtensionPolicy(
+                operation_ids=("library@1#first",), exclude=("first",)
+            ),
+        )
+
+
+@pytest.mark.parametrize("only", [False, True])
+def test_include_drops_replacement_when_its_winner_is_filtered(only):
+    source = Extensions()
+    calls = []
+
+    @source.for_pointer("")
+    class Losing:
+        @validation_rule("same", requires="lexical")
+        def _check(self):
+            calls.append("losing")
+            return []
+
+    @source.for_pointer("")
+    class Winning:
+        @validation_rule("same", requires="lexical")
+        def _check(self):
+            calls.append("winning")
+            return []
+
+    @source.for_document
+    @validation_rule("document", requires="lexical")
+    def document(doc):
+        calls.append("document")
+        return []
+
+    source.replace_rule(Winning._check)
+    chosen = Extensions()
+    filters = {"only": (Losing,)} if only else {"exclude": (Winning,)}
+    chosen.include(source, **filters)
+    assert from_json("null", extensions=chosen).validation.evaluated_count == 2
+    assert calls == ["losing", "document"]
+
+
+def test_include_rejects_duplicate_document_rules_atomically():
+    source = Extensions()
+    target = Extensions()
+
+    @source.for_document
+    @validation_rule("same", requires="lexical")
+    def first(doc):
+        pytest.fail("rejected source rule executed")
+
+    @source.for_pointer("")
+    class Included:
+        def member(self):
+            return 1
+
+    @target.for_document
+    @validation_rule("same", requires="lexical")
+    def second(doc):
+        return []
+
+    with pytest.raises(ValueError, match="duplicate"):
+        target.include(source)
+    doc = from_json("null", extensions=target)
+    assert doc.methods_at("").members == ()
+    assert doc.validation.evaluated_count == 1
+
+
+@pytest.mark.parametrize("collection,revision", [("a@1", "2"), ("a", "1@2"), ("a#b", "1")])
+def test_rule_identity_components_cannot_contain_delimiters(collection, revision):
+    with pytest.raises(ValueError, match="reserved"):
+        Extensions(collection=collection, revision=revision)
+    with pytest.raises(ValueError, match="reserved"):
+        validation_rule("a#b")
+
+
+def test_floor_limits_selected_operations_collections_and_exclusions():
+    floor = ExtensionPolicy(
+        "selected", "off", ("example@1",), operation_ids=("example@1#first",), exclude=("second",)
+    )
+    extensions = Extensions(collection="example", revision="1", extension_policy=floor)
+
+    @extensions.for_pointer("")
+    class Available:
+        @operation
+        def first(self) -> int:
+            return 1
+
+        @operation
+        def second(self) -> int:
+            return 2
+
+    accepted = from_json(
+        "{}",
+        extensions=extensions,
+        extension_policy=ExtensionPolicy("selected", "off", operation_ids=("example@1#first",)),
+    )
+    assert [op.name for op in accepted.methods_at("").operations] == ["first"]
+    assert accepted.validation.policy.collections == ("example@1",)
+    assert accepted.validation.policy.exclude == ("second",)
+    exact = from_json(
+        "{}",
+        extensions=extensions,
+        extension_policy=ExtensionPolicy(
+            "selected",
+            "off",
+            ("example@1",),
+            operation_ids=("example@1#first",),
+        ),
+    )
+    assert [op.name for op in exact.methods_at("").operations] == ["first"]
+    assert (
+        from_json("{}", extensions=extensions, extension_policy="off").methods_at("").operations
+        == ()
+    )
+    for requested in (
+        ExtensionPolicy("auto", "off"),
+        ExtensionPolicy("selected", "off", operation_ids=("example@1#second",)),
+    ):
+        with pytest.raises(ValueError, match="operations exceed"):
+            from_json("{}", extensions=extensions, extension_policy=requested)
+    with pytest.raises(ValueError, match="collections exceed"):
+        from_json(
+            "{}",
+            extensions=extensions,
+            extension_policy=ExtensionPolicy(
+                "off",
+                "off",
+                ("example@1", "ungranted@1"),
+            ),
+        )
+    with pytest.raises(ValueError, match="prohibits extension validation"):
+        from_json("{}", extensions=extensions, extension_policy=ExtensionPolicy("off", "report"))
+
+
+def test_builder_report_default_can_be_disabled_when_no_check_is_required():
+    extensions = Extensions(extension_policy=ExtensionPolicy())
+
+    @extensions.for_document
+    @validation_rule("optional", requires="lexical")
+    def optional(doc):
+        pytest.fail("the caller disabled optional rule evaluation")
+
+    assert (
+        from_json("null", extensions=extensions, extension_policy="off").validation.status
+        == "disabled"
+    )
+    with pytest.raises(TypeError, match="registry extension_policy"):
+        Extensions(extension_policy="off")
+    with pytest.raises(ValueError, match="without an extension registry"):
+        from_json("null", extension_policy=ExtensionPolicy(operation_ids=("missing",)))
+
+
+def test_methods_report_additive_rule_includes_and_hide_excluded_rules():
+    extensions = Extensions()
+
+    @extensions.for_pointer("")
+    class Methods:
+        @validation_rule("included", requires="lexical")
+        def _included(self):
+            return []
+
+        @validation_rule("default", requires="lexical")
+        def _default(self):
+            return []
+
+        @validation_rule("excluded", requires="lexical")
+        def _excluded(self):
+            pytest.fail("excluded rule ran")
+
+    policy = ExtensionPolicy(rule_ids=("included",), exclude=("excluded",))
+    doc = from_json("null", extensions=extensions, extension_policy=policy)
+    assert [rule.local_id for rule in doc.methods_at("").rules] == ["included", "default"]
+    assert doc.validation.evaluated_count == 2
+    assert (
+        from_json("null", extensions=extensions, extension_policy="off").methods_at("").rules == ()
+    )
+
+
+def test_required_selector_blocks_only_at_proven_occurrence():
+    extensions = Extensions()
+
+    @extensions.for_pointer("/present", required=True)
+    class Required:
+        @validation_rule("typed")
+        def _rule(self):
+            pytest.fail("untyped input must not run typed checks")
+
+    required = from_json('{"present":null}', extensions=extensions)
+    assert required.validation.required_incomplete
+    (issue,) = required.validation.report.issues
+    assert issue.location.pointer == "/present"
+    with pytest.raises(ExtensionValidationIncompleteError):
+        required.validation.require_valid()
+    empty = ExtensionValidationIncompleteError()
+    assert empty.validation is None and empty.report is None
+
+
+def test_optional_matched_prerequisite_loss_reports_without_blocking_enforce():
+    extensions = Extensions()
+
+    @extensions.for_occurrence("/root")
+    class Optional:
+        @validation_rule("typed")
+        def _check(self):
+            pytest.fail("untyped input must not run typed checks")
+
+    doc = RelaxNGSchema.compile(
+        StringIO(RNG),
+        extensions=extensions,
+        extension_policy=ExtensionPolicy(extension_validation="enforce"),
+    ).parse(StringIO("<root/>"), typed=False)
+    assert _verdicts(doc) == (True, None, True)
+    assert doc.validation.status == "incomplete"
+    assert doc.validation.matched_count == 1
+    assert doc.validation.report.issues[0].location.path == (PathStep("root", 1),)
+    doc.validation.require_valid()
+
+
+def test_container_precision_survives_normalization_at_a_proven_location():
+    extensions = Extensions()
+
+    @extensions.for_document
+    @validation_rule("container", requires="lexical")
+    def check(doc):
+        return [
+            ValidationIssue(
+                IssueSeverity.WARNING,
+                "container",
+                "Inspect this container",
+                location=doc.view_at("/items").location,
+                location_precision="container",
+            )
+        ]
+
+    (issue,) = from_json('{"items":[]}', extensions=extensions).validation.report.issues
+    assert issue.location.pointer == "/items"
+    assert issue.location_precision == "container"
+
+
+def test_report_floor_keeps_mandatory_rules_when_caller_overrides():
+    extensions = Extensions(extension_policy=ExtensionPolicy(rule_ids=("needed",)))
+
+    @extensions.for_document
+    @validation_rule("needed", requires="lexical")
+    def needed(doc):
+        return []
+
+    with pytest.raises(ValueError, match="rule IDs conflict"):
+        from_json("{}", extensions=extensions, extension_policy="off")
+    with pytest.raises(ValueError, match="cannot be excluded"):
+        from_json(
+            "{}",
+            extensions=extensions,
+            extension_policy=ExtensionPolicy(exclude=("python@unversioned#needed",)),
+        )

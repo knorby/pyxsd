@@ -595,7 +595,7 @@ def from_data(
     :meth:`~pyxsd.schemaless.types.TypePolicy.native`, which preserves every
     native scalar kind. For schema and pointer view options, see :func:`from_json`.
     """
-    policy = _resolve_policy(extension_policy, registered=extensions is not None)
+    policy = _resolve_policy(extension_policy, builder=extensions)
     selection = _snapshot_native_extensions(extensions, "json")
     data = copy_native_data(value, limits=limits)
     return _build_document(
@@ -672,7 +672,7 @@ def from_json(
     *extension_policy* controls published operations and additive validation.
     JSON Schema diagnostics remain in :attr:`JsonDocument.report`.
     """
-    policy = _resolve_policy(extension_policy, registered=extensions is not None)
+    policy = _resolve_policy(extension_policy, builder=extensions)
     selection = _snapshot_native_extensions(extensions, "json")
     source_name = _source_name(source)
     try:

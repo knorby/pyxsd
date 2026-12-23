@@ -472,7 +472,7 @@ class RelaxNGSchema:
             raise TypeError("_attribute_start must be a bool")
         if extensions is not None and not isinstance(extensions, Extensions):
             raise TypeError("extensions must be an Extensions value or None")
-        policy = _resolve_policy(extension_policy, registered=extensions is not None)
+        policy = _resolve_policy(extension_policy, builder=extensions)
         selection = None if extensions is None else _RelaxNGSelection(extensions.snapshot("rng"))
         effective_limits = limits if limits is not None else RelaxNGLimits()
         budget = BudgetCounter("compile", effective_limits)

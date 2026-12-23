@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
-from typing import Literal, TypeAlias
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, TypeAlias
+
+if TYPE_CHECKING:
+    from pyxsd.extensions import Extensions
 
 __all__ = ["ExtensionPolicy"]
 
@@ -22,6 +25,12 @@ def _ids(values: Iterable[str]) -> tuple[str, ...]:
     return ids
 
 
+def _id_component(value: str) -> None:
+    _ids((value,))
+    if "@" in value or "#" in value:
+        raise ValueError("'@' and '#' are reserved delimiters in extension IDs")
+
+
 @dataclass(frozen=True, slots=True)
 class ExtensionPolicy:
     """Select published operations and additive checks independently.
@@ -30,7 +39,11 @@ class ExtensionPolicy:
     methods callable. ``extension_validation`` selects whether rules are
     disabled, reported separately or enforced by the combined gate.
     ``collections`` is ``"defaults"`` or an ordered iterable of collection IDs.
-    Explicit ``rule_ids`` require evaluation; ``exclude`` cannot remove them.
+    ``rule_ids`` adds mandatory evaluations to the default rules. A bare
+    name must identify a single rule; otherwise use ``collection@revision#rule``.
+    ``exclude`` cannot remove an explicitly included rule. ``operation_ids``
+    includes named operations in ``auto`` or supplies the exact list in
+    ``selected``.
     An explicit Python registry is already authorized by its caller.
     """
 
@@ -61,11 +74,15 @@ class ExtensionPolicy:
         object.__setattr__(self, "rule_ids", rule_ids)
         object.__setattr__(self, "exclude", exclude)
 
-    def allows_operation(self, operation_id: str, *, collection: str | None = None) -> bool:
+    def allows_operation(
+        self, operation_id: str, *, collection: str | None = None, default: bool = True
+    ) -> bool:
         """Whether a published *operation_id* is enabled by this policy.
 
         If supplied, *collection* is its revision-qualified collection key;
         operation includes and exclusions may name ``collection#operation``.
+        Set *default* to false for an operation offered only by explicit
+        inclusion. Bound registry operations are defaults.
         This does not establish host authorization or a matching receiver.
         """
         identifiers = (
@@ -78,7 +95,7 @@ class ExtensionPolicy:
             and (collection is None or self._allows_collection(collection))
             and not any(identifier in self.exclude for identifier in identifiers)
             and (
-                self.operations == "auto"
+                (self.operations == "auto" and default)
                 or any(identifier in self.operation_ids for identifier in identifiers)
             )
         )
@@ -94,11 +111,45 @@ _OFF = ExtensionPolicy("off", "off")
 _DEFAULT = ExtensionPolicy()
 
 
-def _resolve_policy(policy: _PolicyInput, *, registered: bool) -> ExtensionPolicy:
+def _resolve_policy(policy: _PolicyInput, *, builder: Extensions | None) -> ExtensionPolicy:
+    floor = getattr(builder, "extension_policy", None)
     if policy is None:
-        return _DEFAULT if registered else _OFF
-    if policy == "off":
-        return _OFF
-    if not isinstance(policy, ExtensionPolicy):
+        effective = floor if floor is not None else (_OFF if builder is None else _DEFAULT)
+    elif policy == "off":
+        effective = _OFF
+    elif isinstance(policy, ExtensionPolicy):
+        effective = policy
+    else:
         raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
-    return policy
+
+    if floor is not None and policy is not None:
+        effective = _constrain(effective, floor)
+    if effective.operation_ids:
+        if builder is None:
+            raise ValueError("unknown operation includes without an extension registry")
+        builder._check_operation_includes(effective)
+    return effective
+
+
+def _constrain(policy: ExtensionPolicy, floor: ExtensionPolicy) -> ExtensionPolicy:
+    if floor.operations == "off" and policy.operations != "off":
+        raise ValueError("builder policy prohibits published operations")
+    if floor.operations == "selected" and (
+        policy.operations == "auto" or set(policy.operation_ids) - set(floor.operation_ids)
+    ):
+        raise ValueError("caller operations exceed the builder's selection")
+    if floor.extension_validation == "off" and policy.extension_validation != "off":
+        raise ValueError("builder policy prohibits extension validation")
+    if floor.extension_validation == "enforce" and policy.extension_validation != "enforce":
+        raise ValueError("caller cannot relax the builder's enforcement")
+    collections = policy.collections
+    if collections == "defaults":
+        collections = floor.collections
+    elif floor.collections != "defaults" and set(collections) - set(floor.collections):
+        raise ValueError("caller collections exceed the builder's selection")
+    return replace(
+        policy,
+        collections=collections,
+        rule_ids=tuple(dict.fromkeys((*floor.rule_ids, *policy.rule_ids))),
+        exclude=tuple(dict.fromkeys((*floor.exclude, *policy.exclude))),
+    )

@@ -70,7 +70,7 @@ def parse_xml(
         raise TypeError("node_mapping must be a NodeMapping or None")
     if extensions is not None and not isinstance(extensions, Extensions):
         raise TypeError("extensions must be an Extensions value or None")
-    policy = _resolve_policy(extension_policy, registered=extensions is not None)
+    policy = _resolve_policy(extension_policy, builder=extensions)
     compiled = None if node_mapping is None else node_mapping._compiled
     extension_config: _SchemalessSelection | None = None
     if extensions is not None:

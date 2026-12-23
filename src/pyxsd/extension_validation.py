@@ -9,7 +9,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from pyxsd.exceptions import PyXSDError, ValidationError
-from pyxsd.extension_policy import _OFF, ExtensionPolicy
+from pyxsd.extension_policy import _OFF, ExtensionPolicy, _id_component
 from pyxsd.locations import ConstraintInfo, DataLocation, IssueLocation, PathStep
 from pyxsd.operations import ExtensionInventory, _class_dict, _mro
 from pyxsd.validation import (
@@ -49,8 +49,7 @@ def validation_rule(
     defaults to the matched occurrence. Use ``requires="lexical"`` to
     accept input without current, valid typed binding evidence.
     """
-    if not isinstance(local_id, str) or not local_id or any(map(str.isspace, local_id)):
-        raise ValueError("a validation rule ID must be a nonempty string without whitespace")
+    _id_component(local_id)
     if requires not in ("typed", "lexical"):
         raise ValueError("validation rule requires must be 'typed' or 'lexical'")
 
@@ -117,7 +116,16 @@ def _mixin_rules(
 
 
 class ExtensionValidationIncompleteError(PyXSDError):
-    """A selected required evaluation could not establish an effective verdict."""
+    """A selected required evaluation could not establish an effective verdict.
+
+    The originating ``validation`` and rule-stage ``report`` are retained
+    when the document's gate raises the exception.
+    """
+
+    def __init__(self, *args: object, validation: ExtensionValidation | None = None) -> None:
+        super().__init__(*args)
+        self.validation = validation
+        self.report = None if validation is None else validation.report
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +137,9 @@ class ExtensionValidation:
     ``report`` retains the rule-stage evidence, even if stale; consult
     ``current`` before using it for the current document. Its counts include
     retained and suppressed issues, including operational diagnostics.
+    ``required_incomplete`` distinguishes a mandatory evaluation that
+    blocks the gate in either reporting mode from an optional check whose
+    incomplete result remains visible in ``status``.
     """
 
     base_valid: bool | None
@@ -140,6 +151,7 @@ class ExtensionValidation:
     matched_count: int = 0
     evaluated_count: int = 0
     _is_current: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    required_incomplete: bool = False
 
     @property
     def current(self) -> bool:
@@ -173,13 +185,12 @@ class ExtensionValidation:
             return False
         if not self.current:
             return None
-        if self.policy.extension_validation != "enforce":
-            return self.base_valid
-        if self.violation_count:
+        enforce = self.policy.extension_validation == "enforce"
+        if enforce and self.violation_count:
             return False
-        if self._status != "complete":
+        if self.required_incomplete:
             return None
-        return True
+        return True if enforce else self.base_valid
 
     def require_valid(self) -> None:
         """Apply this policy's explicit validation gate.
@@ -195,12 +206,15 @@ class ExtensionValidation:
                 cast(ValidationReport, self.base_report),
             )
         if not self.current:
-            raise ExtensionValidationIncompleteError("extension validation is stale; revalidate")
-        if self.policy.extension_validation == "enforce":
-            if self.violation_count:
-                raise ValidationError("the document did not pass extension validation", self.report)
-            if self._status != "complete":
-                raise ExtensionValidationIncompleteError("extension validation is incomplete")
+            raise ExtensionValidationIncompleteError(
+                "extension validation is stale; revalidate", validation=self
+            )
+        if self.policy.extension_validation == "enforce" and self.violation_count:
+            raise ValidationError("the document did not pass extension validation", self.report)
+        if self.required_incomplete:
+            raise ExtensionValidationIncompleteError(
+                "extension validation is incomplete", validation=self
+            )
 
 
 class _ValidationOwner:
@@ -257,7 +271,10 @@ def _extension_inventory(
     rules = tuple(
         replace(rule.spec, selector=inventory.selectors[rule.registration])
         for rule in snapshot._rules
-        if rule.registration is not None and rule.registration in matched
+        if policy.extension_validation != "off"
+        and rule.registration is not None
+        and rule.registration in matched
+        and _selected(rule.spec, policy)
     )
     operations = []
     for operation in inventory.operations:
@@ -278,11 +295,32 @@ def _matches_id(rule: ExtensionRule, ids: tuple[str, ...]) -> bool:
 
 def _selected(rule: ExtensionRule, policy: ExtensionPolicy) -> bool:
     collection_key = f"{rule.collection}@{rule.revision}"
-    allowed = policy._allows_collection(collection_key) and not _matches_id(rule, policy.exclude)
-    requested = _matches_id(rule, policy.rule_ids)
-    if requested and not allowed:
-        raise ValueError(f"required validation rule {rule.qualified_id!r} cannot be excluded")
-    return allowed and (not policy.rule_ids or requested)
+    return policy._allows_collection(collection_key) and not _matches_id(rule, policy.exclude)
+
+
+def _required_rules(
+    rules: tuple[_Rule, ...], policy: ExtensionPolicy
+) -> dict[str, ExtensionRule | None]:
+    required: dict[str, ExtensionRule | None] = {}
+    for requested in policy.rule_ids:
+        matches = {
+            rule.spec.qualified_id: rule.spec
+            for rule in rules
+            if _matches_id(rule.spec, (requested,))
+        }
+        if not matches:
+            required[requested] = None
+            continue
+        if len(matches) != 1:
+            choices = ", ".join(sorted(matches))
+            raise ValueError(
+                f"ambiguous required validation rule {requested!r}; use one of {choices}"
+            )
+        key, spec = next(iter(matches.items()))
+        if not _selected(spec, policy):
+            raise ValueError(f"required validation rule {key!r} cannot be excluded")
+        required[key] = spec
+    return required
 
 
 def _attach_validation(
@@ -297,16 +335,14 @@ def _attach_validation(
         return
     base = document._extension_base_report()
     base_valid = None if base is None else not base.has_errors
-    rules = (
-        ()
-        if snapshot is None
-        else tuple(rule for rule in snapshot._rules if _selected(rule.spec, policy))
-    )
+    declared = () if snapshot is None else snapshot._rules
+    required = _required_rules(declared, policy)
+    rules = tuple(rule for rule in declared if _selected(rule.spec, policy))
     report = ValidationReport(
         max_issues=_MAX_FINDINGS if base is None or base._max_issues is None else base._max_issues,
         max_message_bytes=_MAX_EVIDENCE_BYTES,
     )
-    runner = _RuleRunner(document, policy, report, typed and base_valid is True)
+    runner = _RuleRunner(document, policy, report, typed and base_valid is True, required)
     current = None
     if rules or policy.rule_ids:
         current = document._extension_freshness()
@@ -322,18 +358,26 @@ def _attach_validation(
         runner.matched_count,
         runner.evaluated_count,
         current,
+        runner.required_incomplete,
     )
 
 
 class _RuleRunner:
     def __init__(
-        self, document: Any, policy: ExtensionPolicy, report: ValidationReport, typed: bool
+        self,
+        document: Any,
+        policy: ExtensionPolicy,
+        report: ValidationReport,
+        typed: bool,
+        required: dict[str, ExtensionRule | None],
     ) -> None:
         self.document = document
         self.policy = policy
         self.report = report
         self.typed = typed
         self.incomplete = False
+        self.required_incomplete = False
+        self.required = required
         self.violations = 0
         self.matched_count = 0
         self.evaluated_count = 0
@@ -357,26 +401,32 @@ class _RuleRunner:
             if rule.registration is None and rule.spec.qualified_id not in matched:
                 self._run_one(rule, self.document, root)
                 matched.add(rule.spec.qualified_id)
-        for requested in self.policy.rule_ids:
-            if any(
-                rule.spec.qualified_id in matched and _matches_id(rule.spec, (requested,))
-                for rule in rules
-            ):
+        for required, spec in self.required.items():
+            if required in matched:
                 continue
             self.incomplete = True
+            self.required_incomplete = True
+            message = (
+                f"Unknown required rule {required!r}"
+                if spec is None
+                else f"Required rule {required!r} has no proven occurrence"
+            )
+            details: dict[str, object] = (
+                {
+                    "rule": required,
+                    "policy": self.policy.extension_validation,
+                    "status": "unavailable",
+                }
+                if spec is None
+                else self._details(spec, "unavailable")
+            )
             self.report._add_issue(
                 ValidationIssue(
                     IssueSeverity.WARNING,
                     "extension-rule-unavailable",
-                    f"Required rule {requested!r} has no proven occurrence",
+                    message,
                     phase=_PHASE,
-                    location=root,
-                    location_precision="exact" if root is not None else "unknown",
-                    details={
-                        "rule": requested,
-                        "policy": self.policy.extension_validation,
-                        "status": "unavailable",
-                    },
+                    details=details,
                 )
             )
 
@@ -407,17 +457,6 @@ class _RuleRunner:
 
         doc = self.document
         selection = doc._xml_extensions
-        if selection.snapshot.binding == "rng" and not self.typed:
-            root_location = self._root_location()
-            for index, rules in grouped.items():
-                if selection.snapshot.registrations[index].selector.receiver == "direct":
-                    for rule in rules:
-                        self._failure(
-                            rule.spec,
-                            root_location,
-                            "blocked",
-                            "Current typed RELAX NG routes are unavailable",
-                        )
 
         def children(nodes: Iterable[Any], parent: tuple[PathStep, ...]) -> Iterator[Any]:
             counts: dict[str, int] = {}
@@ -487,33 +526,19 @@ class _RuleRunner:
         doc = self.document
         selection = doc._native_extensions
         pointers = set()
-        applications: dict[AppliedSchema, list[_Rule]] = {}
+        applications: set[AppliedSchema] = set()
         for index in grouped:
             selector = selection.snapshot.registrations[index].selector
             if selector.kind == "for_pointer":
                 pointers.add(selector.arguments[0])
             else:
-                application = AppliedSchema(*selector.arguments)
-                applications.setdefault(application, []).extend(grouped[index])
-        if applications:
-            complete = self.typed
-            if complete:
-                doc._check_alias_expansion()
-                for pointer in doc._occurrence_pointers():
-                    applied, covered = doc._schema_applications_at(pointer)
-                    if applications.keys() & set(applied):
-                        pointers.add(pointer)
-                    complete &= covered
-            if not complete:
-                root = self._root_location()
-                for rules in applications.values():
-                    for rule in rules:
-                        self._failure(
-                            rule.spec,
-                            root,
-                            "blocked",
-                            "JSON Schema application coverage is incomplete",
-                        )
+                applications.add(AppliedSchema(*selector.arguments))
+        if applications and self.typed:
+            doc._check_alias_expansion()
+            for pointer in doc._occurrence_pointers():
+                applied, _ = doc._schema_applications_at(pointer)
+                if applications.intersection(applied):
+                    pointers.add(pointer)
         for pointer in _ordered_pointers(doc, pointers):
             view = doc.view_at(pointer)
             indices = selection.matches(doc, pointer)
@@ -551,6 +576,10 @@ class _RuleRunner:
         self, rule: ExtensionRule, location: IssueLocation | None, status: str, message: str
     ) -> None:
         self.incomplete = True
+        if rule.qualified_id in self.required or (
+            rule.selector is not None and rule.selector.required
+        ):
+            self.required_incomplete = True
         self.report._add_issue(
             ValidationIssue(
                 IssueSeverity.WARNING if status == "blocked" else IssueSeverity.ERROR,
@@ -617,7 +646,9 @@ class _RuleRunner:
                 _bounded_evidence(constraint.actual),
             )
         precision = finding.location_precision
-        if precision == "unknown" and location is not None:
+        if location is None:
+            precision = "unknown"
+        elif precision == "unknown":
             precision = "exact"
         return replace(
             finding,

@@ -482,7 +482,7 @@ class Schema:
         """
         if xsd_version not in ("1.0", "1.1"):
             raise ValueError(f"xsd_version must be '1.0' or '1.1', not {xsd_version!r}")
-        policy = _resolve_policy(extension_policy, registered=extensions is not None)
+        policy = _resolve_policy(extension_policy, builder=extensions)
         selection = extensions._for_xsd() if extensions is not None else None
         purpose = validate_purpose(_source_purpose)
         reject_parser_override(resource_policy, xml_policy, xml_limits)

@@ -500,7 +500,7 @@ def from_toml(
     :raises TomlLimitError: The input exceeds a byte, depth, or value budget,
         or is too deeply nested for the host parser.
     """
-    policy = _resolve_policy(extension_policy, registered=extensions is not None)
+    policy = _resolve_policy(extension_policy, builder=extensions)
     selection = _snapshot_native_extensions(extensions, "toml")
     source_name = _source_name(source)
     value = _decode_toml(source, limits, source_name)
@@ -536,7 +536,7 @@ def from_toml_data(
     :raises TomlParseError: A value is outside the native TOML model.
     :raises TomlLimitError: The data exceeds ``max_depth`` or ``max_values``.
     """
-    policy = _resolve_policy(extension_policy, registered=extensions is not None)
+    policy = _resolve_policy(extension_policy, builder=extensions)
     selection = _snapshot_native_extensions(extensions, "toml")
     document = TomlDocument(value, limits=limits, types=types)
     _attach_native_extensions(document, selection)

@@ -346,7 +346,7 @@ def from_yaml(
         scalar-byte budget is exceeded, or the host parser runs out of
         recursion depth.
     """
-    policy = _resolve_policy(extension_policy, registered=extensions is not None)
+    policy = _resolve_policy(extension_policy, builder=extensions)
     selection = _snapshot_native_extensions(extensions, "yaml")
     source_name, decoded = _decode_yaml_documents(source, limits=limits, single=True)
     only = decoded[0]
@@ -394,7 +394,7 @@ def from_yaml_stream(
         mapping-entry, or scalar-byte budget is exceeded, or the host parser
         runs out of recursion depth.
     """
-    policy = _resolve_policy(extension_policy, registered=extensions is not None)
+    policy = _resolve_policy(extension_policy, builder=extensions)
     selection = _snapshot_native_extensions(extensions, "yaml")
     source_name, decoded = _decode_yaml_documents(source, limits=limits, single=False)
     documents: list[YamlDocument] = []
