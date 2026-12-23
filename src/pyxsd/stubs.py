@@ -1383,7 +1383,9 @@ def _xsd_shape_member(
         any_token="Any",
     )
     params_key = tuple(
-        (part.left, part.annotation) for part in method.params if part.left not in ("/", "*")
+        (part.left, part.annotation, part.right != "")
+        for part in method.params
+        if part.left not in ("/", "*")
     )
     return (
         _Member(
@@ -1416,6 +1418,29 @@ def _return_narrows(child_ret: str, base_ret: str) -> bool:
     return child_ret in _union_arms(base_ret)
 
 
+def _params_incompatible(
+    child_params: tuple[tuple[str, str | None, bool], ...],
+    base_params: tuple[tuple[str, str | None, bool], ...],
+) -> bool:
+    """Whether child parameter shapes conflict with base under mypy overrides.
+
+    Each entry is ``(left, annotation, has_default)``. Default values themselves
+    are excluded (changing ``= 1`` to ``= 2`` is compatible), adding a default
+    widens the accepted calls, and only dropping a default from a base-optional
+    parameter (or changing arity, name, kind or annotation) is incompatible.
+    """
+    if len(child_params) != len(base_params):
+        return True
+    for (child_left, child_ann, child_opt), (base_left, base_ann, base_opt) in zip(
+        child_params, base_params, strict=True
+    ):
+        if (child_left, child_ann) != (base_left, base_ann):
+            return True
+        if base_opt and not child_opt:
+            return True
+    return False
+
+
 def _override_ignore_code(
     child: _Member, child_key: tuple[Any, ...], base: _Member, base_key: tuple[Any, ...]
 ) -> str | None:
@@ -1441,7 +1466,7 @@ def _override_ignore_code(
     child_ret, base_ret = child_key[3], base_key[3]
     if child_prop:
         return None if _return_narrows(child_ret, base_ret) else "override"
-    if child_key[2] != base_key[2]:
+    if _params_incompatible(child_key[2], base_key[2]):
         return "override"
     return None if _return_narrows(child_ret, base_ret) else "override"
 

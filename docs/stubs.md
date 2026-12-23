@@ -97,9 +97,11 @@ methods on the generated class blocks:
   declaration; plain attribute overrides likewise keep the derived attribute's
   type. In full `.pyi` mode an incompatible override carries the specific
   `# type: ignore[override]` or `# type: ignore[assignment]` code mypy uses for
-  that conflict (compatible signatures, default-only changes and covariant
-  union-return narrowing emit no ignore, so `warn_unused_ignores` stays clean);
-  compact mode omits ignore comments. If `component_ids`/`depth` excludes that base block, inherited mixin
+  that conflict (compatible signatures, default-value-only changes, widening a
+  parameter by adding a default and covariant union-return narrowing emit no
+  ignore, so `warn_unused_ignores` stays clean; dropping a default so an optional
+  parameter becomes required does carry `override`). Compact mode omits ignore
+  comments. If `component_ids`/`depth` excludes that base block, inherited mixin
   methods are still emitted on the derived block so filtering never drops an
   available method.
 - Properties render `@property` + `def` in full mode and a `name: Type` value

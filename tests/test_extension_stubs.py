@@ -374,6 +374,15 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         def prop_change(self) -> int:
             return 1
 
+        def area(self, scale: float = 1.0) -> float:
+            return scale
+
+        def req_opt(self, x: int) -> int:
+            return x
+
+        def type_only(self, x: int) -> int:
+            return x
+
     class ChildOps:
         __slots__ = ()
         limit = "wide"
@@ -416,6 +425,15 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         def prop_change(self) -> str:
             return "s"
 
+        def area(self, scale: float) -> float:
+            return scale * 2
+
+        def req_opt(self, x: int = 3) -> int:
+            return x * 2
+
+        def type_only(self, x: str) -> int:
+            return len(x)
+
     ext = Extensions()
     ext.for_type("Base", mixin=BaseOps)
     ext.for_type("Child", mixin=ChildOps)
@@ -428,6 +446,9 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
     assert doc.root.foo("a", "b") == "ab"
     assert doc.root.limit == "wide"
     assert doc.root.to_method("!") == "!"
+    assert doc.root.area(2.0) == 4.0
+    assert doc.root.req_opt() == 6
+    assert doc.root.type_only("ab") == 2
     assert doc.methods_at("/child").operations == ()
     child_members = {m.name: m.declaration for m in doc.methods_at("/child").members}
     assert child_members["foo"].endswith("ChildOps.foo")
@@ -486,6 +507,18 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         line for line in full_lines if "def prop_change(" in line and "-> str:" in line
     )
     assert "# type: ignore[override]" in prop_change_line
+    area_line = next(
+        line
+        for line in full_lines
+        if "def area(self, scale: float)" in line and "=" not in line.split(")")[0]
+    )
+    assert "# type: ignore[override]" in area_line
+    req_opt_line = next(line for line in full_lines if "def req_opt(" in line and "= 3" in line)
+    assert "type: ignore" not in req_opt_line
+    type_only_line = next(
+        line for line in full_lines if "def type_only(" in line and "x: str" in line
+    )
+    assert "# type: ignore[override]" in type_only_line
 
     assert "def foo(self, a: str, b: str) -> str" in compact
     child_compact = "\n".join(_compact_class_block(compact, "Child"))
@@ -520,7 +553,11 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
         "    pc: int = c.prop_cov_attr\n"
         "    pn: int = c.prop_narrow\n"
         "    pch: str = c.prop_change\n"
-        "    return s + m + lim + str(i) + str(cv) + str(wd) + str(mm) + str(ta) + fa + pa + str(pc) + str(pn) + pch\n",
+        "    ar: float = c.area(2.0)\n"
+        "    ro1: int = c.req_opt()\n"
+        "    ro2: int = c.req_opt(5)\n"
+        "    to: int = c.type_only('s')\n"
+        "    return s\n",
         encoding="utf-8",
     )
     out, err, rc = mypy_api.run(
@@ -537,7 +574,11 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
 
     bad = tmp_path / "bad_client.py"
     bad.write_text(
-        "from child_stubs import Child\ndef use(c: Child) -> int:\n    return c.foo()\n",
+        "from child_stubs import Child\n"
+        "def use(c: Child) -> int:\n"
+        "    a: int = c.foo()\n"
+        "    b: float = c.area()\n"
+        "    return a + int(b)\n",
         encoding="utf-8",
     )
     out_bad, _, rc_bad = mypy_api.run(
@@ -549,7 +590,7 @@ def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path)
             "--follow-imports=silent",
         ]
     )
-    assert rc_bad != 0 and "foo" in out_bad
+    assert rc_bad != 0 and "foo" in out_bad and "area" in out_bad
 
 
 def test_lexical_attribute_covers_xsd_schema_base_in_process():
