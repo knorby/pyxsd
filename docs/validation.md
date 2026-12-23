@@ -335,9 +335,6 @@ def _policy_gate_example():
 _policy_gate_example()
 ```
 
-_policy_gate_example()
-```
-
 ## Strict mode
 
 `pyxsd --strict` exits with status 1 when the report contains any

@@ -388,6 +388,7 @@ class _Member:
     kind: Literal["element", "attribute", "extension"]
     comment: str | None = None
     is_property: bool = False
+    type_ignore: str | None = None
 
 
 def _members(cls: type, names: dict[int, str], *, compact: bool) -> list[_Member]:
@@ -1352,20 +1353,27 @@ def emit_stub(
 
 def _xsd_shape_member(
     shape: Any, type_names: dict[int, str], class_names: frozenset[str]
-) -> _Member:
+) -> tuple[_Member, tuple[Any, ...]]:
+    """Return (rendered member, signature/attribute comparison key)."""
     from pyxsd.introspection import _attribute_annotation, _method_stub, _parts_signature
 
     key = shape.member.name
     if not _usable_identifier(key):
-        return _Member(
-            name="",
-            annotation="",
-            kind="extension",
-            comment=f"mixin member {key!a} is not dot-accessible",
+        return (
+            _Member(
+                name="",
+                annotation="",
+                kind="extension",
+                comment=f"mixin member {key!a} is not dot-accessible",
+            ),
+            ("comment",),
         )
     if shape.member.kind == "attribute":
         annotation, note = _attribute_annotation(shape.value, "Any")
-        return _Member(name=key, annotation=annotation, kind="attribute", comment=note)
+        return (
+            _Member(name=key, annotation=annotation, kind="attribute", comment=note),
+            ("attribute", annotation),
+        )
     method = _method_stub(
         shape,
         type_names,
@@ -1374,13 +1382,68 @@ def _xsd_shape_member(
         extra_names=frozenset({"SchemaBase"}),
         any_token="Any",
     )
-    return _Member(
-        name=key,
-        annotation=_parts_signature(method.params, method.returns, _identity_text),
-        kind="extension",
-        comment=method.comment,
-        is_property=method.is_property,
+    params_key = tuple(
+        (part.left, part.annotation) for part in method.params if part.left not in ("/", "*")
     )
+    return (
+        _Member(
+            name=key,
+            annotation=_parts_signature(method.params, method.returns, _identity_text),
+            kind="extension",
+            comment=method.comment,
+            is_property=method.is_property,
+        ),
+        ("call", method.is_property, params_key, method.returns),
+    )
+
+
+def _union_arms(annotation: str) -> frozenset[str]:
+    """Return top-level ``|`` union arm spellings of one annotation text."""
+    tree = ast.parse(annotation, mode="eval")
+    arms: list[str] = []
+    pending = [tree.body]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            pending.extend((node.left, node.right))
+        else:
+            arms.append(ast.unparse(node))
+    return frozenset(arms)
+
+
+def _return_narrows(child_ret: str, base_ret: str) -> bool:
+    """Whether *child_ret* is the same or one union arm of *base_ret*."""
+    return child_ret in _union_arms(base_ret)
+
+
+def _override_ignore_code(
+    child: _Member, child_key: tuple[Any, ...], base: _Member, base_key: tuple[Any, ...]
+) -> str | None:
+    """Return mypy's error code when two mixin stubs conflict, or ``None``.
+
+    ``None`` means the override is already compatible (so a ``type: ignore``
+    comment would be an unused-ignore error under ``warn_unused_ignores``).
+    """
+    if child.kind == "attribute":
+        child_type = child.annotation
+        if base.kind == "attribute":
+            return None if child_key == base_key else "assignment"
+        if base.is_property:
+            _, base_ret_text = _split_signature(base.annotation)
+            base_ret = base_ret_text or ""
+            return None if _return_narrows(child_type, base_ret) else "assignment"
+        return "assignment"
+    if base.kind != "extension":
+        return "override"
+    child_prop, base_prop = child_key[1], base_key[1]
+    if child_prop != base_prop:
+        return "override"
+    child_ret, base_ret = child_key[3], base_key[3]
+    if child_prop:
+        return None if _return_narrows(child_ret, base_ret) else "override"
+    if child_key[2] != base_key[2]:
+        return "override"
+    return None if _return_narrows(child_ret, base_ret) else "override"
 
 
 def _identity_text(text: str) -> str:
@@ -1408,7 +1471,14 @@ def _xsd_shape_guidance(shape: Any, type_names: dict[int, str], class_names: fro
 def _mixin_stub_data(
     schema: Schema, inventory: list[_StubClass]
 ) -> tuple[dict[int, list[_Member]], list[str]]:
-    """Resolve direct mixin stub members and conditional view guidance lines."""
+    """Resolve direct mixin stub members and conditional view guidance lines.
+
+    A member is omitted from a derived block only when an emitted ancestor block
+    provides the same member name with the same value object identity (an
+    identically inherited function, property or attribute). Any subclass
+    override with its own value identity stays on the derived block so its
+    signature or kind replaces the base declaration.
+    """
     from pyxsd.introspection import _resolved_members, _view_member_groups
 
     selection = getattr(schema._host, "extensions", None)
@@ -1421,25 +1491,49 @@ def _mixin_stub_data(
     type_names = {id(cls): name for cls, name in _BUILTIN_STUB_NAMES.items()}
     type_names.update(names)
 
-    raw: dict[int, list[_Member]] = {}
+    # Pair each rendered _Member with its winning shape's value identity so a
+    # subclass override (different function, property or attribute object, or a
+    # method/property kind change) is never deduplicated into a base signature.
+    raw: dict[int, list[tuple[int, _Member, tuple[Any, ...]]]] = {}
     for entry in inventory:
         indices = selection.xml_views.direct_matches(entry.cls)
         shapes = _resolved_members(entries, tuple(entry.cls.__mro__), indices) if indices else []
-        raw[id(entry.cls)] = [_xsd_shape_member(shape, type_names, class_names) for shape in shapes]
+        rendered = [_xsd_shape_member(shape, type_names, class_names) for shape in shapes]
+        raw[id(entry.cls)] = [
+            (id(shape.value), member, member_key)
+            for shape, (member, member_key) in zip(shapes, rendered, strict=True)
+        ]
 
-    raw_names = {
-        class_id: {member.name for member in members if member.name}
-        for class_id, members in raw.items()
+    by_name = {
+        class_id: {
+            member.name: (token, member, member_key)
+            for token, member, member_key in items
+            if member.name
+        }
+        for class_id, items in raw.items()
     }
     emitted_ids = set(raw)
     extra: dict[int, list[_Member]] = {}
     for entry in inventory:
         class_id = id(entry.cls)
         ancestor_ids = [id(base) for base in entry.cls.__mro__[1:] if id(base) in emitted_ids]
-        inherited = {name for aid in ancestor_ids for name in raw_names[aid]}
-        extra[class_id] = [
-            member for member in raw[class_id] if not member.name or member.name not in inherited
-        ]
+        kept: list[_Member] = []
+        for token, member, member_key in raw[class_id]:
+            if not member.name:
+                kept.append(member)
+                continue
+            base_entry = next(
+                (by_name[aid][member.name] for aid in ancestor_ids if member.name in by_name[aid]),
+                None,
+            )
+            if base_entry is None or base_entry[0] != token:
+                ignore = (
+                    None
+                    if base_entry is None
+                    else _override_ignore_code(member, member_key, base_entry[1], base_entry[2])
+                )
+                kept.append(replace(member, type_ignore=ignore))
+        extra[class_id] = kept
 
     view_lines: list[str] = []
     for indices, shapes in _view_member_groups(entries, _is_view_selector):
@@ -1790,10 +1884,20 @@ def _member_lines(members: list[_Member]) -> list[str]:
             lines.append(_extension_line(member))
             continue
         line = f"    {member.name}: {member.annotation}"
-        if member.comment:
-            line += f"  # {member.comment}"
+        note = _member_note(member)
+        if note is not None:
+            line += f"  # {note}"
         lines.append(line)
     return lines
+
+
+def _member_note(member: _Member) -> str | None:
+    parts = []
+    if member.type_ignore is not None:
+        parts.append(f"type: ignore[{member.type_ignore}]")
+    if member.comment is not None:
+        parts.append(member.comment)
+    return "  # ".join(parts) if parts else None
 
 
 def _extension_line(member: _Member) -> str:
@@ -1815,8 +1919,9 @@ def _extension_line(member: _Member) -> str:
         line = f"    def {member.name}(self) -> {returns}: ..."
     else:
         line = f"    def {member.name}{params} -> {returns}: ..."
-    if member.comment:
-        line += f"  # {member.comment}"
+    note = _member_note(member)
+    if note is not None:
+        line += f"  # {note}"
     return line
 
 

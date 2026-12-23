@@ -88,11 +88,20 @@ methods on the generated class blocks:
   calls, not Python method types in stubs.
 - Generated descriptors (XSD elements and attributes, RELAX NG route fields)
   and overlay members win over a same-named mixin method on that class block,
-  matching `doc.methods_at(...)`. Inheritance follows the stub class bases: a
-  mixin method inherited from a base class that is itself emitted in the stub is
-  not duplicated on the derived block. If `component_ids`/`depth` excludes that
-  base block, the method is still emitted on the derived block so filtering
-  never drops an available method.
+  matching `doc.methods_at(...)`. Inheritance follows the stub class bases: only
+  identically inherited members (the same winning function, property or plain
+  attribute value object) already declared on an emitted base block are not
+  duplicated on the derived block. A subclass mixin override has a different
+  winning value identity — or changes between method and property — so its own
+  signature/kind is emitted on the derived block and replaces the base
+  declaration; plain attribute overrides likewise keep the derived attribute's
+  type. In full `.pyi` mode an incompatible override carries the specific
+  `# type: ignore[override]` or `# type: ignore[assignment]` code mypy uses for
+  that conflict (compatible signatures, default-only changes and covariant
+  union-return narrowing emit no ignore, so `warn_unused_ignores` stays clean);
+  compact mode omits ignore comments. If `component_ids`/`depth` excludes that base block, inherited mixin
+  methods are still emitted on the derived block so filtering never drops an
+  available method.
 - Properties render `@property` + `def` in full mode and a `name: Type` value
   line in compact mode; getters are never called. Plain non-callable mixin
   attributes render as field annotations (`int`, `bool`, `float`, `str` where

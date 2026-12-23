@@ -319,6 +319,281 @@ def test_unsupported_wire_operation_still_types_as_python_method():
     assert "def summarize(" in compact
 
 
+def test_child_mixin_overrides_replace_inherited_stub_signatures(tmp_path: Path):
+    xsd = f"""<xs:schema xmlns:xs="{XSD_NS}">
+      <xs:complexType name="Base">
+        <xs:sequence><xs:element name="x" type="xs:int" minOccurs="0"/></xs:sequence>
+      </xs:complexType>
+      <xs:complexType name="Child">
+        <xs:complexContent><xs:extension base="Base"/></xs:complexContent>
+      </xs:complexType>
+      <xs:element name="child" type="Child"/>
+    </xs:schema>"""
+
+    class BaseOps:
+        __slots__ = ()
+        limit = 3
+
+        def foo(self) -> int:
+            return 1
+
+        def to_prop(self) -> str:
+            return "base-method"
+
+        @property
+        def to_method(self) -> int:
+            raise AssertionError("base getter not called")
+
+        def cov(self) -> int | None:
+            return 1
+
+        def with_default(self, scale: int = 1) -> int:
+            return scale
+
+        def messy(self, p: str) -> int:
+            return len(p)
+
+        def to_attr(self) -> int:
+            return 3
+
+        from_attr = 1
+
+        @property
+        def prop_to_attr(self) -> int:
+            raise AssertionError("getter not called")
+
+        @property
+        def prop_cov_attr(self) -> int | None:
+            raise AssertionError("getter not called")
+
+        @property
+        def prop_narrow(self) -> int | None:
+            return 1
+
+        @property
+        def prop_change(self) -> int:
+            return 1
+
+    class ChildOps:
+        __slots__ = ()
+        limit = "wide"
+
+        def foo(self, a: str, b: str) -> str:
+            return a + b
+
+        @property
+        def to_prop(self) -> int:
+            raise AssertionError("child getter not called")
+
+        def to_method(self, suffix: str) -> str:
+            return suffix
+
+    class ExtraChildOps:
+        __slots__ = ()
+
+        def cov(self) -> int:
+            return 2
+
+        def with_default(self, scale: int = 2) -> int:
+            return scale * 2
+
+        def messy(self, p: MissingMessyAnn, extra: int) -> int:  # noqa: F821
+            return extra
+
+        to_attr = 5
+
+        def from_attr(self) -> str:
+            return "s"
+
+        prop_to_attr = "s"
+        prop_cov_attr = 1
+
+        @property
+        def prop_narrow(self) -> int:
+            return 2
+
+        @property
+        def prop_change(self) -> str:
+            return "s"
+
+    ext = Extensions()
+    ext.for_type("Base", mixin=BaseOps)
+    ext.for_type("Child", mixin=ChildOps)
+    ext.for_type("Child", mixin=ExtraChildOps)
+    schema = Schema.compile(io.StringIO(xsd), extensions=ext)
+    doc = schema.parse(io.StringIO("<child/>"))
+
+    # Runtime receiver behavior matches ChildOps winners, not BaseOps.
+    assert type(doc.root).__mro__[1:3] == (ExtraChildOps, ChildOps)
+    assert doc.root.foo("a", "b") == "ab"
+    assert doc.root.limit == "wide"
+    assert doc.root.to_method("!") == "!"
+    assert doc.methods_at("/child").operations == ()
+    child_members = {m.name: m.declaration for m in doc.methods_at("/child").members}
+    assert child_members["foo"].endswith("ChildOps.foo")
+
+    full = schema.stub()
+    compact = schema.stub(compact=True)
+    classes = _full_classes(full)
+    base_cls, child_cls = classes["Base"], classes["Child"]
+
+    # Base keeps its own signatures; Child emits its overrides rather than
+    # silently inheriting Base's incompatible stubs.
+    assert [a.arg for a in _class_function(base_cls, "foo").args.args] == ["self"]
+    foo = _class_function(child_cls, "foo")
+    assert [a.arg for a in foo.args.args] == ["self", "a", "b"]
+    assert ast.unparse(foo.returns) == "str"
+    assert "limit: str" in "\n".join(
+        ast.unparse(node) for node in child_cls.body if isinstance(node, ast.AnnAssign)
+    )
+
+    # Method -> property and property -> method overrides both retype on Child.
+    to_prop = _class_function(child_cls, "to_prop")
+    assert [ast.unparse(d) for d in to_prop.decorator_list] == ["property"]
+    assert ast.unparse(to_prop.returns) == "int"
+    to_method = _class_function(child_cls, "to_method")
+    assert [a.arg for a in to_method.args.args] == ["self", "suffix"]
+
+    # Compatible union-return narrowing and default-only changes emit without
+    # a type: ignore (no unused-ignore under --warn-unused-ignores).
+    lines_by_def = {node.name: node for node in child_cls.body if isinstance(node, ast.FunctionDef)}
+    cov_node = lines_by_def["cov"]
+    assert cov_node is not None  # emitted, not deduped away
+    full_lines = full.splitlines()
+    cov_line = next(
+        line for line in full_lines if "def cov(self)" in line and "int | None" not in line
+    )
+    assert "type: ignore" not in cov_line
+    default_line = next(
+        line for line in full_lines if "def with_default(" in line and "= 2" in line
+    )
+    assert "type: ignore" not in default_line
+    messy_line = next(line for line in full_lines if "def messy(" in line and "extra" in line)
+    assert "# type: ignore[override]  # " in messy_line  # ignore code + comment coexist
+    attr_assign_line = next(line for line in full_lines if line.strip().startswith("to_attr:"))
+    assert "# type: ignore[assignment]" in attr_assign_line
+    from_attr_line = next(line for line in full_lines if "def from_attr(" in line)
+    assert "# type: ignore[override]" in from_attr_line
+    prop_attr_line = next(line for line in full_lines if line.strip().startswith("prop_to_attr:"))
+    assert "# type: ignore[assignment]" in prop_attr_line
+    prop_cov_line = next(line for line in full_lines if line.strip().startswith("prop_cov_attr:"))
+    assert "type: ignore" not in prop_cov_line
+    prop_narrow_line = next(
+        line for line in full_lines if "def prop_narrow(" in line and "-> int:" in line
+    )
+    assert "type: ignore" not in prop_narrow_line
+    prop_change_line = next(
+        line for line in full_lines if "def prop_change(" in line and "-> str:" in line
+    )
+    assert "# type: ignore[override]" in prop_change_line
+
+    assert "def foo(self, a: str, b: str) -> str" in compact
+    child_compact = "\n".join(_compact_class_block(compact, "Child"))
+    assert "def foo(self, a: str, b: str) -> str" in child_compact
+    assert "def to_prop(" not in child_compact and "to_prop: int" in child_compact
+    assert "def to_method(self, suffix: str) -> str" in child_compact
+
+    # Genuinely inherited members (same function identity, not overridden) are
+    # still omitted from Child and inherited from Base.
+    base_cls_members = {n.name for n in base_cls.body if isinstance(n, ast.FunctionDef)}
+    assert "foo" in base_cls_members
+
+    # mypy accepts calls matching the runtime Child receiver against the stub
+    # and rejects a call that only matches the shadowed Base signature.
+    mypy_api = pytest.importorskip("mypy.api")
+    stub_path = tmp_path / "child_stubs.pyi"
+    stub_path.write_text(full, encoding="utf-8")
+    good = tmp_path / "good_client.py"
+    good.write_text(
+        "from child_stubs import Child\n"
+        "def use(c: Child) -> str:\n"
+        "    s: str = c.foo('a', 'b')\n"
+        "    i: int = c.to_prop\n"
+        "    m: str = c.to_method('!')\n"
+        "    lim: str = c.limit\n"
+        "    cv: int = c.cov()\n"
+        "    wd: int = c.with_default()\n"
+        "    mm: int = c.messy('x', 1)\n"
+        "    ta: int = c.to_attr\n"
+        "    fa: str = c.from_attr()\n"
+        "    pa: str = c.prop_to_attr\n"
+        "    pc: int = c.prop_cov_attr\n"
+        "    pn: int = c.prop_narrow\n"
+        "    pch: str = c.prop_change\n"
+        "    return s + m + lim + str(i) + str(cv) + str(wd) + str(mm) + str(ta) + fa + pa + str(pc) + str(pn) + pch\n",
+        encoding="utf-8",
+    )
+    out, err, rc = mypy_api.run(
+        [
+            str(stub_path),
+            str(good),
+            "--no-incremental",
+            "--ignore-missing-imports",
+            "--follow-imports=silent",
+            "--warn-unused-ignores",
+        ]
+    )
+    assert rc == 0, (out, err)
+
+    bad = tmp_path / "bad_client.py"
+    bad.write_text(
+        "from child_stubs import Child\ndef use(c: Child) -> int:\n    return c.foo()\n",
+        encoding="utf-8",
+    )
+    out_bad, _, rc_bad = mypy_api.run(
+        [
+            str(stub_path),
+            str(bad),
+            "--no-incremental",
+            "--ignore-missing-imports",
+            "--follow-imports=silent",
+        ]
+    )
+    assert rc_bad != 0 and "foo" in out_bad
+
+
+def test_lexical_attribute_covers_xsd_schema_base_in_process():
+    from pyxsd import PyXSDError, lexical_attribute
+    from pyxsd.schemaless import parse_xml
+
+    xsd = f"""<xs:schema xmlns:xs="{XSD_NS}">
+      <xs:complexType name="R"><xs:attribute name="code" type="xs:string"/></xs:complexType>
+      <xs:element name="r" type="R"/>
+    </xs:schema>"""
+    schema = Schema.compile(io.StringIO(xsd))
+    doc = schema.parse(io.StringIO('<r code="007"/>'))
+    assert type(doc.root).__name__ == "R"
+    # XSD SchemaBase branch reads the lexical attribute store verbatim.
+    assert lexical_attribute(doc.root, "code") == "007"
+    assert lexical_attribute(doc.root, "{http://www.w3.org/2001/XMLSchema-instance}nil") is None
+    assert lexical_attribute(doc.view_at("/r"), "code") == "007"
+
+    # In-process LexicalElement branch and non-mapping/non-string failure arms.
+    lex_doc = parse_xml(io.StringIO('<r a="1"/>'))
+    assert lexical_attribute(lex_doc.root, "a") == "1"
+    original_store = lex_doc.root._attribs_
+    try:
+        lex_doc.root._attribs_ = {"a": 5}
+        with pytest.raises(PyXSDError, match="evidence is unavailable"):
+            lexical_attribute(lex_doc.root, "a")
+        lex_doc.root._attribs_ = None
+        with pytest.raises(PyXSDError, match="evidence is unavailable"):
+            lexical_attribute(lex_doc.root, "a")
+    finally:
+        lex_doc.root._attribs_ = original_store
+
+
+def test_validation_doc_policy_block_has_no_stray_fence():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "docs" / "validation.md").read_text("utf-8")
+    assert text.count("\n_policy_gate_example()\n") == 1
+    # Fenced python blocks balance cleanly before Strict mode.
+    before_strict = text.split("## Strict mode", 1)[0]
+    fence_count = sum(1 for line in before_strict.splitlines() if line.startswith("```"))
+    assert fence_count % 2 == 0
+
+
 def test_inherited_mixins_and_component_selection(tmp_path: Path):
     xsd = f"""<xs:schema xmlns:xs="{XSD_NS}">
       <xs:complexType name="Base">
