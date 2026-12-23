@@ -117,8 +117,9 @@ class OperationSpec:
     the cleaned docstring, with ``:example:`` field lines in ``examples``.
     The receiver is not part of ``parameters``. A specification is
     metadata; it does not authorize execution or prove a concrete match.
-    ``operation_id`` is supplied by the shared operation service when the
-    collection's provenance is available; it is not part of the manifest.
+    ``operation_id`` is supplied by catalog target inspection and the shared
+    operation service when collection provenance is available. It is not part
+    of the inventory manifest.
     """
 
     name: str
@@ -175,7 +176,10 @@ class ExtensionInventory:
     ``member.selector.receiver``. ``rules`` and ``prerequisites`` are empty
     for an operation-only registry. ``claims`` carries optional catalog
     availability metadata attached by catalog inspection; it is excluded
-    from equality and :meth:`to_manifest` serialization.
+    from equality and :meth:`to_manifest` serialization. ``selector_collections``,
+    when present, gives the revisioned collection key for each entry in
+    ``selectors``. Use it to look up a claim by key: ``claims`` also lists
+    unselected collections and is not indexed by registration.
     """
 
     members: tuple[ExtensionMember, ...]
@@ -184,6 +188,7 @@ class ExtensionInventory:
     rules: tuple[ExtensionRule, ...] = ()
     prerequisites: tuple[str, ...] = ()
     claims: tuple[ExtensionClaim, ...] = field(default=(), compare=False)
+    selector_collections: tuple[str, ...] = field(default=(), kw_only=True, compare=False)
 
     def to_manifest(self) -> str:
         """Return a deterministic native TOML fragment of this inventory.
@@ -197,6 +202,10 @@ class ExtensionInventory:
         from pyxsd.catalog.extensions import _encode_inventory_toml
 
         return _encode_inventory_toml(self)
+
+
+def _operation_id(collection_key: str, spec: OperationSpec) -> str:
+    return f"{collection_key}#operation:{spec.selector.receiver}:{spec.name}"
 
 
 def _is_operation(member: object) -> bool:

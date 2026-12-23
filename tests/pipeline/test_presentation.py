@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict, replace
 from io import BytesIO
 from itertools import pairwise
@@ -87,7 +88,11 @@ from pyxsd.pipeline.presentation import (
     ProviderProbeDTO,
     RemediationDTO,
     RouteDTO,
+    RuleDiagnosticDTO,
+    RuleLocationDTO,
+    SourceSpanDTO,
     SurfaceLimits,
+    ValidationLocationDTO,
     present_error,
     present_inspection,
     present_plan,
@@ -446,10 +451,100 @@ def test_pipeline_rule_diagnostic_round_trip_preserves_sibling_locations() -> No
     assert issue["details"]["observed"] == ["#a", "#b", "#a"]
     assert issue["details"]["source_byte_spans"] == [[11, 17], [5, 11]]
     assert issue["constraint"]["actual"] == ["#a", "#b", "#a"]
+
+    def rebuild_location(raw):
+        return RuleLocationDTO(
+            **{
+                **raw,
+                "path": tuple(PathStepDTO(**step) for step in raw["path"]),
+                "span": None if raw["span"] is None else SourceSpanDTO(**raw["span"]),
+            }
+        )
+
+    rebuilt = RuleDiagnosticDTO(
+        **{
+            **issue,
+            "location": rebuild_location(issue["location"]),
+            "related_locations": tuple(map(rebuild_location, issue["related_locations"])),
+            "constraint": ConstraintInfo(**issue["constraint"]),
+        }
+    )
+    assert rebuilt == dto.issues[0]
+    assert json.loads(_json(rebuilt)) == issue
     assert malformed["code"] == "extension-rule-error"
     assert malformed["details"]["status"] == "error"
     assert doc.report.to_dict() == base
     assert doc.validation.report.to_dict() == native
+
+
+@pytest.mark.parametrize(
+    "kwargs, error, message",
+    [
+        ({"source": 123}, TypeError, "source"),
+        ({"attribute": []}, TypeError, "attribute"),
+        ({"span": "bad"}, TypeError, "span"),
+        ({"document_index": True}, TypeError, "document_index"),
+        ({"document_index": -1}, ValueError, "document_index"),
+    ],
+)
+def test_rule_location_dto_rejects_malformed_fields(kwargs, error, message) -> None:
+    with pytest.raises(error, match=message):
+        RuleLocationDTO(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs, error, message",
+    [
+        ({"severity": 42}, TypeError, "severity"),
+        ({"severity": "notice"}, ValueError, "severity"),
+        ({"location_precision": "approximate"}, ValueError, "location_precision"),
+        ({"location": ValidationLocationDTO()}, TypeError, "location"),
+        ({"related_locations": ("bad",)}, TypeError, "related_locations"),
+        ({"constraint": "bad"}, TypeError, "constraint"),
+        ({"details": "bad"}, TypeError, "details"),
+        ({"details": {1: "bad"}}, TypeError, "evidence key"),
+        ({"details": {"observed": float("nan")}}, ValueError, "finite"),
+        ({"details": {"observed": object()}}, TypeError, "evidence"),
+    ],
+)
+def test_rule_diagnostic_dto_rejects_malformed_fields(kwargs, error, message) -> None:
+    with pytest.raises(error, match=message):
+        RuleDiagnosticDTO("x", "m", **{"severity": "error", **kwargs})
+
+
+def test_rule_diagnostic_dto_owns_recursively_immutable_evidence() -> None:
+    from pyxsd.locations import ConstraintInfo
+
+    observed = ["a", {"branch": 1, "valid": True, "score": 2.5, "missing": None}]
+    details = {"observed": observed}
+    dto = RuleDiagnosticDTO(
+        "check",
+        "issue",
+        severity="warning",
+        details=details,
+        constraint=ConstraintInfo("cycle", [], observed),
+        location=RuleLocationDTO(
+            source="sample.xml",
+            attribute="href",
+            span=SourceSpanDTO(2, 3, 1, 3, 1, 4),
+        ),
+    )
+    observed[1]["branch"] = 2
+    details["extra"] = "user mutation"
+    assert dto.details["observed"][1]["branch"] == 1
+    assert dto.constraint.actual[1]["branch"] == 1
+    assert "extra" not in dto.details
+    assert deepcopy(dto) == dto
+    with pytest.raises(TypeError, match="immutable"):
+        dto.details["observed"][1]["branch"] = 3
+    with pytest.raises(TypeError, match="immutable"):
+        dto.details.update(observed=[])
+    with pytest.raises(ValueError, match="kind"):
+        RuleDiagnosticDTO("check", "issue", severity="warning", constraint=ConstraintInfo("", []))
+    cyclic = {}
+    cyclic["cycle"] = cyclic
+    with pytest.raises(ValueError, match="cyclic"):
+        RuleDiagnosticDTO("check", "issue", severity="warning", details=cyclic)
 
 
 def test_pipeline_rule_projection_rejects_stale_evidence_and_preserves_unknown_location() -> None:

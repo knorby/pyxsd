@@ -13,6 +13,7 @@ import tomllib
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -313,6 +314,67 @@ def collection_entry(**overrides) -> dict:
     }
     entry.update(overrides)
     return entry
+
+
+def test_discovery_ids_follow_selected_collection_order_and_match_runtime(tmp_path):
+    from pyxsd import Schema
+    from pyxsd.operation_service import call_operation, describe_operations
+
+    def registry(name, element, number):
+        ext = Extensions(collection=f"demo:{name}", revision="1")
+
+        @ext.for_occurrence(f"/svg/{element}")
+        class Shape:
+            @operation
+            def area(self) -> int:
+                return number
+
+        return ext
+
+    alpha = registry("a", "rect", 99)
+    first = registry("z", "rect", 12)
+    second = registry("b", "circle", 7)
+    entries = [
+        collection_entry(name=name, inventory=tomllib.loads(ext.describe().to_manifest()))
+        for name, ext in (("a", alpha), ("b", second), ("z", first))
+    ]
+    catalog = load_with_ns(tmp_path, {"collections": entries})
+    operation_ids = (
+        "demo:z@1#operation:view:area",
+        "demo:b@1#operation:view:area",
+    )
+    policy = ExtensionPolicy(
+        operations="selected", collections=("demo:z@1", "demo:b@1"), operation_ids=operation_ids
+    )
+    inventory = describe_operations(
+        catalog.methods_for("catalog:demo/schema/s@1", extension_policy=policy)
+    )
+    assert tuple(op.operation_id for op in inventory.operations) == operation_ids
+    claims = {claim.collection: claim for claim in inventory.claims}
+    assert not claims["demo:a@1"].selected
+    assert [
+        claims[inventory.selector_collections[op.registration]].collection
+        for op in inventory.operations
+    ] == ["demo:z@1", "demo:b@1"]
+    for operation_spec in inventory.operations:
+        assert claims[inventory.selector_collections[operation_spec.registration]].selected
+
+    trusted = Extensions()
+    trusted.include(first)
+    trusted.include(second)
+    doc = Schema.compile(
+        StringIO("""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+          <xs:element name="svg"><xs:complexType><xs:sequence>
+            <xs:element name="rect"><xs:complexType/></xs:element>
+            <xs:element name="circle"><xs:complexType/></xs:element>
+          </xs:sequence></xs:complexType></xs:element>
+        </xs:schema>"""),
+        extensions=trusted,
+        extension_policy=policy,
+    ).parse(StringIO("<svg><rect/><circle/></svg>"))
+    for spec, expected in zip(inventory.operations, (12, 7), strict=True):
+        result = call_operation(doc, spec.operation_id, {}, selection=spec.selector.arguments[0])
+        assert result.items[0].value == expected
 
 
 def fail_manifest(tmp_path: Path, payload: dict, pointer: str, match: str | None = None) -> None:

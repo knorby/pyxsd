@@ -32,6 +32,7 @@ from pyxsd.operations import (
     OperationParameter,
     OperationSpec,
     OperationType,
+    _operation_id,
 )
 from pyxsd.schemaless.toml_values import encode_toml
 
@@ -1428,15 +1429,24 @@ def methods_for_target(
     members: list[ExtensionMember] = []
     operations: list[OperationSpec] = []
     rules: list[ExtensionRule] = []
+    selector_collections: list[str] = []
     for collection in ordered:
         offset = len(selectors)
         selectors.extend(collection.inventory.selectors)
+        selector_collections.extend([collection.key] * len(collection.inventory.selectors))
         for op in collection.inventory.operations:
             if policy.allows_operation(
                 op.name, collection=collection.key, receiver=op.selector.receiver
             ):
                 position = op.registration + offset
-                operations.append(replace(op, registration=position, selector=selectors[position]))
+                operations.append(
+                    replace(
+                        op,
+                        registration=position,
+                        selector=selectors[position],
+                        operation_id=_operation_id(collection.key, op),
+                    )
+                )
         for rule in collection.inventory.rules:
             if _rule_selected(rule, collection.key, policy):
                 rules.append(rule)
@@ -1454,4 +1464,5 @@ def methods_for_target(
         rule_tuple,
         prerequisites,
         claims=tuple(claims),
+        selector_collections=tuple(selector_collections),
     )

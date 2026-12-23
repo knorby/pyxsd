@@ -7,7 +7,12 @@ import pytest
 
 from pyxsd import ExtensionPolicy, Extensions, PyXSDError, Schema, operation, validation_rule
 from pyxsd.extension_views import lexical_attribute
-from pyxsd.operation_service import call_operation, describe_operations
+from pyxsd.operation_service import (
+    OperationFailure,
+    OperationItem,
+    call_operation,
+    describe_operations,
+)
 from pyxsd.schemaless import from_json, from_yaml_stream, parse_xml
 
 DIRECT = "demo:geometry@1#operation:direct:area"
@@ -99,6 +104,8 @@ def test_cardinality_and_non_element_addresses():
         call_operation(doc.root, DIRECT, {}, selection=PATH)
     with pytest.raises(TypeError, match="operation ID"):
         call_operation(doc, None, {}, selection=PATH)
+    with pytest.raises(TypeError, match="many"):
+        call_operation(doc, DIRECT, {}, selection=PATH, many="yes")
 
 
 def test_direct_and_view_are_independent_and_decimal_is_lossless():
@@ -126,6 +133,8 @@ def test_direct_and_view_are_independent_and_decimal_is_lossless():
         call_operation(_document(), VIEW, {}, selection=view)
     with pytest.raises(TypeError, match="selection"):
         describe_operations(inventory, selection=exact)
+    with pytest.raises(ValueError, match="collection provenance"):
+        describe_operations(_extensions().describe())
 
 
 @pytest.mark.parametrize("name", ["invented", "unpublished", "area.__globals__", "_value_"])
@@ -257,6 +266,44 @@ def test_relaxng_fallback_dispatches_only_as_a_view():
     )
 
 
+def test_rng_combined_direct_and_fallback_descriptions_index_their_own_selectors():
+    from pyxsd.operation_service import _merge_selected
+    from pyxsd.relaxng import compile as compile_rng
+
+    class Shape:
+        __slots__ = ()
+
+        @operation
+        def area(self) -> int:
+            return 3
+
+    ext = Extensions(collection="demo:geometry", revision="1")
+    ext.for_element("rect", mixin=Shape, fallback="view")
+    schema = compile_rng(
+        StringIO("""<element xmlns="http://relaxng.org/ns/structure/1.0" name="svg">
+          <element name="left"><element name="rect"><text/></element></element>
+          <element name="right">
+            <element name="rect"><choice>
+              <data type="integer" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes"/>
+              <element name="child"><empty/></element>
+            </choice></element>
+          </element>
+        </element>"""),
+        extensions=ext,
+    )
+    doc = schema.parse(
+        StringIO("<svg><left><rect>one</rect></left><right><rect><child/></rect></right></svg>")
+    )
+    direct = describe_operations(doc, selection="/svg/left/rect")
+    viewed = describe_operations(doc, selection="/svg/right/rect")
+    assert [direct.operations[0].operation_id, viewed.operations[0].operation_id] == [DIRECT, VIEW]
+    inventory = _merge_selected((direct, viewed, viewed))
+    assert [spec.operation_id for spec in inventory.operations] == [DIRECT, VIEW]
+    for item in (*inventory.members, *inventory.operations):
+        assert inventory.selectors[item.registration] == item.selector
+        assert inventory.selector_collections[item.registration] == "demo:geometry@1"
+
+
 def test_xsd_rejects_stale_captured_tree_even_without_rules():
     ext = Extensions(collection="demo:geometry", revision="1")
     ext.for_type("Rect", mixin=Rectangle)
@@ -355,3 +402,51 @@ def test_operation_that_invalidates_evidence_cannot_return_a_success():
     with pytest.raises(PyXSDError, match="operation changed"):
         call_operation(doc, DIRECT, {}, selection="/rect")
     assert not doc.report_current
+
+
+def test_operation_item_rejects_invalid_evidence():
+    location = _document().view_at(PATH + "[1]").location
+    with pytest.raises(TypeError, match="location"):
+        OperationItem("/rect", "1", 2)
+    with pytest.raises(TypeError, match="revision"):
+        OperationItem(location, 1, 2)
+    with pytest.raises(ValueError, match="revision"):
+        OperationItem(location, "", 2)
+    with pytest.raises(TypeError, match="error"):
+        OperationItem(location, "1", error="failure")
+    with pytest.raises(ValueError, match=r"value.*error"):
+        OperationItem(location, "1", 2, OperationFailure("failed", "details"))
+    with pytest.raises(TypeError, match="code"):
+        OperationFailure(123, "details")
+    with pytest.raises(ValueError, match="code"):
+        OperationFailure("", "details")
+    with pytest.raises(TypeError, match="message"):
+        OperationFailure("failed", 123)
+
+
+def test_direct_schemaless_container_edits_cannot_return_success():
+    class Mutating:
+        @operation
+        def area(self) -> int:
+            self._attribs_["width"] = "999"
+            return 999
+
+    ext = Extensions(collection="demo:geometry", revision="1")
+    ext.for_element("rect", mixin=Mutating)
+    doc = parse_xml(b'<rect width="1"/>', extensions=ext)
+    with pytest.raises(PyXSDError, match="operation changed"):
+        call_operation(doc, DIRECT, {}, selection="/rect")
+
+
+def test_native_container_edits_cannot_return_success():
+    class Mutating:
+        @operation
+        def read(self) -> int:
+            self.document._value["a"][0] = 999
+            return 999
+
+    ext = Extensions()
+    ext.for_pointer("/b", mixin=Mutating)
+    (doc,) = tuple(from_yaml_stream("a: &seq [1]\nb: *seq\n", extensions=ext))
+    with pytest.raises(PyXSDError, match="operation changed"):
+        call_operation(doc, "python@unversioned#operation:view:read", {}, selection="/b")

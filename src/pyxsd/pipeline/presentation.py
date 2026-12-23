@@ -31,10 +31,9 @@ generic association code.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from copy import deepcopy
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from math import isfinite
-from typing import TypeVar, cast
+from typing import ClassVar, Never, TypeVar, cast
 
 from pyxsd.associations.errors import AssociationLimitError, AssociationResolutionError
 from pyxsd.associations.model import (
@@ -981,11 +980,27 @@ class RuleLocationDTO(ValidationLocationDTO):
     span: SourceSpanDTO | None = None
     document_index: int | None = None
 
+    def __post_init__(self) -> None:
+        ValidationLocationDTO.__post_init__(self)
+        for name in ("source", "attribute"):
+            object.__setattr__(
+                self,
+                name,
+                _identity_text(getattr(self, name), name, allow_none=True, allow_empty=True),
+            )
+        object.__setattr__(self, "span", _optional_nested(self.span, "span", SourceSpanDTO))
+        index = _optional_int(self.document_index, "document_index")
+        if index is not None and index < 0:
+            raise ValueError("document_index must be nonnegative")
+        object.__setattr__(self, "document_index", index)
+
 
 @dataclass(frozen=True, slots=True)
 class ValidationIssueDTO:
-    """One projected validation diagnostic. The native diagnostic is
-    represented only by ``native_present``.
+    """One common diagnostic without the original native issue object.
+
+    Additive findings use :class:`RuleDiagnosticDTO` to carry structured
+    evidence in addition to the common fields.
     """
 
     code: str
@@ -993,6 +1008,7 @@ class ValidationIssueDTO:
     message_truncated: bool = False
     location: ValidationLocationDTO | None = None
     native_present: bool = False
+    _location_type: ClassVar[type[ValidationLocationDTO]] = ValidationLocationDTO
 
     def __post_init__(self) -> None:
         for name in ("code", "message"):
@@ -1002,24 +1018,93 @@ class ValidationIssueDTO:
         object.__setattr__(
             self, "message_truncated", _require_bool(self.message_truncated, "message_truncated")
         )
-        if type(self.location) is not RuleLocationDTO:
-            object.__setattr__(
-                self, "location", _optional_nested(self.location, "location", ValidationLocationDTO)
-            )
+        object.__setattr__(
+            self, "location", _optional_nested(self.location, "location", self._location_type)
+        )
         object.__setattr__(
             self, "native_present", _require_bool(self.native_present, "native_present")
         )
 
 
+class _FrozenEvidence(dict[str, object]):
+    """An immutable JSON object compatible with dataclasses.asdict and JSON encoding."""
+
+    __slots__ = ()
+
+    def _reject_write(self, *args: object, **kwargs: object) -> Never:
+        raise TypeError("rule evidence is immutable")
+
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = (
+        _reject_write
+    )
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _FrozenEvidence:
+        return self
+
+
+def _freeze_evidence(value: object) -> object:
+    if isinstance(value, Mapping):
+        return _FrozenEvidence(
+            (str(_identity_text(key, "evidence key", allow_empty=True)), _freeze_evidence(item))
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(map(_freeze_evidence, value))
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError("rule evidence numbers must be finite")
+        return float.__float__(value)
+    raise TypeError("rule evidence must contain JSON values")
+
+
 @dataclass(frozen=True, slots=True)
 class RuleDiagnosticDTO(ValidationIssueDTO):
-    """A normalized additive diagnostic and its bounded structured evidence."""
+    """An additive diagnostic with an owned, immutable snapshot of JSON evidence."""
 
-    severity: str = ""
+    severity: str = field(kw_only=True)
     location_precision: str = "unknown"
     related_locations: tuple[RuleLocationDTO, ...] = ()
     constraint: ConstraintInfo | None = None
-    details: dict[str, object] | None = None
+    details: Mapping[str, object] | None = None
+    location: RuleLocationDTO | None = None
+    _location_type: ClassVar[type[RuleLocationDTO]] = RuleLocationDTO
+
+    def __post_init__(self) -> None:
+        ValidationIssueDTO.__post_init__(self)
+        severity = _identity_text(self.severity, "severity")
+        if severity not in ("error", "warning"):
+            raise ValueError("severity must be 'error' or 'warning'")
+        precision = _identity_text(self.location_precision, "location_precision")
+        if precision not in ("exact", "container", "component", "unknown"):
+            raise ValueError("location_precision must be exact, container, component, or unknown")
+        object.__setattr__(self, "severity", severity)
+        object.__setattr__(self, "location_precision", precision)
+        object.__setattr__(
+            self,
+            "related_locations",
+            _nested_tuple(self.related_locations, "related_locations", RuleLocationDTO),
+        )
+        constraint = _optional_nested(self.constraint, "constraint", ConstraintInfo)
+        if self.details is not None and not isinstance(self.details, Mapping):
+            raise TypeError("details must be a mapping or None")
+        try:
+            details = _freeze_evidence(self.details)
+            if constraint is not None:
+                constraint = ConstraintInfo(
+                    str(_identity_text(constraint.kind, "constraint kind")),
+                    _freeze_evidence(constraint.expected),
+                    _freeze_evidence(constraint.actual),
+                )
+        except RecursionError as exc:
+            raise ValueError("rule evidence is cyclic or too deeply nested") from exc
+        object.__setattr__(self, "details", details)
+        object.__setattr__(self, "constraint", constraint)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2081,8 +2166,8 @@ def _validation_issue_dto(issue: ValidationIssue, limits: SurfaceLimits) -> Vali
             severity=rule.severity.value,
             location_precision=rule.location_precision,
             related_locations=tuple(map(_rule_location_dto, rule.related_locations)),
-            constraint=deepcopy(rule.constraint),
-            details=deepcopy(rule.details),
+            constraint=rule.constraint,
+            details=rule.details,
         )
     return ValidationIssueDTO(
         issue.code,

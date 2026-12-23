@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import chain
 from types import FunctionType
 from typing import TYPE_CHECKING, TypeAlias
 
+from pyxsd._lexical import LexicalElement
 from pyxsd.document import Document
 from pyxsd.exceptions import PyXSDError
 from pyxsd.extension_policy import _DEFAULT
@@ -24,7 +26,14 @@ from pyxsd.extension_views import (
 )
 from pyxsd.extensions import Extensions
 from pyxsd.locations import IssueLocation
-from pyxsd.operations import ExtensionInventory, OperationSpec, _inventory, _operation_function
+from pyxsd.operations import (
+    ExtensionInventory,
+    ExtensionMember,
+    OperationSpec,
+    _inventory,
+    _operation_function,
+    _operation_id,
+)
 from pyxsd.relaxng.schema import RelaxNGSchema
 from pyxsd.schema import Schema
 from pyxsd.schemaless.json_document import JsonDocument
@@ -34,8 +43,9 @@ from pyxsd.validation import _bounded_message
 from pyxsd.xdm.errors import XdmInputError
 
 if TYPE_CHECKING:
-    from pyxsd._extension_selection import ExtensionSnapshot
+    from pyxsd._extension_selection import ExtensionSelector, ExtensionSnapshot
     from pyxsd.extension_policy import ExtensionPolicy
+    from pyxsd.extension_validation import ExtensionRule
 
 __all__ = [
     "OperationBatch",
@@ -51,23 +61,49 @@ _Selection: TypeAlias = str | XmlView | NativeView | Sequence[str | NativeView]
 
 @dataclass(frozen=True, slots=True)
 class OperationFailure:
-    """An attributed item failure, without a live exception or traceback."""
+    """An attributed item failure, without a live exception or traceback.
+
+    ``code`` must be nonempty and both fields must be strings.
+    """
 
     code: str
     message: str
+
+    def __post_init__(self) -> None:
+        _require_nonempty(self.code, "code")
+        if type(self.message) is not str:
+            raise TypeError("message must be a string")
 
 
 @dataclass(frozen=True, slots=True)
 class OperationItem:
     """The checked wire result or failure for one exact bound occurrence.
 
-    A ``None`` value with no error is a successful null result.
+    A ``None`` value with no error is a successful null result. An errored
+    item has no value; ``revision`` must be a nonempty string.
     """
 
     location: IssueLocation
     revision: str
     value: object = None
     error: OperationFailure | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.location, IssueLocation):
+            raise TypeError("location must be an IssueLocation")
+        _require_nonempty(self.revision, "revision")
+        if self.error is not None:
+            if type(self.error) is not OperationFailure:
+                raise TypeError("error must be an OperationFailure or None")
+            if self.value is not None:
+                raise ValueError("an operation item cannot have both a value and an error")
+
+
+def _require_nonempty(value: str, name: str) -> None:
+    if type(value) is not str:
+        raise TypeError(f"{name} must be a string")
+    if not value:
+        raise ValueError(f"{name} must not be empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,14 +163,12 @@ def _views(document: _Document, selection: _Selection) -> tuple[XmlView | Native
 def _identified(
     inventory: ExtensionInventory, origins: Sequence[tuple[str, str]]
 ) -> ExtensionInventory:
-    operations = []
-    for operation in inventory.operations:
-        collection, revision = origins[operation.registration]
-        identity = (
-            f"{collection}@{revision}#operation:{operation.selector.receiver}:{operation.name}"
-        )
-        operations.append(replace(operation, operation_id=identity))
-    return replace(inventory, operations=tuple(operations))
+    collections = tuple(f"{collection}@{revision}" for collection, revision in origins)
+    operations = tuple(
+        replace(spec, operation_id=_operation_id(collections[spec.registration], spec))
+        for spec in inventory.operations
+    )
+    return replace(inventory, operations=operations, selector_collections=collections)
 
 
 def _declared(snapshot: ExtensionSnapshot, policy: ExtensionPolicy) -> ExtensionInventory:
@@ -177,6 +211,36 @@ def _at(view: XmlView | NativeView) -> ExtensionInventory:
     return _xml_inventory_at(view) if isinstance(view, XmlView) else _native_inventory_at(view)
 
 
+def _merge_selected(inventories: Iterable[ExtensionInventory]) -> ExtensionInventory:
+    """Reindex the access forms of registrations seen across the selection."""
+    positions: dict[tuple[int, ExtensionSelector], int] = {}
+    collections: list[str] = []
+    members: dict[ExtensionMember, None] = {}
+    operations: dict[OperationSpec, None] = {}
+    rules: dict[ExtensionRule, None] = {}
+    for inventory in inventories:
+        indices = []
+        for index, selector in enumerate(inventory.selectors):
+            key = (index, selector)
+            if key not in positions:
+                positions[key] = len(positions)
+                collections.append(inventory.selector_collections[index])
+            indices.append(positions[key])
+        for member in inventory.members:
+            members[replace(member, registration=indices[member.registration])] = None
+        for operation in inventory.operations:
+            operations[replace(operation, registration=indices[operation.registration])] = None
+        rules.update(dict.fromkeys(inventory.rules))
+    return ExtensionInventory(
+        tuple(members),
+        tuple(operations),
+        tuple(selector for _, selector in positions),
+        tuple(rules),
+        tuple(dict.fromkeys(rule.requires for rule in rules)),
+        selector_collections=tuple(collections),
+    )
+
+
 def describe_operations(
     target: _Document | Schema | RelaxNGSchema | Extensions | ExtensionInventory,
     *,
@@ -191,31 +255,26 @@ def describe_operations(
     combines the actual receiver winners in selection order, omitting
     duplicates. Without an occurrence selection the inventory describes
     declarations; that alone does not prove a match on a concrete receiver.
+
+    :raises ValueError: If a supplied inventory advertises operations without
+        collection provenance. Pass its owning registry or use catalog
+        target inspection to obtain qualified IDs.
     """
     if isinstance(target, (Document, JsonDocument, TomlDocument, YamlDocument)):
         snapshot = _snapshot(target)
         if selection is None:
             policy = getattr(target, "_extension_policy", _DEFAULT)
         else:
-            inventories = tuple(map(_at, _views(target, selection)))
-            if snapshot is None or not inventories:
+            views = _views(target, selection)
+            if snapshot is None:
                 return ExtensionInventory((), (), ())
-            rules = tuple(dict.fromkeys(rule for inv in inventories for rule in inv.rules))
-            operations = tuple(dict.fromkeys(op for inv in inventories for op in inv.operations))
-            return _identified(
-                ExtensionInventory(
-                    tuple(dict.fromkeys(member for inv in inventories for member in inv.members)),
-                    operations,
-                    inventories[0].selectors,
-                    rules,
-                    tuple(dict.fromkeys(rule.requires for rule in rules)),
-                ),
-                snapshot._origins,
-            )
+            return _merge_selected(_identified(_at(view), snapshot._origins) for view in views)
     else:
         if selection is not None:
             raise TypeError("operation selection requires a bound document")
         if isinstance(target, ExtensionInventory):
+            if any(spec.operation_id is None for spec in target.operations):
+                raise ValueError("published operation inventory lacks collection provenance")
             return target
         if isinstance(target, Extensions):
             return _identified(target.describe(), target._origins)
@@ -225,6 +284,38 @@ def describe_operations(
             )
         snapshot, policy = target.extension_snapshot, target._extension_policy
     return ExtensionInventory((), (), ()) if snapshot is None else _declared(snapshot, policy)
+
+
+def _native_state(root: object) -> tuple[dict[int, tuple[int, ...]], list[object]]:
+    """Record native container edges once, keeping identities alive across the call."""
+    stack = [root]
+    signature: dict[int, tuple[int, ...]] = {}
+    originals = []
+    while stack:
+        item = stack.pop()
+        identity = id(item)
+        if identity in signature:
+            continue
+        originals.append(item)
+        if isinstance(item, dict):
+            children = tuple(chain.from_iterable(item.items()))
+        elif isinstance(item, list):
+            children = tuple(item)
+        else:
+            children = ()
+        signature[identity] = tuple(map(id, children))
+        stack.extend(children)
+    return signature, originals
+
+
+def _container_freshness(document: _Document) -> Callable[[], bool] | None:
+    if isinstance(document, Document):
+        # XSD already compares its structural snapshot through the normal check.
+        if isinstance(document.root, LexicalElement):
+            return Document._extension_freshness(document)
+        return None
+    baseline = _native_state(document._value)
+    return lambda: baseline[0] == _native_state(document._value)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +372,8 @@ def call_operation(
     named arguments before calling any winner and uses the declared result
     contract for lossless wire conversion. Published implementations are
     trusted Python read operations. Receiver failures occupy their original
-    position, with no fallback to a lower-priority declaration.
+    position, with no fallback to a lower-priority declaration. Detected
+    document edits invalidate the batch; trusted Python writes are not rolled back.
 
     :raises ValueError: For an unavailable ID, invalid selection or cardinality.
     :raises TypeError: For invalid document, selection or named arguments.
@@ -291,6 +383,8 @@ def call_operation(
         raise TypeError("operation calls require a bound document")
     if type(operation_id) is not str:
         raise TypeError("operation ID must be a string")
+    if type(many) is not bool:
+        raise TypeError("many must be a bool")
     snapshot = _snapshot(document)
     if snapshot is None:
         raise ValueError(f"no published operation {operation_id!r} in this binding")
@@ -343,9 +437,12 @@ def call_operation(
     if not any(isinstance(call, _Call) for call in calls):
         spec.validate_arguments(arguments)
 
+    containers_current = _container_freshness(document)
     items = []
     for call in calls:
         items.append(call.invoke() if isinstance(call, _Call) else call)
         if not current():
             raise PyXSDError("operation changed the bound document; revalidate before reusing it")
+    if containers_current is not None and not containers_current():
+        raise PyXSDError("operation changed the bound document; revalidate before reusing it")
     return OperationBatch(operation_id, tuple(items), total, True)
