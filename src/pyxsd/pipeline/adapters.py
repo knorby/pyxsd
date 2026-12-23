@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
-from typing import ClassVar, Protocol, TypeVar, runtime_checkable
+from typing import ClassVar, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import pyxsd as _pyxsd
 import pyxsd.pipeline as _pipeline
@@ -33,6 +35,55 @@ __all__ = [
 ]
 
 _EMPTY_BUDGETS: tuple[()] = ()
+# Keep Python 3.15's dataclass inspection from triggering lazy imports.
+_OptionalDocument: TypeAlias = "_pyxsd.Document | None"
+_OptionalExtensionValidation: TypeAlias = "_pyxsd.ExtensionValidation | None"
+
+
+def _freeze_extension_builder(extensions: object, extension_policy: object = None) -> object:
+    """Return an owned, immutable-content selection carrying its effective policy."""
+    if extensions is None and extension_policy is None:
+        return None
+    from pyxsd.extension_policy import _resolve_policy
+    from pyxsd.extensions import Extensions
+
+    if extensions is not None and not isinstance(extensions, Extensions):
+        raise TypeError("extensions must be an Extensions value or None")
+    policy = _resolve_policy(extension_policy, builder=extensions)  # type: ignore[arg-type]
+    frozen = Extensions(extension_policy=policy)
+    if extensions is not None:
+        frozen.include(extensions)
+    return frozen
+
+
+def _extension_payload(value: object) -> object:
+    if isinstance(value, tuple):
+        return [_extension_payload(item) for item in value]
+    return value
+
+
+def _extension_choice_digest(extensions: object) -> str | None:
+    """Hash a frozen selection's declarations and effective policy."""
+    if extensions is None:
+        return None
+    from pyxsd.extensions import Extensions
+
+    if not isinstance(extensions, Extensions):
+        raise TypeError("extensions must be an Extensions value or None")
+    inventory = extensions.describe().to_manifest()
+    policy = extensions.extension_policy
+    policy_data = None
+    if policy is not None:
+        policy_data = {
+            item.name: _extension_payload(getattr(policy, item.name)) for item in fields(policy)
+        }
+    payload = json.dumps(
+        {"inventory": inventory, "policy": policy_data},
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -312,7 +363,9 @@ class ValidationOutcome:
     :attr:`~pyxsd.pipeline.values.Validity.INVALID`.
     ``report`` and any ``validated_view`` must have their exact declared
     types. An occurrence may be an exact :class:`Occurrence` or
-    :class:`ImportedOccurrence`. Invalid types raise :exc:`TypeError`;
+    :class:`ImportedOccurrence`. ``validation`` optionally retains the
+    independent additive stage result attached to the native document.
+    Invalid types raise :exc:`TypeError`;
     :attr:`~pyxsd.pipeline.values.Validity.NOT_EVALUATED` raises :exc:`ValueError`.
     """
 
@@ -323,6 +376,7 @@ class ValidationOutcome:
     validated_view: ValidatedXdmView | None = field(default=None, kw_only=True)
     binding: object | None = field(default=None, kw_only=True)
     occurrence: Occurrence | None = field(default=None, kw_only=True)
+    validation: _OptionalExtensionValidation = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         _check_validity(self.validity)
@@ -330,6 +384,11 @@ class ValidationOutcome:
             raise TypeError("report must be a ValidationReport")
         _check_view(self.validated_view, "validated_view")
         _check_occurrence(self.occurrence)
+        if self.validation is not None:
+            from pyxsd.extension_validation import ExtensionValidation
+
+            if type(self.validation) is not ExtensionValidation:
+                raise TypeError("validation must be an ExtensionValidation or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,9 +396,11 @@ class BindingView:
     """A named binding and the validation action from which it was produced.
 
     The binding value is retained untouched, including for an invalid result.
-    Names must be non-empty; the optional validated view must have the exact
-    declared type. Invalid field types raise :exc:`TypeError`; an empty name
-    or :attr:`~pyxsd.pipeline.values.Validity.NOT_EVALUATED` raises :exc:`ValueError`.
+    ``bound_document`` optionally retains the checked native document whose
+    root is ``value``. Names must be non-empty; the optional validated view
+    must have the exact declared type. Invalid field types raise
+    :exc:`TypeError`; an empty name, a mismatched root, or
+    :attr:`~pyxsd.pipeline.values.Validity.NOT_EVALUATED` raises :exc:`ValueError`.
     """
 
     name: str
@@ -347,6 +408,7 @@ class BindingView:
     validity: Validity
     source_action: str
     validated_view: ValidatedXdmView | None = field(default=None, kw_only=True)
+    bound_document: _OptionalDocument = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _nonempty_string(self.name, "name"))
@@ -355,6 +417,13 @@ class BindingView:
             self, "source_action", _nonempty_string(self.source_action, "source_action")
         )
         _check_view(self.validated_view, "validated_view")
+        if self.bound_document is not None:
+            from pyxsd.document import Document
+
+            if not isinstance(self.bound_document, Document):
+                raise TypeError("bound_document must be a Document or None")
+            if self.value is not self.bound_document.root:
+                raise ValueError("value must be bound_document.root")
 
 
 @runtime_checkable

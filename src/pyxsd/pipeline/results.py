@@ -8,6 +8,7 @@ from enum import StrEnum, auto
 from types import MappingProxyType
 from typing import TypeAlias, cast
 
+import pyxsd as _pyxsd
 import pyxsd.pipeline as _pipeline
 from pyxsd.pipeline.adapters import BindingView, ValidationReport
 from pyxsd.pipeline.documents import OccurrenceSet, PipelineDocument, ValidatedXdmView
@@ -27,6 +28,7 @@ _EMPTY_REPORT = ValidationReport()
 # Python 3.15 dataclasses inspect leading qualified names for ClassVar and
 # InitVar. Keep the receipt reference lazy during that inspection.
 _OptionalReceipt: TypeAlias = "_pipeline.SinkReceipt | None"
+_OptionalExtensionValidation: TypeAlias = "_pyxsd.ExtensionValidation | None"
 
 
 class ActionStatus(StrEnum):
@@ -76,6 +78,17 @@ def _binding_views(value: object, field: str) -> tuple[BindingView, ...]:
         if type(entry) is not BindingView:
             raise TypeError(f"{field} must contain BindingView values")
     return cast(tuple[BindingView, ...], entries)
+
+
+def _validation_slots(value: object, field: str) -> tuple[_OptionalExtensionValidation, ...]:
+    entries = _items(value, field)
+    if any(entry is not None for entry in entries):
+        from pyxsd.extension_validation import ExtensionValidation
+
+        for entry in entries:
+            if entry is not None and type(entry) is not ExtensionValidation:
+                raise TypeError(f"{field} must contain ExtensionValidation or None values")
+    return cast(tuple[_OptionalExtensionValidation, ...], entries)
 
 
 def _attempts(value: object, field: str) -> tuple[FallbackAttempt, ...]:
@@ -218,9 +231,10 @@ class ActionResult:
     its adapter; a validation, import, or bind with zero occurrences, a group,
     and a fallback complete without an adapter call of their own.
 
-    ``report`` is the common projected report. ``native_reports`` and
-    ``views`` keep one slot per fan-out outcome in order, with ``None`` for an
-    outcome that produced no native report or view. ``binding`` is set only
+    ``report`` is the common projected report. ``native_reports``,
+    ``views`` and ``validations`` keep one slot per fan-out outcome in order,
+    with ``None`` for an outcome that produced no native report, view, or
+    independent extension validation. ``binding`` is set only
     when exactly one binding was produced, while ``bindings`` keeps all of
     them. ``occurrences`` holds the set produced by a select or import action,
     or the occurrences forwarded by a validation action.
@@ -237,6 +251,7 @@ class ActionResult:
     report: ValidationReport
     native_reports: tuple[object, ...]
     views: tuple[ValidatedXdmView | None, ...]
+    validations: tuple[_OptionalExtensionValidation, ...]
     binding: BindingView | None
     bindings: tuple[BindingView, ...]
     occurrences: OccurrenceSet | None
@@ -254,6 +269,7 @@ class ActionResult:
         report: ValidationReport = _EMPTY_REPORT,
         native_reports: Iterable[object] = (),
         views: Iterable[ValidatedXdmView | None] = (),
+        validations: Iterable[_OptionalExtensionValidation] = (),
         binding: BindingView | None = None,
         bindings: Iterable[BindingView] = (),
         occurrences: OccurrenceSet | None = None,
@@ -296,6 +312,7 @@ class ActionResult:
         object.__setattr__(self, "report", report)
         object.__setattr__(self, "native_reports", _items(native_reports, "native_reports"))
         object.__setattr__(self, "views", _view_slots(views, "views"))
+        object.__setattr__(self, "validations", _validation_slots(validations, "validations"))
         object.__setattr__(self, "binding", binding)
         object.__setattr__(self, "bindings", copied_bindings)
         object.__setattr__(self, "occurrences", occurrences)
@@ -377,6 +394,7 @@ class PipelineResult:
     report: ValidationReport
     native_reports: Mapping[str, tuple[object, ...]]
     views: Mapping[str, tuple[ValidatedXdmView | None, ...]]
+    validations: Mapping[str, tuple[_OptionalExtensionValidation, ...]]
     bindings: Mapping[str, BindingView]
     outputs: Mapping[str, OutputArtifact]
     provenance: RunProvenance
@@ -394,6 +412,7 @@ class PipelineResult:
         bindings: Mapping[str, BindingView],
         outputs: Mapping[str, OutputArtifact],
         provenance: RunProvenance,
+        validations: Mapping[str, Iterable[_OptionalExtensionValidation]] | None = None,
     ) -> None:
         if type(validity) is not Validity:
             raise TypeError("validity must be a Validity")
@@ -419,6 +438,13 @@ class PipelineResult:
         for key, entries in _mapping(views, "views").items():
             copied_views[_name(key, "views key")] = _view_slots(entries, "views value")
 
+        copied_validations: dict[str, tuple[_OptionalExtensionValidation, ...]] = {}
+        if validations is not None:
+            for key, entries in _mapping(validations, "validations").items():
+                copied_validations[_name(key, "validations key")] = _validation_slots(
+                    entries, "validations value"
+                )
+
         copied_bindings: dict[str, BindingView] = {}
         for key, binding in _mapping(bindings, "bindings").items():
             name = _name(key, "bindings key")
@@ -442,6 +468,7 @@ class PipelineResult:
         object.__setattr__(self, "report", report)
         object.__setattr__(self, "native_reports", MappingProxyType(copied_reports))
         object.__setattr__(self, "views", MappingProxyType(copied_views))
+        object.__setattr__(self, "validations", MappingProxyType(copied_validations))
         object.__setattr__(self, "bindings", MappingProxyType(copied_bindings))
         object.__setattr__(self, "outputs", MappingProxyType(dict(sorted(copied_outputs.items()))))
         object.__setattr__(self, "provenance", provenance)

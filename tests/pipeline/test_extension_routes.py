@@ -60,6 +60,7 @@ CONVERTED = FormatRef(
 class Provider:
     def __init__(self):
         self.probes = 0
+        self.transforms = []
 
     def probe(self, context):
         self.probes += 1
@@ -70,8 +71,23 @@ class Provider:
     def supports_transport(self, transport, policy):
         return transport == "in-process"
 
-    def transform(self, *args, **kwargs):
-        pytest.fail("selection must be checked before constructing a provider transform")
+    def transform(self, record, *, resources, context):
+        calls = self.transforms
+        output_format = context.output_format
+
+        class Adapter:
+            adapter_id = "test.provider"
+            config_digest = None
+
+            def transform(self, input, context):
+                calls.append(context.action_id)
+                return input.document.replace_xdm(
+                    input.document.xdm,
+                    action_id=context.action_id,
+                    format=output_format,
+                )
+
+        return Adapter()
 
 
 def setup(catalog, *, policy=None):
@@ -137,13 +153,13 @@ def test_blocked_implementation_cannot_substitute_another(tmp_path):
     assert provider.probes == probes
 
 
-def test_compile_rejects_selected_extensions_before_invoking_adapters(tmp_path):
+def test_compile_materializes_selected_extensions_without_side_effects(tmp_path):
     pipeline, document, _provider = setup(make_catalog(tmp_path))
     profile = CatalogId.parse(PROFILE)
     for mode in ("report", "enforce"):
         policy = ExtensionPolicy(collections=(KEY,), extension_validation=mode)
-        with pytest.raises(PlanDefinitionError, match="extension-aware validation adapters"):
-            pipeline.compile(profile, document=document, extension_policy=policy)
+        plan = pipeline.compile(profile, document=document, extension_policy=policy)
+        assert pipeline.run(plan, document).validity == "valid"
     plain = pipeline.compile(profile, document=document)
     assert pipeline.run(plain, document, extension_policy="off").validity == "valid"
     with pytest.raises(PlanDefinitionError, match="catalog-compiled profile"):
@@ -207,13 +223,14 @@ def test_on_demand_selected_route_acquires_only_its_extension_content(tmp_path):
         store=VerifiedResourceStore(ResourceCache(tmp_path / "run-cache")),
         fetch_mode=FetchMode.ON_DEMAND,
     )
-    pipeline, document, _ = setup(catalog, policy=policy)
+    pipeline, document, provider = setup(catalog, policy=policy)
     (selected,) = pipeline.routes(
         document, FORMAT, source=FORMAT, formula=FORMULA, implementation=SECOND
     ).blocked
     assert transport.requests == []
-    with pytest.raises(PlanDefinitionError, match="extension-aware validation adapters"):
-        pipeline.run_route(selected, document)
+    result = pipeline.run_route(selected, document)
+    assert result.validity == "valid"
+    assert provider.transforms
     assert transport.requests == [url]
 
 
@@ -230,8 +247,9 @@ def test_generic_route_identity_uses_catalog_profile_selection(tmp_path):
     assert first.id != second.id
     with pytest.raises(RoutePlanningError, match="does not match"):
         pipeline.run_route(second, document, extension_policy="off")
-    with pytest.raises(PlanDefinitionError, match="extension-aware validation adapters"):
-        pipeline.run_route(second, document)
+    result = pipeline.run_route(second, document)
+    assert result.validity == "valid"
+    assert provider.transforms
     probes = provider.probes
     blocked = pipeline.routes(document, CONVERTED, source=FORMAT, extension_policy=selected)
     assert (

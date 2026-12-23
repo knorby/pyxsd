@@ -531,3 +531,55 @@ def test_sink_only_authoritative_profile_keeps_real_sink_as_root(association_sce
     )
     assert plan.terminal == "association-0001"
     assert plan.nodes["save"].destination == "file"
+
+
+def test_profile_extension_selection_survives_association_combination(
+    association_scenario, tmp_path
+):
+    from pyxsd import ExtensionInventory, ExtensionPolicy
+    from pyxsd.catalog import CatalogId, ResolvedExtensions
+
+    invoice, make_profile, policy, tracking = association_scenario
+    (tmp_path / "profile.toml").write_text(
+        """
+catalog_version = 1
+namespace = "demo"
+manifest_revision = "1"
+[profiles.invoice]
+revision = "1"
+source_format = "format/doc@1"
+actions = [{ id = "ubl", kind = "validate", schema = "schema/ubl@1" }]
+""",
+        encoding="utf-8",
+    )
+    catalog = Catalog.load(
+        [
+            FileCatalogSource(tmp_path / "catalog.toml"),
+            FileCatalogSource(tmp_path / "profile.toml"),
+        ]
+    )
+    policy = CatalogResourcePolicy(
+        catalog, tracking, store=VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    )
+    document = invoice(b'<?xml-model href="hint.xsd"?>')
+    profile = make_profile("ubl")
+    program = AssociationCompiler(resource_policy=policy).compile(
+        document,
+        profile=profile,
+        settings=SETTINGS,
+    )
+    row = ResolvedExtensions(
+        target=CatalogId.parse("catalog:demo/schema/ubl@1"),
+        binding="xsd",
+        policy=ExtensionPolicy(operations="off", extension_validation="off"),
+        collections=(),
+        claims=(),
+        inventory=ExtensionInventory((), (), ()),
+        owners=(profile.base_id,),
+        action="ubl",
+    )
+    plan = AssociationPlanCompiler(resource_policy=policy).compile(
+        program, document=document, extensions=(row,)
+    )
+    assert plan._extension_selection is not None
+    assert plan._extension_selection.rows == (row,)

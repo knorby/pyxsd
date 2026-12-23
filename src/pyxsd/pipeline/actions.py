@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import BytesIO
 from types import MappingProxyType
-from typing import IO, TYPE_CHECKING, ClassVar, Literal, Protocol, TypeVar, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeVar, cast
 
 from pyxsd.associations.compiler import _document_and_base
 from pyxsd.associations.model import (
@@ -60,7 +61,10 @@ from pyxsd.resource_policy import (
 )
 
 if TYPE_CHECKING:
+    from pyxsd.catalog.extension_resolution import ResolvedExtensions
     from pyxsd.catalog.registry import Catalog
+    from pyxsd.extension_policy import ExtensionPolicy, _PolicyInput
+    from pyxsd.extensions import Extensions
     from pyxsd.pipeline.adapters import (
         BindingAdapter,
         ImportAdapter,
@@ -81,19 +85,34 @@ class SchemaFactory(Protocol):
         options: Mapping[str, NativeValue],
         resource_policy: ResourcePolicy,
         document: PipelineDocument,
+        extensions: Extensions | None = None,
+        extension_policy: ExtensionPolicy | None = None,
     ) -> ValidatorAdapter: ...
 
 
 class ImportFactory(Protocol):
     """Construct an importer from its action and native ``options``."""
 
-    def __call__(self, *, action: ActionSpec) -> ImportAdapter: ...
+    def __call__(
+        self,
+        *,
+        action: ActionSpec,
+        extensions: Extensions | None = None,
+        extension_policy: ExtensionPolicy | None = None,
+    ) -> ImportAdapter: ...
 
 
 class BindingFactory(Protocol):
     """Construct a binding adapter with its optional compiled selector."""
 
-    def __call__(self, *, action: ActionSpec, selector: XPathSelector | None) -> BindingAdapter: ...
+    def __call__(
+        self,
+        *,
+        action: ActionSpec,
+        selector: XPathSelector | None,
+        extensions: Extensions | None = None,
+        extension_policy: ExtensionPolicy | None = None,
+    ) -> BindingAdapter: ...
 
 
 class TransformFactory(Protocol):
@@ -167,6 +186,8 @@ def _xsd(
     options: Mapping[str, NativeValue],
     resource_policy: ResourcePolicy,
     document: PipelineDocument,
+    extensions: Extensions | None = None,
+    extension_policy: ExtensionPolicy | None = None,
 ) -> ValidatorAdapter:
     from pyxsd.pipeline.native import XsdValidator
     from pyxsd.schema import Schema
@@ -175,11 +196,16 @@ def _xsd(
     version = options.get("xsd_version", "1.1")
     if version not in ("1.0", "1.1"):
         raise PlanDefinitionError("xsd_version must be '1.0' or '1.1'")
+    extra: dict[str, object] = {}
+    if extensions is not None or extension_policy is not None:
+        extra["extensions"] = extensions
+        extra["extension_policy"] = extension_policy
     with _SchemaStream(resource) as stream:
         schema = Schema.compile(
             cast("IO[str]", stream),
             xsd_version=cast('Literal["1.0", "1.1"]', version),
             resource_policy=resource_policy,
+            **extra,  # type: ignore[arg-type]
         )
     return XsdValidator(schema)
 
@@ -191,17 +217,24 @@ def _relaxng(syntax: str) -> SchemaFactory:
         options: Mapping[str, NativeValue],
         resource_policy: ResourcePolicy,
         document: PipelineDocument,
+        extensions: Extensions | None = None,
+        extension_policy: ExtensionPolicy | None = None,
     ) -> ValidatorAdapter:
         from pyxsd.pipeline.native import RelaxNgValidator
         from pyxsd.relaxng import RelaxNGSchema
         from pyxsd.relaxng.schema import SchemaSyntax
 
         _options(options, {}, "relaxng")
+        extra: dict[str, object] = {}
+        if extensions is not None or extension_policy is not None:
+            extra["extensions"] = extensions
+            extra["extension_policy"] = extension_policy
         with _SchemaStream(resource) as stream:
             schema = RelaxNGSchema.compile(
                 stream,
                 syntax=cast("SchemaSyntax", syntax),
                 resource_policy=resource_policy,
+                **extra,  # type: ignore[arg-type]
             )
         return RelaxNgValidator(schema)
 
@@ -280,10 +313,14 @@ def _schematron(
     options: Mapping[str, NativeValue],
     resource_policy: ResourcePolicy,
     document: PipelineDocument,
+    extensions: Extensions | None = None,
+    extension_policy: ExtensionPolicy | None = None,
 ) -> ValidatorAdapter:
     from pyxsd.pipeline.native import SchematronValidator
     from pyxsd.schematron import SchematronSchema
 
+    if extensions is not None or extension_policy is not None:
+        raise PlanDefinitionError("schematron does not support extension selections")
     remaining = dict(options)
     limits = _schematron_limits(remaining.pop("limits")) if "limits" in remaining else None
     _options(
@@ -336,9 +373,13 @@ def _nvdl(
     options: Mapping[str, NativeValue],
     resource_policy: ResourcePolicy,
     document: PipelineDocument,
+    extensions: Extensions | None = None,
+    extension_policy: ExtensionPolicy | None = None,
 ) -> ValidatorAdapter:
     from pyxsd.nvdl import compile as compile_nvdl
 
+    if extensions is not None or extension_policy is not None:
+        raise PlanDefinitionError("nvdl does not support extension selections")
     _options(options, {}, "nvdl")
     with _SchemaStream(resource) as stream:
         program = compile_nvdl(stream, resource_policy=resource_policy)
@@ -351,20 +392,33 @@ def _json_schema(
     options: Mapping[str, NativeValue],
     resource_policy: ResourcePolicy,
     document: PipelineDocument,
+    extensions: Extensions | None = None,
+    extension_policy: ExtensionPolicy | None = None,
 ) -> ValidatorAdapter:
     from pyxsd.pipeline.native import JsonSchemaValidator
 
     _options(options, {"format_assertion": bool, "format_typing": bool}, "json-schema")
+    extra: dict[str, object] = {}
+    if extensions is not None or extension_policy is not None:
+        extra["extensions"] = extensions
+        extra["extension_policy"] = extension_policy
     return JsonSchemaValidator(
         resource.content.decode("utf-8-sig"),
         base_uri=resource.source_id,
         format_assertion=cast(bool, options.get("format_assertion", False)),
         format_typing=cast(bool, options.get("format_typing", False)),
+        **extra,  # type: ignore[arg-type]
     )
 
 
 def _native_binding(language: str) -> BindingFactory:
-    def bind(*, action: ActionSpec, selector: XPathSelector | None) -> BindingAdapter:
+    def bind(
+        *,
+        action: ActionSpec,
+        selector: XPathSelector | None,
+        extensions: Extensions | None = None,
+        extension_policy: ExtensionPolicy | None = None,
+    ) -> BindingAdapter:
         from pyxsd.pipeline.native import RelaxNgBinding, XsdBinding
 
         if selector is not None:
@@ -399,6 +453,42 @@ def _factory(table: Mapping[str, _Factory], key: str, category: str, action_id: 
         return table[key]
     except KeyError:
         raise PlanDefinitionError(f"{action_id!r}: unknown {category} {key!r}") from None
+
+
+def _call_factory(
+    factory: object,
+    action_id: str,
+    category: str,
+    kwargs: dict[str, object],
+    *,
+    extensions: object = None,
+    extension_policy: object = None,
+) -> object:
+    """Call a trusted factory, requiring opt-in for an active selection."""
+    if extensions is None and extension_policy is None:
+        return factory(**kwargs)  # type: ignore[operator]
+    try:
+        signature = inspect.signature(factory)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise PlanDefinitionError(
+            f"{action_id!r}: {category} factory cannot accept an extension selection"
+        ) from None
+    parameters = signature.parameters
+    var_keyword = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+    if not var_keyword and "extensions" not in parameters:
+        raise PlanDefinitionError(
+            f"{action_id!r}: {category} factory does not accept an extension selection"
+        )
+    if var_keyword:
+        return factory(  # type: ignore[operator]
+            **kwargs, extensions=extensions, extension_policy=extension_policy
+        )
+    kwargs["extensions"] = extensions
+    if "extension_policy" in parameters:
+        kwargs["extension_policy"] = extension_policy
+    return factory(**kwargs)  # type: ignore[operator]
 
 
 def _resolve_action_record(
@@ -523,6 +613,33 @@ class _DraftAdapter:
     adapter_id = "pyxsd.profile.draft"
 
 
+@dataclass(frozen=True, slots=True)
+class _ExtensionImportGuard:
+    adapter: ImportAdapter
+
+    @property
+    def adapter_id(self) -> str:
+        return self.adapter.adapter_id
+
+    @property
+    def config_digest(self) -> str | None:
+        return self.adapter.config_digest
+
+    def import_occurrence(self, occurrence: Any, context: AdapterContext) -> Any:
+        from pyxsd.pipeline.adapters import ImportOutcome
+
+        outcome = self.adapter.import_occurrence(occurrence, context)
+        if type(outcome) is ImportOutcome and (
+            outcome.native is None or not hasattr(outcome.native, "validation")
+        ):
+            raise AdapterExecutionError(
+                "the selected native import did not retain a native document",
+                adapter_id=self.adapter_id,
+                reason="shape",
+            )
+        return outcome
+
+
 def _unique_id(used: set[str], name: str) -> str:
     while name in used:
         name = f"_{name}"
@@ -611,11 +728,15 @@ class _ProfileActions:
         resource_policy: CatalogResourcePolicy,
         actions: ActionAdapterRegistry,
         document: PipelineDocument,
+        extensions: tuple[ResolvedExtensions, ...] = (),
+        extension_policy: _PolicyInput = None,
     ) -> None:
         self.profile = profile
         self.policy = resource_policy
         self.actions = actions
         self.document = document
+        self.extensions = tuple(extensions)
+        self.extension_policy_input = extension_policy
         self.specs = _flatten(profile.actions)
         self.builder = _Graph(set(self.specs))
         self.materialize: dict[str, Callable[[], object]] = {}
@@ -627,10 +748,127 @@ class _ProfileActions:
         self.pending_gates: list[ActionSpec] = []
         self.auto_gates: list[tuple[str, str]] = []
         self.draft = _DraftAdapter()
+        self.validate_extensions: dict[str, ResolvedExtensions] = {}
+        self.import_extensions: dict[str, ResolvedExtensions] = {}
+        self._extension_builders: dict[str, object] = {}
 
     def record(self, ref: str | CatalogRef, kind: type[_Record], action_id: str) -> _Record:
         return _resolve_action_record(
             self.policy.catalog, ref, kind, action_id, namespace=self.profile.base_id.namespace
+        )
+
+    def _bind_extension_rows(self) -> None:
+        from pyxsd.catalog.extension_resolution import ResolvedExtensions
+
+        aliases: dict[str, str] = {}
+        for action in self.specs.values():
+            if action.kind == "bind":
+                source = _text(action, "from")
+                aliases[action.id] = source
+                name = _text(action, "name")
+                if name:
+                    aliases.setdefault(name, source)
+        for row in self.extensions:
+            if not isinstance(row, ResolvedExtensions):
+                raise TypeError("extensions must contain ResolvedExtensions values")
+            action_id = row.action
+            if action_id is None:
+                matches = [
+                    action.id
+                    for action in self.specs.values()
+                    if action.kind == "validate"
+                    and str(self.schemas[action.id].id) == str(row.target)
+                ]
+                if len(matches) != 1:
+                    raise PlanDefinitionError(
+                        f"extension selection for {row.target} does not identify one validation action"
+                    )
+                action_id = matches[0]
+            else:
+                action_id = aliases.get(action_id, action_id)
+                if action_id not in self.specs:
+                    raise PlanDefinitionError(f"unknown extension action {row.action!r}")
+            action = self.specs[action_id]
+            if action.kind == "import":
+                if row.binding is not None and row.binding not in ("json", "toml", "yaml"):
+                    raise PlanDefinitionError(
+                        f"{action_id!r}: import extension binding {row.binding!r} is not native"
+                    )
+                self.import_extensions[action_id] = row
+                continue
+            if action.kind != "validate":
+                raise PlanDefinitionError(
+                    f"{action_id!r}: extension selection requires a validation action"
+                )
+            schema = self.schemas[action_id]
+            if row.target != schema.id:
+                raise PlanDefinitionError(
+                    f"{action_id!r}: extension selection targets {row.target}, not {schema.id}"
+                )
+            compatible = {
+                "xsd": {"xsd", "xml"},
+                "rng": {"rng", "xml"},
+                "rnc": {"rng", "xml"},
+                "json-schema": {"json"},
+            }.get(schema.language)
+            if compatible is None:
+                raise PlanDefinitionError(
+                    f"{action_id!r}: schema language {schema.language!r} does not support extension selections"
+                )
+            if row.binding is not None and row.binding not in compatible:
+                raise PlanDefinitionError(
+                    f"{action_id!r}: extension selection binding {row.binding!r} is incompatible with {schema.language!r}"
+                )
+            previous = self.validate_extensions.get(action_id)
+            if previous is not None:
+                if (previous.target, previous.binding, previous.policy) != (
+                    row.target,
+                    row.binding,
+                    row.policy,
+                ):
+                    raise PlanDefinitionError(f"{action_id!r}: conflicting extension selections")
+                continue
+            self.validate_extensions[action_id] = row
+
+    def _extension_builder(self, action_id: str) -> Extensions | None:
+        if action_id in self._extension_builders:
+            return cast("Extensions | None", self._extension_builders[action_id])
+        row = self.validate_extensions.get(action_id)
+        if row is None:
+            return None
+        catalog = self.policy.catalog
+        if not row.owners:
+            kwargs: dict[str, object] = {"extension_policy": row.policy}
+            if row.binding is not None:
+                kwargs["binding"] = row.binding
+            builder = catalog.extensions_for(row.target, **kwargs)  # type: ignore[arg-type]
+        else:
+            from pyxsd.catalog.overlays import ExtensionScope
+
+            profile_ref = self.profile if row.overlay_sha256 is not None else row.owners[0]
+            builder = catalog.extensions_for(
+                ExtensionScope(profile_ref, action_id, row.implementations),
+                extension_policy=row.policy,
+            )
+        self._extension_builders[action_id] = builder
+        return builder
+
+    def _import_builder(self, action_id: str) -> Extensions | None:
+        row = self.import_extensions.get(action_id)
+        if row is None:
+            return None
+        kwargs: dict[str, object] = {"extension_policy": row.policy}
+        if row.binding is not None:
+            kwargs["binding"] = row.binding
+        builder = self.policy.catalog.extensions_for(row.target, **kwargs)  # type: ignore[arg-type]
+        self._extension_builders[action_id] = builder
+        return builder
+
+    def _with_plan_extensions(self, plan: ProcessingPlan) -> ProcessingPlan:
+        if not self.extensions or any(not row.owners for row in self.extensions):
+            return plan
+        return plan._with_extension_selection(
+            self.policy.catalog, self.profile, self.extension_policy_input, self.extensions
         )
 
     def compile(
@@ -677,6 +915,7 @@ class _ProfileActions:
             if name not in self.ports:
                 raise PlanDefinitionError(f"declared binding {name!r} has no bind action")
 
+        self._bind_extension_rows()
         for action in self.specs.values():
             self.add(action, source_format)
         optional = {
@@ -690,14 +929,14 @@ class _ProfileActions:
         if not materialize:
             # Planning inspects the graph without fetching schema resources or
             # invoking adapter factories; draft adapters mark unmaterialized nodes.
-            return draft
+            return self._with_plan_extensions(draft)
         nodes = dict(draft.nodes)
         for action_id, factory in self.materialize.items():
             node = cast(
                 "BindNode | ImportNode | SinkNode | TransformNode | ValidateNode", nodes[action_id]
             )
             nodes[action_id] = replace(node, adapter=factory())
-        return ProcessingPlan(nodes, draft.terminal)
+        return self._with_plan_extensions(ProcessingPlan(nodes, draft.terminal))
 
     def add(self, action: ActionSpec, source_format: FormatRecord) -> None:
         action_id = action.id
@@ -717,7 +956,26 @@ class _ProfileActions:
             source = self.select(action, source=self.source(action))
             self.builder.import_occurrences(action_id, source=source, using=self.draft)
             self.import_id = action_id
-            self.materialize[action_id] = lambda: factory(action=action)
+            builder = self._import_builder(action_id)
+
+            def create_import(
+                action: ActionSpec = action,
+                factory: ImportFactory = factory,
+                builder: Extensions | None = builder,
+            ) -> ImportAdapter:
+                adapter = _call_factory(
+                    factory,
+                    action.id,
+                    "import",
+                    {"action": action},
+                    extensions=builder,
+                    extension_policy=getattr(builder, "extension_policy", None),
+                )
+                if builder is not None:
+                    return _ExtensionImportGuard(cast("ImportAdapter", adapter))
+                return cast("ImportAdapter", adapter)
+
+            self.materialize[action_id] = create_import
         elif action.kind == "bind":
             source = _text(action, "from")
             self.builder.bind(action_id, source=source, using=self.draft)
@@ -762,6 +1020,7 @@ class _ProfileActions:
         record = self.record(schema.resource, ResourceRecord, action.id)
         with policy_compilation(self.policy, root_read=True):
             resource = self.policy.read(str(record.id), base=None, purpose="schema")
+        extensions = self._extension_builder(action.id)
         return _compile_schema(
             factory,
             resource,
@@ -772,6 +1031,8 @@ class _ProfileActions:
             resource_id=record.id,
             profile=self.profile,
             action=action,
+            extensions=extensions,
+            extension_policy=getattr(extensions, "extension_policy", None),
         )
 
     def binding(self, action: ActionSpec, source: str) -> BindingAdapter:
@@ -783,7 +1044,18 @@ class _ProfileActions:
             action.id,
         )
         selector = _selector(_text(action, "select")) if "select" in action.values else None
-        return factory(action=action, selector=selector)
+        extensions = self._extension_builder(source)
+        return cast(
+            "BindingAdapter",
+            _call_factory(
+                factory,
+                action.id,
+                "binding",
+                {"action": action, "selector": selector},
+                extensions=extensions,
+                extension_policy=getattr(extensions, "extension_policy", None),
+            ),
+        )
 
     def transform(self, action: ActionSpec, source_format: FormatRecord) -> None:
         source = self.source(action)
@@ -905,16 +1177,28 @@ def _compile_schema(
     profile: ResolvedProfile | None = None,
     action: ActionSpec | None = None,
     association: AssociationValidation | None = None,
+    extensions: Extensions | None = None,
+    extension_policy: ExtensionPolicy | None = None,
 ) -> _CompiledSchema:
-    adapter = factory(
-        resource=resource,
-        options=MappingProxyType(dict(options)),
-        resource_policy=policy,
-        document=document,
+    adapter = cast(
+        "ValidatorAdapter",
+        _call_factory(
+            factory,
+            action.id if action is not None else "schema",
+            "schema",
+            {
+                "resource": resource,
+                "options": MappingProxyType(dict(options)),
+                "resource_policy": policy,
+                "document": document,
+            },
+            extensions=extensions,
+            extension_policy=extension_policy,
+        ),
     )
     digest = sha256(resource.content).hexdigest()
     uri = resource.source_id if association is None else association.resolved_uri
-    components = (
+    components: tuple[object, ...] = (
         str(record_id),
         str(resource_id),
         uri,
@@ -924,6 +1208,10 @@ def _compile_schema(
         profile.overlay_sha256 if profile else None,
         association.namespace if association else None,
     )
+    if extensions is not None:
+        from pyxsd.pipeline.adapters import _extension_choice_digest
+
+        components = (*components, _extension_choice_digest(extensions))
     config = sha256(repr(components).encode()).hexdigest()
     return _CompiledSchema(
         adapter, config, record_id, resource_id, uri, digest, profile, action, association
@@ -943,12 +1231,20 @@ class ProfileCompiler:
         self.actions = ActionAdapterRegistry() if actions is None else actions
 
     def compile(
-        self, profile: ResolvedProfile, *, document: PipelineDocument, materialize: bool = True
+        self,
+        profile: ResolvedProfile,
+        *,
+        document: PipelineDocument,
+        materialize: bool = True,
+        extensions: tuple[ResolvedExtensions, ...] = (),
+        extension_policy: _PolicyInput = None,
     ) -> ProcessingPlan:
         """Build a checked plan. No adapter executes during compilation.
 
         With ``materialize=False`` the returned graph keeps draft adapters and
         no schema resource is read; route planning uses that form.
+        ``extensions`` supplies frozen per-action catalog selections and
+        ``extension_policy`` their originating choice for plan provenance.
         Gates with no following profile transform do not affect this plan.
         """
         return _ProfileActions(
@@ -956,6 +1252,8 @@ class ProfileCompiler:
             resource_policy=self.resource_policy,
             actions=self.actions,
             document=document,
+            extensions=extensions,
+            extension_policy=extension_policy,
         ).compile(materialize=materialize)
 
 
@@ -975,14 +1273,27 @@ class AssociationPlanCompiler:
         self.resource_policy = resource_policy
         self.actions = ActionAdapterRegistry() if actions is None else actions
 
-    def compile(self, program: AssociationProgram, *, document: PipelineDocument) -> ProcessingPlan:
+    def compile(
+        self,
+        program: AssociationProgram,
+        *,
+        document: PipelineDocument,
+        extensions: tuple[ResolvedExtensions, ...] = (),
+        extension_policy: _PolicyInput = None,
+    ) -> ProcessingPlan:
         """Reauthorize enabled resources and append validations in program order.
+
+        ``extensions`` supplies frozen per-action catalog selections for the
+        program's profile. Without a profile, a non-empty selection is
+        rejected.
 
         :raises PlanDefinitionError: An association ID collides with the profile.
         :raises pyxsd.associations.errors.AssociationResolutionError:
             A resource is denied, unavailable, or its identity changed.
         """
         profile = program.profile
+        if profile is None and extensions:
+            raise PlanDefinitionError("extension selections require a catalog profile")
         profile_ids = set(_flatten(profile.actions)) if profile is not None else set()
         ids = set(profile_ids)
         candidates: tuple[AssociationValidation | StylesheetCandidate, ...] = (
@@ -1008,6 +1319,8 @@ class AssociationPlanCompiler:
                 resource_policy=self.resource_policy,
                 actions=self.actions,
                 document=document,
+                extensions=extensions,
+                extension_policy=extension_policy,
             ).compile(has_appended_validations=bool(program.validations))
             if not program.validations:
                 self._verify_stylesheets(program, document)
@@ -1043,7 +1356,15 @@ class AssociationPlanCompiler:
             graph.validate(validation.id, using=adapter, source="input")
             roots.append(validation.id)
         self._verify_stylesheets(program, document)
-        return graph.build(graph.aggregate(roots))
+        result = graph.build(graph.aggregate(roots))
+        if profile is not None and extensions:
+            result = result._with_extension_selection(
+                cast(CatalogResourcePolicy, self.resource_policy).catalog,
+                profile,
+                extension_policy,
+                extensions,
+            )
+        return result
 
     def _verify_stylesheets(self, program: AssociationProgram, document: PipelineDocument) -> None:
         for candidate in program.stylesheets:

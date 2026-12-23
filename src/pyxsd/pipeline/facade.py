@@ -140,8 +140,8 @@ class Pipeline:
         with ``pyxsd.nvdl``.
 
         :raises ~pyxsd.pipeline.errors.PlanDefinitionError: A program is
-            compiled without a document, or selected extensions need
-            extension-aware adapters not provided by this pipeline.
+            compiled without a document, or an action factory cannot accept
+            a selected extension workflow.
         :raises ~pyxsd.pipeline.routes.RoutePlanningError: A catalog-backed
             source was compiled without a catalog, or a profile cannot be
             combined with independent association validations.
@@ -669,8 +669,28 @@ class Pipeline:
 
         if not isinstance(plan, _pipeline.ProcessingPlan):
             raise TypeError("plan must be a ProcessingPlan")
-        if extension_policy is not None and extension_policy != "off":
-            raise PlanDefinitionError("extension_policy requires a catalog-compiled profile")
+        selection = plan._extension_selection
+        if selection is not None or (extension_policy is not None and extension_policy != "off"):
+            from pyxsd.catalog.formulas import _profile_extensions
+            from pyxsd.catalog.lock import _extension_text
+
+            if selection is None:
+                raise PlanDefinitionError("extension_policy requires a catalog-compiled profile")
+            from pyxsd.catalog.errors import CatalogError
+
+            catalog = self._require_catalog()
+            try:
+                current = _profile_extensions(
+                    catalog,
+                    selection.profile,
+                    selection.policy if extension_policy is None else extension_policy,
+                )
+            except CatalogError as error:
+                raise PlanDefinitionError(
+                    f"the extension selection differs from the compiled plan: {error}"
+                ) from error
+            if _extension_text(catalog, current) != selection.evidence:
+                raise PlanDefinitionError("the extension selection differs from the compiled plan")
         return execute_plan(plan, document, resource_policy=self._policy, destinations=destinations)
 
     def _execute_candidate(self, candidate, document, *, destinations, context):
@@ -808,19 +828,26 @@ class Pipeline:
         from pyxsd.pipeline.routes import _prune
 
         base_plan = None
-        if context.formula is not None:
-            self._require_extension_adapters(context.formula.extensions)
         policy = None if setup is None else setup.policy
+        extensions = context.formula.extensions if context.formula is not None else None
         if context.program is not None:
             program = context.program
             if program.profile is None and context.profile is not None:
                 program = replace(program, profile=context.profile)
             base_plan = self._compile_program(
-                program, document, policy=policy, extension_policy=context.extension_policy
+                program,
+                document,
+                policy=policy,
+                extension_policy=context.extension_policy,
+                extensions=extensions,
             )
         elif context.profile is not None:
             base_plan = self._compile_profile(
-                context.profile, document, policy=policy, extension_policy=context.extension_policy
+                context.profile,
+                document,
+                policy=policy,
+                extension_policy=context.extension_policy,
+                extensions=extensions,
             )
         nodes = {}
         if base_plan is not None:
@@ -870,16 +897,9 @@ class Pipeline:
                 break
             node = candidate.plan.nodes[transform.source]
         plan = ProcessingPlan(_prune(nodes, candidate.plan.terminal), candidate.plan.terminal)
+        if base_plan is not None and base_plan._extension_selection is not None:
+            plan = plan._with_selection(base_plan._extension_selection)
         return plan, collector
-
-    @staticmethod
-    def _require_extension_adapters(rows) -> None:
-        from pyxsd.pipeline.errors import PlanDefinitionError
-
-        if rows:
-            raise PlanDefinitionError(
-                "the selected extension workflow needs extension-aware validation adapters"
-            )
 
     def _compile_profile(
         self,
@@ -888,17 +908,26 @@ class Pipeline:
         *,
         policy: CatalogResourcePolicy | None = None,
         extension_policy: _PolicyInput = None,
+        extensions=None,
     ):
         from pyxsd.catalog.formulas import _profile_extensions
         from pyxsd.pipeline.actions import ProfileCompiler
 
         policy = self._catalog_policy_required() if policy is None else policy
-        selection = _profile_extensions(policy.catalog, profile, extension_policy)
-        self._require_extension_adapters(selection)
+        selection = (
+            _profile_extensions(policy.catalog, profile, extension_policy)
+            if extensions is None
+            else tuple(extensions)
+        )
         return ProfileCompiler(
             resource_policy=policy,
             actions=self._actions_registry(),
-        ).compile(profile, document=document)
+        ).compile(
+            profile,
+            document=document,
+            extensions=selection,
+            extension_policy=extension_policy,
+        )
 
     def _compile_program(
         self,
@@ -907,22 +936,33 @@ class Pipeline:
         *,
         policy: CatalogResourcePolicy | None = None,
         extension_policy: _PolicyInput = None,
+        extensions=None,
     ):
         from pyxsd.catalog.formulas import _profile_extensions
         from pyxsd.pipeline.actions import AssociationPlanCompiler
         from pyxsd.pipeline.errors import PlanDefinitionError
 
+        selection: tuple = ()
         if program.profile is not None:
-            self._require_extension_adapters(
+            selection = (
                 _profile_extensions(self._require_catalog(), program.profile, extension_policy)
+                if extensions is None
+                else tuple(extensions)
             )
         elif extension_policy is not None and extension_policy != "off":
             raise PlanDefinitionError("extension_policy requires a catalog profile")
+        elif extensions:
+            raise PlanDefinitionError("extension selections require a catalog profile")
         self._check_program_terminal(program, document)
         return AssociationPlanCompiler(
             resource_policy=self._program_policy(program) if policy is None else policy,
             actions=self._actions_registry(),
-        ).compile(program, document=document)
+        ).compile(
+            program,
+            document=document,
+            extensions=selection,
+            extension_policy=extension_policy,
+        )
 
     def _check_program_terminal(self, program, document) -> None:
         profile = program.profile

@@ -98,6 +98,21 @@ def _combine_any(validities: list[Validity]) -> Validity:
     return Validity.NOT_EVALUATED
 
 
+def _effective_outcome_validity(outcome: ValidationOutcome) -> Validity:
+    """Combine the base stage with enforced additive rules for pipeline gates."""
+    validity = outcome.validity
+    validation = outcome.validation
+    if validation is None:
+        return validity
+    if validity is Validity.INVALID or validation.base_valid is False:
+        return Validity.INVALID
+    if validation.policy.extension_validation == "enforce" and validation.violation_count:
+        return Validity.INVALID
+    if validation.status == "stale" or validation.required_incomplete:
+        return Validity.NOT_EVALUATED
+    return validity
+
+
 def _failure_reason(cause: BaseException) -> str:
     message = _exception_text(cause)
     return f"{type(cause).__name__}: {message}" if message else type(cause).__name__
@@ -138,6 +153,7 @@ def _failed(
     report: ValidationReport | None = None,
     native_reports: Iterable[object] = (),
     views: Iterable[ValidatedXdmView | None] = (),
+    validations: Iterable[object] = (),
     occurrences: OccurrenceSet | None = None,
     bindings: Iterable[BindingView] = (),
 ) -> ActionResult:
@@ -149,6 +165,7 @@ def _failed(
         report=ValidationReport() if report is None else report,
         native_reports=native_reports,
         views=views,
+        validations=validations,  # type: ignore[arg-type]
         binding=binding_list[0] if len(binding_list) == 1 else None,
         bindings=binding_list,
         occurrences=occurrences,
@@ -253,6 +270,7 @@ class _Run:
         self._validation_occurrences: dict[str, tuple[Occurrence | None, ...]] = {}
         self._native_reports: dict[str, tuple[object, ...]] = {}
         self._views: dict[str, tuple[ValidatedXdmView | None, ...]] = {}
+        self._validations: dict[str, tuple[object, ...]] = {}
         self._binding_provenance: dict[str, DocumentProvenance] = {}
         self._receipts: dict[str, SinkReceipt] = {}
         self._post_action_ids = {
@@ -371,6 +389,7 @@ class _Run:
             cast("Mapping[str, BindingView]", bindings),
             outputs,
             self._provenance(),
+            validations=cast(Any, self._validations),
         )
 
     def _provenance(self) -> RunProvenance:
@@ -614,6 +633,7 @@ class _Run:
                         report=alternative_result.report,
                         native_reports=alternative_result.native_reports,
                         views=alternative_result.views,
+                        validations=alternative_result.validations,
                         attempts=attempts,
                     )
                 self._memo[node.id] = final
@@ -630,9 +650,11 @@ class _Run:
                 final = _blocked(node.id, dependency_result.node_id)
             else:
                 if isinstance(node, BindNode) and node.gates:
-                    blocked_upstream, blocking_gate = yield from self._gate_check(node.gates)
+                    blocked_upstream, blocking_gate, incomplete = yield from self._gate_check(
+                        node.gates
+                    )
                 else:
-                    blocked_upstream, blocking_gate = None, None
+                    blocked_upstream, blocking_gate, incomplete = None, None, None
                 if blocked_upstream is not None:
                     final = _blocked(node.id, blocked_upstream)
                 elif blocking_gate is not None:
@@ -642,6 +664,8 @@ class _Run:
                         Validity.NOT_EVALUATED,
                         reason=f"blocked by gate {blocking_gate!r} ({Validity.INVALID})",
                     )
+                elif incomplete is not None:
+                    self._raise_incomplete(node.id, incomplete)
                 else:
                     final = self._leaf_result(node, dependency_result)
 
@@ -770,6 +794,7 @@ class _Run:
         outcomes: list[ValidationOutcome] = []
         native_reports: list[object] = []
         views: list[ValidatedXdmView | None] = []
+        validations: list[object] = []
         occurrences: list[Occurrence | None] = []
         try:
             for input_ in inputs:
@@ -784,6 +809,7 @@ class _Run:
                 outcomes.append(outcome)
                 native_reports.append(outcome.native_report)
                 views.append(outcome.validated_view)
+                validations.append(outcome.validation)
                 occurrences.append(input_.occurrence)
         except (_AdapterFailure, _NodeFailure) as failure:
             forwarded = [occurrence for occurrence in occurrences if occurrence is not None]
@@ -792,6 +818,7 @@ class _Run:
             self._validation_occurrences[node.id] = tuple(occurrences)
             self._native_reports[node.id] = tuple(native_reports)
             self._views[node.id] = tuple(views)
+            self._validations[node.id] = tuple(validations)
             self._record(
                 node.id,
                 _failed(
@@ -800,25 +827,32 @@ class _Run:
                     report=_merge_reports(outcome.report for outcome in outcomes),
                     native_reports=native_reports,
                     views=views,
+                    validations=validations,
                     occurrences=partial_occurrences,
                 ),
             )
             raise
         if not outcomes:
             validity = Validity.NOT_EVALUATED
-        elif any(outcome.validity is Validity.INVALID for outcome in outcomes):
-            validity = Validity.INVALID
         else:
-            validity = Validity.VALID
+            effective = [_effective_outcome_validity(outcome) for outcome in outcomes]
+            if any(item is Validity.INVALID for item in effective):
+                validity = Validity.INVALID
+            elif any(item is Validity.NOT_EVALUATED for item in effective):
+                validity = Validity.NOT_EVALUATED
+            else:
+                validity = Validity.VALID
         reports = _merge_reports(outcome.report for outcome in outcomes)
         report_slots: tuple[object, ...] = tuple(native_reports)
         view_slots: tuple[ValidatedXdmView | None, ...] = tuple(views)
+        validation_slots: tuple[object, ...] = tuple(validations)
         forwarded = [occurrence for occurrence in occurrences if occurrence is not None]
         action_occurrences = OccurrenceSet(forwarded) if has_occurrences else None
         self._validation_views[node.id] = view_slots
         self._validation_occurrences[node.id] = tuple(occurrences)
         self._native_reports[node.id] = report_slots
         self._views[node.id] = view_slots
+        self._validations[node.id] = validation_slots
         return ActionResult(
             node.id,
             ActionStatus.EXECUTED,
@@ -826,6 +860,7 @@ class _Run:
             report=reports,
             native_reports=report_slots,
             views=view_slots,
+            validations=validation_slots,  # type: ignore[arg-type]
             occurrences=action_occurrences,
         )
 
@@ -892,6 +927,9 @@ class _Run:
             ActionStatus.EXECUTED,
             validity,
             report=_merge_reports(result.report for result in ordered),
+            validations=tuple(
+                validation for result in ordered for validation in result.validations
+            ),
         )
 
     def _binding_port(self, port: str, adapter_id: str) -> BindingView:
@@ -914,18 +952,41 @@ class _Run:
             )
         return view
 
+    @staticmethod
+    def _incomplete_validation(action: ActionResult) -> object | None:
+        for validation in action.validations:
+            if validation is not None and (
+                not validation.current
+                or validation.status == "stale"
+                or validation.required_incomplete
+            ):
+                return validation
+        return None
+
+    def _raise_incomplete(self, node_id: str, validation: object) -> None:
+        from pyxsd.extension_validation import ExtensionValidationIncompleteError
+
+        error = ExtensionValidationIncompleteError(
+            "extension validation is incomplete",
+            validation=validation,  # type: ignore[arg-type]
+        )
+        raise self._node_failure(node_id, error)
+
     def _gate_check(
         self, gates: tuple[str, ...]
-    ) -> Generator[str, Any, tuple[str | None, str | None]]:
+    ) -> Generator[str, Any, tuple[str | None, str | None, object | None]]:
         blocked_upstream = None
         blocking_gate = None
+        incomplete = None
         for gate_id in sorted(gates):
             action = yield gate_id
             if action.status is ActionStatus.BLOCKED and blocked_upstream is None:
                 blocked_upstream = action.node_id
             if action.validity is Validity.INVALID and blocking_gate is None:
                 blocking_gate = gate_id
-        return blocked_upstream, blocking_gate
+            if incomplete is None:
+                incomplete = self._incomplete_validation(action)
+        return blocked_upstream, blocking_gate, incomplete
 
     def _transform_gen(self, node: TransformNode) -> Generator[str, Any, ActionResult]:
         blocked_dependencies = []
@@ -936,7 +997,7 @@ class _Run:
         if blocked_dependencies:
             return _blocked(node.id, blocked_dependencies[0])
 
-        blocked_upstream, blocking_gate = yield from self._gate_check(node.gates)
+        blocked_upstream, blocking_gate, incomplete = yield from self._gate_check(node.gates)
         if blocked_upstream is not None:
             return _blocked(node.id, blocked_upstream)
         if blocking_gate is not None:
@@ -946,6 +1007,8 @@ class _Run:
                 Validity.NOT_EVALUATED,
                 reason=f"blocked by gate {blocking_gate!r} ({Validity.INVALID})",
             )
+        if incomplete is not None:
+            self._raise_incomplete(node.id, incomplete)
 
         if node.gates:
             for port in sorted(node.bindings):
@@ -981,6 +1044,18 @@ class _Run:
 
     def _sink_result(self, node: SinkNode) -> ActionResult:
         source = self.plan.nodes.get(node.source)
+        if isinstance(source, BindNode):
+            validation_action = self._actions[source.source]
+            incomplete = self._incomplete_validation(validation_action)
+            if incomplete is not None:
+                self._raise_incomplete(node.id, incomplete)
+            if validation_action.validity is Validity.INVALID:
+                return ActionResult(
+                    node.id,
+                    ActionStatus.BLOCKED,
+                    Validity.NOT_EVALUATED,
+                    reason=f"blocked by validation {source.source!r} (invalid)",
+                )
         document = None if isinstance(source, BindNode) else self._source_document(node.source)
         provenance = (
             self._binding_provenance.get(node.source) if document is None else document.provenance
