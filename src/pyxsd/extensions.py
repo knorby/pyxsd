@@ -16,6 +16,7 @@ from pyxsd._extension_selection import (
 )
 from pyxsd.exceptions import PyXSDError
 from pyxsd.namespaces import clark, local_name, local_part, namespace_of
+from pyxsd.operations import ExtensionInventory, _inventory, _is_operation
 from pyxsd.schema_context import active_report
 from pyxsd.validation import IssueSeverity, ValidationIssue, report_or_log
 
@@ -31,6 +32,12 @@ __all__ = [
 _TYPE_NAMES = ("SimpleType", "ComplexType")
 
 _PathCache = WeakKeyDictionary[Any, dict[str, Callable[[Any], bool]]]
+_KEYWORD_SELECTOR_ARGS = {
+    "for_element": ("fallback",),
+    "for_kind": ("derived_from",),
+    "for_node": ("path", "predicate"),
+}
+_VIEW_SELECTORS = ("for_occurrence", "for_pointer", "for_schema")
 
 
 def _local_spelling(name: str) -> str:
@@ -102,6 +109,58 @@ class Extensions:
         snapshotting a library with variants for multiple bindings.
         """
         return ExtensionSnapshot(binding, tuple(self._entries))
+
+    def describe(self) -> ExtensionInventory:
+        """Describe this builder's public members and published operations.
+
+        Inspection does not resolve predicates, bind a document, invoke
+        descriptors or call operations. Identical selectors use normal
+        mixin precedence; different selectors may still overlap on a
+        concrete binding. An unsupported annotation, signature or default
+        on a winning operation raises :exc:`TypeError`.
+        """
+        return _inventory(tuple(self._entries))
+
+    def register_operation(
+        self, selector: ExtensionSelector, function: Callable[..., object]
+    ) -> None:
+        """Register a decorated free function for an existing selector shape.
+
+        Pass an :class:`~pyxsd.ExtensionSelector` as exposed by :meth:`snapshot`.
+        The function's first argument receives the selected binding object.
+        The function keeps its local name and follows normal registration
+        precedence. Its contract is checked when published by :meth:`describe`.
+
+        :raises TypeError: If the selector arguments are invalid or the function
+            lacks :func:`~pyxsd.operation`.
+        :raises ValueError: If the selector kind or receiver is unknown or
+            incompatible, or the function name is private.
+        """
+        if not _is_operation(function):
+            raise TypeError("register_operation requires an @operation-decorated function")
+        name = function.__name__
+        if not name.isidentifier() or name.startswith("_"):
+            raise ValueError("register_operation requires a public function name")
+        if not isinstance(selector, ExtensionSelector):
+            raise TypeError("register_operation selector must be an ExtensionSelector")
+        try:
+            _ = selector.bindings
+        except KeyError as exc:
+            raise ValueError(f"unknown operation selector {selector.kind!r}") from exc
+        receiver = "view" if selector.kind in _VIEW_SELECTORS else "direct"
+        if selector.receiver != receiver:
+            raise ValueError(f"invalid receiver for operation selector {selector.kind!r}")
+
+        # Register the original function as a normal layout-neutral mixin
+        # method. This keeps snapshots, matching and later overrides on the
+        # original binding path, with no competing method registry.
+        mixin = type(f"_{name}_operation", (), {"__slots__": (), name: function})
+        arguments = selector.arguments
+        keywords = _KEYWORD_SELECTOR_ARGS.get(selector.kind, ())
+        start = len(arguments) - len(keywords)
+        kwargs = dict(zip(keywords, arguments[start:], strict=True))
+        register = getattr(Extensions, selector.kind)
+        register(self, *arguments[:start], **kwargs, mixin=mixin, required=selector.required)
 
     # -- registration -------------------------------------------------
 

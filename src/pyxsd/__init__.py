@@ -13,12 +13,18 @@ __all__ = [
     "Base64Binary",
     "BindingPolicy",
     "Document",
+    "ExtensionInventory",
+    "ExtensionMember",
     "ExtensionRegistration",
     "ExtensionSelector",
     "ExtensionSnapshot",
     "Extensions",
     "HttpClientTransport",
+    "LexicalValue",
     "NamespaceError",
+    "OperationParameter",
+    "OperationSpec",
+    "OperationType",
     "ParseModes",
     "PyXSDError",
     "PyXSDWarning",
@@ -37,6 +43,7 @@ __all__ = [
     "XmlParserPolicy",
     "__version__",
     "compile",
+    "operation",
     "parse",
 ]
 
@@ -58,6 +65,15 @@ if TYPE_CHECKING:
     )
     from pyxsd.namespaces import XSD_NS
     from pyxsd.nodes import XMLNode
+    from pyxsd.operations import (
+        ExtensionInventory,
+        ExtensionMember,
+        LexicalValue,
+        OperationParameter,
+        OperationSpec,
+        OperationType,
+        operation,
+    )
     from pyxsd.remote import (
         AddressResolver,
         HttpClientTransport,
@@ -102,6 +118,18 @@ def __getattr__(name: str):
         from pyxsd import extensions
 
         return getattr(extensions, name)
+    if name in (
+        "ExtensionInventory",
+        "ExtensionMember",
+        "LexicalValue",
+        "OperationParameter",
+        "OperationSpec",
+        "OperationType",
+        "operation",
+    ):
+        from pyxsd import operations
+
+        return getattr(operations, name)
     if name in (
         "AddressResolver",
         "HttpClientTransport",
