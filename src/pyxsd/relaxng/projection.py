@@ -273,12 +273,25 @@ class ProjectionPlan:
         """Resolve an opaque route ID or a unique exact expanded element name."""
         if selector in self.routes:
             return self.routes[selector]
-        matches = [r for r in self.routes.values() if r.expanded_name == selector]
+        matches = self.routes_for_name(selector)
         if not matches:
             raise KeyError(selector)
         if len(matches) != 1:
             raise ValueError(f"ambiguous RELAX NG projection route {selector!r}; use a route ID")
         return matches[0]
+
+    def routes_for_name(self, expanded_name: str) -> tuple[RouteContract, ...]:
+        """Return every route whose exact expanded element name is *expanded_name*.
+
+        Routes are ordered deterministically by route ID; an open wildcard
+        name never matches an exact expanded name.
+        """
+        return tuple(
+            sorted(
+                (route for route in self.routes.values() if route.expanded_name == expanded_name),
+                key=lambda route: route.route_id,
+            )
+        )
 
 
 def _digest(value: object) -> str:

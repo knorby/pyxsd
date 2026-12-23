@@ -14,7 +14,8 @@ identities: relocating or recompiling identical resource content changes
 locations, not IDs.  Name classes use a canonical, alternative-ordered
 presentation. Every pattern component, including an interior shared by a
 legal reference cycle, has a structural identity.
-Route components use the projection planner's route ID directly.
+Route components use the projection planner's route ID directly, and that
+ID is the value accepted by :meth:`~pyxsd.Extensions.for_route`.
 
 """
 
@@ -159,7 +160,9 @@ def describe_schema(schema: RelaxNGSchema) -> RelaxNGSchemaDescription:
     An invalid compilation still exposes its grammar, start pattern,
     definitions, patterns, and resource dependencies.  Projection routes are
     omitted without asking an invalid schema for ``schema.projection``; the
-    report and its verdict are never changed.
+    report and its verdict are never changed.  Each route component's ``id`` is
+    the stable route ID accepted by :meth:`~pyxsd.Extensions.for_route`; the
+    inventory is independent of any extension selection.
     """
     return _index(schema).description
 

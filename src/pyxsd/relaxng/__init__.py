@@ -2,7 +2,9 @@
 
 The package exposes its public contracts as each stage lands. It does not
 re-export RELAX NG names from :mod:`pyxsd`, and it never routes RELAX NG work
-through the XSD compiler.
+through the XSD compiler. :func:`compile` and :class:`RelaxNGSchema` accept an
+optional :class:`~pyxsd.Extensions` selection for stable projection routes and
+exact occurrence views.
 """
 
 from pyxsd.relaxng.annotations import NodeAnnotations, ScalarAnnotation

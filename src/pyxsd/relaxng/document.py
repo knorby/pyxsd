@@ -31,6 +31,7 @@ import json
 import os
 from collections.abc import Mapping
 from copy import copy
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from types import MappingProxyType
@@ -54,6 +55,7 @@ from pyxsd.resource_policy import source_identifier
 if TYPE_CHECKING:
     from pyxsd.data_conversion.contracts import Fidelity, FormatName, JsonValue
     from pyxsd.dtd_declarations import DocumentDeclarations
+    from pyxsd.operations import ExtensionInventory
     from pyxsd.relaxng.limits import RelaxNGLimits
     from pyxsd.relaxng.schema import RelaxNGSchema
     from pyxsd.validation import ValidationReport
@@ -281,6 +283,10 @@ class RelaxNGDocument(Document):
     access, and raises an explicit capability error when capture did not run.
     ``root``, ``report``, and ``source`` keep the lexical tree, the merged
     schema/instance report, and the original caller source respectively.
+    A schema compiled with ``extensions`` attaches its frozen selection for
+    :meth:`~pyxsd.Document.methods_at` and :meth:`~pyxsd.Document.view_at`;
+    revalidation retains the selection on fresh nodes, while a transformed
+    result does not forward occurrence views until revalidated.
     """
 
     schema: RelaxNGSchema  # type: ignore[assignment]
@@ -379,6 +385,8 @@ class RelaxNGDocument(Document):
                 or any(site.element.revision is not root.revision for site in occurrences)
             ):
                 raise ValueError("binding evidence must belong to the supplied root and revision")
+        selection = getattr(schema, "_extension_selection", None)
+        xml_selection = None if selection is None else selection.document_view(self)
         super().__init__(
             schema=schema,  # type: ignore[arg-type]
             root=root,
@@ -386,6 +394,7 @@ class RelaxNGDocument(Document):
             report=report,
             declarations=declarations,
             xdm_capture=xdm_capture,
+            _xml_extensions=xml_selection,
         )
         self.typed = typed
         self._binding_evidence = binding_evidence
@@ -502,6 +511,54 @@ class RelaxNGDocument(Document):
         if isinstance(self._annotations, AnnotationCapture):
             return self._annotations.materialize()
         return self._annotations
+
+    def methods_at(self, address: str) -> ExtensionInventory:
+        """Describe direct and view extension members at one exact address.
+
+        Inherits :meth:`~pyxsd.Document.methods_at` address handling and
+        inventory resolution.  A ``for_element(..., fallback="view")`` mixin
+        actually applied through a generic occurrence view is reported with the
+        ``view`` access form, while the frozen builder snapshot retains its
+        direct selector metadata.
+        """
+        from pyxsd.extension_views import _view_at
+
+        inventory = super().methods_at(address)
+        selection = self._xml_extensions
+        if selection is None or not inventory.members:
+            return inventory
+        view = _view_at(self, address)
+        matched = selection.matches(view.location.path)
+        fallback = {
+            index
+            for index in matched
+            if (selector := selection.snapshot.registrations[index].selector).kind == "for_element"
+            and selector.arguments[1] == "view"
+        }
+        if not fallback:
+            return inventory
+        selectors = tuple(
+            replace(selector, receiver="view") if index in fallback else selector
+            for index, selector in enumerate(inventory.selectors)
+        )
+        members = tuple(
+            replace(member, selector=selectors[member.registration])
+            if member.registration in fallback
+            else member
+            for member in inventory.members
+        )
+        operations = tuple(
+            replace(spec, selector=selectors[spec.registration])
+            if spec.registration in fallback
+            else spec
+            for spec in inventory.operations
+        )
+        return replace(
+            inventory,
+            members=members,
+            operations=operations,
+            selectors=selectors,
+        )
 
     def to_dict(self, *, typed: bool = True, always_list: bool = False) -> dict:
         """Returns the current tree as native ``pyxsd`` raw Python values.
@@ -633,6 +690,10 @@ class RelaxNGDocument(Document):
         stale._revision_id = root.revision.revision_id
         stale._interpretations_current = False
         stale._xdm_capture = self._xdm_capture if root is self.root else None
+        # Extensions are deliberately not forwarded to a transformed result;
+        # revalidation through the same compiled schema reattaches the frozen
+        # selection to fresh nodes.
+        stale._xml_extensions = None
         if self.typed:
             stale._attach_typed_interpretation()
         return stale
