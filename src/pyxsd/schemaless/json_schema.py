@@ -343,6 +343,8 @@ class _Schemas:
 
     def for_evaluation(self) -> _Schemas:
         result = copy(self)
+        # Rebuild lazily from this evaluation's registered and retrieved roots.
+        result.__dict__.pop("addresses", None)
         result.locations = self.locations.copy()
         result.checked = self.checked.copy()
         result.roots = {source: roots.copy() for source, roots in self.roots.items()}

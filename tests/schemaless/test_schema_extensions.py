@@ -109,7 +109,6 @@ def test_nested_resources_keep_local_paths_through_pointer_and_anchor_references
     )
     assert _addresses(doc.view_at("/byPointer")) == ((outer, "/properties/byPointer"), (deeper, ""))
     assert _addresses(doc.view_at("/byPointer/a~1~0")) == ((deeper, "/properties/a~1~0"),)
-    assert doc.view_at("/byPointer/a~1~0").location.schema_pointer == "/properties/a~1~0"
     assert _addresses(doc.view_at("/byAnchor")) == (
         (outer, "/properties/byAnchor"),
         (deeper, "/properties/a~1~0"),
@@ -401,6 +400,14 @@ def test_schema_lookup_is_lazy_and_never_revalidates(monkeypatch):
         return report, applied
 
     monkeypatch.setattr(SchemaGuidance, "_evaluate", record_evaluation)
+    doc = from_json('{"a":null}', json_schema={"properties": {"a": True}})
+    view = doc.view_at("/a")
+    location = view.location
+    assert looked_up == []
+    assert location.schema_pointer is None
+    assert view.location is location
+    validations.clear()
+
     extensions = Extensions()
     extensions.for_schema(None, "/properties/a", mixin=Referenced)
     doc = from_json(

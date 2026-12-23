@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -416,14 +416,7 @@ class NativeView:
 
     @property
     def location(self) -> NativeLocation:
-        """The exact occurrence address, including YAML member index.
-
-        For JSON, the location includes a schema pointer when exactly one
-        schema identity is proven. See :attr:`applied_schemas` for all identities.
-        """
-        applications = self.applied_schemas
-        if len(applications) == 1:
-            return replace(self._location, schema_pointer=applications[0].schema_pointer)
+        """The source and exact occurrence address, including YAML member index."""
         return self._location
 
     @property
