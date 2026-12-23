@@ -191,8 +191,10 @@ class Catalog:
         then, when ``installed`` is true, sources from
         :class:`EntryPointSourceLoader` are read and appended in sorted order.
         ``entry_points`` injects the loader's zero-argument enumerator. With
-        ``installed=False`` no enumerator is called. ``settings``,
-        ``supported_extensions``, and ``limits`` follow :meth:`load`.
+        ``installed=False`` no enumerator is called. ``settings`` and ``limits``
+        follow :meth:`load`. ``supported_extensions=None`` (the default) supports
+        ``pyxsd.bindings.v1`` and indexes its extension data; pass an explicit
+        collection (such as ``()``) to set the supported names yourself.
 
         :raises TypeError: An argument has the same wrong type as in
             :meth:`load`, ``installed`` is not an exact :class:`bool`, or

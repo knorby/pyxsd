@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import socket
 import sys
@@ -719,7 +720,13 @@ def test_inspection_never_imports(monkeypatch, tmp_path):
     path = tmp_path / "extensions.toml"
     path.write_text(manifest_text(payload), encoding="utf-8")
 
-    counters = {"factory": 0, "transport": 0, "probe": 0, "supplier_import": 0}
+    counters = {
+        "factory": 0,
+        "transport": 0,
+        "probe": 0,
+        "supplier_import": 0,
+        "entry_load": 0,
+    }
 
     def sentinel_factory(*args, **kwargs):
         counters["factory"] += 1
@@ -744,34 +751,64 @@ def test_inspection_never_imports(monkeypatch, tmp_path):
     monkeypatch.setattr(ProviderRegistry, "_probe", sentinel_probe)
 
     def no_network(*args, **kwargs):
-        counters["transport"] += 1
-        raise AssertionError("socket connection attempted")
+        # Route any ambient network/transport attempt into the sentinel instance.
+        transport.connect()
 
     monkeypatch.setattr(socket, "create_connection", no_network)
     monkeypatch.setattr(socket, "socket", no_network)
+
+    class SentinelEntryPoint:
+        name = "sentinel_factory"
+        group = "pyxsd.bindings"
+        value = "sentinel_extension_supplier:factory"
+        dist = type("_Dist", (), {"name": "sentinel-extension-dist", "version": "0"})()
+
+        def load(self):
+            # The factory callable is genuinely reachable from a loaded entry point.
+            counters["entry_load"] += 1
+            return sentinel_factory
+
+    bindings_ep = SentinelEntryPoint()
+    queried_groups: list[str | None] = []
+
+    def fake_entry_points(*, group=None):
+        queried_groups.append(group)
+        if group in (None, "pyxsd.bindings"):
+            return [bindings_ep]
+        return []
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", fake_entry_points)
+
+    real_import_module = importlib.import_module
+
+    def guarded_import_module(name, package=None):
+        if name.split(".")[0] in ("sentinel_extension_supplier", "pyxsd_catalog_sentinel"):
+            counters["supplier_import"] += 1
+            raise AssertionError(f"supplier module imported via import_module: {name}")
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", guarded_import_module)
 
     real_import = builtins.__import__
 
     def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
         root = name.split(".")[0]
-        if root in (
-            "sentinel_extension_supplier",
-            "pyxsd_catalog_sentinel",
-        ) or "sentinel_factory" in (fromlist or ()):
+        if root in ("sentinel_extension_supplier", "pyxsd_catalog_sentinel"):
             counters["supplier_import"] += 1
             raise AssertionError(f"supplier module imported: {name}")
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
 
-    ep_calls = []
+    # Run installed discovery (installed=True) with a group-scoped catalog enumerator
+    # backed by importlib.metadata.entry_points, which also holds the sentinel
+    # pyxsd.bindings entry point.
     catalog = Catalog.discover(
         [FileCatalogSource(path)],
-        installed=False,
-        entry_points=lambda: ep_calls.append(1) or [],
+        installed=True,
+        entry_points=lambda: importlib.metadata.entry_points(group="pyxsd.catalog"),
     )
-    assert ep_calls == []
-    _ = transport, sentinel_factory
+    assert queried_groups == ["pyxsd.catalog"]
 
     for target in ("catalog:demo/schema/s@1", "catalog:demo/schema/other@1"):
         catalog.get(target)
@@ -783,8 +820,20 @@ def test_inspection_never_imports(monkeypatch, tmp_path):
         )
         catalog.methods_for(target, extension_policy=ExtensionPolicy("off", "off"))
         catalog.methods_for(target, extension_policy="off")
+    assert catalog.methods_for("catalog:demo/schema/s@1").operations
+    catalog.methods_for(
+        "catalog:demo/schema/s@1",
+        extension_policy=ExtensionPolicy(collections=("demo:svg@1",), operations="selected"),
+    )
 
-    assert counters == {"factory": 0, "transport": 0, "probe": 0, "supplier_import": 0}
+    assert "pyxsd.bindings" not in queried_groups
+    assert counters == {
+        "factory": 0,
+        "transport": 0,
+        "probe": 0,
+        "supplier_import": 0,
+        "entry_load": 0,
+    }
     assert "sentinel_extension_supplier" not in sys.modules
 
 
@@ -2159,3 +2208,185 @@ def test_public_facade_exports_and_immutability(tmp_path):
         cat.extension_index = cat.extension_index
     assert cat.extension_index.defaults_for("catalog:demo/schema/s@1") == ("demo:svg@1",)
     assert len(cat.extension_index.selections_for("catalog:demo/profile/p@1")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 regressions: explicit empty defaults, policy precedence, rule identity
+
+
+def _small_op_inventory(op_name: str) -> dict:
+    return {
+        "selectors": [{"kind": "for_type", "arguments": [op_name]}],
+        "operations": [
+            {
+                "name": op_name,
+                "declaration": f"m.{op_name}",
+                "registration": 0,
+                "result": {"kind": "int"},
+            }
+        ],
+    }
+
+
+def test_explicit_empty_defaults_keys_selects_nothing(tmp_path):
+    collections = [
+        collection_entry(name="c1", inventory=_small_op_inventory("op_1")),
+        collection_entry(name="c2", inventory=_small_op_inventory("op_2")),
+        collection_entry(name="c3", inventory=_small_op_inventory("op_3")),
+    ]
+    empty_default = load_with_ns(
+        tmp_path,
+        {
+            "collections": collections,
+            "defaults": [{"target": "schema/s@1", "keys": []}],
+        },
+    )
+    assert empty_default.extension_index.has_defaults("catalog:demo/schema/s@1") is True
+    assert empty_default.extension_index.defaults_for("catalog:demo/schema/s@1") == ()
+    view = empty_default.methods_for("catalog:demo/schema/s@1")
+    assert view.operations == ()
+    assert view.rules == ()
+    assert view.members == ()
+    assert {c.collection for c in view.claims} == {"demo:c1@1", "demo:c2@1", "demo:c3@1"}
+    assert all(c.selected is False and c.status == "unselected" for c in view.claims)
+
+    # Absent defaults entry still selects all candidates by default.
+    no_default_entry = load_with_ns(tmp_path, {"collections": collections})
+    assert no_default_entry.extension_index.has_defaults("catalog:demo/schema/s@1") is False
+    open_view = no_default_entry.methods_for("catalog:demo/schema/s@1")
+    assert {op.name for op in open_view.operations} == {"op_1", "op_2", "op_3"}
+    assert all(c.selected is True for c in open_view.claims)
+
+
+def test_methods_for_explicit_policy_collections_precedence_order(tmp_path):
+    collections = [
+        collection_entry(name="c1", inventory=_small_op_inventory("op_c1")),
+        collection_entry(name="c3", inventory=_small_op_inventory("op_c3")),
+        collection_entry(
+            name="c_other", target="schema/other@1", inventory=_small_op_inventory("op_x")
+        ),
+    ]
+    cat = load_with_ns(
+        tmp_path,
+        {
+            "collections": collections,
+            "defaults": [{"target": "schema/s@1", "keys": ["demo:c3@1", "demo:c1@1"]}],
+        },
+    )
+    # Default view keeps declared defaults order (c3 then c1).
+    default_view = cat.methods_for("catalog:demo/schema/s@1")
+    assert [op.name for op in default_view.operations] == ["op_c3", "op_c1"]
+
+    # Explicit policy.collections order wins, differing from both defaults and alphabetical order.
+    explicit = cat.methods_for(
+        "catalog:demo/schema/s@1",
+        extension_policy=ExtensionPolicy(collections=("demo:c1@1", "demo:c_other@1", "demo:c3@1")),
+    )
+    assert [op.name for op in explicit.operations] == ["op_c1", "op_c3"]
+    assert [s.arguments[0] for s in explicit.selectors] == ["op_c1", "op_c3"]
+
+
+def test_collection_inventory_rules_normalized_at_index_build(tmp_path):
+    raw_rules = [
+        {
+            "local_id": "r1",
+            "collection": "other",
+            "revision": "9",
+            "requires": "lexical",
+        },
+        {
+            "local_id": "r2",
+            "collection": "python",
+            "revision": "unversioned",
+        },
+    ]
+    cat = load_with_ns(
+        tmp_path,
+        {"collections": [collection_entry(name="c", inventory={"rules": raw_rules})]},
+    )
+    col = cat.extension_index.collections["demo:c@1"]
+    assert [r.qualified_id for r in col.inventory.rules] == ["demo:c@1#r1", "demo:c@1#r2"]
+    for r in col.inventory.rules:
+        assert r.collection == "demo:c" and r.revision == "1"
+    expected_digest = hashlib.sha256(col.inventory.to_manifest().encode("utf-8")).hexdigest()
+    assert col.inventory_sha256 == expected_digest
+    # methods_for agrees with stored collection inventory rules (no projection-only rewrite).
+    view = cat.methods_for("catalog:demo/schema/s@1")
+    assert view.rules == col.inventory.rules
+    stored_toml = col.inventory.to_manifest()
+    assert "other" not in stored_toml and 'collection = "demo:c"' in stored_toml
+
+
+def test_duplicate_rule_local_id_and_rule_selector_binding_checked(tmp_path):
+    dup_rules = [
+        {"local_id": "dup", "collection": "c", "revision": "1"},
+        {"local_id": "dup", "collection": "other", "revision": "9"},
+    ]
+    fail_manifest(
+        tmp_path,
+        {"collections": [collection_entry(name="c", inventory={"rules": dup_rules})]},
+        f"{INV_PTR}/rules/1/local_id",
+        "duplicate",
+    )
+    fail_catalog(
+        tmp_path,
+        {"collections": [collection_entry(name="c", inventory={"rules": dup_rules})]},
+        f"{INV_PTR}/rules/1/local_id",
+        "duplicate",
+    )
+
+    # Inline rule selector incompatible with collection binding (for_element supports rng/xml, not xsd).
+    bad_selector_rule = [
+        {
+            "local_id": "r",
+            "collection": "c",
+            "revision": "1",
+            "selector": {"kind": "for_element", "arguments": ["{urn:x}e"]},
+        }
+    ]
+    fail_catalog(
+        tmp_path,
+        {
+            "collections": [
+                collection_entry(name="c", binding="xsd", inventory={"rules": bad_selector_rule})
+            ]
+        },
+        f"{INV_PTR}/rules/0/selector/kind",
+    )
+    # Same rule selector allowed on rng collection (schema/rng-schema is rng language; target s is xsd so use rng target).
+    ok_cat = load_with_ns(
+        tmp_path,
+        {
+            "collections": [
+                collection_entry(
+                    name="c",
+                    target="schema/rng-schema@1",
+                    binding="rng",
+                    inventory={"rules": bad_selector_rule},
+                )
+            ]
+        },
+    )
+    assert len(ok_cat.extension_index.collections["demo:c@1"].inventory.rules) == 1
+
+
+def test_record_operation_type_duplicate_field_names_rejected(tmp_path):
+    record_type = {
+        "kind": "record",
+        "fields": [
+            {"name": "x", "type": {"kind": "int"}},
+            {"name": "x", "type": {"kind": "str"}, "required": False},
+        ],
+    }
+    inv = {
+        "operations": [
+            {"name": "f", "declaration": "m.f", "registration": 0, "result": record_type}
+        ],
+        "selectors": [{"kind": "for_type"}],
+    }
+    fail_manifest(
+        tmp_path,
+        {"collections": [collection_entry(inventory=inv)]},
+        f"{INV_PTR}/operations/0/result/fields/1/name",
+        "duplicate",
+    )

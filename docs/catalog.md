@@ -143,7 +143,11 @@ key with an RFC 6901 `pointer` on `CatalogDefinitionError`:
   owned by the declaring namespace and effective in the finished index.
   `keys` are ordered collection keys (`namespace:name@revision` or relative
   `name@revision`); their precedence order is preserved and never sorted.
-  Only one defaults entry may exist per resolved target.
+  Only one defaults entry may exist per resolved target. An explicit
+  `keys = []` declares that the target has no default collections, which is
+  distinct from omitting a `defaults` entry (see `ExtensionIndex.has_defaults`).
+  Rules inside `inventory` have unique `local_id` values within the collection
+  and are indexed under the owning collection's origin and revision.
 - `selections` entries declare `owner` (a `profile` or `implementation`
   reference owned by the declaring namespace), exactly one of `action` or
   `binding`, and `policy` (`operations`, `extension_validation`, `collections`,
@@ -156,7 +160,9 @@ key with an RFC 6901 `pointer` on `CatalogDefinitionError`:
 
 `Catalog.methods_for(ref, extension_policy=...)` returns an
 `ExtensionInventory` of matching operations, members, and rules rebuilt from
-stored descriptors (never an `Extensions` builder), with `claims` carrying
+stored descriptors (never an `Extensions` builder). Explicit
+`extension_policy.collections` order is used as the result's collection
+precedence order when given instead of `"defaults"`. Results carry `claims` with
 one `ExtensionClaim` per candidate collection (default flag, selection status,
 reason, operation/validation availability, requirements, and provenance).
 Operation and rule member references in policy IDs are `#member` local names,

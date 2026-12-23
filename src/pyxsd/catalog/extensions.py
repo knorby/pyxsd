@@ -73,7 +73,9 @@ class ExtensionCollection:
     ``origin`` is ``namespace:name``. ``target`` is the resolved canonical
     schema or format record ID, ``requirements`` are resolved setup
     requirement IDs in declared order, and ``inventory`` is static inspection
-    metadata: no supplier Python was imported to produce it. ``entry_point``
+    metadata: no supplier Python was imported to produce it. Once indexed on a
+    catalog, ``inventory`` rules carry this collection's origin and revision
+    so ``inventory_sha256`` and projected methods agree. ``entry_point``
     optionally names an entry in the ``pyxsd.bindings`` group for authorized
     factories; resolving or loading a factory is not performed here.
     """
@@ -125,6 +127,16 @@ class CollectionSelection:
     Exactly one of ``action`` or ``binding`` is non-``None``. ``owner`` is a
     profile or implementation canonical record ID, and ``policy`` uses
     resolved collection keys in ``policy.collections`` when not ``"defaults"``.
+
+    Rows are keyed by the declared ``action`` or ``binding`` text: an ``action``
+    naming a bind action ID and a ``binding`` naming its port are separate
+    entries that can resolve to the same validate action. Workflow resolution
+    must normalize by the resolved validate action ID and reject conflicting
+    policy choices rather than treating those rows as interchangeable. For
+    ``implementation`` owners, action/binding existence and policy-collection
+    target pairing are not checked against profile actions at index build;
+    workflow resolution must validate action/alternative scope and
+    compatibility before compiling or locking.
     """
 
     owner: CatalogId
@@ -179,13 +191,22 @@ class ExtensionIndex:
         """Return the ordered default collection keys declared for *target*.
 
         *target* is a :class:`CatalogId` or canonical ID string. Returns an
-        empty tuple when the target declares no defaults.
+        empty tuple both when no defaults entry is declared and when one is
+        declared with empty ``keys``; use :meth:`has_defaults` to distinguish.
         """
         key = str(target)
         for entry in self.defaults:
             if str(entry.target) == key:
                 return entry.keys
         return ()
+
+    def has_defaults(self, target: CatalogId | str) -> bool:
+        """Return whether a ``defaults`` entry is declared for *target*.
+
+        Returns ``True`` even when that entry explicitly declares ``keys = []``.
+        """
+        key = str(target)
+        return any(str(entry.target) == key for entry in self.defaults)
 
     def selections_for(self, owner: CatalogId | str) -> tuple[CollectionSelection, ...]:
         """Return the declared selections for owner *owner* in canonical order."""
@@ -396,6 +417,17 @@ def _type_from_table(value: object, scope: _Scope) -> OperationType:
         )
     if fields and kind != "record":
         raise scope.child("fields").error("operation type fields require kind 'record'")
+    if kind == "record":
+        seen_field_names: set[str] = set()
+        for field_index, (field_name, _, _) in enumerate(fields):
+            if field_name in seen_field_names:
+                raise (
+                    scope.child("fields")
+                    .child(field_index)
+                    .child("name")
+                    .error(f"duplicate record field name {field_name!r}")
+                )
+            seen_field_names.add(field_name)
     if items and kind not in ("list", "tuple"):
         raise scope.child("items").error("operation type items require kind 'list' or 'tuple'")
     if kind == "list" and len(items) != 1:
@@ -699,10 +731,21 @@ def _inventory_from_table(value: object, scope: _Scope) -> ExtensionInventory:
     rules: tuple[ExtensionRule, ...] = ()
     if "rules" in table:
         raw_rules = _array(table["rules"], scope.child("rules"))
-        rules = tuple(
+        parsed_rules = [
             _rule_from_table(item, scope.child("rules").child(i))
             for i, item in enumerate(raw_rules)
-        )
+        ]
+        seen_rule_ids: set[str] = set()
+        for rule_index, rule in enumerate(parsed_rules):
+            if rule.local_id in seen_rule_ids:
+                raise (
+                    scope.child("rules")
+                    .child(rule_index)
+                    .child("local_id")
+                    .error(f"duplicate rule local_id {rule.local_id!r} in collection inventory")
+                )
+            seen_rule_ids.add(rule.local_id)
+        rules = tuple(parsed_rules)
     prerequisites = _optional_strings(table, "prerequisites", scope)
     for i, item in enumerate(prerequisites):
         if item not in ("typed", "lexical"):
@@ -1038,6 +1081,24 @@ def build_extension_index(
                         f"selector {selector.kind!r} does not support collection binding {col_draft.binding!r}"
                     )
                 )
+        rule_origin = f"{b.namespace}:{col_draft.name}"
+        normalized_rules: list[ExtensionRule] = []
+        for rule_index, rule in enumerate(col_draft.inventory.rules):
+            if rule.selector is not None and col_draft.binding not in rule.selector.bindings:
+                raise (
+                    col_draft.scope.child("inventory")
+                    .child("rules")
+                    .child(rule_index)
+                    .child("selector")
+                    .child("kind")
+                    .error(
+                        f"rule selector {rule.selector.kind!r} does not support "
+                        f"collection binding {col_draft.binding!r}"
+                    )
+                )
+            normalized_rules.append(
+                replace(rule, collection=rule_origin, revision=col_draft.revision)
+            )
         requirements = tuple(
             _resolve_ref(
                 req,
@@ -1059,7 +1120,7 @@ def build_extension_index(
             supplier=col_draft.supplier,
             implementation_revision=col_draft.implementation_revision,
             requirements=requirements,
-            inventory=col_draft.inventory,
+            inventory=replace(col_draft.inventory, rules=tuple(normalized_rules)),
             provenance=b.provenance,
             entry_point=col_draft.entry_point,
         )
@@ -1337,7 +1398,7 @@ def methods_for_target(
     target_id = target.id
     default_keys = index.defaults_for(target_id)
     default_set = set(default_keys)
-    has_declared_defaults = bool(default_keys)
+    has_declared_defaults = index.has_defaults(target_id)
     candidates = [c for c in index.collections.values() if c.target == target_id]
     by_key = {c.key: c for c in candidates}
 
@@ -1369,10 +1430,14 @@ def methods_for_target(
         )
 
     ordered: list[ExtensionCollection] = []
-    first_keys = list(default_keys) if has_declared_defaults else []
-    other_keys = sorted(c.key for c in candidates if c.key not in default_set)
-    for key in (*first_keys, *other_keys):
-        if selected_map[key]:
+    if policy.collections != "defaults":
+        candidate_order: Iterable[str] = policy.collections
+    elif has_declared_defaults:
+        candidate_order = default_keys
+    else:
+        candidate_order = sorted(c.key for c in candidates)
+    for key in candidate_order:
+        if selected_map.get(key, False):
             ordered.append(by_key[key])
 
     selectors: list[ExtensionSelector] = []
@@ -1388,9 +1453,7 @@ def methods_for_target(
                 operations.append(replace(op, registration=position, selector=selectors[position]))
         for rule in collection.inventory.rules:
             if _rule_selected(rule, collection.key, policy):
-                rules.append(
-                    replace(rule, collection=collection.origin, revision=collection.revision)
-                )
+                rules.append(rule)
         for member in collection.inventory.members:
             if _member_kept(member, collection.key, policy):
                 position = member.registration + offset
