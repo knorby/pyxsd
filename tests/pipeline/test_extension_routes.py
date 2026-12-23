@@ -9,9 +9,11 @@ from tests.catalog.test_extension_locks import (
     FIRST,
     FORMULA,
     KEY,
+    OTHER_KEY,
     PROFILE,
     SECOND,
     SECOND_KEY,
+    action_selection,
     make_catalog,
     without_profile,
 )
@@ -26,6 +28,7 @@ from pyxsd.catalog import (
     CatalogLock,
     CatalogResourcePolicy,
     FetchMode,
+    FormulaPreflight,
     ResourceCache,
     VerifiedResourceStore,
 )
@@ -236,6 +239,37 @@ def test_generic_route_identity_uses_catalog_profile_selection(tmp_path):
         == "extension selection needs a validation profile"
     )
     assert provider.probes == probes
+
+
+def test_host_target_scoping_applies_to_routes_and_preflight(tmp_path):
+    catalog = make_catalog(
+        tmp_path,
+        other_collection=True,
+        host=ExtensionPolicy(
+            collections=(KEY,),
+            operations="selected",
+            operation_ids=(f"{KEY}#area",),
+        ),
+        selections=(action_selection(PROFILE, "other-check", (OTHER_KEY,)),),
+    )
+    pipeline, document, _ = setup(catalog)
+    profile = CatalogId.parse(PROFILE)
+    listing = pipeline.routes(document, CONVERTED, source=FORMAT, profile=profile)
+    assert listing.available and not listing.blocked
+    blocked = pipeline.routes(
+        document,
+        CONVERTED,
+        source=FORMAT,
+        profile=profile,
+        extension_policy=ExtensionPolicy(collections=(OTHER_KEY,)),
+    )
+    assert blocked.blocked and not blocked.available
+    assert blocked.blocked[0].remediation
+    report = FormulaPreflight(
+        catalog, VerifiedResourceStore(ResourceCache(tmp_path / "preflight"))
+    ).describe(FORMULA)
+    assert report.formula == FORMULA
+    assert any(mode.implementation_id == FIRST for mode in report.modes)
 
 
 def test_pipeline_extension_evidence_matches_locks_for_plain_profiles(tmp_path):

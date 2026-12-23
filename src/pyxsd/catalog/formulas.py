@@ -14,6 +14,7 @@ from pyxsd.catalog.extension_resolution import (
     _action_schema,
     _candidate_identifiers,
     _policy,
+    _resolve_selection,
     _scoped_exclude,
     _workflow,
 )
@@ -540,6 +541,7 @@ def _profile_extensions(
     for action, target, binding, candidates, available, matches in resolved_actions:
         scope = ExtensionScope(ref, action.id, path)
         policy = request
+        declared_restrictions = False
         if requested:
             if matches:
                 policy = replace(
@@ -551,13 +553,8 @@ def _profile_extensions(
                     rule_ids=tuple(name for name in raw.rule_ids if name in matches),
                 )
             elif declared and _workflow(catalog, scope)[-1]:
-                policy = replace(
-                    raw,
-                    collections="defaults",
-                    operation_ids=(),
-                    rule_ids=(),
-                    operations="auto" if raw.operations == "selected" else raw.operations,
-                )
+                policy = replace(raw, collections=(), operation_ids=(), rule_ids=())
+                declared_restrictions = True
             else:
                 continue
         if not declared and (policy is None or not candidates):
@@ -574,7 +571,10 @@ def _profile_extensions(
                 policy = replace(
                     policy, collections=tuple(key for key in defaults if key in available)
                 )
-        result = catalog.extension_selection(scope, extension_policy=policy)
+        if declared_restrictions:
+            result = _resolve_selection(catalog, scope, policy, None, declared_restrictions=True)[0]
+        else:
+            result = catalog.extension_selection(scope, extension_policy=policy)
         excluded = _scoped_exclude(result.policy.exclude, candidates)
         result = replace(result, policy=replace(result.policy, exclude=excluded))
         if binding is not None and (result.collections or excluded):

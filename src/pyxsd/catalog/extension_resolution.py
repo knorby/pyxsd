@@ -568,6 +568,7 @@ def _selected_policy(
     *,
     workflow: bool,
     private: _PrivateLayer,
+    declared_restrictions: bool = False,
 ) -> tuple[ExtensionPolicy, frozenset[str], frozenset[str]]:
     if workflow and not layers and request is None:
         return _OFF, frozenset(), frozenset()
@@ -598,12 +599,11 @@ def _selected_policy(
 
     host = catalog.settings.extension_policy
     host_scoped: ExtensionPolicy | None = None
-    neutral_collections = False
+    host_keys: tuple[str, ...] | None = None
     if host is not None:
         compatible = {candidate.key for candidate in candidates}
         if host.collections != "defaults":
             host_keys = tuple(key for key in host.collections if key in compatible)
-            neutral_collections = not host_keys
             host_scoped = replace(host, collections=host_keys)
         else:
             host_scoped = host
@@ -622,10 +622,20 @@ def _selected_policy(
                 rule_ids=kept_rules,
                 exclude=kept_exclude,
             )
-        if host.operations == "selected" and host.operation_ids and not kept_operations:
-            host_scoped = replace(host_scoped, operations="auto")
-    raw = request if request is not None else host_scoped or _DEFAULT
-    if request is None and effective is not None:
+    if declared_restrictions:
+        assert effective is not None
+        assert request is not None
+        layer_collections = cast(tuple[str, ...], effective.collections)
+        defaults = layer_collections
+        raw = replace(
+            request,
+            collections=layer_collections,
+            operation_ids=(),
+            rule_ids=(),
+        )
+    else:
+        raw = request if request is not None else (host_scoped or _DEFAULT)
+    if request is None and effective is not None and not declared_restrictions:
         policy = effective
     else:
         _check_collections(catalog, raw.collections, target, binding, private=private.keys)
@@ -637,8 +647,10 @@ def _selected_policy(
         assert host_scoped is not None
         _check_collections(catalog, host_scoped.collections, target, binding)
         host_floor = _expand(host_scoped, candidates, defaults)
-        if host.collections == "defaults" or neutral_collections:
+        if host.collections == "defaults":
             host_floor = replace(host_floor, collections="defaults")
+        elif declared_restrictions and not host_keys:
+            host_floor = replace(host_floor, collections=policy.collections)
         policy = _constrain(policy, host_floor)
     policy = replace(
         policy,
@@ -749,6 +761,8 @@ def _resolve_selection(
     request: _PolicyInput,
     binding: str | None,
     private: _PrivateLayer = _PrivateLayer(),
+    *,
+    declared_restrictions: bool = False,
 ) -> tuple[ResolvedExtensions, dict[str, _FACTORY]]:
     owners: tuple[CatalogId, ...] = ()
     action = None
@@ -800,6 +814,7 @@ def _resolve_selection(
             layers,
             workflow=action is not None,
             private=private,
+            declared_restrictions=declared_restrictions,
         )
     except ValueError as exc:
         raise CatalogDefinitionError(str(exc)) from exc

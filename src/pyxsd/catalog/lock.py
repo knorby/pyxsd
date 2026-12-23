@@ -445,9 +445,11 @@ class CatalogLock:
             locked_resources[identity] = _resource_entry(record, view)
         if previous is not None and previous._extensions:
             old_dependencies = _locked_extension_resources(catalog, previous._extensions)
-            for identity, locked in previous._resources.items():
+            for identity in previous._resources:
                 if identity not in locked_resources and identity not in old_dependencies:
-                    locked_resources[identity] = locked
+                    record = catalog.get(identity)
+                    assert isinstance(record, ResourceRecord)
+                    locked_resources[identity] = _resource_entry(record, None)
         for record in dependencies:
             if isinstance(record, ResourceRecord) and str(record.id) not in locked_resources:
                 locked_resources[str(record.id)] = _resource_entry(record, None)

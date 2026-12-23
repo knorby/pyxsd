@@ -111,6 +111,7 @@ def make_catalog(
     edit=None,
     overrides=(),
     host=None,
+    data_content=EXTRA,
 ):
     collection_entries = [
         entry(
@@ -161,7 +162,7 @@ steps = ["implementation/child@1"]
 [resources.extension-data]
 revision = "1"
 url = "https://example.invalid/extension-data"
-sha256 = "{sha256(EXTRA).hexdigest()}"
+sha256 = "{sha256(data_content).hexdigest()}"
 media_type = "text/plain"
 
 [requirements.extension-data]
@@ -549,7 +550,52 @@ def test_host_collection_floor_is_scoped_to_the_action_target(tmp_path):
         row["action"]: (row["operations_mode"], [item["key"] for item in row["collections"]])
         for row in json.loads(lock.to_json())["extensions"]
     }
-    assert rows == {"check": ("selected", [KEY]), "other-check": ("auto", [OTHER_KEY])}
+    assert rows == {"check": ("selected", [KEY]), "other-check": ("selected", [OTHER_KEY])}
+    with pytest.raises(CatalogDefinitionError):
+        catalog.extension_selection(
+            OTHER_TARGET, extension_policy=ExtensionPolicy(collections=(OTHER_KEY,))
+        )
+    restricted = make_catalog(
+        tmp_path,
+        other_collection=True,
+        host=ExtensionPolicy(
+            collections=(KEY,),
+            operations="selected",
+            operation_ids=(f"{KEY}#area",),
+        ),
+    )
+    with pytest.raises(CatalogDefinitionError):
+        restricted.extension_selection(
+            OTHER_TARGET,
+            extension_policy=ExtensionPolicy(
+                operations="selected", operation_ids=(f"{OTHER_KEY}#area",)
+            ),
+        )
+    with pytest.raises(CatalogDefinitionError):
+        restricted.extension_selection(
+            OTHER_TARGET, extension_policy=ExtensionPolicy(collections=(OTHER_KEY,))
+        )
+
+
+def test_nonmatching_declared_action_preserves_caller_restrictions(tmp_path):
+    catalog = make_catalog(
+        tmp_path,
+        other_collection=True,
+        selections=(action_selection(PROFILE, "other-check", (OTHER_KEY,)),),
+    )
+    caller = ExtensionPolicy(
+        collections=(KEY,), operations="selected", operation_ids=(f"{KEY}#area",)
+    )
+    rows = {
+        row["action"]: row
+        for row in json.loads(
+            CatalogLock.create(catalog, PROFILE, extension_policy=caller).to_json()
+        )["extensions"]
+    }
+    assert rows["check"]["operations_mode"] == "selected"
+    assert rows["other-check"]["operations_mode"] == "selected"
+    assert rows["other-check"]["operations"] == []
+    assert [item["key"] for item in rows["other-check"]["collections"]] == [OTHER_KEY]
 
 
 def test_exclusions_are_scoped_to_each_action_row(tmp_path):
@@ -589,6 +635,12 @@ def test_profile_locks_keep_supplied_verified_views(tmp_path):
     assert set(json.loads(updated.to_json())["resources"]) == {DATA}
     supplied = extended.update(catalog, extension_policy="off", resources=[data_view]).lock
     assert set(json.loads(supplied.to_json())["resources"]) == {DATA}
+    changed_content = b"changed extension reference data"
+    drifted = make_catalog(tmp_path, data_content=changed_content)
+    rebuilt = extended.update(drifted, extension_policy="off").lock
+    resource = json.loads(rebuilt.to_json())["resources"][DATA]
+    assert resource["sha256"] == sha256(changed_content).hexdigest()
+    assert rebuilt.verify(drifted) == ()
 
 
 def test_profile_choice_gates_implementation_choice(tmp_path):
