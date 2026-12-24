@@ -50,6 +50,9 @@ class ExtensionPolicy:
     ``collections`` is ``"defaults"`` or an ordered iterable of collection IDs.
     ``rule_ids`` adds mandatory evaluations to the default rules. A bare
     name must identify a single rule; otherwise use ``collection@revision#rule``.
+    One logical rule declared on several selectors is one rule identity for
+    bare and collection-qualified includes; required evaluation is incomplete
+    only when none of its selected variants has a proven occurrence.
     ``exclude`` cannot remove an explicitly included rule. ``operation_ids``
     includes named operations in ``auto`` or supplies the exact list in
     ``selected``.

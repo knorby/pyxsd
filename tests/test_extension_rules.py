@@ -1460,3 +1460,54 @@ def test_report_floor_keeps_mandatory_rules_when_caller_overrides():
             extensions=extensions,
             extension_policy=ExtensionPolicy(exclude=("python@unversioned#needed",)),
         )
+
+
+def test_one_rule_across_multiple_direct_selectors_runs_once_per_occurrence():
+    ext = Extensions()
+    seen = []
+
+    @validation_rule("size-check", requires="lexical")
+    def size_check(self):
+        node = self.node if hasattr(self, "node") else self
+        seen.append(node)
+        return [ValidationIssue(IssueSeverity.ERROR, "size-check", "flagged")]
+
+    class FirstRule:
+        __slots__ = ()
+        _check = size_check
+
+    class SecondRule:
+        __slots__ = ()
+        _check = size_check
+
+    ext.for_element("item", mixin=FirstRule)
+    ext.for_occurrence("/root/item", mixin=SecondRule)
+    doc = parse_xml(
+        b"<root><item/><item/></root>",
+        extensions=ext,
+        extension_policy=ExtensionPolicy(rule_ids=("size-check",)),
+    )
+    assert len(doc.validation.report.issues) == 2
+    assert doc.validation.violation_count == 2
+    assert len(seen) == 2
+    assert doc.validation.required_incomplete is False
+
+    # Receiver-specific mandatory include for view variant does not create false ambiguity.
+    seen.clear()
+    view_only = parse_xml(
+        b"<root><item/></root>",
+        extensions=ext,
+        extension_policy=ExtensionPolicy(rule_ids=("rule:view:size-check",)),
+    )
+    assert view_only.validation.violation_count == 1
+    assert len(seen) == 1
+
+    # Receiver-specific exclusion of view variant leaves direct variant running.
+    seen.clear()
+    direct_only = parse_xml(
+        b"<root><item/></root>",
+        extensions=ext,
+        extension_policy=ExtensionPolicy(exclude=("rule:view:size-check",)),
+    )
+    assert direct_only.validation.violation_count == 1
+    assert len(seen) == 1

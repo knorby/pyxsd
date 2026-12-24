@@ -1803,10 +1803,12 @@ def _extension_document(catalog: Catalog, row: ResolvedExtensions) -> dict[str, 
             _op_identifiers(offsets[operation.registration], operation)[-1]
             for operation in row.inventory.operations
         ],
-        "rules": [
-            f"{rule.qualified_id.split('#', 1)[0]}#rule:{_rule_receiver(rule)}:{rule.local_id}"
-            for rule in row.inventory.rules
-        ],
+        "rules": list(
+            dict.fromkeys(
+                f"{rule.qualified_id.split('#', 1)[0]}#rule:{_rule_receiver(rule)}:{rule.local_id}"
+                for rule in row.inventory.rules
+            )
+        ),
         "required_operations": row.policy._required_operations,
         "required_rules": row.policy._required_rule_selections,
         "exclude": row.policy.exclude,

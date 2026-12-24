@@ -736,16 +736,19 @@ def _inventory_from_table(value: object, scope: _Scope) -> ExtensionInventory:
             _rule_from_table(item, scope.child("rules").child(i))
             for i, item in enumerate(raw_rules)
         ]
-        seen_rule_ids: set[str] = set()
+        seen_rule_keys: list[tuple[str, ExtensionSelector | None]] = []
         for rule_index, rule in enumerate(parsed_rules):
-            if rule.local_id in seen_rule_ids:
+            rule_key = (rule.local_id, rule.selector)
+            if rule_key in seen_rule_keys:
                 raise (
                     scope.child("rules")
                     .child(rule_index)
                     .child("local_id")
-                    .error(f"duplicate rule local_id {rule.local_id!r} in collection inventory")
+                    .error(
+                        f"duplicate rule local_id {rule.local_id!r} for the same selector in collection inventory"
+                    )
                 )
-            seen_rule_ids.add(rule.local_id)
+            seen_rule_keys.append(rule_key)
         rules = tuple(parsed_rules)
     prerequisites = _optional_strings(table, "prerequisites", scope)
     for i, item in enumerate(prerequisites):

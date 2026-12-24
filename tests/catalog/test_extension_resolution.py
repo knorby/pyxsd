@@ -1209,3 +1209,230 @@ def test_catalog_equality_ignores_host_capability_identity():
     first = local(payload, extension_grants=(grant(reviewed, builder),))
     second = local(payload, extension_grants=(grant(reviewed, lambda: builder()),))
     assert first == second == reviewed
+
+
+MULTI_RULE_XSD = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:complexType name="RectType"><xs:attribute name="width" type="xs:string"/></xs:complexType>
+  <xs:complexType name="CircleType"><xs:attribute name="r" type="xs:string"/></xs:complexType>
+  <xs:complexType name="EmptyType"/>
+  <xs:element name="root">
+    <xs:complexType><xs:sequence>
+      <xs:element name="rect" type="RectType" minOccurs="0" maxOccurs="unbounded"/>
+      <xs:element name="circle" type="CircleType" minOccurs="0" maxOccurs="unbounded"/>
+    </xs:sequence></xs:complexType>
+  </xs:element>
+</xs:schema>"""
+
+
+def _multi_rule_builder(*, origin="demo:svg", revision="1", with_overlap=True):
+    from pyxsd import lexical_attribute
+    from pyxsd.validation import IssueSeverity, ValidationIssue
+
+    calls = []
+
+    @validation_rule("negative-dimensions", requires="lexical")
+    def negative(receiver):
+        node = receiver.node if hasattr(receiver, "node") else receiver
+        attr = (
+            "width"
+            if node._name_ in ("rect", "{urn:x}rect") or node._name_.endswith("}rect")
+            else "r"
+        )
+        raw = lexical_attribute(receiver, attr)
+        calls.append((attr, id(node)))
+        if raw is not None and float(raw) < 0:
+            return [
+                ValidationIssue(
+                    IssueSeverity.ERROR, "negative-dimensions", f"negative {attr} {raw}"
+                )
+            ]
+        return []
+
+    class RectRule:
+        __slots__ = ()
+        _check = negative
+
+    class CircleRule:
+        __slots__ = ()
+        _check = negative
+
+    ext = Extensions(collection=origin, revision=revision)
+    ext.for_type("RectType", mixin=RectRule)
+    ext.for_type("CircleType", mixin=CircleRule)
+    if with_overlap:
+        # Second selector for rect with a view receiver: same rule function and local_id.
+        class RectViewRule:
+            __slots__ = ()
+            _check = negative
+
+        ext.for_occurrence("/root/rect", mixin=RectViewRule)
+    negative.calls = calls
+    return ext, calls
+
+
+def test_multi_selector_rule_activation_policy_and_per_occurrence_once():
+    from pyxsd import Schema
+
+    ext, _calls = _multi_rule_builder()
+    inventory = tomllib.loads(ext.describe().to_manifest())
+    assert len(inventory["rules"]) == 3
+
+    payload = {
+        "collections": [collection_entry(name="svg", inventory=inventory)],
+        "defaults": [{"target": TARGET, "keys": [KEY]}],
+    }
+    base = local(payload)
+    from pyxsd.catalog import ExtensionGrant
+
+    catalog = local(
+        payload,
+        extension_grants=(ExtensionGrant(base, KEY, factory=ext.__class__ and (lambda: ext)),),
+    )
+    # Note: activation snapshot holds registrations referencing `negative` function above.
+
+    # Bare rule ID and receiver-specific spellings all resolve without false ambiguity.
+    policies = (
+        ExtensionPolicy(rule_ids=("negative-dimensions",)),
+        ExtensionPolicy(rule_ids=(f"{KEY}#negative-dimensions",)),
+        ExtensionPolicy(rule_ids=("rule:view:negative-dimensions",)),
+        ExtensionPolicy(rule_ids=(f"{KEY}#rule:view:negative-dimensions",)),
+    )
+    for policy in policies:
+        selected = catalog.extension_selection(TARGET, extension_policy=policy)
+        assert not any(c.blocked for c in selected.claims if c.selected)
+        assert len(selected.inventory.rules) == 3
+        ext_for_compile = catalog.extensions_for(TARGET, extension_policy=policy)
+        schema = Schema.compile(StringIO(MULTI_RULE_XSD), extensions=ext_for_compile)
+        assert not schema.report.has_errors, schema.report.issues
+        doc = schema.parse(StringIO('<root><rect width="-5"/><circle r="-2"/></root>'))
+        # Rect matches direct RectType rule AND view occurrence rule, runs once per occurrence.
+        rule_issues = [
+            i
+            for i in doc.validation.report.issues
+            if i.details
+            and i.details.get("rule") == "negative-dimensions"
+            and i.details.get("status") == "finding"
+        ]
+        assert len(rule_issues) == 2, [i.message for i in doc.validation.report.issues]
+        assert doc.validation.rules_valid is False
+        assert doc.validation.required_incomplete is False
+        assert doc.validation.status == "complete"
+
+    # Receiver-specific exclusion excludes only that receiver's variants in policy/inventory.
+    excluded = catalog.extension_selection(
+        TARGET, extension_policy=ExtensionPolicy(exclude=("rule:view:negative-dimensions",))
+    )
+    assert all(
+        rule.selector is None or rule.selector.receiver != "view"
+        for rule in excluded.inventory.rules
+    )
+    excluded_ext = catalog.extensions_for(
+        TARGET, extension_policy=ExtensionPolicy(exclude=("rule:view:negative-dimensions",))
+    )
+    xschema = Schema.compile(StringIO(MULTI_RULE_XSD), extensions=excluded_ext)
+    xdoc = xschema.parse(StringIO('<root><rect width="-5"/></root>'))
+    assert xdoc.validation.rules_valid is False
+    assert xdoc.validation.violation_count == 1
+
+    # Including a view-specific rule cannot be combined with excluding that required variant.
+    with pytest.raises((ValueError, CatalogDefinitionError), match="excluded"):
+        catalog.extensions_for(
+            TARGET,
+            extension_policy=ExtensionPolicy(
+                rule_ids=("rule:view:negative-dimensions",),
+                exclude=(f"{KEY}#rule:view:negative-dimensions",),
+            ),
+        )
+
+
+def test_multi_selector_rule_required_completeness_and_cross_collection_ambiguity():
+    from pyxsd import ExtensionValidationIncompleteError, Schema
+
+    ext, _ = _multi_rule_builder()
+    payload = {
+        "collections": [
+            collection_entry(name="svg", inventory=tomllib.loads(ext.describe().to_manifest()))
+        ],
+    }
+    base = local(payload)
+    from pyxsd.catalog import ExtensionGrant
+
+    catalog = local(payload, extension_grants=(ExtensionGrant(base, KEY, factory=lambda: ext),))
+    policy = ExtensionPolicy(extension_validation="enforce", rule_ids=("negative-dimensions",))
+    compiled_ext = catalog.extensions_for(TARGET, extension_policy=policy)
+    schema = Schema.compile(StringIO(MULTI_RULE_XSD), extensions=compiled_ext)
+
+    # One matching variant occurrence satisfies the required rule identity (no incomplete gate).
+    only_circle = schema.parse(StringIO('<root><circle r="2"/></root>'))
+    assert only_circle.validation.required_incomplete is False
+    assert only_circle.validation.complete
+    assert only_circle.validation.rules_valid is True
+    assert only_circle.validation.effective_valid is True
+    only_circle.validation.require_valid()
+
+    # No occurrence of any variant makes the required rule incomplete and blocks the gate.
+    no_shapes = schema.parse(StringIO("<root/>"))
+    assert no_shapes.validation.required_incomplete is True
+    assert no_shapes.validation.effective_valid is None
+    with pytest.raises(ExtensionValidationIncompleteError):
+        no_shapes.validation.require_valid()
+
+    # Excluding every variant of a required rule fails cleanly rather than silently dropping it.
+    with pytest.raises((ValueError, CatalogDefinitionError)):
+        Schema.compile(
+            StringIO(MULTI_RULE_XSD),
+            extensions=catalog.extensions_for(TARGET),
+            extension_policy=ExtensionPolicy(
+                rule_ids=("negative-dimensions",), exclude=("negative-dimensions",)
+            ),
+        )
+
+    # Bare rule ID across two distinct collections with that rule stays ambiguous.
+    other_ext, _ = _multi_rule_builder(origin="demo:other")
+    two_payload = {
+        "collections": [
+            collection_entry(name="svg", inventory=tomllib.loads(ext.describe().to_manifest())),
+            collection_entry(
+                name="other", inventory=tomllib.loads(other_ext.describe().to_manifest())
+            ),
+        ]
+    }
+    two_base = local(two_payload)
+    two_cat = local(
+        two_payload,
+        extension_grants=(
+            ExtensionGrant(two_base, KEY, factory=lambda: ext),
+            ExtensionGrant(two_base, "demo:other@1", factory=lambda: other_ext),
+        ),
+    )
+    with pytest.raises(CatalogDefinitionError, match="ambiguous rule"):
+        two_cat.extensions_for(
+            TARGET, extension_policy=ExtensionPolicy(rule_ids=("negative-dimensions",))
+        )
+
+
+def test_multi_selector_rule_distinct_functions_still_rejected():
+    ext = Extensions()
+
+    @validation_rule("dup-rule", requires="lexical")
+    def one(self):
+        return ()
+
+    @validation_rule("dup-rule", requires="lexical")
+    def two(self):
+        return ()
+
+    class M1:
+        __slots__ = ()
+        _check = one
+
+    class M2:
+        __slots__ = ()
+        _check = two
+
+    ext.for_type("RectType", mixin=M1)
+    ext.for_type("CircleType", mixin=M2)
+    with pytest.raises(ValueError, match="duplicate validation rule"):
+        ext.snapshot("xsd")
+    with pytest.raises(ValueError, match="duplicate validation rule"):
+        ext.describe()

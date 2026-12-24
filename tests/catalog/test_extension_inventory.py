@@ -2380,6 +2380,7 @@ def test_collection_inventory_rules_normalized_at_index_build(tmp_path):
 
 
 def test_duplicate_rule_local_id_and_rule_selector_binding_checked(tmp_path):
+    # Equal selector (both document-level None) with same local_id is a duplicate.
     dup_rules = [
         {"local_id": "dup", "collection": "c", "revision": "1"},
         {"local_id": "dup", "collection": "other", "revision": "9"},
@@ -2452,3 +2453,108 @@ def test_record_operation_type_duplicate_field_names_rejected(tmp_path):
         f"{INV_PTR}/operations/0/result/fields/1/name",
         "duplicate",
     )
+
+
+def test_duplicate_rule_selector_identity_checked(tmp_path):
+    same_selector = {"kind": "for_type", "arguments": ["RectType"]}
+    dup_element_rules = [
+        {"local_id": "dup", "collection": "c", "revision": "1", "selector": same_selector},
+        {"local_id": "dup", "collection": "c", "revision": "1", "selector": dict(same_selector)},
+    ]
+    fail_manifest(
+        tmp_path,
+        {"collections": [collection_entry(name="c", inventory={"rules": dup_element_rules})]},
+        f"{INV_PTR}/rules/1/local_id",
+        "duplicate",
+    )
+    fail_catalog(
+        tmp_path,
+        {"collections": [collection_entry(name="c", inventory={"rules": dup_element_rules})]},
+        f"{INV_PTR}/rules/1/local_id",
+        "duplicate",
+    )
+
+    # Same local_id with distinct selectors is one rule across several targets.
+    multi_selector_rules = [
+        {**rule, "selector": {**rule["selector"], "arguments": [target]}}
+        for rule, target in zip(dup_element_rules, ("RectType", "CircleType"), strict=True)
+    ]
+    multi_selector_rules.append(
+        {
+            "local_id": "dup",
+            "collection": "c",
+            "revision": "1",
+            "selector": {"kind": "for_occurrence", "arguments": ["/rect"], "receiver": "view"},
+        }
+    )
+    cat = load_with_ns(
+        tmp_path,
+        {"collections": [collection_entry(name="c", inventory={"rules": multi_selector_rules})]},
+    )
+    col = cat.extension_index.collections["demo:c@1"]
+    assert len(col.inventory.rules) == 3
+    assert len({rule.local_id for rule in col.inventory.rules}) == 1
+    assert ManifestReader.read(
+        manifest_text(
+            {
+                "collections": [
+                    collection_entry(name="c", inventory=tomllib.loads(col.inventory.to_manifest()))
+                ]
+            }
+        ).encode("utf-8"),
+        source_id="roundtrip.toml",
+    )
+    # methods_for policy exclusions apply per variant receiver while bare names exclude all.
+    direct_only = cat.methods_for(
+        "catalog:demo/schema/s@1",
+        extension_policy=ExtensionPolicy(exclude=("rule:view:dup",)),
+    )
+    assert len(direct_only.rules) == 2
+    assert all(rule.selector.receiver == "direct" for rule in direct_only.rules)
+    all_excluded = cat.methods_for(
+        "catalog:demo/schema/s@1", extension_policy=ExtensionPolicy(exclude=("dup",))
+    )
+    assert all_excluded.rules == ()
+    assert direct_only.prerequisites == ("typed",)
+
+
+def test_multi_selector_rule_describe_manifest_round_trip(tmp_path):
+    @validation_rule("negative-dimensions", requires="lexical")
+    def negative(self):
+        return ()
+
+    class RectRule:
+        __slots__ = ()
+        _check = negative
+
+    class CircleRule:
+        __slots__ = ()
+        _check = negative
+
+    class EllipseRule:
+        __slots__ = ()
+        _check = negative
+
+    ext = Extensions(collection="demo:svg", revision="1")
+    ext.for_type("RectType", mixin=RectRule)
+    ext.for_type("CircleType", mixin=CircleRule)
+    ext.for_type("EllipseType", mixin=EllipseRule)
+    inventory = ext.describe()
+    assert len(inventory.rules) == 3
+    assert {rule.local_id for rule in inventory.rules} == {"negative-dimensions"}
+    assert len({rule.selector for rule in inventory.rules}) == 3
+
+    fragment = inventory.to_manifest()
+    assert len(tomllib.loads(fragment)["rules"]) == 3
+    cat = load_with_ns(
+        tmp_path,
+        {
+            "collections": [collection_entry(name="svg", inventory=tomllib.loads(fragment))],
+            "defaults": [{"target": "schema/s@1", "keys": ["demo:svg@1"]}],
+        },
+    )
+    col = cat.extension_index.collections["demo:svg@1"]
+    assert col.inventory.to_manifest() == fragment
+    view = cat.methods_for("catalog:demo/schema/s@1")
+    assert view.rules == col.inventory.rules
+    assert tomllib.loads(view.to_manifest())["rules"] == tomllib.loads(fragment)["rules"]

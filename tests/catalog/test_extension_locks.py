@@ -764,3 +764,55 @@ def test_bundle_round_trip_requires_exact_extended_content(tmp_path):
     )
     with pytest.raises(BundleError, match="does not carry locked resource"):
         import_bundle(trimmed, store=destination, catalog=catalog, lock=lock)
+
+
+def test_multi_selector_rule_lock_rows_deduplicate_rule_spellings(tmp_path, monkeypatch):
+    @validation_rule("multi-rule", requires="lexical")
+    def multi_rule(self):
+        return ()
+
+    class M1:
+        __slots__ = ()
+        _check = multi_rule
+
+    class M2:
+        __slots__ = ()
+        _check = multi_rule
+
+    def multi_builder():
+        ext = Extensions(collection=KEY.split("@")[0], revision=KEY.split("@")[1])
+        ext.for_type("Rect", mixin=M1)
+        ext.for_type("Circle", mixin=M2)
+        return ext
+
+    real_entry = entry
+
+    def custom_entry(*, key=KEY, mixin=Rectangle, **kwargs):
+        if key == KEY:
+            built = multi_builder()
+            return collection_entry(
+                name="svg",
+                supplier="demo-dist",
+                entry_point="shapes",
+                inventory=tomllib.loads(built.describe().to_manifest()),
+                **kwargs,
+            )
+        return real_entry(key=key, mixin=mixin, **kwargs)
+
+    monkeypatch.setitem(globals(), "entry", custom_entry)
+    selection_row = action_selection(PROFILE, "check", [KEY], extension_validation="enforce")
+    catalog = make_catalog(
+        tmp_path,
+        selections=(selection_row,),
+        factories={KEY: multi_builder},
+    )
+    lock = CatalogLock.create(
+        catalog,
+        FORMULA,
+        implementation=FIRST,
+        extension_policy=ExtensionPolicy(collections=(KEY,), extension_validation="enforce"),
+    )
+    (row,) = json.loads(lock.to_json())["extensions"]
+    assert row["rules"].count("demo:svg@1#rule:direct:multi-rule") == 1
+    assert len(row["rules"]) == len(set(row["rules"]))
+    lock.verify(catalog)

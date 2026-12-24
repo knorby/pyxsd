@@ -508,6 +508,47 @@ def _includes(
     return tuple(included)
 
 
+def _rule_includes(
+    requested: tuple[str, ...],
+    identifiers: tuple[tuple[str, ...], ...],
+    *,
+    exclude: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Resolve rule includes to one identity per logical rule and required selections.
+
+    One logical rule (``names[1]`` = ``collection@revision#local_id``) may have
+    several selector variants. Bare and receiver-specific spellings matching
+    variants of one logical rule are one selection; matching distinct logical
+    rule identities (for example across collections) remains ambiguous. Only
+    variants matching the request contribute required receiver selections.
+    """
+    resolved_ids: dict[str, None] = {}
+    required: dict[str, None] = {}
+    for identifier in requested:
+        matched = [names for names in identifiers if identifier in names]
+        identities = {names[1] for names in matched}
+        if not identities:
+            raise CatalogDefinitionError(
+                f"unknown rule {identifier!r}; select one collection and matching rule"
+            )
+        if len(identities) != 1:
+            choices = ", ".join(sorted(identities))
+            raise CatalogDefinitionError(
+                f"ambiguous rule {identifier!r}; select one rule identity from {choices}"
+            )
+        (resolved,) = identities
+        if (
+            resolved in exclude
+            or resolved.partition("#")[0] in exclude
+            or any(value in exclude for names in matched for value in names)
+        ):
+            raise ValueError(f"included extension {resolved!r} cannot be excluded")
+        resolved_ids[resolved] = None
+        for names in matched:
+            required[names[-1]] = None
+    return tuple(resolved_ids), tuple(required)
+
+
 def _expand(
     policy: ExtensionPolicy,
     candidates: Sequence[ExtensionCollection],
@@ -532,13 +573,7 @@ def _expand(
         exact=-1,
         exclude=policy.exclude,
     )
-    rules = _includes(
-        policy.rule_ids,
-        tuple((names, ()) for names in rule_names),
-        kind="rule",
-        exact=1,
-        exclude=policy.exclude,
-    )
+    rules, rule_selections = _rule_includes(policy.rule_ids, rule_names, exclude=policy.exclude)
     keys = defaults if policy.collections == "defaults" else policy.collections
     if policy.collections != "defaults" and set(keys).intersection(policy.exclude):
         raise ValueError("an explicitly selected collection cannot be excluded")
@@ -553,7 +588,7 @@ def _expand(
         operation_ids=operations,
         rule_ids=rules,
         _required_operations=operations,
-        _required_rule_selections=tuple(names[-1] for names in rule_names if names[1] in rules),
+        _required_rule_selections=rule_selections,
     )
 
 

@@ -71,7 +71,9 @@ class ExtensionRule:
     """Data-only declaration of a rule, its provenance and prerequisites.
 
     ``selector`` is ``None`` for a whole-document check. The qualified ID
-    combines the collection, revision and local rule ID.
+    combines the collection, revision and local rule ID and identifies the
+    logical rule across selectors; a rule applied to several shapes may have
+    one entry per distinct selector sharing this qualified ID.
     """
 
     local_id: str
@@ -309,23 +311,21 @@ def _required_rules(
 ) -> dict[str, ExtensionRule | None]:
     required: dict[str, ExtensionRule | None] = {}
     for requested in policy.rule_ids:
-        matches = {
-            rule.spec.qualified_id: rule.spec
-            for rule in rules
-            if _matches_id(rule.spec, (requested,))
-        }
-        if not matches:
+        matched_specs = [rule.spec for rule in rules if _matches_id(rule.spec, (requested,))]
+        keys = {spec.qualified_id for spec in matched_specs}
+        if not keys:
             required[requested] = None
             continue
-        if len(matches) != 1:
-            choices = ", ".join(sorted(matches))
+        if len(keys) != 1:
+            choices = ", ".join(sorted(keys))
             raise ValueError(
                 f"ambiguous required validation rule {requested!r}; use one of {choices}"
             )
-        key, spec = next(iter(matches.items()))
-        if not _selected(spec, policy):
+        (key,) = keys
+        selected_specs = [spec for spec in matched_specs if _selected(spec, policy)]
+        if not selected_specs:
             raise ValueError(f"required validation rule {key!r} cannot be excluded")
-        required[key] = spec
+        required[key] = selected_specs[0]
     return required
 
 
