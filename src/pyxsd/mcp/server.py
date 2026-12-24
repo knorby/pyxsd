@@ -44,8 +44,22 @@ class Services:
                 excluded_source_root=settings.state_dir if settings.persist else None,
             )
             audit = AuditLogger()
+            self.pipeline = PipelineService(
+                self.inputs,
+                self.pool,
+                outputs=self.outputs,
+                execution_backend=settings.execution_backend,
+                provider_env=settings.provider_env,
+                extension_policy=settings.extension_policy(),
+                extension_grants=settings.extension_grant_specs(),
+            )
             self.exploration = ExplorationService(
-                self.inputs, self.pool, outputs=self.outputs, audit=audit
+                self.inputs,
+                self.pool,
+                outputs=self.outputs,
+                audit=audit,
+                settings=settings,
+                pipeline=self.pipeline,
             )
             self.models = ModelService(self.inputs, self.pool, outputs=self.outputs)
             self.conversion = ConversionService(self.inputs, self.pool, outputs=self.outputs)
@@ -61,15 +75,6 @@ class Services:
                 self.pool,
                 self.outputs,
                 backend=settings.execution_backend,
-            )
-            self.pipeline = PipelineService(
-                self.inputs,
-                self.pool,
-                outputs=self.outputs,
-                execution_backend=settings.execution_backend,
-                provider_env=settings.provider_env,
-                extension_policy=settings.extension_policy(),
-                extension_grants=settings.extension_grant_specs(),
             )
             self.operations = OperationsService(
                 self.inputs,

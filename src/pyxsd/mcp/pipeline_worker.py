@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.sources import ManifestOffer, ManifestStream
+    from pyxsd.extension_validation import ExtensionValidation
     from pyxsd.formats.xhtml import XhtmlInspection
     from pyxsd.namespaces import NamespaceContext
     from pyxsd.pipeline.documents import PipelineDocument
@@ -1148,6 +1149,11 @@ def _run(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[
             "result": _jsonable(asdict(dto)),
             "outputs": [],
         }
+        result_payload = cast(dict[str, Any], payload["result"])
+        actions_payload = cast(list[dict[str, Any]], result_payload["actions"])
+        for action_item in actions_payload:
+            action_obj = result.actions[action_item["node_id"]]
+            action_item["validations"] = stage_slot_summaries(action_obj.validations)
         if dto.validity == "invalid":
             return payload
         outputs = [
@@ -1156,6 +1162,34 @@ def _run(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[
         ]
         payload["outputs"] = [ref.model_dump(mode="json") for ref in outputs]
         return payload
+
+
+def _rule_stage_summary(validation: ExtensionValidation) -> dict[str, JsonValue]:
+    """Project one additive stage's verdict and completion for pipeline wire results."""
+    report = validation.report
+    return {
+        "status": validation.status,
+        "complete": validation.complete,
+        "base_valid": validation.base_valid,
+        "rules_valid": validation.rules_valid,
+        "effective_valid": validation.effective_valid,
+        "required_incomplete": validation.required_incomplete,
+        "policy_mode": validation.policy.extension_validation,
+        "violation_count": validation.violation_count,
+        "matched_count": validation.matched_count,
+        "evaluated_count": validation.evaluated_count,
+        "error_count": report.error_count,
+        "warning_count": report.warning_count,
+        "suppressed_count": report.suppressed_count,
+        "diagnostics_complete": report.diagnostics_complete,
+    }
+
+
+def stage_slot_summaries(
+    validations: Iterable[ExtensionValidation | None],
+) -> list[dict[str, JsonValue] | None]:
+    """Return slot-aligned rule stage summaries for ``ActionResult.validations``."""
+    return [None if item is None else _rule_stage_summary(item) for item in validations]
 
 
 def _compile(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[str, JsonValue]:

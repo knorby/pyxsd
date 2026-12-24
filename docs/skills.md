@@ -11,11 +11,14 @@ environment without the optional MCP dependencies installed.
   compact schema stubs.
 - **pyxsd-development** — build Python bindings from XML Schemas: compile once,
   parse many, repair exact occurrences, and revalidate fresh.
-- **pyxsd-xml-doctor** — diagnose XML validation failures: read constraint
-  evidence, fix the exact occurrence, and revalidate the whole document.
+- **pyxsd-xml-doctor** — diagnose XML validation failures and additive rule
+  findings: read constraint and rule evidence, fix the exact occurrence, and
+  revalidate the whole document.
 - **pyxsd-mcp** — drive pyxsd through MCP: session inputs, XSD or RELAX NG
-  validation with exact occurrences, direct comparisons, transform previews,
-  data conversion, exports, and retained local outputs.
+  validation with exact occurrences, trusted vocabulary operation discovery
+  and calls, explainable additive validation (`base_valid` / `rules_valid` /
+  `effective_valid`) and retained rule findings, direct comparisons, transform
+  previews, data conversion, exports, and retained local outputs.
 - **pyxsd-xslt** — compile a stylesheet once, validate source and target
   documents when needed, and handle principal and secondary results.
 
@@ -76,7 +79,9 @@ optional dependencies and routes structured or occurrence-level work to Python
 or MCP. The MCP skill covers local stdio session inputs, cursor-paginated issues,
 direct results, schema comparison, transform previews, data conversion, retained
 output artifacts, and how each falls back to the Python/CLI workflow when the
-server is not installed. For XSLT, use {doc}`xslt` for the Python, command-line,
+server is not installed. For trusted extension catalogs it also covers
+discovery → call → validation → explanation, narrowing-only policy fields,
+and the standards-only clean validation path. For XSLT, use {doc}`xslt` for the Python, command-line,
 and clean MCP routes and their measured capability limits. The `pyxsd-xslt`
 skill guides agents through those workflows.
 

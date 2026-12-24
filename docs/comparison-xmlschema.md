@@ -31,11 +31,11 @@ case, read {doc}`why-pyxsd`.
 | Python/JSON → XML | `Schema.from_data()` / `from_json()` bind five formats into a `Document`; `to_string()` / `write()` serialize it | `encode()`, `from_json()`, converter classes |
 | JSON Schema | `Schema.json_schema()` describes all five export formats as Draft 2020-12; explicit XSD validation limits | Converter-based Python/JSON contracts; consult its API for supported exports |
 | Binding source files | None required; classes come directly from the compiled XSD; optional `.pyi` stubs describe them | Runtime data bindings available; optional static generation with Jinja2 templates |
-| Application extensions | Compile-time mixins with methods and validation hooks | Custom converters and data-binding classes |
+| Application extensions | Compile-time mixins with methods and legacy hooks, plus catalog-published operations and additive rules with separate rule verdicts and MCP discovery/call/explain tools | Custom converters and data-binding classes |
 | Pydantic / Arrow | Optional schema-derived Pydantic models and Arrow/Parquet record projections | Python/JSON conversion; no equivalent built-in adapters documented |
 | XPath/lookup | `Document.xpath()` / `find()` / `findall()` return bound nodes; declaration introspection is separate | XPath-based schema component API; `ElementPathMixin` on components and `XMLResource` |
 | Transform workflow | Native XSLT 1.0/2.0/3.0, schema-aware 2.0/3.0, and Python callables; CLI and MCP entry points | Custom converters and ordinary Python processing of decoded data |
-| Validation output | `ValidationReport` with stable codes, phases, and optional occurrence locations | Exception hierarchy, `iter_errors()`, and lax decoding with collected errors |
+| Validation output | `ValidationReport` with stable codes, phases, and optional occurrence locations; separate `ExtensionValidation` rule report and `base_valid`/`rules_valid`/`effective_valid` when additive checks are selected | Exception hierarchy, `iter_errors()`, and lax decoding with collected errors |
 | Lazy / incremental | no | `XMLResource` lazy modes (`lazy`, `thin_lazy`) |
 | Resource hardening | opt-in parser profiles (`protected` / `strict`), `XmlLimits`, and an opt-in HTTPS remote schema policy with finite budgets; not a sandbox | entity-forbidding parser, `allow`/`defuse` resource policy, timeouts, processing limits |
 | Remote schema download | opt-in `RemoteResourcePolicy`: HTTPS only, explicit origin/hint rules, finite per-compilation budgets, no persistent cache; local-only default | yes, with an offline cache |

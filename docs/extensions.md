@@ -542,6 +542,41 @@ method with both mechanisms expecting deduplication.
 For how direct and view methods appear in full and compact stubs, see
 {doc}`stubs`; for `methods_at` selectors on RELAX NG routes see {doc}`relax-ng`.
 
+## Catalog, CLI, pipeline and MCP surfaces
+
+Python selectors and policies are shared by every other surface rather than
+reimplemented there:
+
+- **Python invocation and rules:** `pyxsd.operation_service.describe_operations`
+  and `call_operation` resolve published operation IDs against the authorized
+  inventory and the receiver's winning declaration, bind once per batch, and
+  return ordered `OperationBatch` items with exact locations, revisions and
+  attributed failures. `pyxsd.pipeline.adapters.project_rule_diagnostics`
+  projects `ExtensionValidation` findings without dropping `details` or
+  `location_precision`.
+- **Pipelines:** selected profiles compile with frozen extension rows on
+  validation/bind actions. `PipelineResult.validations` and
+  `ActionResult.validations` retain native rule stages; report-mode findings
+  stay visible in reports without blocking output, while enforce-mode
+  violations and incomplete required checks gate before transform or sink
+  output.
+- **CLI:** `pyxsd catalog list` / `show` and `pyxsd operations describe` and
+  `pyxsd operations call` expose discovery and checked calls, and `pyxsd validate
+  INPUT --target REF` (with the policy flags in {doc}`cli`) validates and
+  prints the combined `base_valid` / `rules_valid` / `effective_valid` payload.
+- **MCP:** `pyxsd_describe_operations` and `pyxsd_call_operation` extend
+  capability and query discovery links; `pyxsd_validate_document` and
+  `pyxsd_validate_documents` add catalog `target` (including native targets)
+  and policy narrowing, retain nonempty rule findings even on base success,
+  and pair with `pyxsd_explain_issue` and `pyxsd_query_document` `location`
+  after workspace release. See {doc}`mcp` for the full wire contract and
+  {doc}`mcp-deployment` for launch grants and worker boundaries.
+
+In every surface, static metadata and discovery never execute suppliers or
+acquire resources; active rule execution and supplier-backed calls require
+explicit authorization (`trusted-local` and launch grants on MCP). Schematron
+is a separate processor and never runs inside generic XML validation tools.
+
 ## What extensions are not
 
 - **No post-compile extension of classes.** Registration is frozen for a

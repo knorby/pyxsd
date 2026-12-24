@@ -25,6 +25,7 @@ from .contracts import (
     FileRef,
     Nonempty,
     SchemaRef,
+    ToolFault,
     WireModel,
 )
 from .errors import ToolError
@@ -179,6 +180,98 @@ class ExtensionOperationRequest(WireModel):
             if self.select is None and not self.pointers:
                 raise ValueError("call requires select or at least one pointer")
         return self
+
+
+class ExtensionValidationItem(WireModel):
+    """One resolved catalog target and captured input in a validation frame."""
+
+    document: FileRef
+    target: CatalogRefId
+    schema_ref: SchemaRef | None = None
+    extension_policy: ExtensionPolicyConfig
+
+    @model_validator(mode="after")
+    def item_paths(self) -> "ExtensionValidationItem":
+        validate_document_path(self.document.path)
+        if self.schema_ref is not None:
+            validate_document_path(self.schema_ref.source.path)
+            for ref in self.schema_ref.options.namespace_schemas.values():
+                validate_document_path(ref.path)
+        return self
+
+
+class ExtensionValidationRequest(WireModel):
+    """Trusted-local additive validation frame over one immutable capture.
+
+    Carries only capture identity, resolved catalog target IDs, verified policy
+    data and launch grant identities. It never carries Python code, factory
+    objects or caller environment.
+    """
+
+    kind: Literal["extension-validation"] = "extension-validation"
+    request_id: str
+    capture: CaptureMessage
+    limits: Limits
+    workspace_id: Nonempty
+    generation: Annotated[int, Field(ge=0)]
+    items: Annotated[tuple[ExtensionValidationItem, ...], Field(min_length=1, max_length=1024)]
+    catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=32)] = ()
+    catalog_overrides: CatalogOverrides = ()
+    catalog_grant: CatalogCacheGrant | None = None
+    extension_grants: Annotated[tuple[ExtensionGrantSpec, ...], Field(max_length=64)] = ()
+    host_extension_policy: ExtensionPolicyConfig | None = None
+
+    @model_validator(mode="after")
+    def frame_shape(self) -> "ExtensionValidationRequest":
+        for ref in self.catalog_manifests:
+            validate_document_path(ref.path)
+        if len({item.collection for item in self.extension_grants}) != len(self.extension_grants):
+            raise ValueError("extension_grants must not repeat a collection")
+        return self
+
+
+class ExtensionValidationItemResult(WireModel):
+    """One per-target trusted validation outcome or typed fault."""
+
+    target: Nonempty
+    document: dict[str, JsonValue]
+    provenance: dict[str, JsonValue] = Field(default_factory=dict)
+    base_valid: bool | None = None
+    rules_valid: bool | None = None
+    effective_valid: bool | None = None
+    status: Literal["disabled", "complete", "incomplete", "stale"] | None = None
+    complete: bool = False
+    required_incomplete: bool = False
+    violation_count: Annotated[int, Field(ge=0)] = 0
+    matched_count: Annotated[int, Field(ge=0)] = 0
+    evaluated_count: Annotated[int, Field(ge=0)] = 0
+    policy: dict[str, JsonValue] = Field(default_factory=dict)
+    claims: list[dict[str, JsonValue]] = Field(default_factory=list)
+    base_report: dict[str, JsonValue] | None = None
+    report: dict[str, JsonValue] | None = None
+    fault: ToolFault | None = None
+
+    @model_validator(mode="after")
+    def result_shape(self) -> "ExtensionValidationItemResult":
+        if self.fault is None:
+            if self.status is None or self.report is None:
+                raise ValueError("completed item validation needs status and rule report")
+        elif (
+            self.report is not None
+            or self.base_report is not None
+            or self.base_valid is not None
+            or self.rules_valid is not None
+            or self.effective_valid is not None
+            or self.status is not None
+        ):
+            raise ValueError("faulted item validation carries only fault and identity")
+        return self
+
+
+class ExtensionValidationResult(WireModel):
+    """Trusted validation reply preserving request item order."""
+
+    items: Annotated[tuple[ExtensionValidationItemResult, ...], Field(strict=False)]
 
 
 class OperationFailureMessage(WireModel):
@@ -461,6 +554,44 @@ class TrustedLocalExecution:
             except ValidationError as exc:
                 raise ToolError(
                     "ipc_protocol", "Execution returned malformed operation data"
+                ) from exc
+            return result.model_dump(mode="json")
+
+    async def run_validation(
+        self,
+        request: ExtensionValidationRequest,
+        *,
+        deadline: float | None,
+    ) -> dict[str, JsonValue]:
+        """Run one validated extension validation frame in a trusted process.
+
+        :raises ToolError: When the process fails, returns a fault or replies
+            with malformed or protocol-inconsistent validation data.
+        """
+        wire = request.model_copy(
+            update={
+                "capture": request.capture.model_copy(
+                    update={"root": str(Path(request.capture.root).resolve())}
+                )
+            }
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="validation-execution-", dir=self.root
+        ) as directory:
+            frame = encode_frame(wire, max_bytes=self.limits.request_bytes)
+            output, returncode = await self._spawn(frame, deadline=deadline, cwd=directory)
+            reply = self._decode_reply(output)
+            if reply is None or returncode != 0:
+                raise ToolError(
+                    "ipc_protocol", "Execution ended without a complete validation result"
+                )
+            if not isinstance(reply.result, dict):
+                raise ToolError("ipc_protocol", "Execution returned malformed validation data")
+            try:
+                result = ExtensionValidationResult.model_validate(reply.result)
+            except ValidationError as exc:
+                raise ToolError(
+                    "ipc_protocol", "Execution returned malformed validation data"
                 ) from exc
             return result.model_dump(mode="json")
 

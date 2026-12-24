@@ -47,7 +47,9 @@ __all__ = [
     "DescribeOperationsRequest",
     "OperationsService",
     "collection_decisions",
+    "execute_validation_request",
     "narrow_extension_policy",
+    "resolve_catalog_target",
 ]
 
 _POINTERS = Annotated[tuple[str, ...], Field(strict=False, max_length=1024)]
@@ -145,6 +147,67 @@ def narrow_extension_policy(
         return _constrain(candidate, host)
     except (TypeError, ValueError) as exc:
         raise ToolError("invalid_argument", f"extension policy: {exc}") from exc
+
+
+def resolve_catalog_target(
+    catalog: Catalog,
+    target: str | None,
+    schema_ref: SchemaRef | None,
+    capture: InputCapture | None = None,
+    *,
+    noun: str = "operation",
+) -> Any:
+    """Resolve a catalog schema or format record from ``target`` or ``schema_ref``.
+
+    A ``schema_ref`` must match exactly one catalog schema by verified capture
+    digest when captured, or exact resource path otherwise. Never imports a
+    supplier or acquires resources.
+
+    :raises ToolError: ``invalid_argument`` when the target is absent, of the
+        wrong record kind, or matches zero or multiple catalog schemas.
+    """
+    from pyxsd.catalog.errors import CatalogError
+    from pyxsd.catalog.records import FormatRecord, ResourceRecord, SchemaRecord
+
+    if target is not None:
+        try:
+            record = catalog.resolve(target)
+        except (KeyError, CatalogError) as exc:
+            raise ToolError("invalid_argument", f"{noun} target {target!r} does not exist") from exc
+        if not isinstance(record, (SchemaRecord, FormatRecord)):
+            raise ToolError(
+                "invalid_argument",
+                f"{noun} target {record.id} must be a schema or format record",
+            )
+        return record
+    assert schema_ref is not None
+    languages = ("xsd",) if schema_ref.format == "xsd" else ("rng", "rnc")
+    source_path = schema_ref.source.path
+    entries = {} if capture is None else {item.path: item for item in capture.files}
+    captured = entries.get(source_path)
+    found: dict[str, Any] = {}
+    for record in catalog.records.values():
+        if not isinstance(record, SchemaRecord) or record.language not in languages:
+            continue
+        resource = cast(ResourceRecord, catalog.resolve(record.resource))
+        matched = (
+            resource.sha256 == captured.digest
+            if captured is not None
+            else resource.path == source_path
+        )
+        if matched:
+            found[str(record.id)] = record
+    matches = [found[key] for key in sorted(found)]
+    if len(matches) != 1:
+        details: dict[str, JsonValue] = (
+            {"candidates": [str(record.id) for record in matches]} if matches else {}
+        )
+        raise ToolError(
+            "invalid_argument",
+            "schema_ref does not match exactly one catalog schema target",
+            details=details,
+        )
+    return matches[0]
 
 
 class _OffersSource:
@@ -705,50 +768,7 @@ class OperationsService:
         request: _OperationRequest,
         capture: InputCapture | None = None,
     ) -> Any:
-        from pyxsd.catalog.errors import CatalogError
-        from pyxsd.catalog.records import FormatRecord, ResourceRecord, SchemaRecord
-
-        if request.target is not None:
-            try:
-                record = catalog.resolve(request.target)
-            except (KeyError, CatalogError) as exc:
-                raise ToolError(
-                    "invalid_argument", f"operation target {request.target!r} does not exist"
-                ) from exc
-            if not isinstance(record, (SchemaRecord, FormatRecord)):
-                raise ToolError(
-                    "invalid_argument",
-                    f"operation target {record.id} must be a schema or format record",
-                )
-            return record
-        assert request.schema_ref is not None
-        languages = ("xsd",) if request.schema_ref.format == "xsd" else ("rng", "rnc")
-        source_path = request.schema_ref.source.path
-        entries = {} if capture is None else {item.path: item for item in capture.files}
-        captured = entries.get(source_path)
-        found: dict[str, Any] = {}
-        for record in catalog.records.values():
-            if not isinstance(record, SchemaRecord) or record.language not in languages:
-                continue
-            resource = cast(ResourceRecord, catalog.resolve(record.resource))
-            matched = (
-                resource.sha256 == captured.digest
-                if captured is not None
-                else resource.path == source_path
-            )
-            if matched:
-                found[str(record.id)] = record
-        matches = [found[key] for key in sorted(found)]
-        if len(matches) != 1:
-            details: dict[str, JsonValue] = (
-                {"candidates": [str(record.id) for record in matches]} if matches else {}
-            )
-            raise ToolError(
-                "invalid_argument",
-                "schema_ref does not match exactly one catalog schema target",
-                details=details,
-            )
-        return matches[0]
+        return resolve_catalog_target(catalog, request.target, request.schema_ref, capture)
 
     def _catalog_for(
         self,
@@ -1044,3 +1064,360 @@ class OperationsService:
             raise
         finally:
             self._audit_event("call_operation", started, status, capture)
+
+
+class _WorkspaceCatalogPolicy:
+    """Route ``/workspace/`` reads to the verified capture and others to the catalog."""
+
+    def __init__(self, capture_policy: Any, catalog_policy: Any) -> None:
+        self._capture = capture_policy
+        self._catalog = catalog_policy
+
+    def read(self, source: str, *, base: str | None, purpose: Any) -> Any:
+        policy = self._capture if source.startswith("/workspace/") else self._catalog
+        return policy.read(source, base=base, purpose=purpose)
+
+    def parse(self, data: Any, context: Any) -> Any:
+        policy = self._capture if str(data.source_id).startswith("/workspace/") else self._catalog
+        return policy.parse(data, context)
+
+
+class _ValidationContext:
+    def __init__(
+        self,
+        request: Any,
+        capture: InputCapture,
+        catalog: Any,
+        catalog_policy: Any,
+        capture_policy: Any,
+        input_policy: Any,
+    ) -> None:
+        self.request = request
+        self.capture = capture
+        self.catalog = catalog
+        self.catalog_policy = catalog_policy
+        self.capture_policy = capture_policy
+        self.input_policy = input_policy
+        self.entries = {item.path: item for item in capture.files}
+        self.host_policy = (
+            None
+            if request.host_extension_policy is None
+            else request.host_extension_policy.to_policy()
+        )
+
+
+def _catalog_grammar_fingerprint(target: str, schema_sha: str) -> str:
+    payload = json.dumps({"target": target, "schema_sha256": schema_sha}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _grammar_digest_for_record(catalog: Any, record: Any) -> str:
+    from pyxsd.catalog.records import SchemaRecord
+
+    if isinstance(record, SchemaRecord):
+        resource = catalog.resolve(record.resource)
+        return cast(str, resource.sha256)
+    return hashlib.sha256(str(record.id).encode("utf-8")).hexdigest()
+
+
+def _safe_fault_message(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _validation_fault(exc: Exception, message_bytes: int | None) -> dict[str, JsonValue]:
+    from pyxsd.catalog.errors import CatalogError
+    from pyxsd.exceptions import PyXSDError
+
+    from ..worker_main import _operational_fault
+
+    fault: Any
+    if isinstance(exc, ToolError):
+        fault = exc.fault
+    elif isinstance(exc, CatalogError):
+        fault = _catalog_error(exc).fault
+    elif isinstance(exc, InputPolicyError):
+        fault = _operational_fault(exc, "invalid_xml", message_bytes)
+    elif isinstance(exc, FileNotFoundError):
+        fault = ToolError("not_found", _safe_fault_message(exc)).fault
+    elif isinstance(exc, PyXSDError):
+        fault = _operational_fault(exc, "invalid_argument", message_bytes)
+    elif isinstance(exc, (TypeError, ValueError, KeyError)):
+        fault = ToolError("invalid_argument", _safe_fault_message(exc)).fault
+    else:
+        fault = ToolError("operational-error", _safe_fault_message(exc)).fault
+    return cast(dict[str, JsonValue], fault.model_dump(mode="json"))
+
+
+def _build_trusted_schema_from_catalog(
+    context: _ValidationContext, record: Any, builder: Any, policy: Any
+) -> tuple[Any, str]:
+    from pyxsd import Schema, relaxng
+    from pyxsd.catalog.records import ResourceRecord
+    from pyxsd.pipeline.actions import _SchemaStream
+
+    from ..config import relaxng_limits_for_mcp
+
+    resource_record = cast(ResourceRecord, context.catalog.resolve(record.resource))
+    resource = context.catalog_policy.read(str(resource_record.id), base=None, purpose="schema")
+    stream = _SchemaStream(resource)
+    composite = _WorkspaceCatalogPolicy(context.input_policy, context.catalog_policy)
+    schema: Any
+    if record.language == "xsd":
+        schema = Schema.compile(
+            cast(Any, stream),
+            resource_policy=composite,
+            extensions=builder,
+            extension_policy=policy,
+        )
+    else:
+        schema = relaxng.compile(
+            cast(Any, stream),
+            resource_policy=composite,
+            limits=relaxng_limits_for_mcp(context.request.limits),
+            extensions=builder,
+            extension_policy=policy,
+        )
+    if schema.report.has_errors:
+        raise ToolError("invalid_schema", "Schema reported compilation errors")
+    schema_sha = hashlib.sha256(resource.content).hexdigest()
+    return schema, schema_sha
+
+
+def _validate_one_item(context: _ValidationContext, item: Any) -> dict[str, Any]:
+    from pyxsd.catalog.records import FormatRecord, SchemaRecord
+    from pyxsd.exceptions import PyXSDError
+    from pyxsd.extension_policy import _constrain
+    from pyxsd.operations_cli import _binding_for, _claims_for, _policy_dict
+    from pyxsd.relaxng import RelaxNGSchema
+
+    from ..cache import CompileRequest, compile_schema_ref, require_complete_schema
+    from ..worker_main import _raise_operational
+
+    request = context.request
+    catalog = context.catalog
+    record = catalog.resolve(item.target)
+    if not isinstance(record, (SchemaRecord, FormatRecord)):
+        raise ToolError(
+            "invalid_argument", f"validation target {record.id} must be a schema or format record"
+        )
+    binding = _binding_for(record)
+    policy = item.extension_policy.to_policy()
+    if context.host_policy is not None:
+        try:
+            policy = _constrain(policy, context.host_policy)
+        except ValueError as exc:
+            raise ToolError("invalid_argument", f"extension policy: {exc}") from exc
+
+    entry = context.entries.get(item.document.path)
+    if entry is None:
+        raise ToolError(
+            "not_found",
+            "Required file is not present in the workspace inputs",
+            details={
+                "role": "document",
+                "path": item.document.path,
+                "missing": [item.document.path],
+            },
+        )
+
+    xml_target = isinstance(record, SchemaRecord) and record.language in ("xsd", "rng", "rnc")
+    schema_fingerprint: str
+    root_present: bool | None
+    base_report: dict[str, JsonValue] | None
+    if xml_target:
+        builder = (
+            None
+            if policy.extension_validation == "off"
+            else catalog.extensions_for(record.id, extension_policy=policy, binding=binding)
+        )
+        try:
+            if item.schema_ref is not None:
+                schema = compile_schema_ref(
+                    CompileRequest(
+                        capture=context.capture,
+                        schema_ref=item.schema_ref,
+                        hints=(),
+                        processor_version=_pyxsd_version(),
+                    ),
+                    context.input_policy,
+                    extensions=builder,
+                    extension_policy=policy,
+                )
+                require_complete_schema(schema)
+                grammar_path = "/workspace/" + item.schema_ref.source.path
+                grammar_bytes = context.input_policy.read(
+                    grammar_path, base=None, purpose="schema"
+                ).content
+                schema_sha = hashlib.sha256(grammar_bytes).hexdigest()
+                schema_fingerprint = _capture_schema_fingerprint(context.capture, item.schema_ref)
+            else:
+                schema, schema_sha = _build_trusted_schema_from_catalog(
+                    context, record, builder, policy
+                )
+                schema_fingerprint = _catalog_grammar_fingerprint(str(record.id), schema_sha)
+            path = "/workspace/" + item.document.path
+            parsed = (
+                schema.parse(path, typed=True)
+                if isinstance(schema, RelaxNGSchema)
+                else schema.parse(path)
+            )
+        except (InputPolicyError, PyXSDError) as exc:
+            _raise_operational(exc, "invalid_xml", request.limits.message_bytes)
+        validation = parsed.validation
+        base_report = cast(dict[str, JsonValue], parsed.report.to_dict())
+        root_present = parsed.root is not None
+    else:
+        document, _native_binding = _load_capture_document(
+            catalog,
+            context.catalog_policy,
+            record,
+            policy,
+            context.capture_policy,
+            item.document.path,
+        )
+        validation = document.validation
+        base_report = (
+            None
+            if validation.base_report is None
+            else cast(dict[str, JsonValue], validation.base_report.to_dict())
+        )
+        schema_sha = _grammar_digest_for_record(catalog, record)
+        schema_fingerprint = _catalog_grammar_fingerprint(str(record.id), schema_sha)
+        root_present = None
+
+    rule_report = cast(dict[str, JsonValue], validation.report.to_dict())
+    claims = cast(
+        list[dict[str, JsonValue]],
+        _claims_for(catalog, record, validation.policy, binding),
+    )
+    doc_info: dict[str, JsonValue] = {
+        "path": item.document.path,
+        "digest": entry.digest,
+        "size": entry.size,
+    }
+    provenance: dict[str, JsonValue] = {
+        "workspace_id": request.workspace_id,
+        "generation": request.generation,
+        "document": doc_info,
+        "schema_fingerprint": schema_fingerprint,
+        "schema_sha256": schema_sha,
+        "root_present": root_present,
+    }
+    return {
+        "target": str(record.id),
+        "document": doc_info,
+        "provenance": provenance,
+        "base_valid": validation.base_valid,
+        "rules_valid": validation.rules_valid,
+        "effective_valid": validation.effective_valid,
+        "status": validation.status,
+        "complete": validation.complete,
+        "required_incomplete": validation.required_incomplete,
+        "violation_count": validation.violation_count,
+        "matched_count": validation.matched_count,
+        "evaluated_count": validation.evaluated_count,
+        "policy": cast(dict[str, JsonValue], _json_safe(_policy_dict(validation.policy))),
+        "claims": claims,
+        "base_report": base_report,
+        "report": rule_report,
+    }
+
+
+def _pyxsd_version() -> str:
+    from pyxsd import __version__
+
+    return __version__
+
+
+def _json_safe(value: Any) -> Any:
+    return json.loads(json.dumps(value, ensure_ascii=True, allow_nan=False))
+
+
+def _capture_schema_fingerprint(capture: InputCapture, schema_ref: SchemaRef) -> str:
+    from .exploration import ExplorationService
+
+    return ExplorationService._fingerprint(capture, schema_ref)
+
+
+def execute_validation_request(request: Any) -> dict[str, JsonValue]:
+    """Execute one validated extension validation frame in a trusted process.
+
+    Rebuilds the offline catalog, reapplies only launch grants, verifies the
+    narrowed policy against the host floor, and runs native parsing and
+    additive rules on the exact captured bytes. Returns per-item native base
+    and rule reports with provenance; expected per-item failures are typed
+    item faults rather than frame failures.
+
+    :raises ToolError: When catalog or grant setup itself fails.
+    """
+    from pyxsd.catalog.cache import ResourceCache
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.resources import VerifiedResourceStore
+    from pyxsd.catalog.settings import FetchMode
+
+    from ..captures import InputResourcePolicy
+    from ..catalog_guard import check_workspace_catalog
+    from ..execution import ExtensionValidationResult
+    from ..pipeline_worker import _CapturePolicy, _granted_origins, _GrantedPolicy
+    from ..workers import capture_from_wire
+
+    capture = capture_from_wire(request.capture)
+    capture_policy = _CapturePolicy(capture, request.limits)
+    input_policy = InputResourcePolicy(capture, request.limits)
+    from pyxsd.catalog.sources import ManifestOffer
+
+    offers = []
+    for ref in request.catalog_manifests:
+        captured = capture_policy.read(ref.path, base=None, purpose="schema")
+        offers.append(
+            ManifestOffer(
+                captured.content,
+                ref.path,
+                base_directory=str((capture.root / ref.path).parent),
+            )
+        )
+    source = _OffersSource(offers, request.catalog_overrides)
+    host_policy = (
+        request.host_extension_policy.to_policy()
+        if request.host_extension_policy is not None
+        else None
+    )
+    catalog = build_catalog_with_grants(
+        [source],
+        host_policy=host_policy,
+        grant_specs=request.extension_grants,
+    )
+    check_workspace_catalog(catalog, [offer.source_id for offer in offers])
+
+    grant = request.catalog_grant
+    cache = object.__new__(ResourceCache)
+    if grant is None:
+        object.__setattr__(cache, "root", capture.root / ".pyxsd-cache")
+        origins: dict[str, frozenset[tuple[str, ...]]] = {}
+    else:
+        object.__setattr__(cache, "root", Path(grant.root))
+        origins = _granted_origins(grant, catalog, cache)
+    store = VerifiedResourceStore(cache)
+    catalog_policy = CatalogResourcePolicy(
+        catalog,
+        _GrantedPolicy(capture_policy, origins),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    context = _ValidationContext(
+        request, capture, catalog, catalog_policy, capture_policy, input_policy
+    )
+    items = []
+    for item in request.items:
+        try:
+            items.append(_validate_one_item(context, item))
+        except Exception as exc:
+            items.append(
+                {
+                    "target": item.target,
+                    "document": {"path": item.document.path},
+                    "fault": _validation_fault(exc, request.limits.message_bytes),
+                }
+            )
+    result = ExtensionValidationResult.model_validate({"items": items})
+    return result.model_dump(mode="json")

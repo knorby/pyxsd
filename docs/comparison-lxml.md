@@ -24,7 +24,7 @@ not depend on lxml or use its validator internally.
 | Primary model | XSD-derived Python classes and a bound `Document` | `etree` elements and trees; `objectify` adds object-style data access |
 | XSD validation | XSD 1.1 default and explicit 1.0 mode; see {doc}`supported` | `etree.XMLSchema` uses libxml2's XSD 1.0 implementation; no XSD 1.1 |
 | Typed values | XSD datatype classes and schema-derived restrictions | `etree` text/attributes are strings; `objectify` provides typed data elements |
-| Application methods | Mixins selected from schema declarations at compile time | Custom element classes and class-lookup schemes |
+| Application methods | Mixins selected at compile time, catalog-published operations and additive rules, and MCP discovery/call/validation/explanation | Custom element classes and class-lookup schemes |
 | Queries | `find`, `findall`, and `xpath` return original bound nodes for element results | ElementPath, XPath 1.0, compiled XPath, and Python extension functions |
 | Validation findings | Report attached to the document, stable codes, phase tags, optional occurrence locations | Validation booleans or exceptions; structured error logs with source/error details |
 | Python data output | Dict/JSON export; optional XSD-derived Pydantic and Arrow/Parquet projections | Application-defined extraction from `etree` or `objectify` |
@@ -84,7 +84,12 @@ pyxsd turns XSD type extension into Python inheritance and lets you attach
 mixins to schema-declared types. Application methods then live on the bound
 objects, and a `__pyxsd_validate__` hook contributes findings to their
 document's report. Selection can use a type, namespace, declaration path,
-or predicate. See {doc}`extensions`.
+or predicate. Trusted catalog collections can also publish checked operations
+and additive `@validation_rule` checks once across Python, CLI, pipelines, and
+MCP: rule verdicts (`rules_valid`, `effective_valid`) stay separate from grammar
+validity, and retained rule findings explain their guidance, spec link and
+related locations after session inputs are released. See {doc}`extensions`
+and {doc}`mcp`.
 
 lxml also supports [custom element classes][element-classes]. Its class
 lookup mechanisms associate Python classes with XML elements; they do not

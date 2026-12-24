@@ -125,6 +125,42 @@ class ExtensionNarrowing(WireModel):
         return self
 
 
+_NARROWING_NAMES = (
+    "operations",
+    "extension_validation",
+    "collections",
+    "operation_ids",
+    "rule_ids",
+    "exclude",
+)
+
+
+def _narrowing_supplied(fields: ExtensionNarrowing) -> bool:
+    return any(getattr(fields, name) is not None for name in _NARROWING_NAMES)
+
+
+class OccurrenceStep(WireModel):
+    """One expanded-name step and one-based same-name sibling index."""
+
+    name: Nonempty
+    index: Annotated[int, Field(ge=1)]
+
+
+class OccurrenceLocation(WireModel):
+    """Exact XML occurrence address from a retained issue location.
+
+    Extra diagnostic location keys such as ``span`` or ``pointer`` are ignored.
+    """
+
+    model_config = ConfigDict(
+        strict=True, extra="ignore", frozen=True, validate_default=True, allow_inf_nan=False
+    )
+
+    path: Annotated[tuple[OccurrenceStep, ...], Field(strict=False, max_length=1024)] = ()
+    attribute: Nonempty | None = None
+    source: str | None = None
+
+
 class FileRef(WireModel):
     path: Annotated[
         Nonempty, Field(description="Workspace-relative or capture-relative file path.")
@@ -239,15 +275,34 @@ class FindComponentsRequest(WireModel):
     page: Page = Field(default_factory=Page)
 
 
-class ValidateDocumentRequest(WireModel):
+CatalogTargetValue = Annotated[str, Field(min_length=1, max_length=256)]
+
+
+class ValidateDocumentRequest(ExtensionNarrowing):
+    """Single validation request with optional catalog target or policy narrowing."""
+
     workspace_id: Nonempty
     document: FileRef
     schema_ref: SchemaRef | None = None
     page: Page = Field(default_factory=Page)
+    target: CatalogTargetValue | None = None
+    catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=32)] = ()
+
+    @model_validator(mode="after")
+    def extension_shape(self) -> "ValidateDocumentRequest":
+        if self.target is not None and self.schema_ref is not None:
+            raise ValueError("target and schema_ref are mutually exclusive")
+        if (
+            self.target is None
+            and self.schema_ref is None
+            and (_narrowing_supplied(self) or self.catalog_manifests)
+        ):
+            raise ValueError("extension selection requires target or schema_ref")
+        return self
 
 
 class BatchValidationItem(WireModel):
-    """One document in a batch validation request, with its own schema."""
+    """One document in a batch validation request, with its own schema or target."""
 
     document: FileRef = Field(description="Workspace-relative path of the XML document.")
     schema_ref: SchemaRef | None = Field(
@@ -256,9 +311,19 @@ class BatchValidationItem(WireModel):
             "Schema for this document; omitted falls back to document schema-location hints."
         ),
     )
+    target: CatalogTargetValue | None = Field(
+        default=None,
+        description="Optional catalog schema or native format/schema target for this item.",
+    )
+
+    @model_validator(mode="after")
+    def item_shape(self) -> "BatchValidationItem":
+        if self.target is not None and self.schema_ref is not None:
+            raise ValueError("item target and schema_ref are mutually exclusive")
+        return self
 
 
-class ValidateDocumentsRequest(WireModel):
+class ValidateDocumentsRequest(ExtensionNarrowing):
     workspace_id: Nonempty
     documents: tuple[BatchValidationItem, ...] = Field(
         description=(
@@ -266,6 +331,14 @@ class ValidateDocumentsRequest(WireModel):
             "order; reports are retained only for invalid documents."
         )
     )
+    target: CatalogTargetValue | None = None
+    catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=32)] = ()
+
+    @model_validator(mode="after")
+    def batch_target_shape(self) -> "ValidateDocumentsRequest":
+        if self.target is not None and any(item.schema_ref is not None for item in self.documents):
+            raise ValueError("batch target and item schema_ref are mutually exclusive")
+        return self
 
 
 with warnings.catch_warnings():
@@ -348,10 +421,17 @@ class QueryDocumentRequest(WireModel):
     workspace_id: Nonempty
     document: FileRef
     schema_ref: SchemaRef
-    xpath: Nonempty
+    xpath: Nonempty | None = None
     namespaces: dict[str, str] = Field(default_factory=dict)
     result: Literal["summary", "subtree"] = "summary"
     page: Page = Field(default_factory=Page)
+    location: OccurrenceLocation | None = None
+
+    @model_validator(mode="after")
+    def query_selector(self) -> "QueryDocumentRequest":
+        if (self.xpath is None) == (self.location is None):
+            raise ValueError("query requires exactly one of xpath or location")
+        return self
 
 
 class ExportDataRequest(WireModel):

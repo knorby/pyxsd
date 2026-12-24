@@ -13,6 +13,27 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Added
 
+- [Cross-binding extensions and explainable validation](https://pyxsd.knorby.com/extensions.html):
+  compose immutable `Extensions` selections across XSD, RELAX NG, schemaless
+  XML, JSON, YAML, and TOML bindings with `ExtensionPolicy` floors and
+  independent `operations` and `extension_validation` modes. Publish checked
+  operation contracts and additive validation rules once, and discover and
+  call them through `pyxsd.operation_service` (`describe_operations` and
+  `call_operation`) or catalog `pyxsd.bindings` collections with explicit host
+  grants. `doc.validation` (`ExtensionValidation`) separates `base_valid`,
+  `rules_valid`, and `effective_valid` from grammar reports. The CLI adds
+  `pyxsd operations describe`, `pyxsd operations call`, and catalog-aware
+  `pyxsd validate --target`; MCP adds `pyxsd_describe_operations` and
+  `pyxsd_call_operation` plus catalog `target` and policy narrowing on
+  `pyxsd_validate_document` and `pyxsd_validate_documents`, including native
+  JSON/YAML/TOML targets. Nonempty rule findings — including warnings-only
+  findings on grammar-valid documents — stay paged and retained in full
+  findings reports explainable by `pyxsd_explain_issue` after workspace release
+  without reloading suppliers, and queryable by exact `location` through
+  `pyxsd_query_document`. Pipeline results preserve `details` and
+  `location_precision` and expose rule stage summaries. Plain clean validation
+  keeps `report: null` and no report artifact; standalone Schematron remains in
+  its dedicated API, CLI, and MCP tools.
 - [Typed processing routes and providers](https://pyxsd.knorby.com/pipelines.html):
   inspect a source without executing it, select its format explicitly,
   enumerate ranked available and blocked routes to a typed target, and run

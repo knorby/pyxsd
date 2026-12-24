@@ -47,6 +47,9 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Validate one document with several schema languages, inspect and select
   its format explicitly, enumerate typed routes to a target, and choose what
   to write: {doc}`pipelines`.
+- Discover and call published vocabulary operations and run explainable
+  additive checks alongside XSD, RELAX NG, or native data grammar validation
+  from Python, the CLI, or MCP: {doc}`extensions` and {doc}`mcp`.
 - Validate compound documents with coordinated NVDL validation, dispatching
   sections to their schema languages, with strict mode by default and opt-in
   `NvdlExtensions.BIND_TRANSFORM` candidate-local post-actions under

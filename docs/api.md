@@ -144,8 +144,13 @@ See {doc}`schematron` for the executed 2025 support matrix, schema/library compo
 ## Coordinated processing pipelines
 
 {doc}`pyxsd.pipeline <autoapi/pyxsd/pipeline/index>` documents the plan builder,
-native adapters, result types, and explicit sinks. See {doc}`pipelines` for
-executable Python examples that combine validators and gate transforms.
+native adapters, result types, and explicit sinks. `ActionResult.validations`
+and `PipelineResult.validations` keep the independent additive rule results per
+validation action (slot-aligned with `None` where an outcome has none), while
+`present_result` projects rule findings with their `details` and
+`location_precision` and MCP `pyxsd_pipeline_run` also exposes per-action
+`validations` stage summaries. See {doc}`pipelines` for executable Python
+examples that combine validators and gate transforms.
 
 ## Strict NVDL validation
 
@@ -640,7 +645,22 @@ descriptors or supplier functions. The decorators `pyxsd.operation` and
 `ExtensionInventory`, `ExtensionMember`, `OperationSpec`, `OperationParameter`
 and `OperationType`) and
 {doc}`pyxsd.extension_validation <autoapi/pyxsd/extension_validation/index>`
-(including `ExtensionRule`).
+(including `ExtensionRule`). Published operations are described and invoked
+through `pyxsd.operation_service` (`describe_operations` and `call_operation`)
+on compiled schemas or bound documents, and additive validation policies use
+`pyxsd.ExtensionPolicy` with `pyxsd.extension_policy` as their public module.
+
+Rule evidence keeps its native `ValidationIssue.details`, `location_precision`,
+and `related_locations` through pipeline presentation:
+`pyxsd.pipeline.adapters.project_rule_diagnostics` projects the rule stage
+without modifying either native report, and `present_result` emits those
+diagnostics with `details` and `location_precision` (not only `native_present`)
+even on valid report-mode runs. `ActionResult.validations` and
+`PipelineResult.validations` on {doc}`pyxsd.pipeline.results <autoapi/pyxsd/pipeline/results/index>`
+retain the native `ExtensionValidation` slots. MCP `pyxsd_validate_document`,
+`pyxsd_validate_documents`, `pyxsd_query_document`, and `pyxsd_explain_issue`
+expose the same separation and retained rule findings over the wire (see
+{doc}`mcp`); standalone Schematron stays on its own API and tools.
 
 ```{eval-rst}
 .. autoclass:: pyxsd.extensions.Extensions
@@ -663,6 +683,20 @@ and `OperationType`) and
    :members:
 
 .. autoexception:: pyxsd.extension_validation.ExtensionValidationIncompleteError
+
+.. autofunction:: pyxsd.operation_service.describe_operations
+
+.. autofunction:: pyxsd.operation_service.call_operation
+
+.. autoclass:: pyxsd.operation_service.OperationBatch
+
+.. autoclass:: pyxsd.operation_service.OperationItem
+
+.. autofunction:: pyxsd.pipeline.adapters.project_rule_diagnostics
+
+.. autoclass:: pyxsd.pipeline.results.ActionResult
+
+.. autoclass:: pyxsd.pipeline.results.PipelineResult
 
 .. autoclass:: pyxsd.extension_views.XmlView
    :members:

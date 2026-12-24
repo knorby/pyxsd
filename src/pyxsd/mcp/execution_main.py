@@ -15,7 +15,12 @@ from .captures import InputResourcePolicy
 from .config import relaxng_limits_for_mcp
 from .contracts import CompileOptions, SchemaRef, ToolFault
 from .errors import ToolError
-from .execution import ExecutionRequest, ExtensionOperationRequest, PipelineExecutionRequest
+from .execution import (
+    ExecutionRequest,
+    ExtensionOperationRequest,
+    ExtensionValidationRequest,
+    PipelineExecutionRequest,
+)
 from .transforms import PythonTransformSpec, normalize_transform
 from .worker_protocol import WorkerReply, _decode_object, decode_frame, encode_frame
 from .workers import capture_from_wire
@@ -187,9 +192,21 @@ def execute_operation_request(request: ExtensionOperationRequest) -> dict[str, A
     return execute(request)
 
 
+def execute_validation_request(request: ExtensionValidationRequest) -> dict[str, Any]:
+    """Run one validated extension validation frame in this trusted process."""
+    from .services.operations import execute_validation_request as execute
+
+    return execute(request)
+
+
 def decode_execution_request(
     frame: bytes, *, max_bytes: int | None
-) -> ExecutionRequest | ExtensionOperationRequest | PipelineExecutionRequest:
+) -> (
+    ExecutionRequest
+    | ExtensionOperationRequest
+    | ExtensionValidationRequest
+    | PipelineExecutionRequest
+):
     """Select the request model by the frame's ``kind`` discriminator.
 
     A missing kind defaults to ``trusted-transform`` so legacy frames
@@ -212,6 +229,13 @@ def decode_execution_request(
         return decode_frame(
             frame,
             ExtensionOperationRequest,
+            max_bytes=max_bytes,
+            expected={"request_id": "execution"},
+        )
+    if kind == "extension-validation":
+        return decode_frame(
+            frame,
+            ExtensionValidationRequest,
             max_bytes=max_bytes,
             expected={"request_id": "execution"},
         )
@@ -266,7 +290,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--request-bytes", type=_byte_budget, default=None)
     arguments = parser.parse_args(argv)
-    request: ExecutionRequest | ExtensionOperationRequest | PipelineExecutionRequest | None = None
+    request: (
+        ExecutionRequest
+        | ExtensionOperationRequest
+        | ExtensionValidationRequest
+        | PipelineExecutionRequest
+        | None
+    ) = None
     try:
         frame = (
             sys.stdin.buffer.readline()
@@ -278,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
             result = execute_pipeline_request(request)
         elif isinstance(request, ExtensionOperationRequest):
             result = execute_operation_request(request)
+        elif isinstance(request, ExtensionValidationRequest):
+            result = execute_validation_request(request)
         else:
             result = execute(request)
         reply = WorkerReply(request_id="execution", role="execution", status="ok", result=result)

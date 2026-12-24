@@ -18,6 +18,19 @@ multi-tenant service, and no network listener is included.
   Trusted-local and XSLT previews run with the launching user's privileges, not
   in a sandbox. Do not use them for untrusted code, and there is no fallback to
   another execution mode.
+- Active additive rule validation through `pyxsd_validate_document`,
+  `pyxsd_validate_documents`, or selected pipeline profiles runs supplier
+  factories and rules only in trusted-local execution. It requires
+  `--execution-backend trusted-local` and an exact launch grant via repeatable
+  `--trust-extension COLLECTION=MODULE:FACTORY`. Launch policy flags
+  (`--operations`, `--extension-validation`, `--collection`, `--include-operation`,
+  `--include-rule`, and `--exclude-rule`) set the restrictive host floor; request
+  fields can only narrow it. Clean workers never import suppliers, never execute
+  rules, and never reroute ordinary clean validation into trusted execution merely
+  because a catalog is installed. With `extension_validation="off"` and a workspace
+  grammar, validation stays on the clean path and reports the rule stage as
+  `disabled`. For exact flag spellings run `pyxsd-mcp --help`; requests never
+  accept `extension_grants` or supplier import paths.
 - Arrow record preview and export run in clean workers whenever PyArrow is
   available (`pyxsd[mcp-all]` for the complete server install). Preview returns
   bounded rows; export retains digest-verified Parquet/dataset artifacts.
@@ -56,6 +69,16 @@ Session inputs and operation captures live in separate per-server temporary
 scratch, outside the persistent store, and are removed afterward. They are not durable
 workspace revisions. Retained artifacts remain until explicitly deleted with
 `pyxsd_delete_artifact`.
+
+Extended validation stores nonempty rule findings as complete retained
+`kind: "report"` JSON reports (all retained rule issues, not only the current
+page's slice) with their digest and size indexed in SQLite. Their `ArtifactRef`
+values survive workspace release and server restart whenever `--persist` is in
+effect. `pyxsd_explain_issue` reads those artifacts in bounded, digest-verified
+chunks and returns the rule's `details`, `guidance`, `link`, and primary and
+related locations without spawning a worker or importing the supplier.
+Releasing input captures therefore never destroys explainability, and
+explanation never reloads a supplier or re-executes rules.
 
 Legacy `state.sqlite3` and `workspaces/` data in the selected directory is not
 opened, migrated, or deleted. A new `store-v2` directory is used instead.

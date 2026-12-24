@@ -114,6 +114,13 @@ makes validation errors fail the command; a bare run does not write XML.
   issue codes, phases, and exact source occurrences.
 - [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
   XML or compact-syntax grammars and reuse the validation and export workflows.
+- [Extend schemas with trusted vocabulary libraries](https://pyxsd.knorby.com/extensions.html):
+  publish operations and additive validation rules once through `Extensions`
+  or catalog `pyxsd.bindings` collections. Use them in Python
+  (`pyxsd.operation_service`, `doc.validation`), with `pyxsd operations` and
+  `pyxsd validate --target` on the CLI, in processing pipelines, and through
+  MCP discovery, calls, validation, and explanation with separate grammar and
+  rule verdicts.
 - [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
   standalone ISO/IEC 19757-3:2025 schemas with `pyxsd.schematron` or
   `pyxsd schematron`, or validate captured inputs with
@@ -183,9 +190,19 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Connect Pydantic and Arrow](https://pyxsd.knorby.com/integrations.html):
   generate access models or schema-derived tables and Parquet with optional extras.
 - [Use MCP tools](https://pyxsd.knorby.com/mcp.html): explore schemas and inspect
-  XML diagnostics through a local stdio server. Trusted-local Python transform
-  execution is disabled by default; clean XSLT previews still run, and
-  trusted-local previews require explicit opt-in.
+  XML diagnostics through a local stdio server. With a trusted catalog launch
+  configuration, discover and call published operations
+  (`pyxsd_describe_operations`, `pyxsd_call_operation`) and run explainable
+  extended validation on XML or native catalog targets through
+  `pyxsd_validate_document` and `pyxsd_validate_documents`: base grammar,
+  rule, and effective verdicts stay separate, nonempty rule findings are
+  retained and pageable even when grammar validation succeeds, and
+  `pyxsd_explain_issue` explains retained rule guidance, spec links and
+  locations after workspace release. Plain clean validation still returns
+  `report: null` with no report artifact; Schematron stays in its dedicated
+  tools. Trusted-local Python execution is disabled by default; clean XSLT
+  previews still run, and trusted-local previews or active extension rules
+  require explicit opt-in.
 
 For runnable applications, browse the [examples](examples/README.md): GPX
 statistics, document and diagram rendering, healthcare conversion and diagnosis,

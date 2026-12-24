@@ -15,6 +15,7 @@ from .contracts import (
     BatchValidationItem,
     FileRef,
     Nonempty,
+    OccurrenceLocation,
     SchemaRef,
     ToolFault,
     WireModel,
@@ -287,11 +288,18 @@ class QueryOperation(Operation):
     kind: Literal["query"] = "query"
     schema_ref: SchemaRef
     document: FileRef
-    xpath: Nonempty
+    xpath: Nonempty | None = None
     namespaces: dict[str, str] = Field(default_factory=dict)
     result: Literal["summary", "subtree"] = "summary"
     offset: Annotated[int, Field(ge=0)] = 0
     limit: Annotated[int, Field(gt=0)] | None = None
+    location: OccurrenceLocation | None = None
+
+    @model_validator(mode="after")
+    def selector_shape(self) -> "QueryOperation":
+        if (self.xpath is None) == (self.location is None):
+            raise ValueError("query operation requires exactly one of xpath or location")
+        return self
 
 
 class DiscoverOperation(Operation):

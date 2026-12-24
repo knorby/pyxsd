@@ -1,7 +1,11 @@
 # Sequential multi-document parsing
 
 Compile an XSD once to validate multiple local XML files. Choose whether to
-stop at the first failure or collect a result for each input.
+stop at the first failure or collect a result for each input. This page covers
+sequential Python file batches (`pyxsd.batch`); for captured batch validation
+with catalog targets, native targets, or additive rule findings through an
+agent client, use MCP `pyxsd_validate_documents` as summarized at the end of
+this page and detailed in {doc}`mcp`.
 
 Create the two files from {doc}`quickstart` in an empty directory. The example
 below creates an invalid copy with quantity `0` and includes a deliberately
@@ -300,3 +304,33 @@ These reuse the precision-limited consumer profile documented in the
 [analytics README](https://github.com/knorby/pyxsd/tree/develop/examples/analytics);
 they add no DuckDB/Polars/pandas library dependency. Generalize the projection
 for your schema rather than inferring types from sample XML.
+
+## MCP batch validation with catalog targets
+
+`pyxsd.batch` (`iter_parse`, `validate_files`) runs sequential local XSD file
+batches in one Python process and does not load catalog suppliers or grants.
+For session-captured batches driven by an agent, `pyxsd_validate_documents`
+in the MCP server adds an opt-in extended mode while keeping plain clean batches
+unchanged:
+
+```json
+{
+  "workspace_id": "<workspace>",
+  "extension_validation": "report",
+  "documents": [
+    {"document": {"path": "one.xml"}, "target": "catalog:demo/schema/shapes@1"},
+    {"document": {"path": "data.json"}, "target": "catalog:demo/schema/data@1"}
+  ]
+}
+```
+
+Each item may set `target` (or inherit batch `target`), and batch narrowing
+fields follow the host floor. Each member reports `base_valid`, `rules_valid`,
+`effective_valid`, base `counts`, and an `extension` block with rule `status`,
+`outcome`, `counts`, `complete`, and `required_incomplete`, plus a bounded inline
+`issues` preview and `detail_ref` — the retained full rule-findings report
+`ArtifactRef`. `detail_ref` feeds `pyxsd_explain_issue` with a global `issue_index`
+after workspace release without re-running suppliers. Item faults stay per item
+and leave other members unaffected; plain clean successes still create no
+report artifact. See {doc}`mcp` for the full field and outcome matrix and
+{doc}`pipelines` for multi-stage pipeline gates.
