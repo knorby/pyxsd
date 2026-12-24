@@ -347,7 +347,6 @@ def _modified(text, path, value):
         (("resources", DIRECT_ID, "sha256"), "fake", DIRECT_POINTER + "/sha256"),
         (("resources", ARCHIVE_ID, "archive_entry"), "../bad", ARCHIVE_POINTER + "/archive_entry"),
         (("resources", ARCHIVE_ID, "archive_entry"), 1, ARCHIVE_POINTER + "/archive_entry"),
-        (("resources", ARCHIVE_ID, "member_sha256"), None, ARCHIVE_POINTER + "/member_sha256"),
         (
             ("resources", DIRECT_ID, "member_sha256"),
             MEMBER_SHA256,
@@ -1256,3 +1255,150 @@ def test_a_selected_formula_lock_records_the_resources_transform_settings_name(t
         (SKIN_STYLE_ID, SKIN_XSL),
     ]
     assert transport.requests == requested
+
+
+PACK_FORMULA = "catalog:demo/formula/pack@1"
+PACK_IMPL = "catalog:demo/implementation/pack-impl@1"
+PACK_RESOURCE = "catalog:demo/resource/pack-archive@1"
+PACK_RESOURCE_POINTER = "/resources/catalog:demo~1resource~1pack-archive@1"
+
+
+def _pack_manifest(*, with_member_digest: bool = False) -> bytes:
+    entry_digest = f'entry_sha256 = "{MEMBER_SHA256}"\n' if with_member_digest else ""
+    return (
+        'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        f"""
+[resources.pack-archive]
+revision = "1"
+url = "{TYPES}"
+sha256 = "{ARCHIVE_SHA256}"
+media_type = "application/zip"
+archive_entry = "member.xsd"
+{entry_digest}
+[formats.pack-in]
+revision = "1"
+representation = "xdm-document"
+
+[formats.pack-out]
+revision = "1"
+representation = "xdm-document"
+
+[providers.pack]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert"]
+
+[requirements.pack-archive]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = {{ resource = "resource/pack-archive@1" }}
+setup = {{ summary = "Fetch the pinned archive." }}
+
+[transforms.pack-step]
+revision = "1"
+input = "format/pack-in@1"
+output = "format/pack-out@1"
+provider = "provider/pack@1"
+capability = "convert"
+
+[formulas.pack]
+revision = "1"
+input = "format/pack-in@1"
+output = "format/pack-out@1"
+requirements = ["requirement/pack-archive@1"]
+
+[implementations.pack-impl]
+revision = "1"
+formula = "formula/pack@1"
+steps = ["transform/pack-step@1"]
+modes = [{{ transport = "in-process" }}]
+"""
+    ).encode()
+
+
+def test_unpinned_archive_lock_without_views_round_trips_and_resolves(tmp_path):
+    catalog = _catalog(_pack_manifest(), source_id="pack.toml")
+    store = _store(tmp_path / "store")
+    transport = FakeTransport({TYPES: response(TYPES, ARCHIVE)})
+    policy = _policy(catalog, store, transport)
+    views = catalog.fetch([PACK_RESOURCE], store, policy)
+    requested = list(transport.requests)
+
+    lock = CatalogLock.create(catalog, PACK_FORMULA, implementation=PACK_IMPL)
+    document = json.loads(lock.to_json())
+    assert document["lock_version"] == 2
+    locked_resource = document["resources"][PACK_RESOURCE]
+    assert locked_resource["archive_entry"] == "member.xsd"
+    assert locked_resource["member_sha256"] is None
+    assert locked_resource["sha256"] == ARCHIVE_SHA256
+
+    for payload in (lock.to_json(), lock.to_json().encode(), bytearray(lock.to_json().encode())):
+        assert CatalogLock.from_json(payload).to_json() == lock.to_json()
+    assert lock.verify(catalog) == ()
+    assert CatalogLock.from_json(lock.to_json()).verify(catalog) == ()
+
+    view_changes = lock.verify(catalog, resources=views)
+    assert all(
+        change.pointer != PACK_RESOURCE_POINTER + "/member_sha256" for change in view_changes
+    )
+
+    for candidate in (lock, CatalogLock.from_json(lock.to_json())):
+        resolved = candidate.resolve(catalog, policy=policy)
+        assert [view.read_bytes() for view in resolved.resources] == [MEMBER]
+        assert [view.digest for view in resolved.resources] == [MEMBER_SHA256]
+        assert [view.source_digest for view in resolved.resources] == [ARCHIVE_SHA256]
+    assert transport.requests == requested
+
+    # Locks that do pin the member digest keep their exact serialized shape.
+    pinned_lock = CatalogLock.create(
+        catalog, PACK_FORMULA, implementation=PACK_IMPL, resources=views
+    )
+    assert (
+        json.loads(pinned_lock.to_json())["resources"][PACK_RESOURCE]["member_sha256"]
+        == MEMBER_SHA256
+    )
+    assert CatalogLock.from_json(pinned_lock.to_json()).to_json() == pinned_lock.to_json()
+    assert pinned_lock.verify(catalog, resources=views) == ()
+    assert pinned_lock.resolve(catalog, policy=policy).resources[0].read_bytes() == MEMBER
+
+    # An existing archive lock's wire member_sha256 may be null without failing read.
+    null_member_text = _modified(_fixture_text(), ("resources", ARCHIVE_ID, "member_sha256"), None)
+    assert (
+        CatalogLock.from_json(null_member_text).to_json()
+        == CatalogLock.from_json(null_member_text).to_json()
+    )
+    assert (
+        json.loads(CatalogLock.from_json(null_member_text).to_json())["resources"][ARCHIVE_ID][
+            "member_sha256"
+        ]
+        is None
+    )
+
+
+def test_unpinned_archive_lock_rejects_added_pin_or_tampered_digest(tmp_path):
+    catalog = _catalog(_pack_manifest(), source_id="pack.toml")
+    store = _store(tmp_path / "store")
+    transport = FakeTransport({TYPES: response(TYPES, ARCHIVE)})
+    policy = _policy(catalog, store, transport)
+    views = catalog.fetch([PACK_RESOURCE], store, policy)
+    lock = CatalogLock.create(catalog, PACK_FORMULA, implementation=PACK_IMPL)
+
+    pinned_catalog = _catalog(_pack_manifest(with_member_digest=True), source_id="pack.toml")
+    for candidate in (lock, CatalogLock.from_json(lock.to_json())):
+        with pytest.raises(CatalogLockError) as caught:
+            candidate.verify(pinned_catalog)
+        assert caught.value.pointer == PACK_RESOURCE_POINTER + "/member_sha256"
+
+    tampered = CatalogLock.from_json(
+        _modified(lock.to_json(), ("resources", PACK_RESOURCE, "member_sha256"), OTHER_SHA256)
+    )
+    assert tampered.to_json() != lock.to_json()
+    with pytest.raises(CatalogLockError) as caught_view:
+        tampered.verify(catalog, resources=views)
+    assert caught_view.value.pointer == PACK_RESOURCE_POINTER + "/member_sha256"
+    with pytest.raises(CatalogLockError) as caught_resolve:
+        tampered.resolve(catalog, policy=policy)
+    assert caught_resolve.value.pointer == PACK_RESOURCE_POINTER + "/member_sha256"

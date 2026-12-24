@@ -346,7 +346,11 @@ remain readable and re-emit byte for byte; the reader accepts both versions
 and rejects any other. For each contributing manifest, the lock records its
 source identity, revision, and exact SHA-256. For an archive it records the
 selected entry and the verified member SHA-256, and for a direct resource
-the expected content digest. A distribution version is informational
+the expected content digest. When an archive pin declares no `entry_sha256`
+(and no verified view pinned one), `member_sha256` is `null`: the pinned source
+archive digest still verifies the content, an unpinned member digest is not
+compared on verify/resolve, and adding `entry_sha256` to the record later
+fails `verify`. A distribution version is informational
 provenance and never makes a lock stale by itself.
 
 The lock stores no provider release pin; observed provider versions are

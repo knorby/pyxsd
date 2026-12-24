@@ -1260,9 +1260,9 @@ def _read_resource(value: object, pointer: str) -> _Resource:
     if data["archive_entry"] is not None:
         entry = _read_text_field(data, pointer, "archive_entry", validate_archive_entry)
     member = data["member_sha256"]
-    if (entry is None) != (member is None):
+    if entry is None and member is not None:
         raise CatalogLockError(
-            "archive_entry and member_sha256 must both be null or both be present",
+            "member_sha256 requires an archive_entry",
             pointer=f"{pointer}/member_sha256",
         )
     member_sha256 = None if member is None else _digest(data, pointer, "member_sha256")
@@ -1863,14 +1863,21 @@ def _compare_archive_entry(
 
 
 def _check_member_digest(identity: str, locked: _Resource, view: ResolvedResource) -> None:
-    if locked.archive_entry is not None:
-        _compare(
-            locked.member_sha256,
-            view.digest,
-            _pointer("/resources", identity) + "/member_sha256",
-            f"the resource {identity} resolves to the member digest {view.digest}, "
-            f"the lock records {locked.member_sha256}",
-        )
+    """Compare the locked member digest when the lock pins one.
+
+    ``member_sha256`` is ``None`` when the lock pins no entry digest (an
+    archive pin without ``entry_sha256`` or a non-archive resource). The
+    pinned source archive or content digest still verifies the bytes.
+    """
+    if locked.member_sha256 is None:
+        return
+    _compare(
+        locked.member_sha256,
+        view.digest,
+        _pointer("/resources", identity) + "/member_sha256",
+        f"the resource {identity} resolves to the member digest {view.digest}, "
+        f"the lock records {locked.member_sha256}",
+    )
 
 
 def _origins(view: ResolvedResource) -> _Origins:
