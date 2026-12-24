@@ -1132,8 +1132,9 @@ class ExplorationService:
                     capture=capture_to_wire(capture),
                     schema_ref=clean_schema_ref,
                     document=request.document,
-                    issue_offset=offset,
+                    issue_offset=0,
                     issue_limit=limit,
+                    full_report=True,
                 ),
                 deadline=self._deadline(self.pool.limits.compile_query_seconds),
             )
@@ -1317,12 +1318,28 @@ class ExplorationService:
                     raise ToolError("ipc_protocol", "Batch returned an unexpected item count")
                 clean_map = dict(zip(clean_positions, clean_results, strict=True))
 
+            base_by_pos: dict[int, dict[str, JsonValue] | None] = {}
+            clean_valid_by_pos: dict[int, bool] = {}
+            for pos in clean_positions:
+                clean_entry = clean_map[pos]
+                if clean_entry.get("valid") is not None:
+                    clean_valid_by_pos[pos] = cast(bool, clean_entry["valid"])
+                    base_by_pos[pos] = cast(
+                        dict[str, JsonValue] | None,
+                        clean_entry.get("report"),
+                    )
+
+            # Only clean-successful 'off' items use local disabled results; clean
+            # faulted items never run locally disabled or in trusted workers.
             local_disabled = {
-                pos
-                for pos, plan in plans.items()
-                if policy.extension_validation == "off" and plan[2] is not None
+                pos for pos in clean_valid_by_pos if policy.extension_validation == "off"
             }
-            trusted_positions = [pos for pos in plans if pos not in local_disabled]
+            clean_faulted = {
+                pos for pos, clean_entry in clean_map.items() if clean_entry.get("valid") is None
+            }
+            trusted_positions = [
+                pos for pos in plans if pos not in local_disabled and pos not in clean_faulted
+            ]
             trusted_map: dict[int, Any] = {}
             synthetic_map: dict[int, Any] = {}
             if trusted_positions:
@@ -1344,17 +1361,6 @@ class ExplorationService:
                     self.pool.limits.batch_seconds,
                 )
                 trusted_map = dict(zip(trusted_positions, results, strict=True))
-
-            base_by_pos: dict[int, dict[str, JsonValue] | None] = {}
-            clean_valid_by_pos: dict[int, bool] = {}
-            for pos in clean_positions:
-                clean_entry = clean_map[pos]
-                if clean_entry.get("valid") is not None:
-                    clean_valid_by_pos[pos] = cast(bool, clean_entry["valid"])
-                    base_by_pos[pos] = cast(
-                        dict[str, JsonValue] | None,
-                        clean_entry.get("report"),
-                    )
 
             for pos in sorted(local_disabled):
                 base_valid = clean_valid_by_pos[pos]

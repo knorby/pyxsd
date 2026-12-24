@@ -252,6 +252,9 @@ class ParseOperation(Operation):
     hints: tuple[tuple[str | None, str], ...] = ()
     issue_offset: Annotated[int, Field(ge=0)] = 0
     issue_limit: Annotated[int, Field(gt=0)] | None = None
+    # Internal coordinator option: return full report.to_dict() unpaged while
+    # keeping page metadata in the worker reply. Default stays paged.
+    full_report: bool = False
 
 
 class BatchParseOperation(Operation):

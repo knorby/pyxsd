@@ -352,27 +352,28 @@ class OutputStore:
         """Read a full referenced artifact and verify its declared size and digest.
 
         Reads in bounded ``result_bytes`` (or *chunk_bytes*) ranges so large
-        retained reports never require a single oversized IPC read. A zero-byte
-        artifact returns ``b""`` after metadata lookup verification.
+        retained reports never require a single oversized IPC read. Stored
+        metadata (size and digest) is verified with ``get`` before any read —
+        including zero-byte references — so forged or stale references raise
+        ``not_found`` instead of returning unverified bytes.
         """
         if not isinstance(ref, ArtifactRef):
             raise ToolError("invalid_argument", "Invalid artifact reference")
         budget = self.limits.result_bytes if chunk_bytes is None else chunk_bytes
         if budget is not None and budget <= 0:
             raise ToolError("invalid_argument", "Artifact read chunk must be positive")
-        if ref.size == 0:
-            data = b""
-        elif budget is None:
-            data = await self.read(ref.id, offset=0, length=ref.size)
-        else:
-            chunks = [
-                await self.read(ref.id, offset=offset, length=min(budget, ref.size - offset))
-                for offset in range(0, ref.size, budget)
-            ]
-            data = b"".join(chunks)
-        if len(data) != ref.size or hashlib.sha256(data).hexdigest() != ref.digest:
+        stored = await self.get(ref.id)
+        if stored.size != ref.size or stored.digest != ref.digest:
             raise ToolError("not_found", "Artifact reference does not match retained content")
-        return data
+        if ref.size == 0:
+            return b""
+        if budget is None:
+            return await self.read(ref.id, offset=0, length=ref.size)
+        chunks = [
+            await self.read(ref.id, offset=offset, length=min(budget, ref.size - offset))
+            for offset in range(0, ref.size, budget)
+        ]
+        return b"".join(chunks)
 
     async def read(self, artifact_id: str, *, offset: int, length: int | None) -> bytes:
         _, content = await self.read_with_ref(artifact_id, offset=offset, length=length)

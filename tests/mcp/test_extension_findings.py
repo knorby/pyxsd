@@ -35,9 +35,11 @@ XML_TARGET = "catalog:demo/schema/shapes@1"
 RNG_TARGET = "catalog:demo/schema/rng@1"
 JSON_SCHEMA_TARGET = "catalog:demo/schema/data@1"
 JSON_FORMAT_TARGET = "catalog:demo/format/data@1"
+STRICT_TARGET = "catalog:demo/schema/strict@1"
 SHAPES_KEY = "demo:shapes@1"
 GHOST_KEY = "demo:ghost@1"
 RNG_KEY = "demo:rng@1"
+STRICT_KEY = "demo:strict@1"
 DATA_KEY = "demo:data@1"
 PACKAGE = "t18_ext_fixture"
 SPEC_LINK = "https://www.w3.org/TR/2008/REC-SVGTiny12-20081222/struct.html#UseElement"
@@ -57,6 +59,15 @@ XSD = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
 </xs:schema>"""
 DEFS_XSD = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:attributeGroup name="commonAttrs"><xs:attribute name="id" type="xs:string"/></xs:attributeGroup>
+</xs:schema>"""
+STRICT_XSD = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:element name="drawing"><xs:complexType>
+    <xs:attribute name="r1" type="xs:string" use="required"/>
+    <xs:attribute name="r2" type="xs:string" use="required"/>
+    <xs:attribute name="r3" type="xs:string" use="required"/>
+    <xs:attribute name="r4" type="xs:string" use="required"/>
+    <xs:attribute name="warn" type="xs:string"/>
+  </xs:complexType></xs:element>
 </xs:schema>"""
 RNG_BYTES = b"""<element name="drawing" xmlns="http://relaxng.org/ns/structure/1.0">
   <zeroOrMore><element name="g"><zeroOrMore><element name="use"><attribute name="href"><text/></attribute></element></zeroOrMore></element></zeroOrMore>
@@ -253,11 +264,42 @@ def rng_shapes():
     return extensions
 
 
+def strict_rules():
+    FACTORY_CALLS.append("strict")
+    extensions = Extensions(collection="demo:strict", revision="1")
+
+    @extensions.for_document
+    @validation_rule("strict-warn", requires="lexical")
+    def strict_warn(doc):
+        RULE_CALLS.append("strict-warn")
+        try:
+            location = doc.view_at("/drawing").location
+        except KeyError:
+            return []
+        return [
+            ValidationIssue(
+                IssueSeverity.WARNING,
+                "strict-note",
+                f"strict warning {index}",
+                location=location,
+                details={
+                    "guidance": f"strict guidance {index}",
+                    "link": f"https://example.test/strict/{index}",
+                },
+            )
+            for index in range(3)
+        ]
+
+    return extensions
+
+
 def _inventory(builder) -> dict:
     return tomllib.loads(builder.describe().to_manifest())
 
 
-def _manifest(inventory_shapes, inventory_ghost, inventory_data, inventory_rng) -> str:
+def _manifest(
+    inventory_shapes, inventory_ghost, inventory_data, inventory_rng, inventory_strict
+) -> str:
     entries = [
         collection_entry(
             name="shapes",
@@ -295,6 +337,15 @@ def _manifest(inventory_shapes, inventory_ghost, inventory_data, inventory_rng) 
             entry_point="rng",
             inventory=inventory_rng,
         ),
+        collection_entry(
+            name="strict",
+            revision="1",
+            target=STRICT_TARGET,
+            binding="xsd",
+            supplier="t18-extension-fixture",
+            entry_point="strict",
+            inventory=inventory_strict,
+        ),
     ]
     return (
         envelope_toml(
@@ -304,6 +355,7 @@ def _manifest(inventory_shapes, inventory_ghost, inventory_data, inventory_rng) 
                     {"target": XML_TARGET, "keys": [SHAPES_KEY]},
                     {"target": JSON_SCHEMA_TARGET, "keys": [DATA_KEY]},
                     {"target": RNG_TARGET, "keys": [RNG_KEY]},
+                    {"target": STRICT_TARGET, "keys": [STRICT_KEY]},
                 ],
                 "selections": [
                     {
@@ -323,6 +375,17 @@ revision = "1"
 path = "shapes.xsd"
 sha256 = "{sha256(XSD).hexdigest()}"
 media_type = "application/xml"
+
+[resources.strict]
+revision = "1"
+path = "strict.xsd"
+sha256 = "{sha256(STRICT_XSD).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.strict]
+revision = "1"
+language = "xsd"
+resource = "resource/strict@1"
 
 [resources.rng]
 revision = "1"
@@ -424,6 +487,7 @@ GRANTS = {
     GHOST_KEY: f"{PACKAGE}.bindings:ghost",
     DATA_KEY: f"{PACKAGE}.bindings:data",
     RNG_KEY: f"{PACKAGE}.bindings:rng",
+    STRICT_KEY: f"{PACKAGE}.bindings:strict",
 }
 
 
@@ -440,7 +504,7 @@ def installed_catalog(tmp_path, monkeypatch):
     marker = package / "imported"
     (package / "bindings.py").write_text(
         "from pathlib import Path\n"
-        f"from {canonical} import ghost, native_data as data, rng_shapes as rng, shapes\n"
+        f"from {canonical} import ghost, native_data as data, rng_shapes as rng, shapes, strict_rules as strict\n"
         "Path(__file__).with_name('imported').touch()\n",
         encoding="ascii",
     )
@@ -450,11 +514,13 @@ def installed_catalog(tmp_path, monkeypatch):
             _inventory(ghost()),
             _inventory(native_data()),
             _inventory(rng_shapes()),
+            _inventory(strict_rules()),
         ),
         encoding="utf-8",
     )
     (package / "shapes.xsd").write_bytes(XSD)
     (package / "drawing.rng").write_bytes(RNG_BYTES)
+    (package / "strict.xsd").write_bytes(STRICT_XSD)
     (package / "data.schema.json").write_bytes(JSON_SCHEMA)
     (package / "view.xsl").write_bytes(VIEW_XSLT)
     (package / "schematron.sch").write_bytes(b"<schema/>")
@@ -466,7 +532,8 @@ def installed_catalog(tmp_path, monkeypatch):
         f"[pyxsd.bindings]\nshapes = {PACKAGE}.bindings:shapes\n"
         f"ghost = {PACKAGE}.bindings:ghost\n"
         f"data = {PACKAGE}.bindings:data\n"
-        f"rng = {PACKAGE}.bindings:rng\n",
+        f"rng = {PACKAGE}.bindings:rng\n"
+        f"strict = {PACKAGE}.bindings:strict\n",
         encoding="ascii",
     )
     (info / "RECORD").write_text(
@@ -478,6 +545,7 @@ def installed_catalog(tmp_path, monkeypatch):
                 "catalog.toml",
                 "shapes.xsd",
                 "drawing.rng",
+                "strict.xsd",
                 "data.schema.json",
                 "view.xsl",
                 "schematron.sch",
@@ -2892,3 +2960,347 @@ def test_query_location_unbindable_and_non_dict_explanation(tmp_path):
             assert fault["code"] == "unbindable"
 
     anyio.run(scenario)
+
+
+def test_batch_off_faulted_clean_items_return_typed_faults(tmp_path, installed_catalog):
+    _package, _marker = installed_catalog
+
+    async def scenario():
+        async with connected(
+            tmp_path,
+            execution_backend="trusted-local",
+            extension_grants=GRANTS,
+        ) as (client, services):
+            runtime = _install_validation(services)
+            workspace = await create_workspace(client)
+            await _put(
+                client,
+                workspace,
+                {
+                    "ok.svg": ACYCLE_XML,
+                    "bad.xml": "<drawing>",
+                    "shapes.xsd": XSD.decode("ascii"),
+                },
+            )
+            before_calls = len(runtime.calls)
+            batch = await _ok(
+                client,
+                "pyxsd_validate_documents",
+                {
+                    "workspace_id": workspace,
+                    "extension_validation": "off",
+                    "documents": [
+                        {"document": {"path": "missing.svg"}, "target": XML_TARGET},
+                        {"document": {"path": "bad.xml"}, "target": XML_TARGET},
+                        {"document": {"path": "ok.svg"}, "target": XML_TARGET},
+                    ],
+                },
+            )
+            rows = batch["data"]["results"]
+            assert len(rows) == 3
+            assert rows[0]["fault"]["code"] == "not_found"
+            assert rows[0]["valid"] is None and rows[0]["extension"] is None
+            assert rows[1]["fault"]["code"] == "invalid_xml"
+            assert rows[1]["valid"] is None and rows[1]["extension"] is None
+            assert rows[2]["extension"]["status"] == "disabled"
+            assert rows[2]["valid"] is True and rows[2]["fault"] is None
+            assert len(runtime.calls) == before_calls
+
+    anyio.run(scenario)
+
+
+def test_extended_base_invalid_retains_full_base_report_and_all_indexes(
+    tmp_path, installed_catalog
+):
+    _package, _marker = installed_catalog
+
+    async def scenario():
+        async with connected(
+            tmp_path,
+            execution_backend="trusted-local",
+            extension_grants=GRANTS,
+        ) as (client, services):
+            _install_validation(services)
+            for mode in ("report", "off"):
+                workspace = await create_workspace(client)
+                await _put(
+                    client,
+                    workspace,
+                    {"multi.xml": '<drawing warn="1"/>', "strict.xsd": STRICT_XSD.decode("ascii")},
+                )
+                first = await _ok(
+                    client,
+                    "pyxsd_validate_document",
+                    {
+                        "workspace_id": workspace,
+                        "document": {"path": "multi.xml"},
+                        "target": STRICT_TARGET,
+                        "extension_validation": mode,
+                        "page": {"limit": 1},
+                    },
+                )
+                data1 = first["data"]
+                assert data1["base_valid"] is False and data1["valid"] is False
+                assert data1["report"]["counts"]["error"] == 4
+                assert len(data1["report"]["issues"]) == 4
+                rule_art = data1["extension"]["report"]
+                base_artifacts = [
+                    ref
+                    for ref in first["artifacts"]
+                    if rule_art is None or ref["id"] != rule_art["id"]
+                ]
+                assert len(base_artifacts) == 1
+                base_ref = base_artifacts[0]
+                expected_issues = data1["report"]["issues"]
+
+                if mode == "report":
+                    assert data1["extension"]["finding_count"] == 3
+                    assert first["page"]["truncated"] is True
+                    second = await _ok(
+                        client,
+                        "pyxsd_validate_document",
+                        {
+                            "workspace_id": workspace,
+                            "document": {"path": "multi.xml"},
+                            "target": STRICT_TARGET,
+                            "extension_validation": mode,
+                            "page": {"limit": 1, "cursor": first["page"]["next_cursor"]},
+                        },
+                    )
+                    assert len(second["data"]["report"]["issues"]) == 4
+                    page2_base = next(
+                        ref
+                        for ref in second["artifacts"]
+                        if ref["id"] != second["data"]["extension"]["report"]["id"]
+                    )
+                    assert page2_base["digest"] == base_ref["digest"]
+
+                from pyxsd.mcp.contracts import ArtifactRef
+
+                raw_base = await services.outputs.read_ref(ArtifactRef(**base_ref))
+                stored = json.loads(raw_base)
+                assert len(stored["issues"]) == 4
+                assert stored["counts"]["error"] == 4
+                assert stored["issues"] == expected_issues
+
+                await client.call_tool(
+                    "pyxsd_manage_workspace",
+                    {"action": "release", "workspace_id": workspace},
+                )
+                for issue_index, expected_issue in enumerate(expected_issues):
+                    explained = await _ok(
+                        client,
+                        "pyxsd_explain_issue",
+                        {
+                            "code": expected_issue["code"],
+                            "report": base_ref,
+                            "issue_index": issue_index,
+                        },
+                    )
+                    assert explained["data"]["issue"]["code"] == expected_issue["code"]
+                    assert explained["data"]["issue"]["location"] == expected_issue["location"]
+
+    anyio.run(scenario)
+
+
+def test_read_ref_rejects_forged_zero_byte_and_wrong_size(tmp_path):
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.contracts import ArtifactRef
+    from pyxsd.mcp.output_store import OutputStore
+    from pyxsd.mcp.storage import Storage
+
+    async def scenario():
+        storage = Storage(tmp_path / "st", persist=False)
+        outputs = OutputStore(storage, Limits())
+        try:
+            forged_zero = ArtifactRef(
+                id="f" * 32,
+                path="nonexistent/empty.json",
+                media_type="application/json",
+                size=0,
+                digest=sha256(b"").hexdigest(),
+                created_at=0.0,
+                kind="report",
+            )
+            with pytest.raises(ToolError) as forged_exc:
+                await outputs.read_ref(forged_zero)
+            assert forged_exc.value.fault.code == "not_found"
+
+            real = await outputs.put_json({"ok": 1}, name="report.json", kind="report")
+            aref = ArtifactRef(
+                id=real.id,
+                path=str(real.path),
+                media_type=real.media_type,
+                size=real.size,
+                digest=real.digest,
+                created_at=real.created_at,
+                kind=real.kind,
+            )
+            wrong_size = aref.model_copy(update={"size": aref.size + 1})
+            with pytest.raises(ToolError) as size_exc:
+                await outputs.read_ref(wrong_size)
+            assert size_exc.value.fault.code == "not_found"
+        finally:
+            outputs.close()
+            storage.close()
+
+    anyio.run(scenario)
+
+
+def test_real_trusted_subprocess_happy_path_end_to_end(tmp_path, monkeypatch):
+    """Real python -I TrustedLocalExecution and clean workers with temp venv package."""
+    import sys
+    import venv
+    from pathlib import Path
+
+    import pydantic
+    import pyxsd
+    from pyxsd.mcp.execution import TrustedLocalExecution
+
+    venv_dir = tmp_path / "runner-venv"
+    venv.EnvBuilder(with_pip=False, system_site_packages=False, symlinks=True).create(venv_dir)
+    venv_python = venv_dir / "bin" / "python"
+    site = next(p for p in (venv_dir / "lib").glob("python*/site-packages"))
+
+    pyxsd_dir = str(Path(pyxsd.__file__).resolve().parents[1])
+    deps_dir = str(Path(pydantic.__file__).resolve().parents[1])
+    pth_lines = list(dict.fromkeys((pyxsd_dir, deps_dir)))
+    (site / "t18_sub_deps.pth").write_text("\n".join(pth_lines) + "\n", encoding="ascii")
+
+    pkg = site / "t18_sub_real"
+    pkg.mkdir()
+    schema_bytes = (
+        b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        b'<xs:element name="root"><xs:complexType><xs:sequence>'
+        b'<xs:element name="item" type="xs:string" minOccurs="0" maxOccurs="unbounded"/>'
+        b"</xs:sequence></xs:complexType></xs:element></xs:schema>"
+    )
+    (pkg / "schema.xsd").write_bytes(schema_bytes)
+
+    child_init = (
+        "from pathlib import Path\n"
+        "from pyxsd import Extensions, validation_rule\n"
+        "from pyxsd.validation import IssueSeverity, ValidationIssue\n"
+        "def build():\n"
+        "    log = Path(__file__).with_name('factory-ran.log')\n"
+        "    log.write_text(log.read_text() + 'factory\\n' if log.exists() else 'factory\\n')\n"
+        "    ext = Extensions(collection='sub:rules', revision='1')\n"
+        "    @validation_rule('needs-review', requires='lexical')\n"
+        "    def rule(doc):\n"
+        "        with Path(__file__).with_name('rule-ran.log').open('a', encoding='ascii') as fh:\n"
+        "            fh.write('rule\\n')\n"
+        "        return [ValidationIssue(IssueSeverity.ERROR, 'sub-review', 'Needs review', details={'guidance': 'Inspect child finding.', 'link': 'https://example.test/sub#rule'})]\n"
+        "    ext.for_document(rule)\n"
+        "    return ext\n"
+    )
+    (pkg / "__init__.py").write_text(child_init, encoding="ascii")
+
+    inv_ext = Extensions(collection="sub:rules", revision="1")
+
+    @validation_rule("needs-review", requires="lexical")
+    def inv_rule(doc):
+        return []
+
+    inv_ext.for_document(inv_rule)
+    inventory = tomllib.loads(inv_ext.describe().to_manifest())
+
+    entry = collection_entry(
+        name="rules",
+        revision="1",
+        target="catalog:sub/schema/root@1",
+        binding="xsd",
+        supplier="t18-sub-real-dist",
+        entry_point="build",
+        inventory=inventory,
+    )
+    manifest_toml = (
+        envelope_toml(
+            namespace="sub",
+            payload={
+                "collections": [entry],
+                "defaults": [{"target": "catalog:sub/schema/root@1", "keys": ["sub:rules@1"]}],
+            },
+        )
+        + f"""
+[resources.root]
+revision = "1"
+path = "schema.xsd"
+sha256 = "{sha256(schema_bytes).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.root]
+revision = "1"
+language = "xsd"
+resource = "resource/root@1"
+"""
+    )
+    (pkg / "catalog.toml").write_text(manifest_toml, encoding="utf-8")
+
+    dist_info = site / "t18_sub_real-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Name: t18-sub-real-dist\nVersion: 1.0\n", encoding="ascii")
+    (dist_info / "entry_points.txt").write_text(
+        "[pyxsd.catalog]\nsub = t18_sub_real\n[pyxsd.bindings]\nbuild = t18_sub_real:build\n",
+        encoding="ascii",
+    )
+    (dist_info / "RECORD").write_text(
+        "".join(
+            f"t18_sub_real/{name},,\n" for name in ("__init__.py", "catalog.toml", "schema.xsd")
+        ),
+        encoding="ascii",
+    )
+
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.setattr(sys, "executable", str(venv_python))
+    assert not (pkg / "factory-ran.log").exists()
+    assert not (pkg / "rule-ran.log").exists()
+
+    async def scenario():
+        async with connected(
+            tmp_path / "server-state",
+            execution_backend="trusted-local",
+            extension_grants={"sub:rules@1": "t18_sub_real:build"},
+        ) as (client, services):
+            assert isinstance(services.exploration.trusted_execution, TrustedLocalExecution)
+            workspace = await create_workspace(client)
+            await _put(client, workspace, {"doc.xml": "<root/>"})
+            validated = await _ok(
+                client,
+                "pyxsd_validate_document",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "doc.xml"},
+                    "target": "catalog:sub/schema/root@1",
+                    "extension_validation": "report",
+                },
+            )
+            vd = validated["data"]
+            assert (
+                vd["base_valid"] is True
+                and vd["rules_valid"] is False
+                and vd["effective_valid"] is True
+            )
+            assert vd["report"] is None
+            assert vd["extension"]["finding_count"] == 1
+            assert vd["extension"]["issues"][0]["code"] == "sub-review"
+            ref = vd["extension"]["report"]
+            assert ref["kind"] == "report"
+
+            await client.call_tool(
+                "pyxsd_manage_workspace",
+                {"action": "release", "workspace_id": workspace},
+            )
+            explained = await _ok(
+                client,
+                "pyxsd_explain_issue",
+                {"code": "sub-review", "report": ref, "issue_index": 0},
+            )
+            assert explained["data"]["guidance"] == "Inspect child finding."
+            assert explained["data"]["link"] == "https://example.test/sub#rule"
+
+    anyio.run(scenario)
+
+    factory_log = (pkg / "factory-ran.log").read_text(encoding="ascii").splitlines()
+    rule_log = (pkg / "rule-ran.log").read_text(encoding="ascii").splitlines()
+    assert factory_log and all(line == "factory" for line in factory_log)
+    assert rule_log and all(line == "rule" for line in rule_log)

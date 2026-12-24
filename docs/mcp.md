@@ -660,7 +660,11 @@ Base grammar validity and additive rules remain separate in `data`:
   proven violation, or stale). `data.effective_valid` combines them under the
   effective policy.
 - `data.report` is the base grammar report, or `null` whenever `base_valid` is
-  true. Plain clean successes keep `report: null`, no artifact, and `page: null`.
+  true. On an extended run with `base_valid: false`, `data.report` and its stored
+  base `kind: "report"` artifact contain the complete unsliced base report (all
+  retained base issues with matching `counts`), never a slice at the rule page
+  cursor, so `pyxsd_explain_issue` resolves every retained base `issue_index`.
+  Plain clean successes keep `report: null`, no artifact, and `page: null`.
   Even on `base_valid: true` and `effective_valid: true`, nonempty rule findings
   are exposed under `data.extension` and retained in a `kind: "report"` JSON
   artifact referenced by `data.extension.report` (also listed in
@@ -925,7 +929,9 @@ evidence. In an extended batch `summary` has the usual four keys with `valid`
 counting `valid: true` (`base_valid: true`), `invalid` counting `base_valid:
 false`, and `failed` counting members with a non-null `fault`. Batch runs with
 `extension_validation: "off"` and a workspace grammar never call trusted
-execution or import suppliers for those members.
+execution or import suppliers for those members; clean-faulted items in such a
+batch return their typed clean item `fault` directly and never enter local
+`disabled` or trusted item handling.
 
 ### Component and model selection
 

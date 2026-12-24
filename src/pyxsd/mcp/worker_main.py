@@ -918,6 +918,12 @@ def _page(total: int, offset: int, returned: int) -> dict[str, JsonValue]:
 def _report(document: Document, operation: ParseOperation) -> dict[str, JsonValue]:
     data = cast(dict[str, JsonValue], document.report.to_dict())
     issues = cast(list[JsonValue], data["issues"])
+    if operation.full_report:
+        return {
+            "report": data,
+            "page": _page(len(issues), 0, len(issues)),
+            "root_present": document.root is not None,
+        }
     end = None if operation.issue_limit is None else operation.issue_offset + operation.issue_limit
     page_issues = issues[operation.issue_offset : end]
     data["issues"] = page_issues
