@@ -160,6 +160,20 @@ class CatalogResourcePolicy:
             return None
         return ResourceData(f"{location}#{record.id}", archive.read_member(entry_name).read_bytes())
 
+    def _pyxsd_dependency_base(self, containing_id: str) -> str | None:
+        """Return the archive-binding base for a dependency of *containing_id*.
+
+        Private capability hook for RELAX NG's ``ResourceLoader``: only an
+        archive member identity (a source ID fragment naming an archive
+        resource record in this catalog with a URL and archive entry)
+        supplies a base. Sibling and ``xml:base`` reads inside that archive's
+        URL space stay bound to the same verified archive, while ``base=None``
+        unbound URLs and non-archive resources keep the unbound read path.
+        """
+        if self._archive_binding(containing_id) is None:
+            return None
+        return containing_id
+
     def _candidate(self, location: str) -> str | None:
         resolver = self.location_resolver
         if resolver is None:
