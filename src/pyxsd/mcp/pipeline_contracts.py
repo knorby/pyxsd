@@ -12,7 +12,7 @@ from typing import Annotated
 
 from pydantic import AfterValidator, Field, field_validator, model_validator
 
-from .contracts import FileRef, Nonempty, WireModel
+from .contracts import ExtensionGrantSpec, ExtensionPolicyConfig, FileRef, Nonempty, WireModel
 
 __all__ = [
     "MAX_CANONICAL_ID_LENGTH",
@@ -169,6 +169,9 @@ class PipelineConfig(WireModel):
     ] = None
     group: Annotated[str | None, Field(min_length=1, max_length=_GROUP_MAX)] = None
     allow_document_catalogs: bool = False
+    extension_policy: ExtensionPolicyConfig | None = None
+    host_extension_policy: ExtensionPolicyConfig | None = None
+    extension_grants: Annotated[tuple[ExtensionGrantSpec, ...], Field(max_length=64)] = ()
 
     @field_validator("document_base_uri", mode="after")
     @classmethod
@@ -182,6 +185,8 @@ class PipelineConfig(WireModel):
             validate_document_path(ref.path)
         if self.implementation is not None and self.formula is None:
             raise ValueError("implementation requires a formula selection")
+        if len({item.collection for item in self.extension_grants}) != len(self.extension_grants):
+            raise ValueError("extension_grants must not repeat a collection")
         return self
 
 

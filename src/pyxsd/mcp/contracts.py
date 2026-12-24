@@ -1,7 +1,10 @@
 """Static protocol models, independent of schema-generated domain models."""
 
 import warnings
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
+
+if TYPE_CHECKING:
+    from pyxsd.extension_policy import ExtensionPolicy
 
 try:
     from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -12,6 +15,27 @@ except ModuleNotFoundError as exc:
 
 Nonempty = Annotated[str, Field(min_length=1)]
 PositiveBudget = Annotated[int, Field(gt=0)]
+CollectionKey = Annotated[
+    str,
+    Field(
+        pattern=(
+            r"^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*"
+            r"@[A-Za-z0-9][A-Za-z0-9._-]*$"
+        ),
+        max_length=256,
+    ),
+]
+EntryPointValue = Annotated[
+    str,
+    Field(
+        pattern=r"^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$",
+        max_length=512,
+    ),
+]
+ExtensionIds = Annotated[tuple[Nonempty, ...], Field(strict=False, max_length=64)]
+ExtensionCollections = (
+    Literal["defaults"] | Annotated[tuple[Nonempty, ...], Field(strict=False, max_length=64)]
+)
 
 
 class WireModel(BaseModel):
@@ -20,6 +44,85 @@ class WireModel(BaseModel):
     model_config = ConfigDict(
         strict=True, extra="forbid", frozen=True, validate_default=True, allow_inf_nan=False
     )
+
+
+class ExtensionPolicyConfig(WireModel):
+    """Strict wire form of an effective extension policy."""
+
+    operations: Literal["off", "auto", "selected"] = "auto"
+    extension_validation: Literal["off", "report", "enforce"] = "report"
+    collections: ExtensionCollections = "defaults"
+    operation_ids: ExtensionIds = ()
+    rule_ids: ExtensionIds = ()
+    exclude: ExtensionIds = ()
+
+    @model_validator(mode="after")
+    def valid_policy(self) -> "ExtensionPolicyConfig":
+        from pyxsd.extension_policy import ExtensionPolicy
+
+        ExtensionPolicy(
+            self.operations,
+            self.extension_validation,
+            self.collections,
+            operation_ids=self.operation_ids,
+            rule_ids=self.rule_ids,
+            exclude=self.exclude,
+        )
+        return self
+
+    def to_policy(self) -> "ExtensionPolicy":
+        """Return the equivalent immutable :class:`~pyxsd.ExtensionPolicy`."""
+        from pyxsd.extension_policy import ExtensionPolicy
+
+        return ExtensionPolicy(
+            self.operations,
+            self.extension_validation,
+            self.collections,
+            operation_ids=self.operation_ids,
+            rule_ids=self.rule_ids,
+            exclude=self.exclude,
+        )
+
+    @classmethod
+    def from_policy(cls, policy: "ExtensionPolicy") -> "ExtensionPolicyConfig":
+        """Serialize an immutable extension policy for trusted worker frames."""
+        return cls(
+            operations=policy.operations,
+            extension_validation=policy.extension_validation,
+            collections=policy.collections,
+            operation_ids=tuple(policy.operation_ids),
+            rule_ids=tuple(policy.rule_ids),
+            exclude=tuple(policy.exclude),
+        )
+
+
+class ExtensionGrantSpec(WireModel):
+    """One launch-configured grant identity, never a caller import path."""
+
+    collection: CollectionKey
+    entry_point: EntryPointValue
+
+
+class ExtensionNarrowing(WireModel):
+    """Optional request fields that may narrow launch extension settings."""
+
+    operations: Literal["off", "auto", "selected"] | None = None
+    extension_validation: Literal["off", "report", "enforce"] | None = None
+    collections: ExtensionCollections | None = None
+    operation_ids: ExtensionIds | None = None
+    rule_ids: ExtensionIds | None = None
+    exclude: ExtensionIds | None = None
+
+    @model_validator(mode="after")
+    def validate_ids(self) -> "ExtensionNarrowing":
+        from pyxsd.extension_policy import _ids
+
+        if self.collections is not None and self.collections != "defaults":
+            _ids(self.collections)
+        for values in (self.operation_ids, self.rule_ids, self.exclude):
+            if values is not None:
+                _ids(values)
+        return self
 
 
 class FileRef(WireModel):

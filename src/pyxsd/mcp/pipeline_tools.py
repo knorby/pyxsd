@@ -67,6 +67,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             action: Literal["list", "show"] = "list",
             kind: CatalogKindValue | None = None,
             ref: CatalogRefId | None = None,
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
             page: Page = _PAGE,
         ) -> types.CallToolResult:
             """List catalog records or show one canonical record.
@@ -74,7 +80,8 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             Reads installed catalog records and manifests uploaded to the
             workspace, filters by kind when given, and pages list replies with
             page.next_cursor. A show reply carries the same record projection
-            as the CLI.
+            as the CLI, plus discovery metadata for schema/format method
+            inspection without loading supplier code.
             """
 
             async def operation() -> ToolEnvelope:
@@ -87,6 +94,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         action=action,
                         kind=kind,
                         ref=ref,
+                        operations=operations,
+                        extension_validation=extension_validation,
+                        collections=collections,
+                        operation_ids=operation_ids,
+                        rule_ids=rule_ids,
+                        exclude=exclude,
                         page=page,
                     )
                 )
@@ -143,6 +156,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                 str | None,
                 Field(description="Document base URI when the source supplies none."),
             ] = None,
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
             """Inspect a document's format candidates and D5 associations.
 
@@ -165,6 +184,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         group=group,
                         allow_document_catalogs=allow_document_catalogs,
                         document_base_uri=document_base_uri,
+                        operations=operations,
+                        extension_validation=extension_validation,
+                        collections=collections,
+                        operation_ids=operation_ids,
+                        rule_ids=rule_ids,
+                        exclude=exclude,
                     )
                 )
 
@@ -192,6 +217,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                 str | None,
                 Field(description="Document base URI; it feeds the route identity."),
             ] = None,
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
             """Enumerate available and blocked typed routes to a target.
 
@@ -219,6 +250,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         group=group,
                         allow_document_catalogs=allow_document_catalogs,
                         document_base_uri=document_base_uri,
+                        operations=operations,
+                        extension_validation=extension_validation,
+                        collections=collections,
+                        operation_ids=operation_ids,
+                        rule_ids=rule_ids,
+                        exclude=exclude,
                     )
                 )
 
@@ -242,6 +279,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                 str | None,
                 Field(description="Document base URI for association resolution."),
             ] = None,
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
             """Compile a profile or document association program to a plan.
 
@@ -263,6 +306,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         group=group,
                         allow_document_catalogs=allow_document_catalogs,
                         document_base_uri=document_base_uri,
+                        operations=operations,
+                        extension_validation=extension_validation,
+                        collections=collections,
+                        operation_ids=operation_ids,
+                        rule_ids=rule_ids,
+                        exclude=exclude,
                     )
                 )
 
@@ -362,6 +411,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                     )
                 ),
             ] = None,
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
             """Create, verify, or update a catalog lock as an artifact.
 
@@ -388,6 +443,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         implementation=implementation,
                         refs=refs,
                         lock_json=lock_json,
+                        operations=operations,
+                        extension_validation=extension_validation,
+                        collections=collections,
+                        operation_ids=operation_ids,
+                        rule_ids=rule_ids,
+                        exclude=exclude,
                     )
                 )
 
@@ -431,6 +492,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                 str | None,
                 Field(description="Document base URI; must match the routes call."),
             ] = None,
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
             """Run one selected route or exact transform chain, returning artifacts.
 
@@ -465,6 +532,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         group=group,
                         allow_document_catalogs=allow_document_catalogs,
                         document_base_uri=document_base_uri,
+                        operations=operations,
+                        extension_validation=extension_validation,
+                        collections=collections,
+                        operation_ids=operation_ids,
+                        rule_ids=rule_ids,
+                        exclude=exclude,
                     )
                 )
 

@@ -1,0 +1,1046 @@
+"""Catalog extension operation discovery and trusted invocation over captures."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+import time
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+
+import anyio
+
+from pydantic import Field, JsonValue, ValidationError, model_validator
+
+from ..audit import AuditLogger
+from ..captures import InputCapture, InputPolicyError
+from ..contracts import (
+    ExtensionNarrowing,
+    ExtensionPolicyConfig,
+    FileRef,
+    Nonempty,
+    Page,
+    PageResult,
+    SchemaRef,
+    ToolEnvelope,
+    WireModel,
+)
+from ..errors import ToolError
+from ..pagination import PageTokens
+from ..pipeline_contracts import CatalogOverrides, CatalogRefId
+from ..workers import capture_to_wire
+
+if TYPE_CHECKING:
+    from pyxsd.catalog.registry import Catalog
+    from pyxsd.extension_policy import ExtensionPolicy
+
+    from ..execution import ExtensionOperationRequest
+    from ..inputs import SessionInputs
+    from ..output_store import OutputStore
+    from ..pipeline_service import PipelineService
+
+__all__ = [
+    "CallOperationRequest",
+    "DescribeOperationsRequest",
+    "OperationsService",
+    "collection_decisions",
+    "narrow_extension_policy",
+]
+
+_POINTERS = Annotated[tuple[str, ...], Field(strict=False, max_length=1024)]
+_SELECT = Annotated[Nonempty, Field(max_length=4096)]
+
+
+class _OperationRequest(ExtensionNarrowing):
+    workspace_id: Nonempty | None = None
+    target: CatalogRefId | None = None
+    schema_ref: SchemaRef | None = None
+    document: FileRef | None = None
+    select: _SELECT | None = None
+    pointers: _POINTERS = ()
+    catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=32)] = ()
+    catalog_overrides: CatalogOverrides = ()
+    page: Page = Field(default_factory=Page)
+
+    @model_validator(mode="after")
+    def request_shape(self) -> _OperationRequest:
+        if self.target is None and self.schema_ref is None:
+            raise ValueError("target or schema_ref is required")
+        if self.target is not None and self.schema_ref is not None:
+            raise ValueError("target and schema_ref are mutually exclusive")
+        if self.select is not None and self.pointers:
+            raise ValueError("select and pointers are mutually exclusive")
+        if self.document is None and (self.select is not None or self.pointers):
+            raise ValueError("select and pointers require a document")
+        if self.catalog_manifests and self.workspace_id is None:
+            raise ValueError("catalog_manifests require workspace_id")
+        return self
+
+
+class DescribeOperationsRequest(_OperationRequest):
+    """Describe catalog operations on a target or captured document selection."""
+
+    @model_validator(mode="after")
+    def describe_shape(self) -> DescribeOperationsRequest:
+        if self.document is not None and self.workspace_id is None:
+            raise ValueError("document descriptions require workspace_id")
+        return self
+
+
+class CallOperationRequest(_OperationRequest):
+    """Invoke one published operation on selected captured occurrences."""
+
+    operation_id: Nonempty
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+    many: bool = False
+
+    @model_validator(mode="after")
+    def call_shape(self) -> CallOperationRequest:
+        if self.document is None or self.workspace_id is None:
+            raise ValueError("operation calls require workspace_id and document")
+        if self.select is None and not self.pointers:
+            raise ValueError("operation calls require select or at least one pointer")
+        return self
+
+
+def narrow_extension_policy(
+    host: ExtensionPolicy, fields: ExtensionNarrowing
+) -> ExtensionPolicy | None:
+    """Return a request policy narrowed within *host* or ``None`` if unchanged.
+
+    Explicit request values replace the corresponding launch settings. The
+    result is checked with :func:`pyxsd.extension_policy._constrain` so a
+    request can never grant permissions or relax a host requirement.
+
+    :raises ToolError: For invalid or widening request policy values.
+    """
+    from pyxsd.extension_policy import ExtensionPolicy, _constrain
+
+    supplied = {
+        name: getattr(fields, name)
+        for name in (
+            "operations",
+            "extension_validation",
+            "collections",
+            "operation_ids",
+            "rule_ids",
+            "exclude",
+        )
+        if getattr(fields, name) is not None
+    }
+    if not supplied:
+        return None
+    try:
+        candidate = ExtensionPolicy(
+            supplied.get("operations", host.operations),
+            supplied.get("extension_validation", host.extension_validation),
+            supplied.get("collections", host.collections),
+            operation_ids=supplied.get("operation_ids", host.operation_ids),
+            rule_ids=supplied.get("rule_ids", host.rule_ids),
+            exclude=supplied.get("exclude", host.exclude),
+        )
+        return _constrain(candidate, host)
+    except (TypeError, ValueError) as exc:
+        raise ToolError("invalid_argument", f"extension policy: {exc}") from exc
+
+
+class _OffersSource:
+    """Catalog source over already captured manifest bytes."""
+
+    def __init__(self, offers: Iterable[Any], overrides: tuple[str, ...]) -> None:
+        self._offers = tuple(offers)
+        self.overrides = overrides
+
+    def manifests(self) -> Iterable[Any]:
+        return iter(self._offers)
+
+
+def build_catalog_with_grants(
+    sources: Iterable[Any],
+    *,
+    host_policy: ExtensionPolicy | None = None,
+    grant_specs: Iterable[Any] = (),
+) -> Catalog:
+    """Build a catalog, revalidating launch grants against installed sources."""
+    from pyxsd.catalog.registry import Catalog
+    from pyxsd.catalog.settings import CatalogSettings, ExtensionGrant
+
+    members = tuple(sources)
+    specs = tuple(grant_specs)
+    settings = CatalogSettings(extension_policy=host_policy) if host_policy is not None else None
+    reviewed = Catalog.discover(sources=members, settings=settings)
+    if not specs:
+        return reviewed
+    grants = []
+    for spec in specs:
+        if spec.collection not in reviewed.extension_index.collections:
+            continue
+        grants.append(ExtensionGrant(reviewed, spec.collection, entry_point_value=spec.entry_point))
+    if not grants:
+        return reviewed
+    return Catalog.discover(sources=members, settings=settings, extension_grants=tuple(grants))
+
+
+def _policy_dict(policy: ExtensionPolicy) -> dict[str, object]:
+    from pyxsd.operations_cli import _policy_dict as serialize
+
+    return serialize(policy)
+
+
+def _catalog_error(exc: BaseException) -> ToolError:
+    from pyxsd.catalog.errors import CatalogError
+
+    if isinstance(exc, ToolError):
+        return exc
+    if isinstance(exc, CatalogError):
+        message = str(exc)
+        code = (
+            "extension_blocked"
+            if "blocked" in message or "cannot activate extension" in message
+            else "invalid_argument"
+        )
+        return ToolError(code, message)
+    return ToolError("operational-error", str(exc))
+
+
+def _require_present(capture: InputCapture, paths: Iterable[str]) -> None:
+    present = {item.path for item in capture.files}
+    missing = sorted({path for path in paths if path not in present})
+    if missing:
+        raise ToolError(
+            "not_found",
+            "Required file is not present in the workspace inputs",
+            details={"path": missing[0], "missing": cast(JsonValue, missing)},
+        )
+
+
+def _static_result_id(
+    request: WireModel,
+    capture: InputCapture | None,
+    *,
+    target: str,
+    policy: ExtensionPolicy,
+    fingerprint: str,
+) -> str:
+    data = {
+        "request": request.model_dump(mode="json", exclude={"page"}),
+        "generation": None if capture is None else capture.generation,
+        "files": (
+            []
+            if capture is None
+            else [(item.path, item.digest, item.size) for item in capture.files]
+        ),
+        "target": target,
+        "policy": _policy_dict(policy),
+        "catalog": fingerprint,
+    }
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def _catalog_fingerprint(catalog: Catalog, record: Any, policy: ExtensionPolicy) -> str:
+    from pyxsd.operations_cli import _inventory_dict
+
+    inventory = catalog.methods_for(record.id, extension_policy=policy)
+    methods = _inventory_dict(
+        inventory,
+        target=record.id,
+        policy=policy,
+        decisions=None,
+    )
+    payload = {
+        "sources": list(catalog.sources),
+        "overrides": dict(catalog.overrides),
+        "methods": methods,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _load_extensions(
+    catalog: Catalog, record: Any, policy: ExtensionPolicy | None, binding: str
+) -> Any:
+    if policy is not None and policy.operations == "off" and policy.extension_validation == "off":
+        return None
+    return catalog.extensions_for(record.id, extension_policy=policy, binding=binding)
+
+
+def _load_capture_document(
+    catalog: Catalog,
+    catalog_policy: Any,
+    record: Any,
+    policy: ExtensionPolicy | None,
+    capture_policy: Any,
+    path: str,
+) -> tuple[Any, str]:
+    from pyxsd.catalog.records import SchemaRecord
+    from pyxsd.operations_cli import _binding_for, _json_schema_settings
+    from pyxsd.pipeline.actions import ActionAdapterRegistry, _compile_schema
+    from pyxsd.pipeline.adapters import AdapterContext, AdapterInput
+    from pyxsd.pipeline.documents import PipelineDocument
+    from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
+    from pyxsd.schemaless import from_json, from_toml, from_yaml
+    from pyxsd.xdm.nodes import XdmDocument
+
+    binding = _binding_for(record)
+    data = capture_policy.read(path, base=None, purpose="instance").content
+    builder = _load_extensions(catalog, record, policy, binding)
+    document: Any
+    if isinstance(record, SchemaRecord) and record.language in ("xsd", "rng", "rnc"):
+        resource_record = catalog.resolve(record.resource)
+        resource = catalog_policy.read(str(resource_record.id), base=None, purpose="schema")
+        source_uri = f"/workspace/{path}"
+        tree = XdmDocument.parse(data, document_uri=source_uri, base_uri=source_uri)
+        source = SourceRef(path, source_uri, hashlib.sha256(data).hexdigest())
+        document = PipelineDocument(
+            (tree,),
+            FormatRef("application/xml", representation="xdm-document"),
+            provenance=DocumentProvenance(source),
+        )
+        factory = ActionAdapterRegistry().schemas[record.language]
+        compiled = _compile_schema(
+            factory,
+            resource,
+            record.engine_settings,
+            catalog_policy,
+            document,
+            record_id=record.id,
+            resource_id=resource_record.id,
+            extensions=builder,
+            extension_policy=getattr(builder, "extension_policy", None),
+        )
+        outcome = compiled.validate(
+            AdapterInput(document),
+            AdapterContext("validate", resource_policy=catalog_policy),
+        )
+        return outcome.native_document, binding
+    if binding == "json":
+        if isinstance(record, SchemaRecord):
+            resource_record = catalog.resolve(record.resource)
+            resource = catalog_policy.read(str(resource_record.id), base=None, purpose="schema")
+            format_assertion, format_typing = _json_schema_settings(record)
+            if builder is None:
+                document = from_json(
+                    data,
+                    json_schema=resource.content.decode("utf-8-sig"),
+                    base_uri=resource.source_id,
+                    resource_policy=catalog_policy,
+                    format_assertion=format_assertion,
+                    format_typing=format_typing,
+                    extension_policy="off",
+                )
+            else:
+                document = from_json(
+                    data,
+                    json_schema=resource.content.decode("utf-8-sig"),
+                    base_uri=resource.source_id,
+                    resource_policy=catalog_policy,
+                    format_assertion=format_assertion,
+                    format_typing=format_typing,
+                    extensions=builder,
+                )
+        elif builder is None:
+            document = from_json(data, resource_policy=catalog_policy, extension_policy="off")
+        else:
+            document = from_json(data, resource_policy=catalog_policy, extensions=builder)
+        return document, binding
+    if binding == "toml":
+        if builder is None:
+            return from_toml(data, extension_policy="off"), binding
+        return from_toml(data, extensions=builder), binding
+    if builder is None:
+        return from_yaml(data, extension_policy="off"), binding
+    return from_yaml(data, extensions=builder), binding
+
+
+def collection_decisions(
+    catalog: Catalog,
+    record: Any,
+    policy_input: ExtensionPolicy | None,
+    policy_display: ExtensionPolicy,
+) -> dict[str, Any]:
+    """Return claim decisions, with fallback reasons for blocked selections.
+
+    Blocked optional selections describe their per-collection claims without
+    importing suppliers. Invalid selections, such as a collection key that
+    does not apply to the target, raise ``invalid_argument``.
+    """
+    from pyxsd.catalog.errors import CatalogDefinitionError
+
+    try:
+        resolved = catalog.extension_selection(record.id, extension_policy=policy_input)
+        return {decision.collection.key: decision for decision in resolved.claims}
+    except CatalogDefinitionError as exc:
+        message = str(exc)
+        if " blocked:" in message or "cannot activate extension" in message:
+            return _decision_map_fallback(catalog, record, policy_display, message)
+        raise ToolError("invalid_argument", message) from exc
+
+
+def _capture_refs(
+    request: _OperationRequest, *, include_document: bool
+) -> tuple[FileRef | SchemaRef, ...]:
+    refs: list[FileRef | SchemaRef] = []
+    if include_document and request.document is not None:
+        refs.append(request.document)
+    if request.schema_ref is not None:
+        refs.append(request.schema_ref)
+    refs.extend(request.catalog_manifests)
+    return tuple(refs)
+
+
+def _selection_for(
+    catalog: Catalog, record: Any, policy: ExtensionPolicy | None, binding: str
+) -> Any:
+    return catalog.extension_selection(record.id, extension_policy=policy, binding=binding)
+
+
+def _blocked_fault(exc: BaseException) -> ToolError:
+    message = str(exc)
+    code = (
+        "extension_blocked"
+        if "blocked" in message or "cannot activate extension" in message
+        else "invalid_argument"
+    )
+    return ToolError(code, message)
+
+
+def _decision_map_fallback(
+    catalog: Catalog, record: Any, policy: ExtensionPolicy | None, message: str
+) -> dict[str, Any]:
+    from pyxsd.catalog.extension_resolution import ExtensionDecision, _source_reason
+
+    target, resource = catalog._extension_target(record.id)
+    decisions: dict[str, Any] = {}
+    inventory = catalog.methods_for(record.id, extension_policy=policy)
+    for claim in inventory.claims:
+        if not claim.selected:
+            continue
+        collection = catalog.extension_index.collections[claim.collection]
+        reason = _source_reason(catalog, collection, target, resource)
+        if reason is None:
+            reason = message.removeprefix("extension ").split(": ", 1)[-1]
+        decisions[claim.collection] = ExtensionDecision(
+            collection,
+            True,
+            False,
+            False,
+            True,
+            reason,
+            "Verify the target and supplier, then configure an exact host grant.",
+        )
+    return decisions
+
+
+def execute_operation_request(request: ExtensionOperationRequest) -> dict[str, JsonValue]:
+    """Execute one validated operation frame in the trusted execution process.
+
+    The worker rebuilds the catalog from the captured generation, reapplies
+    only launch-configured grants and rechecks installed source identity and
+    inventory before materializing or calling the selected definitions. T15
+    performs the actual binding, winner resolution and operation dispatch.
+    """
+    from pyxsd.catalog.cache import ResourceCache
+    from pyxsd.catalog.errors import CatalogError, ResourceUnavailable
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.records import FormatRecord, SchemaRecord
+    from pyxsd.catalog.resources import VerifiedResourceStore
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.exceptions import PyXSDError
+    from pyxsd.extension_policy import ExtensionPolicy
+    from pyxsd.operation_service import call_operation, describe_operations
+    from pyxsd.operations_cli import _binding_for, _inventory_dict, _item_dict
+
+    from ..catalog_guard import check_workspace_catalog
+    from ..execution import (
+        OperationBatchMessage,
+        OperationDescriptionMessage,
+        OperationExecutionResult,
+    )
+    from ..pipeline_worker import _CapturePolicy, _GrantedPolicy
+    from ..workers import capture_from_wire
+
+    try:
+        capture = capture_from_wire(request.capture)
+        capture_policy = _CapturePolicy(capture, request.limits)
+        from pyxsd.catalog.sources import ManifestOffer
+
+        offers = []
+        for ref in request.catalog_manifests:
+            captured = capture_policy.read(ref.path, base=None, purpose="schema")
+            offers.append(
+                ManifestOffer(
+                    captured.content,
+                    ref.path,
+                    base_directory=str((capture.root / ref.path).parent),
+                )
+            )
+        source = _OffersSource(offers, request.catalog_overrides)
+        host_policy: ExtensionPolicy | None = (
+            request.host_extension_policy.to_policy()
+            if request.host_extension_policy is not None
+            else None
+        )
+        catalog = build_catalog_with_grants(
+            [source],
+            host_policy=host_policy,
+            grant_specs=request.extension_grants,
+        )
+        check_workspace_catalog(catalog, [offer.source_id for offer in offers])
+        record = catalog.resolve(request.target)
+        if not isinstance(record, (SchemaRecord, FormatRecord)):
+            raise ToolError(
+                "invalid_argument", f"operation target {record.id} must be a schema or format"
+            )
+        binding = _binding_for(record)
+        xml_target = binding in ("xsd", "rng", "xml")
+        if xml_target:
+            if request.pointers:
+                raise ToolError(
+                    "invalid_argument", "pointers apply to native data; use select for XML"
+                )
+            selection: Any = request.select
+        else:
+            if request.select is not None:
+                raise ToolError(
+                    "invalid_argument",
+                    "select applies to XML targets; use pointers for native data",
+                )
+            selection = tuple(request.pointers) if request.pointers else None
+        policy: ExtensionPolicy | None = (
+            request.extension_policy.to_policy() if request.extension_policy is not None else None
+        )
+        display_policy: ExtensionPolicy = (
+            policy
+            if policy is not None
+            else (host_policy if host_policy is not None else ExtensionPolicy())
+        )
+        if request.action == "call":
+            assert request.operation_id is not None and selection is not None
+            advertised = catalog.methods_for(record.id, extension_policy=display_policy)
+            if not any(op.operation_id == request.operation_id for op in advertised.operations):
+                raise ToolError(
+                    "invalid_argument",
+                    f"operation {request.operation_id!r} is not advertised by {record.id} under this policy",
+                )
+            try:
+                resolved = _selection_for(catalog, record, policy, binding)
+            except Exception as exc:
+                raise _blocked_fault(exc) from exc
+            effective = {op.operation_id for op in resolved.inventory.operations}
+            if request.operation_id not in effective:
+                collection_key = request.operation_id.partition("#")[0]
+                decision = next(
+                    (item for item in resolved.claims if item.collection.key == collection_key),
+                    None,
+                )
+                reason = getattr(decision, "reason", "operation is not published")
+                remediation = getattr(
+                    decision,
+                    "remediation",
+                    "Select the operation's collection and authorize its supplier.",
+                )
+                raise ToolError(
+                    "extension_blocked",
+                    f"operation {request.operation_id!r} is blocked: {reason}. {remediation}",
+                    details={
+                        "collection": collection_key,
+                        "reason": reason,
+                        "remediation": remediation,
+                    },
+                )
+
+        grant = request.catalog_grant
+        cache = object.__new__(ResourceCache)
+        if grant is None:
+            object.__setattr__(cache, "root", capture.root / ".pyxsd-cache")
+            origins: dict[str, frozenset[tuple[str, ...]]] = {}
+        else:
+            object.__setattr__(cache, "root", Path(grant.root))
+            from ..pipeline_worker import _granted_origins
+
+            origins = _granted_origins(grant, catalog, cache)
+        store = VerifiedResourceStore(cache)
+        catalog_policy = CatalogResourcePolicy(
+            catalog,
+            _GrantedPolicy(capture_policy, origins),
+            store=store,
+            fetch_mode=FetchMode.OFFLINE,
+        )
+        document, _binding = _load_capture_document(
+            catalog, catalog_policy, record, policy, capture_policy, request.document.path
+        )
+
+        def wire(value: object) -> Any:
+            return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+        if request.action == "describe":
+            inventory = (
+                describe_operations(document)
+                if selection is None
+                else describe_operations(document, selection=selection)
+            )
+            payload = _inventory_dict(
+                inventory,
+                target=str(record.id),
+                policy=display_policy,
+            )
+            description = OperationDescriptionMessage.model_validate(wire(payload))
+            result = OperationExecutionResult(action="describe", description=description)
+            return result.model_dump(mode="json")
+        assert request.operation_id is not None and selection is not None
+        batch = call_operation(
+            document,
+            request.operation_id,
+            request.arguments,
+            selection=selection,
+            many=request.many,
+        )
+        payload = {
+            "operation_id": batch.operation_id,
+            "items": [_item_dict(item) for item in batch.items],
+            "total": batch.total,
+            "complete": batch.complete,
+        }
+        message = OperationBatchMessage.model_validate(wire(payload))
+        result = OperationExecutionResult(action="call", batch=message)
+        return result.model_dump(mode="json")
+    except ToolError:
+        raise
+    except InputPolicyError as exc:
+        raise ToolError(
+            "source_changed" if exc.code == "source_changed" else "resource_denied",
+            str(exc),
+            details={"code": exc.code},
+        ) from exc
+    except ResourceUnavailable as exc:
+        raise ToolError("resource_denied", str(exc)) from exc
+    except CatalogError as exc:
+        raise _catalog_error(exc) from exc
+    except PyXSDError as exc:
+        raise ToolError("stale_evidence", str(exc)) from exc
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ToolError("invalid_argument", str(exc)) from exc
+
+
+class OperationsService:
+    """Extension operation discovery, trusted calls and page identity."""
+
+    def __init__(
+        self,
+        inputs: SessionInputs,
+        pool: Any,
+        *,
+        outputs: OutputStore,
+        pipeline: PipelineService,
+        settings: Any,
+        audit: AuditLogger | None = None,
+    ) -> None:
+        self.inputs, self.pool, self.outputs = inputs, pool, outputs
+        self.pipeline, self.settings = pipeline, settings
+        self.limits = inputs.limits
+        self.tokens = PageTokens()
+        self.audit = audit or AuditLogger()
+        self.execution_backend = settings.execution_backend
+        self.trusted_execution = pipeline.trusted_execution
+        self.host_policy = settings.extension_policy()
+
+    @asynccontextmanager
+    async def _grant(self, catalog: Catalog) -> AsyncIterator[Any]:
+        with tempfile.TemporaryDirectory(
+            prefix="operation-grant-", dir=self.pipeline.grant_root
+        ) as directory:
+            root = Path(directory).resolve()
+            grant = await anyio.to_thread.run_sync(self.pipeline._stage_grant, catalog, root)
+            yield grant
+
+    def _audit_event(
+        self, operation: str, started: float, status: str, capture: InputCapture | None
+    ) -> None:
+        self.audit.emit(
+            operation=operation,
+            status=status,
+            duration=time.monotonic() - started,
+            workspace_id=None if capture is None else capture.workspace_id,
+            generation=None if capture is None else capture.generation,
+        )
+
+    def _host_floor_config(self) -> ExtensionPolicyConfig | None:
+        from pyxsd.extension_policy import ExtensionPolicy
+
+        return (
+            None
+            if self.host_policy == ExtensionPolicy()
+            else ExtensionPolicyConfig.from_policy(self.host_policy)
+        )
+
+    def _worker_policy_config(
+        self, explicit: ExtensionPolicy | None
+    ) -> ExtensionPolicyConfig | None:
+        return None if explicit is None else ExtensionPolicyConfig.from_policy(explicit)
+
+    def _position(self, page: Page, result_id: str) -> tuple[int, int | None]:
+        budget = self.limits.page_items
+        limit = page.limit if page.limit is not None else budget
+        if limit is not None and budget is not None and limit > budget:
+            raise ToolError("invalid_argument", "Page limit exceeds the operator budget")
+        offset = 0 if page.cursor is None else self.tokens.decode_page(result_id, page.cursor)
+        return offset, limit
+
+    def _page_result(self, result_id: str, offset: int, returned: int, total: int) -> PageResult:
+        truncated = offset + returned < total
+        return PageResult(
+            returned=returned,
+            next_cursor=(
+                self.tokens.encode_page(result_id, offset + returned) if truncated else None
+            ),
+            truncated=truncated,
+            total=total,
+        )
+
+    def _resolve_target(
+        self,
+        catalog: Catalog,
+        request: _OperationRequest,
+        capture: InputCapture | None = None,
+    ) -> Any:
+        from pyxsd.catalog.errors import CatalogError
+        from pyxsd.catalog.records import FormatRecord, ResourceRecord, SchemaRecord
+
+        if request.target is not None:
+            try:
+                record = catalog.resolve(request.target)
+            except (KeyError, CatalogError) as exc:
+                raise ToolError(
+                    "invalid_argument", f"operation target {request.target!r} does not exist"
+                ) from exc
+            if not isinstance(record, (SchemaRecord, FormatRecord)):
+                raise ToolError(
+                    "invalid_argument",
+                    f"operation target {record.id} must be a schema or format record",
+                )
+            return record
+        assert request.schema_ref is not None
+        languages = ("xsd",) if request.schema_ref.format == "xsd" else ("rng", "rnc")
+        source_path = request.schema_ref.source.path
+        entries = {} if capture is None else {item.path: item for item in capture.files}
+        captured = entries.get(source_path)
+        found: dict[str, Any] = {}
+        for record in catalog.records.values():
+            if not isinstance(record, SchemaRecord) or record.language not in languages:
+                continue
+            resource = cast(ResourceRecord, catalog.resolve(record.resource))
+            matched = (
+                resource.sha256 == captured.digest
+                if captured is not None
+                else resource.path == source_path
+            )
+            if matched:
+                found[str(record.id)] = record
+        matches = [found[key] for key in sorted(found)]
+        if len(matches) != 1:
+            details: dict[str, JsonValue] = (
+                {"candidates": [str(record.id) for record in matches]} if matches else {}
+            )
+            raise ToolError(
+                "invalid_argument",
+                "schema_ref does not match exactly one catalog schema target",
+                details=details,
+            )
+        return matches[0]
+
+    def _catalog_for(
+        self,
+        request: _OperationRequest,
+        capture: InputCapture | None,
+    ) -> Catalog:
+        try:
+            if capture is not None:
+                return self.pipeline._build_catalog(
+                    capture, request.catalog_manifests, request.catalog_overrides
+                )
+            from pyxsd.extension_policy import ExtensionPolicy
+
+            host_floor = None if self.host_policy == ExtensionPolicy() else self.host_policy
+            return build_catalog_with_grants(
+                [],
+                host_policy=host_floor,
+                grant_specs=self.settings.extension_grant_specs(),
+            )
+        except BaseException as exc:
+            raise _catalog_error(exc) from exc
+
+    @staticmethod
+    def _document_provenance(
+        capture: InputCapture,
+        request: _OperationRequest,
+        *,
+        target: str,
+        policy: ExtensionPolicy,
+        operation_id: str | None = None,
+    ) -> dict[str, JsonValue]:
+        assert request.document is not None
+        entry = next(item for item in capture.files if item.path == request.document.path)
+        provenance: dict[str, JsonValue] = {
+            "workspace_id": capture.workspace_id,
+            "generation": capture.generation,
+            "document": {"path": entry.path, "digest": entry.digest, "size": entry.size},
+            "target": target,
+            "policy": cast(JsonValue, _policy_dict(policy)),
+        }
+        if operation_id is not None:
+            provenance["operation_id"] = operation_id
+        return provenance
+
+    @staticmethod
+    def _check_selection_shapes(request: _OperationRequest, binding: str) -> Any:
+        xml_target = binding in ("xsd", "rng", "xml")
+        if xml_target:
+            if request.pointers:
+                raise ToolError(
+                    "invalid_argument", "pointers apply to native data; use select for XML"
+                )
+            return request.select
+        if request.select is not None:
+            raise ToolError(
+                "invalid_argument",
+                "select applies to XML targets; use pointers for native data",
+            )
+        return tuple(request.pointers) if request.pointers else None
+
+    def _authorize_call(
+        self,
+        catalog: Catalog,
+        record: Any,
+        binding: str,
+        policy_input: ExtensionPolicy | None,
+        policy_display: ExtensionPolicy,
+        operation_id: str,
+    ) -> None:
+        advertised = catalog.methods_for(record.id, extension_policy=policy_display)
+        if not any(op.operation_id == operation_id for op in advertised.operations):
+            raise ToolError(
+                "invalid_argument",
+                f"operation {operation_id!r} is not advertised by {record.id} under this policy",
+            )
+        try:
+            resolved = _selection_for(catalog, record, policy_input, binding)
+        except Exception as exc:
+            raise _blocked_fault(exc) from exc
+        effective = {op.operation_id for op in resolved.inventory.operations}
+        if operation_id in effective:
+            return
+        collection_key = operation_id.partition("#")[0]
+        decision = next(
+            (item for item in resolved.claims if item.collection.key == collection_key),
+            None,
+        )
+        reason = getattr(decision, "reason", "operation is not published")
+        remediation = getattr(
+            decision,
+            "remediation",
+            "Select the operation's collection and authorize its supplier.",
+        )
+        raise ToolError(
+            "extension_blocked",
+            f"operation {operation_id!r} is blocked: {reason}. {remediation}",
+            details={
+                "collection": collection_key,
+                "reason": reason,
+                "remediation": remediation,
+            },
+        )
+
+    async def _describe_catalog(
+        self,
+        request: DescribeOperationsRequest,
+        capture: InputCapture | None,
+    ) -> ToolEnvelope:
+        from pyxsd.operation_service import describe_operations
+        from pyxsd.operations_cli import _inventory_dict
+
+        catalog = self._catalog_for(request, capture)
+        record = self._resolve_target(catalog, request, capture)
+        explicit = narrow_extension_policy(self.host_policy, request)
+        display = explicit if explicit is not None else self.host_policy
+        inventory = describe_operations(catalog.methods_for(record.id, extension_policy=display))
+        decisions = collection_decisions(catalog, record, explicit, display)
+        payload = _inventory_dict(
+            inventory,
+            target=str(record.id),
+            policy=display,
+            decisions=decisions,
+        )
+        fingerprint = _catalog_fingerprint(catalog, record, display)
+        result_id = _static_result_id(
+            request, capture, target=str(record.id), policy=display, fingerprint=fingerprint
+        )
+        offset, limit = self._position(request.page, result_id)
+        operations = cast(list[dict[str, JsonValue]], payload["operations"])
+        total = len(operations)
+        sliced = operations[offset:] if limit is None else operations[offset : offset + limit]
+        payload = {**payload, "operations": cast(JsonValue, sliced)}
+        page = self._page_result(result_id, offset, len(sliced), total)
+        provenance: dict[str, JsonValue] = {
+            "target": str(record.id),
+            "execution_backend": self.execution_backend,
+        }
+        if capture is not None:
+            provenance["workspace_id"] = capture.workspace_id
+            provenance["generation"] = capture.generation
+        return ToolEnvelope(
+            data=cast(JsonValue, payload),
+            provenance=provenance,
+            page=page,
+        )
+
+    async def _document_operation(
+        self,
+        request: _OperationRequest,
+        capture: InputCapture,
+        *,
+        action: Literal["describe", "call"],
+    ) -> ToolEnvelope:
+        from pyxsd.operations_cli import _binding_for
+
+        from ..execution import ExtensionOperationRequest, OperationExecutionResult
+
+        if self.execution_backend != "trusted-local" or self.trusted_execution is None:
+            raise ToolError(
+                "execution_unavailable",
+                "Trusted-local execution is disabled",
+                details={
+                    "remediation": "Launch the server with --execution-backend trusted-local."
+                },
+            )
+        assert request.document is not None
+        _require_present(
+            capture,
+            [request.document.path, *(ref.path for ref in request.catalog_manifests)],
+        )
+        catalog = self._catalog_for(request, capture)
+        record = self._resolve_target(catalog, request, capture)
+        from pyxsd.catalog.errors import CatalogDefinitionError
+
+        try:
+            binding = _binding_for(record)
+        except CatalogDefinitionError as exc:
+            raise ToolError("invalid_argument", str(exc)) from exc
+        self._check_selection_shapes(request, binding)
+        explicit = narrow_extension_policy(self.host_policy, request)
+        display = explicit if explicit is not None else self.host_policy
+        operation_id = getattr(request, "operation_id", None)
+        if action == "call":
+            assert isinstance(request, CallOperationRequest)
+            assert operation_id is not None
+            self._authorize_call(catalog, record, binding, explicit, display, operation_id)
+        fingerprint = _catalog_fingerprint(catalog, record, display)
+        result_id = _static_result_id(
+            request, capture, target=str(record.id), policy=display, fingerprint=fingerprint
+        )
+        offset, limit = self._position(request.page, result_id)
+        async with self._grant(catalog) as grant:
+            wire_capture = capture_to_wire(capture).model_copy(
+                update={"root": str(Path(capture.root).resolve())}
+            )
+            frame = ExtensionOperationRequest(
+                request_id="execution",
+                capture=wire_capture,
+                limits=self.limits,
+                action=action,
+                target=str(record.id),
+                document=request.document,
+                catalog_manifests=request.catalog_manifests,
+                catalog_overrides=request.catalog_overrides,
+                catalog_grant=grant,
+                extension_grants=self.settings.extension_grant_specs(),
+                extension_policy=self._worker_policy_config(explicit),
+                host_extension_policy=self._host_floor_config(),
+                select=request.select,
+                pointers=request.pointers,
+                operation_id=operation_id,
+                arguments=getattr(request, "arguments", {}),
+                many=getattr(request, "many", False),
+            )
+            seconds = self.limits.transform_seconds
+            deadline = None if seconds is None else time.monotonic() + seconds
+            raw = await self.trusted_execution.run_operation(frame, deadline=deadline)
+        try:
+            result = OperationExecutionResult.model_validate(raw)
+        except ValidationError as exc:
+            raise ToolError("ipc_protocol", "Execution returned malformed operation data") from exc
+        if result.action != action:
+            raise ToolError("ipc_protocol", "Execution returned an unexpected operation result")
+        provenance = self._document_provenance(
+            capture,
+            request,
+            target=str(record.id),
+            policy=display,
+            operation_id=operation_id if action == "call" else None,
+        )
+        provenance["execution_backend"] = self.execution_backend
+        if action == "describe":
+            assert result.description is not None
+            payload = cast(dict[str, JsonValue], result.description.model_dump(mode="json"))
+            operations = cast(list[dict[str, JsonValue]], payload["operations"])
+            total = len(operations)
+            sliced = operations[offset:] if limit is None else operations[offset : offset + limit]
+            payload = {**payload, "operations": cast(JsonValue, sliced)}
+            page = self._page_result(result_id, offset, len(sliced), total)
+            return ToolEnvelope(data=cast(JsonValue, payload), provenance=provenance, page=page)
+        assert result.batch is not None
+        payload = cast(dict[str, JsonValue], result.batch.model_dump(mode="json"))
+        items = cast(list[dict[str, JsonValue]], payload["items"])
+        total = result.batch.total
+        sliced = items[offset:] if limit is None else items[offset : offset + limit]
+        payload = {**payload, "items": cast(JsonValue, sliced)}
+        page = self._page_result(result_id, offset, len(sliced), total)
+        return ToolEnvelope(data=cast(JsonValue, payload), provenance=provenance, page=page)
+
+    async def describe_operations(self, request: DescribeOperationsRequest) -> ToolEnvelope:
+        """Describe published operations statically or on a captured selection.
+
+        Static descriptions execute no supplier code. Document descriptions
+        run in trusted-local execution on one verified input capture.
+        """
+        started, status, capture = time.monotonic(), "ok", None
+        try:
+            if request.document is None:
+                if request.workspace_id is None:
+                    return await self._describe_catalog(request, None)
+                refs = _capture_refs(request, include_document=False)
+                async with self.inputs.operation_capture(request.workspace_id, refs) as captured:
+                    capture = captured
+                    _require_present(capture, [ref.path for ref in request.catalog_manifests])
+                    return await self._describe_catalog(request, capture)
+            assert request.workspace_id is not None and request.document is not None
+            refs = _capture_refs(request, include_document=True)
+            async with self.inputs.operation_capture(request.workspace_id, refs) as captured:
+                capture = captured
+                return await self._document_operation(request, capture, action="describe")
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            self._audit_event("describe_operations", started, status, capture)
+
+    async def call_operation(self, request: CallOperationRequest) -> ToolEnvelope:
+        """Call one published operation on a captured selection.
+
+        The call requires launch-configured ``trusted-local`` execution and a
+        host grant for the selected supplier. Results are bound to the capture
+        generation, narrowed policy, arguments, operation and selection.
+        """
+        started, status, capture = time.monotonic(), "ok", None
+        try:
+            assert request.workspace_id is not None and request.document is not None
+            refs = _capture_refs(request, include_document=True)
+            async with self.inputs.operation_capture(request.workspace_id, refs) as captured:
+                capture = captured
+                return await self._document_operation(request, capture, action="call")
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            self._audit_event("call_operation", started, status, capture)

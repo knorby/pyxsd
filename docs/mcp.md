@@ -116,6 +116,20 @@ rebind a grant, and tool requests have no environment field. A variable absent
 from the server environment is not forwarded. See {doc}`providers` for provider
 configuration semantics.
 
+Published operation discovery and calls have a separate policy and grant
+surface. Launch flags `--operations`, `--extension-validation`, `--collection`,
+`--include-operation`, `--include-rule`, and `--exclude-rule` set the host
+extension policy floor. Tool request fields `operations`,
+`extension_validation`, `collections`, `operation_ids`, `rule_ids`, and
+`exclude` may narrow that floor but never widen it or relax a required rule.
+The repeatable `--trust-extension COLLECTION=MODULE:FACTORY` flag approves one
+exact collection key and its installed `pyxsd.bindings` entry point at launch;
+tool requests never accept grants or supplier import paths. Static
+`pyxsd_describe_operations` runs with execution disabled and imports no
+supplier. Calls and document-occurrence binding require `--execution-backend
+trusted-local` and a matching launch grant; clean workers report extension
+behavior in route metadata and remediation without executing it.
+
 Resource limits are separate from execution and are **disabled by default**:
 file sizes, XML depth and element counts, corpus sizes, IPC/result sizes,
 paging, cache, worker count/queue, and operation deadlines are unlimited unless
@@ -370,6 +384,8 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 | `pyxsd_schematron_validate` | Validates one document against a standalone ISO Schematron schema and retains SVRL plus an optional native JSON report. |
 | `pyxsd_schematron_validate_documents` | Validates independent documents against one Schematron schema with per-item outcomes and faults. |
 | `pyxsd_query_document` | Runs XPath over the bound projection and returns scalars, node summaries, exact locations, or exact source subtrees. |
+| `pyxsd_describe_operations` | Describes catalog-claimed or selected-occurrence operations, rules, claims, policy, and remediation without calling methods. |
+| `pyxsd_call_operation` | Calls one published operation ID with structured arguments and explicit cardinality over selected XML paths or native pointers in trusted-local execution. |
 | `pyxsd_export_data` | Exports a validated document under `pyxsd`, `pyxsd-json`, Parker, BadgerFish, or JsonML with explicit fidelity. |
 | `pyxsd_import_data` | Imports JSON-compatible data under one of the five formats, validates it, and returns the document report. |
 | `pyxsd_document_json_schema` | Generates the Draft 2020-12 structural contract for a selected data format and root. |

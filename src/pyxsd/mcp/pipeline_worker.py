@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
@@ -644,7 +644,6 @@ def _build_scene(
     from pyxsd.catalog.cache import ResourceCache
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.records import ProviderRecord
-    from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.settings import FetchMode
     from pyxsd.catalog.sources import ManifestOffer
@@ -695,7 +694,18 @@ def _build_scene(
                     base_directory=str((capture.root / ref.path).parent),
                 )
             )
-    catalog = Catalog.discover(sources=[_BytesSource(offers, config.catalog_overrides)])
+    from .services.operations import build_catalog_with_grants
+
+    host_policy: Any = (
+        config.host_extension_policy.to_policy()
+        if config.host_extension_policy is not None
+        else None
+    )
+    catalog = build_catalog_with_grants(
+        [_BytesSource(offers, config.catalog_overrides)],
+        host_policy=host_policy,
+        grant_specs=config.extension_grants,
+    )
     check_workspace_catalog(catalog, [offer.source_id for offer in offers])
     cache = object.__new__(ResourceCache)
     grant = operation.catalog_grant
@@ -1034,7 +1044,50 @@ def _precheck_chain_output(scene: _Scene, operation: PipelineOperation) -> None:
         )
 
 
-def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
+def _extension_policy_input(config: PipelineConfig) -> Any:
+    return config.extension_policy.to_policy() if config.extension_policy is not None else None
+
+
+def _profile_extension_rows(scene: _Scene, config: PipelineConfig) -> tuple[Any, ...]:
+    from pyxsd.catalog.errors import CatalogDefinitionError
+    from pyxsd.catalog.formulas import _profile_extensions
+
+    if config.profile is None:
+        return ()
+    resolved = _resolved_profile(scene.catalog, config.profile)
+    try:
+        return _profile_extensions(scene.catalog, resolved, _extension_policy_input(config))
+    except CatalogDefinitionError as exc:
+        raise ToolError("invalid_argument", str(exc)) from exc
+
+
+def _extension_remediation() -> Any:
+    from pyxsd.pipeline.errors import Remediation
+
+    return Remediation(
+        "Extension behavior requires trusted-local execution; enable that backend and rerun."
+    )
+
+
+def _candidate_has_extensions(scene: _Scene, candidate: Any, profile_rows: tuple[Any, ...]) -> bool:
+    context = scene.pipeline._contexts.get(candidate.id)
+    if context is not None and context.formula is not None and context.formula.extensions:
+        return True
+    return bool(profile_rows)
+
+
+def _clean_extension_fault() -> Any:
+    from pyxsd.pipeline.routes import RoutePlanningError
+
+    return RoutePlanningError(
+        "route-blocked",
+        "extension behavior requires trusted-local execution",
+        remediation=_extension_remediation(),
+        _requires_trusted=True,
+    )
+
+
+def _run(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[str, JsonValue]:
     from pyxsd.pipeline.presentation import present_result
     from pyxsd.pipeline.routes import RoutePlanningError
 
@@ -1046,6 +1099,8 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
     source = _select_source(scene)
     settings = _settings(config, "off")
     profile = _profile_arg(config)
+    policy_input = _extension_policy_input(config)
+    profile_rows = _profile_extension_rows(scene, config)
     assert operation.output_directory is not None
     with _ScopedDirectory(operation.output_directory) as directory:
         if operation.route_id is not None:
@@ -1060,12 +1115,24 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
                 association_settings=settings,
                 formula=config.formula,
                 implementation=config.implementation,
+                extension_policy=policy_input,
             )
-            result = scene.pipeline.run_route(candidate, scene.document)
+            if not trusted and _candidate_has_extensions(scene, candidate, profile_rows):
+                raise _clean_extension_fault()
+            result = scene.pipeline.run_route(
+                candidate, scene.document, extension_policy=policy_input
+            )
         else:
             if config.formula is not None:
                 raise RoutePlanningError(
                     "formula-selection-invalid", "formula filters require a route ID"
+                )
+            if profile_rows:
+                if not trusted:
+                    raise _clean_extension_fault()
+                raise ToolError(
+                    "invalid_argument",
+                    "extension policy selections cannot be combined with transform_ids",
                 )
             _precheck_chain_output(scene, operation)
             result = scene.pipeline.run_transforms(
@@ -1091,7 +1158,7 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
         return payload
 
 
-def _compile(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
+def _compile(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[str, JsonValue]:
     from pyxsd.associations.compiler import AssociationCompiler
     from pyxsd.pipeline.presentation import present_plan
 
@@ -1108,11 +1175,15 @@ def _compile(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue
         plan = scene.pipeline.compile(program, document=scene.document)
     else:
         assert config.profile is not None
-        # Validate the profile with the typed error, then match the CLI's
-        # plain-profile compile exactly: the catalog reference itself, not
-        # an overlay-applied profile, so construction is identical.
         _resolved_profile(scene.catalog, config.profile)
-        plan = scene.pipeline.compile(_profile_arg(config), document=scene.document)
+        rows = _profile_extension_rows(scene, config)
+        if not trusted and rows:
+            raise _clean_extension_fault()
+        plan = scene.pipeline.compile(
+            _profile_arg(config),
+            document=scene.document,
+            extension_policy=_extension_policy_input(config),
+        )
     return {
         "action": "compile",
         "plan": _jsonable(asdict(present_plan(plan, _surface_limits(scene.limits)))),
@@ -1173,14 +1244,42 @@ def execute_pipeline(
                 association_settings=_settings(config, "off"),
                 formula=config.formula,
                 implementation=config.implementation,
+                extension_policy=_extension_policy_input(config),
             )
+            if not trusted:
+                from pyxsd.pipeline.routes import RouteSet
+
+                try:
+                    profile_rows = _profile_extension_rows(scene, config)
+                except ToolError:
+                    profile_rows = ()
+                available = []
+                newly_blocked = []
+                for candidate in routes.available:
+                    if _candidate_has_extensions(scene, candidate, profile_rows):
+                        newly_blocked.append(
+                            replace(
+                                candidate,
+                                status="blocked",
+                                remediation=(*candidate.remediation, _extension_remediation()),
+                            )
+                        )
+                    else:
+                        available.append(candidate)
+                if newly_blocked:
+                    routes = RouteSet(
+                        tuple(available),
+                        (*routes.blocked, *newly_blocked),
+                        routes.omitted_available,
+                        routes.omitted_blocked,
+                    )
             return {
                 "action": "routes",
                 "routes": _jsonable(asdict(present_routes(routes, _surface_limits(limits)))),
             }
         if operation.action == "compile":
-            return _compile(scene, operation)
-        return _run(scene, operation)
+            return _compile(scene, operation, trusted=trusted)
+        return _run(scene, operation, trusted=trusted)
     except ToolError:
         raise
     except Exception as exc:

@@ -15,7 +15,7 @@ from .captures import InputResourcePolicy
 from .config import relaxng_limits_for_mcp
 from .contracts import CompileOptions, SchemaRef, ToolFault
 from .errors import ToolError
-from .execution import ExecutionRequest, PipelineExecutionRequest
+from .execution import ExecutionRequest, ExtensionOperationRequest, PipelineExecutionRequest
 from .transforms import PythonTransformSpec, normalize_transform
 from .worker_protocol import WorkerReply, _decode_object, decode_frame, encode_frame
 from .workers import capture_from_wire
@@ -180,9 +180,16 @@ def execute(request: ExecutionRequest) -> dict[str, Any]:
     return {"checkpoints": checkpoints}
 
 
+def execute_operation_request(request: ExtensionOperationRequest) -> dict[str, Any]:
+    """Run one validated extension operation frame in this trusted process."""
+    from .services.operations import execute_operation_request as execute
+
+    return execute(request)
+
+
 def decode_execution_request(
     frame: bytes, *, max_bytes: int | None
-) -> ExecutionRequest | PipelineExecutionRequest:
+) -> ExecutionRequest | ExtensionOperationRequest | PipelineExecutionRequest:
     """Select the request model by the frame's ``kind`` discriminator.
 
     A missing kind defaults to ``trusted-transform`` so legacy frames
@@ -198,6 +205,13 @@ def decode_execution_request(
         return decode_frame(
             frame,
             PipelineExecutionRequest,
+            max_bytes=max_bytes,
+            expected={"request_id": "execution"},
+        )
+    if kind == "extension-operation":
+        return decode_frame(
+            frame,
+            ExtensionOperationRequest,
             max_bytes=max_bytes,
             expected={"request_id": "execution"},
         )
@@ -252,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--request-bytes", type=_byte_budget, default=None)
     arguments = parser.parse_args(argv)
-    request: ExecutionRequest | PipelineExecutionRequest | None = None
+    request: ExecutionRequest | ExtensionOperationRequest | PipelineExecutionRequest | None = None
     try:
         frame = (
             sys.stdin.buffer.readline()
@@ -260,11 +274,12 @@ def main(argv: list[str] | None = None) -> int:
             else sys.stdin.buffer.readline(arguments.request_bytes + 1)
         )
         request = decode_execution_request(frame, max_bytes=arguments.request_bytes)
-        result = (
-            execute_pipeline_request(request)
-            if isinstance(request, PipelineExecutionRequest)
-            else execute(request)
-        )
+        if isinstance(request, PipelineExecutionRequest):
+            result = execute_pipeline_request(request)
+        elif isinstance(request, ExtensionOperationRequest):
+            result = execute_operation_request(request)
+        else:
+            result = execute(request)
         reply = WorkerReply(request_id="execution", role="execution", status="ok", result=result)
     except ToolError as exc:
         reply = WorkerReply(

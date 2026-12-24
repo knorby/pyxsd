@@ -4,7 +4,7 @@ import base64
 import importlib.util
 import json
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from mcp import types
 from pydantic import ConfigDict, Field, JsonValue, SkipValidation, ValidationError
@@ -37,9 +37,11 @@ from .contracts import (
     ToolEnvelope,
     ValidateDocumentRequest,
     ValidateDocumentsRequest,
+    WireModel,
 )
 from .errors import ToolError
 from .output_store import OutputRef
+from .pipeline_contracts import CatalogOverrides, CatalogRefId
 from .previews import PreviewTransformRequest
 from .responses import render_result
 from .safe_io import validate_paths
@@ -168,6 +170,8 @@ def _schematron_registered(settings: Settings) -> bool:
 
 
 def capability_data(services: "Services") -> dict[str, JsonValue]:
+    from pyxsd.operations_cli import _policy_dict
+
     settings = services.settings
     return {
         "version": __version__,
@@ -197,7 +201,34 @@ def capability_data(services: "Services") -> dict[str, JsonValue]:
             "execution_role": "clean",
             "python_extensions": False,
         },
+        "extensions": {
+            "tools": ["pyxsd_describe_operations", "pyxsd_call_operation"],
+            "policy": cast(JsonValue, _policy_dict(settings.extension_policy())),
+            "execution_backend": settings.execution_backend,
+            "calls_available": settings.execution_backend == "trusted-local",
+            "grants": cast(JsonValue, sorted(settings.extension_grants)),
+            "discovery": {
+                "describe_operations": "pyxsd_describe_operations",
+                "call_operation": "pyxsd_call_operation",
+                "capabilities": "pyxsd://capabilities",
+            },
+        },
     }
+
+
+def _with_discovery(envelope: ToolEnvelope) -> ToolEnvelope:
+    data = cast(dict[str, JsonValue], envelope.data)
+    return envelope.model_copy(
+        update={
+            "data": {
+                **data,
+                "discovery": {
+                    "describe_operations": "pyxsd_describe_operations",
+                    "call_operation": "pyxsd_call_operation",
+                },
+            }
+        }
+    )
 
 
 def _artifact(reference: OutputRef) -> ArtifactRef:
@@ -360,7 +391,11 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
                 depth=depth,
                 page=page,
             )
-            return await _invoke(services, lambda: services.exploration.inspect_schema(request))
+
+            async def operation() -> ToolEnvelope:
+                return _with_discovery(await services.exploration.inspect_schema(request))
+
+            return await _invoke(services, operation)
 
         async def find_schema_components(
             workspace_id: str,
@@ -393,9 +428,11 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
                 depth=depth,
                 page=page,
             )
-            return await _invoke(
-                services, lambda: services.exploration.find_schema_components(request)
-            )
+
+            async def operation() -> ToolEnvelope:
+                return _with_discovery(await services.exploration.find_schema_components(request))
+
+            return await _invoke(services, operation)
 
         async def validate_document(
             workspace_id: str,
@@ -610,7 +647,11 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
                 result=result,
                 page=page,
             )
-            return await _invoke(services, lambda: services.exploration.query_document(request))
+
+            async def operation() -> ToolEnvelope:
+                return _with_discovery(await services.exploration.query_document(request))
+
+            return await _invoke(services, operation)
 
         async def explain_issue(
             code: str, report: ArtifactRef | None = None, issue_index: int | None = None
@@ -1121,3 +1162,131 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
     from .pipeline_tools import register_pipeline_tools
 
     register_pipeline_tools(server, services)
+    register_operation_tools(server, services)
+
+
+def _operation_request(model: type[WireModel], **kwargs: Any) -> Any:
+    try:
+        return model(**kwargs)
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        raise ToolError("invalid_argument", str(issue["msg"])) from exc
+
+
+def register_operation_tools(server: "MCPServer", services: "Services") -> None:
+    from .contracts import Page, SchemaRef
+    from .services.operations import (
+        CallOperationRequest,
+        DescribeOperationsRequest,
+    )
+
+    if "exploration" not in services.settings.enabled_groups:
+        return
+
+    async def describe_operations(
+        target: CatalogRefId | None = None,
+        schema_ref: SchemaRef | None = None,
+        workspace_id: str | None = None,
+        document: FileRef | None = None,
+        select: str | None = None,
+        pointers: tuple[str, ...] = (),
+        catalog_manifests: tuple[FileRef, ...] = (),
+        catalog_overrides: CatalogOverrides = (),
+        operations: Literal["off", "auto", "selected"] | None = None,
+        extension_validation: Literal["off", "report", "enforce"] | None = None,
+        collections: Literal["defaults"] | tuple[str, ...] | None = None,
+        operation_ids: tuple[str, ...] | None = None,
+        rule_ids: tuple[str, ...] | None = None,
+        exclude: tuple[str, ...] | None = None,
+        page: Page = _PAGE,
+    ) -> types.CallToolResult:
+        """Describe published operations, rules, claims and remediation.
+
+        Accepts a catalog schema/format target (or a workspace schema matched
+        by schema_ref) for static inspection without importing supplier code,
+        or a captured document with select/pointers for the actual winning
+        declarations on the selected occurrences. Request policy fields can
+        narrow launch settings; grants are launch configuration only.
+        """
+
+        async def operation() -> ToolEnvelope:
+            request = _operation_request(
+                DescribeOperationsRequest,
+                target=target,
+                schema_ref=schema_ref,
+                workspace_id=workspace_id,
+                document=document,
+                select=select,
+                pointers=pointers,
+                catalog_manifests=catalog_manifests,
+                catalog_overrides=catalog_overrides,
+                operations=operations,
+                extension_validation=extension_validation,
+                collections=collections,
+                operation_ids=operation_ids,
+                rule_ids=rule_ids,
+                exclude=exclude,
+                page=page,
+            )
+            return await services.operations.describe_operations(request)
+
+        return await _invoke(services, operation)
+
+    async def call_operation(
+        operation_id: str,
+        document: FileRef,
+        workspace_id: str | None = None,
+        target: CatalogRefId | None = None,
+        schema_ref: SchemaRef | None = None,
+        select: str | None = None,
+        pointers: tuple[str, ...] = (),
+        arguments: dict[str, JsonValue] | None = None,
+        many: bool = False,
+        catalog_manifests: tuple[FileRef, ...] = (),
+        catalog_overrides: CatalogOverrides = (),
+        operations: Literal["off", "auto", "selected"] | None = None,
+        extension_validation: Literal["off", "report", "enforce"] | None = None,
+        collections: Literal["defaults"] | tuple[str, ...] | None = None,
+        operation_ids: tuple[str, ...] | None = None,
+        rule_ids: tuple[str, ...] | None = None,
+        exclude: tuple[str, ...] | None = None,
+        page: Page = _PAGE,
+    ) -> types.CallToolResult:
+        """Invoke one published operation on selected occurrences of a document.
+
+        operation_id must come from a prior description. select names XML
+        elements with Clark names; pointers gives ordered native RFC 6901
+        pointers. many must be true to run over zero or multiple matches;
+        otherwise exactly one occurrence is required. Structured arguments
+        are checked against the advertised contract. Results preserve order,
+        exact locations, revisions and item-level failures, with bounded paging.
+        """
+
+        async def operation() -> ToolEnvelope:
+            request = _operation_request(
+                CallOperationRequest,
+                workspace_id=workspace_id,
+                target=target,
+                schema_ref=schema_ref,
+                document=document,
+                select=select,
+                pointers=pointers,
+                operation_id=operation_id,
+                arguments={} if arguments is None else arguments,
+                many=many,
+                catalog_manifests=catalog_manifests,
+                catalog_overrides=catalog_overrides,
+                operations=operations,
+                extension_validation=extension_validation,
+                collections=collections,
+                operation_ids=operation_ids,
+                rule_ids=rule_ids,
+                exclude=exclude,
+                page=page,
+            )
+            return await services.operations.call_operation(request)
+
+        return await _invoke(services, operation)
+
+    _register(server, "pyxsd_describe_operations", describe_operations, read_only=True)
+    _register(server, "pyxsd_call_operation", call_operation, read_only=True)
