@@ -1850,3 +1850,315 @@ def test_transport_filter_skips_excluded_probes_and_checks(tmp_path, store, monk
     assert {m.transport for m in report.modes} == {"in-process"}
     assert routes_transforms(report) == {(ref("transform", "inproc-route"),)}
     assert _routes(report)[(ref("transform", "inproc-route"),)].state == "available"
+
+
+CHAIN_SETUP_MANIFEST = """catalog_version = 1
+manifest_id = "preflight/chain-setup"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.a]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.b]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.b+xml"
+
+[providers.provider-demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[requirements.missing-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "PYXSD_TEST_MISSING_CHAIN_SERVICE" }
+setup = { summary = "Configure the missing chain service." }
+
+[requirements.missing-runner]
+revision = "1"
+layer = "python"
+kind = "runner"
+requires = { distribution = "demo-tools", extra = "styled", module = "demo_tools.styled", protocol = "1" }
+setup = { summary = "Prepare the missing chain runner." }
+
+[requirements.deferred-tool]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "demo-deferred-chain" }
+setup = { summary = "Install the deferred chain tool." }
+
+[requirements.bad-tool]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "bad/path" }
+setup = { summary = "Fix the bad executable." }
+
+[resources.missing-file]
+revision = "1"
+path = "missing-chain-resource.txt"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+media_type = "text/plain"
+
+[transforms.multi-blocked]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/provider-demo@1"
+capability = "convert"
+modes = [
+  { transport = "in-process", requirements = ["requirement/missing-service@1"] },
+  { transport = "runner", requirements = ["requirement/missing-runner@1"] },
+]
+
+[transforms.external-only]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/provider-demo@1"
+capability = "convert"
+modes = [{ transport = "cli" }, { transport = "runner" }]
+
+[transforms.mixed]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/provider-demo@1"
+capability = "convert"
+modes = [
+  { transport = "in-process" },
+  { transport = "cli", requirements = ["requirement/missing-service@1"] },
+]
+
+[transforms.trusted-only]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/provider-demo@1"
+capability = "convert"
+modes = [{ transport = "in-process", requirements = ["requirement/deferred-tool@1"] }]
+
+[transforms.bad-tool-route]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/provider-demo@1"
+capability = "convert"
+modes = [{ transport = "in-process", requirements = ["requirement/bad-tool@1"] }]
+
+[transforms.resource-route]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/provider-demo@1"
+capability = "convert"
+settings = { stylesheet = "resource/missing-file@1" }
+
+[formulas.chain-formula]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+
+[formulas.bad-formula]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+requirements = ["requirement/bad-tool@1"]
+"""
+
+
+def test_check_chain_evaluates_all_modes_requirements_and_resources(tmp_path, store):
+    catalog = _write_catalog(tmp_path, CHAIN_SETUP_MANIFEST)
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="linux",
+    )
+    report = preflight.check_chain(("catalog:demo/transform/multi-blocked@1",))
+    assert isinstance(report, api.SetupReport)
+    assert report.formula == "transform-chain:catalog:demo/transform/multi-blocked@1"
+    assert report.profile is None
+    assert {(mode.transform_id, mode.transport): mode.state for mode in report.modes} == {
+        ("catalog:demo/transform/multi-blocked@1", "in-process"): "blocked",
+        ("catalog:demo/transform/multi-blocked@1", "runner"): "blocked",
+    }
+    candidates = {
+        (item.transform_id, item.transport, item.requirement_id): item for item in report.candidates
+    }
+    missing_service = candidates[
+        (
+            "catalog:demo/transform/multi-blocked@1",
+            "in-process",
+            "catalog:demo/requirement/missing-service@1",
+        )
+    ]
+    missing_runner = candidates[
+        (
+            "catalog:demo/transform/multi-blocked@1",
+            "runner",
+            "catalog:demo/requirement/missing-runner@1",
+        )
+    ]
+    assert missing_service.state == "missing"
+    assert missing_runner.state == "missing"
+    (route,) = report.routes
+    assert route.state == "blocked"
+    assert route.steps == (
+        preflight_module.SetupRouteStep(
+            "catalog:demo/transform/multi-blocked@1",
+            "in-process",
+            ("catalog:demo/requirement/missing-service@1",),
+        ),
+    )
+    assert route.intermediate_formats == (
+        "catalog:demo/format/a@1",
+        "catalog:demo/format/b@1",
+    )
+    commands = [item.command for item in route.instructions]
+    assert "Configure the missing chain service." in commands
+    assert "Prepare the missing chain runner." in commands
+
+
+def test_check_chain_clean_worker_rejects_external_transports(tmp_path, store):
+    catalog = _write_catalog(tmp_path, CHAIN_SETUP_MANIFEST)
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="linux",
+    )
+    report = preflight.check_chain(("catalog:demo/transform/external-only@1",), trusted=False)
+    assert {(mode.transform_id, mode.transport): mode.state for mode in report.modes} == {
+        ("catalog:demo/transform/external-only@1", "cli"): "blocked",
+        ("catalog:demo/transform/external-only@1", "runner"): "blocked",
+    }
+    (route,) = report.routes
+    assert route.state == "blocked"
+    assert route.steps[0].transport == "cli"
+    commands = [item.command for item in route.instructions]
+    assert "cli requires trusted-local execution." in commands
+    assert "runner requires trusted-local execution." in commands
+
+
+def test_check_chain_selects_later_available_mode_and_preserves_remediation(tmp_path, store):
+    catalog = _write_catalog(tmp_path, CHAIN_SETUP_MANIFEST)
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="linux",
+    )
+    mixed = preflight.check_chain(("catalog:demo/transform/mixed@1",))
+    assert {(mode.transform_id, mode.transport): mode.state for mode in mixed.modes} == {
+        ("catalog:demo/transform/mixed@1", "in-process"): "available",
+        ("catalog:demo/transform/mixed@1", "cli"): "blocked",
+    }
+    assert mixed.routes[0].state == "available"
+    assert mixed.routes[0].steps[0].transport == "in-process"
+    assert mixed.routes[0].instructions == ()
+    assert any(
+        item.requirement_id == "catalog:demo/requirement/missing-service@1"
+        and item.transport == "cli"
+        and item.state == "missing"
+        for item in mixed.candidates
+    )
+    route_id = "route-" + "a" * 64
+    blocked = preflight.check_chain(
+        (ref("transform", "external-only"),),
+        route_id=route_id,
+        remediation=(Remediation("Restore the chain provider."),),
+    )
+    assert blocked.formula == route_id
+    (route,) = blocked.routes
+    assert route.id == route_id
+    assert route.state == "blocked"
+    assert route.steps[0].transport == "cli"
+    assert [item.command for item in route.instructions] == ["Restore the chain provider."]
+
+
+def test_check_chain_provider_absence_validation_and_trusted_formula_state(tmp_path, store):
+    catalog = _write_catalog(tmp_path, CHAIN_SETUP_MANIFEST)
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="linux",
+    )
+    report = preflight.check_chain((ref("transform", "external-only"),))
+    assert report.routes[0].state == "available"
+    assert report.providers[0].provider_id == "catalog:demo/provider/provider-demo@1"
+    record = catalog.resolve(ref("transform", "mixed"))
+    by_record = preflight.check_chain((record,))
+    assert by_record.routes[0].steps[0].transform_id == ref("transform", "mixed")
+    trusted_only = preflight.check_chain((ref("transform", "trusted-only"),), trusted=False)
+    deferred_chain = next(
+        item
+        for item in trusted_only.candidates
+        if item.requirement_id == ref("requirement", "deferred-tool")
+    )
+    assert deferred_chain.state == "unverified"
+    assert deferred_chain.evidence == "requires trusted-local execution"
+    resource_route = preflight.check_chain((ref("transform", "resource-route"),))
+    assert resource_route.routes[0].state == "blocked"
+    assert any("missing-file" in item.command for item in resource_route.routes[0].instructions)
+    bad = preflight.check(ref("formula", "bad-formula"))
+    bad_candidate = next(
+        item for item in bad.candidates if item.requirement_id == ref("requirement", "bad-tool")
+    )
+    assert bad_candidate.state == "incompatible"
+    assert bad_candidate.evidence == "declare an executable name, not a path"
+    bad_chain = preflight.check_chain((ref("transform", "bad-tool-route"),))
+    chain_candidate = next(
+        item
+        for item in bad_chain.candidates
+        if item.requirement_id == ref("requirement", "bad-tool")
+    )
+    assert chain_candidate.state == "incompatible"
+    assert chain_candidate.evidence == "declare an executable name, not a path"
+    missing = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=ProviderRegistry(catalog=catalog, entry_points=lambda: ()),
+        platform="linux",
+    ).check_chain((ref("transform", "mixed"),))
+    assert missing.providers[0].state != "available"
+    assert all(mode.state == "blocked" for mode in missing.modes)
+    assert missing.routes[0].state == "blocked"
+    assert missing.routes[0].instructions
+    with pytest.raises(TypeError, match="iterable of transform references"):
+        preflight.check_chain("catalog:demo/transform/mixed@1")
+    with pytest.raises(TypeError, match="name transform records"):
+        preflight.check_chain((ref("format", "a"),))
+    with pytest.raises(ValueError, match="must not be empty"):
+        preflight.check_chain(())
+    with pytest.raises(TypeError, match="trusted must be a bool"):
+        preflight.check_chain((ref("transform", "mixed"),), trusted="yes")
+
+    trusted_false = preflight.check(ref("formula", "chain-formula"), trusted=False)
+    deferred = next(
+        item
+        for item in trusted_false.candidates
+        if item.requirement_id == "catalog:demo/requirement/deferred-tool@1"
+    )
+    assert deferred.state == "unverified"
+    assert deferred.evidence == "requires trusted-local execution"
+    assert any(
+        mode.transform_id == "catalog:demo/transform/trusted-only@1" and mode.state == "blocked"
+        for mode in trusted_false.modes
+    )
+    assert any(
+        command == "cli requires trusted-local execution."
+        for route in trusted_false.routes
+        for command in (item.command for item in route.instructions)
+    )
+    with pytest.raises(TypeError, match="trusted must be a bool"):
+        preflight.check(ref("formula", "chain-formula"), trusted=1)

@@ -10,12 +10,14 @@ pytest.importorskip("anyio")
 pytest.importorskip("defusedxml")
 
 import anyio
-from tests.mcp.test_pipeline_execution import _InProcessTrusted, pdf_files
+from tests.mcp.test_pipeline_execution import _InProcessCleanPool, _InProcessTrusted, pdf_files
 from tests.mcp.test_pipeline_tools import (
     PIPELINE_EXPLORATION,
     PIPELINE_WORKSPACES,
     PROFILE_ID,
     SCHEMA_RES,
+    TO_PDF_ID,
+    TO_XHTML_ID,
     UBL_ID,
     XHTML_ID,
     base_files,
@@ -717,5 +719,235 @@ def test_clean_formula_only_runs_an_explicit_builtin_xslt_provider(tmp_path, bui
                 fault = payload["data"]["fault"]
                 assert fault["code"] == "route-blocked"
                 assert fault["details"]["setup"]["formula"] == FORMULA
+
+    anyio.run(scenario)
+
+
+class _CloseableInProcessCleanPool(_InProcessCleanPool):
+    async def aclose(self):
+        return None
+
+
+def test_mcp_non_formula_route_id_blocked_missing_provider_setup(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, base_files())
+            common = {
+                "workspace_id": workspace,
+                "document": {"path": "invoice.xml"},
+                "catalog_manifests": [{"path": "catalog.toml"}],
+                "source_format": UBL_ID,
+                "target_format": "catalog:demo/format/pdf@1",
+            }
+            result, listed = await call(client, "pyxsd_pipeline_routes", common)
+            assert not result.is_error, listed
+            (blocked,) = listed["data"]["routes"]["blocked"]
+            before = await services.outputs.list()
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                {**common, "route_id": blocked["id"], "outputs": ["result.pdf"]},
+            )
+            assert result.is_error
+            fault = payload["data"]["fault"]
+            assert fault["code"] == "route-blocked"
+            setup = fault["details"]["setup"]
+            assert setup["formula"] == blocked["id"]
+            (setup_route,) = setup["routes"]
+            assert setup_route["id"] == blocked["id"]
+            assert setup_route["state"] == "blocked"
+            assert [step["transform_id"] for step in setup_route["steps"]] == [TO_PDF_ID]
+            assert setup_route["steps"][0]["transport"] == "in-process"
+            assert setup_route["steps"][0]["requirement_ids"] == []
+            assert setup_route["intermediate_formats"] == [
+                UBL_ID,
+                "catalog:demo/format/pdf@1",
+            ]
+            assert setup_route["instructions"]
+            assert setup["providers"][0]["state"] == "missing"
+            assert setup["modes"][0]["state"] == "blocked"
+            assert payload["artifacts"] == []
+            assert await services.outputs.list() == before
+
+    anyio.run(scenario)
+
+
+def test_mcp_non_formula_route_id_blocked_missing_mode_requirement_setup(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            files["catalog.toml"] = (
+                files["catalog.toml"].replace(
+                    'settings = { stylesheet = "resource/view@1" }',
+                    'settings = { stylesheet = "resource/view@1" }\n'
+                    'modes = [{ transport = "in-process", '
+                    'requirements = ["requirement/missing-service@1"] }]',
+                )
+                + """
+[requirements.missing-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "PYXSD_TEST_MCP_MISSING_SERVICE" }
+setup = { summary = "Configure the missing MCP service." }
+"""
+            )
+            await upload_files(client, workspace, files)
+            common = {
+                "workspace_id": workspace,
+                "document": {"path": "invoice.xml"},
+                "catalog_manifests": [{"path": "catalog.toml"}],
+                "source_format": UBL_ID,
+                "target_format": XHTML_ID,
+            }
+            result, listed = await call(client, "pyxsd_pipeline_routes", common)
+            assert not result.is_error, listed
+            (blocked,) = listed["data"]["routes"]["blocked"]
+            before = await services.outputs.list()
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                {**common, "route_id": blocked["id"], "outputs": ["result.xml"]},
+            )
+            assert result.is_error
+            fault = payload["data"]["fault"]
+            assert fault["code"] == "route-blocked"
+            setup = fault["details"]["setup"]
+            assert setup["formula"] == blocked["id"]
+            (setup_route,) = setup["routes"]
+            assert setup_route["id"] == blocked["id"]
+            assert setup_route["state"] == "blocked"
+            assert [step["transform_id"] for step in setup_route["steps"]] == [TO_XHTML_ID]
+            assert setup_route["steps"][0]["transport"] == "in-process"
+            assert setup_route["steps"][0]["requirement_ids"] == [
+                "catalog:demo/requirement/missing-service@1"
+            ]
+            assert any(
+                "Configure the missing MCP service." in item["command"]
+                for item in setup_route["instructions"]
+            )
+            assert setup["candidates"][0]["state"] == "missing"
+            assert payload["artifacts"] == []
+            assert await services.outputs.list() == before
+
+    anyio.run(scenario)
+
+
+def test_mcp_non_formula_route_id_clean_extension_gate_setup(tmp_path, monkeypatch):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            original_pool = services.pipeline.pool
+            services.pipeline.pool = _CloseableInProcessCleanPool(services.pipeline.limits)
+            try:
+                workspace = await create_workspace(client)
+                await upload_files(client, workspace, base_files())
+                monkeypatch.setattr(
+                    "pyxsd.mcp.pipeline_worker._candidate_has_extensions",
+                    lambda *args: True,
+                )
+                common = {
+                    "workspace_id": workspace,
+                    "document": {"path": "invoice.xml"},
+                    "catalog_manifests": [{"path": "catalog.toml"}],
+                    "source_format": UBL_ID,
+                    "target_format": XHTML_ID,
+                }
+                result, listed = await call(client, "pyxsd_pipeline_routes", common)
+                assert not result.is_error, listed
+                (blocked,) = listed["data"]["routes"]["blocked"]
+                before = await services.outputs.list()
+                result, payload = await call(
+                    client,
+                    "pyxsd_pipeline_run",
+                    {**common, "route_id": blocked["id"], "outputs": ["result.xml"]},
+                )
+                assert result.is_error
+                fault = payload["data"]["fault"]
+                assert fault["code"] == "route-blocked"
+                setup = fault["details"]["setup"]
+                assert setup["formula"] == blocked["id"]
+                (setup_route,) = setup["routes"]
+                assert setup_route["id"] == blocked["id"]
+                assert setup_route["state"] == "blocked"
+                assert setup_route["steps"][0]["transform_id"] == TO_XHTML_ID
+                assert setup_route["steps"][0]["transport"] == "in-process"
+                assert any(
+                    "Extension behavior requires trusted-local execution" in item["command"]
+                    for item in setup_route["instructions"]
+                )
+                assert payload["artifacts"] == []
+                assert await services.outputs.list() == before
+            finally:
+                services.pipeline.pool = original_pool
+
+    anyio.run(scenario)
+
+
+def test_mcp_formula_blocked_setup_merges_candidate_remediation(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            files = formula_files()
+            files["catalog.toml"] = (
+                files["catalog.toml"]
+                .replace('"demo:provider"', '"pyxsd.pipeline.xslt:XsltProvider"')
+                .replace('["convert", "render"]', '["transform.xslt"]')
+                .replace('capability = "convert"', 'capability = "transform.xslt"')
+                .replace('capability = "render"', 'capability = "transform.xslt"')
+                .replace(
+                    """guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+                    """guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  { transport = "in-process", requirements = ["requirement/deferred-tool@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+                )
+                + """
+[requirements.deferred-tool]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "demo-deferred" }
+setup = { summary = "Install the deferred tool." }
+"""
+            )
+            await upload_files(client, workspace, _mcp_files(files))
+            common = {
+                "workspace_id": workspace,
+                "document": {"path": "input.xml"},
+                "catalog_manifests": [{"path": "catalog.toml"}],
+                "source_format": BAR,
+                "target_format": FOO,
+            }
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_routes",
+                {**common, "formula": FORMULA},
+            )
+            assert not result.is_error, payload
+            candidate = _by_chain(payload["data"]["routes"], (DIRECT_STEP,))
+            assert candidate["status"] == "blocked"
+            setup = payload["data"]["setup"]
+            setup_route = next(item for item in setup["routes"] if item["id"] == candidate["id"])
+            assert setup_route["state"] == "blocked"
+            commands = [item["command"] for item in setup_route["instructions"]]
+            assert any("requires trusted-local execution" in command for command in commands)
+            assert "Install the deferred tool." in commands
+            deferred = next(
+                item
+                for item in setup["candidates"]
+                if item["requirement_id"] == "catalog:demo/requirement/deferred-tool@1"
+            )
+            assert deferred["state"] == "unverified"
+            assert deferred["evidence"] == "requires trusted-local execution"
 
     anyio.run(scenario)

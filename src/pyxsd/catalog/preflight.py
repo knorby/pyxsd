@@ -491,6 +491,7 @@ class FormulaPreflight:
         *,
         extension_policy: _PolicyInput = None,
         transport: str | None = None,
+        trusted: bool = True,
     ) -> SetupReport:
         """Return formula and discovered-route setup as declared.
 
@@ -499,7 +500,7 @@ class FormulaPreflight:
         their ``declared`` state. Formula reference and definition errors
         propagate from :func:`~pyxsd.catalog.resolve_formula`.
 
-        :raises TypeError: ``transport`` is not a string.
+        :raises TypeError: ``transport`` is not a string or ``trusted`` is not a bool.
         :raises ValueError: ``transport`` is not a declared transport.
         """
         return self._report(
@@ -507,6 +508,7 @@ class FormulaPreflight:
             describe=True,
             extension_policy=extension_policy,
             transport=transport,
+            trusted=trusted,
         )
 
     def check(
@@ -515,6 +517,7 @@ class FormulaPreflight:
         *,
         extension_policy: _PolicyInput = None,
         transport: str | None = None,
+        trusted: bool = True,
     ) -> SetupReport:
         """Check local setup for a formula's discovered routes.
 
@@ -525,7 +528,7 @@ class FormulaPreflight:
         only the declared bounded provider probe and executable version probe
         may run.
 
-        :raises TypeError: ``transport`` is not a string.
+        :raises TypeError: ``transport`` is not a string or ``trusted`` is not a bool.
         :raises ValueError: ``transport`` is not a declared transport.
         """
         return self._report(
@@ -533,6 +536,244 @@ class FormulaPreflight:
             describe=False,
             extension_policy=extension_policy,
             transport=transport,
+            trusted=trusted,
+        )
+
+    def check_chain(
+        self,
+        transforms: Iterable[str | CatalogRef | CatalogId | TransformRecord],
+        *,
+        route_id: str | None = None,
+        trusted: bool = True,
+        remediation: Iterable[Remediation] = (),
+    ) -> SetupReport:
+        """Check setup for one exact ordered transform chain.
+
+        Every declared mode of every transform is evaluated with the same
+        transport selection, requirement checks, resource checks, provider
+        probes, and trusted-local restrictions used by route planning. The
+        returned :class:`SetupReport` is validated and carries all mode
+        requirement candidates, all modes, provider setup evidence, and one
+        route whose steps name the selected transport per transform. A
+        nonempty ``remediation`` or any blocking check marks the route
+        ``blocked`` and preserves the display-only guidance. The report's
+        ``formula`` field carries ``route_id`` when supplied, or a synthetic
+        transform-chain identity otherwise.
+
+        :raises TypeError: An argument has an unsupported type.
+        :raises ValueError: The transform chain is empty.
+        :raises KeyError: A named transform is absent from the catalog.
+        """
+        from pyxsd.catalog.policy import CatalogResourcePolicy
+        from pyxsd.pipeline._formula_setup import (
+            _EXECUTABLE_NAME,
+            _TRUSTED_REQUIREMENTS,
+            _RouteInspection,
+            _select_transport,
+        )
+        from pyxsd.remote import RemoteResourcePolicy
+
+        if type(trusted) is not bool:
+            raise TypeError("trusted must be a bool")
+        if isinstance(transforms, (str, bytes, bytearray)):
+            raise TypeError("transforms must be an iterable of transform references")
+        remediation_items = tuple(remediation)
+        records: list[TransformRecord] = []
+        for item in transforms:
+            if isinstance(item, TransformRecord):
+                record = item
+            else:
+                resolved = self._catalog.resolve(item)
+                if not isinstance(resolved, TransformRecord):
+                    raise TypeError("transforms must name transform records")
+                record = resolved
+            records.append(record)
+        if not records:
+            raise ValueError("transform chain must not be empty")
+        policy = self._policy
+        if policy is None:
+            policy = CatalogResourcePolicy(
+                self._catalog,
+                RemoteResourcePolicy(),
+                store=self._store,
+                fetch_mode=FetchMode.OFFLINE,
+            )
+        inspection = _RouteInspection(policy)
+        provider_capabilities: dict[CatalogId, tuple[ProviderRecord, set[str]]] = {}
+        for record in records:
+            provider = cast(ProviderRecord, _target(self._catalog, record.provider))
+            provider_capabilities.setdefault(provider.id, (provider, set()))[1].add(
+                record.capability
+            )
+        provider_evidence = {
+            identity: self._probe(provider, describe=False, capabilities=capabilities)
+            for identity, (provider, capabilities) in provider_capabilities.items()
+        }
+        ordered_probes = tuple(
+            provider_evidence[identity] for identity in sorted(provider_evidence, key=str)
+        )
+        declarations: dict[tuple[str, str, str], RequirementRecord] = {}
+        owners: dict[str, CatalogId] = {}
+        for record in records:
+            transform_id = str(record.id)
+            owners[transform_id] = record.id
+            for mode in record.modes:
+                for ref in mode.requirements:
+                    requirement = _requirement(self._catalog, ref)
+                    declarations[(transform_id, mode.transport, str(requirement.id))] = requirement
+        candidates: list[SetupCandidate] = []
+        candidate_by_key: dict[tuple[str, str, str], SetupCandidate] = {}
+        for key in sorted(declarations):
+            requirement = declarations[key]
+            requires = cast(Mapping[str, str], requirement.requires)
+            outcome: _Outcome
+            if requirement.kind == "executable" and not _EXECUTABLE_NAME.fullmatch(
+                requires["executable"]
+            ):
+                outcome = ("incompatible", "declare an executable name, not a path")
+            elif not trusted and requirement.kind in _TRUSTED_REQUIREMENTS:
+                outcome = ("unverified", "requires trusted-local execution")
+            else:
+                outcome = inspection.preflight._check_local(requirement, owners[key[0]])
+            merged, extra = self._merge_provider(requirement, outcome, ordered_probes)
+            instructions = tuple(dict.fromkeys((*self._instructions(requirement), *extra)))
+            candidate = SetupCandidate(
+                str(requirement.id),
+                requirement.layer,
+                requirement.kind,
+                merged[0],
+                merged[1],
+                instructions,
+                key[0],
+                key[1],
+            )
+            candidates.append(candidate)
+            candidate_by_key[key] = candidate
+        transform_resource_issues: dict[str, tuple[SetupInstruction, ...]] = {}
+        for record in records:
+            transform_id = str(record.id)
+            resources = tuple(_transform_resources(self._catalog, record, {}).values())
+            failures = inspection.resources(resources)
+            if failures:
+                transform_resource_issues[transform_id] = tuple(
+                    SetupInstruction(None, failure.summary) for failure in failures
+                )
+        modes: list[SetupMode] = []
+        mode_states: dict[tuple[str, str], Literal["available", "blocked"]] = {}
+        mode_instructions: dict[tuple[str, str], tuple[SetupInstruction, ...]] = {}
+        selected_transports: dict[str, str] = {}
+        transport_failures: dict[str, tuple[Remediation, ...]] = {}
+        for record in records:
+            transform_id = str(record.id)
+            provider = cast(ProviderRecord, _target(self._catalog, record.provider))
+            evidence = provider_evidence[provider.id]
+            from pyxsd.pipeline.providers import _ProviderSnapshot
+
+            snapshot = evidence.snapshots.get(record.capability)
+            snapshots: tuple[_ProviderSnapshot, ...] = ()
+            if (
+                evidence.report.state == "available"
+                and snapshot is not None
+                and snapshot[2] is not None
+            ):
+                snapshots = (cast(_ProviderSnapshot, snapshot),)
+            for mode in record.modes:
+                requirement_ids = _requirement_ids(self._catalog, mode.requirements)
+                blocked_mode = evidence.report.state != "available"
+                issues: list[SetupInstruction] = []
+                if blocked_mode:
+                    issues.extend(evidence.report.instructions)
+                    detail = evidence.report.evidence or evidence.report.state
+                    issues.append(SetupInstruction(None, f"{provider.id}: {detail}"))
+                for identity in requirement_ids:
+                    candidate = candidate_by_key[(transform_id, mode.transport, identity)]
+                    if candidate.state != "available":
+                        blocked_mode = True
+                        issues.extend(candidate.instructions)
+                single = replace(record, modes=(mode,))
+                _transport, failures, _needs = _select_transport(
+                    single,
+                    snapshots,
+                    inspection,
+                    owner=record.id,
+                    trusted=trusted,
+                )
+                if failures:
+                    blocked_mode = True
+                    issues.extend(SetupInstruction(None, failure.summary) for failure in failures)
+                state: Literal["available", "blocked"] = "blocked" if blocked_mode else "available"
+                mode_states[(transform_id, mode.transport)] = state
+                mode_instructions[(transform_id, mode.transport)] = tuple(dict.fromkeys(issues))
+                modes.append(SetupMode(transform_id, mode.transport, state, requirement_ids))
+            selected, failures, _needs = _select_transport(
+                record,
+                snapshots,
+                inspection,
+                owner=record.id,
+                trusted=trusted,
+            )
+            selected_transports[transform_id] = selected
+            transport_failures[transform_id] = failures
+        steps: list[SetupRouteStep] = []
+        formats: list[str] = []
+        route_issues: list[SetupInstruction] = []
+        route_blocked = bool(remediation_items)
+        for index, record in enumerate(records):
+            transform_id = str(record.id)
+            selected = selected_transports[transform_id]
+            mode = next(
+                (item for item in record.modes if item.transport == selected),
+                record.modes[0],
+            )
+            requirement_ids = _requirement_ids(self._catalog, mode.requirements)
+            steps.append(SetupRouteStep(transform_id, selected, requirement_ids))
+            if mode_states[(transform_id, selected)] != "available":
+                route_blocked = True
+            if transport_failures[transform_id]:
+                route_blocked = True
+            resource_issues = transform_resource_issues.get(transform_id)
+            if resource_issues:
+                route_blocked = True
+                route_issues.extend(resource_issues)
+            if index == 0:
+                input_record = cast(FormatRecord, _target(self._catalog, record.input))
+                formats.append(str(input_record.id))
+            output_record = cast(FormatRecord, _target(self._catalog, record.output))
+            formats.append(str(output_record.id))
+        if route_blocked:
+            for record in records:
+                transform_id = str(record.id)
+                for mode in record.modes:
+                    route_issues.extend(mode_instructions[(transform_id, mode.transport)])
+                route_issues.extend(transform_resource_issues.get(transform_id, ()))
+            for evidence in ordered_probes:
+                route_issues.extend(evidence.report.instructions)
+            route_issues.extend(SetupInstruction(None, item.summary) for item in remediation_items)
+        else:
+            for record in records:
+                transform_id = str(record.id)
+                selected = selected_transports[transform_id]
+                route_issues.extend(mode_instructions[(transform_id, selected)])
+        identity = (
+            route_id
+            if route_id is not None
+            else "transform-chain:" + ",".join(str(record.id) for record in records)
+        )
+        route = SetupRoute(
+            identity,
+            "blocked" if route_blocked else "available",
+            tuple(steps),
+            tuple(formats),
+            tuple(dict.fromkeys(route_issues)),
+        )
+        return SetupReport(
+            identity,
+            None,
+            self._platform,
+            tuple(candidates),
+            tuple(evidence.report for evidence in ordered_probes),
+            tuple(modes),
+            (route,),
         )
 
     def _report(
@@ -542,7 +783,10 @@ class FormulaPreflight:
         describe: bool,
         extension_policy: _PolicyInput = None,
         transport: str | None = None,
+        trusted: bool = True,
     ) -> SetupReport:
+        if type(trusted) is not bool:
+            raise TypeError("trusted must be a bool")
         if transport is not None:
             if not isinstance(transport, str):
                 raise TypeError("transport must be a string")
@@ -616,14 +860,29 @@ class FormulaPreflight:
         shared_resource_issues: tuple[SetupInstruction, ...] = ()
         transform_resource_issues: dict[str, tuple[SetupInstruction, ...]] = {}
         if not describe:
+            from pyxsd.pipeline._formula_setup import _EXECUTABLE_NAME, _TRUSTED_REQUIREMENTS
+
             local: dict[str, _Outcome] = {}
             for key in ordered_keys:
                 record = declarations[key]
                 record_identity = str(record.id)
                 outcome = local.get(record_identity)
                 if outcome is None:
-                    outcome = self._check_local(record, formula.id)
-                    local[record_identity] = outcome
+                    requires = cast(Mapping[str, str], record.requires)
+                    resolved_outcome: _Outcome
+                    if record.kind == "executable" and not _EXECUTABLE_NAME.fullmatch(
+                        requires["executable"]
+                    ):
+                        resolved_outcome = (
+                            "incompatible",
+                            "declare an executable name, not a path",
+                        )
+                    elif not trusted and record.kind in _TRUSTED_REQUIREMENTS:
+                        resolved_outcome = ("unverified", "requires trusted-local execution")
+                    else:
+                        resolved_outcome = self._check_local(record, formula.id)
+                    local[record_identity] = resolved_outcome
+                    outcome = resolved_outcome
                 merged, instructions = self._merge_provider(record, outcome, ordered_probes)
                 outcomes[key] = merged
                 extra_instructions[key] = instructions
@@ -691,6 +950,7 @@ class FormulaPreflight:
                         candidate_by_key,
                         evidence,
                         provider_notes,
+                        trusted=trusted,
                     )
                 mode_states[(transform_id, mode.transport)] = state
                 mode_instructions[(transform_id, mode.transport)] = issues
@@ -887,6 +1147,8 @@ class FormulaPreflight:
         candidates: Mapping[tuple[str | None, str | None, str], SetupCandidate],
         evidence: _ProviderEvidence,
         provider_notes: dict[CatalogId, list[SetupInstruction]],
+        *,
+        trusted: bool = True,
     ) -> tuple[Literal["available", "blocked"], tuple[SetupInstruction, ...]]:
         imported_notes: list[SetupInstruction] = []
         blocked = any(
@@ -897,6 +1159,11 @@ class FormulaPreflight:
             candidate = candidates[(str(transform.id), transport, identity)]
             if candidate.state != "available":
                 imported_notes.extend(candidate.instructions)
+        if not trusted and transport != "in-process":
+            blocked = True
+            imported_notes.append(
+                SetupInstruction(None, f"{transport} requires trusted-local execution.")
+            )
         if evidence.report.state != "available":
             blocked = True
             imported_notes.extend(evidence.report.instructions)
