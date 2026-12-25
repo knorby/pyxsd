@@ -144,6 +144,9 @@ class FakeProvider:
             remediation,
         )
 
+    def supports_transport(self, transport, policy):
+        return transport == "in-process"
+
     def transform(self, record, *, resources, context):
         return FakeTransform(self.calls, str(record.id), context.output_format)
 

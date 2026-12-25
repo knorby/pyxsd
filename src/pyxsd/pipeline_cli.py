@@ -1543,7 +1543,7 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
             extension_policy=policy,
             **filters,
         )
-        if candidate.formula_id is None or ctx.catalog_policy().fetch_mode is FetchMode.ON_DEMAND:
+        if candidate.formula_id is None:
             ctx.ensure_cache_dirs()
         result = pipeline.run_route(candidate, document, extension_policy=policy)
     else:

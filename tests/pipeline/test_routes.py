@@ -45,6 +45,9 @@ class Engine:
             remediation,
         )
 
+    def supports_transport(self, transport, policy):
+        return transport == "in-process"
+
     def transform(self, record, *, resources, context):
         pytest.fail(f"planning attempted to construct {record.id}")
 

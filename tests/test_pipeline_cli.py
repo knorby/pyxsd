@@ -106,6 +106,9 @@ class FakeProvider:
             remediation,
         )
 
+    def supports_transport(self, transport, policy):
+        return transport == "in-process"
+
     def transform(self, record, *, resources, context):
         return FakeTransform(self.calls, str(record.id), context.output_format)
 
@@ -1474,7 +1477,7 @@ def test_run_unknown_route_id(cli, workspace, fake_providers, capsys):
     assert payload["error"]["code"] == "route-unknown"
 
 
-def test_run_formula_route_allow_network_acquires_resource_on_fresh_cache(
+def test_run_formula_route_allow_network_requires_explicit_fetch(
     cli, tmp_path, monkeypatch, capsys
 ):
     url = "https://example.test/formula-style.xsl"
@@ -1622,6 +1625,44 @@ output = "format/foo@1"
     assert transport.requests == []
     assert not cache.exists()
     assert not offline_out.exists()
+    refused_out = root / "foo-unfetched.xml"
+    refused_run = [
+        "pipeline",
+        "run",
+        *common,
+        "--route",
+        blocked["id"],
+        "--output",
+        f"out={refused_out}",
+        "--allow-network",
+        "--json",
+    ]
+    assert cli(refused_run) == 3
+    refused = read_stderr_json(capsys)["error"]
+    assert refused["code"] == "route-blocked"
+    assert "not in the verified cache" in refused["remediation"]["summary"]
+    assert "fetch it explicitly" in refused["remediation"]["summary"]
+    assert transport.requests == []
+    assert calls == []
+    assert not cache.exists()
+    assert not refused_out.exists()
+
+    fetch = [
+        "catalog",
+        "fetch",
+        "catalog:demo/resource/style@1",
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(cache),
+        "--allow-network",
+        "--json",
+    ]
+    assert cli(fetch) == 0
+    read_stdout_json(capsys)
+    assert transport.requests == [url]
+    assert calls == []
+
     out = root / "foo.xml"
     run = [
         "pipeline",
@@ -1640,7 +1681,6 @@ output = "format/foo@1"
     assert calls == [stylesheet]
     assert out.is_file()
     assert (cache / "objects" / "sha256").is_dir()
-    transport.requests.clear()
     offline_out = root / "foo-offline.xml"
     offline_run = [
         "pipeline",
@@ -1654,7 +1694,7 @@ output = "format/foo@1"
     ]
     assert cli(offline_run) == 0
     read_stdout_json(capsys)
-    assert transport.requests == []
+    assert transport.requests == [url]
     assert calls == [stylesheet, stylesheet]
     assert offline_out.is_file()
 

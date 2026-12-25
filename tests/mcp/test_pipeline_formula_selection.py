@@ -1,6 +1,7 @@
 """Formula-constrained discovered routes through trusted MCP execution."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -346,6 +347,101 @@ def test_clean_formula_route_blocks_trusted_adapter_without_loading(tmp_path, mo
             assert not point.load.arguments
 
     anyio.run(scenario)
+
+
+def test_no_hook_adapter_blocks_mcp_routes_and_setup_projection(tmp_path, monkeypatch):
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.pipeline_worker import execute_pipeline
+
+    calls: Calls = []
+    converter = Converter(calls)
+    nohook = SimpleNamespace(probe=converter.probe, transform=converter.transform)
+    point = Point(entry_point("demo:provider", f"{__name__}:nohook"), lambda: nohook)
+    monkeypatch.setattr(
+        "pyxsd.providers.registry.importlib.metadata.entry_points",
+        lambda *, group: (point,) if group == "pyxsd.providers" else (),
+    )
+    files = formula_files()
+    files["catalog.toml"] = files["catalog.toml"].replace(
+        ', requirements = ["requirement/alternate-enabled@1"]', ""
+    )
+    scene = make_scene(tmp_path, files=_scene_files(files))
+    config = make_config(
+        scene,
+        document="input.xml",
+        source_format=BAR,
+        target_format=FOO,
+        formula=FORMULA,
+    )
+    result = execute_pipeline(make_operation(scene, config, "routes"), Limits(), trusted=True)
+    listed = result["routes"]
+    assert listed["available"] == []
+    blocked_chains = {
+        tuple(step["transform_id"] for step in item["steps"]) for item in listed["blocked"]
+    }
+    assert {(DIRECT_STEP,), (VIA_BAR_HTML, VIA_HTML_FOO)} <= blocked_chains
+    setup = result["setup"]
+    assert setup["routes"]
+    assert all(route["state"] == "blocked" for route in setup["routes"])
+    assert setup["modes"]
+    assert all(mode["state"] == "blocked" for mode in setup["modes"])
+    assert setup["providers"][0]["state"] == "available"
+    provider_commands = [
+        item["command"] for provider in setup["providers"] for item in provider["instructions"]
+    ]
+    assert any("unavailable under the resource policy" in command for command in provider_commands)
+    direct_route = _by_chain(listed, (DIRECT_STEP,))
+    assert direct_route["status"] == "blocked"
+
+    route_out = tmp_path / "route-out"
+    route_out.mkdir()
+    with pytest.raises(ToolError) as raised:
+        execute_pipeline(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id=direct_route["id"],
+                outputs=("foo.xml",),
+                output_directory=str(route_out),
+            ),
+            Limits(),
+            trusted=True,
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    assert fault.details["setup"]["routes"][0]["state"] == "blocked"
+    assert all(mode["state"] == "blocked" for mode in fault.details["setup"]["modes"])
+    assert list(route_out.iterdir()) == []
+
+    chain_out = tmp_path / "chain-out"
+    chain_out.mkdir()
+    chain_config = make_config(
+        scene,
+        document="input.xml",
+        source_format=BAR,
+        target_format=FOO,
+        profile=FORMULA_PROFILE,
+    )
+    with pytest.raises(ToolError) as raised:
+        execute_pipeline(
+            make_operation(
+                scene,
+                chain_config,
+                "run",
+                transform_ids=(DIRECT_STEP,),
+                outputs=("foo.xml",),
+                output_directory=str(chain_out),
+            ),
+            Limits(),
+            trusted=True,
+        )
+    chain_fault = raised.value.fault
+    assert chain_fault.code == "route-blocked"
+    assert chain_fault.details["setup"]["routes"][0]["state"] == "blocked"
+    assert all(mode["state"] == "blocked" for mode in chain_fault.details["setup"]["modes"])
+    assert list(chain_out.iterdir()) == []
+    assert not calls
 
 
 def test_formula_route_artifact_through_trusted_worker(tmp_path, monkeypatch):

@@ -541,7 +541,6 @@ class Pipeline:
         from pyxsd.pipeline._formula_setup import (
             _FormulaSetup,
             _prepare_route,
-            acquire_route_resources,
         )
         from pyxsd.pipeline.errors import Remediation
 
@@ -559,9 +558,6 @@ class Pipeline:
                 context.extension_policy,
                 profile=context.profile,
             )
-        acquisition = acquire_route_resources(policy, context.formula, entries, extensions)
-        if acquisition:
-            return _FormulaSetup((), (), acquisition, extensions=extensions)
         return _prepare_route(
             entries,
             planner.providers,
@@ -673,6 +669,7 @@ class Pipeline:
         *,
         destinations: Mapping[str, _pipeline.Destination] | None = None,
         extension_policy: _pyxsd.ExtensionPolicy | Literal["off"] | None = None,
+        _resource_policy: CatalogResourcePolicy | None = None,
     ) -> _pipeline.PipelineResult:
         """Execute the plan once with the supplied destinations.
 
@@ -721,7 +718,8 @@ class Pipeline:
                     raise PlanDefinitionError(
                         "the extension selection differs from the compiled plan"
                     )
-        return execute_plan(plan, document, resource_policy=self._policy, destinations=destinations)
+        policy = self._policy if _resource_policy is None else _resource_policy
+        return execute_plan(plan, document, resource_policy=policy, destinations=destinations)
 
     def _execute_candidate(self, candidate, document, *, destinations, context):
         from pyxsd.pipeline.errors import PipelineExecutionError, Remediation
@@ -789,7 +787,9 @@ class Pipeline:
                 )
                 raise
         else:
-            result = self.run(plan, document, destinations=destinations)
+            result = self.run(
+                plan, document, destinations=destinations, _resource_policy=setup.policy
+            )
         return self._route_result(result, candidate, collector, setup)
 
     @staticmethod
@@ -836,7 +836,7 @@ class Pipeline:
         from pyxsd.pipeline.routes import _prune
 
         base_plan = None
-        policy = setup.policy if context.formula is not None else None
+        policy = setup.policy
         if context.program is not None:
             program = context.program
             if program.profile is None and context.profile is not None:

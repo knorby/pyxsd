@@ -1064,7 +1064,7 @@ def test_invalid_executable_path_requirement_is_blocked_without_running(
     assert not scene.calls
 
 
-def test_on_demand_route_execution_acquires_selected_formula_resources(tmp_path, monkeypatch):
+def test_on_demand_route_execution_requires_explicit_fetch(tmp_path, monkeypatch):
     remote_url = "https://resources.example/style.xsl"
     remote_content = b"remote stylesheet"
     manifest = (
@@ -1134,6 +1134,23 @@ settings = {{ styles = "resource/a-template@1" }}
     )
     assert transport.requests == []
     assert not calls
+    with monkeypatch.context() as patch:
+
+        def forbidden_fetch(*args, **kwargs):
+            raise AssertionError("route execution must not fetch catalog resources")
+
+        patch.setattr(Catalog, "fetch", forbidden_fetch)
+        with pytest.raises(RoutePlanningError) as caught:
+            pipeline.run_route(blocked, document)
+    assert caught.value.code == "route-blocked"
+    assert "not in the verified cache" in caught.value.remediation.summary
+    assert "fetch it explicitly" in caught.value.remediation.summary
+    assert transport.requests == []
+    assert not calls
+
+    fetched = catalog.fetch([ref("resource", "remote-style")], store, policy)
+    assert [str(view.record_id) for view in fetched] == [ref("resource", "remote-style")]
+    assert transport.requests == [remote_url]
     result = pipeline.run_route(blocked, document)
     assert [call[0] for call in calls] == [
         ref("transform", "remote-outer"),
@@ -1141,7 +1158,7 @@ settings = {{ styles = "resource/a-template@1" }}
     ]
     assert calls[0][2]["styles"] == remote_content
     assert calls[1][2]["styles"] == A_TEMPLATE_BYTES
-    assert remote_url in transport.requests
+    assert transport.requests == [remote_url]
     assert any(
         item[1] == ref("resource", "remote-style") for item in result.provenance.formula_resources
     )
@@ -1162,7 +1179,7 @@ settings = {{ styles = "resource/a-template@1" }}
     assert len(calls) > calls_before
 
 
-def test_acquisition_failure_and_another_catalog_policy_block_execution(tmp_path, monkeypatch):
+def test_unfetched_resource_and_another_catalog_policy_block_execution(tmp_path, monkeypatch):
     remote_url = "https://resources.example/missing.xsl"
     remote_content = b"remote stylesheet"
     manifest = CATALOG.replace(
@@ -1205,8 +1222,15 @@ def test_acquisition_failure_and_another_catalog_policy_block_execution(tmp_path
     with pytest.raises(RoutePlanningError) as caught:
         pipeline.run_route(indirect, document)
     assert caught.value.code == "route-blocked"
-    assert f"no fake response for {remote_url}" in caught.value.remediation.summary
+    assert "not in the verified cache" in caught.value.remediation.summary
+    assert "fetch it explicitly" in caught.value.remediation.summary
+    assert transport.requests == []
     assert not calls
+    from pyxsd.remote import RemoteTransportError
+
+    with pytest.raises(RemoteTransportError, match="no fake response"):
+        catalog.fetch([ref("resource", "remote-style")], store, policy)
+    assert transport.requests == [remote_url]
     other = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
     other_policy = CatalogResourcePolicy(other, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
     mismatch = Pipeline(catalog=catalog, providers=providers, resource_policy=other_policy)
@@ -1219,6 +1243,7 @@ def test_acquisition_failure_and_another_catalog_policy_block_execution(tmp_path
     with pytest.raises(RoutePlanningError) as caught:
         mismatch.run_route(blocked, document)
     assert "belonging to the selected catalog" in caught.value.remediation.summary
+    assert transport.requests == [remote_url]
     assert not calls
 
 
@@ -1977,6 +2002,73 @@ def test_ordinary_route_on_demand_setup_and_probe_error_branch(tmp_path, monkeyp
     with pytest.raises((PipelineExecutionError, CatalogError)):
         pipeline.run_route(direct, scene.document)
     assert not scene.calls
+
+
+def test_ordinary_route_execution_requires_explicit_fetch_for_remote_resource(
+    tmp_path, monkeypatch
+):
+    remote_url = "https://resources.example/template.xsl"
+    remote_content = b"remote template"
+    manifest = CATALOG.replace('required_bindings = ["bar"]\n', "").replace(
+        '[resources.a-template]\nrevision = "1"\npath = "a-template.xsl"\n'
+        f'sha256 = "{sha256(A_TEMPLATE_BYTES).hexdigest()}"\nmedia_type = "application/xslt+xml"',
+        f'[resources.a-template]\nrevision = "1"\nurl = "{remote_url}"\n'
+        f'sha256 = "{sha256(remote_content).hexdigest()}"\nmedia_type = "application/xslt+xml"',
+    )
+    content = formula_files(manifest)
+    for name, data in content.items():
+        path = tmp_path / name
+        if isinstance(data, str):
+            path.write_text(data, encoding="utf-8")
+        else:
+            path.write_bytes(data)
+    catalog = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
+    calls: Calls = []
+    providers = registry(catalog, Converter(calls))
+    transport = FakeTransport({remote_url: response(remote_url, remote_content)})
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    pipeline = Pipeline(catalog=catalog, providers=providers, resource_policy=policy)
+    document = PipelineDocument(
+        (XdmDocument.parse(XML.encode()),),
+        SOURCE,
+        provenance=DocumentProvenance(
+            SourceRef("input.xml", sha256=sha256(XML.encode()).hexdigest())
+        ),
+    )
+    profile = catalog.get(ref("profile", "bar-profile"))
+    listing = pipeline.routes(document, TARGET, source=SOURCE, profile=profile)
+    selected = next(
+        route
+        for route in (*listing.available, *listing.blocked)
+        if tuple(step.transform_id.name for step in route.steps) == ("bar-to-html", "html-to-foo")
+    )
+    with monkeypatch.context() as patch:
+
+        def forbidden_fetch(*args, **kwargs):
+            raise AssertionError("route execution must not fetch catalog resources")
+
+        patch.setattr(Catalog, "fetch", forbidden_fetch)
+        with pytest.raises(RoutePlanningError) as caught:
+            pipeline.run_route(selected, document)
+    assert caught.value.code == "route-blocked"
+    assert "not in the verified cache" in caught.value.remediation.summary
+    assert "fetch it explicitly" in caught.value.remediation.summary
+    assert transport.requests == []
+    assert not calls
+
+    fetched = catalog.fetch([A_TEMPLATE], store, policy)
+    assert [str(view.record_id) for view in fetched] == [A_TEMPLATE]
+    assert transport.requests == [remote_url]
+    result = pipeline.run_route(selected, document)
+    assert result.final_document is not None
+    assert [call[0] for call in calls] == [
+        ref("transform", "bar-to-html"),
+        ref("transform", "html-to-foo"),
+    ]
+    assert calls[0][2]["styles"] == remote_content
+    assert transport.requests == [remote_url]
 
 
 # -- preserved code-built exact chains and profile gates -----------------------------

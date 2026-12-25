@@ -188,6 +188,9 @@ class FakePdfProvider:
             None,
         )
 
+    def supports_transport(self, transport, policy):
+        return transport == "in-process"
+
     def transform(self, record, *, resources, context):
         FAKE_CALLS.append(str(record.id))
         return _FakePdfAdapter()
@@ -233,6 +236,9 @@ class _FixtureConfiguredProvider:
             {},
             None,
         )
+
+    def supports_transport(self, transport, policy):
+        return transport == "in-process"
 
     def transform(self, record, *, resources, context):
         del record, resources

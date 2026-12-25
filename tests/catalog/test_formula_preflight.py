@@ -50,6 +50,7 @@ from pyxsd.pipeline.values import FormatRef as PipelineFormatRef
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.xdm.nodes import XdmDocument
 
 T_A_BAR_HTML = ref("transform", "a-bar-to-html")
 T_A_HTML_FOO = ref("transform", "a-html-to-foo")
@@ -156,14 +157,23 @@ def _patch_python(
         )
 
 
-def _providers(catalog, callback, *, supports=None):
+_DEFAULT_SUPPORTS = object()
+
+
+def _providers(catalog, callback, *, supports=_DEFAULT_SUPPORTS):
     registry = ProviderRegistry(catalog=catalog, entry_points=lambda: ())
-    support = supports or (lambda transport, policy, context=None: True)
+    support = (
+        (lambda transport, policy, context=None: True)
+        if supports is _DEFAULT_SUPPORTS
+        else supports
+    )
 
     class Adapter:
         probe = staticmethod(callback)
-        supports_transport = staticmethod(support)
         transform = staticmethod(_forbidden)
+
+    if support is not None:
+        Adapter.supports_transport = staticmethod(support)
 
     for record in catalog.records.values():
         if isinstance(record, api.ProviderRecord):
@@ -297,6 +307,91 @@ def test_transport_filter_and_validation(tmp_path, store):
 
 def routes_transforms(report):
     return {tuple(step.transform_id for step in route.steps) for route in report.routes}
+
+
+def test_no_transport_hook_blocks_every_route_surface(tmp_path, store):
+    manifest = """catalog_version = 1
+manifest_id = "preflight/no-hook"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[transforms.direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [
+  { transport = "in-process" },
+  { transport = "cli" },
+]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+    catalog = _write_catalog(tmp_path, manifest)
+    providers = _providers(catalog, _available, supports=None)
+    source = PipelineFormatRef("application/xml", catalog_id=BAR, representation="xdm-document")
+    target = PipelineFormatRef(
+        "application/vnd.demo.foo+xml", catalog_id=FOO, representation="xdm-document"
+    )
+    document = PipelineDocument(
+        (XdmDocument.parse(b'<bar xmlns="urn:demo:bar"/>'),),
+        source,
+        provenance=DocumentProvenance(SourceRef("input.xml")),
+    )
+    policy = CatalogResourcePolicy(
+        catalog, RemoteResourcePolicy(), store=store, fetch_mode=FetchMode.OFFLINE
+    )
+    planned = RoutePlanner(catalog, providers=providers, resource_policy=policy).routes(
+        document,
+        target,
+        source=source,
+        formula=api.resolve_formula(catalog, FORMULA),
+    )
+    assert planned.available == ()
+    (route,) = planned.blocked
+    assert route.status == "blocked"
+    summaries = [item.summary for item in route.remediation]
+    assert any("in-process is unavailable under the resource policy" in item for item in summaries)
+    assert any("cli is unavailable under the resource policy" in item for item in summaries)
+
+    preflight = api.FormulaPreflight(catalog, store, providers=providers, platform="linux")
+    checked = preflight.check(FORMULA)
+    assert checked.routes and all(item.state == "blocked" for item in checked.routes)
+    assert _modes(checked) == {
+        (ref("transform", "direct"), "in-process"): "blocked",
+        (ref("transform", "direct"), "cli"): "blocked",
+    }
+    chain = preflight.check_chain((ref("transform", "direct"),))
+    assert all(mode.state == "blocked" for mode in chain.modes)
+    (chain_route,) = chain.routes
+    assert chain_route.state == "blocked"
+    assert chain_route.steps == (
+        preflight_module.SetupRouteStep(ref("transform", "direct"), "in-process", ()),
+    )
+    assert any(
+        "unavailable under the resource policy" in item.command for item in chain_route.instructions
+    )
 
 
 def _catalog_no_transforms(tmp_path):

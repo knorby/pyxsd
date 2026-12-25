@@ -14,7 +14,6 @@ from pyxsd.catalog.extension_resolution import ResolvedExtensions
 from pyxsd.catalog.fetch import _resolve_record
 from pyxsd.catalog.formulas import (
     ResolvedFormula,
-    _dependencies,
     _extension_dependencies,
     _extension_requirements,
     _profile_dependencies,
@@ -25,7 +24,6 @@ from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.preflight import FormulaPreflight, _Outcome
 from pyxsd.catalog.records import (
-    CatalogRecord,
     ProfileRecord,
     ProviderRecord,
     RequirementRecord,
@@ -42,11 +40,9 @@ from pyxsd.pipeline.providers import (
 )
 from pyxsd.providers.base import ProviderProbe
 from pyxsd.providers.registry import ProviderRegistry
-from pyxsd.remote import RemoteTransportError
 from pyxsd.resource_policy import ResourcePolicyError
 
 _RESOURCE_ERRORS = (CatalogError, ResourcePolicyError, OSError, TypeError)
-_ACQUISITION_ERRORS = (*_RESOURCE_ERRORS, RemoteTransportError)
 _FORMULA_ROUTE_PREFIX = "formula-route-"
 _ROUTE_PREFIX = "route-"
 _TRUSTED_REQUIREMENTS = frozenset({"executable", "native-library"})
@@ -274,16 +270,11 @@ def _select_transport(
         unsupported: list[str] = []
         check_errors: list[tuple[str, str]] = []
         for probe, context, adapter in snapshots:
-            if callable(getattr(adapter, "supports_transport", None)):
-                try:
-                    supported = _supports_transport(
-                        adapter, mode.transport, inspection.policy, context
-                    )
-                except Exception as exc:
-                    check_errors.append((str(probe.provider_id), str(exc)))
-                    supported = False
-            else:
-                supported = mode.transport == "in-process"
+            try:
+                supported = _supports_transport(adapter, mode.transport, inspection.policy, context)
+            except Exception as exc:
+                check_errors.append((str(probe.provider_id), str(exc)))
+                supported = False
             if not supported:
                 unsupported.append(str(probe.provider_id))
         for provider_id, check_error in check_errors:
@@ -310,65 +301,6 @@ def _select_transport(
     fallback = record.modes[0].transport if record.modes else "in-process"
     unique = tuple(dict.fromkeys(failures))
     return fallback, unique, bool(unique) and needs_trusted
-
-
-def _route_resources(
-    catalog,
-    resolved: ResolvedFormula | None,
-    entries: Sequence[_RouteEntry],
-    extensions: Sequence[ResolvedExtensions],
-) -> tuple[ResourceRecord, ...]:
-    """Collect the content resource records a selected route reaches."""
-    pending: list[CatalogRecord] = []
-    if resolved is not None:
-        pending.append(resolved.formula)
-        pending.extend(_extension_requirements(catalog, tuple(extensions)))
-        pending.extend(_extension_dependencies(catalog, tuple(extensions)))
-    pending.extend(entry.record for entry in entries)
-    resources: dict[CatalogId, ResourceRecord] = {}
-    seen: set[CatalogId] = set()
-    while pending:
-        record = pending.pop()
-        if isinstance(record, ResourceRecord):
-            resources[record.id] = record
-            continue
-        if record.id in seen:
-            continue
-        seen.add(record.id)
-        pending.extend(_dependencies(catalog, record))
-    for entry in entries:
-        for record in entry.resources.values():
-            resources[record.id] = record
-    return tuple(sorted(resources.values(), key=lambda record: str(record.id)))
-
-
-def acquire_route_resources(
-    policy: CatalogResourcePolicy,
-    resolved: ResolvedFormula | None,
-    entries: Sequence[_RouteEntry],
-    extensions: Sequence[ResolvedExtensions],
-) -> tuple[Remediation, ...]:
-    """Fetch a selected route's resources for an authorized on-demand run.
-
-    An ``OFFLINE`` policy performs no fetch. An ``ON_DEMAND`` policy explicitly
-    fetches the resources of the selected route closure into the policy's
-    verified store, converting retrieval failures to route remediation.
-    Preparation and preflight remain offline and run afterwards.
-    """
-    if policy.fetch_mode is not FetchMode.ON_DEMAND:
-        return ()
-    catalog = policy.catalog
-    resources = _route_resources(catalog, resolved, entries, extensions)
-    try:
-        catalog.fetch(
-            [record.id for record in resources],
-            policy.store,
-            policy,
-        )
-    except _ACQUISITION_ERRORS as error:
-        label = "formula" if resolved is not None else "route"
-        return (Remediation(f"selected {label} resource acquisition failed: {error}"),)
-    return ()
 
 
 def _profile_resources(catalog, profile: ProfileRecord) -> tuple[ResourceRecord, ...]:
