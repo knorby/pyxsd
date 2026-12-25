@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import importlib
 import importlib.resources
+import tomllib
 import zipfile
 from dataclasses import FrozenInstanceError
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from tests.test_remote_policy import FakeTransport, Resolver, response
 
-from pyxsd import Extensions, ParseModes, Schema
+from pyxsd import Extensions, ParseModes, Schema, operation
 from pyxsd.catalog import (
     Catalog,
     CatalogDefinitionError,
     CatalogRef,
+    ExtensionGrant,
     FileCatalogSource,
     ManifestReader,
     PackageCatalogSource,
@@ -34,7 +37,9 @@ from pyxsd.catalog import (
     VerifiedResourceStore,
 )
 from pyxsd.extension_policy import ExtensionPolicy
+from pyxsd.relaxng import RelaxNGSchema
 from pyxsd.remote import RemoteResourcePolicy
+from pyxsd.schemaless.toml_values import encode_toml
 
 ENTRY_RESOURCE = "catalog:demo/resource/entry@1"
 IMPORTED_RESOURCE = "catalog:demo/resource/imported@1"
@@ -77,6 +82,7 @@ def resource_block(
     revision: str = "1",
     sha: str | None = None,
     byte_size: int | None = None,
+    media_type: str = "application/xml",
     extra: str = "",
 ) -> str:
     location = f"url = {url!r}" if url is not None else f"path = {path!r}"
@@ -84,7 +90,7 @@ def resource_block(
     return (
         f"[resources.{name}]\nrevision = {revision!r}\n{location}\n"
         f"sha256 = {sha or sha256(content).hexdigest()!r}\n"
-        f'media_type = "application/xml"\n{size}{extra}\n'
+        f"media_type = {media_type!r}\n{size}{extra}\n"
     )
 
 
@@ -487,16 +493,17 @@ def test_acquisition_rejects_invalid_ipv6_origin(monkeypatch):
     assert caught.value.path == ("origins", 0)
 
 
-def test_resolver_validation_and_deferred_compile_error(tmp_path, monkeypatch):
+def test_resolver_validation_and_local_base_uri_compile(tmp_path, monkeypatch):
+    catalog_xml = b'<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog"/>'
     valid = (
         HEADER
-        + resource_block("entry", path="assets/entry.xsd", content=ENTRY_XSD)
-        + resource_block(
-            "catalog",
-            url="https://schemas.example/catalog.xml",
-            content=b"<catalog/>",
+        + resource_block("entry", path="assets/entry.xsd", content=SIMPLE_XSD)
+        + resource_block("catalog", path="assets/catalog.xml", content=catalog_xml)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            'base_uri = "https://schemas.example/catalog.xml" }',
         )
-        + schema_block(resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1" }')
     ).encode()
     parsed = ManifestReader.read(valid, source_id="resolver.toml")
     record = next(item for item in parsed.records.values() if isinstance(item, SchemaRecord))
@@ -541,11 +548,12 @@ def test_resolver_validation_and_deferred_compile_error(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         valid,
-        {"assets/entry.xsd": ENTRY_XSD, "catalog.xml": b"<catalog/>"},
+        {"assets/entry.xsd": SIMPLE_XSD, "assets/catalog.xml": catalog_xml},
     )
     source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
-    with pytest.raises(CatalogDefinitionError, match=r"resolver|oasis"):
-        source.compile()
+    assert source.resolver == record.resolver
+    schema = source.compile()
+    assert not schema.parse(StringIO("<root>ok</root>")).report.has_errors
 
     with pytest.raises(CatalogDefinitionError) as caught:
         SchemaResolver("other", resource="resource/entry@1")
@@ -580,7 +588,7 @@ def test_resolver_reference_must_resolve(tmp_path):
 
 
 def test_unsupported_direct_compile_languages(tmp_path):
-    for language in ("rng", "rnc", "schematron", "nvdl", "json-schema"):
+    for language in ("schematron", "nvdl", "json-schema"):
         manifest = tmp_path / f"{language}.toml"
         manifest.write_bytes(
             (
@@ -594,24 +602,6 @@ def test_unsupported_direct_compile_languages(tmp_path):
         source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
         with pytest.raises(CatalogDefinitionError, match=r"language|supported"):
             source.compile()
-
-
-def test_compile_rejects_deferred_declared_extensions(tmp_path, monkeypatch):
-    manifest = (
-        HEADER
-        + resource_block("entry", path="assets/entry.xsd", content=ENTRY_XSD)
-        + resource_block("imported", path="assets/imported.xsd", content=IMPORTED_XSD)
-        + schema_block(
-            closure='["resource/entry@1", "resource/imported@1"]',
-            extensions='"declared"',
-        )
-    ).encode()
-    catalog, _ = package_catalog(tmp_path, monkeypatch, manifest, embedded_files())
-    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
-    grammar_only = source.compile()
-    assert not grammar_only.parse(StringIO(VALID_XML)).report.has_errors
-    with pytest.raises(CatalogDefinitionError, match="declared"):
-        source.compile(extensions="declared")
 
 
 def test_wrong_digest_and_size_fail_closed(tmp_path, monkeypatch):
@@ -1210,3 +1200,749 @@ def test_schema_fields_unknown_and_direct_constructor_validation():
             resource="resource/entry@1",
             binding={},
         )
+
+
+RNG_MAIN = b"""<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+  <include href="parts/one.rng"/>
+  <start><element name="root"><ref name="leaf"/></element></start>
+</grammar>
+"""
+RNG_ONE = b"""<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+  <include href="leaf.rng"/>
+  <define name="from-one"><text/></define>
+</grammar>
+"""
+RNG_LEAF = b"""<grammar xmlns="http://relaxng.org/ns/structure/1.0">
+  <define name="leaf"><text/></define>
+</grammar>
+"""
+RNC_MAIN = b'include "part.rnc"\nstart = element root { part }\n'
+RNC_PART = b"part = text\n"
+EXT_KEY = "demo:svg@1"
+CACHE_SCHEMA_ID = "catalog:demo/schema/cached@1"
+OASIS_CATALOG_NS = "urn:oasis:names:tc:entity:xmlns:xml:catalog"
+OASIS_ENTRY_XSD = ENTRY_XSD.replace(b"imported.xsd", b"https://lookup.invalid/types.xsd")
+OASIS_IMPORTED_URL = f"{ORIGIN}/schema/imported.xsd"
+OASIS_CATALOG_URL = f"{ORIGIN}/schema/catalog.xml"
+OASIS_CHILD_URL = f"{ORIGIN}/schema/child.xml"
+
+
+def _zip_bytes(members: dict[str, bytes]) -> bytes:
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _rect_builder(*, extra: bool = False) -> Extensions:
+    extensions = Extensions(collection="demo:svg", revision="1")
+
+    class RectMixin:
+        @operation
+        def area(self) -> int:
+            return 42
+
+        if extra:
+
+            @operation
+            def perimeter(self) -> int:
+                return 16
+
+    extensions.for_type("Rect", mixin=RectMixin)
+    return extensions
+
+
+XSD_RECT = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <xs:complexType name="Rect"/>
+  <xs:element name="root" type="Rect"/>
+</xs:schema>
+"""
+
+
+def _extension_entry(builder: Extensions, key: str = EXT_KEY, target: str = "schema/embedded@1"):
+    name, revision = key.split("@")
+    return {
+        "name": name.split(":")[1],
+        "revision": revision,
+        "target": target,
+        "binding": "xsd",
+        "supplier": "demo-dist",
+        "implementation_revision": "1",
+        "entry_point": "shapes",
+        "inventory": tomllib.loads(builder.describe().to_manifest()),
+    }
+
+
+def _write_declared_catalog(
+    directory: Path,
+    *,
+    schema_name: str = "embedded",
+    revision: str = "1",
+    builder: Extensions | None = None,
+    declare: bool = True,
+    grant_factory=None,
+    extra_manifest: str = "",
+) -> tuple[Catalog, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    builder = builder or _rect_builder()
+    (directory / "assets").mkdir(exist_ok=True)
+    (directory / "assets" / "entry.xsd").write_bytes(XSD_RECT)
+    payload = {
+        "collections": [_extension_entry(builder, target=f"schema/{schema_name}@{revision}")],
+        "defaults": [
+            {
+                "target": f"schema/{schema_name}@{revision}",
+                "keys": [EXT_KEY],
+            }
+        ],
+    }
+    body = (
+        HEADER
+        + encode_toml({"extensions": {"pyxsd.bindings.v1": payload}})
+        + resource_block("entry", path="assets/entry.xsd", content=XSD_RECT)
+        + f"[schemas.{schema_name}]\nrevision = {revision!r}\n"
+        + 'language = "xsd"\nresource = "resource/entry@1"\n'
+    )
+    if declare:
+        body += 'extensions = "declared"\n'
+    body += extra_manifest
+    manifest = directory / "catalog.toml"
+    manifest.write_text(body, encoding="utf-8")
+    source = FileCatalogSource(manifest)
+    catalog = Catalog.load([source])
+    if grant_factory is None:
+        return catalog, directory
+    grant = ExtensionGrant(catalog, EXT_KEY, factory=grant_factory)
+    return Catalog.load([source], extension_grants=(grant,)), directory
+
+
+def test_archive_relative_rng_includes_compile_offline(tmp_path):
+    archive_url = f"{ORIGIN}/archives/rng.zip"
+    members = {
+        "pkg/main.rng": RNG_MAIN,
+        "pkg/parts/one.rng": RNG_ONE,
+        "pkg/parts/leaf.rng": RNG_LEAF,
+    }
+    archive_bytes = _zip_bytes(members)
+    manifest = (
+        HEADER
+        + resource_block(
+            "archive",
+            url=archive_url,
+            content=archive_bytes,
+            media_type="application/zip",
+            extra='archive_entry = "pkg/main.rng"\n',
+        )
+        + '[schemas.embedded]\nrevision = "1"\nlanguage = "rng"\n'
+        + 'resource = "resource/archive@1"\n'
+        + 'acquisition = { origins = ["https://a.example"], max_response_bytes = 1048576 }\n'
+    )
+    path = tmp_path / "catalog.toml"
+    path.write_text(manifest, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(path)])
+    transport = FakeTransport({archive_url: response(archive_url, archive_bytes)})
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    views = source.fetch()
+    assert [str(view.record_id) for view in views] == ["catalog:demo/resource/archive@1"]
+    schema = source.compile()
+    assert isinstance(schema, RelaxNGSchema)
+    assert not schema.report.has_errors, [issue.message for issue in schema.report.issues]
+    assert schema.parse(StringIO("<root>hello</root>")).is_valid
+    assert not schema.parse(StringIO("<other/>")).is_valid
+    dependency_names = {
+        item.canonical_id.split("#", 1)[0].rsplit("/", 1)[-1] for item in schema.dependencies
+    }
+    assert {"main.rng", "one.rng", "leaf.rng"} <= dependency_names
+    assert transport.requests == [archive_url]
+
+
+def test_package_rnc_includes_compile_without_working_directory(tmp_path, monkeypatch):
+    manifest = (
+        HEADER
+        + resource_block("entry", path="assets/entry.rnc", content=RNC_MAIN)
+        + resource_block("part", path="assets/part.rnc", content=RNC_PART)
+        + '[schemas.embedded]\nrevision = "1"\nlanguage = "rnc"\n'
+        + 'resource = "resource/entry@1"\n'
+        + 'closure = ["resource/entry@1", "resource/part@1"]\n'
+    ).encode()
+    catalog, _ = package_catalog(
+        tmp_path,
+        monkeypatch,
+        manifest,
+        {"assets/entry.rnc": RNC_MAIN, "assets/part.rnc": RNC_PART},
+        zipped=True,
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    schema = source.compile()
+    assert isinstance(schema, RelaxNGSchema)
+    assert not schema.report.has_errors, [issue.message for issue in schema.report.issues]
+    assert schema.parse(StringIO("<root>hello</root>")).is_valid
+    assert not schema.parse(StringIO("<other/>")).is_valid
+
+
+def test_oasis_resolver_uses_resource_url_base_and_child_catalog(tmp_path):
+    root_catalog = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}"><nextCatalog catalog="child.xml"/></catalog>'
+    ).encode()
+    child_catalog = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}">'
+        '<uri name="https://lookup.invalid/types.xsd" uri="imported.xsd"/>'
+        "</catalog>"
+    ).encode()
+    manifest = (
+        HEADER
+        + resource_block("entry", url=ROOT_URL, content=OASIS_ENTRY_XSD)
+        + resource_block("catalog", url=OASIS_CATALOG_URL, content=root_catalog)
+        + resource_block("child", url=OASIS_CHILD_URL, content=child_catalog)
+        + resource_block("imported", url=OASIS_IMPORTED_URL, content=IMPORTED_XSD)
+        + schema_block(
+            closure=(
+                '["resource/entry@1", "resource/catalog@1", "resource/child@1", '
+                '"resource/imported@1"]'
+            ),
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1" }',
+            acquisition='{ origins = ["https://a.example"], max_response_bytes = 1048576 }',
+        )
+    )
+    path = tmp_path / "catalog.toml"
+    path.write_text(manifest, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(path)])
+    responses = {
+        url: response(url, content)
+        for url, content in (
+            (ROOT_URL, OASIS_ENTRY_XSD),
+            (OASIS_CATALOG_URL, root_catalog),
+            (OASIS_CHILD_URL, child_catalog),
+            (OASIS_IMPORTED_URL, IMPORTED_XSD),
+        )
+    }
+    transport = FakeTransport(responses)
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    source.fetch()
+    requested = list(transport.requests)
+    schema = source.compile()
+    assert transport.requests == requested
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+    assert schema.parse(StringIO(INVALID_XML)).report.has_errors
+
+
+def test_oasis_resolver_local_catalog_uses_declared_base_uri(tmp_path):
+    catalog_xml = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}">'
+        '<uri name="https://lookup.invalid/types.xsd" uri="imported.xsd"/>'
+        "</catalog>"
+    ).encode()
+    directory = tmp_path / "local"
+    directory.mkdir()
+    (directory / "entry.xsd").write_bytes(OASIS_ENTRY_XSD)
+    (directory / "catalog.xml").write_bytes(catalog_xml)
+    manifest = directory / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=OASIS_ENTRY_XSD)
+        + resource_block("catalog", path="catalog.xml", content=catalog_xml)
+        + resource_block("imported", url=OASIS_IMPORTED_URL, content=IMPORTED_XSD)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1", "resource/imported@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            'base_uri = "https://a.example/schema/catalog.xml" }',
+            acquisition='{ origins = ["https://a.example"], max_response_bytes = 1048576 }',
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport({OASIS_IMPORTED_URL: response(OASIS_IMPORTED_URL, IMPORTED_XSD)})
+    host = RemoteResourcePolicy(
+        transport=transport,
+        resolver=Resolver(),
+        allowed_origins=[ORIGIN],
+        allow_local_remote=True,
+    )
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    source.fetch()
+    assert transport.requests == [OASIS_IMPORTED_URL]
+    schema = source.compile()
+    assert transport.requests == [OASIS_IMPORTED_URL]
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+
+
+def test_oasis_resolver_validation_and_offline_failures_are_closed(tmp_path):
+    catalog_xml = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}">'
+        '<uri name="https://lookup.invalid/types.xsd" uri="https://unknown.invalid/types.xsd"/>'
+        "</catalog>"
+    ).encode()
+
+    missing_base = tmp_path / "missing-base"
+    missing_base.mkdir()
+    (missing_base / "entry.xsd").write_bytes(OASIS_ENTRY_XSD)
+    (missing_base / "catalog.xml").write_bytes(catalog_xml)
+    manifest = missing_base / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=OASIS_ENTRY_XSD)
+        + resource_block("catalog", path="catalog.xml", content=catalog_xml)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1" }',
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache-missing-base")
+    with pytest.raises(CatalogDefinitionError, match="base_uri"):
+        source.compile()
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "entry.xsd").write_bytes(OASIS_ENTRY_XSD)
+    (outside / "catalog.xml").write_bytes(catalog_xml)
+    outside_manifest = outside / "catalog.toml"
+    outside_manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=OASIS_ENTRY_XSD)
+        + resource_block("catalog", path="catalog.xml", content=catalog_xml)
+        + schema_block(
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            'base_uri = "https://a.example/schema/catalog.xml" }'
+        ),
+        encoding="utf-8",
+    )
+    outside_catalog = Catalog.load([FileCatalogSource(outside_manifest)])
+    outside_source = outside_catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache-outside")
+    with pytest.raises(CatalogDefinitionError, match=r"closure|declared"):
+        outside_source.compile()
+
+    remote_base_uri = (
+        HEADER
+        + resource_block("entry", url=ROOT_URL, content=OASIS_ENTRY_XSD)
+        + resource_block("catalog", url=OASIS_CATALOG_URL, content=catalog_xml)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            'base_uri = "https://a.example/schema/other.xml" }',
+        )
+    )
+    remote_path = tmp_path / "remote-base-uri.toml"
+    remote_path.write_text(remote_base_uri, encoding="utf-8")
+    remote_catalog = Catalog.load([FileCatalogSource(remote_path)])
+    remote_source = remote_catalog.schema_source(
+        SCHEMA_ID, cache_root=tmp_path / "cache-remote-base-uri"
+    )
+    with pytest.raises(CatalogDefinitionError, match="base_uri"):
+        remote_source.compile()
+
+    offline = tmp_path / "offline"
+    offline.mkdir()
+    (offline / "entry.xsd").write_bytes(OASIS_ENTRY_XSD)
+    (offline / "catalog.xml").write_bytes(catalog_xml)
+    offline_manifest = offline / "catalog.toml"
+    offline_manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=OASIS_ENTRY_XSD)
+        + resource_block("catalog", path="catalog.xml", content=catalog_xml)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            'base_uri = "https://a.example/schema/catalog.xml" }',
+        ),
+        encoding="utf-8",
+    )
+    offline_catalog = Catalog.load([FileCatalogSource(offline_manifest)])
+    offline_transport = FakeTransport({})
+    offline_host = RemoteResourcePolicy(
+        transport=offline_transport, resolver=Resolver(), allowed_origins=[ORIGIN]
+    )
+    offline_source = offline_catalog.schema_source(
+        SCHEMA_ID, cache_root=tmp_path / "cache-offline", remote_policy=offline_host
+    )
+    with pytest.raises(ResourceUnavailable):
+        offline_source.compile()
+    assert offline_transport.requests == []
+
+
+def test_declared_extensions_compile_only_when_explicitly_requested(tmp_path):
+    factory_calls: list[str] = []
+
+    def factory() -> Extensions:
+        factory_calls.append("factory")
+        return _rect_builder()
+
+    catalog, _ = _write_declared_catalog(tmp_path / "declared", grant_factory=factory)
+    cache = tmp_path / "cache-declared"
+    source = catalog.schema_source(SCHEMA_ID, cache_root=cache)
+    assert source.extensions == "declared"
+    assert factory_calls == []
+
+    grammar_only = source.compile()
+    assert factory_calls == []
+    assert not grammar_only.parse(StringIO("<root/>")).methods_at("/root").operations
+
+    declared = source.compile(extensions="declared")
+    assert factory_calls == ["factory"]
+    declared_doc = declared.parse(StringIO("<root/>"))
+    assert declared_doc.root.area() == 42
+    assert source.compile(extensions="declared") is declared
+    assert factory_calls == ["factory"]
+
+    disabled = source.compile(extensions="declared", extension_policy="off")
+    assert disabled is not declared
+    assert factory_calls == ["factory"]
+    assert not disabled.parse(StringIO("<root/>")).methods_at("/root").operations
+
+    explicit_policy = source.compile(extension_policy=ExtensionPolicy())
+    assert explicit_policy is not grammar_only
+    assert factory_calls == ["factory"]
+
+    declared_with_policy = source.compile(extensions="declared", extension_policy=ExtensionPolicy())
+    assert declared_with_policy.parse(StringIO("<root/>")).root.area() == 42
+    assert factory_calls == ["factory", "factory"]
+
+
+def test_declared_extensions_require_grant_without_inspection_import(tmp_path):
+    catalog, _ = _write_declared_catalog(tmp_path / "ungranted")
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache-ungranted")
+    selection = catalog.extension_selection(SCHEMA_ID)
+    assert selection.claims[0].blocked and not selection.claims[0].effective
+    schema = source.compile(extensions="declared")
+    assert not schema.parse(StringIO("<root/>")).methods_at("/root").operations
+    with pytest.raises(CatalogDefinitionError, match=r"blocked|grant"):
+        source.compile(
+            extensions="declared", extension_policy=ExtensionPolicy(collections=(EXT_KEY,))
+        )
+
+
+def test_declared_extension_selection_requires_schema_declaration(tmp_path):
+    catalog, _ = _write_declared_catalog(tmp_path / "undeclared", declare=False)
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache-undeclared")
+    grammar_only = source.compile()
+    assert not grammar_only.parse(StringIO("<root/>")).methods_at("/root").operations
+    with pytest.raises(CatalogDefinitionError, match=r"declare|declared"):
+        source.compile(extensions="declared")
+
+
+def _cache_catalog(
+    tmp_path: Path,
+    name: str,
+    *,
+    resolver_base: str = "https://a.example/schema/catalog.xml",
+    extra_extension: bool = False,
+    engine_settings: str = "",
+    binding: str = "",
+    revision: str = "1",
+) -> tuple[Catalog, Path]:
+    directory = tmp_path / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "assets").mkdir(exist_ok=True)
+    (directory / "assets" / "entry.xsd").write_bytes(XSD_RECT)
+    catalog_xml = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}">'
+        '<uri name="https://lookup.invalid/types.xsd" uri="catalog:demo/resource/entry@1"/>'
+        "</catalog>"
+    ).encode()
+    (directory / "assets" / "catalog.xml").write_bytes(catalog_xml)
+    schema_text = (
+        f'[schemas.cached]\nrevision = {revision!r}\nlanguage = "xsd"\n'
+        'resource = "resource/entry@1"\n'
+        'closure = ["resource/entry@1", "resource/catalog@1"]\n'
+        f'resolver = {{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+        f"base_uri = {resolver_base!r} }}\n"
+        'extensions = "declared"\n'
+    )
+    if engine_settings:
+        schema_text += f"engine_settings = {engine_settings}\n"
+    if binding:
+        schema_text += f"binding = {binding}\n"
+    builder = _rect_builder(extra=extra_extension)
+    payload = {
+        "collections": [_extension_entry(builder, target=f"schema/cached@{revision}")],
+        "defaults": [{"target": f"schema/cached@{revision}", "keys": [EXT_KEY]}],
+    }
+    manifest = (
+        HEADER
+        + encode_toml({"extensions": {"pyxsd.bindings.v1": payload}})
+        + resource_block("entry", path="assets/entry.xsd", content=XSD_RECT)
+        + resource_block("catalog", path="assets/catalog.xml", content=catalog_xml)
+        + schema_text
+    )
+    path = directory / "catalog.toml"
+    path.write_text(manifest, encoding="utf-8")
+    source = FileCatalogSource(path)
+    base_catalog = Catalog.load([source])
+    grant = ExtensionGrant(
+        base_catalog, EXT_KEY, factory=lambda: _rect_builder(extra=extra_extension)
+    )
+    catalog = Catalog.load([source], extension_grants=(grant,))
+    return catalog, directory
+
+
+@pytest.fixture
+def schema_sources(tmp_path):
+    shared_cache = tmp_path / "shared-cache"
+    base_catalog, _ = _cache_catalog(tmp_path, "base")
+    other_resolver_catalog, _ = _cache_catalog(
+        tmp_path, "other-resolver", resolver_base="https://b.example/schema/catalog.xml"
+    )
+    other_extension_catalog, _ = _cache_catalog(tmp_path, "other-extension", extra_extension=True)
+    other_engine_catalog, _ = _cache_catalog(
+        tmp_path, "other-engine", engine_settings='{ xsd_version = "1.0" }'
+    )
+    other_binding_catalog, _ = _cache_catalog(
+        tmp_path, "other-binding", binding='{ preset = "lax", facets = "off" }'
+    )
+    other_revision_catalog, _ = _cache_catalog(tmp_path, "other-revision", revision="2")
+    return SimpleNamespace(
+        base=base_catalog.schema_source(CACHE_SCHEMA_ID, cache_root=shared_cache),
+        base_catalog=base_catalog,
+        other_resolver=other_resolver_catalog.schema_source(
+            CACHE_SCHEMA_ID, cache_root=shared_cache
+        ),
+        other_extension=other_extension_catalog.schema_source(
+            CACHE_SCHEMA_ID, cache_root=shared_cache
+        ),
+        other_engine=other_engine_catalog.schema_source(CACHE_SCHEMA_ID, cache_root=shared_cache),
+        other_binding=other_binding_catalog.schema_source(CACHE_SCHEMA_ID, cache_root=shared_cache),
+        other_revision=other_revision_catalog.schema_source(
+            "catalog:demo/schema/cached@2", cache_root=shared_cache
+        ),
+    )
+
+
+def test_compile_cache_key_includes_resolver_and_extension_identity(schema_sources):
+    base = schema_sources.base.compile()
+    assert schema_sources.base.compile() is base
+    assert schema_sources.base.compile(fresh=True) is not base
+    assert schema_sources.other_resolver.compile() is not base
+    assert schema_sources.base.compile(extensions="declared") is not base
+    assert schema_sources.base.compile(extension_policy="off") is not base
+
+
+def test_compile_cache_key_separates_each_identity_component(schema_sources, tmp_path):
+    base = schema_sources.base.compile()
+    other_cache = schema_sources.base_catalog.schema_source(
+        CACHE_SCHEMA_ID, cache_root=tmp_path / "other-cache"
+    )
+    assert other_cache.compile() is not base
+    assert schema_sources.base.compile(allow_network=True) is not base
+    assert schema_sources.other_engine.compile() is not base
+    assert schema_sources.other_binding.compile() is not base
+    assert schema_sources.other_revision.compile() is not base
+    declared = schema_sources.base.compile(extensions="declared")
+    assert schema_sources.other_extension.compile(extensions="declared") is not declared
+    assert schema_sources.base.compile(extensions="declared") is declared
+    off = schema_sources.base.compile(extension_policy="off")
+    assert schema_sources.base.compile(extension_policy="off") is off
+    assert schema_sources.base.compile(extension_policy=ExtensionPolicy()) is not base
+
+
+def test_oasis_resolver_local_child_catalog_and_catalog_id_target(tmp_path):
+    directory = tmp_path / "local-child"
+    directory.mkdir()
+    (directory / "entry.xsd").write_bytes(OASIS_ENTRY_XSD)
+    (directory / "imported.xsd").write_bytes(IMPORTED_XSD)
+    root_catalog = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}"><nextCatalog catalog="child.xml"/></catalog>'
+    ).encode()
+    child_catalog = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}">'
+        '<uri name="https://lookup.invalid/types.xsd" '
+        'uri="catalog:demo/resource/imported@1"/>'
+        "</catalog>"
+    ).encode()
+    (directory / "catalog.xml").write_bytes(root_catalog)
+    (directory / "child.xml").write_bytes(child_catalog)
+    manifest = directory / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=OASIS_ENTRY_XSD)
+        + resource_block("imported", path="imported.xsd", content=IMPORTED_XSD)
+        + resource_block("catalog", path="catalog.xml", content=root_catalog)
+        + resource_block("child", path="child.xml", content=child_catalog)
+        + schema_block(
+            closure=(
+                '["resource/entry@1", "resource/catalog@1", "resource/child@1", '
+                '"resource/imported@1"]'
+            ),
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            f"base_uri = {(directory / 'catalog.xml').as_uri()!r} }}",
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    schema = source.compile()
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+    assert schema.parse(StringIO(INVALID_XML)).report.has_errors
+
+    relative_manifest = directory / "relative.toml"
+    relative_catalog = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}">'
+        '<uri name="https://lookup.invalid/types.xsd" uri="imported.xsd"/>'
+        "</catalog>"
+    ).encode()
+    (directory / "relative-catalog.xml").write_bytes(relative_catalog)
+    relative_manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=OASIS_ENTRY_XSD)
+        + resource_block("imported", path="imported.xsd", content=IMPORTED_XSD)
+        + resource_block("catalog", path="relative-catalog.xml", content=relative_catalog)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1", "resource/imported@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            f"base_uri = {(directory / 'relative-catalog.xml').as_uri()!r} }}",
+        ),
+        encoding="utf-8",
+    )
+    relative = Catalog.load([FileCatalogSource(relative_manifest)])
+    relative_source = relative.schema_source(SCHEMA_ID, cache_root=tmp_path / "relative-cache")
+    relative_schema = relative_source.compile()
+    assert not relative_schema.parse(StringIO(VALID_XML)).report.has_errors
+    assert relative_schema.parse(StringIO(INVALID_XML)).report.has_errors
+
+
+def test_oasis_resolver_missing_child_catalog_fails_closed(tmp_path):
+    directory = tmp_path / "missing-child"
+    directory.mkdir()
+    root_catalog = (
+        f'<catalog xmlns="{OASIS_CATALOG_NS}"><nextCatalog catalog="child.xml"/></catalog>'
+    ).encode()
+    (directory / "entry.xsd").write_bytes(OASIS_ENTRY_XSD)
+    (directory / "catalog.xml").write_bytes(root_catalog)
+    manifest = directory / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=OASIS_ENTRY_XSD)
+        + resource_block("catalog", path="catalog.xml", content=root_catalog)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            f"base_uri = {(directory / 'catalog.xml').as_uri()!r} }}",
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    with pytest.raises(CatalogDefinitionError, match=r"not available|understandable"):
+        source.compile()
+
+
+@pytest.mark.parametrize("base_uri", ["relative.xml", "https://[::1/catalog.xml"])
+def test_oasis_local_resolver_base_uri_must_be_absolute(tmp_path, base_uri):
+    directory = tmp_path / f"invalid-base-{len(base_uri)}"
+    directory.mkdir()
+    catalog_xml = f'<catalog xmlns="{OASIS_CATALOG_NS}"/>'.encode()
+    (directory / "entry.xsd").write_bytes(SIMPLE_XSD)
+    (directory / "catalog.xml").write_bytes(catalog_xml)
+    manifest = directory / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=SIMPLE_XSD)
+        + resource_block("catalog", path="catalog.xml", content=catalog_xml)
+        + schema_block(
+            closure='["resource/entry@1", "resource/catalog@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/catalog@1", '
+            f"base_uri = {base_uri!r} }}",
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    with pytest.raises(CatalogDefinitionError, match="absolute"):
+        source.compile()
+
+
+def test_compile_cache_key_separates_extension_suppliers(tmp_path):
+    def factory(area: int):
+        def build() -> Extensions:
+            extensions = Extensions(collection="demo:svg", revision="1")
+
+            class RectMixin:
+                @operation
+                def area(self) -> int:
+                    return area
+
+            extensions.for_type("Rect", mixin=RectMixin)
+            return extensions
+
+        return build
+
+    first_factory = factory(42)
+    second_factory = factory(7)
+    directory = tmp_path / "same-catalog"
+    first_catalog, _ = _write_declared_catalog(
+        directory, builder=first_factory(), grant_factory=first_factory
+    )
+    second_catalog, _ = _write_declared_catalog(
+        directory, builder=second_factory(), grant_factory=second_factory
+    )
+    cache = tmp_path / "shared-supplier-cache"
+    first = first_catalog.schema_source(SCHEMA_ID, cache_root=cache)
+    second = second_catalog.schema_source(SCHEMA_ID, cache_root=cache)
+    first_schema = first.compile(extensions="declared")
+    second_schema = second.compile(extensions="declared")
+    assert first_schema is not second_schema
+    assert first_schema.parse(StringIO("<root/>")).root.area() == 42
+    assert second_schema.parse(StringIO("<root/>")).root.area() == 7
+
+
+def test_local_parse_capacity_uses_computed_store_capacity(tmp_path):
+    from pyxsd.catalog.schema_source import _SchemaResourcePolicy
+
+    capacity = ResourceLimits().source_bytes + 1024
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=SIMPLE_XSD, byte_size=capacity)
+        + schema_block(),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    closure = source.closure
+    effective, limits = source._effective_remote_policy(closure, require_acquisition=False)
+    assert limits.source_bytes == capacity
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "store-cache"), limits)
+    policy = _SchemaResourcePolicy(
+        catalog,
+        effective,
+        store=store,
+        closure=closure,
+        schema_id=source.record.id,
+    )
+    assert policy._local_parse_policy.limits.response_bytes == capacity
+
+
+@pytest.mark.parametrize(
+    ("language", "settings", "match"),
+    [
+        ("xsd", '{ xsd_version = "2.0" }', "xsd_version"),
+        ("xsd", "{ xsd_version = 1 }", "option"),
+        ("xsd", "{ unknown = true }", "option"),
+        ("rng", '{ xsd_version = "1.0" }', "unsupported"),
+    ],
+)
+def test_engine_settings_validate_per_language(tmp_path, language, settings, match):
+    directory = tmp_path / f"settings-{language}-{len(settings)}"
+    directory.mkdir()
+    (directory / "entry.xsd").write_bytes(ENTRY_XSD)
+    manifest = directory / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=ENTRY_XSD)
+        + f'[schemas.embedded]\nrevision = "1"\nlanguage = {language!r}\n'
+        + 'resource = "resource/entry@1"\n'
+        + f"engine_settings = {settings}\n",
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    with pytest.raises(CatalogDefinitionError, match=match) as caught:
+        source.compile()
+    assert caught.value.path is not None
+    assert caught.value.path[0] == "engine_settings"

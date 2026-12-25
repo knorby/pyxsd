@@ -233,11 +233,6 @@ entry_point = "demo:p"
 capabilities = ["convert"]
 requirements = [{{ kind = "python", distribution = "demo" }}]
 
-[implementations.i]
-revision = "1"
-formula = "formula/f@1"
-steps = ["transform/t@1"]
-
 [requirements.req1]
 revision = "1"
 layer = "python"
@@ -1576,7 +1571,7 @@ def test_selections_valid_variants_and_policy_round_trip(tmp_path):
             },
             {"owner": "profile/p", "binding": "doc", "policy": {"collections": ["demo:c1@1"]}},
             {"owner": "profile/p@1", "action": "inner", "policy": {}},
-            {"owner": "implementation/i@1", "action": "step", "policy": {}},
+            {"owner": "profile/p@1", "action": "other-check", "policy": {}},
         ],
     }
     cat = load_with_ns(tmp_path, payload, aliases={"profile/p": "profile/p@1"})
@@ -1598,11 +1593,7 @@ def test_selections_valid_variants_and_policy_round_trip(tmp_path):
     assert defaults_sel.policy.operations == "auto"
     assert defaults_sel.policy.extension_validation == "report"
 
-    assert len(cat.extension_index.selections_for("catalog:demo/profile/p@1")) == 3
-    assert (
-        len(cat.extension_index.selections_for(CatalogId.parse("catalog:demo/implementation/i@1")))
-        == 1
-    )
+    assert len(cat.extension_index.selections_for("catalog:demo/profile/p@1")) == 4
     assert cat.extension_index.selections_for("catalog:demo/profile/none@1") == ()
 
     # Binding matches bind action ID ("bind-doc") as well as name ("doc").
@@ -1704,14 +1695,14 @@ def test_selections_errors(tmp_path):
         f"{BASE_PTR}/selections/0/policy/collections/0",
         "target",
     )
-    # Implementation owner policy collections are resolved against index too.
+    # Profile owner policy collections are resolved against index too.
     fail_catalog(
         tmp_path,
         {
             "selections": [
                 {
-                    "owner": "implementation/i@1",
-                    "action": "step",
+                    "owner": "profile/p@1",
+                    "action": "other-check",
                     "policy": {"collections": ["demo:missing@1"]},
                 }
             ],

@@ -61,6 +61,11 @@ FORMAT = FormatRef(
     catalog_id="catalog:demo/format/data@1",
     representation="xdm-document",
 )
+CONVERTED = FormatRef(
+    "application/octet-stream",
+    catalog_id="catalog:demo/format/converted@1",
+    representation="xdm-document",
+)
 KEY = "demo:svg@1"
 
 
@@ -142,8 +147,16 @@ def _catalog(
         '[formulas.f]\nrevision = "1"', '[formulas.f]\nprofile = "profile/p@1"\nrevision = "1"'
     )
     text = text.replace(
-        'steps = ["transform/t@1"]',
-        'steps = ["transform/t@1"]\nmodes = [{transport = "in-process"}]',
+        '[formulas.f]\nprofile = "profile/p@1"\nrevision = "1"\n'
+        'input = "format/data@1"\noutput = "format/data@1"',
+        '[formulas.f]\nprofile = "profile/p@1"\nrevision = "1"\n'
+        'input = "format/data@1"\noutput = "format/converted@1"',
+    )
+    text = text.replace(
+        '[transforms.t]\nrevision = "1"\ninput = "format/data@1"\noutput = "format/data@1"',
+        '[formats.converted]\nrevision = "1"\nrepresentation = "xdm-document"\n\n'
+        '[transforms.t]\nrevision = "1"\n'
+        'input = "format/data@1"\noutput = "format/converted@1"',
     )
     root = tmp_path / f"case-{len(list(tmp_path.glob('case-*')))}"
     root.mkdir()
@@ -598,10 +611,9 @@ def test_extended_formula_route_blocks_before_renderer(tmp_path):
     enforce = ExtensionPolicy(collections=(KEY,), extension_validation="enforce")
     (route,) = pipeline.routes(
         document,
-        FORMAT,
+        CONVERTED,
         source=FORMAT,
         formula="catalog:demo/formula/f@1",
-        implementation="catalog:demo/implementation/i@1",
         extension_policy=enforce,
     ).available
     result = pipeline.run_route(route, document, extension_policy=enforce)

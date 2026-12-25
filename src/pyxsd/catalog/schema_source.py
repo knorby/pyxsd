@@ -5,10 +5,11 @@ from __future__ import annotations
 import copy
 import os
 import posixpath
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import Element
 
 from pyxsd.binding import ParseModes
@@ -17,8 +18,10 @@ from pyxsd.catalog.errors import (
     CatalogDefinitionError,
     ResourceUnavailable,
 )
+from pyxsd.catalog.extension_resolution import ResolvedExtensions
 from pyxsd.catalog.ids import CatalogRef
-from pyxsd.catalog.policy import CatalogResourcePolicy
+from pyxsd.catalog.oasis import XmlCatalog, XmlCatalogResolver
+from pyxsd.catalog.policy import CatalogResourcePolicy, _LocationResolver
 from pyxsd.catalog.records import (
     ResourceRecord,
     SchemaAcquisition,
@@ -47,6 +50,9 @@ from pyxsd.schema import Schema
 __all__ = ["SchemaSource"]
 
 _Origin = tuple[str, str, int]
+_CompiledSchema = Schema | RelaxNGSchema
+_COMPILE_CACHE: dict[tuple[object, ...], _CompiledSchema] = {}
+_COMPILE_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -153,21 +159,22 @@ class SchemaSource:
 
         ``allow_network=True`` is the explicit convenience that fetches the
         closure first and then compiles offline; the default never attempts
-        network access. ``fresh=True`` bypasses process caching (caching is
-        added by the later schema-cache work). ``extensions`` accepts ``None``
+        network access. ``fresh=True`` bypasses a cached process-local result
+        and recompiles from verified bytes. ``extensions`` accepts ``None``
         for grammar-only compilation, a caller-supplied ``Extensions`` builder,
         or ``"declared"`` for the catalog's declared default selection;
-        ``extension_policy="off"`` selects grammar-only policy.
-
-        Task 8 supports direct XSD compilation only; RELAX NG languages,
-        declarative OASIS resolvers, and ``"declared"`` extension selection are
-        rejected clearly until their owning work implements them.
+        ``extension_policy="off"`` selects grammar-only policy and overrides a
+        declared selection without importing a supplier. Private caller
+        builders bypass shared process caching. Supported languages are XSD,
+        RELAX NG XML, and compact RELAX NG. A declared OASIS resolver is built
+        from its pinned closure resource, using the resource URL or a declared
+        local ``base_uri`` as the resolver base.
 
         :raises TypeError: A flag, extension builder, or policy has an invalid
             type.
         :raises CatalogDefinitionError: The language, resolver, extension
-            selection, binding, or a relative dependency is unsupported or
-            undeclared.
+            selection, binding, engine settings, or a relative dependency is
+            unsupported or undeclared.
         :raises ResourceUnavailable: A remote acquisition policy is missing or
             verified bytes are not cached offline.
         :raises ResourceVerificationError: Resource bytes violate a pin or limit.
@@ -188,42 +195,175 @@ class SchemaSource:
             elif not isinstance(extension_policy, ExtensionPolicy):
                 raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
         record = self._record
-        if record.language != "xsd":
+        if record.language not in ("xsd", "rng", "rnc"):
             raise CatalogDefinitionError(
                 f"schema {record.id} language {record.language!r} is not supported "
-                "for direct compilation; supported language is xsd"
+                "for direct compilation; supported languages are xsd, rng, and rnc"
             )
-        if record.resolver is not None:
-            raise CatalogDefinitionError(
-                f"schema {record.id} declarative resolver {record.resolver.kind!r} "
-                "is not supported for direct compilation"
+        xsd_version = _xsd_version(record)
+
+        declared_override = extensions == "declared" and extension_policy == "off"
+        selection = None
+        if extensions == "declared" and not declared_override:
+            if record.extensions != "declared":
+                raise CatalogDefinitionError(
+                    f"schema {record.id} does not declare extensions; "
+                    "a declared extension selection requires extensions = 'declared' in the record"
+                )
+            selection = self._catalog.extension_selection(
+                record.id, extension_policy=extension_policy
             )
-        if extensions == "declared":
-            raise CatalogDefinitionError(
-                f"schema {record.id} declared extension selection is not supported "
-                "for direct compilation"
+            extension_key: tuple[object, ...] | None = (
+                "declared",
+                _extension_policy_key(extension_policy),
+                _selection_key(self._catalog, selection),
             )
+        elif isinstance(extensions, Extensions):
+            extension_key = None
+        elif declared_override:
+            extension_key = ("declared-off", _extension_policy_key(extension_policy))
+        else:
+            extension_key = ("grammar", _extension_policy_key(extension_policy))
+
         if allow_network:
             self.fetch()
         closure = self.closure
         effective, limits = self._effective_remote_policy(closure, require_acquisition=False)
-        store = VerifiedResourceStore(ResourceCache(self._cache_root), limits)
         entry = cast(ResourceRecord, self._catalog.resolve(record.resource))
-        policy = _SchemaResourcePolicy(
+        resolver_info = self._resolver_info(record, closure)
+        resolver = record.resolver
+        cache_key: tuple[object, ...] | None = None
+        if extension_key is not None:
+            cache_key = (
+                "schema-source-v1",
+                str(record.id),
+                record.provenance,
+                record.language,
+                _native_key(record.engine_settings),
+                _binding_key(record.binding),
+                tuple(_resource_key(item) for item in closure),
+                str(self._cache_root),
+                allow_network,
+                resolver.kind if resolver is not None else None,
+                _resolver_key(resolver_info),
+                extension_key,
+                _remote_policy_key(effective, limits),
+            )
+            if not fresh:
+                with _COMPILE_CACHE_LOCK:
+                    cached = _COMPILE_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+
+        store = VerifiedResourceStore(ResourceCache(self._cache_root), limits)
+        base_policy = _SchemaResourcePolicy(
             self._catalog,
             effective,
             store=store,
             closure=closure,
             schema_id=record.id,
         )
-        mode = record.binding.to_policy() if record.binding is not None else ParseModes.NAMESPACED
-        return Schema.compile(
-            str(entry.id),
-            mode=mode,
-            resource_policy=policy,
-            extensions=extensions if isinstance(extensions, Extensions) else None,
-            extension_policy=extension_policy,
-        )
+        policy = base_policy
+        if resolver_info is not None:
+            location_resolver = self._build_location_resolver(resolver_info, base_policy)
+            policy = _SchemaResourcePolicy(
+                self._catalog,
+                effective,
+                store=store,
+                closure=closure,
+                schema_id=record.id,
+                location_resolver=location_resolver,
+            )
+
+        builder: Extensions | None
+        effective_policy: ExtensionPolicy | Literal["off"] | None
+        if isinstance(extensions, Extensions):
+            builder = extensions
+            effective_policy = extension_policy
+        elif extensions == "declared":
+            if declared_override:
+                builder = None
+                effective_policy = "off"
+            else:
+                builder = self._catalog.extensions_for(record.id, extension_policy=extension_policy)
+                effective_policy = None
+        else:
+            builder = None
+            effective_policy = extension_policy
+
+        if record.language == "xsd":
+            mode = (
+                record.binding.to_policy() if record.binding is not None else ParseModes.NAMESPACED
+            )
+            compiled: _CompiledSchema = Schema.compile(
+                str(entry.id),
+                mode=mode,
+                xsd_version=cast(Literal["1.0", "1.1"], xsd_version or "1.1"),
+                resource_policy=policy,
+                extensions=builder,
+                extension_policy=effective_policy,
+            )
+        else:
+            compiled = RelaxNGSchema.compile(
+                str(entry.id),
+                syntax="xml" if record.language == "rng" else "compact",
+                resource_policy=policy,
+                extensions=builder,
+                extension_policy=effective_policy,
+            )
+        if cache_key is not None:
+            with _COMPILE_CACHE_LOCK:
+                _COMPILE_CACHE[cache_key] = compiled
+        return compiled
+
+    def _resolver_info(
+        self, record: SchemaRecord, closure: tuple[ResourceRecord, ...]
+    ) -> tuple[ResourceRecord, str] | None:
+        resolver = record.resolver
+        if resolver is None:
+            return None
+        resolved = cast(ResourceRecord, self._catalog.resolve(cast(CatalogRef, resolver.resource)))
+        if str(resolved.id) not in {str(item.id) for item in closure}:
+            raise CatalogDefinitionError(
+                f"resolver resource {resolved.id} is not declared in schema {record.id} closure",
+                path=("resolver", "resource"),
+            )
+        if resolved.url is not None:
+            if resolver.base_uri is not None:
+                raise CatalogDefinitionError(
+                    "resolver base_uri applies only to a local-path resolver resource",
+                    path=("resolver", "base_uri"),
+                )
+            return resolved, resolved.url
+        base_uri = resolver.base_uri
+        if base_uri is None:
+            raise CatalogDefinitionError(
+                f"local resolver resource {resolved.id} requires an absolute declared base_uri",
+                path=("resolver", "base_uri"),
+            )
+        try:
+            absolute = bool(urlsplit(base_uri).scheme)
+        except ValueError:
+            absolute = False
+        if not absolute:
+            raise CatalogDefinitionError(
+                "resolver base_uri must be an absolute URI", path=("resolver", "base_uri")
+            )
+        return resolved, base_uri
+
+    def _build_location_resolver(
+        self,
+        resolver_info: tuple[ResourceRecord, str],
+        base_policy: _SchemaResourcePolicy,
+    ) -> XmlCatalogResolver:
+        resolver_record, base_uri = resolver_info
+        root_data = base_policy.read(str(resolver_record.id), base=None, purpose="schema")
+        root_catalog = XmlCatalog.parse(root_data.content, uri=base_uri)
+
+        def load(uri: str) -> bytes:
+            return _resolver_child_bytes(base_policy, uri)
+
+        return XmlCatalogResolver(root_catalog, loader=load)
 
     def _effective_remote_policy(
         self,
@@ -233,7 +373,14 @@ class SchemaSource:
     ) -> tuple[RemoteResourcePolicy, ResourceLimits]:
         remote_records = [record for record in closure if record.url is not None]
         if not remote_records:
-            return RemoteResourcePolicy(), ResourceLimits()
+            local_size = max(
+                (record.byte_size or 0 for record in closure),
+                default=0,
+            )
+            default_source_limit = ResourceLimits().source_bytes
+            return RemoteResourcePolicy(), ResourceLimits(
+                source_bytes=max(default_source_limit, local_size)
+            )
         acquisition = self._record.acquisition
         if require_acquisition:
             missing = []
@@ -332,6 +479,158 @@ class SchemaSource:
         return effective, ResourceLimits(source_bytes=source_bytes)
 
 
+def _resolver_child_bytes(policy: _SchemaResourcePolicy, uri: str) -> bytes:
+    record = policy._resolver_records.get(uri)
+    if record is None:
+        raise KeyError(uri)
+    base = record.url if record.url is not None else None
+    return policy.read(str(record.id), base=base, purpose="schema").content
+
+
+def _xsd_version(record: SchemaRecord) -> str | None:
+    settings = record.engine_settings
+    if record.language != "xsd":
+        if settings:
+            name = next(iter(settings))
+            raise CatalogDefinitionError(
+                f"{record.language}: unsupported schema option {name!r}",
+                path=("engine_settings", name),
+            )
+        return None
+    version = "1.1"
+    for name, value in settings.items():
+        if name != "xsd_version" or type(value) is not str:
+            raise CatalogDefinitionError(
+                f"xsd: unsupported or mistyped schema option {name!r}",
+                path=("engine_settings", name),
+            )
+        if value not in ("1.0", "1.1"):
+            raise CatalogDefinitionError(
+                "xsd_version must be '1.0' or '1.1'", path=("engine_settings", name)
+            )
+        version = value
+    return version
+
+
+def _resource_key(record: ResourceRecord) -> tuple[object, ...]:
+    return (
+        str(record.id),
+        record.sha256,
+        record.byte_size,
+        record.url,
+        record.path,
+        record.archive_entry,
+        record.entry_sha256,
+        record.media_type,
+        record.provenance,
+    )
+
+
+def _resolver_key(
+    info: tuple[ResourceRecord, str] | None,
+) -> tuple[object, ...] | None:
+    if info is None:
+        return None
+    record, base_uri = info
+    return (base_uri, _resource_key(record))
+
+
+def _binding_key(binding: SchemaBinding | None) -> tuple[object, ...] | None:
+    if binding is None:
+        return None
+    return (binding.preset, tuple(sorted(binding.overrides.items())))
+
+
+def _native_key(value: object) -> str:
+    return repr(value)
+
+
+def _extension_policy_key(
+    policy: ExtensionPolicy | Literal["off"] | None,
+) -> tuple[object, ...]:
+    if policy is None:
+        return ("none",)
+    if isinstance(policy, str):
+        return ("off",)
+    return (
+        "policy",
+        policy.operations,
+        policy.extension_validation,
+        policy.collections if isinstance(policy.collections, str) else tuple(policy.collections),
+        policy.operation_ids,
+        policy.rule_ids,
+        policy.exclude,
+        policy._required_operations,
+        policy._required_rule_selections,
+    )
+
+
+def _selection_key(catalog: Catalog, selection: ResolvedExtensions) -> tuple[object, ...]:
+    resolved = selection
+    return (
+        str(resolved.target),
+        resolved.binding,
+        _extension_policy_key(resolved.policy),
+        tuple(
+            (
+                collection.key,
+                collection.implementation_revision,
+                collection.supplier,
+                collection.entry_point,
+                collection.inventory_sha256,
+                collection.provenance,
+                catalog._extension_grants[collection.key].entry_point_value,
+                id(catalog._extension_grants[collection.key].factory),
+            )
+            for collection in resolved.collections
+        ),
+        tuple(
+            (
+                claim.collection.key,
+                claim.selected,
+                claim.authorized,
+                claim.effective,
+                claim.blocked,
+                claim.reason,
+            )
+            for claim in resolved.claims
+        ),
+        tuple(str(owner) for owner in resolved.owners),
+        resolved.action,
+        resolved.overlay_sha256,
+        tuple(str(item) for item in resolved.implementations),
+    )
+
+
+def _remote_policy_key(
+    effective: RemoteResourcePolicy, limits: ResourceLimits
+) -> tuple[object, ...]:
+    remote = effective.limits
+    return (
+        tuple(sorted(effective.allowed_origins)),
+        effective.allow_remote_hints,
+        effective.allow_local_remote,
+        effective.allow_private_addresses,
+        remote.response_bytes,
+        remote.closure_bytes,
+        remote.resources,
+        remote.depth,
+        remote.redirects,
+        remote.connect_timeout,
+        remote.read_timeout,
+        remote.request_seconds,
+        remote.xml_depth,
+        remote.xml_elements,
+        limits.source_bytes,
+        limits.member_bytes,
+        limits.max_entries,
+        limits.total_bytes,
+        limits.expansion_ratio,
+        limits.max_materialized_files,
+        limits.fetch_timeout,
+    )
+
+
 def _new_schema_source(
     catalog: Catalog,
     record: SchemaRecord,
@@ -377,6 +676,7 @@ class _SchemaResourcePolicy(CatalogResourcePolicy):
 
     _package_records: dict[str, ResourceRecord]
     _local_records: dict[str, ResourceRecord]
+    _resolver_records: dict[str, ResourceRecord]
     _closure_records: tuple[ResourceRecord, ...]
     _closure_ids: frozenset[str]
     _local_parse_policy: RemoteResourcePolicy
@@ -390,28 +690,39 @@ class _SchemaResourcePolicy(CatalogResourcePolicy):
         store: VerifiedResourceStore,
         closure: tuple[ResourceRecord, ...],
         schema_id: object,
+        location_resolver: _LocationResolver | None = None,
     ) -> None:
         super().__init__(
             catalog,
             policy,
             store=store,
             fetch_mode=FetchMode.OFFLINE,
+            location_resolver=location_resolver,
         )
         package_records: dict[str, ResourceRecord] = {}
         local_records: dict[str, ResourceRecord] = {}
+        resolver_records: dict[str, ResourceRecord] = {str(record.id): record for record in closure}
         for record in closure:
-            if record.path is None or record.provenance is None:
+            if record.url is not None:
+                resolver_records[record.url] = record
                 continue
+            assert record.path is not None and record.provenance is not None
             package = _package_path(record.path, record.provenance)
             if package is not None:
-                package_records[_package_source(package, record.path)] = record
+                source = _package_source(package, record.path)
+                package_records[source] = record
+                resolver_records[source] = record
                 continue
-            local_records[store.local_path(record, provenance=record.provenance)] = record
+            path = store.local_path(record, provenance=record.provenance)
+            local_records[path] = record
+            resolver_records[path] = record
+            resolver_records[Path(path).as_uri()] = record
         object.__setattr__(self, "_package_records", package_records)
         object.__setattr__(self, "_local_records", local_records)
+        object.__setattr__(self, "_resolver_records", resolver_records)
         object.__setattr__(self, "_closure_records", closure)
         object.__setattr__(self, "_closure_ids", frozenset(str(record.id) for record in closure))
-        local_capacity = ResourceLimits().source_bytes
+        local_capacity = store.limits.source_bytes
         local_limits = replace(
             policy.limits,
             response_bytes=max(policy.limits.response_bytes, local_capacity),
@@ -424,7 +735,22 @@ class _SchemaResourcePolicy(CatalogResourcePolicy):
         )
         object.__setattr__(self, "_schema_id", schema_id)
 
+    def _candidate(self, location: str) -> str | None:
+        if location in self._resolver_records:
+            return None
+        return super()._candidate(location)
+
+    def _pyxsd_dependency_base(self, containing_id: str) -> str | None:
+        if containing_id.startswith("package:") or classify_resource(containing_id).kind == "local":
+            return containing_id
+        return super()._pyxsd_dependency_base(containing_id)
+
     def _declared_record(self, location: str) -> ResourceRecord | None:
+        if location.startswith("file:"):
+            location = str(Path(unquote(urlsplit(location).path)).resolve())
+        local = self._local_records.get(location)
+        if local is not None:
+            return local
         matches = [record for record in self._closure_records if record.url == location]
         if matches:
             return min(matches, key=lambda record: str(record.id))

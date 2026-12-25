@@ -472,12 +472,6 @@ revision = "1"
 profile = "profile/check@1"
 input = "format/drawing@1"
 output = "format/xhtml@1"
-
-[implementations.to-xhtml]
-revision = "1"
-formula = "formula/render@1"
-steps = ["transform/to-xhtml@1"]
-modes = [{{ transport = "in-process" }}]
 """
     )
 

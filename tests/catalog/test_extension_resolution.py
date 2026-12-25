@@ -674,29 +674,19 @@ def test_no_factory_runs_when_the_collection_has_no_enabled_behavior():
 @pytest.mark.parametrize(
     "problem",
     [
-        "action",
-        "target",
         "binding",
-        "alternative",
-        "wrong-path",
         "overlay",
         "same-overlay",
+        "other-action",
+        "path",
         None,
     ],
 )
-def test_implementation_policy_is_scoped_to_its_profile_action(problem):
+def test_profile_policy_is_scoped_to_its_profile_action(problem):
     from pyxsd.catalog import ActionSpec, CatalogId, ExtensionScope, ProfileOverlay, ReplaceAction
 
-    implementation = "catalog:demo/implementation/i@1"
-    other = "catalog:demo/implementation/unrelated@1"
-    row = {"owner": implementation, "binding": "doc", "policy": {"collections": [KEY]}}
+    row = {"owner": PROFILE, "binding": "doc", "policy": {"collections": [KEY]}}
     payload = data(selections=(row,))
-    if problem == "action":
-        row.pop("binding")
-        row["action"] = "doc"  # Port names are only allowed in the binding field.
-    if problem == "target":
-        row.pop("binding")
-        row["action"] = "other-check"
     if problem == "binding":
         row["policy"]["collections"] = ["demo:xml@1"]
         payload["collections"].append(
@@ -706,21 +696,7 @@ def test_implementation_policy_is_scoped_to_its_profile_action(problem):
                 inventory={"operations": []},
             )
         )
-    text = manifest_text(payload).replace(
-        '[formulas.f]\nrevision = "1"', f'[formulas.f]\nrevision = "1"\nprofile = "{PROFILE}"'
-    )
-    text += """
-[formulas.unrelated]
-revision = "1"
-input = "format/data@1"
-output = "format/data@1"
-
-[implementations.unrelated]
-revision = "1"
-formula = "formula/unrelated@1"
-steps = ["transform/t@1"]
-"""
-    sources = [Source({SOURCE: text})]
+    sources = [Source({SOURCE: manifest_text(payload)})]
     reviewed = Catalog.load(sources)
     catalog = Catalog.load(sources, extension_grants=(grant(reviewed, builder),))
     profile = CatalogId.parse(PROFILE)
@@ -736,26 +712,25 @@ steps = ["transform/t@1"]
         ).apply(catalog.get(profile))
     if problem == "same-overlay":
         profile = ProfileOverlay(profile, (), overlay_id="noop").apply(catalog.get(profile))
-    path = (CatalogId.parse(other if problem == "alternative" else implementation),)
-    if problem == "wrong-path":
-        path += (CatalogId.parse(other),)
-    scope = ExtensionScope(profile, "doc", path)
+    path = (CatalogId.parse(PROFILE),) if problem == "path" else ()
+    scope = ExtensionScope(profile, "doc" if problem != "other-action" else "other-check", path)
     if problem in (None, "same-overlay"):
         selected = catalog.extension_selection(scope)
-        assert tuple(map(str, selected.owners)) == (PROFILE, implementation)
-        assert tuple(map(str, selected.implementations)) == (implementation,)
+        assert tuple(map(str, selected.owners)) == (PROFILE,)
+        assert selected.implementations == ()
         assert selected.action == "check"
         assert selected.policy.collections == (KEY,)
+    elif problem == "other-action":
+        selected = catalog.extension_selection(scope)
+        assert selected.collections == ()
+        assert selected.action == "other-check"
     else:
         with pytest.raises(
             CatalogDefinitionError,
             match={
-                "action": "action",
-                "target": "incompatible",
                 "binding": "incompatible",
-                "alternative": "does not use profile",
-                "wrong-path": "outside the selected implementation path",
                 "overlay": "changes",
+                "path": "execution chains",
             }[problem],
         ):
             catalog.extensions_for(scope)

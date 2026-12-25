@@ -4,20 +4,18 @@ import json
 
 import pytest
 from tests.catalog.test_extension_locks import (
-    CHILD,
+    DATA,
     EXTRA,
-    FIRST,
     FORMULA,
     KEY,
     OTHER_KEY,
     PROFILE,
-    SECOND,
     SECOND_KEY,
+    TRANSFORM,
     action_selection,
     make_catalog,
     without_profile,
 )
-from tests.catalog.test_extension_locks import selection as choose
 from tests.pipeline.test_facade import _nvdl_program
 from tests.test_remote_policy import FakeTransport, Resolver, response
 
@@ -31,7 +29,9 @@ from pyxsd.catalog import (
     FormulaPreflight,
     ResourceCache,
     VerifiedResourceStore,
+    resolve_formula,
 )
+from pyxsd.catalog.formulas import _formula_extensions
 from pyxsd.pipeline import (
     DocumentProvenance,
     FormatRef,
@@ -48,6 +48,11 @@ from pyxsd.xdm.nodes import XdmDocument
 FORMAT = FormatRef(
     "application/octet-stream",
     catalog_id="catalog:demo/format/data@1",
+    representation="xdm-document",
+)
+RESULT = FormatRef(
+    "application/octet-stream",
+    catalog_id="catalog:demo/format/result@1",
     representation="xdm-document",
 )
 CONVERTED = FormatRef(
@@ -107,9 +112,9 @@ def test_routes_bind_effective_policy_and_reject_stale_rematerialization(tmp_pat
     pipeline, document, provider = setup(make_catalog(tmp_path))
     report = ExtensionPolicy(collections=(KEY,), extension_validation="report")
     enforce = ExtensionPolicy(collections=(KEY,), extension_validation="enforce")
-    options = {"source": FORMAT, "formula": FORMULA, "implementation": FIRST}
-    (first,) = pipeline.routes(document, FORMAT, extension_policy=report, **options).available
-    (second,) = pipeline.routes(document, FORMAT, extension_policy=enforce, **options).available
+    options = {"source": FORMAT, "formula": FORMULA}
+    (first,) = pipeline.routes(document, RESULT, extension_policy=report, **options).available
+    (second,) = pipeline.routes(document, RESULT, extension_policy=enforce, **options).available
     assert first.id != second.id
     previous_probes = provider.probes
     with pytest.raises(RoutePlanningError, match="does not match"):
@@ -121,35 +126,37 @@ def test_routes_bind_effective_policy_and_reject_stale_rematerialization(tmp_pat
 
 
 def test_selected_alternative_with_missing_content_blocks_before_provider_probe(tmp_path):
-    catalog = make_catalog(tmp_path, selections=(choose(CHILD, (SECOND_KEY,)),))
+    catalog = make_catalog(
+        tmp_path, selections=(action_selection(PROFILE, "check", (SECOND_KEY,)),)
+    )
     pipeline, document, provider = setup(catalog)
-    (route,) = pipeline.routes(
-        document, FORMAT, source=FORMAT, formula=FORMULA, implementation=SECOND
-    ).blocked
-    assert any("extension-data" in item.summary for item in route.remediation)
+    listing = pipeline.routes(document, RESULT, source=FORMAT, formula=FORMULA)
+    assert not listing.available
+    assert any(
+        "extension-data" in item.summary for route in listing.blocked for item in route.remediation
+    )
     assert not provider.probes
 
 
-def test_blocked_implementation_cannot_substitute_another(tmp_path):
+def test_blocked_extension_route_never_probes_or_runs(tmp_path):
     def forbidden():
         pytest.fail("inspection or an incompatible route invoked a supplier")
 
     catalog = make_catalog(
         tmp_path,
-        selections=(choose(CHILD, (SECOND_KEY,), extension_validation="enforce"),),
+        selections=(
+            action_selection(PROFILE, "check", (SECOND_KEY,), extension_validation="enforce"),
+        ),
         factories={KEY: forbidden, SECOND_KEY: forbidden},
     )
     pipeline, document, provider = setup(catalog)
-    listing = pipeline.routes(
-        document, FORMAT, source=FORMAT, formula=FORMULA, extension_policy="off"
-    )
-    assert {route.implementation_id for route in listing.available} == {FIRST}
-    (rejected,) = listing.blocked
-    assert rejected.implementation_id == SECOND
-    assert any("enforcement" in item.summary for item in rejected.remediation)
+    listing = pipeline.routes(document, RESULT, source=FORMAT, formula=FORMULA)
+    assert not listing.available
+    (blocked,) = listing.blocked
+    assert blocked.remediation
     probes = provider.probes
-    with pytest.raises(RoutePlanningError, match="enforcement"):
-        pipeline.run_route(rejected, document)
+    with pytest.raises(RoutePlanningError):
+        pipeline.run_route(blocked, document)
     assert provider.probes == probes
 
 
@@ -187,51 +194,78 @@ def test_formula_can_use_caller_profile_when_no_profile_is_declared(tmp_path):
     common = {
         "source": FORMAT,
         "formula": FORMULA,
-        "implementation": FIRST,
         "profile": CatalogId.parse(PROFILE),
     }
-    (extended,) = pipeline.routes(document, FORMAT, extension_policy=request, **common).available
-    (plain,) = pipeline.routes(document, FORMAT, **common).available
+    (extended,) = pipeline.routes(document, RESULT, extension_policy=request, **common).available
+    (plain,) = pipeline.routes(document, RESULT, **common).available
     assert extended.id != plain.id
 
 
 def test_repeated_sibling_rows_are_deduplicated_by_scope(tmp_path):
-    catalog = make_catalog(tmp_path, edit=without_profile, mixed=True)
+    catalog = make_catalog(
+        tmp_path,
+        edit=without_profile,
+        selections=(action_selection(PROFILE, "check", (KEY,)),),
+    )
     pipeline, document, _ = setup(catalog)
     request = ExtensionPolicy(collections=(KEY,))
     (route,) = pipeline.routes(
         document,
-        FORMAT,
+        RESULT,
         source=FORMAT,
         formula=FORMULA,
-        implementation=SECOND,
         profile=CatalogId.parse(PROFILE),
         extension_policy=request,
     ).available
-    rows = pipeline._contexts[route.id].formula.extensions
+    assert pipeline._contexts[route.id].profile is not None
+    rows = _formula_extensions(
+        catalog,
+        resolve_formula(catalog, FORMULA),
+        request,
+        profile=catalog.get(CatalogId.parse(PROFILE)),
+    )
     assert len(rows) == 1
-    assert [(row.action, row.implementations) for row in rows] == [("check", ())]
+    assert rows[0].action == "check"
+    assert rows[0].implementations == ()
 
 
-def test_on_demand_selected_route_acquires_only_its_extension_content(tmp_path):
-    catalog = make_catalog(tmp_path, selections=(choose(CHILD, (SECOND_KEY,)),))
+def test_on_demand_selected_route_requires_explicit_fetch(tmp_path, monkeypatch):
+    catalog = make_catalog(
+        tmp_path, selections=(action_selection(PROFILE, "check", (SECOND_KEY,)),)
+    )
     url = "https://example.invalid/extension-data"
     transport = FakeTransport({url: response(url, EXTRA)})
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "run-cache"))
     policy = CatalogResourcePolicy(
         catalog,
         RemoteResourcePolicy(transport=transport, resolver=Resolver()),
-        store=VerifiedResourceStore(ResourceCache(tmp_path / "run-cache")),
+        store=store,
         fetch_mode=FetchMode.ON_DEMAND,
     )
     pipeline, document, provider = setup(catalog, policy=policy)
-    (selected,) = pipeline.routes(
-        document, FORMAT, source=FORMAT, formula=FORMULA, implementation=SECOND
-    ).blocked
+    listing = pipeline.routes(document, RESULT, source=FORMAT, formula=FORMULA)
+    assert not listing.available
+    (selected,) = listing.blocked
     assert transport.requests == []
+    assert not provider.probes
+    with monkeypatch.context() as patch:
+
+        def forbidden_fetch(*args, **kwargs):
+            raise AssertionError("route execution must not fetch catalog resources")
+
+        from pyxsd.catalog import Catalog
+
+        patch.setattr(Catalog, "fetch", forbidden_fetch)
+        with pytest.raises(RoutePlanningError) as caught:
+            pipeline.run_route(selected, document)
+    assert "not in the verified cache" in caught.value.remediation.summary
+    assert "fetch it explicitly" in caught.value.remediation.summary
+    assert transport.requests == []
+    catalog.fetch([DATA], store, policy)
+    assert transport.requests == [url]
     result = pipeline.run_route(selected, document)
     assert result.validity == "valid"
     assert provider.transforms
-    assert transport.requests == [url]
 
 
 def test_generic_route_identity_uses_catalog_profile_selection(tmp_path):
@@ -285,27 +319,28 @@ def test_host_target_scoping_applies_to_routes_and_preflight(tmp_path):
     assert blocked.blocked[0].remediation
     report = FormulaPreflight(
         catalog, VerifiedResourceStore(ResourceCache(tmp_path / "preflight"))
-    ).describe(FORMULA)
-    assert report.formula == FORMULA
-    assert any(mode.implementation_id == FIRST for mode in report.modes)
+    ).describe("catalog:demo/formula/f@1")
+    assert report.formula == "catalog:demo/formula/f@1"
+    assert any(mode.transform_id == TRANSFORM for mode in report.modes)
 
 
 def test_pipeline_extension_evidence_matches_locks_for_plain_profiles(tmp_path):
     catalog = make_catalog(tmp_path)
     pipeline, document, _ = setup(catalog)
     policy = ExtensionPolicy(collections=(KEY,))
-    lock = CatalogLock.create(catalog, FORMULA, implementation=FIRST, extension_policy=policy)
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(TRANSFORM,), extension_policy=policy)
     row = json.loads(lock.to_json())["extensions"][0]
     assert row["overlay_sha256"] is None
+    rows = _formula_extensions(catalog, resolve_formula(catalog, FORMULA), policy)
+    assert rows[0].overlay_sha256 is None
     (route,) = pipeline.routes(
         document,
-        FORMAT,
+        RESULT,
         source=FORMAT,
         formula=FORMULA,
-        implementation=FIRST,
         extension_policy=policy,
     ).available
-    assert pipeline._contexts[route.id].formula.extensions[0].overlay_sha256 is None
+    assert pipeline.run_route(route, document).validity == "valid"
 
 
 def test_blocked_route_identity_is_canonical_and_selection_errors_are_planning_errors(tmp_path):
