@@ -338,10 +338,14 @@ def _load_capture_document(
     path: str,
 ) -> tuple[Any, str]:
     from pyxsd.catalog.records import SchemaRecord
-    from pyxsd.operations_cli import _binding_for, _json_schema_settings
-    from pyxsd.pipeline.actions import ActionAdapterRegistry, _compile_schema
+    from pyxsd.operations_cli import (
+        _binding_for,
+        _compile_catalog_schema,
+        _json_schema_settings,
+    )
     from pyxsd.pipeline.adapters import AdapterContext, AdapterInput
     from pyxsd.pipeline.documents import PipelineDocument
+    from pyxsd.pipeline.native import RelaxNgValidator, XsdValidator
     from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
     from pyxsd.schemaless import from_json, from_toml, from_yaml
     from pyxsd.xdm.nodes import XdmDocument
@@ -351,8 +355,6 @@ def _load_capture_document(
     builder = _load_extensions(catalog, record, policy, binding)
     document: Any
     if isinstance(record, SchemaRecord) and record.language in ("xsd", "rng", "rnc"):
-        resource_record = catalog.resolve(record.resource)
-        resource = catalog_policy.read(str(resource_record.id), base=None, purpose="schema")
         source_uri = f"/workspace/{path}"
         tree = XdmDocument.parse(data, document_uri=source_uri, base_uri=source_uri)
         source = SourceRef(path, source_uri, hashlib.sha256(data).hexdigest())
@@ -361,19 +363,18 @@ def _load_capture_document(
             FormatRef("application/xml", representation="xdm-document"),
             provenance=DocumentProvenance(source),
         )
-        factory = ActionAdapterRegistry().schemas[record.language]
-        compiled = _compile_schema(
-            factory,
-            resource,
-            record.engine_settings,
-            catalog_policy,
-            document,
-            record_id=record.id,
-            resource_id=resource_record.id,
-            extensions=builder,
+        compiled = _compile_catalog_schema(
+            catalog,
+            record,
+            builder=builder,
             extension_policy=getattr(builder, "extension_policy", None),
+            cache_root=catalog_policy.store.cache.root,
+            allow_network=False,
         )
-        outcome = compiled.validate(
+        validator = (
+            XsdValidator(compiled) if record.language == "xsd" else RelaxNgValidator(compiled)
+        )
+        outcome = validator.validate(
             AdapterInput(document),
             AdapterContext("validate", resource_policy=catalog_policy),
         )
@@ -1151,35 +1152,29 @@ def _validation_fault(exc: Exception, message_bytes: int | None) -> dict[str, Js
 def _build_trusted_schema_from_catalog(
     context: _ValidationContext, record: Any, builder: Any, policy: Any
 ) -> tuple[Any, str]:
-    from pyxsd import Schema, relaxng
-    from pyxsd.catalog.records import ResourceRecord
-    from pyxsd.pipeline.actions import _SchemaStream
+    from dataclasses import replace
 
-    from ..config import relaxng_limits_for_mcp
+    from pyxsd import Extensions, Schema
+    from pyxsd.operations_cli import _compile_catalog_schema
 
-    resource_record = cast(ResourceRecord, context.catalog.resolve(record.resource))
-    resource = context.catalog_policy.read(str(resource_record.id), base=None, purpose="schema")
-    stream = _SchemaStream(resource)
-    composite = _WorkspaceCatalogPolicy(context.input_policy, context.catalog_policy)
-    schema: Any
-    if record.language == "xsd":
-        schema = Schema.compile(
-            cast(Any, stream),
-            resource_policy=composite,
-            extensions=builder,
-            extension_policy=policy,
-        )
-    else:
-        schema = relaxng.compile(
-            cast(Any, stream),
-            resource_policy=composite,
-            limits=relaxng_limits_for_mcp(context.request.limits),
-            extensions=builder,
-            extension_policy=policy,
-        )
+    if builder is None:
+        builder = Extensions()
+    schema = _compile_catalog_schema(
+        context.catalog,
+        record,
+        builder=builder,
+        extension_policy=policy,
+        cache_root=context.catalog_policy.store.cache.root,
+        allow_network=False,
+    )
     if schema.report.has_errors:
         raise ToolError("invalid_schema", "Schema reported compilation errors")
-    schema_sha = hashlib.sha256(resource.content).hexdigest()
+    composite = _WorkspaceCatalogPolicy(context.input_policy, context.catalog_policy)
+    if isinstance(schema, Schema):
+        schema.resource_policy = composite
+    else:
+        schema = replace(schema, _resource_policy=composite)
+    schema_sha = _grammar_digest_for_record(context.catalog, record)
     return schema, schema_sha
 
 

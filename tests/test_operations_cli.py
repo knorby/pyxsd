@@ -1976,3 +1976,124 @@ def test_location_address_helpers():
         == "path=/a/b[2]"
     )
     assert _issue_location(None).native is None
+
+
+class _SchemaSourceSpy:
+    def __init__(self, inner, event):
+        self._inner = inner
+        self._event = event
+
+    def compile(self, *args, **kwargs):
+        self._event["compile"] = {"args": args, "kwargs": kwargs}
+        return self._inner.compile(*args, **kwargs)
+
+
+def _spy_schema_source(monkeypatch):
+    from pyxsd.catalog.registry import Catalog
+
+    events = []
+    original = Catalog.schema_source
+
+    def spy(self, ref, **kwargs):
+        event = {
+            "ref": str(ref),
+            "kwargs": dict(kwargs),
+        }
+        inner = original(self, ref, **kwargs)
+        event["binding"] = inner.binding.preset
+        events.append(event)
+        return _SchemaSourceSpy(inner, event)
+
+    monkeypatch.setattr(Catalog, "schema_source", spy)
+    return events
+
+
+def test_catalog_validation_and_stubs_use_schema_source_policy(
+    workspace, capsys, tmp_path, monkeypatch
+):
+    package, marker, drawing, _ = workspace
+    manifest = package / "catalog.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace(
+            '[schemas.shapes]\nrevision = "1"\nlanguage = "xsd"\nresource = "resource/shapes@1"',
+            '[schemas.shapes]\nrevision = "1"\nlanguage = "xsd"\nresource = "resource/shapes@1"\nbinding = { preset = "lax" }',
+        ),
+        encoding="utf-8",
+    )
+    from pathlib import Path
+
+    cache = tmp_path / "schema-cache"
+    events = _spy_schema_source(monkeypatch)
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--cache-root",
+        str(cache),
+        "--extension-validation",
+        "report",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, error
+    assert marker.exists()
+    validation = events[-1]
+    assert validation["ref"] == XML
+    assert Path(validation["kwargs"]["cache_root"]) == cache
+    assert validation["kwargs"]["remote_policy"] is None
+    assert validation["binding"] == "lax"
+    compile_call = validation["compile"]["kwargs"]
+    assert compile_call["allow_network"] is False
+    assert compile_call["extensions"] is not None
+    assert compile_call["extension_policy"] == compile_call["extensions"].extension_policy
+    assert compile_call["extension_policy"].extension_validation == "report"
+
+    events.clear()
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--cache-root",
+        str(cache),
+        "--allow-network",
+        "--allow-origin",
+        "https://example.test",
+        "--extension-validation",
+        "report",
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, error
+    network = events[-1]
+    assert network["kwargs"]["remote_policy"] is not None
+    origins = network["kwargs"]["remote_policy"].allowed_origins
+    assert ("https", "example.test", 443) in origins
+    assert network["compile"]["kwargs"]["allow_network"] is True
+
+    events.clear()
+    status, text, error = _run(
+        capsys,
+        "--emit-stubs",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--cache-root",
+        str(cache),
+        *_trust("shapes"),
+    )
+    assert status == 0, error
+    assert "class Rectangle" in text
+    stub = events[-1]
+    assert stub["ref"] == XML
+    assert Path(stub["kwargs"]["cache_root"]) == cache
+    assert stub["binding"] == "lax"
+    stub_compile = stub["compile"]["kwargs"]
+    assert stub_compile["allow_network"] is False
+    assert stub_compile["extensions"] is not None
+    assert stub_compile["extension_policy"] == stub_compile["extensions"].extension_policy

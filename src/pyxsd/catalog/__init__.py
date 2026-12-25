@@ -123,6 +123,8 @@ __all__ = [
     "SetupMode",
     "SetupProvider",
     "SetupReport",
+    "SetupRoute",
+    "SetupRouteStep",
     "TransformMode",
     "TransformRecord",
     "UnsupportedCatalogEntry",
@@ -207,6 +209,8 @@ if TYPE_CHECKING:
         SetupMode,
         SetupProvider,
         SetupReport,
+        SetupRoute,
+        SetupRouteStep,
     )
     from pyxsd.catalog.records import (
         ActionSpec,
@@ -309,6 +313,8 @@ def __getattr__(name: str) -> Any:
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupRoute",
+        "SetupRouteStep",
     ):
         from pyxsd.catalog import preflight
 

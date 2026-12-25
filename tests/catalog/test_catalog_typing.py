@@ -16,7 +16,8 @@ from pyxsd.catalog import (
     FormulaPreflight, FormulaRecord, NativeScalar, NativeValue, ProfileRecord,
     ProviderRecord, ReleaseAsset, ReleaseIndex, RequirementRecord, ResolvedFormula,
     ResourceRecord, SchemaRecord, SetupCandidate,
-    SetupInstruction, SetupMode, SetupProvider, SetupReport, TransformMode, TransformRecord,
+    SetupInstruction, SetupMode, SetupProvider, SetupReport, SetupRoute,
+    SetupRouteStep, TransformMode, TransformRecord,
     VerifiedResourceStore, install_bundle, load_release_index, release_url,
 )
 
@@ -95,7 +96,15 @@ def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
     assert_type(report.providers[0].state,
                 Literal["declared", "available", "missing", "incompatible", "unverified"])
     assert_type(report.modes[0].state, Literal["declared", "available", "blocked"])
+    step = SetupRouteStep("demo:transform/x@1", "in-process", ("demo:requirement/x@1",))
+    route = SetupRoute("route-1", "available", (step,), ("format/a@1",), ())
+    assert_type(route.id, str)
+    assert_type(route.state, Literal["declared", "available", "blocked"])
+    assert_type(route.steps, tuple[SetupRouteStep, ...])
+    assert_type(route.intermediate_formats, tuple[str, ...])
+    assert_type(route.instructions, tuple[SetupInstruction, ...])
     assert_type(preflight.check(formula), SetupReport)
+    assert_type(report.routes, tuple[SetupRoute, ...])
 
 def install(catalog: Catalog, store: VerifiedResourceStore,
             policy: CatalogResourcePolicy, resolved: ResolvedFormula) -> None:

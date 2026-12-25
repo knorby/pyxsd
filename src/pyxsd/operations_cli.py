@@ -514,6 +514,34 @@ def _document_selection(args: argparse.Namespace, binding: str) -> str | tuple[s
     return None
 
 
+def _schema_remote_policy(ctx: _Context) -> Any:
+    if not getattr(ctx.args, "allow_origins", None):
+        return None
+    return ctx.underlying()
+
+
+def _compile_catalog_schema(
+    catalog: Catalog,
+    record: SchemaRecord,
+    *,
+    builder: Extensions | None,
+    extension_policy: ExtensionPolicy | Literal["off"] | None,
+    cache_root: Any,
+    remote_policy: Any = None,
+    allow_network: bool = False,
+) -> Any:
+    source = catalog.schema_source(
+        record.id,
+        cache_root=cache_root,
+        remote_policy=remote_policy,
+    )
+    return source.compile(
+        allow_network=allow_network,
+        extensions=builder,
+        extension_policy=extension_policy,
+    )
+
+
 def _load_xml_document(
     ctx: _Context,
     catalog: Catalog,
@@ -523,17 +551,14 @@ def _load_xml_document(
 ) -> tuple[ValidationOutcome, str]:
     from hashlib import sha256
 
-    from pyxsd.pipeline.actions import ActionAdapterRegistry, _compile_schema
     from pyxsd.pipeline.adapters import AdapterContext, AdapterInput
     from pyxsd.pipeline.documents import PipelineDocument
+    from pyxsd.pipeline.native import RelaxNgValidator, XsdValidator
     from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
     from pyxsd.xdm.nodes import XdmDocument
 
     binding = _binding_for(record)
-    builder, _ = _extensions_for(catalog, record, policy, binding)
-    factory = ActionAdapterRegistry().schemas[record.language]
-    resource_record = catalog.resolve(record.resource)
-    resource = ctx.catalog_policy().read(str(resource_record.id), base=None, purpose="schema")
+    builder, effective = _extensions_for(catalog, record, policy, binding)
     data = Path(path).read_bytes()
     source_uri = getattr(ctx.args, "base_uri", None) or Path(path).absolute().as_uri()
     source = SourceRef(path, source_uri, sha256(data).hexdigest())
@@ -543,18 +568,17 @@ def _load_xml_document(
         FormatRef("application/xml", representation="xdm-document"),
         provenance=DocumentProvenance(source),
     )
-    compiled = _compile_schema(
-        factory,
-        resource,
-        record.engine_settings,
-        ctx.catalog_policy(),
-        document,
-        record_id=record.id,
-        resource_id=resource_record.id,
-        extensions=builder,
-        extension_policy=None if builder is None else builder.extension_policy,
+    compiled = _compile_catalog_schema(
+        catalog,
+        record,
+        builder=builder,
+        extension_policy=effective if builder is None else builder.extension_policy,
+        cache_root=ctx.store().cache.root,
+        remote_policy=_schema_remote_policy(ctx),
+        allow_network=bool(getattr(ctx.args, "allow_network", False)),
     )
-    outcome = compiled.validate(
+    validator = XsdValidator(compiled) if record.language == "xsd" else RelaxNgValidator(compiled)
+    outcome = validator.validate(
         AdapterInput(document),
         AdapterContext("validate", resource_policy=ctx.catalog_policy()),
     )

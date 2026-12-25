@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.formulas import ResolvedFormula
     from pyxsd.catalog.ids import CatalogId, CatalogRef
     from pyxsd.catalog.overlays import ResolvedProfile
-    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.policy import CatalogResourcePolicy as _CatalogResourcePolicy
     from pyxsd.catalog.records import FormulaRecord
     from pyxsd.extension_policy import _PolicyInput
     from pyxsd.pipeline._formula_setup import _FormulaSetup
@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from pyxsd.pipeline.routes import RoutePlanner, RouteStep
     from pyxsd.pipeline.values import FormatRef
     from pyxsd.providers.base import ProviderProbe
+else:
+    _CatalogResourcePolicy = Any
 
 __all__ = ["Pipeline"]
 
@@ -106,7 +108,7 @@ class Pipeline:
         self._formats: FormatRegistry | None = formats
         self._actions = actions
         self._planner: RoutePlanner | None = None
-        self._composed_policy: CatalogResourcePolicy | None = None
+        self._composed_policy: _CatalogResourcePolicy | None = None
         self._association_compiler_cache: AssociationCompiler | None = None
         self._contexts: dict[str, _RouteContext] = {}
 
@@ -669,7 +671,7 @@ class Pipeline:
         *,
         destinations: Mapping[str, _pipeline.Destination] | None = None,
         extension_policy: _pyxsd.ExtensionPolicy | Literal["off"] | None = None,
-        _resource_policy: CatalogResourcePolicy | None = None,
+        _resource_policy: _CatalogResourcePolicy | None = None,
     ) -> _pipeline.PipelineResult:
         """Execute the plan once with the supplied destinations.
 
@@ -896,7 +898,7 @@ class Pipeline:
         profile,
         document,
         *,
-        policy: CatalogResourcePolicy | None = None,
+        policy: _CatalogResourcePolicy | None = None,
         extension_policy: _PolicyInput = None,
         extensions=None,
     ):
@@ -924,7 +926,7 @@ class Pipeline:
         program,
         document,
         *,
-        policy: CatalogResourcePolicy | None = None,
+        policy: _CatalogResourcePolicy | None = None,
         extension_policy: _PolicyInput = None,
         extensions=None,
     ):
@@ -991,13 +993,14 @@ class Pipeline:
 
         return RemoteResourcePolicy()
 
-    def _catalog_policy_required(self) -> CatalogResourcePolicy:
+    def _catalog_policy_required(self) -> _CatalogResourcePolicy:
         self._require_catalog()
-        return cast("CatalogResourcePolicy", self._catalog_policy())
+        return cast("_CatalogResourcePolicy", self._catalog_policy())
 
-    def _catalog_policy(self) -> CatalogResourcePolicy | None:
+    def _catalog_policy(self) -> _CatalogResourcePolicy | None:
         if self._composed_policy is not None:
             return self._composed_policy
+
         from pyxsd.catalog.policy import CatalogResourcePolicy
 
         if isinstance(self._policy, CatalogResourcePolicy):
@@ -1068,7 +1071,7 @@ class Pipeline:
         self._formats = FormatRegistry(records)
         return self._formats
 
-    def _association_compiler(self, policy: CatalogResourcePolicy | None = None):
+    def _association_compiler(self, policy: _CatalogResourcePolicy | None = None):
         if policy is not None:
             from pyxsd.associations.compiler import AssociationCompiler
 

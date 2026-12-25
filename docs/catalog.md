@@ -455,19 +455,25 @@ a package anchor and a nonblank package-relative path, and rejects a leading
 encrypted archive members are also rejected. Installed code that supplies a
 source is trusted machine code; the manifests it offers remain declarative.
 
-## Build the official catalog
+## Consume declarative schema sources
 
-The separate `pyxsd-catalog` distribution registers the
-`pyxsd_catalog.manifests` package under the `official` catalog entry point.
-Its package also registers provider factories independently of the manifests.
-See the [official catalog README](https://github.com/knorby/pyxsd/tree/develop/catalog#readme)
-for the collection's contents.
+`Catalog.schema_source(ref, *, cache_root=None, remote_policy=None)` returns an
+immutable `SchemaSource` for one schema record without fetching, importing a
+supplier, or compiling. `source.fetch()` explicitly acquires the declared
+resource closure into the verified store. `source.compile()` compiles the
+declared grammar offline using the record's binding, engine settings, resolver,
+and extension policy; `compile(allow_network=True)` is the explicit fetch-first
+convenience. Compilation is grammar-only by default, while
+`extensions="declared"` opts into the catalog's declared extension selection and
+`extension_policy="off"` forces grammar-only compilation without importing a
+supplier. Successful compilations are cached per process unless `fresh=True` is
+passed; caller-supplied extension builders bypass the shared cache.
 
-Build it locally from the repository without reaching the network:
-
-```sh
-uv build catalog --offline --out-dir "$(mktemp -d)"
-```
+The same declarative source drives CLI validation and operation commands and
+MCP validation and operation execution, so binding, extension, cache, and
+offline policy stay consistent across surfaces. The separate `pyxsd-catalog`
+distribution supplies records through the `pyxsd-catalog` source entry point;
+external distributions use the `pyxsd.catalog` entry-point seam.
 
 ## Type aliases
 

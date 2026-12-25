@@ -534,7 +534,17 @@ descriptors read as `None` after parsing even when the node exists in
 
 .. autoclass:: pyxsd.nodes.XMLNode
    :members:
+
+.. autofunction:: pyxsd.nodes.expanded_name
+
+.. autofunction:: pyxsd.nodes.index_by_id
 ```
+
+`pyxsd.nodes.expanded_name(node)` returns an element node's Clark-notation
+name, using the bound descriptor when legacy local-name binding stored only
+the local part. `pyxsd.nodes.index_by_id(root, *, attribute="id")` groups
+matching nodes in document order, preserving duplicates and ignoring blank
+values. These helpers do not implement XML ID typing, XLink, or XInclude.
 
 ## Errors
 

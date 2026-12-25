@@ -53,6 +53,8 @@ EXPORTS = {
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupRoute",
+        "SetupRouteStep",
     ),
     extensions: (
         "CollectionDefault",

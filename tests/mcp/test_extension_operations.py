@@ -362,12 +362,6 @@ revision = "1"
 profile = "profile/check@1"
 input = "format/drawing@1"
 output = "format/xhtml@1"
-
-[implementations.to-xhtml]
-revision = "1"
-formula = "formula/render@1"
-steps = ["transform/to-xhtml@1"]
-modes = [{{ transport = "in-process" }}]
 """
     )
 
@@ -2215,7 +2209,7 @@ def test_pipeline_policy_locks_and_grants_clean_vs_trusted(tmp_path, installed_c
             assert RULE_CALLS
             assert any(step["route_id"] == blocked["id"] for step in trusted.calls)
 
-            # Selected extension behavior is recorded in a version 3 lock and
+            # Selected extension behavior is recorded in a version 1 lock and
             # verified with the same policy.
             locked = await _ok(
                 client,
@@ -2256,6 +2250,7 @@ def test_pipeline_policy_locks_and_grants_clean_vs_trusted(tmp_path, installed_c
                     "workspace_id": workspace,
                     "action": "update",
                     "lock_json": locked["data"]["lock_json"],
+                    "refs": ["catalog:demo/resource/shapes@1"],
                     "extension_validation": "enforce",
                 },
             )
@@ -2274,7 +2269,6 @@ def test_pipeline_policy_locks_and_grants_clean_vs_trusted(tmp_path, installed_c
                 {
                     **common,
                     "formula": "catalog:demo/formula/render@1",
-                    "implementation": "catalog:demo/implementation/to-xhtml@1",
                 },
             )
             formula_routes = formula_listed["data"]["routes"]
@@ -2289,7 +2283,6 @@ def test_pipeline_policy_locks_and_grants_clean_vs_trusted(tmp_path, installed_c
                 {
                     **common,
                     "formula": "catalog:demo/formula/render@1",
-                    "implementation": "catalog:demo/implementation/to-xhtml@1",
                     "route_id": formula_blocked["id"],
                     "outputs": ["formula.xhtml"],
                 },
@@ -2794,3 +2787,117 @@ def test_operation_main_dispatches_extension_operation(tmp_path, monkeypatch):
     assert reply["status"] == "ok"
     assert reply["result"] == {"action": "describe"}
     assert calls == [request]
+
+
+class _MCPPathSchemaSourceSpy:
+    def __init__(self, inner, events):
+        self._inner = inner
+        self._events = events
+
+    def compile(self, *args, **kwargs):
+        self._events[-1]["compile"] = {"args": args, "kwargs": kwargs}
+        return self._inner.compile(*args, **kwargs)
+
+
+def test_worker_schema_consumption_uses_schema_source(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from pyxsd.catalog.registry import Catalog
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.contracts import ExtensionPolicyConfig, FileRef
+    from pyxsd.mcp.execution import (
+        ExtensionOperationRequest,
+        ExtensionValidationItem,
+        ExtensionValidationRequest,
+    )
+    from pyxsd.mcp.services.operations import (
+        execute_operation_request,
+        execute_validation_request,
+    )
+
+    manifest = f"""
+catalog_version = 1
+manifest_id = "mcp/test_extension_operations/schema-source"
+namespace = "worker"
+manifest_revision = "1"
+
+[resources.s]
+revision = "1"
+path = "shapes.xsd"
+sha256 = "{sha256(XSD).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.s]
+revision = "1"
+language = "xsd"
+resource = "resource/s@1"
+binding = {{ preset = "lax" }}
+"""
+    root = tmp_path / "schema-source-capture"
+    capture = _direct_capture(
+        root,
+        {
+            "catalog.toml": manifest,
+            "shapes.xsd": XSD,
+            "drawing.xml": _drawing(),
+        },
+    )
+    events = []
+    original = Catalog.schema_source
+
+    def spy(self, ref, **kwargs):
+        event = {"ref": str(ref), "kwargs": dict(kwargs)}
+        inner = original(self, ref, **kwargs)
+        event["binding"] = inner.binding.preset
+        events.append(event)
+        return _MCPPathSchemaSourceSpy(inner, events)
+
+    monkeypatch.setattr(Catalog, "schema_source", spy)
+    target = "catalog:worker/schema/s@1"
+    operation = ExtensionOperationRequest(
+        request_id="execution",
+        capture=capture,
+        limits=Limits(),
+        action="describe",
+        target=target,
+        document=FileRef(path="drawing.xml"),
+        catalog_manifests=(FileRef(path="catalog.toml"),),
+    )
+    result = execute_operation_request(operation)
+    assert result["action"] == "describe"
+    operation_event = events[-1]
+    assert operation_event["ref"] == target
+    assert Path(operation_event["kwargs"]["cache_root"]) == root / ".pyxsd-cache"
+    assert operation_event["kwargs"]["remote_policy"] is None
+    assert operation_event["binding"] == "lax"
+    operation_compile = operation_event["compile"]["kwargs"]
+    assert operation_compile["allow_network"] is False
+    assert operation_compile["extensions"] is not None
+    assert operation_compile["extension_policy"] == operation_compile["extensions"].extension_policy
+
+    events.clear()
+    validation = ExtensionValidationRequest(
+        request_id="validation",
+        capture=capture,
+        limits=Limits(),
+        workspace_id="workspace",
+        generation=0,
+        items=(
+            ExtensionValidationItem(
+                document=FileRef(path="drawing.xml"),
+                target=target,
+                extension_policy=ExtensionPolicyConfig(extension_validation="report"),
+            ),
+        ),
+        catalog_manifests=(FileRef(path="catalog.toml"),),
+    )
+    raw = execute_validation_request(validation)
+    assert raw["items"][0]["fault"] is None, raw
+    validation_event = events[-1]
+    assert validation_event["ref"] == target
+    assert Path(validation_event["kwargs"]["cache_root"]) == root / ".pyxsd-cache"
+    assert validation_event["binding"] == "lax"
+    validation_compile = validation_event["compile"]["kwargs"]
+    assert validation_compile["allow_network"] is False
+    assert validation_compile["extensions"] is not None
+    assert validation_compile["extension_policy"].extension_validation == "report"

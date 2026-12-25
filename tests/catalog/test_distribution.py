@@ -419,3 +419,30 @@ capabilities = ["render"]
         assert not is_installed_provider_record(workspace.get(PROVIDER_ID))
     finally:
         drop_packages("base_catalog", "acme_catalog")
+
+
+def test_installed_provider_record_rejects_forged_source_id():
+    from pyxsd.catalog import ManifestProvenance, PackageLocator, ProviderRecord
+    from pyxsd.mcp.catalog_guard import is_installed_provider_record
+
+    provenance = ManifestProvenance(
+        "installed:forged-catalog:forged:base/schema",
+        sha256="a" * 64,
+        manifest_revision="1",
+        manifest_id="base/schema",
+        package=PackageLocator("base_catalog"),
+        distribution="base-catalog",
+        entry_point="pyxsd-catalog",
+        manifest_path="records.toml",
+    )
+    forged = ProviderRecord(
+        "pyxsd-catalog",
+        "example",
+        "1",
+        kind="python",
+        distribution="base-catalog",
+        entry_point="base_catalog:provider",
+        capabilities=("render",),
+        provenance=provenance,
+    )
+    assert not is_installed_provider_record(forged)

@@ -15,7 +15,7 @@ import tokenize
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import IO, TYPE_CHECKING, Any, Literal, cast
+from typing import IO, TYPE_CHECKING, Any, Literal
 from xml.etree import ElementTree as ET
 
 from pyxsd import __version__
@@ -493,7 +493,6 @@ def _catalog_stub_text(options: Any, compact: bool) -> str:
     from pyxsd import operations_cli
     from pyxsd import pipeline_cli as pc
     from pyxsd.catalog.records import SchemaRecord
-    from pyxsd.pipeline.actions import _SchemaStream
 
     try:
         policy = operations_cli.policy_from_args(options, default_policy=True)
@@ -512,51 +511,15 @@ def _catalog_stub_text(options: Any, compact: bool) -> str:
         extension_policy = (
             effective if builder is None else getattr(builder, "extension_policy", None)
         )
-        resource_record = catalog.resolve(record.resource)
-        resource = ctx.catalog_policy().read(str(resource_record.id), base=None, purpose="schema")
-        settings = record.engine_settings
-        built: Any
-        if record.language == "xsd":
-            from pyxsd.pipeline.errors import PlanDefinitionError
-            from pyxsd.schema import Schema
-
-            for name, value in settings.items():
-                if name != "xsd_version" or type(value) is not str:
-                    raise PlanDefinitionError(
-                        f"xsd: unsupported or mistyped schema option {name!r}"
-                    )
-            raw_version = settings.get("xsd_version", options.xsdVersion)
-            if raw_version not in ("1.0", "1.1"):
-                raise PlanDefinitionError("xsd_version must be '1.0' or '1.1'")
-            xsd_version = cast('Literal["1.0", "1.1"]', raw_version)
-            with _SchemaStream(resource) as stream:
-                built = Schema.compile(
-                    stream,  # type: ignore[arg-type]
-                    mode=(ParseModes.LAX if options.mode == "lax" else ParseModes.STRICT).replace(
-                        namespaces=options.namespaces
-                    ),
-                    xsd_version=xsd_version,
-                    resource_policy=ctx.catalog_policy(),
-                    extensions=builder,
-                    extension_policy=extension_policy,
-                )
-        else:
-            from pyxsd.pipeline.errors import PlanDefinitionError
-            from pyxsd.relaxng import RelaxNGSchema
-
-            if settings:
-                name = next(iter(settings))
-                raise PlanDefinitionError(
-                    f"relaxng: unsupported or mistyped schema option {name!r}"
-                )
-            with _SchemaStream(resource) as stream:
-                built = RelaxNGSchema.compile(
-                    stream,
-                    syntax="compact" if record.language == "rnc" else "xml",
-                    resource_policy=ctx.catalog_policy(),
-                    extensions=builder,
-                    extension_policy=extension_policy,
-                )
+        built = operations_cli._compile_catalog_schema(
+            catalog,
+            record,
+            builder=builder,
+            extension_policy=extension_policy,
+            cache_root=ctx.store().cache.root,
+            remote_policy=operations_cli._schema_remote_policy(ctx),
+            allow_network=bool(getattr(options, "allow_network", False)),
+        )
         return built.stub(compact=compact)
     except Exception as error:
         if isinstance(error, pc._CliError) or not isinstance(error, ValueError):

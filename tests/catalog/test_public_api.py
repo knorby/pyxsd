@@ -138,6 +138,8 @@ PUBLIC_EXPORTS = frozenset(
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupRoute",
+        "SetupRouteStep",
         "TransformMode",
         "TransformRecord",
         "UnsupportedCatalogEntry",
@@ -578,7 +580,7 @@ def test_bare_imports_have_no_implicit_side_effects(monkeypatch):
 
 def test_facades_publish_no_execution_or_route_stubs():
     names = set(catalog.__all__) | set(providers.__all__)
-    allowed = {"ResourceFetcher", "CatalogResolution"}
+    allowed = {"ResourceFetcher", "CatalogResolution", "SetupRoute", "SetupRouteStep"}
     assert not {
         name
         for name in names

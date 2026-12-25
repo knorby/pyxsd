@@ -321,3 +321,36 @@ def test_guide_python_blocks_parse():
     assert blocks
     for block in blocks:
         ast.parse(block)
+
+
+def test_catalog_guide_documents_schema_sources_and_public_node_helpers():
+    conf = DOCS / "conf.py"
+    module = ast.parse(conf.read_text(encoding="utf-8"))
+    (registered,) = (
+        statement.value
+        for statement in module.body
+        if isinstance(statement, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "PUBLIC_API_MODULES"
+            for target in statement.targets
+        )
+    )
+    assert "pyxsd.nodes" in set(ast.literal_eval(registered.args[0]))
+    catalog_text = _doc("catalog.md")
+    catalog_flat = _flat(catalog_text)
+    for token in (
+        "Catalog.schema_source",
+        "SchemaSource",
+        'extensions="declared"',
+        "offline",
+        "pyxsd-catalog",
+    ):
+        assert token in catalog_flat, token
+    assert "official" not in catalog_text.lower()
+    api_text = _flat(_doc("api.md"))
+    for token in (
+        "pyxsd.nodes.expanded_name",
+        "pyxsd.nodes.index_by_id",
+        "do not implement XML ID typing, XLink, or XInclude",
+    ):
+        assert token in api_text, token

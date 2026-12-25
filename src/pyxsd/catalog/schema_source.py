@@ -265,7 +265,7 @@ class SchemaSource:
                 if cached is not None:
                     return cached
 
-        store = VerifiedResourceStore(ResourceCache(self._cache_root), limits)
+        store = _compile_store(self._cache_root, limits)
         base_policy = _SchemaResourcePolicy(
             self._catalog,
             effective,
@@ -487,6 +487,13 @@ class SchemaSource:
             response_limit if response_limit is not None else 0,
         )
         return effective, ResourceLimits(source_bytes=source_bytes)
+
+
+def _compile_store(cache_root: Path, limits: ResourceLimits) -> VerifiedResourceStore:
+    """Return a verified store for offline compile without creating cache dirs."""
+    cache = object.__new__(ResourceCache)
+    object.__setattr__(cache, "root", cache_root)
+    return VerifiedResourceStore(cache, limits)
 
 
 def _resolver_child_bytes(policy: _SchemaResourcePolicy, uri: str) -> bytes:

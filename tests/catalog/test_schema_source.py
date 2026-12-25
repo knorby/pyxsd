@@ -2067,3 +2067,25 @@ def test_engine_settings_validate_per_language(tmp_path, language, settings, mat
         source.compile()
     assert caught.value.path is not None
     assert caught.value.path[0] == "engine_settings"
+
+
+def test_compile_does_not_create_cache_root_offline(tmp_path, monkeypatch, embedded_catalog):
+    catalog, _ = embedded_catalog
+    cache = tmp_path / "local-compile-cache"
+    source = catalog.schema_source(SCHEMA_ID, cache_root=cache)
+    schema = source.compile()
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+    assert not cache.exists()
+
+    missing_manifest = tmp_path / "missing-remote.toml"
+    missing_manifest.write_bytes(
+        (
+            HEADER + resource_block("entry", url=ROOT_URL, content=SIMPLE_XSD) + schema_block()
+        ).encode()
+    )
+    missing_catalog = Catalog.load([FileCatalogSource(missing_manifest)])
+    missing_cache = tmp_path / "missing-compile-cache"
+    missing_source = missing_catalog.schema_source(SCHEMA_ID, cache_root=missing_cache)
+    with pytest.raises(ResourceUnavailable):
+        missing_source.compile()
+    assert not missing_cache.exists()
