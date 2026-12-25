@@ -21,6 +21,7 @@ from pyxsd.mcp.contracts import FileRef
 from pyxsd.mcp.errors import ToolError
 from pyxsd.mcp.pipeline_service import (
     PipelineInspectRequest,
+    PipelineRoutesRequest,
     PipelineRunRequest,
 )
 from pyxsd.mcp.worker_protocol import WorkerReply
@@ -433,7 +434,49 @@ def test_catalog_records_providers_and_pagination(tmp_path, no_installed_catalog
     anyio.run(scenario)
 
 
-def test_mcp_discovers_installed_catalog_without_uploaded_manifests(tmp_path):
+def test_mcp_discovers_installed_catalog_without_uploaded_manifests(tmp_path, monkeypatch):
+    from tests.test_pipeline_cli import install_catalog
+
+    installed = """
+catalog_version = 1
+manifest_id = "mcp/test_pipeline_tools/installed"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.installed-source]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.installed-source+xml"
+root_local_names = ["source"]
+
+[formats.installed-target]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.installed-target+xml"
+
+[providers.installed-main]
+revision = "1"
+kind = "python"
+distribution = "installed-demo"
+entry_point = "installed-demo"
+capabilities = ["convert"]
+
+[transforms.installed-to-target]
+revision = "1"
+input = "format/installed-source@1"
+output = "format/installed-target@1"
+provider = "provider/installed-main@1"
+capability = "convert"
+
+[formulas.installed-to-target]
+revision = "1"
+input = "format/installed-source@1"
+output = "format/installed-target@1"
+"""
+    install_catalog(monkeypatch, installed.encode())
+    formula_id = "catalog:demo/formula/installed-to-target@1"
+    transform_id = "catalog:demo/transform/installed-to-target@1"
+
     async def scenario():
         async with connected(tmp_path) as (client, _services):
             workspace = await create_workspace(client)
@@ -443,11 +486,11 @@ def test_mcp_discovers_installed_catalog_without_uploaded_manifests(tmp_path):
                 {
                     "workspace_id": workspace,
                     "action": "show",
-                    "ref": OFFICIAL_FORMULA_ID,
+                    "ref": formula_id,
                 },
             )
             assert result.is_error is False, shown
-            assert shown["data"]["record"]["id"] == OFFICIAL_FORMULA_ID
+            assert shown["data"]["record"]["id"] == formula_id
             assert shown["data"]["record"]["kind"] == "formula"
             result, listed = await call(
                 client,
@@ -455,35 +498,14 @@ def test_mcp_discovers_installed_catalog_without_uploaded_manifests(tmp_path):
                 {"workspace_id": workspace, "action": "list", "kind": "formula"},
             )
             assert result.is_error is False, listed
-            assert OFFICIAL_FORMULA_ID in {record["id"] for record in listed["data"]["records"]}
-
-            await upload_files(client, workspace, {"invoice.xhtml": OFFICIAL_XHTML})
-            result, payload = await call(
+            assert formula_id in {record["id"] for record in listed["data"]["records"]}
+            result, transforms = await call(
                 client,
-                "pyxsd_pipeline_routes",
-                {
-                    "workspace_id": workspace,
-                    "document": {"path": "invoice.xhtml"},
-                    "source_format": OFFICIAL_SOURCE_FORMAT,
-                    "target_format": OFFICIAL_PDF_FORMAT,
-                    "formula": OFFICIAL_FORMULA_ID,
-                },
+                "pyxsd_catalog_records",
+                {"workspace_id": workspace, "action": "list", "kind": "transform"},
             )
-            assert result.is_error is False, payload
-            candidates = (
-                payload["data"]["routes"]["available"] + payload["data"]["routes"]["blocked"]
-            )
-            (candidate,) = [
-                item
-                for item in candidates
-                if item["implementation_id"] == OFFICIAL_IMPLEMENTATION_ID
-            ]
-            assert candidate["status"] == "blocked"
-            assert candidate["formula_id"] == OFFICIAL_FORMULA_ID
-            (step,) = candidate["steps"]
-            assert step["transform_id"] == OFFICIAL_TRANSFORM_ID
-            assert step["input_format"]["catalog_id"] == OFFICIAL_SOURCE_FORMAT
-            assert step["output_format"]["catalog_id"] == OFFICIAL_PDF_FORMAT
+            assert result.is_error is False, transforms
+            assert transform_id in {record["id"] for record in transforms["data"]["records"]}
 
     anyio.run(scenario)
 
@@ -533,24 +555,24 @@ def test_mcp_workspace_only_without_installed_catalog(tmp_path, no_installed_cat
 
 def test_mcp_rejects_duplicate_catalog_id_across_sources(tmp_path):
     duplicate = (
-        'catalog_version = 1\nmanifest_id = "mcp/test_pipeline_tools/2"\nnamespace = "pyxsd.official"\nmanifest_revision = "1"\n'
-        '[formats.pdf]\nrevision = "1"\nrepresentation = "binary"\n'
-        'media_type = "application/pdf"\n'
+        'catalog_version = 1\nmanifest_id = "mcp/test_pipeline_tools/2"\n'
+        'namespace = "demo"\nmanifest_revision = "1"\n'
+        '[formats.ubl]\nrevision = "1"\nrepresentation = "xdm-document"\n'
+        'media_type = "application/xml"\nroot_local_names = ["invoice"]\n'
     )
+    manifests = [{"path": "catalog.toml"}, {"path": "duplicate.toml"}]
 
     async def scenario():
         async with connected(tmp_path) as (client, _services):
             workspace = await create_workspace(client)
-            await upload_files(
-                client,
-                workspace,
-                {"duplicate.toml": duplicate, "invoice.xml": VALID},
-            )
+            files = base_files()
+            files["duplicate.toml"] = duplicate
+            await upload_files(client, workspace, files)
             result = await client.call_tool(
                 "pyxsd_catalog_records",
                 {
                     "workspace_id": workspace,
-                    "catalog_manifests": [{"path": "duplicate.toml"}],
+                    "catalog_manifests": manifests,
                     "action": "list",
                 },
             )
@@ -558,16 +580,15 @@ def test_mcp_rejects_duplicate_catalog_id_across_sources(tmp_path):
             fault = structured(result)["data"]["fault"]
             assert fault["code"] == "operational-error"
             assert fault["details"]["error"]["detail_code"] == "CatalogConflict"
-            assert "catalog:pyxsd.official/format/pdf@1" in fault["message"]
+            assert UBL_ID in fault["message"]
             assert "duplicate.toml" in fault["message"]
-            assert "installed:pyxsd-catalog:official:formats.toml" in fault["message"]
 
             routed = await client.call_tool(
                 "pyxsd_pipeline_routes",
                 {
                     "workspace_id": workspace,
                     "document": {"path": "invoice.xml"},
-                    "catalog_manifests": [{"path": "duplicate.toml"}],
+                    "catalog_manifests": manifests,
                     "source_format": UBL_ID,
                     "target_format": XHTML_ID,
                 },
@@ -576,7 +597,8 @@ def test_mcp_rejects_duplicate_catalog_id_across_sources(tmp_path):
             route_fault = structured(routed)["data"]["fault"]
             assert route_fault["code"] == "operational-error"
             assert route_fault["details"]["error"]["detail_code"] == "CatalogConflict"
-            assert "catalog:pyxsd.official/format/pdf@1" in route_fault["message"]
+            assert UBL_ID in route_fault["message"]
+            assert "duplicate.toml" in route_fault["message"]
 
     anyio.run(scenario)
 
@@ -1313,49 +1335,69 @@ FORMULA_MEMBERS = (
     "b-config.json",
 )
 FORMULA_ID = "catalog:demo/formula/bar-to-foo@1"
-DIRECT_ID = "catalog:demo/implementation/bar-to-foo-direct@1"
+DIRECT_TRANSFORM = "catalog:demo/transform/bar-to-foo-direct@1"
+A_TRANSFORMS = (
+    "catalog:demo/transform/a-bar-to-html@1",
+    "catalog:demo/transform/a-html-to-foo@1",
+)
+B_TRANSFORM = "catalog:demo/transform/b-bar-to-foo@1"
+OTHER_TRANSFORM = "catalog:demo/transform/bar-to-bar@1"
 BAR_PROFILE_ID = "catalog:demo/profile/bar-profile@1"
-OTHER_IMPLEMENTATION_ID = "catalog:demo/implementation/bar-to-bar-copy@1"
-FULL_RESOURCES = [
-    "catalog:demo/resource/a-template@1",
-    "catalog:demo/resource/b-config@1",
-    "catalog:demo/resource/bar-xsd@1",
-    "catalog:demo/resource/stylesheet@1",
-]
+BAR_XML_ID = "catalog:demo/format/bar-xml@1"
+BAR_OTHER_ID = "catalog:demo/format/bar-other@1"
 DIRECT_RESOURCES = ["catalog:demo/resource/bar-xsd@1", "catalog:demo/resource/stylesheet@1"]
-OTHER_FORMULA = """catalog_version = 1
-manifest_id = "mcp/test_pipeline_tools/3"
+OTHER_FORMULA = """
+catalog_version = 1
+manifest_id = "mcp/test_pipeline_tools/other"
 namespace = "demo"
 manifest_revision = "1"
+
+[formats.bar-other]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.bar-other+xml"
+
+[formats.lonely-in]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.lonely-in+xml"
+
+[formats.lonely-out]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.lonely-out+xml"
 
 [transforms.bar-to-bar]
 revision = "1"
 input = "format/bar-xml@1"
-output = "format/bar-xml@1"
+output = "format/bar-other@1"
 provider = "provider/demo@1"
 capability = "convert"
 
 [formulas.bar-to-bar]
 revision = "1"
 input = "format/bar-xml@1"
-output = "format/bar-xml@1"
+output = "format/bar-other@1"
 
-[implementations.bar-to-bar-copy]
+[formulas.no-route]
 revision = "1"
-formula = "formula/bar-to-bar@1"
-steps = ["transform/bar-to-bar@1"]
+input = "format/lonely-in@1"
+output = "format/lonely-out@1"
 """
-WITH_PROFILE = (
-    f"an implementation selector requires a formula selection; {BAR_PROFILE_ID} is a profile"
-)
-NOT_OF_FORMULA = (
-    f"the implementation {OTHER_IMPLEMENTATION_ID} does not implement the formula {FORMULA_ID}"
-)
 
 
 def reply_data(envelope):
     """Return a lock reply without its inline lock document."""
     return {key: value for key, value in envelope["data"].items() if key != "lock_json"}
+
+
+def _formula_upload_files():
+    files = {
+        f"catalogs/{name}": (FORMULA_FIXTURES / name).read_text(encoding="utf-8")
+        for name in FORMULA_MEMBERS
+    }
+    files["catalogs/extra.toml"] = OTHER_FORMULA
+    return files
 
 
 def test_catalog_lock_formula_selection_agrees_with_the_cli(tmp_path, monkeypatch, capsys):
@@ -1364,12 +1406,7 @@ def test_catalog_lock_formula_selection_agrees_with_the_cli(tmp_path, monkeypatc
     async def scenario():
         async with connected(tmp_path) as (client, _services):
             workspace = await create_workspace(client)
-            files = {
-                f"catalogs/{name}": (FORMULA_FIXTURES / name).read_text(encoding="utf-8")
-                for name in FORMULA_MEMBERS
-            }
-            files["catalogs/extra.toml"] = OTHER_FORMULA
-            await upload_files(client, workspace, files)
+            await upload_files(client, workspace, _formula_upload_files())
             args = {
                 "workspace_id": workspace,
                 "catalog_manifests": [
@@ -1380,28 +1417,33 @@ def test_catalog_lock_formula_selection_agrees_with_the_cli(tmp_path, monkeypatc
             def call_lock(**arguments):
                 return call(client, "pyxsd_catalog_lock", {**args, **arguments})
 
-            result, created = await call_lock(action="create", formula=FORMULA_ID)
-            assert result.is_error is False
+            # A formula with several discovered routes requires an explicit chain.
+            result, ambiguous = await call_lock(action="create", formula=FORMULA_ID)
+            assert result.is_error
+            fault = ambiguous["data"]["fault"]
+            assert fault["code"] == "invalid_argument"
+            assert "multiple discovered routes" in fault["message"]
+
+            result, created = await call_lock(
+                action="create",
+                formula=FORMULA_ID,
+                transform_ids=[DIRECT_TRANSFORM],
+            )
+            assert result.is_error is False, created
             assert created["data"]["action"] == "create"
             assert created["data"]["formula"] == FORMULA_ID
-            assert created["data"]["implementation"] is None
+            assert created["data"]["transforms"] == [DIRECT_TRANSFORM]
+            assert "implementation" not in created["data"]
             assert "profile" not in created["data"]
-            assert created["data"]["resources"] == FULL_RESOURCES
+            assert created["data"]["resources"] == DIRECT_RESOURCES
             assert [a["kind"] for a in created["artifacts"]] == ["catalog-lock"]
-            locks["full.lock.json"] = created["data"]["lock_json"]
-            assert json.loads(locks["full.lock.json"])["lock_version"] == 2
-            _, selected = await call_lock(
-                action="create", formula=FORMULA_ID, implementation=DIRECT_ID
-            )
-            assert reply_data(selected) == {
-                "action": "create",
-                "formula": FORMULA_ID,
-                "implementation": DIRECT_ID,
-                "resources": DIRECT_RESOURCES,
-            }
-            locks["direct.lock.json"] = selected["data"]["lock_json"]
+            locks["direct.lock.json"] = created["data"]["lock_json"]
+            document = json.loads(locks["direct.lock.json"])
+            assert document["lock_version"] == 1
+            assert document["records"]["formula"] == FORMULA_ID
+            assert document["records"]["transforms"] == [DIRECT_TRANSFORM]
+            assert "implementation" not in document["records"]
             for lock_json in locks.values():
-                # Formula lock verification checks catalog metadata.
                 _, verified = await call_lock(action="verify", lock_json=lock_json)
                 assert verified["data"]["changes"] == []
             _, updated = await call_lock(
@@ -1409,55 +1451,89 @@ def test_catalog_lock_formula_selection_agrees_with_the_cli(tmp_path, monkeypatc
             )
             assert updated["data"]["changes"] == []
             assert updated["data"]["lock_json"] == locks["direct.lock.json"]
-            # The selection rules are argument errors with one shared message.
-            for name, arguments, message in (
+
+            # A create request chooses exactly one of profile and formula.
+            for arguments, message in (
                 (
-                    "with_profile",
-                    {"profile": BAR_PROFILE_ID, "implementation": DIRECT_ID},
-                    WITH_PROFILE,
+                    {"profile": BAR_PROFILE_ID, "transform_ids": [DIRECT_TRANSFORM]},
+                    "transform_ids require a formula selection",
                 ),
                 (
-                    "not_of_formula",
-                    {"formula": FORMULA_ID, "implementation": OTHER_IMPLEMENTATION_ID},
-                    NOT_OF_FORMULA,
+                    {"formula": FORMULA_ID},
+                    "Creating a lock requires a profile or a formula",
                 ),
             ):
-                result, rejected = await call_lock(action="create", **arguments)
-                fault = rejected["data"]["fault"]
-                assert fault["code"] == "invalid_argument", name
-                assert fault["message"] == message, name
-            _, neither = await call_lock(action="create", implementation=DIRECT_ID)
-            assert neither["data"]["fault"]["code"] == "invalid_argument"
+                if "formula" in arguments and arguments["formula"] == FORMULA_ID:
+                    result, rejected = await call_lock(action="create", **arguments)
+                    assert rejected["data"]["fault"]["code"] == "invalid_argument"
+                    assert "multiple discovered routes" in rejected["data"]["fault"]["message"]
+                else:
+                    result, rejected = await call_lock(action="create", **arguments)
+                    assert result.is_error
+                    assert rejected["data"]["fault"]["code"] == "invalid_argument"
+                    assert message in rejected["data"]["fault"]["message"]
+            _, neither = await call_lock(action="create", refs=[DIRECT_RESOURCES[0]])
             assert "profile or a formula" in neither["data"]["fault"]["message"]
-            # A create request chooses exactly one of profile and formula.
             _, both = await call_lock(action="create", profile=BAR_PROFILE_ID, formula=FORMULA_ID)
             assert both["data"]["fault"]["code"] == "invalid_argument"
             assert (
                 both["data"]["fault"]["message"]
                 == "Creating a lock accepts a profile or a formula, not both"
             )
-            # A reference of the wrong kind is refused at the argument boundary.
+            _, duplicate = await call_lock(
+                action="create",
+                formula=FORMULA_ID,
+                transform_ids=[DIRECT_TRANSFORM, DIRECT_TRANSFORM],
+            )
+            assert duplicate["data"]["fault"]["code"] == "invalid_argument"
+            wrong_kind = await client.call_tool(
+                "pyxsd_catalog_lock",
+                {
+                    **args,
+                    "action": "create",
+                    "formula": FORMULA_ID,
+                    "transform_ids": [BAR_PROFILE_ID],
+                },
+            )
+            assert wrong_kind.is_error
+            _, wrong_route = await call_lock(
+                action="create",
+                formula=FORMULA_ID,
+                transform_ids=[OTHER_TRANSFORM],
+            )
+            assert wrong_route["data"]["fault"]["code"] == "invalid_argument"
+            _, absent_transform = await call_lock(
+                action="create",
+                formula=FORMULA_ID,
+                transform_ids=["catalog:demo/transform/absent@1"],
+            )
+            assert absent_transform["data"]["fault"]["code"] == "invalid_argument"
+            _, no_route = await call_lock(
+                action="create", formula="catalog:demo/formula/no-route@1"
+            )
+            assert no_route["data"]["fault"]["code"] == "invalid_argument"
+            assert "no route is discovered" in no_route["data"]["fault"]["message"]
             for arguments in (
                 {"formula": BAR_PROFILE_ID},
-                {"formula": FORMULA_ID, "implementation": BAR_PROFILE_ID},
+                {"formula": FORMULA_ID, "implementation": DIRECT_TRANSFORM},
             ):
                 result = await client.call_tool(
                     "pyxsd_catalog_lock", {**args, "action": "create", **arguments}
                 )
                 assert result.is_error is True
-            # Existing profile requests are unchanged.
+            # Existing profile requests remain unchanged.
             _, profile = await call_lock(action="create", profile=BAR_PROFILE_ID)
             assert reply_data(profile) == {
                 "action": "create",
                 "profile": BAR_PROFILE_ID,
                 "resources": [],
             }
+            assert "implementation" not in profile["data"]
             assert json.loads(profile["data"]["lock_json"])["lock_version"] == 1
-            _, missing_refs = await call_lock(
-                action="update", lock_json=profile["data"]["lock_json"]
+            _, profile_verified = await call_lock(
+                action="verify", lock_json=profile["data"]["lock_json"]
             )
-            assert missing_refs["data"]["fault"]["code"] == "invalid_argument"
-            assert "at least one resource ref" in missing_refs["data"]["fault"]["message"]
+            assert profile_verified["data"]["changes"] == []
 
     anyio.run(scenario)
     # The CLI resolves the same selection to the same lock text and messages.
@@ -1472,35 +1548,29 @@ def test_catalog_lock_formula_selection_agrees_with_the_cli(tmp_path, monkeypatc
     def read(stream):
         return json.loads(getattr(capsys.readouterr(), stream))
 
-    assert cli("create", "full.lock.json", FORMULA_ID) == 0
-    assert read("out")["lock_json"] == locks["full.lock.json"]
-    assert cli("create", "direct.lock.json", FORMULA_ID, "--implementation", DIRECT_ID) == 0
+    assert cli("create", "ambiguous.lock.json", FORMULA_ID) == 2
+    error = read("err")["error"]
+    assert (error["code"], "multiple discovered routes" in error["message"]) == ("usage", True)
+    assert cli("create", "direct.lock.json", FORMULA_ID, "--transform", DIRECT_TRANSFORM) == 0
     assert read("out")["lock_json"] == locks["direct.lock.json"]
-    for name in locks:
-        assert cli("verify", name) == 0
-        assert read("out")["changes"] == []
-    for arguments, message in (
-        (("profile.lock.json", BAR_PROFILE_ID, "--implementation", DIRECT_ID), WITH_PROFILE),
-        (
-            ("foreign.lock.json", FORMULA_ID, "--implementation", OTHER_IMPLEMENTATION_ID),
-            NOT_OF_FORMULA,
-        ),
-    ):
-        assert cli("create", *arguments) == 2
-        error = read("err")["error"]
-        assert (error["code"], error["message"]) == ("usage", message)
+    assert cli("verify", "direct.lock.json") == 0
+    assert read("out")["changes"] == []
+    assert cli("create", "profile.lock.json", BAR_PROFILE_ID, "--transform", DIRECT_TRANSFORM) == 2
+    error = read("err")["error"]
+    assert (error["code"], error["message"]) == (
+        "usage",
+        "--transform requires a formula selection",
+    )
 
 
-@pytest.mark.parametrize("case", ["verify", "update", "selector"])
-def test_catalog_lock_review_metadata_only_update_and_selector_precedence(
-    tmp_path, case, monkeypatch
-):
+@pytest.mark.parametrize("case", ["verify", "update", "stale"])
+def test_catalog_lock_review_metadata_only_update_and_stale_routes(tmp_path, case, monkeypatch):
     from pyxsd.catalog import CatalogLock
 
     def refuse_reads(*args):
-        pytest.fail("v2 public verify must not read locked resources")
+        pytest.fail("zero-resource update and metadata verification must not read resources")
 
-    if case == "verify":
+    if case == "update":
         monkeypatch.setattr(CatalogLock, "_read_resources", refuse_reads)
 
     async def scenario():
@@ -1514,42 +1584,50 @@ def test_catalog_lock_review_metadata_only_update_and_selector_precedence(
                     "extra.toml": OTHER_FORMULA,
                 },
             )
+            args = {
+                "workspace_id": workspace,
+                "catalog_manifests": [{"path": "base.toml"}, {"path": "extra.toml"}],
+            }
 
             async def lock(**arguments):
-                _, reply = await call(
-                    client,
-                    "pyxsd_catalog_lock",
-                    {
-                        "workspace_id": workspace,
-                        "catalog_manifests": [{"path": "base.toml"}, {"path": "extra.toml"}],
-                        **arguments,
-                    },
-                )
+                _, reply = await call(client, "pyxsd_catalog_lock", {**args, **arguments})
                 return reply["data"]
 
-            if case == "selector":
-                rejected = await lock(
-                    action="create",
-                    profile=BAR_PROFILE_ID,
-                    implementation=DIRECT_ID,
-                    refs=["catalog:demo/resource/bar-xsd@1"],
+            if case == "verify":
+                created = await lock(
+                    action="create", formula=FORMULA_ID, transform_ids=[DIRECT_TRANSFORM]
                 )
-                assert rejected["fault"]["code"] == "invalid_argument"
-                assert rejected["fault"]["message"] == WITH_PROFILE
-            elif case == "verify":
-                created = await lock(action="create", formula=FORMULA_ID)
                 assert created["resources"] == DIRECT_RESOURCES
                 assert await lock(action="verify", lock_json=created["lock_json"]) == {
                     "action": "verify",
                     "changes": [],
                 }
-            else:
+                stale_version = json.loads(created["lock_json"])
+                stale_version["lock_version"] = 2
+                rejected = await lock(action="verify", lock_json=json.dumps(stale_version))
+                assert rejected["fault"]["code"] == "lock-stale"
+            elif case == "update":
                 created = await lock(action="create", formula="catalog:demo/formula/bar-to-bar@1")
                 assert created["resources"] == []
                 updated = await lock(action="update", lock_json=created["lock_json"])
                 assert "fault" not in updated, updated
                 assert updated["changes"] == []
                 assert updated["lock_json"] == created["lock_json"]
+            else:
+                created = await lock(
+                    action="create", formula=FORMULA_ID, transform_ids=[DIRECT_TRANSFORM]
+                )
+                base = (FORMULA_FIXTURES / "base.toml").read_text(encoding="utf-8")
+                changed = base.replace(
+                    'guarantees = ["keeps-bar-ids", "keeps-values"]\nmodes = [\n'
+                    '  { transport = "in-process", requirements = ["requirement/direct-python@1"] },',
+                    'guarantees = ["keeps-bar-ids"]\nmodes = [\n'
+                    '  { transport = "in-process", requirements = ["requirement/direct-python@1"] },',
+                )
+                assert changed != base
+                await upload_files(client, workspace, {"base.toml": changed})
+                rejected = await lock(action="verify", lock_json=created["lock_json"])
+                assert rejected["fault"]["code"] == "lock-stale"
 
     anyio.run(scenario)
 
@@ -2132,6 +2210,24 @@ def test_service_rejects_malformed_worker_replies(tmp_path):
                             catalog_manifests=(FileRef(path="catalog.toml"),),
                         )
                     )
+                assert raised.value.fault.code == "ipc_protocol"
+
+                route_request = PipelineRoutesRequest(
+                    workspace_id=workspace.id,
+                    document=FileRef(path="invoice.xml"),
+                    catalog_manifests=(FileRef(path="catalog.toml"),),
+                    target_format=XHTML_ID,
+                )
+                pipeline.pool = _FakePool({"action": "routes", "routes": "not-a-dict"})
+                with pytest.raises(ToolError) as raised:
+                    await pipeline.routes(route_request)
+                assert raised.value.fault.code == "ipc_protocol"
+
+                pipeline.pool = _FakePool(
+                    {"action": "routes", "routes": {}, "setup": ["not-a-dict"]}
+                )
+                with pytest.raises(ToolError) as raised:
+                    await pipeline.routes(route_request)
                 assert raised.value.fault.code == "ipc_protocol"
 
                 pipeline.pool = _FakePool({"action": "run", "result": {"validity": "valid"}})

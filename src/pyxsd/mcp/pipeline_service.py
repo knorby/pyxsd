@@ -22,7 +22,7 @@ from typing import Annotated, Any, Literal, cast
 
 import anyio
 
-from pydantic import Field, JsonValue, ValidationError
+from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from .captures import InputCapture
 from .catalog_guard import check_workspace_catalog, is_installed_provider_record
@@ -47,7 +47,6 @@ from .pipeline_contracts import (
     CatalogRefId,
     FormatCatalogId,
     FormulaCatalogId,
-    ImplementationCatalogId,
     OutputName,
     PipelineConfig,
     PipelineOutputRef,
@@ -66,7 +65,6 @@ __all__ = [
     "CatalogRefId",
     "CatalogVerifyRequest",
     "FormulaCatalogId",
-    "ImplementationCatalogId",
     "PipelineCompileRequest",
     "PipelineInspectRequest",
     "PipelineRoutesRequest",
@@ -96,7 +94,6 @@ CatalogKindValue = Literal[
     "transform",
     "provider",
     "formula",
-    "implementation",
     "requirement",
 ]
 
@@ -142,15 +139,21 @@ class CatalogLockRequest(_CatalogRequest):
 
     action: Literal["create", "verify", "update"]
     profile: ProfileCatalogId | None = None
-    # A formula selection; ``implementation`` narrows it to one implementation
-    # and is invalid together with ``profile``.
     formula: FormulaCatalogId | None = None
-    implementation: ImplementationCatalogId | None = None
+    transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
     refs: Annotated[tuple[CatalogRefId, ...], Field(max_length=_MAX_REFS)] = ()
     # The MCP SDK JSON-parses object-looking string arguments before tool
     # validation, so a lock document may arrive as text or as the parsed
     # JSON object; both forms are canonicalized by _lock_sync.
     lock_json: JsonValue = None
+
+    @model_validator(mode="after")
+    def check_selection(self) -> "CatalogLockRequest":
+        if len(set(self.transform_ids)) != len(self.transform_ids):
+            raise ValueError("transform_ids must not repeat a transform")
+        if self.transform_ids and self.formula is None:
+            raise ValueError("transform_ids require a formula selection")
+        return self
 
 
 class _PipelineRequest(ExtensionNarrowing):
@@ -175,7 +178,6 @@ class PipelineRoutesRequest(_PipelineRequest):
     target_format: FormatCatalogId
     profile: ProfileCatalogId | None = None
     formula: FormulaCatalogId | None = None
-    implementation: ImplementationCatalogId | None = None
 
 
 class PipelineCompileRequest(_PipelineRequest):
@@ -190,7 +192,6 @@ class PipelineRunRequest(_PipelineRequest):
     target_format: FormatCatalogId | None = None
     profile: ProfileCatalogId | None = None
     formula: FormulaCatalogId | None = None
-    implementation: ImplementationCatalogId | None = None
     route_id: RouteId | None = None
     transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
     outputs: Annotated[tuple[OutputName, ...], Field(min_length=1, max_length=8)]
@@ -799,6 +800,40 @@ class PipelineService:
             "after": cast(JsonValue, change.after),
         }
 
+    def _lock_transforms(
+        self, catalog: Any, record: Any, selected: tuple[str, ...]
+    ) -> tuple[Any, ...]:
+        from pyxsd.catalog.errors import CatalogError
+        from pyxsd.catalog.formulas import _route_transforms
+        from pyxsd.catalog.preflight import FormulaPreflight
+
+        try:
+            if selected:
+                chosen = [catalog.resolve(text) for text in selected]
+            else:
+                report = FormulaPreflight(
+                    catalog, self._store(), providers=None, policy=None
+                ).describe(record)
+                sequences = {
+                    tuple(step.transform_id for step in route.steps) for route in report.routes
+                }
+                if not sequences:
+                    raise ToolError(
+                        "invalid_argument",
+                        f"no route is discovered for formula {record.id}",
+                    )
+                if len(sequences) > 1:
+                    rendered = " ; ".join(" -> ".join(sequence) for sequence in sorted(sequences))
+                    raise ToolError(
+                        "invalid_argument",
+                        f"formula {record.id} has multiple discovered routes ({rendered}); "
+                        "pass transform_ids for the selected route",
+                    )
+                chosen = [catalog.resolve(ref) for ref in next(iter(sequences))]
+            return _route_transforms(catalog, record, chosen)
+        except (CatalogError, KeyError) as error:
+            raise ToolError("invalid_argument", str(error)) from error
+
     def _lock_sync(
         self, capture: InputCapture, request: CatalogLockRequest
     ) -> tuple[dict[str, JsonValue], str | None]:
@@ -821,8 +856,11 @@ class PipelineService:
                         "invalid_argument", "Creating a lock requires a profile or a formula"
                     )
                 record = catalog.resolve(formula if formula is not None else request.profile)
+                transforms: tuple[Any, ...] = ()
+                if formula is not None:
+                    transforms = self._lock_transforms(catalog, record, request.transform_ids)
                 try:
-                    target = select_lock(catalog, record, request.implementation)
+                    target = select_lock(catalog, record)
                 except ValueError as error:
                     raise ToolError("invalid_argument", str(error)) from error
                 views = (
@@ -837,7 +875,13 @@ class PipelineService:
                     if target == str(record.id) or target in view_ids
                 ]
                 lock = CatalogLock._record_selection(
-                    catalog, target, aliases, None, views, extension_policy=extension_policy
+                    catalog,
+                    target,
+                    aliases,
+                    None,
+                    views,
+                    extension_policy=extension_policy,
+                    transforms=transforms,
                 )
                 locked = sorted(json.loads(lock.to_json())["resources"])
                 if formula is None:
@@ -845,7 +889,7 @@ class PipelineService:
                 else:
                     selection = {
                         "formula": str(record.id),
-                        "implementation": request.implementation,
+                        "transforms": cast(JsonValue, [str(item.id) for item in transforms]),
                     }
                 data = {
                     "action": "create",
@@ -866,9 +910,8 @@ class PipelineService:
             lock = CatalogLock.from_json(lock_text)
             if request.action == "verify":
                 changes = lock.verify(catalog, extension_policy=extension_policy)
-                if lock.version == 1:
-                    policy = self._catalog_policy(catalog, self._store(), allow_network=False)
-                    lock.resolve(catalog, policy=policy, extension_policy=extension_policy)
+                policy = self._catalog_policy(catalog, self._store(), allow_network=False)
+                lock.resolve(catalog, policy=policy, extension_policy=extension_policy)
                 return (
                     {
                         "action": "verify",
@@ -876,7 +919,7 @@ class PipelineService:
                     },
                     None,
                 )
-            if lock.version == 1 and not request.refs:
+            if not request.refs and json.loads(lock.to_json())["resources"]:
                 raise ToolError(
                     "invalid_argument", "Updating a lock requires at least one resource ref"
                 )
@@ -967,7 +1010,6 @@ class PipelineService:
                 target_format=getattr(request, "target_format", None),
                 profile=getattr(request, "profile", None),
                 formula=getattr(request, "formula", None),
-                implementation=getattr(request, "implementation", None),
                 hints=request.hints,
                 group=request.group,
                 allow_document_catalogs=request.allow_document_catalogs,
@@ -1077,19 +1119,19 @@ class PipelineService:
                 result = await self._worker(
                     capture, config, "routes", provenance, catalog_grant=grant
                 )
-            return ToolEnvelope(
-                data={
-                    "routes": self._worker_data(result, "routes"),
-                    "discovery": cast(
-                        JsonValue,
-                        {
-                            "describe_operations": "pyxsd_describe_operations",
-                            "call_operation": "pyxsd_call_operation",
-                        },
-                    ),
-                },
-                provenance=provenance,
-            )
+            data: dict[str, JsonValue] = {
+                "routes": self._worker_data(result, "routes"),
+                "discovery": cast(
+                    JsonValue,
+                    {
+                        "describe_operations": "pyxsd_describe_operations",
+                        "call_operation": "pyxsd_call_operation",
+                    },
+                ),
+            }
+            if "setup" in result:
+                data["setup"] = self._worker_data(result, "setup")
+            return ToolEnvelope(data=data, provenance=provenance)
 
     async def compile(self, request: PipelineCompileRequest) -> ToolEnvelope:
         explicit = self._narrowed_policy(request)

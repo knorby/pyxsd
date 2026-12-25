@@ -30,7 +30,6 @@ from .pipeline_service import (
     CatalogVerifyRequest,
     FormulaCatalogId,
     HintModeValue,
-    ImplementationCatalogId,
     PipelineCompileRequest,
     PipelineInspectRequest,
     PipelineRoutesRequest,
@@ -206,7 +205,6 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             source_format: FormatCatalogId | None = None,
             profile: ProfileCatalogId | None = None,
             formula: FormulaCatalogId | None = None,
-            implementation: ImplementationCatalogId | None = None,
             hints: HintModeValue | None = None,
             group: Annotated[
                 str | None,
@@ -228,9 +226,11 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
 
             Read-only: no transform executes and no document output is
             written. Disabled and fragment-only stylesheet candidates stay
-            visible as blocked routes with their remediation.
-            Use formula to list authored implementations, and implementation
-            with formula to narrow the listing to one authored chain.
+            visible as blocked routes with their remediation. A formula
+            constrains discovery by its ports, profile, resources,
+            requirements, and guarantees; every direct and indirect candidate
+            remains visible, and formula responses include the core setup
+            report projected with the same models as the CLI and Python API.
             """
 
             async def operation() -> ToolEnvelope:
@@ -245,7 +245,6 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         target_format=target_format,
                         profile=profile,
                         formula=formula,
-                        implementation=implementation,
                         hints=hints,
                         group=group,
                         allow_document_catalogs=allow_document_catalogs,
@@ -400,7 +399,15 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             catalog_overrides: CatalogOverrides = (),
             profile: ProfileCatalogId | None = None,
             formula: FormulaCatalogId | None = None,
-            implementation: ImplementationCatalogId | None = None,
+            transform_ids: Annotated[
+                tuple[TransformCatalogId, ...],
+                Field(
+                    description=(
+                        "Ordered discovered transform route for a formula lock; "
+                        "required when the formula has multiple discovered routes."
+                    )
+                ),
+            ] = (),
             refs: tuple[CatalogRefId, ...] = (),
             lock_json: Annotated[
                 JsonValue,
@@ -418,16 +425,15 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             rule_ids: tuple[str, ...] | None = None,
             exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
-            """Create, verify, or update a catalog lock as an artifact.
+            """Create, verify, or update a version-1 catalog lock as an artifact.
 
-            Create locks a profile plus the named resources, or a formula
-            with its full declared content closure; pass implementation with
-            formula to lock only that implementation. An implementation
-            selector cannot accompany profile. Verify is offline, never
-            probes an installed tool, and reports leaf changes or a
-            lock-stale fault; update re-records the same selection. Locks are
-            returned as retained artifacts and inline lock_json, never as
-            host file paths.
+            Create locks a profile plus the named resources, or a formula's
+            exact discovered transform route (pass transform_ids when the
+            formula has more than one discovered route) with its selected
+            closure. Verify is offline, never probes an installed tool, and
+            reports leaf changes or a lock-stale fault; update re-records the
+            same selection. Locks are returned as retained artifacts and
+            inline lock_json, never as host file paths.
             """
 
             async def operation() -> ToolEnvelope:
@@ -440,7 +446,7 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         action=action,
                         profile=profile,
                         formula=formula,
-                        implementation=implementation,
+                        transform_ids=transform_ids,
                         refs=refs,
                         lock_json=lock_json,
                         operations=operations,
@@ -474,7 +480,6 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
             target_format: FormatCatalogId | None = None,
             profile: ProfileCatalogId | None = None,
             formula: FormulaCatalogId | None = None,
-            implementation: ImplementationCatalogId | None = None,
             route_id: RouteId | None = None,
             transform_ids: Annotated[
                 tuple[TransformCatalogId, ...],
@@ -503,12 +508,12 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
 
             Pass exactly one of route_id (from pyxsd_pipeline_routes under
             identical settings) or a nonempty ordered transform_ids chain.
-            Formula and implementation can constrain a route ID lookup;
-            they need not be repeated when a formula route ID is supplied.
-            Built-in chains execute in the clean worker. Routes needing
-            external providers run only through trusted-local execution:
-            with that backend disabled they stay blocked with the same
-            route ID and remediation, never substituted. Outputs are
+            A formula can constrain a route ID lookup; it need not be
+            repeated when a formula route ID is supplied. Built-in chains
+            execute in the clean worker. Routes needing external providers
+            run only through trusted-local execution: with that backend
+            disabled they stay blocked with the same route ID and remediation,
+            never substituted, and include the core setup report. Outputs are
             retained artifacts, never host paths.
             """
 
@@ -526,7 +531,6 @@ def register_pipeline_tools(server: "MCPServer", services: "Services") -> None:
                         route_id=route_id,
                         transform_ids=transform_ids,
                         formula=formula,
-                        implementation=implementation,
                         outputs=outputs,
                         hints=hints,
                         group=group,
