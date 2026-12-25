@@ -1,5 +1,5 @@
-# Version-1 contributor catalog: a styled two-step implementation of the
-# base catalog's bar-to-foo formula, with its own template and requirements.
+# Version-1 contributor catalog: independent atomic transform edges for the
+# base bar-to-foo formula. Each edge declares only its own guarantees and modes.
 catalog_version = 1
 manifest_id = "formulas/contributor-a"
 namespace = "demo"

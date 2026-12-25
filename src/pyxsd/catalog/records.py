@@ -1232,8 +1232,9 @@ class TransformMode:
 
     ``transport`` is ``in-process``, ``cli``, ``runner``, or ``http``.
     ``requirements`` keeps its order and takes :class:`CatalogRef` values or
-    absolute reference strings of requirements. Relative strings are parsed by
-    the owning :class:`TransformRecord`, which knows the namespace.
+    absolute reference strings of requirements. Direct construction does not
+    resolve relative strings; a manifest reader resolves relative strings
+    against the manifest namespace before constructing a mode.
 
     :raises CatalogDefinitionError: The transport is unknown or a reference
         names another kind.

@@ -1019,8 +1019,18 @@ def test_requirement_rejects_runnable_and_endpoint_fields(requires):
             requires={"resource": "resource/a@1"},
             setup={"summary": "s", "channels": Repeated("apt", "a", "b")},
         ),
+        lambda: TransformRecord(
+            "demo",
+            "dup",
+            "1",
+            input="format/a@1",
+            output="format/b@1",
+            provider="provider/p@1",
+            capability="convert",
+            resources=Repeated("stylesheet", "resource/a@1", "resource/b@1"),
+        ),
     ],
-    ids=["resources", "requires", "setup", "channels"],
+    ids=["resources", "requires", "setup", "channels", "transform-resources"],
 )
 def test_named_mappings_reject_a_repeated_name(make):
     with pytest.raises(CatalogDefinitionError, match="duplicate") as caught:
@@ -1265,6 +1275,140 @@ def test_formula_preflight_reports_formula_shared_requirements(tmp_path):
     assert checked.providers == () and checked.modes == ()
 
 
+@pytest.mark.parametrize(
+    ("fragment", "expected_path", "expected_label"),
+    [
+        pytest.param(
+            """
+[transforms.missing-resource]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+resources = { stylesheet = "resource/missing@1" }
+""",
+            ("resources", "stylesheet"),
+            "resources[stylesheet]",
+            id="transform-resources",
+        ),
+        pytest.param(
+            """
+[transforms.missing-mode-requirement]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [
+  { transport = "cli", requirements = ["requirement/missing@1"] },
+]
+""",
+            ("modes", 0, "requirements", 0),
+            "modes[0].requirements[0]",
+            id="transform-mode-requirements",
+        ),
+        pytest.param(
+            """
+[formulas.missing-resource]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = { stylesheet = "resource/missing@1" }
+""",
+            ("resources", "stylesheet"),
+            "resources[stylesheet]",
+            id="formula-resources",
+        ),
+        pytest.param(
+            """
+[formulas.missing-requirement]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+requirements = ["requirement/missing@1"]
+""",
+            ("requirements", 0),
+            "requirements[0]",
+            id="formula-requirements",
+        ),
+    ],
+)
+def test_undefined_transform_and_formula_references_fail_catalog_build(
+    fragment, expected_path, expected_label
+):
+    with pytest.raises(CatalogDefinitionError) as caught:
+        build((source("base.toml"), BASE), ("broken.toml", fragment))
+    error = caught.value
+    assert error.pointer is None
+    assert error.path == expected_path
+    assert expected_label in str(error)
+    assert "is not defined" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("fragment", "alias_line", "expected_path", "expected_label", "record_id", "field"),
+    [
+        pytest.param(
+            """
+[transforms.alias-resource]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+resources = { stylesheet = "resource/alias-style" }
+""",
+            '"resource/alias-style" = "resource/stylesheet@1"',
+            ("resources", "stylesheet"),
+            "resources[stylesheet]",
+            ref("transform", "alias-resource"),
+            "resources",
+            id="transform-resource-alias",
+        ),
+        pytest.param(
+            """
+[transforms.alias-mode]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [
+  { transport = "cli", requirements = ["requirement/alias-cli"] },
+]
+""",
+            '"requirement/alias-cli" = "requirement/direct-cli@1"',
+            ("modes", 0, "requirements", 0),
+            "modes[0].requirements[0]",
+            ref("transform", "alias-mode"),
+            "modes",
+            id="transform-mode-requirement-alias",
+        ),
+    ],
+)
+def test_transform_references_follow_manifest_aliases_and_fail_without_them(
+    fragment, alias_line, expected_path, expected_label, record_id, field
+):
+    with pytest.raises(CatalogDefinitionError) as caught:
+        build((source("base.toml"), BASE), ("alias.toml", fragment))
+    error = caught.value
+    assert error.pointer is None
+    assert error.path == expected_path
+    assert expected_label in str(error)
+    aliases = f"\n[aliases]\n{alias_line}\n"
+    catalog = build((source("base.toml"), BASE), ("alias.toml", fragment + aliases))
+    record = catalog.get(record_id)
+    assert isinstance(record, TransformRecord)
+    if field == "resources":
+        assert record.resources["stylesheet"].revision is None
+        assert str(record.resources["stylesheet"]) == "resource/alias-style"
+    else:
+        (mode,) = record.modes
+        assert mode.requirements[0].revision is None
+        assert str(mode.requirements[0]) == "requirement/alias-cli"
+
+
 def test_duplicate_formula_and_transform_ids_across_manifests_conflict():
     for order in ((0, 1), (1, 0)):
         manifests = [(source("first.toml"), BASE), (source("second.toml"), BASE)]
@@ -1323,58 +1467,105 @@ requirements = ["requirement/direct-python@1"]
 
 
 def test_formula_extension_requirements_and_execution_chain_scope(tmp_path):
-    from tests.catalog.test_extension_inventory import (
-        BASE_TABLES,
-        Source,
-        build_inventory_builder,
-        collection_entry,
-        envelope_toml,
-    )
+    from pyxsd import Extensions, operation, validation_rule
+    from pyxsd.schemaless.toml_values import encode_toml
 
-    base = re.sub(
-        r'\n\[implementations\.i\]\nrevision = "1"\nformula = "formula/f@1"\n'
-        r'steps = \["transform/t@1"\]\n',
-        "\n",
-        BASE_TABLES,
-    )
-    base = base.replace(
-        '[formulas.f]\nrevision = "1"\ninput = "format/data@1"\noutput = "format/data@1"',
-        '[formulas.f]\nrevision = "1"\ninput = "format/data@1"\n'
-        'output = "format/data@1"\nprofile = "profile/p@1"\n'
-        'requirements = ["requirement/req1@1"]',
-    )
-    base += (
-        '\n[formulas.g]\nrevision = "1"\ninput = "format/data@1"\n'
-        'output = "format/data@1"\nprofile = "profile/p@1"\n'
-        '[formulas.h]\nrevision = "1"\ninput = "format/data@1"\n'
-        'output = "format/data@1"\n'
-    )
-    builder = build_inventory_builder()
-    entry = collection_entry(
-        requirements=["requirement/req1@1"],
-        inventory=tomllib.loads(builder.describe().to_manifest()),
-    )
+    def build_extension():
+        extension = Extensions(collection="demo:svg", revision="1")
+
+        @extension.for_type("Rect")
+        class DirectMixin:
+            @operation
+            def area(self) -> int:
+                """Return area."""
+                return 12
+
+        @validation_rule("shape", requires="lexical")
+        def shape(document):
+            return ()
+
+        extension.for_document(shape)
+        return extension
+
+    base = """
+[resources.r]
+revision = "1"
+path = "schema.xsd"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+media_type = "text/xml"
+
+[schemas.s]
+revision = "1"
+language = "xsd"
+resource = "resource/r@1"
+
+[formats.data]
+revision = "1"
+representation = "xdm-map"
+
+[profiles.p]
+revision = "1"
+source_format = "format/data@1"
+actions = [{ id = "check", kind = "validate", schema = "schema/s@1" }]
+
+[formulas.f]
+revision = "1"
+input = "format/data@1"
+output = "format/data@1"
+profile = "profile/p@1"
+requirements = ["requirement/req1@1"]
+
+[requirements.req1]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = { distribution = "demo-tools", extra = "x" }
+setup = { summary = "Install extra" }
+"""
+    inventory = tomllib.loads(build_extension().describe().to_manifest())
+    entry = {
+        "name": "svg",
+        "revision": "1",
+        "target": "schema/s@1",
+        "binding": "xsd",
+        "supplier": "demo-dist",
+        "implementation_revision": "1",
+        "requirements": ["requirement/req1@1"],
+        "inventory": inventory,
+    }
     payload = {
         "collections": [entry],
         "selections": [
             {
                 "owner": "profile/p@1",
                 "action": "check",
-                "policy": {
-                    "collections": ["demo:svg@1"],
-                    "operations": "selected",
-                    "operation_ids": ["demo:svg@1#operation:view:area"],
-                },
+                "policy": {"collections": ["demo:svg@1"]},
             }
         ],
     }
-    text = envelope_toml(payload=payload) + "\n" + base
-    claims = Catalog.load([Source({"extension.toml": text})])
-    grant = ExtensionGrant(claims, "demo:svg@1", factory=build_inventory_builder)
-    catalog = Catalog.load(
-        [Source({"extension.toml": text})],
-        extension_grants=(grant,),
+    text = (
+        encode_toml(
+            {
+                "catalog_version": 1,
+                "manifest_id": "demo/extension",
+                "namespace": "demo",
+                "manifest_revision": "1",
+                "extensions": {"pyxsd.bindings.v1": payload},
+            }
+        )
+        + "\n"
+        + base
     )
+
+    class Source:
+        overrides: tuple[str, ...] = ()
+
+        def manifests(self):
+            return [ManifestOffer(text.encode("utf-8"), "extension.toml")]
+
+    claims = Catalog.load([Source()])
+    grant = ExtensionGrant(claims, "demo:svg@1", factory=build_extension)
+    catalog = Catalog.load([Source()], extension_grants=(grant,))
     resolved = resolve_formula(catalog, ref("formula", "f"))
     rows = _formula_extensions(catalog, resolved, None)
     assert len(rows) == 1
