@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from operator import attrgetter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
@@ -23,6 +23,7 @@ from pyxsd.catalog.ids import CatalogId, CatalogRef
 from pyxsd.catalog.manifest import (
     Manifest,
     ManifestReader,
+    _new_manifest,
     _pointer,
     _read_manifest_stream,
     _supported_names,
@@ -492,8 +493,66 @@ def _read(
     *,
     installed_id: str | None = None,
 ) -> _Loaded:
-    manifests = tuple(_manifest(offer, supported, limits) for offer in offers)
+    manifests = _finalize_manifests(tuple(_manifest(offer, supported, limits) for offer in offers))
     return _Loaded(installed_id, source, manifests)
+
+
+def _finalize_installed(manifest: Manifest) -> Manifest:
+    """Stamp the logical installed identity once ``manifest_id`` is parsed."""
+    provenance = manifest.provenance
+    if (
+        provenance.package is None
+        or provenance.distribution is None
+        or provenance.entry_point is None
+        or provenance.manifest_path is None
+    ):
+        return manifest
+    source_id = (
+        f"installed:{provenance.distribution}:{provenance.entry_point}:{manifest.manifest_id}"
+    )
+    updated = replace(provenance, source_id=source_id)
+    for record in manifest.records.values():
+        object.__setattr__(record, "provenance", updated)
+    bindings = manifest.extension_bindings
+    if bindings is not None:
+        bindings = replace(bindings, provenance=updated)
+    return _new_manifest(
+        manifest.manifest_id,
+        manifest.namespace,
+        manifest.manifest_revision,
+        updated,
+        manifest.aliases,
+        manifest.required_extensions,
+        manifest.extension_data,
+        manifest.records,
+        bindings,
+    )
+
+
+def _manifest_location(provenance: ManifestProvenance) -> tuple[str, str, str]:
+    package = provenance.package
+    assert package is not None
+    return package.anchor, provenance.manifest_path or "", provenance.source_id
+
+
+def _finalize_manifests(manifests: tuple[Manifest, ...]) -> tuple[Manifest, ...]:
+    finalized = tuple(_finalize_installed(manifest) for manifest in manifests)
+    sightings: dict[str, list[ManifestProvenance]] = {}
+    for manifest in finalized:
+        provenance = manifest.provenance
+        if provenance.package is not None and provenance.manifest_path is not None:
+            sightings.setdefault(manifest.manifest_id, []).append(provenance)
+    for manifest_id in sorted(sightings):
+        located = sightings[manifest_id]
+        if len(located) < 2:
+            continue
+        ordered = sorted(_manifest_location(item) for item in located)
+        details = ", ".join(
+            f"{source_id} ({anchor}:{manifest_path})"
+            for anchor, manifest_path, source_id in ordered
+        )
+        raise CatalogConflict(f"manifest_id {manifest_id!r} is supplied more than once: {details}")
+    return finalized
 
 
 def _manifest(

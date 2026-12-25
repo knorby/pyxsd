@@ -213,6 +213,11 @@ def _open_resource(resource: Traversable) -> BinaryIO:
     return cast(BinaryIO, resource.open("rb"))
 
 
+def _is_symlink(resource: Traversable) -> bool:
+    predicate = getattr(resource, "is_symlink", None)
+    return bool(predicate()) if callable(predicate) else False
+
+
 def _package_resource_bytes(anchor: str, name: str, maximum: int) -> bytes | None:
     """Return the bounded bytes of one package-root resource, or ``None`` if absent.
 
@@ -243,41 +248,70 @@ def _package_resource_bytes(anchor: str, name: str, maximum: int) -> bytes | Non
 
 @dataclass(frozen=True, slots=True, init=False)
 class PackageCatalogSource:
-    """A sorted directory of TOML resources inside an installed package.
+    """A sorted set of TOML resources inside an installed package.
 
     ``anchor`` and ``directory`` are kept as a :class:`PackageLocator`.
     Resources are read only through the ``Traversable`` returned by
     ``importlib.resources.files(anchor)``, so the source works from a zip
     importer as well as from disk; the anchor is imported when ``manifests()``
-    is called. Every immediate ``*.toml`` regular resource is yielded in
-    sorted order with the file rules of :class:`FileCatalogSource`.
+    is called. By default every immediate ``*.toml`` regular resource is
+    yielded in sorted order with the file rules of :class:`FileCatalogSource`.
 
-    ``source_id`` is ``installed:{distribution}:{entry_point}:{manifest_path}``
-    when ``distribution`` and ``entry_point`` are given, otherwise
-    ``package:{anchor}:{manifest_path}``, where ``manifest_path`` is POSIX and
-    relative to the package root. ``overrides`` is always empty.
+    With ``recursive=True`` only regular ``*.toml`` resources below directories
+    named ``manifests`` are yielded, in POSIX codepoint path order. Assets and
+    TOML files outside ``manifests`` trees are ignored without being opened,
+    directory symlinks are not traversed where the platform exposes them, and
+    non-regular resources are skipped. Traversal is bounded by ``max_depth``
+    directory levels below the source root and ``max_manifests`` offered
+    manifests; exceeding either budget raises :exc:`CatalogDefinitionError`
+    before any manifest is yielded for parsing.
+
+    A package offer uses its physical ``package:{anchor}:{manifest_path}``
+    identity. An installed offer also carries distribution and entry-point
+    evidence; the catalog replaces its logical identity with
+    ``installed:{distribution}:{entry_point}:{manifest_id}`` after reading the
+    manifest's required ``manifest_id``. ``manifest_path`` is POSIX and relative
+    to the package root. ``overrides`` is always empty.
 
     :raises CatalogDefinitionError: An installed metadata field is blank, the
-        distribution and entry point are not given together, or a version is
-        given without a distribution.
-    :raises TypeError: An installed metadata field is not a string or ``None``.
+        distribution and entry point are not given together, a version is
+        given without a distribution, or a traversal bound is below one.
+    :raises TypeError: An installed metadata field is not a string or ``None``,
+        ``recursive`` is not an exact :class:`bool`, or a traversal bound is
+        not an exact :class:`int`.
     """
 
     package: PackageLocator
     distribution: str | None
     distribution_version: str | None
     entry_point: str | None
+    recursive: bool
+    max_depth: int
+    max_manifests: int
 
     def __init__(
         self,
         anchor: str,
         directory: str = "",
         *,
+        recursive: bool = False,
+        max_depth: int = 8,
+        max_manifests: int = 1024,
         distribution: str | None = None,
         distribution_version: str | None = None,
         entry_point: str | None = None,
     ) -> None:
         object.__setattr__(self, "package", PackageLocator(anchor, directory))
+        if type(recursive) is not bool:
+            raise TypeError("recursive must be a bool")
+        for label, budget in (("max_depth", max_depth), ("max_manifests", max_manifests)):
+            if type(budget) is not int:
+                raise TypeError(f"{label} must be an int")
+            if budget < 1:
+                raise CatalogDefinitionError(f"{label} must be at least 1", path=(label,))
+        object.__setattr__(self, "recursive", recursive)
+        object.__setattr__(self, "max_depth", max_depth)
+        object.__setattr__(self, "max_manifests", max_manifests)
         fields = (
             ("distribution", distribution),
             ("distribution_version", distribution_version),
@@ -309,23 +343,89 @@ class PackageCatalogSource:
         root = importlib.resources.files(self.package.anchor)
         if self.package.directory:
             root = root.joinpath(*self.package.directory.split("/"))
-        for child in sorted(root.iterdir(), key=lambda item: item.name):
-            if child.is_file() and child.name.endswith(".toml"):
-                manifest_path = posixpath.join(self.package.directory, child.name)
-                yield ManifestStream(
-                    partial(_open_resource, child),
-                    self._source_id(manifest_path),
-                    package=self.package,
-                    distribution=self.distribution,
-                    distribution_version=self.distribution_version,
-                    entry_point=self.entry_point,
-                    manifest_path=manifest_path,
+        entries: list[tuple[str, Traversable]]
+        if self.recursive:
+            entries = self._recursive_entries(root)
+        else:
+            entries = []
+            for child in sorted(root.iterdir(), key=lambda item: item.name):
+                if child.is_file() and child.name.endswith(".toml"):
+                    manifest_path = posixpath.join(self.package.directory, child.name)
+                    entries.append((manifest_path, child))
+        for manifest_path, child in entries:
+            yield ManifestStream(
+                partial(_open_resource, child),
+                self._source_id(manifest_path),
+                package=self.package,
+                distribution=self.distribution,
+                distribution_version=self.distribution_version,
+                entry_point=self.entry_point,
+                manifest_path=manifest_path,
+            )
+
+    def _recursive_entries(self, root: Traversable) -> list[tuple[str, Traversable]]:
+        entries: list[tuple[str, Traversable]] = []
+        in_manifests = "manifests" in self.package.directory.split("/")
+        self._walk(root, (), 0, in_manifests, entries)
+        entries.sort(key=lambda item: item[0])
+        return entries
+
+    def _walk(
+        self,
+        node: Traversable,
+        relative_parts: tuple[str, ...],
+        depth: int,
+        in_manifests: bool,
+        entries: list[tuple[str, Traversable]],
+    ) -> None:
+        for child in sorted(node.iterdir(), key=lambda item: item.name):
+            name = child.name
+            child_parts = (*relative_parts, name)
+            if _is_symlink(child):
+                if not child.is_file():
+                    continue
+                if in_manifests and name.endswith(".toml"):
+                    self._append_manifest(child_parts, child, entries)
+                continue
+            if child.is_dir():
+                if depth + 1 > self.max_depth:
+                    path = self._manifest_path(child_parts)
+                    raise CatalogDefinitionError(
+                        f"catalog package {self.package.anchor!r} exceeds maximum depth "
+                        f"{self.max_depth} at {path!r}"
+                    )
+                self._walk(
+                    child,
+                    child_parts,
+                    depth + 1,
+                    in_manifests or name == "manifests",
+                    entries,
                 )
+                continue
+            if child.is_file() and in_manifests and name.endswith(".toml"):
+                self._append_manifest(child_parts, child, entries)
+
+    def _manifest_path(self, parts: tuple[str, ...]) -> str:
+        if self.package.directory:
+            return posixpath.join(self.package.directory, *parts)
+        return posixpath.join(*parts)
+
+    def _append_manifest(
+        self,
+        parts: tuple[str, ...],
+        child: Traversable,
+        entries: list[tuple[str, Traversable]],
+    ) -> None:
+        manifest_path = self._manifest_path(parts)
+        if len(entries) >= self.max_manifests:
+            raise CatalogDefinitionError(
+                f"catalog package {self.package.anchor!r} exceeds maximum manifest count "
+                f"{self.max_manifests} at {manifest_path!r}"
+            )
+        entries.append((manifest_path, child))
 
     def _source_id(self, manifest_path: str) -> str:
-        if self.distribution is None:
-            return f"package:{self.package.anchor}:{manifest_path}"
-        return f"installed:{self.distribution}:{self.entry_point}:{manifest_path}"
+        return f"package:{self.package.anchor}:{manifest_path}"
 
 
 def _distribution_name(distribution: object) -> str:
@@ -386,15 +486,18 @@ def _loaded_sources(
 
 @dataclass(frozen=True, slots=True)
 class _InstalledSource:
-    """Wrap one entry point as one source with installed identities.
+    """Wrap one entry point as one source with installed location evidence.
 
-    An installed manifest's normative identity is its distribution name,
-    entry-point name, and package-relative manifest path. A factory therefore
-    has to return package-backed sources: an offer without a
-    :class:`PackageLocator` in ``package`` or a package-relative
-    ``manifest_path`` is rejected when the catalog reads it. Every offer the
-    entry point's sources supply is stamped with the installed identity, and
-    one manifest path may appear only once across the entry point.
+    A manifest's normative installed identity is
+    ``installed:{distribution}:{entry_point}:{manifest_id}``; the registry
+    derives it after parsing the manifest's required ``manifest_id`` because
+    the source itself never parses bytes. A factory therefore has to return
+    package-backed sources: an offer without a :class:`PackageLocator` in
+    ``package`` or a package-relative ``manifest_path`` is rejected when the
+    catalog reads it. Every offer the entry point's sources supply is stamped
+    with distribution, entry-point, and physical manifest-path evidence. One
+    physical manifest path may appear only once across the entry point, and
+    the duplicate check is independent of factory enumeration order.
     """
 
     sources: tuple[CatalogSource, ...]
@@ -412,8 +515,9 @@ class _InstalledSource:
         return tuple(identity for source in self.sources for identity in source.overrides)
 
     def manifests(self) -> Iterator[ManifestOffer | ManifestStream]:
-        """Yield every wrapped offer stamped with the installed identity."""
-        anchors: dict[str, str] = {}
+        """Yield every wrapped offer with installed location evidence."""
+        prepared: list[ManifestOffer | ManifestStream] = []
+        anchors: dict[str, list[str]] = {}
         for source in self.sources:
             for offer in source.manifests():
                 package = offer.package
@@ -432,23 +536,27 @@ class _InstalledSource:
                         f"{type(offer).__name__} from {type(source).__name__}: an installed "
                         "manifest requires a package anchor and a package-relative manifest_path"
                     )
-                previous = anchors.get(path)
-                if previous is not None:
-                    raise CatalogConflict(
-                        f"entry point {self.entry_point!r} of distribution "
-                        f"{self.distribution!r} offers manifest path {path!r} more than once "
-                        f"from package anchors {previous!r} and {package.anchor!r}"
+                anchors.setdefault(path, []).append(package.anchor)
+                prepared.append(
+                    replace(
+                        offer,
+                        base_directory=None,
+                        distribution=self.distribution,
+                        distribution_version=self.distribution_version,
+                        entry_point=self.entry_point,
+                        manifest_path=path,
                     )
-                anchors[path] = package.anchor
-                yield replace(
-                    offer,
-                    source_id=f"{self._installed_id}:{path}",
-                    base_directory=None,
-                    distribution=self.distribution,
-                    distribution_version=self.distribution_version,
-                    entry_point=self.entry_point,
-                    manifest_path=path,
                 )
+        duplicates = sorted(path for path, found in anchors.items() if len(found) > 1)
+        if duplicates:
+            path = duplicates[0]
+            labels = sorted(set(anchors[path]))
+            raise CatalogConflict(
+                f"entry point {self.entry_point!r} of distribution "
+                f"{self.distribution!r} offers manifest path {path!r} more than once "
+                f"from package anchors {', '.join(repr(label) for label in labels)}"
+            )
+        yield from prepared
 
 
 def _load_entry_point(
@@ -483,9 +591,11 @@ class EntryPointSourceLoader:
     package-backed :class:`CatalogSource` or an iterable of them. Each entry
     point is wrapped as one source in the returned tuple, whatever number of
     sources it produced; that source's :meth:`CatalogSource.manifests`
-    enumerates all of them in order with one manifest-path map per call, so a
-    repeated installed identity raises :exc:`CatalogConflict` when the source
-    is read, and reading it again starts a fresh map. A wrong group, missing
+    enumerates all of them in order with one physical manifest-path map per
+    call, so a repeated physical path raises :exc:`CatalogConflict` when the
+    source is read, and reading it again starts a fresh map. The catalog
+    resolves each manifest's logical ``manifest_id`` after parsing and rejects
+    repeated logical identities in the entry point. A wrong group, missing
     distribution metadata, result of another shape, or offer without a package
     anchor and relative manifest path raises :exc:`CatalogDefinitionError`.
     Exceptions raised while loading or by a factory propagate unchanged. This

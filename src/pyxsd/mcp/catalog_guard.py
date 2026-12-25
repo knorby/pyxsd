@@ -26,7 +26,7 @@ def is_installed_provider_record(record: object) -> bool:
     """Return whether *record* is a provider from a trusted installed catalog.
 
     Only package-backed installed catalog manifests establish the provenance
-    identity ``installed:<distribution>:<entry_point>:<manifest_path>``.
+    identity ``installed:<distribution>:<entry_point>:<manifest_id>``.
     Workspace manifest records and records without that evidence are not
     trusted operator grants.
     """
@@ -44,7 +44,7 @@ def is_installed_provider_record(record: object) -> bool:
     ):
         return False
     return provenance.source_id == (
-        f"installed:{provenance.distribution}:{provenance.entry_point}:{provenance.manifest_path}"
+        f"installed:{provenance.distribution}:{provenance.entry_point}:{provenance.manifest_id}"
     )
 
 

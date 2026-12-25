@@ -822,13 +822,13 @@ def test_installed_manifest_version_and_root_are_informational(tmp_path, monkeyp
     overlay = _overlay()
     lock = CatalogLock.create(old, PROFILE, aliases=[ALIAS], overlay=overlay, resources=views)
     text = lock.to_json()
-    old_key = "installed:demo-dist:official:lock.toml"
+    old_key = "installed:demo-dist:official:demo/lock"
     entry = json.loads(text)["manifests"][old_key]
     assert entry == {
-        "source_id": None,
+        "source_id": old_key,
         "distribution": "demo-dist",
-        "entry_point": "official",
-        "manifest_path": "lock.toml",
+        "entry_point": None,
+        "manifest_path": None,
         "distribution_version": "0.1.1",
         "manifest_revision": "1",
         "sha256": sha256(MANIFEST).hexdigest(),
@@ -836,8 +836,9 @@ def test_installed_manifest_version_and_root_are_informational(tmp_path, monkeyp
     assert str(tmp_path) not in text
     assert lock.verify(installed("moved", "0.1.1"), overlay=overlay) == ()
     current = installed("updated", "0.1.2")
+    escaped_key = old_key.replace("~", "~0").replace("/", "~1")
     expected = (
-        LockChange(f"/manifests/{old_key}/distribution_version", "changed", "0.1.1", "0.1.2"),
+        LockChange(f"/manifests/{escaped_key}/distribution_version", "changed", "0.1.1", "0.1.2"),
     )
     assert lock.verify(current, overlay=overlay) == expected
     update = lock.update(current, overlay=overlay, resources=views)
@@ -847,7 +848,7 @@ def test_installed_manifest_version_and_root_are_informational(tmp_path, monkeyp
     _assert_mismatch(
         lock,
         installed("changed", "0.1.2", data=MANIFEST + b"\n"),
-        f"/manifests/{old_key}/sha256",
+        f"/manifests/{escaped_key}/sha256",
         old_key,
         overlay=overlay,
     )
@@ -856,7 +857,7 @@ def test_installed_manifest_version_and_root_are_informational(tmp_path, monkeyp
         installed("renamed", "0.1.2", dist="renamed"),
         "/profile/manifest",
         old_key,
-        "installed:renamed:official:lock.toml",
+        "installed:renamed:official:demo/lock",
         overlay=overlay,
     )
 

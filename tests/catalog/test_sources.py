@@ -1,10 +1,13 @@
 """Explicit and installed sources locate manifest bytes without parsing."""
 
+import importlib
 import importlib.metadata
 import importlib.resources
 import io
+import os
 import sys
 import types
+import zipfile
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -61,6 +64,9 @@ class FakeTraversable:
 
     def is_file(self):
         return self._data is not None
+
+    def is_dir(self):
+        return self._data is None
 
     def open(self, mode="r"):
         assert mode == "rb"
@@ -434,8 +440,8 @@ def test_package_source_joins_a_directory_and_spells_installed_ids(monkeypatch):
     offers = list(source.manifests())
     assert anchors == ["demo_pkg"]
     assert [offer.source_id for offer in offers] == [
-        "installed:demo-dist:official:manifests/one.toml",
-        "installed:demo-dist:official:manifests/two.toml",
+        "package:demo_pkg:manifests/one.toml",
+        "package:demo_pkg:manifests/two.toml",
     ]
     assert [offer.manifest_path for offer in offers] == [
         "manifests/one.toml",
@@ -499,6 +505,310 @@ def test_package_source_rejects_non_string_metadata():
         )
 
 
+# -- recursive package sources -----------------------------------------------
+
+
+def recursive_tree(data):
+    return FakeTraversable(
+        "fixture_catalog",
+        children=[
+            FakeTraversable(
+                "z-family",
+                children=[
+                    FakeTraversable(
+                        "manifests",
+                        children=[
+                            FakeTraversable("b.toml", data),
+                            FakeTraversable("sub", children=[FakeTraversable("nested.toml", data)]),
+                            FakeTraversable("notes.txt", data),
+                            FakeTraversable("directory.toml"),
+                        ],
+                    ),
+                ],
+            ),
+            FakeTraversable(
+                "a-family",
+                children=[
+                    FakeTraversable("assets", children=[FakeTraversable("notes.toml", data)]),
+                    FakeTraversable(
+                        "manifests",
+                        children=[FakeTraversable("a.toml", data)],
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+def test_recursive_package_source_is_ordered_and_ignores_non_manifest_assets(monkeypatch):
+    data = (ENVELOPE + "resources = {}\n").encode("utf-8")
+    install_tree(monkeypatch, recursive_tree(data))
+    source = PackageCatalogSource("fixture_catalog", recursive=True)
+    offers = list(source.manifests())
+    assert [offer.manifest_path for offer in offers] == [
+        "a-family/manifests/a.toml",
+        "z-family/manifests/b.toml",
+        "z-family/manifests/sub/nested.toml",
+    ]
+    assert [offer.source_id for offer in offers] == [
+        f"package:fixture_catalog:{path}"
+        for path in (
+            "a-family/manifests/a.toml",
+            "z-family/manifests/b.toml",
+            "z-family/manifests/sub/nested.toml",
+        )
+    ]
+    assert [offer.package for offer in offers] == [PackageLocator("fixture_catalog")] * 3
+    assert [stream_data(offer) for offer in offers] == [data] * 3
+    assert source.package == PackageLocator("fixture_catalog")
+
+
+def test_recursive_package_source_default_remains_immediate_only(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    install_tree(monkeypatch, recursive_tree(data))
+    source = PackageCatalogSource("fixture_catalog")
+    assert list(source.manifests()) == []
+
+
+def test_recursive_package_source_reports_depth_before_reading_any_manifest(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    opened = []
+
+    class RecordingTraversable(FakeTraversable):
+        def open(self, mode="r"):
+            opened.append(self.name)
+            return super().open(mode)
+
+    def make_deep(levels, name):
+        node = FakeTraversable("manifests", children=[FakeTraversable("schema.toml", data)])
+        # The node's own name is a directory name; wrap it under levels parents.
+        node.name = "manifests"
+        for index in range(levels):
+            node = FakeTraversable(f"level-{index}", children=[node])
+        return FakeTraversable(name, children=[node])
+
+    tree = FakeTraversable(
+        "fixture_catalog",
+        children=[
+            RecordingTraversable(
+                "a-family",
+                children=[
+                    RecordingTraversable(
+                        "manifests",
+                        children=[RecordingTraversable("first.toml", data)],
+                    )
+                ],
+            ),
+            make_deep(8, "z-family"),
+        ],
+    )
+    install_tree(monkeypatch, tree)
+    source = PackageCatalogSource("fixture_catalog", recursive=True)
+    with pytest.raises(CatalogDefinitionError, match="maximum depth 8"):
+        list(source.manifests())
+    assert opened == []
+
+
+def test_recursive_package_source_depth_boundary_and_override(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    tree = FakeTraversable(
+        "fixture_catalog",
+        children=[
+            FakeTraversable(
+                "foo",
+                children=[
+                    FakeTraversable(
+                        "manifests",
+                        children=[FakeTraversable("schema.toml", data)],
+                    )
+                ],
+            )
+        ],
+    )
+    install_tree(monkeypatch, tree)
+    assert [
+        offer.manifest_path
+        for offer in PackageCatalogSource(
+            "fixture_catalog", recursive=True, max_depth=2
+        ).manifests()
+    ] == ["foo/manifests/schema.toml"]
+    with pytest.raises(CatalogDefinitionError, match="maximum depth 1"):
+        list(PackageCatalogSource("fixture_catalog", recursive=True, max_depth=1).manifests())
+
+
+def test_recursive_package_source_can_start_inside_a_manifests_directory(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    tree = FakeTraversable(
+        "fixture_catalog",
+        children=[
+            FakeTraversable(
+                "foo",
+                children=[
+                    FakeTraversable(
+                        "manifests",
+                        children=[
+                            FakeTraversable("schema.toml", data),
+                            FakeTraversable(
+                                "sub",
+                                children=[FakeTraversable("extra.toml", data)],
+                            ),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    install_tree(monkeypatch, tree)
+    source = PackageCatalogSource("fixture_catalog", "foo/manifests", recursive=True)
+    offers = list(source.manifests())
+    assert [offer.manifest_path for offer in offers] == [
+        "foo/manifests/schema.toml",
+        "foo/manifests/sub/extra.toml",
+    ]
+    assert [offer.package for offer in offers] == [
+        PackageLocator("fixture_catalog", "foo/manifests")
+    ] * 2
+
+
+def test_recursive_package_source_reports_count_before_reading_any_manifest(monkeypatch):
+    data = ENVELOPE.encode("utf-8")
+    opened = []
+
+    class RecordingTraversable(FakeTraversable):
+        def open(self, mode="r"):
+            opened.append(self.name)
+            return super().open(mode)
+
+    tree = FakeTraversable(
+        "fixture_catalog",
+        children=[
+            RecordingTraversable(
+                "foo",
+                children=[
+                    RecordingTraversable(
+                        "manifests",
+                        children=[
+                            RecordingTraversable("a.toml", data),
+                            RecordingTraversable("b.toml", data),
+                            RecordingTraversable("c.toml", data),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    install_tree(monkeypatch, tree)
+    source = PackageCatalogSource("fixture_catalog", recursive=True, max_manifests=2)
+    with pytest.raises(CatalogDefinitionError, match="maximum manifest count 2"):
+        list(source.manifests())
+    assert opened == []
+    assert [
+        offer.manifest_path
+        for offer in PackageCatalogSource(
+            "fixture_catalog", recursive=True, max_manifests=3
+        ).manifests()
+    ] == [
+        "foo/manifests/a.toml",
+        "foo/manifests/b.toml",
+        "foo/manifests/c.toml",
+    ]
+
+
+@pytest.mark.parametrize("recursive", [1, 0, "yes", None])
+def test_package_source_requires_an_exact_recursive_flag(recursive):
+    with pytest.raises(TypeError, match="recursive"):
+        PackageCatalogSource("demo_pkg", recursive=recursive)
+
+
+@pytest.mark.parametrize("name", ["max_depth", "max_manifests"])
+@pytest.mark.parametrize("value", [True, 1.5, "8"])
+def test_package_source_requires_integer_traversal_bounds(name, value):
+    with pytest.raises(TypeError, match=name):
+        PackageCatalogSource("demo_pkg", **{name: value})
+
+
+@pytest.mark.parametrize("name", ["max_depth", "max_manifests"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_package_source_requires_positive_traversal_bounds(name, value):
+    with pytest.raises(CatalogDefinitionError, match="at least 1") as caught:
+        PackageCatalogSource("demo_pkg", **{name: value})
+    assert caught.value.path == (name,)
+
+
+def test_recursive_package_source_reads_nested_manifests_from_a_zip(tmp_path, monkeypatch):
+    anchor = "_pyxsd_zip_recursive_catalog"
+    data = (ENVELOPE + "resources = {}\n").encode("utf-8")
+    archive = tmp_path / "recursive_catalog.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr(f"{anchor}/__init__.py", b"")
+        zipped.writestr(f"{anchor}/foo/manifests/schema.toml", data)
+        zipped.writestr(f"{anchor}/foo/manifests/sub/extra.toml", data)
+        zipped.writestr(f"{anchor}/foo/assets/notes.toml", data)
+    monkeypatch.syspath_prepend(str(archive))
+    importlib.invalidate_caches()
+    try:
+        module = importlib.import_module(anchor)
+        offers = list(PackageCatalogSource(anchor, recursive=True).manifests())
+        assert [offer.manifest_path for offer in offers] == [
+            "foo/manifests/schema.toml",
+            "foo/manifests/sub/extra.toml",
+        ]
+        assert [stream_data(offer) for offer in offers] == [data, data]
+        assert [offer.package for offer in offers] == [PackageLocator(anchor)] * 2
+        assert module.__name__ == anchor
+    finally:
+        sys.modules.pop(anchor, None)
+        sys.modules.pop(f"{anchor}.foo", None)
+        sys.modules.pop(f"{anchor}.foo.manifests", None)
+        sys.modules.pop(f"{anchor}.foo.manifests.sub", None)
+
+
+def test_recursive_package_source_skips_symlinks_and_non_regular_files(tmp_path, monkeypatch):
+    anchor = "_pyxsd_recursive_fs_catalog"
+    package = tmp_path / anchor
+    manifests = package / "foo" / "manifests"
+    manifests.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    data = (ENVELOPE + "resources = {}\n").encode("utf-8")
+    (manifests / "schema.toml").write_bytes(data)
+    (manifests / "notes.txt").write_text("ignored", encoding="utf-8")
+    target = tmp_path / "target.toml"
+    target.write_bytes(data)
+    outside = tmp_path / "outside"
+    (outside / "manifests").mkdir(parents=True)
+    (outside / "manifests" / "leak.toml").write_bytes(data)
+    link = package / "linked"
+    linked_manifest = manifests / "linked.toml"
+    linked_notes = manifests / "linked.txt"
+    outside_link = package / "linked.toml"
+    fifo = manifests / "pipe.toml"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+        linked_manifest.symlink_to(target)
+        linked_notes.symlink_to(manifests / "notes.txt")
+        outside_link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("the platform cannot create symbolic links")
+    try:
+        os.mkfifo(fifo)
+    except (AttributeError, OSError, NotImplementedError):
+        fifo = None
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    try:
+        offers = list(PackageCatalogSource(anchor, recursive=True).manifests())
+    finally:
+        sys.modules.pop(anchor, None)
+        sys.modules.pop(f"{anchor}.foo", None)
+        sys.modules.pop(f"{anchor}.foo.manifests", None)
+    assert [offer.manifest_path for offer in offers] == [
+        "foo/manifests/linked.toml",
+        "foo/manifests/schema.toml",
+    ]
+    assert [stream_data(offer) for offer in offers] == [data, data]
+    assert fifo is None or not fifo.is_file()
+
+
 # -- entry-point loader ------------------------------------------------------
 
 
@@ -542,7 +852,7 @@ def test_loader_reads_a_module_entry_point(monkeypatch):
     )
     (source,) = loader.sources()
     (offer,) = source.manifests()
-    assert offer.source_id == "installed:demo-dist:official:core.toml"
+    assert offer.source_id == f"package:{module.__name__}:core.toml"
     assert offer.package == PackageLocator(module.__name__)
     assert offer.distribution_version == "2.0"
     assert stream_data(offer) == data
@@ -562,8 +872,8 @@ def test_loader_stamps_installed_identity_onto_a_factory_source(monkeypatch):
     finally:
         del sys.modules[module.__name__]
     assert [offer.source_id for offer in offers] == [
-        "installed:demo-dist:official:a.toml",
-        "installed:demo-dist:official:b.toml",
+        "package:demo_pkg:a.toml",
+        "package:demo_pkg:b.toml",
     ]
     assert [offer.manifest_path for offer in offers] == ["a.toml", "b.toml"]
     assert [offer.package for offer in offers] == [PackageLocator("demo_pkg")] * 2
@@ -596,8 +906,8 @@ def test_loader_stamps_every_source_of_a_multi_source_factory(monkeypatch):
     finally:
         del sys.modules[module.__name__]
     assert [offer.source_id for offer in offers] == [
-        "installed:demo-dist:official:core.toml",
-        "installed:demo-dist:official:second.toml",
+        "package:first_pkg:core.toml",
+        "package:second_pkg:second.toml",
     ]
     assert [stream_data(offer) for offer in offers] == [data, data]
 
@@ -660,8 +970,8 @@ def test_loader_starts_a_fresh_anchor_map_per_enumeration(monkeypatch):
     finally:
         del sys.modules[module.__name__]
     expected = [
-        "installed:demo-dist:official:first.toml",
-        "installed:demo-dist:official:second.toml",
+        "package:repeat_first:first.toml",
+        "package:repeat_second:second.toml",
     ]
     assert [offer.source_id for offer in first] == expected
     assert [offer.source_id for offer in second] == expected
@@ -704,7 +1014,7 @@ def test_loader_clears_a_factory_offer_base_directory(monkeypatch):
     finally:
         del sys.modules[module.__name__]
     assert offer.base_directory is None
-    assert offer.source_id == "installed:demo-dist:official:core.toml"
+    assert offer.source_id == "custom:core.toml"
     assert offer.package == PackageLocator("demo_pkg")
 
 
@@ -794,9 +1104,9 @@ def test_loader_sorts_for_diagnostics(monkeypatch):
     finally:
         del sys.modules[module.__name__]
     assert identities == [
-        "installed:alpha:a:core.toml",
-        "installed:beta:a:core.toml",
-        "installed:gamma:z:core.toml",
+        "package:alpha_pkg:core.toml",
+        "package:beta_pkg:core.toml",
+        "package:gamma_pkg:core.toml",
     ]
 
 
