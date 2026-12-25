@@ -68,6 +68,60 @@
   what its README already says, it is slop: extend the existing page or the
   README instead of writing it.
 
+## Catalog, routes, providers, and provisioning
+
+- The last release tag, `v1.5.0`, contains neither `src/pyxsd/catalog` nor
+  `src/pyxsd/pipeline`. These packages are unreleased and still in development;
+  merged PRs create no compatibility contract. Break their record models and
+  interfaces cleanly during redesign instead of preserving legacy chains or
+  readers. Compatibility rules for released schema/binding/validation/XSLT APIs
+  do not extend to these unreleased packages.
+- Build the correct end state directly rather than preserving development code
+  or keeping its old tests green. Rewrite or delete superseded implementations
+  and tests; never add a shim, retain a broken behavior, or contrive a test just
+  to avoid changing the old suite. Replace obstructing tests with focused tests
+  for the approved behavior. Protect released APIs, but do not spend time or
+  money preserving anything inside these unreleased packages. This replacement
+  rule applies only until the first `pyxsd-catalog` release; afterwards normal
+  compatibility, deprecation, and test-preservation discipline applies.
+- Core owns the reusable catalog and execution machinery: record grammars and
+  base models, source discovery, resources/locks/bundles, schema acquisition,
+  the typed route graph, provider contracts and probes, requirement/setup
+  records, preflight, remediation, budgets, artifacts, and generic Python,
+  CLI, and MCP surfaces. `pyxsd-catalog` contributes records, assets, and thin
+  adapters; it must not grow a second catalog, routing, or preflight framework.
+- Graph nodes are format/representation contracts and edges are atomic
+  transforms. There is **no privileged conversion hub**: Pandoc may be a
+  significant installed target, but XHTML, Pandoc AST, and other common formats
+  are ordinary graph nodes. New input edges must fan out to every compatible
+  reachable target without N-by-M workflow records.
+- Route enumeration returns every candidate that satisfies the request and
+  constraints, including direct and indirect paths to the same target. Ranking
+  orders candidates; it does not discard a direct route in favor of an indirect
+  one or vice versa. Do not author full end-to-end transform chains or retain
+  `ImplementationRecord.steps`; formulas describe goals and constraints and the
+  planner discovers chains.
+- Providers, modules, executables, native libraries, Python extras, runners,
+  services, and credentials are installed and configured explicitly by the
+  operator. `pyxsd` is not a package manager and never runs Homebrew, apt,
+  `uv pip`, `uvx --with`, or another provisioning command as a side effect of
+  discovery, inspection, route planning, preflight, or document execution.
+- Requirement setup text and channel commands are **display-only guidance** for
+  operators and agents, projected through the existing setup/remediation
+  models and `catalog info`/`catalog check` surfaces. They are never evaluated
+  as manifest code. System executable guidance (for example Pandoc) and Python
+  environment guidance (extras, launch interpreters, prepared runners) are
+  different requirement layers; neither is installed by `catalog install`,
+  which handles content resources only.
+- Missing or unconfigured providers block only the routes that need them and
+  return actionable setup notes and observed evidence. Other routes remain
+  visible and usable. No silent provider fallback, installation, global
+  registration, or network acquisition is allowed.
+- Keep core independent of `pyxsd-catalog` and concrete provider tools. Test
+  these behaviors with synthetic formats, routes, requirements, and providers
+  in core; real provider and vocabulary records belong in their contributing
+  distributions.
+
 ## Test in development stages
 
 - While editing, run the narrowest relevant file or node, for example
