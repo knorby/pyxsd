@@ -1,5 +1,6 @@
-# Version-2 base catalog for the synthetic bar -> foo formula.
-catalog_version = 2
+# Version-1 base catalog for the synthetic bar -> foo formula.
+catalog_version = 1
+manifest_id = "formulas/base"
 namespace = "demo"
 manifest_revision = "1"
 

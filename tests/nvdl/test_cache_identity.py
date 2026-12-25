@@ -120,7 +120,8 @@ def _local_catalog(tmp_path: Path, entries: list[tuple[str, bytes]]):
         for name, content in entries
     )
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n' + body,
+        'catalog_version = 1\nmanifest_id = "nvdl/test_cache_identity/1"\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        + body,
         encoding="utf-8",
     )
     return Catalog.load([FileCatalogSource(manifest)])
@@ -239,7 +240,7 @@ def test_cached_remote_hit_performs_no_underlying_fetch_or_read(tmp_path):
     content = XSD_ROOT_ITEM.encode()
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "nvdl/test_cache_identity/2"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         "[resources.root]\n"
         'revision = "1"\n'
         f'url = "{ROOT_URL}"\n'
@@ -287,7 +288,7 @@ def test_offline_catalog_miss_is_operational_without_fetch(tmp_path):
     content = XSD_ROOT_ITEM.encode()
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "nvdl/test_cache_identity/3"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         "[resources.root]\n"
         'revision = "1"\n'
         f'url = "{ROOT_URL}"\n'
@@ -317,7 +318,7 @@ def test_corrupt_cached_bytes_fail_verification_without_refetch(tmp_path):
     content = XSD_ROOT_ITEM.encode()
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "nvdl/test_cache_identity/4"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         "[resources.root]\n"
         'revision = "1"\n'
         f'url = "{ROOT_URL}"\n'

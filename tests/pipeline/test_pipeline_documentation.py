@@ -283,7 +283,7 @@ def test_documented_cli_commands_match_parser_and_cover_every_leaf():
 
 def test_documented_pipeline_inspect_command_executes(tmp_path, capsys):
     (tmp_path / "catalog.toml").write_text(
-        'catalog_version = 1\nnamespace = "example"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "pipeline/test_pipeline_documentation/1"\nnamespace = "example"\nmanifest_revision = "1"\n\n'
         "[formats.invoice]\n"
         'revision = "1"\nrepresentation = "xdm-document"\n'
         'media_type = "application/xml"\nroot_local_names = ["invoice"]\n',
@@ -558,7 +558,7 @@ def test_documented_lock_examples_execute_with_typed_refs(tmp_path, capsys, doc)
     (tmp_path / "invoice.xsd").write_bytes(xsd)
     digest = hashlib.sha256(xsd).hexdigest()
     (tmp_path / "catalog.toml").write_text(
-        'catalog_version = 1\nnamespace = "example"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "pipeline/test_pipeline_documentation/2"\nnamespace = "example"\nmanifest_revision = "1"\n\n'
         "[formats.invoice]\n"
         'revision = "1"\nrepresentation = "xdm-document"\n'
         'media_type = "application/xml"\nroot_local_names = ["invoice"]\n\n'

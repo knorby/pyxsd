@@ -1,10 +1,7 @@
 """Declare catalog records in native TOML and resolve verified resources offline.
 
-A version-1 catalog manifest declares six record kinds in declarative TOML:
-resources, schemas, formats, profiles, transforms, and providers. A
-version-2 manifest keeps those tables and adds three: formulas state a typed
-conversion contract, implementations are authored ways to satisfy one, and
-requirements name what an execution environment needs. :func:`resolve_formula`
+A version-1 catalog manifest declares catalog records in declarative TOML and
+requires a clean package-relative logical ``manifest_id``. :func:`resolve_formula`
 checks every implementation chain of one formula without probing any tool.
 Explicit sources are the default; installed entry points are enumerated only
 by :meth:`Catalog.discover`. Resolution is deterministic: canonical records

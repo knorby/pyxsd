@@ -51,7 +51,12 @@ def test_named_overlay_rewrites_action_array_explicitly():
         outputs=("report",),
         metadata={"priority": 1},
         extension_data={"demo": {"mode": "strict"}},
-        provenance=ManifestProvenance("source", sha256="0" * 64, manifest_revision="r1"),
+        provenance=ManifestProvenance(
+            "source",
+            sha256="0" * 64,
+            manifest_revision="r1",
+            manifest_id="demo/invoice",
+        ),
     )
     replacement = ActionSpec("gate", "gate", {"require": ["rules"]})
     operations = [
@@ -161,6 +166,7 @@ def manifest_source(tmp_path):
     path.write_text(
         """
 catalog_version = 1
+manifest_id = "overlays/demo"
 namespace = "demo"
 manifest_revision = "r1"
 

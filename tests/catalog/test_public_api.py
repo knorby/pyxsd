@@ -273,7 +273,10 @@ ALIAS = "catalog:demo/schema/legacy"
 SCHEMA = "catalog:demo/schema/direct@1"
 RESOURCE = "catalog:demo/resource/direct@1"
 XSD = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>\n'
-HEADER = b'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+HEADER = (
+    b'catalog_version = 1\nmanifest_id = "demo/manifest"\n'
+    b'namespace = "demo"\nmanifest_revision = "1"\n'
+)
 MANIFEST = (
     HEADER
     + f"""

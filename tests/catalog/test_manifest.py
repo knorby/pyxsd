@@ -1,5 +1,6 @@
 """Native TOML manifests, validation precedence, and exact catalog locations."""
 
+import json
 import sys
 import tomllib
 import tracemalloc
@@ -33,7 +34,10 @@ from pyxsd.schemaless.errors import TomlLimitError, TomlParseError
 from pyxsd.schemaless.toml_values import TomlLimits
 
 SOURCE_ID = "fixtures/catalog.toml"
-ENVELOPE = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "r1"\n'
+ENVELOPE = (
+    'catalog_version = 1\nmanifest_id = "demo/manifest"\n'
+    'namespace = "demo"\nmanifest_revision = "r1"\n'
+)
 RESOURCE = f'sha256 = "{"0" * 64}"\nmedia_type = "text/xml"\n'
 PROVIDER = (
     'revision = "1"\nkind = "python"\ndistribution = "demo"\n'
@@ -43,6 +47,62 @@ PROVIDER = (
 
 def read(source, **kwargs):
     return ManifestReader.read(source.encode("utf-8"), source_id=SOURCE_ID, **kwargs)
+
+
+def test_v1_requires_clean_manifest_id():
+    with pytest.raises(CatalogDefinitionError, match="manifest_id"):
+        read('catalog_version = 1\nnamespace = "acme"\nmanifest_revision = "1"\n')
+
+
+@pytest.mark.parametrize("version", [0, 2, 3, 4])
+def test_every_other_catalog_version_is_rejected(version):
+    with pytest.raises(CatalogCompatibilityError, match="supported version is 1"):
+        read(f"catalog_version = {version}\n")
+
+
+@pytest.mark.parametrize(
+    "manifest_id",
+    [
+        "",
+        "   ",
+        "/absolute",
+        "folder\\file",
+        "folder\x00file",
+        ".",
+        "..",
+        "./manifest",
+        "folder/./manifest",
+        "folder/../manifest",
+        "folder//manifest",
+        "folder/",
+    ],
+)
+def test_manifest_id_rejects_non_package_relative_or_unclean_paths(manifest_id):
+    source = (
+        f"catalog_version = 1\nmanifest_id = {json.dumps(manifest_id)}\n"
+        'namespace = "acme"\nmanifest_revision = "1"\n'
+    )
+    with pytest.raises(CatalogDefinitionError, match="package-relative POSIX") as caught:
+        read(source)
+    assert caught.value.pointer == "/manifest_id"
+
+
+def test_manifest_id_must_be_a_string():
+    source = 'catalog_version = 1\nmanifest_id = 2\nnamespace = "acme"\nmanifest_revision = "1"\n'
+    with pytest.raises(CatalogDefinitionError, match=r"manifest_id.*string") as caught:
+        read(source)
+    assert caught.value.pointer == "/manifest_id"
+
+
+def test_manifest_id_is_logical_evidence_separate_from_location():
+    manifest = read(
+        'catalog_version = 1\nmanifest_id = "family/schema"\n'
+        'namespace = "acme"\nmanifest_revision = "1"\n',
+        package=PackageLocator("acme_pkg", "family/manifests"),
+        manifest_path="family/manifests/schema.toml",
+    )
+    assert manifest.manifest_id == manifest.provenance.manifest_id == "family/schema"
+    assert manifest.provenance.manifest_path == "family/manifests/schema.toml"
 
 
 def test_complete_manifest_retains_native_values_and_shared_evidence():
@@ -55,7 +115,11 @@ def test_complete_manifest_retains_native_values_and_shared_evidence():
     )
     assert isinstance(manifest, Manifest)
     assert not hasattr(manifest, "__dict__")
-    assert (manifest.namespace, manifest.manifest_revision) == ("example.demo", "2026-12-06")
+    assert (manifest.manifest_id, manifest.namespace, manifest.manifest_revision) == (
+        "example/demo",
+        "example.demo",
+        "2026-12-06",
+    )
     with pytest.raises(FrozenInstanceError):
         manifest.namespace = "other"
     assert tuple(map(str, manifest.records)) == (
@@ -114,6 +178,7 @@ def test_complete_manifest_retains_native_values_and_shared_evidence():
     assert provenance.sha256 == sha256(source).hexdigest()
     assert (provenance.source_id, provenance.base_directory) == (SOURCE_ID, "inputs")
     assert provenance.manifest_revision == manifest.manifest_revision
+    assert provenance.manifest_id == manifest.manifest_id
     assert provenance.distribution is provenance.distribution_version is None
     for key, record in manifest.records.items():
         assert key == record.id
@@ -140,6 +205,7 @@ def test_empty_manifest_and_supported_input_buffers(buffer):
     manifest = ManifestReader.read(buffer(source), source_id=SOURCE_ID)
     assert manifest.provenance.sha256 == sha256(source).hexdigest()
     assert manifest.provenance.base_directory is None
+    assert manifest.manifest_id == manifest.provenance.manifest_id == "demo/manifest"
     assert manifest.aliases == manifest.extension_data == manifest.records == {}
     assert manifest.required_extensions == ()
 
@@ -327,6 +393,7 @@ def test_unknown_root_key_lists_every_accepted_key():
     assert "'unexpected'" in prefix
     assert set(expected.split(", ")) == {
         "catalog_version",
+        "manifest_id",
         "namespace",
         "manifest_revision",
         "aliases",
@@ -338,6 +405,9 @@ def test_unknown_root_key_lists_every_accepted_key():
         "profiles",
         "transforms",
         "providers",
+        "formulas",
+        "implementations",
+        "requirements",
     }
 
 

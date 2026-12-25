@@ -632,7 +632,8 @@ _REPORTLAB_SCHEMA_URL = "https://example.test/reportlab-invoice.xsd"
 
 def _reportlab_manifest() -> str:
     digest = hashlib.sha256(_REPORTLAB_SCHEMA.encode()).hexdigest()
-    return f"""catalog_version = 2
+    return f"""catalog_version = 1
+manifest_id = "mcp/test_pipeline_uvx_catalog/1"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -784,7 +785,8 @@ def test_uvx_prepared_reportlab_transport_pdf_with_cached_schema(
 # ---------------------------------------------------------------------------
 
 _PACKAGE_MANIFEST = """
-catalog_version = 2
+catalog_version = 1
+manifest_id = "mcp/test_pipeline_uvx_catalog/2"
 namespace = "demo"
 manifest_revision = "1"
 

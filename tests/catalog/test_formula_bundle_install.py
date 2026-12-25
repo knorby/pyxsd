@@ -120,6 +120,7 @@ def formula_record(*, distribution_version=None):
         "package:demo_pkg:core.toml",
         sha256="0" * 64,
         manifest_revision="7",
+        manifest_id="demo/core",
         package=PackageLocator("demo_pkg"),
         distribution_version=distribution_version,
     )
@@ -424,14 +425,21 @@ def test_load_release_index_without_package_returns_none(monkeypatch):
         input="format/bar-xml@1",
         output="format/foo@1",
         provenance=ManifestProvenance(
-            "file:core.toml", sha256="0" * 64, manifest_revision="7", base_directory="."
+            "file:core.toml",
+            sha256="0" * 64,
+            manifest_revision="7",
+            manifest_id="demo/core",
+            base_directory=".",
         ),
     )
     assert load_release_index(local) is None
 
 
 def test_load_release_index_missing_resource_returns_none(monkeypatch):
-    tree = FakeTree("demo_pkg", children=[FakeTree("core.toml", b"catalog_version = 2\n")])
+    tree = FakeTree(
+        "demo_pkg",
+        children=[FakeTree("core.toml", b'catalog_version = 1\nmanifest_id = "demo/core"\n')],
+    )
     install_tree(monkeypatch, tree)
     assert load_release_index(formula_record()) is None
 
@@ -447,6 +455,7 @@ def test_load_release_index_missing_package_names_anchor():
             "package:pyxsd_missing_release_pkg:core.toml",
             sha256="0" * 64,
             manifest_revision="7",
+            manifest_id="demo/core",
             package=PackageLocator("pyxsd_missing_release_pkg"),
         ),
     )

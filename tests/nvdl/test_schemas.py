@@ -1313,7 +1313,8 @@ def test_cache_hit_does_not_charge_resource_budget(tmp_path, policy_factory):
 def _catalog(tmp_path, entries):
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n' + "".join(entries),
+        'catalog_version = 1\nmanifest_id = "nvdl/test_schemas/1"\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        + "".join(entries),
         encoding="utf-8",
     )
     return Catalog.load([FileCatalogSource(manifest)])

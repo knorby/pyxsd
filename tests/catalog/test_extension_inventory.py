@@ -142,7 +142,8 @@ def envelope_toml(
     vendor: dict | None = None,
 ) -> str:
     root: dict = {
-        "catalog_version": 2,
+        "catalog_version": 1,
+        "manifest_id": f"{namespace}/manifest",
         "namespace": namespace,
         "manifest_revision": "1",
     }
@@ -1280,7 +1281,8 @@ def test_cross_namespace_collection_allowed_but_default_ownership_enforced(tmp_p
     # Cross-file same-namespace reference (does not itself define schema/s@1) is allowed too.
     same_ns_ref_only = {"defaults": [{"target": "schema/s@1", "keys": ["demo:okcol@1"]}]}
     header_only = (
-        'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "9"\n'
+        'catalog_version = 1\nmanifest_id = "demo/two"\n'
+        'namespace = "demo"\nmanifest_revision = "9"\n'
         + encode_toml({"extensions": {NS: same_ns_ref_only}})
     )
     ok_cross_file = load_with_ns(
@@ -1506,8 +1508,10 @@ def test_defaults_errors_and_ambiguity(tmp_path):
     )
     # Ambiguous defaults across two manifests of same namespace (separate files).
     t1 = manifest_text({"defaults": [{"target": "schema/s@1", "keys": []}]})
-    t2_only = 'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "2"\n' + encode_toml(
-        {"extensions": {NS: {"defaults": [{"target": "schema/s@1", "keys": []}]}}}
+    t2_only = (
+        'catalog_version = 1\nmanifest_id = "demo/two"\n'
+        'namespace = "demo"\nmanifest_revision = "2"\n'
+        + encode_toml({"extensions": {NS: {"defaults": [{"target": "schema/s@1", "keys": []}]}}})
     )
     with pytest.raises(CatalogDefinitionError) as caught:
         Catalog.load([Source({"m1.toml": t1, "m2.toml": t2_only})])

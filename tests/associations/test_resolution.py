@@ -173,7 +173,7 @@ def load_catalog(
 ) -> Catalog:
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "associations/test_resolution/1"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         "[resources.root]\n"
         'revision = "1"\n'
         f"url = {url!r}\n"
@@ -1251,7 +1251,7 @@ def test_real_catalog_caller_wins_over_document_catalog_exactly_once(tmp_path: P
     document_bytes = oasis_catalog_xml({alias: document_url})
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "associations/test_resolution/2"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         + entry("caller", caller_url, XSD_DOC)
         + entry("document", document_url, XSD_DOC)
         + entry("cat", catalog_url, document_bytes),

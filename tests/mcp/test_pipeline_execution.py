@@ -81,6 +81,7 @@ FAKE_STATE: dict[str, object] = {"error": None}
 def manifest_text():
     template = """
 catalog_version = 1
+manifest_id = "mcp/test_pipeline_execution/1"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -250,6 +251,7 @@ def _fixture_installed_catalog(tmp_path, monkeypatch):
     (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "fixture.toml").write_text(
         """catalog_version = 1
+manifest_id = "mcp/test_pipeline_execution/2"
 namespace = "fixture"
 manifest_revision = "1"
 
@@ -1473,6 +1475,7 @@ def test_trusted_provider_receives_only_its_operator_configured_environment(
     workspace_manifest = tmp_path / "workspace.toml"
     workspace_manifest.write_text(
         """catalog_version = 1
+manifest_id = "mcp/test_pipeline_execution/3"
 namespace = "workspace"
 manifest_revision = "1"
 

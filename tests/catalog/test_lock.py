@@ -56,7 +56,9 @@ ARCHIVE_SHA256 = "64878d3be9b9b9342b5a293195e159c1957f3ec1124a0b63fc07757c4407db
 MEMBER_SHA256 = "52ac52061e89189805c546520927044d967e6b238e5d90bed5e409b7a1b0ba10"
 OTHER_SHA256 = "0" * 64
 FIXTURE = Path(__file__).parent / "fixtures" / "lock-v1.json"
-HEADER = b'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+HEADER = (
+    b'catalog_version = 1\nmanifest_id = "demo/lock"\nnamespace = "demo"\nmanifest_revision = "1"\n'
+)
 ALIAS_TABLE = b'[aliases]\n"schema/legacy" = "schema/direct@1"\n'
 PROFILE_TABLE = b"""[profiles.locked]
 revision = "1"
@@ -1134,7 +1136,8 @@ SKIN_SERVED = {
 # each step's transform settings declare them. The direct implementation
 # nests the implementation whose step names the CSS resource.
 SKINNED_MANIFEST = (
-    'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "1"\n'
+    'catalog_version = 1\nmanifest_id = "demo/skinned"\n'
+    'namespace = "demo"\nmanifest_revision = "1"\n'
     + f"""
 [resources.skinned-style]
 revision = "1"
@@ -1266,7 +1269,8 @@ PACK_RESOURCE_POINTER = "/resources/catalog:demo~1resource~1pack-archive@1"
 def _pack_manifest(*, with_member_digest: bool = False) -> bytes:
     entry_digest = f'entry_sha256 = "{MEMBER_SHA256}"\n' if with_member_digest else ""
     return (
-        'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "demo/pack"\n'
+        'namespace = "demo"\nmanifest_revision = "1"\n'
         f"""
 [resources.pack-archive]
 revision = "1"

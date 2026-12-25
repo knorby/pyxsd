@@ -396,7 +396,11 @@ def test_package_paths_use_traversables_from_a_zip_import(store, tmp_path, monke
             (PackageLocator(anchor), f"package:{anchor}:archive.zip"),
         ):
             provenance = ManifestProvenance(
-                "zip-package", sha256="0" * 64, manifest_revision="1", package=package
+                "zip-package",
+                sha256="0" * 64,
+                manifest_revision="1",
+                manifest_id="demo/archive",
+                package=package,
             )
             record = zip_record(content, url=None, path="archive.zip")
             selected = store.read_local(record, provenance=provenance)

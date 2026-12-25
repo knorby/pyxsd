@@ -75,6 +75,7 @@ def association_scenario(tmp_path, memory_provenance):
     manifest.write_text(
         f"""
 catalog_version = 1
+manifest_id = "pipeline/test_association_compilation/1"
 namespace = "demo"
 manifest_revision = "1"
 [formats.doc]
@@ -543,6 +544,7 @@ def test_profile_extension_selection_survives_association_combination(
     (tmp_path / "profile.toml").write_text(
         """
 catalog_version = 1
+manifest_id = "pipeline/test_association_compilation/2"
 namespace = "demo"
 manifest_revision = "1"
 [profiles.invoice]

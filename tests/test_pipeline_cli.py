@@ -163,6 +163,7 @@ sha256 = "{sha256(XSD_BYTES).hexdigest()}"
     manifest.write_text(
         f"""
 catalog_version = 1
+manifest_id = "test_pipeline_cli/1"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -349,6 +350,7 @@ def install_catalog(monkeypatch, data, *, overrides=()):
 def simple_catalog(name="installed", *, media_type="text/xml"):
     return f"""\
 catalog_version = 1
+manifest_id = "test_pipeline_cli/2"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -559,7 +561,7 @@ def test_inspect_rejects_enabled_hints(cli, workspace, capsys):
 def test_inspect_without_catalog_has_no_candidates(cli, workspace, capsys):
     empty = workspace.root / "empty.toml"
     empty.write_text(
-        'catalog_version = 1\nnamespace = "empty"\nmanifest_revision = "1"\n',
+        'catalog_version = 1\nmanifest_id = "test_pipeline_cli/3"\nnamespace = "empty"\nmanifest_revision = "1"\n',
         encoding="utf-8",
     )
     argv = [
@@ -979,6 +981,7 @@ def test_provider_registry_binds_builtin_xslt(tmp_path):
     manifest.write_text(
         """
 catalog_version = 1
+manifest_id = "test_pipeline_cli/4"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -1481,7 +1484,8 @@ def test_run_formula_route_allow_network_acquires_resource_on_fresh_cache(
     manifest = root / "catalog.toml"
     manifest.write_text(
         f"""
-catalog_version = 2
+catalog_version = 1
+manifest_id = "test_pipeline_cli/5"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -1997,7 +2001,8 @@ LOCK_DIRECT_RESOURCES = ["catalog:demo/resource/bar-xsd@1", "catalog:demo/resour
 OTHER_IMPLEMENTATION_ID = "catalog:demo/implementation/bar-to-bar-copy@1"
 # A second formula whose implementation does not implement bar-to-foo.
 OTHER_FORMULA = """
-catalog_version = 2
+catalog_version = 1
+manifest_id = "test_pipeline_cli/6"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -2173,7 +2178,8 @@ def test_catalog_check_text_reports_provider_guidance_and_all_available(
 
 RUNNER_IMPLEMENTATION_ID = "catalog:demo/implementation/bar-to-foo-runner@1"
 RUNNER_MANIFEST = """
-catalog_version = 2
+catalog_version = 1
+manifest_id = "test_pipeline_cli/7"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -2847,7 +2853,7 @@ def test_relative_ref_across_namespaces_is_usage_error(
 ):
     other = tmp_path / "other.toml"
     other.write_text(
-        'catalog_version = 1\nnamespace = "other"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "test_pipeline_cli/8"\nnamespace = "other"\nmanifest_revision = "1"\n\n'
         '[formats.x]\nrevision = "1"\nrepresentation = "xdm-document"\n'
         'media_type = "application/xml"\n',
         encoding="utf-8",
@@ -2910,7 +2916,7 @@ def test_inspect_binary_and_malformed_inputs(cli, workspace, capsys):
 def test_routes_format_not_detected(cli, workspace, capsys, tmp_path):
     manifest = tmp_path / "binary-only.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "test_pipeline_cli/9"\nnamespace = "demo"\nmanifest_revision = "1"\n\n'
         '[formats.pdf]\nrevision = "1"\nrepresentation = "binary"\n'
         'media_type = "application/pdf"\n',
         encoding="utf-8",

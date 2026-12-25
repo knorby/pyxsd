@@ -1819,7 +1819,7 @@ def test_json_schema_format_assertion_and_relative_ref(workspace, capsys, tmp_pa
     (root / "defs.json").write_bytes(defs_schema)
     manifest = root / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "local"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "test_operations_cli/1"\nnamespace = "local"\nmanifest_revision = "1"\n\n'
         "[resources.root]\n"
         'revision = "1"\n'
         'path = "root.json"\n'

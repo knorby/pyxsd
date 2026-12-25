@@ -86,6 +86,7 @@ settings = { stylesheet = "resource/view@1" }
     return (
         f"""
 catalog_version = 1
+manifest_id = "mcp/test_pipeline_worker/1"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -1367,7 +1368,7 @@ PACKAGE_FORMAT = FormatRef(
 def package_manifest(members, *, extra=""):
     declared = ", ".join(f'"{member}"' for member in members)
     return (
-        "\ncatalog_version = 1\n"
+        '\ncatalog_version = 1\nmanifest_id = "mcp/test_pipeline_worker/2"\n'
         'namespace = "demo"\n'
         'manifest_revision = "1"\n\n'
         "[formats.xhtml-package]\n"

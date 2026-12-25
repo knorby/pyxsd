@@ -37,15 +37,20 @@ ROOT = "catalog:demo/schema/root@1"
 OTHER = "catalog:demo/schema/other@1"
 RESOURCE = "catalog:demo/resource/base@1"
 ALIAS = "catalog:demo/schema/root"
-HEADER = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "r1"\n'
+HEADER = (
+    'catalog_version = 1\nmanifest_id = "demo/manifest"\n'
+    'namespace = "demo"\nmanifest_revision = "r1"\n'
+)
 DIGEST = "0" * 64
 _DEFAULT_DATA = HEADER.encode("utf-8")
 _DEFAULT_PACKAGE = PackageLocator("demo_pkg")
 
 
 def write(directory, name, body="", *, extra="", namespace="demo", revision="r1"):
+    manifest_id = f"{namespace}/{name.removesuffix('.toml')}"
     header = (
-        f"catalog_version = 1\nnamespace = {namespace!r}\nmanifest_revision = {revision!r}\n{extra}"
+        f"catalog_version = 1\nmanifest_id = {manifest_id!r}\n"
+        f"namespace = {namespace!r}\nmanifest_revision = {revision!r}\n{extra}"
     )
     path = directory / name
     path.write_text(header + body, encoding="utf-8")

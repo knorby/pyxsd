@@ -45,7 +45,13 @@ def record(**changes):
 
 
 def evidence(source_id="file:catalog.toml", **changes):
-    return ManifestProvenance(source_id, sha256=DIGEST, manifest_revision="1", **changes)
+    return ManifestProvenance(
+        source_id,
+        sha256=DIGEST,
+        manifest_revision="1",
+        manifest_id="demo/cache",
+        **changes,
+    )
 
 
 def allow(record, origins):

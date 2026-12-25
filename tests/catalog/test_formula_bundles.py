@@ -170,7 +170,8 @@ def ref(kind, name):
 
 def manifest_text():
     return f'''
-catalog_version = 2
+catalog_version = 1
+manifest_id = "bundles/demo"
 namespace = "demo"
 manifest_revision = "7"
 

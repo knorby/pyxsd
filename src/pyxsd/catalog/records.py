@@ -459,6 +459,22 @@ def _media_type(value: str) -> str:
     return text.lower()
 
 
+def _manifest_id(value: str, path: _Path = ()) -> str:
+    """Return a clean package-relative POSIX logical manifest identity."""
+    identity = str.__str__(value)
+    if (
+        not identity.strip()
+        or identity.startswith("/")
+        or "\\" in identity
+        or "\0" in identity
+        or any(part in ("", ".", "..") for part in identity.split("/"))
+    ):
+        raise CatalogDefinitionError(
+            "manifest_id must be a nonblank package-relative POSIX identity", path=path
+        )
+    return identity
+
+
 def validate_archive_entry(value: str) -> str:
     """Return a canonical relative POSIX archive name.
 
@@ -619,10 +635,13 @@ class PackageLocator:
 class ManifestProvenance:
     """Evidence identifying the source and bytes of a manifest.
 
-    Text fields are nonblank strings. ``sha256`` is 64 lowercase hex digits
-    and ``manifest_revision`` is an identity token. At most one of the local
-    ``base_directory`` and the :class:`PackageLocator` ``package`` may be set.
-    ``distribution_version`` is informational.
+    Text fields are nonblank strings. ``sha256`` is 64 lowercase hex digits,
+    ``manifest_revision`` is an identity token, and ``manifest_id`` is the
+    clean package-relative POSIX logical identity declared by the manifest.
+    At most one of the local ``base_directory`` and the
+    :class:`PackageLocator` ``package`` may be set. ``manifest_path`` records
+    the physical manifest location as diagnostic evidence rather than logical
+    identity, and ``distribution_version`` is informational.
 
     :raises CatalogDefinitionError: A native value violates an evidence rule.
     :raises TypeError: A value has an unsupported Python type.
@@ -632,6 +651,7 @@ class ManifestProvenance:
     _: KW_ONLY
     sha256: str
     manifest_revision: str
+    manifest_id: str
     base_directory: str | None = None
     package: PackageLocator | None = None
     distribution: str | None = None
@@ -645,6 +665,7 @@ class ManifestProvenance:
             source_id=str,
             sha256=str,
             manifest_revision=str,
+            manifest_id=str,
             base_directory=_OPTIONAL_TEXT,
             package=(PackageLocator, type(None)),
             distribution=_OPTIONAL_TEXT,
@@ -661,6 +682,9 @@ class ManifestProvenance:
                 self.manifest_revision, "manifest_revision", error=CatalogDefinitionError
             )
         object.__setattr__(self, "manifest_revision", revision)
+        with _prefix_path("manifest_id"):
+            manifest_id = _manifest_id(self.manifest_id, ())
+        object.__setattr__(self, "manifest_id", manifest_id)
         for label in (
             "base_directory",
             "distribution",

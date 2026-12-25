@@ -62,6 +62,7 @@ resource = "resource/{language}@1"
     manifest.write_text(
         """
 catalog_version = 1
+manifest_id = "pipeline/test_actions/1"
 namespace = "demo"
 manifest_revision = "1"
 

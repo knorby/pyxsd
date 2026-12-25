@@ -554,7 +554,7 @@ def test_http_upstream_requires_explicit_policy_and_https_locator_must_match_pin
     digest = sha256(content).hexdigest()
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "test_resource_policy/1"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         '[resources.gml]\nrevision = "1"\n'
         f'url = "{locator}"\nsha256 = "{digest}"\nmedia_type = "application/xml"\n',
         encoding="utf-8",

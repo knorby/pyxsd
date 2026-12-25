@@ -95,6 +95,7 @@ def sha(text: str) -> str:
 def manifest_text(*, revision="1"):
     template = """
 catalog_version = 1
+manifest_id = "mcp/test_pipeline_tools/1"
 namespace = "demo"
 manifest_revision = "__REVISION__"
 
@@ -532,7 +533,7 @@ def test_mcp_workspace_only_without_installed_catalog(tmp_path, no_installed_cat
 
 def test_mcp_rejects_duplicate_catalog_id_across_sources(tmp_path):
     duplicate = (
-        'catalog_version = 1\nnamespace = "pyxsd.official"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "mcp/test_pipeline_tools/2"\nnamespace = "pyxsd.official"\nmanifest_revision = "1"\n'
         '[formats.pdf]\nrevision = "1"\nrepresentation = "binary"\n'
         'media_type = "application/pdf"\n'
     )
@@ -1322,7 +1323,8 @@ FULL_RESOURCES = [
     "catalog:demo/resource/stylesheet@1",
 ]
 DIRECT_RESOURCES = ["catalog:demo/resource/bar-xsd@1", "catalog:demo/resource/stylesheet@1"]
-OTHER_FORMULA = """catalog_version = 2
+OTHER_FORMULA = """catalog_version = 1
+manifest_id = "mcp/test_pipeline_tools/3"
 namespace = "demo"
 manifest_revision = "1"
 

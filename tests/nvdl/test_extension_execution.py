@@ -43,6 +43,7 @@ XSD = (
 )
 MANIFEST = """
 catalog_version = 1
+manifest_id = "nvdl/test_extension_execution/1"
 namespace = "demo"
 manifest_revision = "1"
 

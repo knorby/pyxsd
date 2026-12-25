@@ -39,6 +39,7 @@ from pyxsd.catalog.records import (
     SchemaRecord,
     TransformRecord,
     _freeze_extensions,
+    _manifest_id,
     _nonblank_text,
     _ref,
 )
@@ -74,32 +75,17 @@ _RECORDS: dict[str, _RecordType] = {
 }
 _ENVELOPE_KEYS = (
     "catalog_version",
+    "manifest_id",
     "namespace",
     "manifest_revision",
     "aliases",
     "required_extensions",
     "extensions",
 )
-_V1_TABLES = (
-    CatalogKind.RESOURCE.plural,
-    CatalogKind.SCHEMA.plural,
-    CatalogKind.FORMAT.plural,
-    CatalogKind.PROFILE.plural,
-    CatalogKind.TRANSFORM.plural,
-    CatalogKind.PROVIDER.plural,
+_ROOT_KEYS = (
+    *_ENVELOPE_KEYS,
+    *(kind.plural for kind in CatalogKind),
 )
-# Version 1 stays strict: its root keys are exactly the original set, and the
-# formula, implementation, and requirement tables need version 2.
-_ROOT_KEYS_BY_VERSION: Mapping[int, tuple[str, ...]] = {
-    1: (*_ENVELOPE_KEYS, *_V1_TABLES),
-    2: (
-        *_ENVELOPE_KEYS,
-        *_V1_TABLES,
-        CatalogKind.FORMULA.plural,
-        CatalogKind.IMPLEMENTATION.plural,
-        CatalogKind.REQUIREMENT.plural,
-    ),
-}
 _RECORD_CONTEXT = frozenset(("namespace", "name", "revision", "provenance", "extension_data"))
 _REMEDIATION_ARRAYS = ("capabilities", "configuration_keys", "documentation_links", "alternatives")
 _REMEDIATION_KEYS = ("summary", "adapter_id", *_REMEDIATION_ARRAYS)
@@ -112,12 +98,15 @@ class Manifest:
 
     Obtain a manifest through :meth:`ManifestReader.read`; direct construction
     raises :exc:`TypeError`. Records retain document order and share this
-    snapshot's provenance and extension mapping. Alias targets are parsed
-    but have not been resolved. ``extension_bindings`` is the parsed
-    ``pyxsd.bindings.v1`` contract when the reader supports it and the
-    manifest carries that namespace, otherwise ``None``.
+    snapshot's provenance and extension mapping. ``manifest_id`` is the
+    logical package-relative identity; physical location evidence lives in
+    :attr:`provenance`. Alias targets are parsed but have not been resolved.
+    ``extension_bindings`` is the parsed ``pyxsd.bindings.v1`` contract when
+    the reader supports it and the manifest carries that namespace, otherwise
+    ``None``.
     """
 
+    manifest_id: str
     namespace: str
     manifest_revision: str
     provenance: ManifestProvenance
@@ -132,6 +121,7 @@ class Manifest:
 
 
 def _new_manifest(
+    manifest_id: str,
     namespace: str,
     manifest_revision: str,
     provenance: ManifestProvenance,
@@ -142,6 +132,7 @@ def _new_manifest(
     extension_bindings: ManifestBindings | None = None,
 ) -> Manifest:
     manifest = object.__new__(Manifest)
+    object.__setattr__(manifest, "manifest_id", manifest_id)
     object.__setattr__(manifest, "namespace", namespace)
     object.__setattr__(manifest, "manifest_revision", manifest_revision)
     object.__setattr__(manifest, "provenance", provenance)
@@ -170,20 +161,23 @@ class ManifestReader:
         entry_point: str | None = None,
         manifest_path: str | None = None,
     ) -> Manifest:
-        """Decode *source* and validate the versioned catalog contract.
+        """Decode *source* and validate the version-1 catalog contract.
 
-        Version 1 accepts the resource, schema, format, profile, transform,
-        and provider tables and rejects every other root key. Version 2 keeps
-        those tables and adds formulas, implementations, and requirements;
-        it is rejected by readers that support version 1 only. Either way the
-        records of one table are read in document order.
+        Only ``catalog_version = 1`` is accepted; every other version raises
+        :exc:`CatalogCompatibilityError`. The required root ``manifest_id`` is
+        a clean package-relative POSIX logical identity. The reader accepts
+        the catalog record tables listed in its unknown-key diagnostics and
+        rejects every other root key. Records of one table are read in
+        document order.
 
         ``source_id`` names the input in TOML diagnostics. Records share the
         SHA-256 of the exact input bytes and the optional location and
         installation evidence: ``base_directory`` for a local file, or the
-        :class:`PackageLocator` ``package`` with its ``manifest_path``. At most
-        one of ``base_directory`` and ``package`` may be given. ``distribution``,
-        ``distribution_version``, and ``entry_point`` are informational.
+        :class:`PackageLocator` ``package`` with its physical
+        ``manifest_path``. At most one of ``base_directory`` and ``package``
+        may be given; ``manifest_path`` remains location evidence rather than
+        the logical ``manifest_id``. ``distribution``, ``distribution_version``,
+        and ``entry_point`` are informational.
         Required extensions must occur as whole names in the collection
         ``supported_extensions``; optional extension data is preserved
         regardless of support. ``supported_extensions=None`` (the default)
@@ -268,23 +262,29 @@ def _read_manifest_bytes(
         digest = sha256(stream.getbuffer()).hexdigest()
 
     version = _required(root, "catalog_version", "")
-    if type(version) is not int or version not in _ROOT_KEYS_BY_VERSION:
+    if type(version) is not int or version != 1:
         raise CatalogCompatibilityError(
-            f"found catalog_version {version!r}; supported versions are 1 and 2 at /catalog_version"
+            f"found catalog_version {version!r}; supported version is 1 at /catalog_version"
         )
-    _reject_unknown(root, _ROOT_KEYS_BY_VERSION[version], "")
+    _reject_unknown(root, _ROOT_KEYS, "")
     namespace_value = _required(root, "namespace", "")
     revision_value = _required(root, "manifest_revision", "")
     namespace = _identity_token(namespace_value, "namespace", "/namespace")
     revision = _identity_token(revision_value, "manifest_revision", "/manifest_revision")
+    manifest_id_value = _text(
+        _required(root, "manifest_id", ""), "manifest_id", _pointer("", "manifest_id")
+    )
+    with _at("/manifest_id"):
+        manifest_id = _manifest_id(manifest_id_value)
     supported_names = _supported_names(supported_extensions)
     required_extensions = _required_extensions(root.get("required_extensions", []), supported_names)
     extension_data = _extensions(root.get("extensions", {}))
-    aliases = _aliases(root.get("aliases", {}), namespace, legacy=version == 1)
+    aliases = _aliases(root.get("aliases", {}), namespace)
     provenance = ManifestProvenance(
         source_id,
         sha256=digest,
         manifest_revision=revision,
+        manifest_id=manifest_id,
         base_directory=base_directory,
         package=package,
         distribution=distribution,
@@ -300,6 +300,7 @@ def _read_manifest_bytes(
         )
     records = _records(root, namespace, provenance, extension_data)
     return _new_manifest(
+        manifest_id,
         namespace,
         revision,
         provenance,
@@ -455,14 +456,14 @@ def _extensions(value: NativeTomlValue) -> _Extensions:
     return _freeze_extensions(extensions)
 
 
-def _aliases(value: NativeTomlValue, namespace: str, *, legacy: bool) -> Mapping[str, CatalogRef]:
+def _aliases(value: NativeTomlValue, namespace: str) -> Mapping[str, CatalogRef]:
     aliases = {}
     for key, target in _table(value, "/aliases").items():
         pointer = _pointer("/aliases", key)
         target_text = _text(target, "alias target", pointer)
         try:
-            alias = CatalogRef._parse(key, default_namespace=namespace, legacy=legacy)
-            ref = CatalogRef._parse(target_text, default_namespace=namespace, legacy=legacy)
+            alias = CatalogRef.parse(key, default_namespace=namespace)
+            ref = CatalogRef.parse(target_text, default_namespace=namespace)
         except CatalogIdentityError as error:
             raise CatalogDefinitionError(
                 f"invalid alias {key!r}: {error}", pointer=pointer

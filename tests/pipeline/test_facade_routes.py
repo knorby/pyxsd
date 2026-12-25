@@ -192,6 +192,7 @@ def make_facade(
     manifest.write_text(
         f"""
 catalog_version = 1
+manifest_id = "pipeline/test_facade_routes/1"
 namespace = "demo"
 manifest_revision = "1"
 

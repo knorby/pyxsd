@@ -1488,6 +1488,7 @@ def test_operation_worker_edges_recheck_selection_and_source(tmp_path, installed
     _package, marker = installed_catalog
     simple_manifest = f"""
 catalog_version = 1
+manifest_id = "mcp/test_extension_operations/1"
 namespace = "worker"
 manifest_revision = "1"
 
@@ -1504,6 +1505,7 @@ resource = "resource/s@1"
 """
     remote_manifest = f"""
 catalog_version = 1
+manifest_id = "mcp/test_extension_operations/2"
 namespace = "remote"
 manifest_revision = "1"
 
@@ -1671,6 +1673,7 @@ def test_request_validation_and_pagination_edges(tmp_path, installed_catalog):
                 workspace,
                 {
                     "abs.toml": """catalog_version = 1
+manifest_id = "mcp/test_extension_operations/3"
 namespace = "evil"
 manifest_revision = "1"
 
@@ -2545,7 +2548,7 @@ def test_schema_ref_verified_digest_capture_and_call(tmp_path, installed_catalog
             # Two catalog schema records sharing the verified grammar digest
             # make schema_ref ambiguous; remediation names the candidates.
             extra = (
-                'catalog_version = 1\nnamespace = "extra"\nmanifest_revision = "1"\n'
+                'catalog_version = 1\nmanifest_id = "mcp/test_extension_operations/4"\nnamespace = "extra"\nmanifest_revision = "1"\n'
                 "[resources.s]\n"
                 'revision = "1"\npath = "copy/entry.xsd"\n'
                 f'sha256 = "{sha256(XSD).hexdigest()}"\n'

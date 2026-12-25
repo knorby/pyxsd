@@ -60,7 +60,8 @@ def entry(name, *, url=None, path=None, content=XSD, extra=""):
 def load_catalog(tmp_path, *entries, settings=None):
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n' + "".join(entries),
+        'catalog_version = 1\nmanifest_id = "policy/catalog"\n'
+        'namespace = "demo"\nmanifest_revision = "1"\n' + "".join(entries),
         encoding="utf-8",
     )
     return Catalog.load([FileCatalogSource(manifest)], settings=settings)
@@ -1204,7 +1205,8 @@ def _rng_catalog(
 ):
     content = _zip_bytes(members)
     text = (
-        f'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        f'catalog_version = 1\nmanifest_id = "policy/rng"\n'
+        f'namespace = "demo"\nmanifest_revision = "1"\n'
         f'[resources.{name}]\nrevision = "1"\nurl = "{archive_url}"\n'
         f'sha256 = "{sha256(content).hexdigest()}"\nbyte_size = {len(content)}\n'
         f'archive_entry = "pkg/main.rng"\nmedia_type = "application/zip"\n' + extra_toml

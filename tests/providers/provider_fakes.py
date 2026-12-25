@@ -117,6 +117,7 @@ PROFILE = "catalog:demo/profile/locked@1"
 
 def catalog_for(*records, settings=None):
     header = """catalog_version = 1
+manifest_id = "providers/provider_fakes/1"
 namespace = "demo"
 manifest_revision = "1"
 

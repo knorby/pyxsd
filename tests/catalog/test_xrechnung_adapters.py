@@ -1509,6 +1509,7 @@ def cached_css(tmp_path):
     final_url = "https://assets.test/revisions/1"
     manifest = tmp_path / "resources.toml"
     manifest.write_text(f"""catalog_version = 1
+manifest_id = "xrechnung/resources"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -1554,6 +1555,7 @@ def test_fetcher_local_catalog_pin_supplies_bytes(adapters, tmp_path):
     css.write_bytes(CSS)
     manifest = tmp_path / "resources.toml"
     manifest.write_text(f"""catalog_version = 1
+manifest_id = "xrechnung/resources"
 namespace = "demo"
 manifest_revision = "1"
 

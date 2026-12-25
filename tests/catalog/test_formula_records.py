@@ -71,10 +71,14 @@ FORMULA_TABLE = BASE[FORMULA_START:IMPLEMENTATION_START]
 IMPLEMENTATION_TABLE = BASE[IMPLEMENTATION_START:]
 SOURCES = ("base.toml", "contributor-a.toml", "contributor-b.toml")
 # Manifest bodies in this module are wrapped on load; whole manifests are not.
-ENVELOPE = 'catalog_version = 2\nnamespace = "demo"\nmanifest_revision = "1"\n\n'
+ENVELOPE = (
+    'catalog_version = 1\nmanifest_id = "demo/envelope"\n'
+    'namespace = "demo"\nmanifest_revision = "1"\n\n'
+)
 TEXTS = (BASE, CONTRIBUTOR_A, CONTRIBUTOR_B)
-V1_ROOT_KEYS = {
+ROOT_KEYS = {
     "catalog_version",
+    "manifest_id",
     "namespace",
     "manifest_revision",
     "aliases",
@@ -86,8 +90,10 @@ V1_ROOT_KEYS = {
     "profiles",
     "transforms",
     "providers",
+    "formulas",
+    "implementations",
+    "requirements",
 }
-V2_ROOT_KEYS = V1_ROOT_KEYS | {"formulas", "implementations", "requirements"}
 
 
 def ref(kind, name, revision="1"):
@@ -479,7 +485,7 @@ def source(name):
 
 
 def manifest(text):
-    """Wrap a manifest body in the version-2 envelope; a whole manifest passes through."""
+    """Wrap a manifest body in the version-1 envelope; a whole manifest passes through."""
     return text if re.search(r"(?m)^catalog_version\s*=", text) else ENVELOPE + text
 
 
@@ -592,7 +598,7 @@ def modified(text, path, value):
 # -- manifest versions and record parsing ------------------------------------------
 
 
-def test_v2_manifest_reads_every_new_table_with_shared_evidence():
+def test_v1_manifest_reads_every_record_table_with_shared_evidence():
     manifest = read(BASE)
     assert tuple(map(str, manifest.records)) == (
         BAR_XSD,
@@ -654,19 +660,7 @@ def test_v1_manifest_still_reads_unchanged():
     }
 
 
-@pytest.mark.parametrize("table", ["formulas", "implementations", "requirements"])
-def test_v1_manifest_rejects_v2_tables_like_any_unknown_table(table):
-    envelope = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
-    with pytest.raises(CatalogDefinitionError) as caught:
-        read(envelope + f'[{table}.x]\nrevision = "1"\n')
-    error = caught.value
-    assert error.pointer == f"/{table}"
-    prefix, expected = str(error).split("; expected keys: ")
-    assert prefix == f"unknown key {table!r}"
-    assert set(expected.split(", ")) == V1_ROOT_KEYS
-
-
-def test_v2_keeps_every_v1_table_and_lists_the_v2_tables_as_root_keys():
+def test_v1_lists_every_record_table_as_a_root_key():
     manifest = read(BASE)
     assert {record.id.kind for record in manifest.records.values()} >= {
         CatalogKind.RESOURCE,
@@ -679,7 +673,7 @@ def test_v2_keeps_every_v1_table_and_lists_the_v2_tables_as_root_keys():
         read('unexpected = "value"\n' + BASE)
     error = caught.value
     assert error.pointer == "/unexpected"
-    assert set(str(error).split("; expected keys: ")[1].split(", ")) == V2_ROOT_KEYS
+    assert set(str(error).split("; expected keys: ")[1].split(", ")) == ROOT_KEYS
 
 
 @pytest.mark.parametrize("name", ["formula", "implementation", "requirement"])
@@ -3015,20 +3009,12 @@ def test_v2_review_shared_step_references_are_resolved_once(monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["formula", "implementation", "requirement"])
-@pytest.mark.parametrize("side", ["key", "target"])
-@pytest.mark.parametrize("surface", ["lock", "manifest"])
-def test_v2_review_v1_aliases_keep_old_kind_errors(kind, side, surface):
-    key = f"{kind if side == 'key' else 'profile'}/alias"
+def test_v1_manifest_aliases_accept_all_record_kinds(kind):
+    key = f"{kind}/alias"
     target = f"{kind}/record@1"
     body = f'\n[aliases]\n"{key}" = "{target}"\n'
-    if surface == "manifest":
-        with pytest.raises(CatalogDefinitionError, match=f"invalid kind at position 0: '{kind}'"):
-            read(ENVELOPE.replace("version = 2", "version = 1") + body)
-    else:
-        legacy = json.loads(v1_fixture_text())
-        legacy["aliases"] = {f"catalog:demo/{key}": f"catalog:demo/{target}"}
-        with pytest.raises(CatalogLockError, match=f"invalid kind at position 13: '{kind}'"):
-            CatalogLock.from_json(json.dumps(legacy))
+    manifest = read(ENVELOPE + body)
+    assert str(manifest.aliases[key]) == target
 
 
 def test_v2_review_aliases_to_new_kinds_round_trip():

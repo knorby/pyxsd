@@ -23,7 +23,10 @@ from pyxsd.catalog.sources import (
     PackageCatalogSource,
 )
 
-ENVELOPE = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "r1"\n'
+ENVELOPE = (
+    'catalog_version = 1\nmanifest_id = "demo/manifest"\n'
+    'namespace = "demo"\nmanifest_revision = "r1"\n'
+)
 RESOURCE_ID = "catalog:demo/resource/base@1"
 _DEFAULT_DATA = ENVELOPE.encode("utf-8")
 _DEFAULT_PACKAGE = PackageLocator("demo_pkg")

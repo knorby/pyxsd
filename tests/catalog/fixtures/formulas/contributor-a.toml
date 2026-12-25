@@ -1,6 +1,7 @@
-# Version-2 contributor catalog: a styled two-step implementation of the
+# Version-1 contributor catalog: a styled two-step implementation of the
 # base catalog's bar-to-foo formula, with its own template and requirements.
-catalog_version = 2
+catalog_version = 1
+manifest_id = "formulas/contributor-a"
 namespace = "demo"
 manifest_revision = "3"
 

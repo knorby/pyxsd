@@ -38,7 +38,8 @@ XHTML_ID = "catalog:pyxsd.official/format/xhtml@1"
 XHTML_FORMULA = "catalog:pandoc-test/formula/ast-xhtml@1"
 
 MANIFEST = f"""
-catalog_version = 2
+catalog_version = 1
+manifest_id = "pipeline/test_pandoc_routes/1"
 namespace = "pandoc-test"
 manifest_revision = "1"
 

@@ -77,6 +77,7 @@ def make_planner(
     manifest.write_text(
         f"""
 catalog_version = 1
+manifest_id = "pipeline/test_routes/1"
 namespace = "demo"
 manifest_revision = "1"
 

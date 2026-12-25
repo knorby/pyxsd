@@ -880,7 +880,11 @@ def test_record_checks_all_types_before_value_and_dependency_rules(
 )
 def test_provenance_checks_base_type_before_exclusivity(value, error, message):
     source = ManifestProvenance(
-        "reader", sha256=DIGEST, manifest_revision="1", package=PackageLocator("example")
+        "reader",
+        sha256=DIGEST,
+        manifest_revision="1",
+        manifest_id="example/manifest",
+        package=PackageLocator("example"),
     )
     with pytest.raises(error, match=message):
         replace(source, base_directory=value)
@@ -1042,6 +1046,7 @@ def test_provenance_accepts_package_or_base_and_owns_information(baselines):
         "reader",
         sha256=DIGEST,
         manifest_revision="2026-12-06",
+        manifest_id="project/catalog",
         package=package,
         distribution="project",
         distribution_version="0.2026",
@@ -1051,11 +1056,13 @@ def test_provenance_accepts_package_or_base_and_owns_information(baselines):
     record = replace(baselines["schema"], provenance=source)
     assert record.provenance is source and record.id.revision == "1"
     assert (
+        source.manifest_id,
         source.distribution,
         source.distribution_version,
         source.entry_point,
         source.manifest_path,
     ) == (
+        "project/catalog",
         "project",
         "0.2026",
         "catalog",
@@ -1078,6 +1085,9 @@ def test_provenance_accepts_package_or_base_and_owns_information(baselines):
         ("sha256", "no", CatalogDefinitionError, "sha256"),
         ("manifest_revision", "no/1", CatalogDefinitionError, "manifest_revision"),
         ("manifest_revision", False, CatalogDefinitionError, "manifest_revision"),
+        ("manifest_id", "", CatalogDefinitionError, "manifest_id"),
+        ("manifest_id", "a/../b", CatalogDefinitionError, "manifest_id"),
+        ("manifest_id", 2, CatalogDefinitionError, "manifest_id"),
         ("base_directory", 1, CatalogDefinitionError, "base_directory"),
         ("package", {"anchor": "example"}, CatalogDefinitionError, "package"),
         ("package", PackageLocator("example"), CatalogDefinitionError, "base_directory.*package"),
@@ -1086,7 +1096,11 @@ def test_provenance_accepts_package_or_base_and_owns_information(baselines):
 )
 def test_provenance_rejects_invalid_field(field, value, error, message):
     baseline = ManifestProvenance(
-        "reader", sha256=DIGEST, manifest_revision="1", base_directory="/a"
+        "reader",
+        sha256=DIGEST,
+        manifest_revision="1",
+        manifest_id="example/manifest",
+        base_directory="/a",
     )
     with pytest.raises(error, match=message):
         replace(baseline, **{field: value})

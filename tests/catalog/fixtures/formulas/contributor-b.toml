@@ -1,6 +1,7 @@
-# Version-2 contributor catalog: an external-engine implementation of the
+# Version-1 contributor catalog: an external-engine implementation of the
 # base catalog's bar-to-foo formula, reached through a local executable.
-catalog_version = 2
+catalog_version = 1
+manifest_id = "formulas/contributor-b"
 namespace = "demo"
 manifest_revision = "1"
 

@@ -406,6 +406,7 @@ def pinned_stylesheet(setup_xslt):
     canonical = "https://styles.test/canonical.xsl"
     manifest = main.with_name("resources.toml")
     manifest.write_text(f"""catalog_version = 1
+manifest_id = "pipeline/test_xslt_provider/1"
 namespace = "demo"
 manifest_revision = "1"
 [resources.style]
@@ -531,6 +532,7 @@ def test_verified_catalog_stylesheet_can_be_used_without_association(setup_xslt)
     main.write_bytes(data)
     manifest = main.with_name("resources.toml")
     manifest.write_text(f"""catalog_version = 1
+manifest_id = "pipeline/test_xslt_provider/2"
 namespace = "demo"
 manifest_revision = "1"
 [resources.style]

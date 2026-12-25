@@ -1,6 +1,7 @@
 """Core discovers installed manifest distributions without importing engines."""
 
 import importlib
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -14,6 +15,7 @@ SOURCE_ID = "installed:example-catalog:local:records.toml"
 RECORD_ID = "catalog:example.installed/format/example@1"
 MANIFEST = """\
 catalog_version = 1
+manifest_id = "example.installed/records"
 namespace = "example.installed"
 manifest_revision = "1"
 
@@ -31,13 +33,19 @@ FORBIDDEN_PREFIXES = (
     "pyxsd.integrations",
 )
 FIRST_IMPORT_SCRIPT = """\
+import importlib.metadata
 import json
 import sys
 
 from pyxsd.catalog import Catalog
 
 prefixes = json.loads(sys.argv[1])
-catalog = Catalog.discover()
+synthetic = [
+    point
+    for point in importlib.metadata.entry_points(group="pyxsd.catalog")
+    if point.dist is not None and point.dist.name == "example-catalog"
+]
+catalog = Catalog.discover(entry_points=lambda: synthetic)
 forbidden = {
     prefix: sorted(
         name for name in sys.modules if name == prefix or name.startswith(prefix + ".")
@@ -82,7 +90,13 @@ def discover_in_process(monkeypatch, root):
     monkeypatch.syspath_prepend(str(root))
     importlib.invalidate_caches()
     try:
-        return Catalog.discover()
+        return Catalog.discover(
+            entry_points=lambda: [
+                point
+                for point in importlib.metadata.entry_points(group="pyxsd.catalog")
+                if point.dist is not None and point.dist.name == "example-catalog"
+            ]
+        )
     finally:
         sys.modules.pop("example_catalog.manifests", None)
         sys.modules.pop("example_catalog", None)

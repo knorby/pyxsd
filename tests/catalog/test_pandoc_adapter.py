@@ -15,10 +15,10 @@ import pytest
 from tests.providers.provider_fakes import catalog_for
 
 from pyxsd.catalog import (
-    Catalog,
     CatalogId,
     ProviderRecord,
     ResourceCache,
+    ResourceRecord,
     TransformRecord,
     VerifiedResourceStore,
 )
@@ -596,9 +596,32 @@ def test_real_pandoc_round_trip(pandoc_module):
     assert "Café" in item.string_value
 
 
+def xml_schema_record():
+    path = (
+        CATALOG_SRC
+        / "pyxsd_catalog"
+        / "manifests"
+        / "resources"
+        / "pandoc"
+        / "pandoc-xml-validation.rnc"
+    )
+    content = path.read_bytes()
+    return ResourceRecord(
+        "pyxsd.official",
+        "pandoc-xml-validation-rnc",
+        "1",
+        path=str(path),
+        sha256=sha256(content).hexdigest(),
+        byte_size=len(content),
+        media_type="application/relax-ng-compact-syntax",
+        license="GPL-2.0-or-later",
+        role="Pandoc XML validation grammar",
+    )
+
+
 @pytest.fixture
 def xml_resources(pandoc_module, tmp_path):
-    record = Catalog.discover().get(XML_SCHEMA_ID)
+    record = xml_schema_record()
     store = VerifiedResourceStore(ResourceCache(tmp_path / "resources"))
     return {"schema": store.read_local(record, provenance=record.provenance)}
 
@@ -818,7 +841,7 @@ def test_rejects_mixed_json_and_xml_ast_endpoints(
 def test_xml_import_rejects_mismatched_schema_pin(
     pandoc_module, fake_pandoc, xml_resources, tmp_path, schema, record_name, suffix
 ):
-    record = Catalog.discover().get(XML_SCHEMA_ID)
+    record = xml_schema_record()
     content = xml_resources["schema"].read_bytes() + suffix
     altered = replace(
         record,
@@ -841,8 +864,7 @@ def test_xml_import_rejects_mismatched_schema_pin(
 
 
 def test_xml_import_rejects_corrupt_pinned_schema(pandoc_module, fake_pandoc, tmp_path):
-    catalog = Catalog.discover()
-    record = catalog.get(XML_SCHEMA_ID)
+    record = xml_schema_record()
     store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
     path = tmp_path / "failed.rnc"
     path.write_bytes(b" " * record.byte_size)
