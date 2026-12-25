@@ -37,7 +37,7 @@ output = "format/foo-html@1"
 provider = "provider/demo@1"
 capability = "render"
 required_bindings = ["bar"]
-settings = { stylesheet = "resource/a-template@1" }
+settings = { template = "resource/a-template@1" }
 
 [transforms.a-html-to-foo]
 revision = "1"

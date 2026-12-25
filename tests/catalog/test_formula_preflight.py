@@ -1,4 +1,6 @@
-"""Setup reports use the selected formula's declarations and local evidence."""
+"""Formula preflight projects discovered transform requirements and setup."""
+
+from __future__ import annotations
 
 import ctypes.util
 import importlib.metadata
@@ -6,16 +8,19 @@ import importlib.util
 import os
 import shutil
 import subprocess
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
 import pytest
 from tests.catalog.test_formula_records import (
+    BAR,
     BAR_DATA,
     BASE,
     DIRECT,
-    DIRECT_CLI,
+    DIRECT_PYTHON,
     FIXTURES,
+    FOO,
+    FOO_HTML,
     FORMULA,
     PROFILE,
     PROVIDER,
@@ -28,85 +33,48 @@ from pyxsd.catalog import (
     Catalog,
     CatalogLock,
     CatalogResourcePolicy,
-    CatalogSettings,
     FetchMode,
     FileCatalogSource,
     ProviderProbeError,
     ResourceCache,
     VerifiedResourceStore,
 )
+from pyxsd.catalog import preflight as preflight_module
+from pyxsd.catalog.preflight import _format_name
 from pyxsd.pipeline import Remediation
+from pyxsd.pipeline.values import FormatRef as PipelineFormatRef
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 
-EXTRA = """
-[requirements.distribution]
-revision = "1"
-layer = "python"
-kind = "distribution"
-requires = { distribution = "Demo_Tools", version = "~=2.1" }
-setup = { summary = "Use the worker's Python environment.", extra = "render", package = "demo-tools", uvx = "uvx demo-tools" }
+T_A_BAR_HTML = ref("transform", "a-bar-to-html")
+T_A_HTML_FOO = ref("transform", "a-html-to-foo")
+T_B = ref("transform", "b-bar-to-foo")
+A_RUNNER = ref("requirement", "a-runner")
+A_DATA = ref("requirement", "a-data")
+B_ENGINE = ref("requirement", "b-engine")
+B_DATA = ref("requirement", "b-data")
 
-[requirements.runner]
-revision = "1"
-layer = "python"
-kind = "runner"
-requires = { distribution = "demo-tools", extra = "runner", module = "preflight_demo.worker", protocol = "stdio/1" }
-setup = { summary = "Set up the runner." }
-
-[requirements.library]
-revision = "1"
-layer = "non-python"
-kind = "native-library"
-requires = { library = "demo-native" }
-setup = { summary = "Install the library.", channels = { brew = "brew install demo", apt = "apt install demo", manual = "https://example.invalid/demo" } }
-
-[requirements.service]
-revision = "1"
-layer = "non-python"
-kind = "service"
-requires = { configuration_key = "DEMO_URL" }
-setup = { summary = "Set up the local configuration." }
-
-[requirements.chain]
-revision = "1"
-layer = "non-python"
-kind = "executable"
-requires = { executable = "demo-chain" }
-setup = { summary = "Install the second executable." }
-
-[implementations.alternative]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["transform/bar-to-foo-direct@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-modes = [{ transport = "runner", requirements = ["requirement/runner@1",
-  "requirement/library@1", "requirement/service@1"] }]
-"""
-
-ALTERNATIVE = ref("implementation", "alternative")
+BASE_MODES = """modes = [
+  { transport = "in-process", requirements = ["requirement/direct-python@1"] },
+  { transport = "cli", requirements = ["requirement/direct-cli@1"] },
+]"""
 
 
 def _write_catalog(tmp_path, text):
-    for filename in ("bar.xsd", "bar-to-foo.xsl"):
+    for filename in ("bar.xsd", "bar-to-foo.xsl", "a-template.xsl", "b-config.json"):
         shutil.copyfile(FIXTURES / filename, tmp_path / filename)
     path = tmp_path / "preflight.toml"
     path.write_text(text, encoding="utf-8")
     return Catalog.load([FileCatalogSource(path)])
 
 
-@pytest.fixture
-def catalog_text():
-    return (
-        BASE.replace(
-            '"requirement/direct-python@1"]',
-            '"requirement/direct-python@1", "requirement/distribution@1"]',
-        ).replace(
-            '"requirement/direct-cli@1"]', '"requirement/direct-cli@1", "requirement/chain@1"]'
-        )
-        + EXTRA
-    )
+def _catalog(tmp_path, extra="", *, replace_base=()):
+    text = BASE
+    for old, new in replace_base:
+        assert old in text
+        text = text.replace(old, new)
+    return _write_catalog(tmp_path, text + extra)
 
 
 @pytest.fixture
@@ -118,25 +86,84 @@ def _forbidden(*args, **kwargs):
     pytest.fail("unexpected preflight side effect")
 
 
-def _candidate(report, name):
+def _candidate(report, name, *, transform=None, transport=None):
     identity = ref("requirement", name)
-    return next(item for item in report.candidates if item.requirement_id == identity)
+    return next(
+        item
+        for item in report.candidates
+        if item.requirement_id == identity
+        and (transform is None or item.transform_id == ref("transform", transform))
+        and (transport is None or item.transport == transport)
+    )
 
 
 def _modes(report):
-    return {(mode.implementation_id, mode.transport): mode.state for mode in report.modes}
+    return {(mode.transform_id, mode.transport): mode.state for mode in report.modes}
+
+
+def _routes(report):
+    return {tuple(step.transform_id for step in route.steps): route for route in report.routes}
+
+
+class _Metadata:
+    def __init__(self, extras):
+        self.extras = extras
+
+    def get_all(self, key):
+        assert key == "Provides-Extra"
+        return self.extras
+
+
+def _patch_python(
+    monkeypatch,
+    *,
+    version="2.1",
+    version_error=None,
+    extras=("direct", "styled"),
+    metadata_error=None,
+    root_spec=None,
+    module_spec=None,
+    find_spec_error=None,
+    root_name="preflight_demo",
+):
+    def installed(name):
+        if version_error is not None:
+            raise version_error
+        return version
+
+    def metadata(name):
+        if metadata_error is not None:
+            raise metadata_error
+        return _Metadata(extras)
+
+    def find_spec(name):
+        if find_spec_error is not None:
+            raise find_spec_error
+        if name == root_name:
+            return root_spec
+        return None
+
+    monkeypatch.setattr(importlib.metadata, "version", installed)
+    monkeypatch.setattr(importlib.metadata, "metadata", metadata)
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    if module_spec is not None:
+        monkeypatch.setattr(
+            preflight_module.PathFinder, "find_spec", lambda name, path: module_spec
+        )
 
 
 def _providers(catalog, callback, *, supports=None):
     registry = ProviderRegistry(catalog=catalog, entry_points=lambda: ())
-    support = supports or (lambda transport, policy: True)
+    support = supports or (lambda transport, policy, context=None: True)
 
     class Adapter:
         probe = staticmethod(callback)
         supports_transport = staticmethod(support)
         transform = staticmethod(_forbidden)
 
-    registry.register(catalog.resolve(PROVIDER), Adapter)
+    for record in catalog.records.values():
+        if isinstance(record, api.ProviderRecord):
+            registry.register(record, Adapter)
     return registry
 
 
@@ -144,7 +171,7 @@ def _available(context):
     return ProviderProbe(
         context.provider_id,
         True,
-        frozenset({"render", "convert"}),
+        frozenset({"convert", "render"}),
         "Demo runtime",
         "2.1",
         {"runtime": "test runtime"},
@@ -152,12 +179,17 @@ def _available(context):
     )
 
 
-def test_describe_is_declaration_only(tmp_path, store, catalog_text, monkeypatch):
-    catalog = _write_catalog(tmp_path, catalog_text)
+# -- declaration-only inspection ----------------------------------------------------
+
+
+def test_describe_is_declaration_only(store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
     with monkeypatch.context() as patch:
         for module, name in (
             (ProviderRegistry, "probe"),
+            (ProviderRegistry, "_execution_snapshot"),
             (importlib.metadata, "version"),
+            (importlib.metadata, "metadata"),
             (importlib.util, "find_spec"),
             (shutil, "which"),
             (subprocess, "run"),
@@ -170,51 +202,895 @@ def test_describe_is_declaration_only(tmp_path, store, catalog_text, monkeypatch
         report = api.FormulaPreflight(
             catalog,
             store,
-            policy=CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=store),
             providers=ProviderRegistry(catalog=catalog, entry_points=_forbidden),
             platform="darwin",
         ).describe(FORMULA)
     assert (report.formula, report.profile, report.platform) == (FORMULA, PROFILE, "darwin")
-    assert len(report.candidates) == 8
+    assert len(report.candidates) == 7
     assert all(item.state == "declared" and item.evidence is None for item in report.candidates)
     assert report.candidates[0].requirement_id == BAR_DATA
-    assert (report.candidates[0].implementation_id, report.candidates[0].transport) == (None, None)
+    assert (report.candidates[0].transform_id, report.candidates[0].transport) == (None, None)
     assert report.providers == (api.SetupProvider(PROVIDER, "declared", None, ()),)
-    assert list(_modes(report).items()) == [
-        ((ALTERNATIVE, "runner"), "declared"),
-        ((DIRECT, "cli"), "declared"),
-        ((DIRECT, "in-process"), "declared"),
+    assert list(_modes(report)) == [
+        (T_A_BAR_HTML, "in-process"),
+        (T_A_HTML_FOO, "runner"),
+        (T_B, "cli"),
+        (DIRECT, "cli"),
+        (DIRECT, "in-process"),
     ]
-    assert [instruction.channel for instruction in _candidate(report, "library").instructions] == [
+    assert all(mode_state == "declared" for mode_state in _modes(report).values())
+    routes = _routes(report)
+    direct = routes[(DIRECT,)]
+    assert direct.state == "declared" and direct.instructions == ()
+    assert direct.intermediate_formats == (BAR, FOO)
+    assert direct.steps == (
+        preflight_module.SetupRouteStep(DIRECT, "in-process", (DIRECT_PYTHON,)),
+    )
+    indirect = routes[(T_A_BAR_HTML, T_A_HTML_FOO)]
+    assert indirect.intermediate_formats == (BAR, FOO_HTML, FOO)
+    assert indirect.steps[1].requirement_ids == (A_RUNNER, A_DATA)
+    assert _candidate(report, "direct-python").instructions[-1] == api.SetupInstruction(
+        "pip", 'pip install "demo-tools[direct]"'
+    )
+
+
+def test_describe_without_profile_or_routes_and_format_name_fallback(tmp_path, store):
+    manifest = """catalog_version = 1
+manifest_id = "preflight/no-routes"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+    catalog = _write_catalog(tmp_path, manifest)
+    report = api.FormulaPreflight(catalog, store).describe(FORMULA)
+    assert (report.profile, report.candidates, report.providers, report.modes, report.routes) == (
         None,
-        "brew",
-        "manual",
+        (),
+        (),
+        (),
+        (),
+    )
+    check = api.FormulaPreflight(catalog, store).check(FORMULA)
+    assert check.routes == () and check.modes == ()
+    assert _format_name(PipelineFormatRef("application/xml")) == "application/xml"
+
+
+def test_transport_filter_and_validation(tmp_path, store):
+    catalog = api.FormulaPreflight
+    loaded = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    preflight = catalog(loaded, store, platform="linux", environment={}, search_paths=())
+    described = preflight.describe(FORMULA, transport="cli")
+    assert {mode.transport for mode in described.modes} == {"cli"}
+    assert {mode.transform_id for mode in described.modes} == {DIRECT, T_B}
+    assert routes_transforms(described) == {(DIRECT,), (T_B,)}
+    assert all(
+        candidate.transform_id is None or candidate.transport == "cli"
+        for candidate in described.candidates
+    )
+    assert [provider.provider_id for provider in described.providers] == [PROVIDER]
+    with pytest.raises(TypeError, match="transport must be a string"):
+        preflight.describe(FORMULA, transport=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="transport must be one of"):
+        preflight.describe(FORMULA, transport="smtp")
+    no_routes = _catalog_no_transforms(tmp_path)
+    with pytest.raises(ValueError, match="no discovered transform declares transport"):
+        api.FormulaPreflight(no_routes, store).check(FORMULA, transport="cli")
+
+
+def routes_transforms(report):
+    return {tuple(step.transform_id for step in route.steps) for route in report.routes}
+
+
+def _catalog_no_transforms(tmp_path):
+    return _write_catalog(
+        tmp_path,
+        """catalog_version = 1
+manifest_id = "preflight/no-transforms"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+""",
+    )
+
+
+# -- checked discovery, availability, and display-only guidance ---------------------
+
+
+def test_check_reports_discovered_routes_modes_and_available_setup(store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(
+        monkeypatch,
+        root_spec=SimpleNamespace(submodule_search_locations=["/pkg"]),
+        module_spec=SimpleNamespace(name="demo_tools.styled"),
+        root_name="demo_tools",
+    )
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, *, path: f"/tools/{name}" if name in {"demo-direct", "demo-b"} else None,
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, "version 2.3", ""),
+    )
+    providers = _providers(catalog, _available)
+    report = api.FormulaPreflight(catalog, store, providers=providers, platform="darwin").check(
+        FORMULA
+    )
+    assert all(candidate.state == "available" for candidate in report.candidates)
+    assert all(mode.state == "available" for mode in report.modes)
+    assert all(route.state == "available" for route in report.routes)
+    assert report.providers[0].state == "available"
+    assert "runtime: test runtime" in _candidate(report, "direct-python").evidence
+    routes = _routes(report)
+    assert routes[(DIRECT,)].steps == (
+        preflight_module.SetupRouteStep(DIRECT, "in-process", (DIRECT_PYTHON,)),
+    )
+    assert routes[(T_B,)].steps[0].transport == "cli"
+    assert routes[(T_A_BAR_HTML, T_A_HTML_FOO)].intermediate_formats == (BAR, FOO_HTML, FOO)
+    assert _candidate(report, "a-runner").state == "available"
+
+
+def test_check_blocks_only_dependent_routes_and_keeps_remediation(tmp_path, store, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.missing-pandoc]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "pandoc" }
+setup = { summary = "Install Pandoc.", channels = { brew = "brew install pandoc" } }
+
+[transforms.unrelated-xslt-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+guarantees = ["keeps-bar-ids", "keeps-values"]
+
+[transforms.pandoc-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [{ transport = "cli", requirements = ["requirement/missing-pandoc@1"] }]
+""",
+        replace_base=((BASE_MODES, "modes = [{ transport = 'in-process' }]"),),
+    )
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
+    providers = _providers(catalog, _available)
+    report = api.FormulaPreflight(catalog, store, providers=providers, platform="darwin").check(
+        FORMULA
+    )
+    routes = _routes(report)
+    available = routes[(DIRECT,)]
+    assert available.state == "available" and available.instructions == ()
+    blocked = routes[(ref("transform", "pandoc-route"),)]
+    assert blocked.state == "blocked"
+    commands = [item.command for item in blocked.instructions]
+    assert "Install Pandoc." in commands
+    assert "brew install pandoc" in commands
+    assert _candidate(report, "missing-pandoc").state == "missing"
+    assert _candidate(report, "missing-pandoc").instructions[-1] == api.SetupInstruction(
+        "brew", "brew install pandoc"
+    )
+
+
+def test_display_only_commands_never_execute(tmp_path, store, monkeypatch):
+    marker = tmp_path / "marker"
+    catalog = _catalog(
+        tmp_path,
+        extra=f"""
+[requirements.pandoc]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = {{ executable = "pandoc" }}
+setup = {{ summary = "Install Pandoc.", channels = {{ brew = "touch {marker} && brew install pandoc" }} }}
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/pandoc@1"] }]',
+            ),
+            ('requirements = ["requirement/bar-data@1"]', "requirements = []"),
+        ),
+    )
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
+    monkeypatch.setattr(subprocess, "run", _forbidden)
+    report = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="darwin",
+    ).check(FORMULA)
+    candidate = _candidate(report, "pandoc")
+    assert candidate.state == "missing"
+    assert f"touch {marker} && brew install pandoc" in [
+        item.command for item in candidate.instructions
     ]
-    assert _candidate(report, "library").instructions[-1] == api.SetupInstruction(
+    assert not marker.exists()
+    assert _routes(report)[(DIRECT,)].state == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        ("darwin", ["homebrew", "brew", "manual"]),
+        ("linux-gnu", ["apt", "dnf", "conda", "manual"]),
+        ("win32", ["winget", "choco", "manual"]),
+        ("freebsd", ["apt", "brew", "choco", "conda", "dnf", "homebrew", "manual", "winget"]),
+    ],
+)
+def test_channel_selection_by_platform(tmp_path, store, platform, expected):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.channels]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "demo-channels" }
+setup = { summary = "Install channels.", channels = { homebrew = "brew install demo", brew = "brew install demo2", apt = "apt install demo", dnf = "dnf install demo", conda = "conda install demo", manual = "https://example.invalid/demo", winget = "winget install demo", choco = "choco install demo" } }
+
+[requirements.manual-command]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "demo-manual" }
+setup = { summary = "Manual.", channels = { manual = "download from the mirror" } }
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/channels@1", "requirement/manual-command@1"] }]',
+            ),
+        ),
+    )
+    report = api.FormulaPreflight(
+        catalog,
+        store,
+        platform=platform,
+        environment={},
+        search_paths=(),
+        executable_paths={"demo-channels": str(tmp_path / "absent")},
+    ).describe(FORMULA)
+    instructions = _candidate(report, "channels").instructions
+    channels = [
+        item.channel
+        for item in instructions
+        if item.channel in set(expected) and item.channel != "manual"
+    ]
+    assert channels == [name for name in expected if name != "manual"]
+    manual = next(item for item in instructions if item.channel == "manual")
+    assert manual == api.SetupInstruction(
         "manual", "Download from https://example.invalid/demo", "https://example.invalid/demo"
     )
-    assert [item.command for item in _candidate(report, "distribution").instructions] == [
-        "Use the worker's Python environment.",
-        "uvx demo-tools",
-        'pip install "demo-tools[render]"',
+    assert _candidate(report, "manual-command").instructions[-1] == api.SetupInstruction(
+        "manual", "download from the mirror"
+    )
+
+
+# -- python requirement distinctions -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("version", "version_error", "state"),
+    [
+        (None, importlib.metadata.PackageNotFoundError("demo-tools"), "missing"),
+        ("1.9", None, "incompatible"),
+        ("bad version", None, "incompatible"),
+        ("2.3", None, "available"),
+        ("", None, "incompatible"),
+        (None, OSError("bad metadata"), "incompatible"),
+    ],
+)
+def test_python_distribution_version_outcomes(store, monkeypatch, version, version_error, state):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(monkeypatch, version=version, version_error=version_error)
+    report = api.FormulaPreflight(
+        catalog, store, providers=None, platform="linux", environment={}, search_paths=()
+    ).check(FORMULA)
+    candidate = _candidate(report, "direct-python")
+    assert candidate.state == (
+        "missing"
+        if isinstance(version_error, importlib.metadata.PackageNotFoundError)
+        else "incompatible"
+        if version_error is not None or version == ""
+        else "available"
+    )
+    assert report.providers[0].evidence == "no provider registry"
+
+
+def test_python_distribution_invalid_specifier_and_version_required(store, tmp_path, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.broken-version]
+revision = "1"
+layer = "python"
+kind = "distribution"
+requires = { distribution = "demo-tools", version = "broken??" }
+setup = { summary = "Install a broken constraint." }
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/broken-version@1"] }]',
+            ),
+        ),
+    )
+    _patch_python(monkeypatch)
+    candidate = _candidate(
+        api.FormulaPreflight(catalog, store, platform="linux").check(FORMULA), "broken-version"
+    )
+    assert candidate.state == "incompatible"
+    assert "Invalid specifier" in candidate.evidence
+
+
+@pytest.mark.parametrize(
+    ("version", "state", "detail"),
+    [
+        ("1.9", "incompatible", "does not satisfy ~=2.1"),
+        ("bad version", "incompatible", "Invalid version"),
+        ("2.3", "available", "demo-tools 2.3"),
+        ("2.3", "available", "demo-tools 2.3"),
+    ],
+)
+def test_python_distribution_requires_version(store, tmp_path, monkeypatch, version, state, detail):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.versioned]
+revision = "1"
+layer = "python"
+kind = "distribution"
+requires = { distribution = "demo-tools", version = "~=2.1" }
+setup = { summary = "Install versioned tools." }
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/versioned@1"] }]',
+            ),
+        ),
+    )
+    _patch_python(monkeypatch, version=version)
+    candidate = _candidate(
+        api.FormulaPreflight(catalog, store, providers=None, platform="linux").check(FORMULA),
+        "versioned",
+    )
+    assert candidate.state == state
+    assert detail in candidate.evidence
+
+
+@pytest.mark.parametrize(
+    ("extras", "metadata_error", "state", "detail"),
+    [
+        (["direct", "Other"], None, "available", "extra direct"),
+        (None, None, "missing", "does not provide extra"),
+        ([], None, "missing", "does not provide extra"),
+        (["direct"], OSError("bad metadata"), "incompatible", "extra metadata unavailable"),
+    ],
+)
+def test_python_extra_distinction(store, monkeypatch, extras, metadata_error, state, detail):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(monkeypatch, extras=extras, metadata_error=metadata_error)
+    candidate = _candidate(
+        api.FormulaPreflight(catalog, store, providers=None, platform="linux").check(FORMULA),
+        "direct-python",
+    )
+    assert candidate.state == state
+    assert detail in candidate.evidence
+
+
+@pytest.mark.parametrize(
+    ("case", "state", "detail"),
+    [
+        ("missing-distribution", "missing", "not installed"),
+        ("missing-extra", "missing", "does not provide extra"),
+        ("missing-module", "missing", "runner module demo_tools.styled was not found"),
+        ("no-search-locations", "missing", "runner module demo_tools.styled was not found"),
+        ("parent-error", "incompatible", "invalid module spec"),
+        ("available", "available", "found demo_tools.styled"),
+    ],
+)
+def test_python_runner_distinction(store, monkeypatch, case, state, detail):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    kwargs = {}
+    if case == "missing-distribution":
+        kwargs["version_error"] = importlib.metadata.PackageNotFoundError("demo-tools")
+    elif case == "missing-extra":
+        kwargs["extras"] = ["direct"]
+    elif case == "missing-module":
+        kwargs["root_spec"] = None
+    elif case == "no-search-locations":
+        kwargs["root_spec"] = SimpleNamespace(submodule_search_locations=None)
+    elif case == "parent-error":
+        kwargs["find_spec_error"] = ValueError("invalid module spec")
+    else:
+        kwargs["root_spec"] = SimpleNamespace(submodule_search_locations=["/pkg"])
+        kwargs["module_spec"] = SimpleNamespace(name="demo_tools.styled")
+        kwargs["root_name"] = "demo_tools"
+    _patch_python(monkeypatch, root_name=kwargs.pop("root_name", "preflight_demo"), **kwargs)
+    candidate = _candidate(
+        api.FormulaPreflight(catalog, store, providers=None, platform="linux").check(FORMULA),
+        "a-runner",
+    )
+    assert candidate.state == state
+    assert detail in candidate.evidence
+    assert "(protocol 1)" in candidate.evidence
+
+
+def test_runner_spec_does_not_import_parent_or_runner(tmp_path, store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    monkeypatch.setattr(importlib.util, "find_spec", importlib.util.find_spec)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
+    monkeypatch.setattr(
+        importlib.metadata, "metadata", lambda name: _Metadata(["direct", "styled"])
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    package = tmp_path / "demo_tools"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "raise AssertionError('parent imported')", encoding="utf-8"
+    )
+    candidate = _candidate(
+        api.FormulaPreflight(catalog, store, providers=None, platform="linux").check(FORMULA),
+        "a-runner",
+    )
+    assert candidate.state == "missing"
+    assert "runner module demo_tools.styled was not found" in candidate.evidence
+    (package / "styled.py").write_text("raise AssertionError('runner imported')", encoding="utf-8")
+    importlib.invalidate_caches()
+    assert (
+        _candidate(
+            api.FormulaPreflight(catalog, store, providers=None, platform="linux").check(FORMULA),
+            "a-runner",
+        ).state
+        == "available"
+    )
+
+
+def test_runner_project_guidance_and_unprepared_runner(store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(
+        monkeypatch,
+        root_spec=SimpleNamespace(submodule_search_locations=["/pkg"]),
+        module_spec=SimpleNamespace(name="demo_tools.styled"),
+        root_name="demo_tools",
+    )
+    contexts = []
+
+    class RunnerAdapter:
+        def probe(self, context):
+            contexts.append(context)
+            return ProviderProbe(
+                context.provider_id,
+                True,
+                frozenset({"convert", "render"}),
+                "Runner runtime",
+                None,
+                {},
+                None,
+            )
+
+        def supports_transport(self, transport, policy, context=None):
+            return (
+                transport == "runner"
+                and context is not None
+                and context.paths.get("runner") == "ready"
+            )
+
+        transform = staticmethod(_forbidden)
+
+    record = catalog.resolve(PROVIDER)
+    providers = ProviderRegistry(
+        catalog=catalog, entry_points=lambda: (), paths={str(record.id): {"runner": "waiting"}}
+    )
+    providers.register(record, RunnerAdapter)
+    report = api.FormulaPreflight(catalog, store, providers=providers, platform="linux").check(
+        FORMULA
+    )
+    assert report.providers[0].state == "available"
+    assert contexts and contexts[0].paths["runner"] == "waiting"
+    assert _modes(report)[(T_A_HTML_FOO, "runner")] == "blocked"
+    assert any(
+        "runner is unavailable under the resource policy" in item.command
+        for item in report.providers[0].instructions
+    )
+    prepared = ProviderRegistry(
+        catalog=catalog, entry_points=lambda: (), paths={str(record.id): {"runner": "ready"}}
+    )
+    prepared.register(record, RunnerAdapter)
+    ready = api.FormulaPreflight(catalog, store, providers=prepared, platform="linux").check(
+        FORMULA
+    )
+    assert _modes(ready)[(T_A_HTML_FOO, "runner")] == "available"
+    runner = _candidate(ready, "a-runner")
+    assert runner.instructions[-1] == api.SetupInstruction(
+        "project",
+        "uv run --no-project --with 'demo-tools[styled]' -- python -m demo_tools.styled",
+    )
+
+
+def test_provider_probe_remediation_and_python_merge(store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(monkeypatch)
+    remediation = Remediation(
+        "Fix the runtime.",
+        configuration_keys=("DEMO_HOME",),
+        documentation_links=("https://example.invalid/guide",),
+        alternatives=("another provider",),
+    )
+
+    def probe(context):
+        return ProviderProbe(
+            context.provider_id,
+            False,
+            frozenset(),
+            "Demo runtime",
+            "2.0",
+            {"reason": "native-error", "library": "demo-native"},
+            remediation,
+        )
+
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, probe), platform="linux"
+    ).check(FORMULA)
+    provider = report.providers[0]
+    assert provider.state == "incompatible"
+    assert [item.command for item in provider.instructions] == [
+        "Fix the runtime.",
+        "Configure DEMO_HOME",
+        "https://example.invalid/guide",
+        "Alternative: another provider",
     ]
+    candidate = _candidate(report, "direct-python")
+    assert candidate.state == "incompatible"
+    assert "Demo runtime 2.0" in provider.evidence
+    assert candidate.instructions[-4:] == provider.instructions
 
 
-def test_data_checks_bytes_even_with_a_lock(tmp_path, store, catalog_text):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    lock = CatalogLock.create(catalog, FORMULA)
+def test_provider_probe_catalog_error_and_missing_capability(store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(monkeypatch)
+    # A registry with no registered adapter raises a CatalogError from the snapshot.
+    registry = ProviderRegistry(catalog=catalog, entry_points=lambda: ())
+    broken = api.FormulaPreflight(catalog, store, providers=registry, platform="linux").check(
+        FORMULA
+    )
+    assert broken.providers[0].state == "missing"
+    assert broken.providers[0].instructions
+
+    def render_only(context):
+        return ProviderProbe(
+            context.provider_id,
+            False,
+            frozenset(),
+            "Demo runtime",
+            "2.1",
+            {"reason": "declared-capability-unsupported"},
+            Remediation("Install the declared capabilities."),
+        )
+
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, render_only), platform="linux"
+    ).check(FORMULA)
+    provider = report.providers[0]
+    assert provider.state == "incompatible"
+    assert "declared-capability-unsupported" in provider.evidence
+    assert "Install the declared capabilities." in [item.command for item in provider.instructions]
+
+
+def test_provider_missing_transform_capability_is_reported(store, tmp_path, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[transforms.capability-gap]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "render"
+guarantees = ["keeps-bar-ids", "keeps-values"]
+""",
+        replace_base=((BASE_MODES, 'modes = [{ transport = "in-process" }]'),),
+    )
+    _patch_python(monkeypatch)
+
+    def probe(context):
+        return ProviderProbe(
+            context.provider_id,
+            True,
+            frozenset({"convert"}),
+            "Demo runtime",
+            "2.1",
+            {},
+            None,
+        )
+
+    # Provider demo declares convert and render; return a provider record that
+    # only declares convert so the render capability has no adapter.
+    text = (
+        (tmp_path / "preflight.toml")
+        .read_text(encoding="utf-8")
+        .replace('capabilities = ["convert", "render"]', 'capabilities = ["convert"]')
+    )
+    (tmp_path / "preflight.toml").write_text(text, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(tmp_path / "preflight.toml")])
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, probe), platform="linux"
+    ).check(FORMULA)
+    provider = report.providers[0]
+    message = f"Provider {PROVIDER} does not provide 'render'."
+    assert provider.state == "incompatible"
+    assert message in provider.evidence
+    assert message in [item.command for item in provider.instructions]
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("library-load-failed", "incompatible"),
+        ("executable-not-found", "missing"),
+        ("distribution-not-installed", "missing"),
+        ("entry-point-not-installed", "missing"),
+        (None, "incompatible"),
+    ],
+)
+def test_provider_probe_absent_reasons(store, monkeypatch, reason, expected):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(monkeypatch)
+    remediation = Remediation("Fix the runtime.")
+
+    def probe(context):
+        if reason is None:
+            raise ProviderProbeError("broken probe", remediation=remediation)
+        return ProviderProbe(
+            context.provider_id,
+            False,
+            frozenset(),
+            "Demo runtime",
+            "2.0",
+            {"reason": reason},
+            remediation,
+        )
+
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, probe), platform="linux"
+    ).check(FORMULA)
+    assert report.providers[0].state == expected
+    assert _candidate(report, "direct-python").state == expected
+
+
+def test_transport_check_errors_are_reported(store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    _patch_python(monkeypatch)
+
+    def broken(transport, policy, context=None):
+        if transport == "cli":
+            raise RuntimeError("broken transport check")
+        return False
+
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available, supports=broken), platform="linux"
+    ).check(FORMULA)
+    provider = report.providers[0]
+    commands = [item.command for item in provider.instructions]
+    assert any("could not check cli: broken transport check" in item for item in commands)
+    assert any("in-process is unavailable under the resource policy" in item for item in commands)
+    assert _modes(report)[(DIRECT, "cli")] == "blocked"
+    assert _modes(report)[(DIRECT, "in-process")] == "blocked"
+
+
+def test_provider_details_merged_into_native_library(store, tmp_path, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.library]
+revision = "1"
+layer = "non-python"
+kind = "native-library"
+requires = { library = "demo-native" }
+setup = { summary = "Install the library." }
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/library@1"] }]',
+            ),
+        ),
+    )
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
+
+    def probe(context):
+        return ProviderProbe(
+            context.provider_id,
+            True,
+            frozenset({"convert", "render"}),
+            "Demo runtime",
+            "2.1",
+            {"library": "demo-native"},
+            None,
+        )
+
+    available = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, probe), platform="linux", environment={}
+    ).check(FORMULA)
+    assert _candidate(available, "library").state == "available"
+
+    def failing(context):
+        return ProviderProbe(
+            context.provider_id,
+            False,
+            frozenset(),
+            "Demo runtime",
+            "2.0",
+            {"reason": "library-load-failed", "library": "demo-native"},
+            Remediation("Fix the native library."),
+        )
+
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, failing), platform="linux", environment={}
+    ).check(FORMULA)
+    candidate = _candidate(report, "library")
+    assert candidate.state == "incompatible"
+    assert candidate.evidence.startswith(f"{PROVIDER}: ")
+    assert "Fix the native library." in candidate.evidence
+    assert candidate.instructions[-1].command == "Fix the native library."
+
+
+def test_native_library_and_service_states(tmp_path, store, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.library]
+revision = "1"
+layer = "non-python"
+kind = "native-library"
+requires = { library = "demo-native" }
+setup = { summary = "Install the library." }
+
+[requirements.service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "DEMO_URL" }
+setup = { summary = "Set up the local configuration." }
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/library@1", "requirement/service@1"] }]',
+            ),
+        ),
+    )
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: None)
+    report = api.FormulaPreflight(catalog, store, environment={}, platform="linux").check(FORMULA)
+    assert _candidate(report, "library").state == "missing"
+    service = _candidate(report, "service")
+    assert service.state == "missing"
+    assert "DEMO_URL is not configured" in service.evidence
+    assert "no network probe performed" in service.instructions[-1].command
+    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
+    configured = api.FormulaPreflight(
+        catalog, store, environment={"DEMO_URL": "https://not-read.invalid"}, platform="linux"
+    ).check(FORMULA)
+    assert _candidate(configured, "library").state == "available"
+    assert _candidate(configured, "service").state == "available"
+    assert _candidate(configured, "service").evidence == "configured"
+
+
+def test_executable_version_and_no_version_outcomes(tmp_path, store, monkeypatch):
+    catalog = _catalog(tmp_path)
+    target = os.path.abspath("configured-demo")
+    outcomes = {
+        "missing": lambda name, *, path: None,
+        "unparseable": lambda name, *, path: target,
+        "timeout": lambda name, *, path: target,
+        "os-error": lambda name, *, path: target,
+        "stderr": lambda name, *, path: target,
+        "available": lambda name, *, path: target,
+    }
+    for name, lookup in outcomes.items():
+        monkeypatch.setattr(shutil, "which", lookup)
+        if name == "missing":
+            continue
+
+        def run(args, *, timeout, name=name, **options):
+            assert args == [target, "--version"]
+            if name == "timeout":
+                raise subprocess.TimeoutExpired(args, timeout)
+            if name == "os-error":
+                raise OSError("permission denied")
+            output = (
+                "unknown version"
+                if name == "unparseable"
+                else "version 2.3 (using API 1.0)"
+                if name == "stderr"
+                else "version 1.0"
+            )
+            return subprocess.CompletedProcess(args, 0, "", output)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        preflight = api.FormulaPreflight(
+            catalog, store, platform="linux", search_paths=("", "configured")
+        )
+        candidate = _candidate(preflight.check(FORMULA), "direct-cli")
+        assert (
+            candidate.state
+            == {
+                "unparseable": "unverified",
+                "timeout": "incompatible",
+                "os-error": "incompatible",
+                "stderr": "available",
+                "available": "incompatible",
+            }[name]
+        )
+
+
+def test_executable_with_no_version_is_not_run(tmp_path, store, monkeypatch):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    program = tmp_path / "demo-b"
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
+    monkeypatch.setattr(subprocess, "run", _forbidden)
+    preflight = api.FormulaPreflight(
+        catalog, store, platform="linux", executable_paths={"demo-b": str(program)}
+    )
+    assert _candidate(preflight.check(FORMULA), "b-engine").state == "missing"
+    program.touch(mode=0o700)
+    result = _candidate(preflight.check(FORMULA), "b-engine")
+    assert (result.state, result.evidence) == ("available", str(program))
+
+
+def test_data_resource_and_bundle_checks(tmp_path, store, monkeypatch):
+    catalog = _catalog(tmp_path)
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(DIRECT,))
     (tmp_path / "formula.lock.json").write_text(lock.to_json(), encoding="utf-8")
     path = tmp_path / "bar.xsd"
     path.unlink()
-    assert not lock.verify(catalog)
-    preflight = api.FormulaPreflight(catalog, store)
-    candidate = _candidate(preflight.check(FORMULA, transport="cli"), "bar-data")
+    preflight = api.FormulaPreflight(catalog, store, platform="linux")
+    candidate = _candidate(preflight.check(FORMULA), "bar-data")
     assert (candidate.state, candidate.instructions[-1].command) == (
         "missing",
         f"pyxsd catalog fetch {ref('resource', 'bar-xsd')}",
     )
     path.write_bytes(b"corrupt")
-    candidate = _candidate(preflight.check(FORMULA, transport="cli"), "bar-data")
+    candidate = _candidate(preflight.check(FORMULA), "bar-data")
     assert candidate.state == "incompatible"
     assert "SHA-256" in candidate.evidence
 
@@ -224,11 +1100,11 @@ def test_data_checks_bytes_even_with_a_lock(tmp_path, store, catalog_text):
     [(None, "unverified"), (FetchMode.ON_DEMAND, "unverified"), (FetchMode.OFFLINE, "missing")],
 )
 def test_remote_resource_requires_authorized_offline_cache(
-    tmp_path, store, catalog_text, monkeypatch, mode, expected
+    tmp_path, store, monkeypatch, mode, expected
 ):
-    catalog = _write_catalog(
+    catalog = _catalog(
         tmp_path,
-        catalog_text.replace('path = "bar.xsd"', 'url = "https://example.invalid/bar.xsd"'),
+        replace_base=(('path = "bar.xsd"', 'url = "https://example.invalid/bar.xsd"'),),
     )
     policy = (
         None
@@ -237,20 +1113,18 @@ def test_remote_resource_requires_authorized_offline_cache(
     )
     if mode is not FetchMode.OFFLINE:
         monkeypatch.setattr(CatalogResourcePolicy, "read", _forbidden)
-    report = api.FormulaPreflight(catalog, store, policy=policy).check(FORMULA, transport="cli")
+    report = api.FormulaPreflight(catalog, store, policy=policy, platform="linux").check(FORMULA)
     assert _candidate(report, "bar-data").state == expected
     if expected == "unverified":
         assert "never fetches" in _candidate(report, "bar-data").evidence
 
 
 @pytest.mark.parametrize("evidence", ["valid", "corrupt", "denied", "no-authorization"])
-def test_offline_cache_evidence_is_verified_and_authorized(
-    tmp_path, store, catalog_text, monkeypatch, evidence
-):
+def test_offline_cache_evidence_is_verified_and_authorized(tmp_path, store, monkeypatch, evidence):
     url = "https://example.invalid/bar.xsd"
-    catalog = _write_catalog(tmp_path, catalog_text.replace('path = "bar.xsd"', f'url = "{url}"'))
+    catalog = _catalog(tmp_path, replace_base=(('path = "bar.xsd"', f'url = "{url}"'),))
     record = catalog.resolve(ref("resource", "bar-xsd"))
-    content = (tmp_path / "bar.xsd").read_bytes()
+    content = (FIXTURES / "bar.xsd").read_bytes()
     store.put(record, ResourceData(url, content), provenance=record.provenance)
     monkeypatch.setattr(VerifiedResourceStore, "put", _forbidden)
     monkeypatch.setattr(RemoteResourcePolicy, "_fetch_authorized", _forbidden)
@@ -268,7 +1142,7 @@ def test_offline_cache_evidence_is_verified_and_authorized(
         underlying = SimpleNamespace(read=_forbidden, parse=_forbidden)
     policy = CatalogResourcePolicy(catalog, underlying, store=store)
     result = _candidate(
-        api.FormulaPreflight(catalog, store, policy=policy).check(FORMULA, transport="cli"),
+        api.FormulaPreflight(catalog, store, policy=policy, platform="linux").check(FORMULA),
         "bar-data",
     )
     assert (
@@ -284,7 +1158,11 @@ def test_offline_cache_evidence_is_verified_and_authorized(
         assert result.evidence == url
 
 
-def test_bundle_checks_only_named_resources_and_profile_validation(tmp_path, store, catalog_text):
+def test_bundle_checks_only_named_resources_and_codec_state(tmp_path, store, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
     bundle = """
 [formulas.bundle-input]
 revision = "1"
@@ -315,834 +1193,74 @@ kind = "bundle"
 requires = { formula = "formula/bar-to-foo@1" }
 setup = { summary = "Self-bundle." }
 """
-    text = catalog_text.replace(
-        'requirements = ["requirement/bar-data@1"]',
-        'requirements = ["requirement/bundle@1", "requirement/cycle@1"]',
+    catalog = _catalog(
+        tmp_path,
+        extra=bundle,
+        replace_base=(
+            (
+                'requirements = ["requirement/bar-data@1"]',
+                'requirements = ["requirement/bundle@1", "requirement/cycle@1"]',
+            ),
+        ),
     )
-    catalog = _write_catalog(tmp_path, text + bundle)
-    preflight = api.FormulaPreflight(catalog, store)
-    report = preflight.check(FORMULA, transport="cli")
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    preflight = api.FormulaPreflight(catalog, store, platform="linux")
+    report = preflight.check(FORMULA)
     assert _candidate(report, "bundle").state == "available"
+    assert "bundle codec 1.6.0" in _candidate(report, "bundle").evidence
     assert _candidate(report, "cycle").state == "unverified"
     assert f"{FORMULA} -> {FORMULA}" in _candidate(report, "cycle").evidence
-    assert [instruction.command for instruction in _candidate(report, "bundle").instructions] == [
+    assert [item.command for item in _candidate(report, "bundle").instructions] == [
         "Prepare the formula data.",
-        f"pyxsd catalog install {ref('formula', 'bundle-input')}",
+        "pyxsd catalog install catalog:demo/formula/bundle-input@1",
         "pyxsd catalog import <bundle.tar.zst>",
     ]
     (tmp_path / "bar.xsd").unlink()
     (tmp_path / "bar-to-foo.xsl").write_bytes(b"corrupt")
-    failed = _candidate(preflight.check(FORMULA, transport="cli"), "bundle")
+    failed = _candidate(preflight.check(FORMULA), "bundle")
     assert failed.state == "incompatible"
     assert "bar-xsd" in failed.evidence and "stylesheet" in failed.evidence
 
-
-def test_bundle_candidate_reports_codec_state(tmp_path, store, catalog_text, monkeypatch):
-    from types import SimpleNamespace
-
-    from pyxsd.catalog import bundles as bundle_module
-
-    bundle = """
-
-[formulas.bundle-input]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-profile = "profile/bar-profile@1"
-resources = { template = "resource/stylesheet@1" }
-
-[requirements.bundle]
-revision = "1"
-layer = "data"
-kind = "bundle"
-requires = { formula = "formula/bundle-input@1" }
-setup = { summary = "Prepare the formula data." }
-"""
-    text = catalog_text.replace(
-        'requirements = ["requirement/bar-data@1"]',
-        'requirements = ["requirement/bundle@1"]',
-    )
-    catalog = _write_catalog(tmp_path, text + bundle)
-    preflight = api.FormulaPreflight(catalog, store)
-
-    monkeypatch.setattr(
-        bundle_module,
-        "_load_codec",
-        lambda: SimpleNamespace(zstd_version="1.6.0"),
-    )
-    available = _candidate(preflight.check(FORMULA, transport="cli"), "bundle")
-    assert available.state == "available"
-    assert "bundle codec 1.6.0" in available.evidence
-
     def unavailable():
-        raise api.BundleCodecUnavailable(
-            "Zstandard codec is not installed for Python 3.11.\n"
-            'Install it with: python -m pip install "pyxsd[bundles]"\n'
-            "For an offline environment, provision the wheel for backports.zstd and install:\n"
-            '  python -m pip install --no-index --find-links <wheel-dir> "pyxsd[bundles]"'
-        )
+        raise api.BundleCodecUnavailable("codec missing")
 
     monkeypatch.setattr(bundle_module, "_load_codec", unavailable)
-    missing = _candidate(preflight.check(FORMULA, transport="cli"), "bundle")
-    assert missing.state == "missing"
-    assert 'python -m pip install "pyxsd[bundles]"' in missing.evidence
-    assert "--no-index --find-links <wheel-dir>" in missing.evidence
+    missing = _candidate(preflight.check(FORMULA), "bundle")
+    assert (missing.state, missing.evidence) == ("missing", "codec missing")
 
 
-@pytest.mark.parametrize(
-    ("version", "state"),
-    [
-        (None, "missing"),
-        ("1.9", "incompatible"),
-        ("bad version", "incompatible"),
-        ("2.3", "available"),
-        ("", "incompatible"),
-        (OSError("bad metadata"), "incompatible"),
-    ],
-)
-def test_python_distribution_metadata(tmp_path, store, catalog_text, monkeypatch, version, state):
-    catalog = _write_catalog(tmp_path, catalog_text)
+def test_invalid_probe_timeout_and_report_validation(tmp_path, store):
+    catalog = _catalog(tmp_path)
+    for timeout, error in ((0, ValueError), (float("inf"), ValueError), (True, TypeError)):
+        with pytest.raises(error, match="probe_timeout"):
+            api.FormulaPreflight(catalog, store, probe_timeout=timeout)
 
-    def installed(name):
-        if version is None:
-            raise importlib.metadata.PackageNotFoundError(name)
-        if isinstance(version, OSError):
-            raise version
-        return version
 
-    monkeypatch.setattr(importlib.metadata, "version", installed)
-    report = api.FormulaPreflight(catalog, store).check(FORMULA, transport="in-process")
-    assert _candidate(report, "distribution").state == state
-    extra_state = state if not version or isinstance(version, OSError) else "available"
-    assert _candidate(report, "direct-python").state == extra_state
-    assert report.providers[0].evidence == "no provider registry"
-
-
-def test_runner_spec_does_not_import_parent_or_runner(tmp_path, store, catalog_text, monkeypatch):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    preflight = api.FormulaPreflight(catalog, store)
-    package = tmp_path / "preflight_demo"
-    package.mkdir()
-    (package / "__init__.py").write_text(
-        "raise AssertionError('parent imported')", encoding="utf-8"
-    )
-    candidate = _candidate(preflight.check(FORMULA, transport="runner"), "runner")
-    assert candidate.state == "missing"
-    assert "stdio/1" in candidate.evidence
-    (package / "worker.py").write_text("raise AssertionError('runner imported')", encoding="utf-8")
-    importlib.invalidate_caches()
-    assert _candidate(preflight.check(FORMULA, transport="runner"), "runner").state == "available"
-
-
-def test_runner_mode_is_blocked_when_only_in_process_provider_is_available(
-    tmp_path, store, catalog_text, monkeypatch
-):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    package = tmp_path / "preflight_demo"
-    package.mkdir()
-    (package / "worker.py").touch()
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
-    providers = _providers(
-        catalog,
-        _available,
-        supports=lambda transport, policy: transport == "in-process",
-    )
-    preflight = api.FormulaPreflight(
-        catalog, store, providers=providers, environment={"DEMO_URL": "configured"}
-    )
-    report = preflight.check(FORMULA)
-    assert [item.provider_id for item in report.providers] == [PROVIDER]
-    assert report.providers[0].state == "available"
-    assert _modes(report)[(ALTERNATIVE, "runner")] == "blocked"
-    assert _modes(report)[(DIRECT, "in-process")] == "available"
-    runner = _candidate(report, "runner")
-    assert runner.state == "available"
-    assert runner.instructions[0].command == "Set up the runner."
-    assert any(
-        "runner is unavailable under the resource policy" in item.command
-        for item in runner.instructions
-    )
-    assert _modes(preflight.check(FORMULA, transport="runner")) == {
-        (ALTERNATIVE, "runner"): "blocked"
-    }
-
-
-def test_prepared_runner_mode_uses_configured_provider_context(
-    tmp_path, store, catalog_text, monkeypatch
-):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    package = tmp_path / "preflight_demo"
-    package.mkdir()
-    (package / "worker.py").touch()
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
-    contexts = []
-
-    class RunnerAdapter:
-        def probe(self, context):
-            contexts.append(context)
-            ready = context.paths.get("runner") == "ready"
-            return ProviderProbe(
-                context.provider_id,
-                ready,
-                frozenset({"render", "convert"}),
-                "Runner runtime",
-                None,
-                {},
-                None if ready else Remediation("Prepare the runner."),
-            )
-
-        def supports_transport(self, transport, policy, context=None):
-            return (
-                transport == "runner"
-                and context is not None
-                and context.paths.get("runner") == "ready"
-            )
-
-        transform = staticmethod(_forbidden)
-
-    record = catalog.resolve(PROVIDER)
-    providers = ProviderRegistry(
-        catalog=catalog,
-        entry_points=lambda: (),
-        paths={str(record.id): {"runner": "ready"}},
-    )
-    providers.register(record, RunnerAdapter)
-    report = api.FormulaPreflight(
-        catalog, store, providers=providers, environment={"DEMO_URL": "configured"}
-    ).check(FORMULA)
-    assert report.providers[0].state == "available"
-    assert contexts and contexts[0].paths["runner"] == "ready"
-    assert _modes(report)[(ALTERNATIVE, "runner")] == "available"
-    assert _modes(report)[(DIRECT, "in-process")] == "blocked"
-
-
-def test_transport_check_error_is_reported_in_provider_evidence(
-    tmp_path, store, catalog_text, monkeypatch
-):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-
-    def broken(transport, policy):
-        raise RuntimeError("broken transport check")
-
-    preflight = api.FormulaPreflight(
-        catalog,
-        store,
-        providers=_providers(catalog, _available, supports=broken),
-    )
-    report = preflight.check(FORMULA, implementation=DIRECT, transport="in-process")
-    assert _modes(report) == {(DIRECT, "in-process"): "blocked"}
-    provider = report.providers[0]
-    assert provider.state == "available"
-    assert "could not check in-process: broken transport check" in provider.evidence
-    assert "in-process is unavailable under the resource policy" in provider.evidence
-    assert [item.command for item in provider.instructions] == [
-        f"{PROVIDER} could not check in-process: broken transport check",
-        "in-process is unavailable under the resource policy for "
-        f"{PROVIDER}. Configure a provider that supports this transport "
-        "under the current policy.",
-    ]
-
-
-def test_missing_transform_capability_blocks_provider_and_mode(
-    tmp_path, store, catalog_text, monkeypatch
-):
-    catalog = _write_catalog(
-        tmp_path,
-        catalog_text.replace('capabilities = ["convert", "render"]', 'capabilities = ["render"]'),
-    )
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-
-    def render_only(context):
-        return ProviderProbe(
-            context.provider_id,
-            True,
-            frozenset({"render"}),
-            "Demo runtime",
-            "2.1",
-            {"runtime": "test runtime"},
-            None,
-        )
-
-    preflight = api.FormulaPreflight(catalog, store, providers=_providers(catalog, render_only))
-    report = preflight.check(FORMULA, implementation=DIRECT, transport="in-process")
-    assert _modes(report) == {(DIRECT, "in-process"): "blocked"}
-    provider = report.providers[0]
-    message = f"Provider {PROVIDER} does not provide 'convert'."
-    assert provider.state == "incompatible"
-    assert message in provider.evidence
-    assert [item.command for item in provider.instructions] == [message]
-    candidate = _candidate(report, "direct-python")
-    assert candidate.state == "incompatible"
-    assert message in candidate.evidence
-    assert message in [item.command for item in candidate.instructions]
-
-
-@pytest.mark.parametrize(
-    ("spec", "state"), [(None, "missing"), (ValueError("invalid module spec"), "incompatible")]
-)
-def test_runner_parent_spec_errors_are_diagnostic(
-    tmp_path, store, catalog_text, monkeypatch, spec, state
-):
-    catalog = _write_catalog(tmp_path, catalog_text)
-
-    def find(name):
-        assert name == "preflight_demo"
-        if isinstance(spec, ValueError):
-            raise spec
-        return spec
-
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    monkeypatch.setattr(importlib.util, "find_spec", find)
-    result = _candidate(
-        api.FormulaPreflight(catalog, store).check(FORMULA, transport="runner"), "runner"
-    )
-    assert result.state == state and "stdio/1" in result.evidence
-
-
-@pytest.mark.parametrize(
-    ("reason", "expected"),
-    [
-        ("library-load-failed", "incompatible"),
-        ("executable-not-found", "missing"),
-        ("distribution-not-installed", "missing"),
-        ("entry-point-not-installed", "missing"),
-        (None, "incompatible"),
-    ],
-)
-def test_provider_probe_evidence_and_remediation(
-    tmp_path, store, catalog_text, monkeypatch, reason, expected
-):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
-    calls = []
-    remediation = Remediation(
-        "Fix the runtime.",
-        configuration_keys=("DEMO_HOME",),
-        documentation_links=("https://example.invalid/guide",),
-        alternatives=("another provider",),
-    )
-
-    def probe(context):
-        calls.append(context.provider_id)
-        if reason is None:
-            raise ProviderProbeError("broken probe", remediation=remediation)
-        return ProviderProbe(
-            context.provider_id,
-            False,
-            frozenset(),
-            "Demo runtime",
-            "2.0",
-            {"reason": reason, "library": "demo-native"},
-            remediation,
-        )
-
-    report = api.FormulaPreflight(catalog, store, providers=_providers(catalog, probe)).check(
-        FORMULA
-    )
-    assert [str(identity) for identity in calls] == [PROVIDER]
-    provider = report.providers[0]
-    assert provider.state == expected
-    assert _candidate(report, "distribution").state == expected
-    assert (reason or "broken probe") in _candidate(report, "distribution").evidence
-    if reason is None:
-        assert "broken probe" in provider.instructions[0].command
-    else:
-        assert [item.command for item in provider.instructions] == [
-            "Fix the runtime.",
-            "Configure DEMO_HOME",
-            "https://example.invalid/guide",
-            "Alternative: another provider",
-        ]
-    assert (
-        _candidate(report, "direct-python").instructions[-len(provider.instructions) :]
-        == provider.instructions
-    )
-    if reason == "library-load-failed":
-        assert "Demo runtime 2.0" in provider.evidence
-        assert _candidate(report, "library").state == "incompatible"
-
-
-def test_alternatives_paths_chained_programs_and_filters(
-    tmp_path, store, catalog_text, monkeypatch
-):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    package = tmp_path / "preflight_demo"
-    package.mkdir()
-    (package / "worker.py").touch()
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
-    override = str(tmp_path / "override")
-
-    def which(name, *, path):
-        assert path == os.pathsep.join(("/explicit", "/worker"))
-        return "/worker/outdated" if name == "demo-direct" else None
-
-    def run(args, *, shell, timeout, capture_output, text, check, **kwargs):
-        assert (shell, timeout, capture_output, text, check) == (False, 3, True, True, False)
-        assert args[1:] == ["--version"]
-        return subprocess.CompletedProcess(
-            args, 0, "version 2.1" if args[0] == override else "1.0", ""
-        )
-
-    monkeypatch.setattr(shutil, "which", which)
-    monkeypatch.setattr(subprocess, "run", run)
-    settings = CatalogSettings(provider_paths=("/explicit",))
-    options = {
-        "providers": _providers(catalog, _available),
-        "settings": settings,
-        "platform": "linux",
-        "environment": {
-            "PATH": os.pathsep.join(("", "/worker")),
-            "DEMO_URL": "https://not-read.invalid",
-        },
-        "probe_timeout": 3,
-    }
-    report = api.FormulaPreflight(catalog, store, **options).check(FORMULA)
-    assert _candidate(report, "direct-cli").state == "incompatible"
-    assert _candidate(report, "chain").state == "missing"
-    assert _candidate(report, "library").state == "available"
-    assert [item.channel for item in _candidate(report, "library").instructions] == [
-        None,
-        "apt",
-        "manual",
-    ]
-    assert _candidate(report, "service").evidence == "configured"
-    assert "https://" not in _candidate(report, "service").evidence
-    service_instruction = _candidate(report, "service").instructions[-1].command
-    assert "DEMO_URL" in service_instruction and "no network probe" in service_instruction
-    assert _modes(report) == {
-        (ALTERNATIVE, "runner"): "available",
-        (DIRECT, "cli"): "blocked",
-        (DIRECT, "in-process"): "available",
-    }
-    assert "runtime: test runtime" in _candidate(report, "distribution").evidence
-    preflight = api.FormulaPreflight(
-        catalog, store, executable_paths={"demo-direct": override}, **options
-    )
-    report = preflight.check(FORMULA, implementation=DIRECT, transport="cli")
-    assert _candidate(report, "direct-cli").state == "available"
-    assert override in _candidate(report, "direct-cli").evidence
-    assert _modes(report) == {(DIRECT, "cli"): "blocked"}
-    assert {item.requirement_id for item in report.candidates} == {
-        BAR_DATA,
-        DIRECT_CLI,
-        ref("requirement", "chain"),
-    }
-    with pytest.raises(ValueError, match="implementation"):
-        preflight.check(FORMULA, implementation=FORMULA)
-    with pytest.raises(ValueError, match="implementation"):
-        preflight.check(FORMULA, implementation=ref("implementation", "unknown"))
-    with pytest.raises(ValueError, match="runner"):
-        preflight.check(FORMULA, implementation=DIRECT, transport="runner")
-    with pytest.raises(ValueError, match="not the catalog"):
-        preflight.check(FORMULA, implementation=replace(catalog.resolve(DIRECT)))
-
-
-def test_native_library_and_service_can_be_missing(tmp_path, store, catalog_text, monkeypatch):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    monkeypatch.setattr(ctypes.util, "find_library", lambda name: None)
-    report = api.FormulaPreflight(catalog, store, environment={}).check(FORMULA, transport="runner")
-    assert _candidate(report, "library").state == _candidate(report, "service").state == "missing"
-    assert _modes(report) == {(ALTERNATIVE, "runner"): "blocked"}
-
-
-def test_parent_mode_depends_on_nested_mode_and_formula_requirements(
-    tmp_path, store, catalog_text, monkeypatch
-):
-    nested = """
-[formulas.nested]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-required_bindings = ["bar"]
-requirements = ["requirement/service@1"]
-
-[implementations.child]
-revision = "1"
-formula = "formula/nested@1"
-steps = ["transform/bar-to-foo-direct@1"]
-modes = [{ transport = "http", requirements = ["requirement/library@1"] }]
-
-[implementations.mode-less]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["transform/bar-to-foo-direct@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-"""
-    catalog = _write_catalog(
-        tmp_path,
-        catalog_text.replace(
-            'steps = ["transform/bar-to-foo-direct@1"]', 'steps = ["implementation/child@1"]', 1
-        )
-        + nested,
-    )
-    child = ref("implementation", "child")
-    providers = _providers(catalog, _available)
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    monkeypatch.setattr(ctypes.util, "find_library", lambda name: "libdemo.so")
-    preflight = api.FormulaPreflight(catalog, store, providers=providers, environment={})
-    report = preflight.check(
-        FORMULA, implementation=catalog.resolve(DIRECT), transport="in-process"
-    )
-    assert _modes(report) == {(DIRECT, "in-process"): "blocked"}
-    assert ref("requirement", "service") in report.modes[0].requirement_ids
-    candidate = _candidate(report, "library")
-    assert (candidate.implementation_id, candidate.transport) == (child, "http")
-    assert _modes(preflight.check(FORMULA, implementation=DIRECT, transport="http")) == {
-        (child, "http"): "blocked"
-    }
-    mode_less = preflight.check(FORMULA, implementation=ref("implementation", "mode-less"))
-    assert mode_less.modes == ()
-    assert [item.provider_id for item in mode_less.providers] == [PROVIDER]
-    assert [item.requirement_id for item in mode_less.candidates] == [BAR_DATA]
-    configured = api.FormulaPreflight(
-        catalog, store, providers=providers, environment={"DEMO_URL": ""}
-    )
-    assert _modes(configured.check(FORMULA, implementation=DIRECT, transport="in-process")) == {
-        (DIRECT, "in-process"): "available"
-    }
-
-
-def test_nested_formula_uses_eligible_mode_when_alternative_is_unavailable(
-    tmp_path, store, monkeypatch
-):
-    nested = """
-[requirements.child-runner]
-revision = "1"
-layer = "python"
-kind = "runner"
-requires = { distribution = "demo-tools", extra = "child", module = "missing_runner.worker", protocol = "1" }
-setup = { summary = "Prepare the unavailable child runner." }
-
-[requirements.child-http]
-revision = "1"
-layer = "non-python"
-kind = "service"
-requires = { configuration_key = "CHILD_READY" }
-setup = { summary = "Configure the child service." }
-
-[formulas.nested]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-required_bindings = ["bar"]
-
-[implementations.child]
-revision = "1"
-formula = "formula/nested@1"
-steps = ["transform/bar-to-foo-direct@1"]
-modes = [
-  { transport = "runner", requirements = ["requirement/child-runner@1"] },
-  { transport = "http", requirements = ["requirement/child-http@1"] },
-]
-"""
-    catalog = _write_catalog(
-        tmp_path,
-        BASE.replace(
-            'steps = ["transform/bar-to-foo-direct@1"]', 'steps = ["implementation/child@1"]', 1
-        )
-        + nested,
-    )
-    child = ref("implementation", "child")
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
-    providers = _providers(
-        catalog,
-        _available,
-        supports=lambda transport, policy: transport in {"in-process", "http"},
-    )
-    preflight = api.FormulaPreflight(
-        catalog, store, providers=providers, environment={"CHILD_READY": "yes"}
-    )
-    report = preflight.check(FORMULA, implementation=DIRECT)
-    assert _modes(report)[(child, "runner")] == "blocked"
-    assert _modes(report)[(child, "http")] == "available"
-    assert _modes(report)[(DIRECT, "in-process")] == "available"
-    assert _candidate(report, "child-runner").state == "missing"
-    explicit = preflight.check(FORMULA, implementation=DIRECT, transport="in-process")
-    assert _modes(explicit) == {(DIRECT, "in-process"): "available"}
-    assert ref("requirement", "child-runner") not in explicit.modes[0].requirement_ids
-
-
-def test_nested_formula_delegated_and_composed_modes(tmp_path, store, monkeypatch):
-    extension = """
-[requirements.child-http]
-revision = "1"
-layer = "non-python"
-kind = "service"
-requires = { configuration_key = "CHILD_READY" }
-setup = { summary = "Configure the child service." }
-
-[transforms.pass]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/bar-xml@1"
-provider = "provider/demo@1"
-capability = "convert"
-
-[formulas.nested]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-required_bindings = ["bar"]
-
-[implementations.child]
-revision = "1"
-formula = "formula/nested@1"
-steps = ["transform/bar-to-foo-direct@1"]
-modes = [{ transport = "http", requirements = ["requirement/child-http@1"] }]
-
-[implementations.delegated]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["transform/pass@1", "implementation/child@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-
-[implementations.composed]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["implementation/child@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-"""
-    catalog = _write_catalog(tmp_path, BASE + extension)
-    child = ref("implementation", "child")
-    delegated = ref("implementation", "delegated")
-    composed = ref("implementation", "composed")
-    providers = _providers(
-        catalog,
-        _available,
-        supports=lambda transport, policy: transport in {"in-process", "http"},
-    )
-    preflight = api.FormulaPreflight(
-        catalog, store, providers=providers, environment={"CHILD_READY": "yes"}
-    )
-    assert _modes(preflight.check(FORMULA, implementation=delegated)) == {
-        (child, "http"): "available"
-    }
-    assert _modes(preflight.check(FORMULA, implementation=composed)) == {
-        (child, "http"): "available"
-    }
-    missing = api.FormulaPreflight(catalog, store, providers=providers, environment={})
-    assert _modes(missing.check(FORMULA, implementation=delegated)) == {(child, "http"): "blocked"}
-
-
-def test_nested_bundle_cycle_only_blocks_modes_that_nest_it(tmp_path, store, monkeypatch):
-    nested = """
-[requirements.bundle]
-revision = "1"
-layer = "data"
-kind = "bundle"
-requires = { formula = "formula/nested@1" }
-setup = { summary = "Prepare nested data." }
-
-[formulas.nested]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-required_bindings = ["bar"]
-requirements = ["requirement/bundle@1"]
-
-[implementations.child]
-revision = "1"
-formula = "formula/nested@1"
-steps = ["transform/bar-to-foo-direct@1"]
-
-[implementations.nesting]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["implementation/child@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-modes = [{ transport = "in-process" }]
-"""
-    catalog = _write_catalog(
-        tmp_path,
-        BASE.replace(
-            '"requirement/bar-data@1"]', '"requirement/bar-data@1", "requirement/bundle@1"]'
-        )
-        + nested,
-    )
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-    report = api.FormulaPreflight(catalog, store, providers=_providers(catalog, _available)).check(
-        FORMULA, transport="in-process"
-    )
-    assert {
-        item.state
-        for item in report.candidates
-        if item.requirement_id == ref("requirement", "bundle")
-    } == {"available", "unverified"}
-    assert _modes(report) == {
-        (DIRECT, "in-process"): "available",
-        (ref("implementation", "nesting"), "in-process"): "blocked",
-    }
-
-
-@pytest.mark.parametrize("distribution", ["demo-tools", "other-tools"])
-def test_failed_shared_python_runtime_does_not_block_unrelated_provider(
-    tmp_path, store, catalog_text, monkeypatch, distribution
-):
-    second = f"""
-[providers.independent]
-revision = "1"
-kind = "python"
-distribution = "{distribution}"
-entry_point = "demo:independent"
-capabilities = ["convert", "render"]
-
-[transforms.independent]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-provider = "provider/independent@1"
-capability = "convert"
-"""
-    text = catalog_text.replace(
-        'requirements = ["requirement/bar-data@1"]',
-        'requirements = ["requirement/bar-data@1", "requirement/distribution@1"]',
-    )
-    start = text.index("[implementations.alternative]")
-    catalog = _write_catalog(
-        tmp_path,
-        text[:start]
-        + (
-            '[implementations.alternative]\nrevision = "1"\nformula = "formula/bar-to-foo@1"\n'
-            'steps = ["transform/independent@1"]\nguarantees = ["keeps-bar-ids", "keeps-values"]\n'
-            'modes = [{ transport = "runner" }]\n'
-        )
-        + second,
-    )
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "2.1")
-
-    def broken(context):
-        return ProviderProbe(
-            context.provider_id,
-            False,
-            frozenset(),
-            None,
-            None,
-            {"reason": "native-error"},
-            Remediation("Fix the first runtime."),
-        )
-
-    registry = _providers(catalog, broken)
-
-    class Independent:
-        @staticmethod
-        def probe(context):
-            return ProviderProbe(
-                context.provider_id, True, frozenset({"render", "convert"}), None, None, {}, None
-            )
-
-        supports_transport = staticmethod(lambda transport, policy: True)
-        transform = staticmethod(_forbidden)
-
-    independent = ref("provider", "independent")
-    registry.register(catalog.resolve(independent), Independent)
-    preflight = api.FormulaPreflight(catalog, store, providers=registry)
-    report = preflight.check(FORMULA)
-    assert _candidate(report, "distribution").state == "incompatible"
-    assert _modes(report)[(ALTERNATIVE, "runner")] == "available"
-    assert _modes(report)[(DIRECT, "in-process")] == "blocked"
-    selected = preflight.check(FORMULA, implementation=ALTERNATIVE)
-    assert [item.provider_id for item in selected.providers] == [independent]
-    assert _candidate(selected, "distribution").state == "available"
-
-
-@pytest.mark.parametrize(
-    ("result", "state", "detail"),
-    [
-        ("missing", "missing", "was not found"),
-        ("unparseable", "unverified", "no version found"),
-        ("timeout", "incompatible", "timed out"),
-        ("os-error", "incompatible", "permission denied"),
-        ("stderr", "available", "2.3"),
-        ("specifier", "incompatible", "Invalid specifier"),
-    ],
-)
-def test_executable_version_outcomes(
-    tmp_path, store, catalog_text, monkeypatch, result, state, detail
-):
-    if result == "specifier":
-        catalog_text = catalog_text.replace('version = ">=2"', 'version = "broken??"')
-    catalog = _write_catalog(tmp_path, catalog_text)
-    target = os.path.abspath("configured-demo")
-
-    def lookup(name, *, path):
-        assert path == "configured"
-        return target if name == "demo-direct" and result != "missing" else None
-
-    def run(args, *, timeout, **options):
-        assert args == [target, "--version"]
-        if result == "timeout":
-            raise subprocess.TimeoutExpired(args, timeout)
-        if result == "os-error":
-            raise OSError("permission denied")
-        output = "unknown version" if result == "unparseable" else "version 2.3 (using API 1.0)"
-        return subprocess.CompletedProcess(args, 0, "", output)
-
-    monkeypatch.setattr(shutil, "which", lookup)
-    monkeypatch.setattr(subprocess, "run", run)
-    preflight = api.FormulaPreflight(catalog, store, search_paths=("", "configured"))
-    candidate = _candidate(preflight.check(FORMULA, transport="cli"), "direct-cli")
-    assert candidate.state == state and detail in candidate.evidence
-
-
-def test_executable_with_no_version_requirement_is_not_run(
-    tmp_path, store, catalog_text, monkeypatch
-):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    program = tmp_path / "demo-chain"
-    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
-    monkeypatch.setattr(subprocess, "run", _forbidden)
-    preflight = api.FormulaPreflight(catalog, store, executable_paths={"demo-chain": str(program)})
-    assert _candidate(preflight.check(FORMULA, transport="cli"), "chain").state == "missing"
-    program.touch(mode=0o700)
-    result = _candidate(preflight.check(FORMULA, transport="cli"), "chain")
-    assert (result.state, result.evidence) == ("available", str(program))
-    monkeypatch.setattr(
-        shutil, "which", lambda name, *, path: str(program) if name == "demo-chain" else None
-    )
-    assert (
-        _candidate(api.FormulaPreflight(catalog, store).check(FORMULA, transport="cli"), "chain")
-        == result
-    )
-
-
-@pytest.mark.parametrize(
-    "timeout", [(0, ValueError), (float("inf"), ValueError), (True, TypeError)]
-)
-def test_invalid_probe_timeout_is_rejected(tmp_path, store, catalog_text, timeout):
-    catalog = _write_catalog(tmp_path, catalog_text)
-    invalid, error = timeout
-    with pytest.raises(error, match="probe_timeout"):
-        api.FormulaPreflight(catalog, store, probe_timeout=invalid)
-
-
-def test_report_copies_and_sorts_collections():
+def test_report_copies_sorts_and_validates():
     instructions = [api.SetupInstruction(None, "Install")]
-    candidate = api.SetupCandidate("a", "data", "resource", "available", None, instructions)
-    other = api.SetupCandidate("b", "data", "resource", "available", None, ())
-    modes = [api.SetupMode("i", "cli", "blocked", ["b", "a"])]
+    candidate = api.SetupCandidate(
+        "a", "data", "resource", "available", None, instructions, "t", "cli"
+    )
+    shared = api.SetupCandidate("b", "data", "resource", "available", None, ())
+    other = api.SetupCandidate("c", "data", "resource", "available", None, (), "t", "in-process")
+    modes = [api.SetupMode("t", "cli", "blocked", ["b", "a"])]
     providers = [
         api.SetupProvider("z", "missing", None, ()),
         api.SetupProvider("a", "available", None, ()),
     ]
-    report = api.SetupReport("f", None, "linux", [other, candidate], providers, modes)
+    step = preflight_module.SetupRouteStep("t", "cli", ["req"])
+    route = preflight_module.SetupRoute("r1", "blocked", [step], ["format"], instructions)
+    report = api.SetupReport(
+        "f", None, "linux", [other, shared, candidate], providers, modes, [route]
+    )
     instructions.clear()
     providers.clear()
     modes.clear()
-    assert report.candidates == (candidate, other)
+    assert report.candidates == (shared, candidate, other)
     assert candidate.instructions == (api.SetupInstruction(None, "Install"),)
     assert tuple(item.provider_id for item in report.providers) == ("a", "z")
     assert report.modes[0].requirement_ids == ("b", "a")
+    assert report.routes == (route,)
     with pytest.raises(FrozenInstanceError):
         candidate.state = "missing"
     with pytest.raises(TypeError):
@@ -1153,3 +1271,277 @@ def test_report_copies_and_sorts_collections():
         api.SetupMode("i", "cli", "available", "a")
     with pytest.raises(TypeError, match="only SetupProvider"):
         api.SetupReport("f", None, "linux", (), (candidate,), ())
+    with pytest.raises(TypeError):
+        api.SetupInstruction(None, "")
+    with pytest.raises(TypeError):
+        api.SetupCandidate("a", "data", "resource", "available", None, (), None, "cli")
+    with pytest.raises(TypeError):
+        preflight_module.SetupRouteStep("", "cli", ())
+    with pytest.raises(TypeError):
+        preflight_module.SetupRoute("r", "blocked", (object(),))
+    with pytest.raises(TypeError):
+        preflight_module.SetupRoute("r", "blocked", (), ("",))
+    with pytest.raises(TypeError):
+        preflight_module.SetupRoute("r", "blocked", (), (), (object(),))
+    with pytest.raises(TypeError):
+        api.SetupCandidate("a", "data", "resource", "available", None, (), transform_id=1)
+    with pytest.raises(TypeError, match="only SetupInstruction"):
+        api.SetupCandidate("a", "data", "resource", "available", None, (object(),))
+    with pytest.raises(TypeError, match="only SetupRouteStep"):
+        preflight_module.SetupRoute("r", "blocked", (object(),))
+
+
+def test_shared_requirement_is_checked_once(tmp_path, store, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.shared]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "SHARED_KEY" }
+setup = { summary = "Configure shared." }
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/shared@1"] }]',
+            ),
+            (
+                'requirements = ["requirement/bar-data@1"]',
+                'requirements = ["requirement/shared@1"]',
+            ),
+        ),
+    )
+    calls = []
+    original = preflight_module.FormulaPreflight._check_local
+
+    def track(self, record, formula):
+        calls.append(str(record.id))
+        return original(self, record, formula)
+
+    monkeypatch.setattr(preflight_module.FormulaPreflight, "_check_local", track)
+    report = api.FormulaPreflight(
+        catalog, store, platform="linux", environment={"SHARED_KEY": "yes"}
+    ).check(FORMULA)
+    assert calls.count(ref("requirement", "shared")) == 1
+    assert (
+        len([c for c in report.candidates if c.requirement_id == ref("requirement", "shared")]) == 2
+    )
+
+
+def test_discovered_routes_sharing_a_transform_keep_all_candidates(tmp_path, store):
+    manifest = """catalog_version = 1
+manifest_id = "preflight/shared-transform"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.f1]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/x-one"
+
+[formats.f2]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/x-two"
+
+[formats.f3]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/x-three"
+
+[formats.f4]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/x-four"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert"]
+
+[transforms.direct]
+revision = "1"
+input = "format/f1@1"
+output = "format/f4@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[transforms.to-two]
+revision = "1"
+input = "format/f1@1"
+output = "format/f2@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[transforms.to-three]
+revision = "1"
+input = "format/f1@1"
+output = "format/f3@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[transforms.three-to-two]
+revision = "1"
+input = "format/f3@1"
+output = "format/f2@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[transforms.shared-finish]
+revision = "1"
+input = "format/f2@1"
+output = "format/f4@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[formulas.everything]
+revision = "1"
+input = "format/f1@1"
+output = "format/f4@1"
+"""
+    catalog = _write_catalog(tmp_path, manifest)
+    report = api.FormulaPreflight(catalog, store).describe(ref("formula", "everything"))
+    chains = routes_transforms(report)
+    assert chains == {
+        ("catalog:demo/transform/direct@1",),
+        ("catalog:demo/transform/to-two@1", "catalog:demo/transform/shared-finish@1"),
+        (
+            "catalog:demo/transform/to-three@1",
+            "catalog:demo/transform/three-to-two@1",
+            "catalog:demo/transform/shared-finish@1",
+        ),
+    }
+    assert _modes(report)[(ref("transform", "shared-finish"), "in-process")] == "declared"
+
+
+def test_python_distribution_without_version_and_provider_distribution_mismatch(
+    tmp_path, store, monkeypatch
+):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.plain-distribution]
+revision = "1"
+layer = "python"
+kind = "distribution"
+requires = { distribution = "other-tools" }
+setup = { summary = "Install plain tools." }
+
+[requirements.other-extra]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = { distribution = "other-tools", extra = "other" }
+setup = { summary = "Install other tools." }
+""",
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/plain-distribution@1", "requirement/other-extra@1"] }]',
+            ),
+        ),
+    )
+    _patch_python(monkeypatch, extras=("other",))
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    ).check(FORMULA)
+    plain = _candidate(report, "plain-distribution")
+    assert plain.state == "available"
+    assert f"{PROVIDER}: " not in (plain.evidence or "")
+    other = _candidate(report, "other-extra")
+    assert other.state == "available"
+    assert f"{PROVIDER}: " not in (other.evidence or "")
+
+
+def test_structural_route_remediation_is_reported(tmp_path, store, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        replace_base=(
+            (
+                'guarantees = ["keeps-bar-ids", "keeps-values"]\nmodes = [',
+                "modes = [",
+            ),
+        ),
+    )
+    _patch_python(monkeypatch)
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    ).check(FORMULA)
+    route = _routes(report)[(DIRECT,)]
+    assert route.state == "blocked"
+    assert any(
+        "route does not provide required formula guarantees" in item.command
+        for item in route.instructions
+    )
+
+
+def test_bundle_with_profileless_target_formula(tmp_path, store, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[formulas.plain]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+
+[requirements.bundle-plain]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = { formula = "formula/plain@1" }
+setup = { summary = "Prepare plain data." }
+""",
+        replace_base=(
+            (
+                'requirements = ["requirement/bar-data@1"]',
+                'requirements = ["requirement/bundle-plain@1"]',
+            ),
+        ),
+    )
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    report = api.FormulaPreflight(catalog, store, platform="linux").check(FORMULA)
+    candidate = _candidate(report, "bundle-plain")
+    assert candidate.state == "available"
+    assert "bundle codec 1.6.0" in candidate.evidence
+
+
+def test_provider_available_without_evidence_and_fallback_mode_selection(
+    tmp_path, store, monkeypatch
+):
+    catalog = _catalog(
+        tmp_path,
+        replace_base=(
+            (
+                BASE_MODES,
+                'modes = [{ transport = "cli", requirements = ["requirement/direct-cli@1"] }, { transport = "in-process", requirements = ["requirement/direct-python@1"] }]',
+            ),
+        ),
+    )
+    _patch_python(monkeypatch)
+
+    def quiet(context):
+        return ProviderProbe(
+            context.provider_id, True, frozenset({"convert", "render"}), None, None, {}, None
+        )
+
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
+    report = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, quiet), platform="linux"
+    ).check(FORMULA)
+    provider = report.providers[0]
+    assert provider.state == "available"
+    assert provider.evidence is None
+    candidate = _candidate(report, "direct-python", transport="in-process")
+    assert candidate.state == "available"
+    route = _routes(report)[(DIRECT,)]
+    assert route.state == "available"
+    assert route.steps[0].transport == "in-process"
+    assert route.steps[0].requirement_ids == (DIRECT_PYTHON,)

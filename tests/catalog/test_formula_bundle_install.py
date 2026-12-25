@@ -1067,7 +1067,7 @@ def test_catalog_check_suggests_install_without_calling_it(
     )
     monkeypatch.setattr(pipeline_cli._Context, "catalog", lambda self: pkg_catalog)
     code = run_cli(["catalog", "check", FORMULA, "--cache-root", str(tmp_path / "cache"), "--json"])
-    assert code == 0
+    assert code == 1
     payload = json.loads(capsys.readouterr().out)
     candidate = next(
         item

@@ -204,11 +204,13 @@ class RouteStep:
     cost: int = 1
     required_bindings: tuple[str, ...] = ()
     required_views: tuple[str, ...] = ()
+    requirement_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "loss", tuple(self.loss))
         object.__setattr__(self, "required_bindings", tuple(self.required_bindings))
         object.__setattr__(self, "required_views", tuple(self.required_views))
+        object.__setattr__(self, "requirement_ids", tuple(self.requirement_ids))
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,6 +331,7 @@ class _Context:
     formula_requires_trusted: bool
     inspection: _RouteInspection
     trusted: bool
+    declared_only: bool = False
 
 
 def _fidelity(record: TransformRecord) -> tuple[str, int]:
@@ -487,6 +490,7 @@ class RoutePlanner:
         extension_policy: _PolicyInput = None,
         formula=None,
         trusted: bool = True,
+        declared_only: bool = False,
     ) -> RouteSet:
         """Enumerate ranked available and blocked routes from ``source`` to ``target``.
 
@@ -497,7 +501,10 @@ class RoutePlanner:
         bindings, guarantees, resources, and requirements without prescribing
         transform edges. Every simple path within the search budget is
         returned; ranking orders available and blocked candidates without
-        removing direct or indirect alternatives.
+        removing direct or indirect alternatives. When ``declared_only`` is
+        true, discovery skips provider probes, local requirement checks, and
+        resource reads: candidates describe the declared graph and each step
+        names its first declared mode transport.
 
         :raises RoutePlanningError: The search budget was exhausted, settings
             require a compiled association program, a formula selection does
@@ -521,6 +528,7 @@ class RoutePlanner:
             formula=resolved_formula,
             extension_policy=extension_policy,
             trusted=trusted,
+            declared_only=declared_only,
         )
         records, matches, synthetic = self._lazy(context)
         found = self._search(context, records, matches, synthetic, target_format, prefs)
@@ -701,6 +709,7 @@ class RoutePlanner:
         formula: ResolvedFormula | None = None,
         extension_policy: _PolicyInput = None,
         trusted: bool = True,
+        declared_only: bool = False,
     ) -> _Context:
         effective = profile
         if program is not None and program.profile is not None:
@@ -731,37 +740,38 @@ class RoutePlanner:
         base_error: Remediation | None = None
         if resolved is not None:
             base_error = self._profile_mismatch(resolved, source)
-            try:
-                compiler = _ProfileActions(
-                    profile=resolved,
-                    resource_policy=self.resource_policy,
-                    actions=self.actions,
-                    document=document,
-                )
-                plan = compiler.compile(materialize=False)
-                trailing_gates = tuple(compiler.pending_gates)
-                base_nodes.update(plan.nodes)
-                # The synthetic aggregate terminal only exists to give a
-                # standalone profile plan one root. Discard it when the
-                # route needs to reference its members as bindings or as
-                # targets of a trailing profile gate.
-                terminal = plan.nodes.get(plan.terminal)
-                if (
-                    plan.terminal not in profile_actions
-                    and isinstance(terminal, GroupNode)
-                    and (
-                        trailing_gates
-                        or any(
-                            isinstance(plan.nodes.get(child), BindNode)
-                            for child in terminal.children
-                        )
+            if not declared_only:
+                try:
+                    compiler = _ProfileActions(
+                        profile=resolved,
+                        resource_policy=self.resource_policy,
+                        actions=self.actions,
+                        document=document,
                     )
-                ):
-                    base_nodes.pop(plan.terminal, None)
-            except PlanDefinitionError as exc:
-                if base_error is None:
-                    base_error = Remediation(str(exc))
-                base_nodes = {}
+                    plan = compiler.compile(materialize=False)
+                    trailing_gates = tuple(compiler.pending_gates)
+                    base_nodes.update(plan.nodes)
+                    # The synthetic aggregate terminal only exists to give a
+                    # standalone profile plan one root. Discard it when the
+                    # route needs to reference its members as bindings or as
+                    # targets of a trailing profile gate.
+                    terminal = plan.nodes.get(plan.terminal)
+                    if (
+                        plan.terminal not in profile_actions
+                        and isinstance(terminal, GroupNode)
+                        and (
+                            trailing_gates
+                            or any(
+                                isinstance(plan.nodes.get(child), BindNode)
+                                for child in terminal.children
+                            )
+                        )
+                    ):
+                        base_nodes.pop(plan.terminal, None)
+                except PlanDefinitionError as exc:
+                    if base_error is None:
+                        base_error = Remediation(str(exc))
+                    base_nodes = {}
             for action in profile_actions.values():
                 if action.kind == "bind":
                     bindings[str(action.values.get("name", action.id))] = action.id
@@ -784,7 +794,7 @@ class RoutePlanner:
         inspection = _RouteInspection(self.resource_policy)
         formula_issues: tuple[Remediation, ...] = ()
         formula_requires_trusted = False
-        if formula is not None and extension_error is None:
+        if formula is not None and extension_error is None and not declared_only:
             formula_issues, formula_requires_trusted = self._formula_issues(
                 formula, rows, inspection, trusted
             )
@@ -809,6 +819,7 @@ class RoutePlanner:
             formula_requires_trusted,
             inspection,
             trusted,
+            declared_only,
         )
 
     def _formula_issues(
@@ -1215,8 +1226,10 @@ class RoutePlanner:
         dynamic_remediations: list[Remediation] = []
         step_transports: list[str] = []
         formula = context.formula
-        skip_dynamic = context.extension_error is not None or (
-            bool(context.formula_issues) and not context.formula_requires_trusted
+        skip_dynamic = (
+            context.declared_only
+            or context.extension_error is not None
+            or (bool(context.formula_issues) and not context.formula_requires_trusted)
         )
         source_node = "input"
         current = context.source
@@ -1230,30 +1243,35 @@ class RoutePlanner:
             )
             for name in bindings:
                 node_id = context.bindings.get(name)
-                if node_id is None or node_id not in nodes:
+                if node_id is None or (not context.declared_only and node_id not in nodes):
                     missing_bindings.append(name)
                 elif node_id not in binding_nodes:
                     binding_nodes.append(node_id)
             view_nodes: list[str] = []
             for name in edge.required_views:
                 node_id = context.views.get(name)
-                if node_id is None or node_id not in nodes:
+                if node_id is None or (not context.declared_only and node_id not in nodes):
                     missing_views.append(name)
                 elif node_id not in view_nodes:
                     view_nodes.append(node_id)
-            gates, actions = self._gates(
-                edge,
-                source_node,
-                step_id,
-                nodes,
-                used,
-                context,
-                invalid_code,
-                formula_input=(
-                    index == 0 and formula is not None and formula.formula.profile is not None
-                ),
-                input_step=index == 0,
-            )
+            if context.declared_only:
+                gates: tuple[str, ...] = ()
+                actions: tuple[str, ...] = ()
+                binding_nodes, view_nodes = [], []
+            else:
+                gates, actions = self._gates(
+                    edge,
+                    source_node,
+                    step_id,
+                    nodes,
+                    used,
+                    context,
+                    invalid_code,
+                    formula_input=(
+                        index == 0 and formula is not None and formula.formula.profile is not None
+                    ),
+                    input_step=index == 0,
+                )
             gate_nodes.extend(gates)
             gate_actions.extend(actions)
             if edge.synthetic is not None:
@@ -1323,6 +1341,14 @@ class RoutePlanner:
                 bindings=tuple(binding_nodes),
                 views=tuple(view_nodes),
             )
+            declared_mode = next(
+                (mode for mode in edge.record.modes if mode.transport == transport),
+                edge.record.modes[0],
+            )
+            requirement_ids = tuple(
+                str(reference) if reference.revision is None else str(reference.to_id())
+                for reference in declared_mode.requirements
+            )
             steps.append(
                 RouteStep(
                     edge.transform_id,
@@ -1335,6 +1361,7 @@ class RoutePlanner:
                     edge.cost,
                     edge.required_bindings,
                     edge.required_views,
+                    requirement_ids,
                 )
             )
             current = edge.output_format

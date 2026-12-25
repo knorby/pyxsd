@@ -1267,12 +1267,23 @@ def test_formula_preflight_reports_formula_shared_requirements(tmp_path):
     described = preflight.describe(FORMULA)
     assert described.formula == FORMULA
     assert described.profile == PROFILE
-    assert [candidate.requirement_id for candidate in described.candidates] == [BAR_DATA]
-    assert described.candidates[0].state == "declared"
+    assert described.candidates[0].requirement_id == BAR_DATA
+    assert described.candidates[0].transform_id is None
+    assert all(candidate.state == "declared" for candidate in described.candidates)
+    assert [(mode.transform_id, mode.transport) for mode in described.modes] == [
+        (ref("transform", "a-bar-to-html"), "in-process"),
+        (ref("transform", "a-html-to-foo"), "runner"),
+        (ref("transform", "b-bar-to-foo"), "cli"),
+        (DIRECT, "cli"),
+        (DIRECT, "in-process"),
+    ]
+    assert [provider.state for provider in described.providers] == ["declared"]
+    assert len(described.routes) == 3
     checked = preflight.check(FORMULA)
-    assert [candidate.requirement_id for candidate in checked.candidates] == [BAR_DATA]
+    assert checked.candidates[0].requirement_id == BAR_DATA
     assert checked.candidates[0].state in {"available", "missing", "incompatible", "unverified"}
-    assert checked.providers == () and checked.modes == ()
+    assert [provider.provider_id for provider in checked.providers] == [PROVIDER]
+    assert len(checked.routes) == 3
 
 
 @pytest.mark.parametrize(

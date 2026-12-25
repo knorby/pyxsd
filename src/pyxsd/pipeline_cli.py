@@ -672,6 +672,18 @@ def _cmd_catalog_show(ctx: _Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def _setup_blocked(report: SetupReport) -> bool:
+    return (
+        any(
+            item.state not in ("available", "declared")
+            for group in (report.candidates, report.providers)
+            for item in group
+        )
+        or any(item.state == "blocked" for item in report.modes)
+        or any(item.state == "blocked" for item in report.routes)
+    )
+
+
 def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None:
     if json_mode:
         _emit(asdict(report))
@@ -680,16 +692,12 @@ def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None
     if report.profile is not None:
         print(f"profile: {report.profile}")
     print(f"platform: {report.platform}")
-    if checked and all(
-        item.state == "available"
-        for group in (report.candidates, report.providers, report.modes)
-        for item in group
-    ):
+    if checked and not _setup_blocked(report):
         print("all requirements available")
     for candidate in report.candidates:
         print(f"{candidate.layer}/{candidate.kind} {candidate.requirement_id} {candidate.state}")
-        if candidate.implementation_id is not None:
-            print(f"  {candidate.implementation_id} ({candidate.transport})")
+        if candidate.transform_id is not None:
+            print(f"  {candidate.transform_id} ({candidate.transport})")
         if candidate.evidence is not None:
             print(f"  {candidate.evidence}")
         for item in candidate.instructions:
@@ -701,10 +709,25 @@ def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None
         if provider.evidence is not None:
             print(f"    {provider.evidence}")
         for item in provider.instructions:
-            print(f"    {item.command}")
+            channel = "" if item.channel is None else f"{item.channel}: "
+            print(f"    {channel}{item.command}")
     print("modes:")
     for mode in report.modes:
-        print(f"  {mode.implementation_id} ({mode.transport}) {mode.state}")
+        print(f"  {mode.transform_id} ({mode.transport}) {mode.state}")
+    if report.routes:
+        print("routes:")
+        for route in report.routes:
+            chain = " -> ".join(step.transform_id for step in route.steps)
+            print(f"  {route.id} {route.state} {chain}")
+            print(f"    formats: {' -> '.join(route.intermediate_formats)}")
+            for step in route.steps:
+                requirements = ", ".join(step.requirement_ids) or "none"
+                print(
+                    f"    step {step.transform_id} ({step.transport}) requirements: {requirements}"
+                )
+            for item in route.instructions:
+                channel = "" if item.channel is None else f"{item.channel}: "
+                print(f"    remediation: {channel}{item.command}")
 
 
 def _cmd_catalog_setup(ctx: _Context, args: argparse.Namespace) -> int:
@@ -713,9 +736,16 @@ def _cmd_catalog_setup(ctx: _Context, args: argparse.Namespace) -> int:
     checked = args.catalog_command == "check"
     if checked and args.allow_network:
         raise _UsageError("catalog check is offline-only; remove --allow-network")
-    record = _resolve_record(ctx, args.formula)
+    positional = args.formula
+    option = getattr(args, "formula_option", None)
+    if positional is not None and option is not None:
+        raise _UsageError("pass the formula either positionally or with --formula, not both")
+    text = option if option is not None else positional
+    if text is None:
+        raise _UsageError("a formula reference is required")
+    record = _resolve_record(ctx, text)
     if not isinstance(record, FormulaRecord):
-        raise _UsageError(f"{args.formula} is not a formula record")
+        raise _UsageError(f"{text} is not a formula record")
     if checked:
         settings = ctx.settings
         search_paths = tuple(
@@ -733,12 +763,7 @@ def _cmd_catalog_setup(ctx: _Context, args: argparse.Namespace) -> int:
             search_paths=search_paths,
         )
         try:
-            implementation = args.implementation
-            if implementation is not None:
-                implementation = _catalog_ref(implementation, ctx.catalog()) or implementation
-            report = preflight.check(
-                record, implementation=implementation, transport=args.transport
-            )
+            report = preflight.check(record, transport=getattr(args, "transport", None))
         except ValueError as error:
             raise _UsageError(str(error)) from error
     else:
@@ -746,7 +771,7 @@ def _cmd_catalog_setup(ctx: _Context, args: argparse.Namespace) -> int:
             record
         )
     _print_setup(report, json_mode=args.json, checked=checked)
-    return 0
+    return 1 if checked and _setup_blocked(report) else 0
 
 
 def _cmd_catalog_fetch(ctx: _Context, args: argparse.Namespace) -> int:
@@ -801,6 +826,48 @@ def _cmd_catalog_verify(ctx: _Context, args: argparse.Namespace) -> int:
     return 0
 
 
+def _formula_transform_selection(ctx: _Context, record: FormulaRecord, values: Sequence[str]):
+    from pyxsd.catalog.errors import CatalogDefinitionError
+    from pyxsd.catalog.formulas import _route_transforms
+    from pyxsd.catalog.preflight import FormulaPreflight
+    from pyxsd.catalog.records import TransformRecord
+
+    catalog = ctx.catalog()
+    if values:
+        selected = []
+        for text in values:
+            item = _resolve_record(ctx, text)
+            if not isinstance(item, TransformRecord):
+                raise _UsageError(
+                    f"--transform must name a transform record; {text} is a {item.id.kind.value}"
+                )
+            selected.append(item)
+    else:
+        report = FormulaPreflight(catalog, ctx.store(), providers=None, policy=None).describe(
+            record
+        )
+        routes = report.routes
+        if not routes:
+            raise _CliError(
+                "route-unavailable",
+                f"no route is discovered for formula {record.id}",
+                exit_code=3,
+                remediation="Add transform records connecting the formula input and output formats.",
+            )
+        sequences = {tuple(step.transform_id for step in route.steps) for route in routes}
+        if len(sequences) != 1:
+            rendered = " ; ".join(" -> ".join(sequence) for sequence in sorted(sequences))
+            raise _UsageError(
+                f"formula {record.id} has multiple discovered routes ({rendered}); "
+                "pass --transform REF for each step to select one"
+            )
+        selected = [catalog.resolve(step.transform_id) for step in routes[0].steps]
+    try:
+        return _route_transforms(catalog, record, selected)
+    except (CatalogDefinitionError, KeyError) as error:
+        raise _UsageError(str(error)) from error
+
+
 def _cmd_catalog_bundle_build(ctx: _Context, args: argparse.Namespace) -> int:
     from pyxsd.catalog.bundles import build_bundle
     from pyxsd.catalog.formulas import resolve_formula
@@ -811,7 +878,14 @@ def _cmd_catalog_bundle_build(ctx: _Context, args: argparse.Namespace) -> int:
     if not isinstance(record, FormulaRecord):
         raise _UsageError(f"{args.formula} is not a formula record")
     resolved = resolve_formula(ctx.catalog(), record)
-    index = build_bundle(resolved, ctx.store(), Path(args.output), catalog=ctx.catalog())
+    transforms = _formula_transform_selection(ctx, record, args.transform)
+    index = build_bundle(
+        resolved,
+        ctx.store(),
+        Path(args.output),
+        catalog=ctx.catalog(),
+        transforms=transforms,
+    )
     if args.json:
         _emit(asdict(index))
     else:
@@ -892,7 +966,7 @@ def _lock_change_dicts(changes) -> list[dict[str, Any]]:
 
 def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
     from pyxsd.catalog.lock import CatalogLock, select_lock
-    from pyxsd.catalog.records import FormulaRecord, ImplementationRecord
+    from pyxsd.catalog.records import FormulaRecord
 
     lock_path = Path(args.lock)
     if lock_path.exists():
@@ -906,15 +980,17 @@ def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
     record = _resolve_record(ctx, args.refs[0])
     if not isinstance(record, (ProfileRecord, FormulaRecord)):
         raise _UsageError("the first REF for 'catalog lock create' must be a profile or a formula")
-    implementation = None
-    if args.implementation is not None:
-        implementation = _resolve_record(ctx, args.implementation)
-        if not isinstance(implementation, ImplementationRecord):
-            raise _UsageError("--implementation must name an implementation record")
+    if args.transform and not isinstance(record, FormulaRecord):
+        raise _UsageError("--transform requires a formula selection")
+    transforms = (
+        _formula_transform_selection(ctx, record, args.transform)
+        if isinstance(record, FormulaRecord)
+        else ()
+    )
     # Selection problems are argument errors in every surface; a formula that
     # does not resolve is a catalog problem and keeps its own diagnostic.
     try:
-        target = select_lock(catalog, record, implementation)
+        target = select_lock(catalog, record)
     except ValueError as error:
         raise _UsageError(str(error)) from error
     views = _fetch_views(ctx, args.refs[1:], mutate=True) if len(args.refs) > 1 else ()
@@ -924,15 +1000,17 @@ def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
         for key, target in sorted(catalog.aliases.items())
         if target == str(record.id) or target in view_ids
     ]
-    lock = CatalogLock._record_selection(catalog, target, aliases, None, views)
+    lock = CatalogLock._record_selection(
+        catalog, target, aliases, None, views, transforms=transforms
+    )
     lock_path.write_text(lock.to_json(), encoding="utf-8")
     locked = sorted(json.loads(lock.to_json())["resources"])
     if isinstance(record, FormulaRecord):
         selection = {
             "formula": str(record.id),
-            "implementation": None if implementation is None else str(implementation.id),
+            "transforms": [str(item.id) for item in transforms],
         }
-        summary = f"formula={record.id} implementation={selection['implementation']}"
+        summary = f"formula={record.id} transforms={','.join(selection['transforms'])}"
     else:
         selection = {"profile": str(record.id)}
         summary = f"profile={record.id}"
@@ -961,7 +1039,7 @@ def _cmd_lock_verify(ctx: _Context, args: argparse.Namespace) -> int:
 
 def _cmd_lock_update(ctx: _Context, args: argparse.Namespace) -> int:
     lock = _read_lock(args.lock)
-    if lock.version == 1 and not args.refs:
+    if lock.version == 1 and not args.refs and json.loads(lock.to_json())["resources"]:
         raise _UsageError("the following arguments are required: REF")
     views = _fetch_views(ctx, args.refs, mutate=True) if args.refs else ()
     updated = lock.update(ctx.catalog(), resources=views)
@@ -1206,9 +1284,16 @@ def _routes_human(payload: dict[str, Any]) -> None:
             print(f"  {route['id']}: {steps}")
             if route["formula_id"] is not None:
                 print(f"    formula: {route['formula_id']}")
-                print(f"    implementation: {route['implementation_id']}")
-                if route["transport"] is not None:
-                    print(f"    transport: {route['transport']}")
+            formats = " -> ".join(
+                item.get("catalog_id") or item["media_type"]
+                for item in route.get("intermediate_formats", ())
+            )
+            print(f"    formats: {formats}")
+            transports = route.get("step_transports", ())
+            for index, step in enumerate(route["steps"]):
+                transport = transports[index] if index < len(transports) else "unspecified"
+                requirements = ", ".join(step.get("requirement_ids", ())) or "none"
+                print(f"    step {step['transform_id']} ({transport}) requirements: {requirements}")
             for item in route["remediation"]:
                 print(f"    remediation: {item['summary']}")
 
@@ -1248,10 +1333,8 @@ def _cmd_pipeline_routes(ctx: _Context, args: argparse.Namespace) -> int:
 
 
 def _formula_filters(ctx: _Context, args: argparse.Namespace) -> dict[str, CatalogRef | str | None]:
-    return {
-        key: None if text is None else _catalog_ref(text, ctx.catalog()) or text
-        for key, text in (("formula", args.formula), ("implementation", args.implementation))
-    }
+    text = args.formula
+    return {"formula": None if text is None else _catalog_ref(text, ctx.catalog()) or text}
 
 
 def _cmd_pipeline_compile(ctx: _Context, args: argparse.Namespace) -> int:
@@ -1427,10 +1510,8 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
         raise _UsageError(
             "--route and --transform are mutually exclusive execution choices; pass exactly one"
         )
-    if args.transform and (args.formula is not None or args.implementation is not None):
-        raise _UsageError(
-            "--formula and --implementation are route filters, not --transform options"
-        )
+    if args.transform and args.formula is not None:
+        raise _UsageError("--formula is a route filter, not a --transform option")
     destinations = _parse_destinations(args.output, bool(args.overwrite))
     pipeline = ctx.pipeline()
     declared = _format_from_text(ctx, args.format) if args.format is not None else None
@@ -1494,9 +1575,8 @@ def _cmd_pipeline_run(ctx: _Context, args: argparse.Namespace) -> int:
         print(f"route: {dto.provenance.route_id}")
         if dto.provenance.formula_id is not None:
             print(f"formula: {dto.provenance.formula_id}")
-            print(f"implementation: {dto.provenance.implementation_id}")
-            if dto.provenance.transport is not None:
-                print(f"transport: {dto.provenance.transport}")
+            print(f"transforms: {' -> '.join(dto.provenance.transform_ids)}")
+            print(f"transports: {', '.join(dto.provenance.step_transports)}")
         for output in outputs:
             print(f"{output['name']}: {output['path']} ({output['bytes']} bytes)")
     return 0
@@ -1638,18 +1718,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     show_parser.add_argument("ref", metavar="REF")
     operation_cli._add_policy_options(show_parser)
-    leaf(
+    info_parser = leaf(
         catalog_commands.add_parser(
             "info", parents=[parent], help="Describe declared formula setup"
         ),
         _cmd_catalog_setup,
-    ).add_argument("formula", metavar="REF")
+    )
+    info_parser.add_argument("formula", nargs="?", metavar="REF")
+    info_parser.add_argument("--formula", dest="formula_option", metavar="REF")
     check_parser = leaf(
         catalog_commands.add_parser("check", parents=[parent], help="Check formula setup offline"),
         _cmd_catalog_setup,
     )
-    check_parser.add_argument("formula", metavar="REF")
-    check_parser.add_argument("--implementation", metavar="REF")
+    check_parser.add_argument("formula", nargs="?", metavar="REF")
+    check_parser.add_argument("--formula", dest="formula_option", metavar="REF")
     check_parser.add_argument("--transport", choices=("in-process", "cli", "runner", "http"))
     leaf(
         catalog_commands.add_parser(
@@ -1674,6 +1756,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     build_bundle_parser.add_argument("formula", metavar="REF")
     build_bundle_parser.add_argument("--output", required=True, metavar="PATH")
+    build_bundle_parser.add_argument(
+        "--transform",
+        action="append",
+        default=[],
+        metavar="REF",
+        help="Selected route transform; repeatable in execution order",
+    )
     leaf(
         catalog_commands.add_parser(
             "import", parents=[parent], help="Import a verified content bundle offline"
@@ -1698,9 +1787,11 @@ def _build_parser() -> argparse.ArgumentParser:
     create_parser.add_argument("lock", metavar="LOCK")
     create_parser.add_argument("refs", nargs="+", metavar="REF")
     create_parser.add_argument(
-        "--implementation",
+        "--transform",
+        action="append",
+        default=[],
         metavar="REF",
-        help="Implementation catalog reference; requires a formula as the first REF",
+        help="Selected route transform; repeatable in execution order, requires a formula",
     )
     verify_lock_parser = leaf(
         lock_commands.add_parser("verify", parents=[parent], help="Verify a lock file"),
@@ -1792,9 +1883,6 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--profile", metavar="REF", help="Profile catalog reference")
     for route_parser in (routes_parser, run_parser):
         route_parser.add_argument("--formula", metavar="REF", help="Filter by formula reference")
-        route_parser.add_argument(
-            "--implementation", metavar="REF", help="Filter a formula by implementation reference"
-        )
     run_parser.add_argument(
         "--output",
         action="append",

@@ -1,4 +1,4 @@
-"""Describe formula setup and check its availability in the executor environment."""
+"""Describe formula setup and check discovered route requirements locally."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.machinery import ModuleSpec, PathFinder
 from typing import TYPE_CHECKING, Literal, NamedTuple, TypeVar, cast
 
@@ -41,11 +41,13 @@ from pyxsd.catalog.ids import CatalogId, CatalogRef
 from pyxsd.catalog.records import (
     _LAYERS,
     _TRANSPORTS,
+    FormatRecord,
     FormulaRecord,
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
     SchemaRecord,
+    TransformRecord,
 )
 from pyxsd.catalog.settings import FetchMode
 from pyxsd.extension_policy import _PolicyInput
@@ -59,6 +61,8 @@ if TYPE_CHECKING:
     from pyxsd.catalog.settings import CatalogSettings
     from pyxsd.pipeline.errors import Remediation
     from pyxsd.pipeline.providers import ExecutableProviderAdapter
+    from pyxsd.pipeline.routes import RouteCandidate
+    from pyxsd.pipeline.values import FormatRef
     from pyxsd.providers.base import ProviderContext, ProviderProbe
     from pyxsd.providers.registry import ProviderRegistry
 
@@ -69,6 +73,8 @@ __all__ = [
     "SetupMode",
     "SetupProvider",
     "SetupReport",
+    "SetupRoute",
+    "SetupRouteStep",
     "SetupState",
 ]
 
@@ -93,7 +99,7 @@ _ABSENT = frozenset(
     {"entry-point-not-installed", "distribution-not-installed", "executable-not-found"}
 )
 _CHANNELS = {
-    "darwin": ("brew", "macos", "manual"),
+    "darwin": ("homebrew", "brew", "macos", "manual"),
     "linux": ("apt", "dnf", "pacman", "conda", "linux", "manual"),
     "win32": ("winget", "choco", "scoop", "windows", "manual"),
 }
@@ -146,7 +152,8 @@ class SetupInstruction:
 class SetupCandidate:
     """One requirement declaration and its setup evidence.
 
-    Shared declarations have no edge or transport. Instructions are copied
+    Shared declarations have no transform or transport. A transform mode
+    requirement names its transform and transport. Instructions are copied
     into a tuple.
 
     :raises TypeError: A field has an invalid type or value.
@@ -158,17 +165,19 @@ class SetupCandidate:
     state: SetupState
     evidence: str | None
     instructions: tuple[SetupInstruction, ...]
-    implementation_id: str | None = None
+    transform_id: str | None = None
     transport: str | None = None
 
     def __post_init__(self) -> None:
         _validate_text(requirement_id=self.requirement_id)
-        _validate_optional_text(evidence=self.evidence, implementation_id=self.implementation_id)
+        _validate_optional_text(evidence=self.evidence, transform_id=self.transform_id)
         _validate_choice("layer", self.layer, _LAYERS)
         _validate_choice("kind", self.kind, _LAYERS[self.layer])
         _validate_choice("state", self.state, _SETUP_STATES)
         if self.transport is not None:
             _validate_choice("transport", self.transport, _TRANSPORTS)
+            if self.transform_id is None:
+                raise TypeError("transport requires a transform_id")
         object.__setattr__(
             self, "instructions", _items(self.instructions, SetupInstruction, "instructions")
         )
@@ -197,18 +206,18 @@ class SetupProvider:
 
 @dataclass(frozen=True, slots=True)
 class SetupMode:
-    """One declared mode and the requirement IDs its availability depends on.
+    """One declared transform mode and the requirement IDs it depends on.
 
     :raises TypeError: A field has an invalid type or value.
     """
 
-    implementation_id: str
+    transform_id: str
     transport: str
     state: Literal["declared", "available", "blocked"]
     requirement_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        _validate_text(implementation_id=self.implementation_id)
+        _validate_text(transform_id=self.transform_id)
         _validate_choice("transport", self.transport, _TRANSPORTS)
         _validate_choice("state", self.state, _MODE_STATES)
         ids = _items(self.requirement_ids, str, "requirement_ids")
@@ -218,11 +227,61 @@ class SetupMode:
 
 
 @dataclass(frozen=True, slots=True)
-class SetupReport:
-    """Immutable setup data, sorted by declaration, provider ID, and mode.
+class SetupRouteStep:
+    """One discovered transform step with its selected transport and requirements.
 
-    Candidates sort by implementation ID, transport, and requirement ID.
-    Modes sort by implementation ID and transport.
+    :raises TypeError: A field has an invalid type or value.
+    """
+
+    transform_id: str
+    transport: str
+    requirement_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _validate_text(transform_id=self.transform_id)
+        _validate_choice("transport", self.transport, _TRANSPORTS)
+        ids = _items(self.requirement_ids, str, "requirement_ids")
+        for identity in ids:
+            _validate_text(requirement_id=identity)
+        object.__setattr__(self, "requirement_ids", ids)
+
+
+@dataclass(frozen=True, slots=True)
+class SetupRoute:
+    """One discovered formula route and its displayed setup information.
+
+    ``intermediate_formats`` lists the source format followed by each step's
+    output format. Instructions are display-only remediation for a blocked
+    route.
+
+    :raises TypeError: A field has an invalid type or value.
+    """
+
+    id: str
+    state: Literal["declared", "available", "blocked"]
+    steps: tuple[SetupRouteStep, ...]
+    intermediate_formats: tuple[str, ...] = ()
+    instructions: tuple[SetupInstruction, ...] = ()
+
+    def __post_init__(self) -> None:
+        _validate_text(id=self.id)
+        _validate_choice("state", self.state, _MODE_STATES)
+        object.__setattr__(self, "steps", _items(self.steps, SetupRouteStep, "steps"))
+        formats = _items(self.intermediate_formats, str, "intermediate_formats")
+        for name in formats:
+            _validate_text(format=name)
+        object.__setattr__(self, "intermediate_formats", formats)
+        object.__setattr__(
+            self, "instructions", _items(self.instructions, SetupInstruction, "instructions")
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SetupReport:
+    """Immutable setup data, sorted by declaration, provider ID, mode, and route.
+
+    Candidates sort by transform ID, transport, and requirement ID.
+    Modes sort by transform ID and transport. Routes sort by route ID.
 
     :raises TypeError: A field has an invalid type or value.
     """
@@ -233,6 +292,7 @@ class SetupReport:
     candidates: tuple[SetupCandidate, ...]
     providers: tuple[SetupProvider, ...]
     modes: tuple[SetupMode, ...]
+    routes: tuple[SetupRoute, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_text(formula=self.formula, platform=self.platform)
@@ -240,6 +300,7 @@ class SetupReport:
         candidates = _items(self.candidates, SetupCandidate, "candidates")
         providers = _items(self.providers, SetupProvider, "providers")
         modes = _items(self.modes, SetupMode, "modes")
+        routes = _items(self.routes, SetupRoute, "routes")
         object.__setattr__(self, "candidates", tuple(sorted(candidates, key=_candidate_sort_key)))
         object.__setattr__(
             self, "providers", tuple(sorted(providers, key=lambda item: item.provider_id))
@@ -247,12 +308,13 @@ class SetupReport:
         object.__setattr__(
             self,
             "modes",
-            tuple(sorted(modes, key=lambda item: (item.implementation_id, item.transport))),
+            tuple(sorted(modes, key=lambda item: (item.transform_id, item.transport))),
         )
+        object.__setattr__(self, "routes", tuple(sorted(routes, key=lambda item: item.id)))
 
 
 def _candidate_sort_key(item: SetupCandidate) -> tuple[str, str, str]:
-    return item.implementation_id or "", item.transport or "", item.requirement_id
+    return item.transform_id or "", item.transport or "", item.requirement_id
 
 
 def _platform(value: str) -> str:
@@ -283,6 +345,24 @@ def _runner_spec(name: str) -> ModuleSpec | None:
     return spec
 
 
+def _provided_extras(
+    distribution: str, extra: str, evidence: str, *, suffix: str = ""
+) -> _Outcome | None:
+    """Check that an installed distribution declares its requested extra."""
+    try:
+        metadata = importlib.metadata.metadata(distribution)
+        declared = metadata.get_all("Provides-Extra") or ()
+    except Exception as error:
+        return "incompatible", f"{evidence}: extra metadata unavailable: {error}"
+    available = {canonicalize_name(item) for item in declared}
+    if canonicalize_name(extra) not in available:
+        return (
+            "missing",
+            f"distribution {distribution} does not provide extra {extra!r}{suffix}",
+        )
+    return None
+
+
 def _python_metadata(requirement: RequirementRecord) -> _Outcome:
     requires = cast(Mapping[str, str], requirement.requires)
     distribution = requires["distribution"]
@@ -297,7 +377,15 @@ def _python_metadata(requirement: RequirementRecord) -> _Outcome:
     if not isinstance(installed, str) or not installed.strip():
         return "incompatible", f"{distribution}{protocol}: invalid installed version metadata"
     evidence = f"{distribution} {installed}{protocol}"
+    if requirement.kind == "extra":
+        extra_failure = _provided_extras(distribution, requires["extra"], evidence)
+        if extra_failure is not None:
+            return extra_failure
+        return "available", f"{evidence} (extra {requires['extra']})"
     if runner:
+        extra_failure = _provided_extras(distribution, requires["extra"], evidence, suffix=protocol)
+        if extra_failure is not None:
+            return extra_failure
         module = requires["module"]
         try:
             spec = _runner_spec(module)
@@ -328,28 +416,39 @@ _TransportRuntime = tuple["ProviderProbe", "ProviderContext", "ExecutableProvide
 
 @dataclass(frozen=True, slots=True)
 class _ProviderEvidence:
+    record: ProviderRecord
     report: SetupProvider
     details: Mapping[str, str]
     snapshots: Mapping[str, _TransportRuntime] = field(default_factory=dict)
 
 
 class _CandidateKey(NamedTuple):
-    implementation: str | None
+    transform: str | None
     transport: str | None
     requirement: str
     formula: CatalogId
 
     def sort_key(self) -> tuple[str, str, str, str]:
-        return self.implementation or "", self.transport or "", self.requirement, str(self.formula)
+        return self.transform or "", self.transport or "", self.requirement, str(self.formula)
+
+
+def _requirement_id(reference: CatalogRef) -> str:
+    return str(reference) if reference.revision is None else str(reference.to_id())
+
+
+def _format_name(value: FormatRef) -> str:
+    return value.catalog_id or value.media_type
 
 
 class FormulaPreflight:
-    """Inspect setup for the formulas in a catalog without running a conversion.
+    """Inspect setup for the formulas and discovered routes in a catalog.
 
     Checking uses the supplied store and, for remote resources, an offline
     policy. A supplied provider registry retains its own probe context.
     Executable lookup uses explicit paths first, then configured provider
     paths and the executor's ``PATH``, unless ``search_paths`` is supplied.
+    Formula routes are discovered over the catalog's atomic transform graph;
+    every discovered candidate remains visible with its setup evidence.
 
     :raises TypeError: The timeout is not a number.
     :raises ValueError: The timeout is not positive and finite.
@@ -389,17 +488,23 @@ class FormulaPreflight:
         formula: str | CatalogRef | CatalogId | FormulaRecord,
         *,
         extension_policy: _PolicyInput = None,
+        transport: str | None = None,
     ) -> SetupReport:
-        """Return formula requirements, providers, and modes as declared.
+        """Return formula and discovered-route setup as declared.
 
         This reads no resource, resolves no executable, and runs no probe.
-        Formula reference and definition errors propagate from
-        :func:`~pyxsd.catalog.resolve_formula`.
+        Discovered routes, transforms, modes, and providers are reported in
+        their ``declared`` state. Formula reference and definition errors
+        propagate from :func:`~pyxsd.catalog.resolve_formula`.
+
+        :raises TypeError: ``transport`` is not a string.
+        :raises ValueError: ``transport`` is not a declared transport.
         """
         return self._report(
             resolve_formula(self._catalog, formula),
             describe=True,
             extension_policy=extension_policy,
+            transport=transport,
         )
 
     def check(
@@ -407,17 +512,25 @@ class FormulaPreflight:
         formula: str | CatalogRef | CatalogId | FormulaRecord,
         *,
         extension_policy: _PolicyInput = None,
+        transport: str | None = None,
     ) -> SetupReport:
-        """Check local setup for a formula's shared requirements.
+        """Check local setup for a formula's discovered routes.
 
         ``extension_policy`` selects the extension requirements to assess
-        along with the formula requirements. No fetch, installation, supplier
-        or provider transform runs.
+        along with the formula requirements. Every discovered route and every
+        declared transform mode reports availability with display-only setup
+        guidance. No fetch, installation, supplier, or provider transform runs;
+        only the declared bounded provider probe and executable version probe
+        may run.
+
+        :raises TypeError: ``transport`` is not a string.
+        :raises ValueError: ``transport`` is not a declared transport.
         """
         return self._report(
             resolve_formula(self._catalog, formula),
             describe=False,
             extension_policy=extension_policy,
+            transport=transport,
         )
 
     def _report(
@@ -426,9 +539,17 @@ class FormulaPreflight:
         *,
         describe: bool,
         extension_policy: _PolicyInput = None,
+        transport: str | None = None,
     ) -> SetupReport:
+        if transport is not None:
+            if not isinstance(transport, str):
+                raise TypeError("transport must be a string")
+            if transport not in _TRANSPORTS:
+                raise ValueError(f"transport must be one of {', '.join(_TRANSPORTS)}")
         catalog = self._catalog
         formula = resolved.formula
+        discovered = self._discover(resolved, extension_policy=extension_policy)
+        transforms = self._relevant_transforms(catalog, discovered)
         declarations: dict[_CandidateKey, RequirementRecord] = {}
         for ref in formula.requirements:
             record = _requirement(catalog, ref)
@@ -438,77 +559,427 @@ class FormulaPreflight:
         for record in _extension_requirements(catalog, extensions):
             key = _CandidateKey(None, None, str(record.id), formula.id)
             declarations[key] = record
-        ordered_keys = sorted(declarations, key=_CandidateKey.sort_key)
-        outcomes: Mapping[_CandidateKey, _Outcome]
-        if describe:
-            outcomes = {}
-        else:
-            outcomes = {
-                key: self._check_local(declarations[key], formula.id) for key in ordered_keys
-            }
-        candidates = tuple(
-            self._candidate(key, declarations[key], outcomes.get(key), ()) for key in ordered_keys
+        for transform in transforms.values():
+            for mode in transform.modes:
+                for ref in mode.requirements:
+                    record = _requirement(catalog, ref)
+                    key = _CandidateKey(
+                        str(transform.id), mode.transport, str(record.id), formula.id
+                    )
+                    declarations[key] = record
+        provider_capabilities: dict[CatalogId, tuple[ProviderRecord, set[str]]] = {}
+        for transform in transforms.values():
+            provider = cast(ProviderRecord, _target(catalog, transform.provider))
+            existing = provider_capabilities.get(provider.id)
+            if existing is None:
+                provider_capabilities[provider.id] = (provider, {transform.capability})
+            else:
+                existing[1].add(transform.capability)
+        provider_evidence: dict[CatalogId, _ProviderEvidence] = {}
+        for identity in sorted(provider_capabilities, key=str):
+            provider, capabilities = provider_capabilities[identity]
+            provider_evidence[identity] = self._probe(
+                provider, describe=describe, capabilities=capabilities
+            )
+        ordered_probes = tuple(
+            provider_evidence[identity] for identity in sorted(provider_evidence, key=str)
         )
+        ordered_keys = sorted(declarations, key=_CandidateKey.sort_key)
+        outcomes: dict[_CandidateKey, _Outcome] = {}
+        extra_instructions: dict[_CandidateKey, tuple[SetupInstruction, ...]] = {}
+        if not describe:
+            local: dict[str, _Outcome] = {}
+            for key in ordered_keys:
+                record = declarations[key]
+                record_identity = str(record.id)
+                outcome = local.get(record_identity)
+                if outcome is None:
+                    outcome = self._check_local(record, formula.id)
+                    local[record_identity] = outcome
+                merged, instructions = self._merge_provider(record, outcome, ordered_probes)
+                outcomes[key] = merged
+                extra_instructions[key] = instructions
+        candidates = tuple(
+            self._candidate(
+                key,
+                declarations[key],
+                outcomes.get(key),
+                extra_instructions.get(key, ()),
+            )
+            for key in ordered_keys
+        )
+        candidate_by_key = {
+            (
+                candidate.transform_id,
+                candidate.transport,
+                candidate.requirement_id,
+            ): candidate
+            for candidate in candidates
+        }
+        mode_states: dict[tuple[str, str], Literal["declared", "available", "blocked"]] = {}
+        mode_instructions: dict[tuple[str, str], tuple[SetupInstruction, ...]] = {}
+        provider_notes: dict[CatalogId, list[SetupInstruction]] = {}
+        modes: list[SetupMode] = []
+        for transform in sorted(transforms.values(), key=lambda item: str(item.id)):
+            provider = cast(ProviderRecord, _target(catalog, transform.provider))
+            evidence = provider_evidence[provider.id]
+            transform_id = str(transform.id)
+            for mode in transform.modes:
+                requirement_ids = tuple(_requirement_id(ref) for ref in mode.requirements)
+                if describe:
+                    state: Literal["declared", "available", "blocked"] = "declared"
+                    issues: tuple[SetupInstruction, ...] = ()
+                else:
+                    state, issues = self._mode_state(
+                        transform,
+                        provider,
+                        mode.transport,
+                        requirement_ids,
+                        candidate_by_key,
+                        evidence,
+                        provider_notes,
+                    )
+                mode_states[(transform_id, mode.transport)] = state
+                mode_instructions[(transform_id, mode.transport)] = issues
+                modes.append(SetupMode(transform_id, mode.transport, state, requirement_ids))
+        providers = []
+        for evidence in ordered_probes:
+            report = evidence.report
+            notes = provider_notes.get(evidence.record.id, [])
+            if notes:
+                report = replace(
+                    report,
+                    instructions=tuple(dict.fromkeys((*report.instructions, *notes))),
+                )
+            providers.append(report)
+        routes = self._routes(
+            discovered,
+            describe=describe,
+            transport=transport,
+            candidates=candidates,
+            candidate_by_key=candidate_by_key,
+            mode_states=mode_states,
+            mode_instructions=mode_instructions,
+            provider_evidence=provider_evidence,
+            transforms=transforms,
+        )
+        if transport is not None:
+            if not any(
+                transport_key == transport
+                for transform in transforms.values()
+                for transport_key in (mode.transport for mode in transform.modes)
+            ):
+                raise ValueError(f"no discovered transform declares transport {transport!r}")
+            selected_transforms = {
+                str(transform.id)
+                for transform in transforms.values()
+                if any(mode.transport == transport for mode in transform.modes)
+            }
+            candidates = tuple(
+                candidate
+                for candidate in candidates
+                if candidate.transform_id is None or candidate.transport == transport
+            )
+            modes = [mode for mode in modes if mode.transport == transport]
+            routes = tuple(
+                route
+                for route in routes
+                if route.steps
+                and all(step.transport == transport for step in route.steps)
+                and all(step.transform_id in selected_transforms for step in route.steps)
+            )
+            providers = [
+                provider
+                for provider in providers
+                if any(
+                    str(cast(ProviderRecord, _target(catalog, transforms[item].provider)).id)
+                    == provider.provider_id
+                    for item in selected_transforms
+                )
+            ]
         profile = resolved.profile
         return SetupReport(
             str(formula.id),
             None if profile is None else str(profile.id),
             self._platform,
             candidates,
-            (),
-            (),
+            tuple(providers),
+            tuple(modes),
+            routes,
         )
+
+    def _discover(
+        self, resolved: ResolvedFormula, *, extension_policy: _PolicyInput
+    ) -> tuple[RouteCandidate, ...]:
+        from pyxsd.catalog.policy import CatalogResourcePolicy
+        from pyxsd.pipeline.documents import PipelineDocument
+        from pyxsd.pipeline.routes import RoutePlanner
+        from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
+        from pyxsd.providers.registry import ProviderRegistry
+        from pyxsd.remote import RemoteResourcePolicy
+
+        catalog = self._catalog
+        input_record = cast(FormatRecord, _target(catalog, resolved.formula.input))
+        output_record = cast(FormatRecord, _target(catalog, resolved.formula.output))
+        source = FormatRef(
+            input_record.media_type or "application/octet-stream",
+            catalog_id=str(input_record.id),
+            representation=input_record.representation,
+        )
+        target = FormatRef(
+            output_record.media_type or "application/octet-stream",
+            catalog_id=str(output_record.id),
+            representation=output_record.representation,
+        )
+        document = PipelineDocument(
+            (),
+            source,
+            provenance=DocumentProvenance(SourceRef("formula-preflight")),
+        )
+        providers = (
+            self._providers
+            if self._providers is not None
+            else ProviderRegistry(catalog=catalog, entry_points=lambda: ())
+        )
+        policy = (
+            self._policy
+            if self._policy is not None
+            else CatalogResourcePolicy(
+                catalog,
+                RemoteResourcePolicy(),
+                store=self._store,
+                fetch_mode=FetchMode.OFFLINE,
+            )
+        )
+        result = RoutePlanner(catalog, providers=providers, resource_policy=policy).routes(
+            document,
+            target,
+            source=source,
+            formula=resolved,
+            extension_policy=extension_policy,
+            declared_only=True,
+        )
+        return (*result.available, *result.blocked)
+
+    @staticmethod
+    def _relevant_transforms(
+        catalog: Catalog, discovered: Iterable[RouteCandidate]
+    ) -> dict[str, TransformRecord]:
+        transforms: dict[str, TransformRecord] = {}
+        for route in discovered:
+            for step in route.steps:
+                identity = str(step.transform_id)
+                if identity not in transforms:
+                    transforms[identity] = cast(TransformRecord, catalog.resolve(step.transform_id))
+        return transforms
+
+    def _merge_provider(
+        self,
+        record: RequirementRecord,
+        outcome: _Outcome,
+        probes: Iterable[_ProviderEvidence],
+    ) -> tuple[_Outcome, tuple[SetupInstruction, ...]]:
+        state, evidence = outcome
+        instructions: list[SetupInstruction] = []
+        requires = cast(Mapping[str, str], record.requires)
+        for probe in probes:
+            report = probe.report
+            if (
+                record.layer == "python"
+                and outcome[0] == "available"
+                and self._providers is not None
+            ):
+                if canonicalize_name(probe.record.distribution) != canonicalize_name(
+                    requires["distribution"]
+                ):
+                    continue
+                state = max(state, report.state, key=_SEVERITY.__getitem__)
+                if report.evidence is not None:
+                    evidence += f"; {report.provider_id}: {report.evidence}"
+                if report.state == "available" and probe.details:
+                    evidence += "; " + "; ".join(
+                        f"{key}: {value}" for key, value in sorted(probe.details.items())
+                    )
+                instructions.extend(report.instructions)
+            elif (
+                record.kind == "native-library"
+                and report.state == "incompatible"
+                and probe.details.get("library") == requires["library"]
+            ):
+                state = "incompatible"
+                evidence = f"{report.provider_id}: {report.evidence}"
+                instructions.extend(report.instructions)
+        return (state, evidence), tuple(dict.fromkeys(instructions))
 
     def _candidate(
         self,
         key: _CandidateKey,
         record: RequirementRecord,
         outcome: _Outcome | None,
-        probes: Iterable[tuple[ProviderRecord, _ProviderEvidence]],
+        extra_instructions: Iterable[SetupInstruction],
     ) -> SetupCandidate:
         state: SetupState = "declared"
         evidence: str | None = None
-        instructions = self._instructions(record)
         if outcome is not None:
             state, evidence = outcome
-            requires = cast(Mapping[str, str], record.requires)
-            for provider, probe in probes:
-                report = probe.report
-                if (
-                    record.layer == "python"
-                    and outcome[0] == "available"
-                    and self._providers is not None
-                ):
-                    if canonicalize_name(provider.distribution) != canonicalize_name(
-                        requires["distribution"]
-                    ):
-                        continue
-                    state = max(state, report.state, key=_SEVERITY.__getitem__)
-                    if report.evidence is not None:
-                        evidence += f"; {report.provider_id}: {report.evidence}"
-                    if report.state == "available" and probe.details:
-                        evidence += "; " + "; ".join(
-                            f"{key}: {value}" for key, value in sorted(probe.details.items())
-                        )
-                    instructions.extend(report.instructions)
-                elif (
-                    record.kind == "native-library"
-                    and report.state == "incompatible"
-                    and probe.details.get("library") == requires["library"]
-                ):
-                    state = "incompatible"
-                    evidence = f"{report.provider_id}: {report.evidence}"
-                    instructions.extend(report.instructions)
+        instructions = tuple(dict.fromkeys((*self._instructions(record), *extra_instructions)))
         return SetupCandidate(
             key.requirement,
             record.layer,
             record.kind,
             state,
             evidence,
-            tuple(dict.fromkeys(instructions)),
-            key.implementation,
+            instructions,
+            key.transform,
             key.transport,
         )
+
+    def _mode_state(
+        self,
+        transform: TransformRecord,
+        provider: ProviderRecord,
+        transport: str,
+        requirement_ids: tuple[str, ...],
+        candidates: Mapping[tuple[str | None, str | None, str], SetupCandidate],
+        evidence: _ProviderEvidence,
+        provider_notes: dict[CatalogId, list[SetupInstruction]],
+    ) -> tuple[Literal["available", "blocked"], tuple[SetupInstruction, ...]]:
+        imported_notes: list[SetupInstruction] = []
+        blocked = any(
+            candidates[(str(transform.id), transport, identity)].state != "available"
+            for identity in requirement_ids
+        )
+        for identity in requirement_ids:
+            candidate = candidates[(str(transform.id), transport, identity)]
+            if candidate.state != "available":
+                imported_notes.extend(candidate.instructions)
+        if evidence.report.state != "available":
+            blocked = True
+            imported_notes.extend(evidence.report.instructions)
+            detail = evidence.report.evidence or evidence.report.state
+            imported_notes.append(SetupInstruction(None, f"{provider.id}: {detail}"))
+        else:
+            from pyxsd.pipeline.providers import _supports_transport
+
+            _probe, context, adapter = evidence.snapshots[transform.capability]
+            try:
+                supported = _supports_transport(adapter, transport, self._policy, context)
+            except Exception as error:
+                blocked = True
+                message = f"{provider.id} could not check {transport}: {error}"
+                instructions: tuple[SetupInstruction, ...] = (
+                    SetupInstruction(None, message),
+                    SetupInstruction(
+                        None,
+                        f"{transport} is unavailable under the resource policy for "
+                        f"{provider.id}. Configure a provider that supports this "
+                        "transport under the current policy.",
+                    ),
+                )
+                provider_notes.setdefault(provider.id, []).extend(instructions)
+                imported_notes.extend(instructions)
+            else:
+                if not supported:
+                    blocked = True
+                    instructions = (
+                        SetupInstruction(
+                            None,
+                            f"{transport} is unavailable under the resource policy for "
+                            f"{provider.id}. Configure a provider that supports this "
+                            "transport under the current policy.",
+                        ),
+                    )
+                    provider_notes.setdefault(provider.id, []).extend(instructions)
+                    imported_notes.extend(instructions)
+        return ("blocked" if blocked else "available"), tuple(dict.fromkeys(imported_notes))
+
+    def _routes(
+        self,
+        discovered: Iterable[RouteCandidate],
+        *,
+        describe: bool,
+        transport: str | None,
+        candidates: tuple[SetupCandidate, ...],
+        candidate_by_key: Mapping[tuple[str | None, str | None, str], SetupCandidate],
+        mode_states: Mapping[tuple[str, str], Literal["declared", "available", "blocked"]],
+        mode_instructions: Mapping[tuple[str, str], tuple[SetupInstruction, ...]],
+        provider_evidence: Mapping[CatalogId, _ProviderEvidence],
+        transforms: Mapping[str, TransformRecord],
+    ) -> tuple[SetupRoute, ...]:
+        shared_available = all(
+            candidate.state in ("available", "declared")
+            for candidate in candidates
+            if candidate.transform_id is None
+        )
+        routes = []
+        for route in discovered:
+            steps: list[SetupRouteStep] = []
+            issues: list[SetupInstruction] = []
+            step_available = True
+            selected_transports: list[tuple[TransformRecord, str, tuple[str, ...]]] = []
+            for index, step in enumerate(route.steps):
+                transform = transforms[str(step.transform_id)]
+                selected_transport = route.step_transports[index]
+                mode = next(
+                    (item for item in transform.modes if item.transport == selected_transport),
+                    transform.modes[0],
+                )
+                if transport is not None:
+                    mode = next(
+                        (item for item in transform.modes if item.transport == transport),
+                        transform.modes[0],
+                    )
+                elif (
+                    not describe
+                    and mode_states.get((str(transform.id), mode.transport)) != "available"
+                ):
+                    for candidate_mode in transform.modes:
+                        if (
+                            mode_states.get((str(transform.id), candidate_mode.transport))
+                            == "available"
+                        ):
+                            mode = candidate_mode
+                            break
+                selected_transport = mode.transport
+                requirement_ids = tuple(_requirement_id(ref) for ref in mode.requirements)
+                selected_transports.append((transform, selected_transport, requirement_ids))
+            for transform, step_transport, requirement_ids in selected_transports:
+                mode_state = mode_states.get((str(transform.id), step_transport), "declared")
+                if not describe and mode_state != "available":
+                    step_available = False
+                    issues.extend(mode_instructions.get((str(transform.id), step_transport), ()))
+                    for identity in requirement_ids:
+                        candidate = candidate_by_key[(str(transform.id), step_transport, identity)]
+                        if candidate.state != "available":
+                            issues.extend(candidate.instructions)
+                    provider_id = cast(
+                        ProviderRecord, _target(self._catalog, transform.provider)
+                    ).id
+                    provider = provider_evidence[provider_id]
+                    if provider.report.state != "available":
+                        issues.extend(provider.report.instructions)
+                steps.append(SetupRouteStep(str(transform.id), step_transport, requirement_ids))
+            if not describe:
+                for blocker in route.remediation:
+                    issues.append(SetupInstruction(None, blocker.summary))
+                for candidate in candidates:
+                    if candidate.transform_id is None and candidate.state != "available":
+                        issues.extend(candidate.instructions)
+            available = describe or (shared_available and step_available and not route.remediation)
+            formats = (
+                _format_name(route.steps[0].input_format),
+                *(_format_name(step.output_format) for step in route.steps),
+            )
+            routes.append(
+                SetupRoute(
+                    route.id,
+                    "declared" if describe else ("available" if available else "blocked"),
+                    tuple(steps),
+                    formats,
+                    () if describe else tuple(dict.fromkeys(issues)),
+                )
+            )
+        return tuple(routes)
 
     def _instructions(self, record: RequirementRecord) -> list[SetupInstruction]:
         setup = record.setup
@@ -516,12 +987,14 @@ class FormulaPreflight:
         instructions = [SetupInstruction(None, cast(str, setup["summary"]))]
         if "uvx" in setup:
             instructions.append(SetupInstruction("uvx", cast(str, setup["uvx"])))
-        package = cast("str | None", setup.get("package") or setup.get("project"))
+        package = cast("str | None", setup.get("package"))
         if "extra" in setup:
             extra = setup["extra"]
             package = f"{package or requires.get('distribution', '')}[{extra}]"
         if package is not None:
             instructions.append(SetupInstruction("pip", f'pip install "{package}"'))
+        if "project" in setup:
+            instructions.append(SetupInstruction("project", cast(str, setup["project"])))
         channels = cast(Mapping[str, str], setup.get("channels", {}))
         preferred = [
             channel for channel in _CHANNELS.get(self._platform, ()) if channel in channels
@@ -560,10 +1033,12 @@ class FormulaPreflight:
     ) -> _ProviderEvidence:
         identity = str(record.id)
         if describe:
-            return _ProviderEvidence(SetupProvider(identity, "declared", None, ()), {})
+            return _ProviderEvidence(record, SetupProvider(identity, "declared", None, ()), {})
         if self._providers is None:
             return _ProviderEvidence(
-                SetupProvider(identity, "unverified", "no provider registry", ()), {}
+                record,
+                SetupProvider(identity, "unverified", "no provider registry", ()),
+                {},
             )
         snapshots: dict[str, _TransportRuntime] = {}
         observed_probes: list[ProviderProbe] = []
@@ -576,7 +1051,9 @@ class FormulaPreflight:
             remediation = cast("Remediation | None", getattr(error, "remediation", None))
             instructions = tuple(dict.fromkeys(_remediation_instructions(remediation)))
             return _ProviderEvidence(
-                SetupProvider(identity, "incompatible", str(error), instructions), {}
+                record,
+                SetupProvider(identity, "incompatible", str(error), instructions),
+                {},
             )
         probe = observed_probes[0]
         observed_text = " ".join(
@@ -609,6 +1086,7 @@ class FormulaPreflight:
             dict.fromkeys((*_remediation_instructions(probe.remediation), *missing_instructions))
         )
         return _ProviderEvidence(
+            record,
             SetupProvider(identity, state, "; ".join(evidence_parts) or None, instructions),
             probe.details,
             snapshots,

@@ -799,6 +799,7 @@ class RouteStepDTO:
     cost: int = 1
     required_bindings: tuple[str, ...] = ()
     required_views: tuple[str, ...] = ()
+    requirement_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("transform_id", "provider_id", "capability", "fidelity"):
@@ -811,7 +812,7 @@ class RouteStepDTO:
         )
         object.__setattr__(self, "loss", _str_tuple(self.loss, "loss"))
         object.__setattr__(self, "cost", _require_int(self.cost, "cost"))
-        for name in ("required_bindings", "required_views"):
+        for name in ("required_bindings", "required_views", "requirement_ids"):
             object.__setattr__(self, name, _str_tuple(getattr(self, name), name))
 
 
@@ -835,6 +836,7 @@ class RouteDTO:
     formula_id: str | None = None
     transport: str | None = None
     step_transports: tuple[str, ...] = ()
+    intermediate_formats: tuple[FormatDTO, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("id", "status", "plan_identity", "plan_terminal"):
@@ -846,6 +848,11 @@ class RouteDTO:
         object.__setattr__(self, "steps", _nested_tuple(self.steps, "steps", RouteStepDTO))
         object.__setattr__(
             self, "step_transports", _str_tuple(self.step_transports, "step_transports")
+        )
+        object.__setattr__(
+            self,
+            "intermediate_formats",
+            _nested_tuple(self.intermediate_formats, "intermediate_formats", FormatDTO),
         )
         object.__setattr__(self, "gates", _str_tuple(self.gates, "gates"))
         object.__setattr__(self, "probes", _nested_tuple(self.probes, "probes", ProviderProbeDTO))
@@ -1995,6 +2002,7 @@ def _step_dto(step: RouteStep) -> RouteStepDTO:
         cost=step.cost,
         required_bindings=tuple(step.required_bindings),
         required_views=tuple(step.required_views),
+        requirement_ids=tuple(step.requirement_ids),
     )
 
 
@@ -2016,6 +2024,14 @@ def _route_dto(route: RouteCandidate) -> RouteDTO:
         formula_id=route.formula_id,
         transport=route.transport,
         step_transports=tuple(route.step_transports),
+        intermediate_formats=(
+            ()
+            if not route.steps
+            else (
+                _format_dto(route.steps[0].input_format),
+                *(_format_dto(step.output_format) for step in route.steps),
+            )
+        ),
     )
 
 
