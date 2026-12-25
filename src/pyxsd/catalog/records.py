@@ -24,6 +24,7 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
+from pyxsd.binding import BindingPolicy, ParseModes
 from pyxsd.catalog.errors import (
     CatalogDefinitionError,
     CatalogIdentityError,
@@ -47,7 +48,10 @@ __all__ = [
     "ProviderRecord",
     "RequirementRecord",
     "ResourceRecord",
+    "SchemaAcquisition",
+    "SchemaBinding",
     "SchemaRecord",
+    "SchemaResolver",
     "TransformMode",
     "TransformRecord",
     "validate_archive_entry",
@@ -95,11 +99,15 @@ class _ReferenceField(NamedTuple):
     mapping: bool = False
     nested: str | None = None
     member: str | None = None
+    attribute: str | None = None
 
     def values(self, record: CatalogRecord) -> Iterator[tuple[object, _Path]]:
         """Yield each reference of ``record`` with its path relative to it."""
         value = getattr(record, self.name)
-        if self.nested is not None:
+        if self.attribute is not None:
+            if value is not None:
+                yield getattr(value, self.attribute), (self.name, self.attribute)
+        elif self.nested is not None:
             for index, item in enumerate(value):
                 for offset, reference in enumerate(getattr(item, self.nested)):
                     yield reference, (self.name, index, self.nested, offset)
@@ -149,6 +157,8 @@ _REFERENCE_FIELDS: Mapping[CatalogKind, tuple[_ReferenceField, ...]] = {
     CatalogKind.SCHEMA: (
         _ReferenceField("resource", CatalogKind.RESOURCE),
         _ReferenceField("suggested_for", CatalogKind.FORMAT, array=True),
+        _ReferenceField("closure", CatalogKind.RESOURCE, array=True),
+        _ReferenceField("resolver", CatalogKind.RESOURCE, attribute="resource"),
     ),
     CatalogKind.FORMAT: (
         _ReferenceField("importer", CatalogKind.TRANSFORM),
@@ -220,8 +230,13 @@ class _TableOf:
     fields: Mapping[str, _Shape] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class _OptionalShape:
+    shape: _Shape
+
+
 # In a shape, None allows native TOML data of any shape.
-_Shape: TypeAlias = type | tuple[type, ...] | _ArrayOf | _TableOf | None
+_Shape: TypeAlias = type | tuple[type, ...] | _ArrayOf | _TableOf | _OptionalShape | None
 _NATIVE_TABLE = _TableOf()
 _NATIVE_ARRAY = _ArrayOf(None)
 _SCALAR_TABLE = _TableOf(_NATIVE_SCALAR_TYPES)
@@ -263,6 +278,10 @@ class _ArgumentTypes:
 
     def _check(self, argument: _Argument) -> Iterator[_Argument]:
         label, value, shape, path, report_misplaced_actions = argument
+        if isinstance(shape, _OptionalShape):
+            if value is None:
+                return
+            shape = shape.shape
         if shape is None:
             if isinstance(value, Mapping):
                 shape = _NATIVE_TABLE
@@ -295,7 +314,10 @@ class _ArgumentTypes:
                 return
             expected = "a tuple" if shape.container is tuple else "an array"
         else:
-            types = shape if isinstance(shape, tuple) else (shape,)
+            types = cast(
+                tuple[type, ...],
+                shape if isinstance(shape, tuple) else (shape,),
+            )
             if isinstance(value, types) and (type(value) is not bool or bool in types):
                 return
             names = ("string" if cls is str else cls.__name__ for cls in types)
@@ -566,6 +588,8 @@ def _refs(
 def _normalize_references(record: _Record) -> None:
     """Check and normalize the record's typed references from the shared table."""
     for reference_field in _REFERENCE_FIELDS.get(record._catalog_kind, ()):
+        if reference_field.attribute is not None:
+            continue
         normalized = {
             path: _ref(
                 cast(_RefInput, value),
@@ -843,17 +867,211 @@ class ResourceRecord(_Record):
             )
 
 
+_BINDING_PRESETS: Mapping[str, str] = {
+    "strict": "STRICT",
+    "lax": "LAX",
+    "namespaced": "NAMESPACED",
+    "lax-namespaced": "LAX_NAMESPACED",
+}
+_BINDING_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "invalid_value": ("drop", "raw"),
+    "unresolved_type": ("error", "generic"),
+    "undeclared_content": ("error", "generic"),
+    "whitespace": ("xsd", "compat"),
+    "namespaces": ("legacy", "strict"),
+    "facets": ("strict", "off"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaBinding:
+    """Declarative XSD binding preset and per-field overrides.
+
+    ``preset`` is ``strict``, ``lax``, ``namespaced``, or ``lax-namespaced``.
+    ``overrides`` keys are :class:`~pyxsd.binding.BindingPolicy` fields and
+    values must be valid for that field. :meth:`to_policy` builds the frozen
+    policy passed to :meth:`pyxsd.Schema.compile`.
+
+    :raises CatalogDefinitionError: The preset or an override is invalid.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    preset: Literal["strict", "lax", "namespaced", "lax-namespaced"] = "namespaced"
+    overrides: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _check_types(self, preset=str, overrides=_TableOf(str))
+        preset = str.__str__(self.preset)
+        if preset not in _BINDING_PRESETS:
+            raise CatalogDefinitionError(
+                "binding preset must be one of strict, lax, namespaced, lax-namespaced",
+                path=("preset",),
+            )
+        normalized: dict[str, str] = {}
+        for raw_key, raw_value in self.overrides.items():
+            key = str.__str__(raw_key)
+            value = str.__str__(raw_value)
+            if key not in _BINDING_FIELDS:
+                raise CatalogDefinitionError(
+                    f"unknown binding override {key!r}; expected keys: "
+                    + ", ".join(_BINDING_FIELDS),
+                    path=("overrides", key),
+                )
+            allowed = _BINDING_FIELDS[key]
+            if value not in allowed:
+                raise CatalogDefinitionError(
+                    f"binding override {key} must be one of {', '.join(allowed)}",
+                    path=("overrides", key),
+                )
+            normalized[key] = value
+        object.__setattr__(self, "preset", preset)
+        object.__setattr__(self, "overrides", MappingProxyType(normalized))
+
+    def to_policy(self) -> BindingPolicy:
+        """Return the :class:`~pyxsd.binding.BindingPolicy` this binding selects."""
+        preset = getattr(ParseModes, _BINDING_PRESETS[self.preset])
+        if not self.overrides:
+            return preset
+        return preset.replace(**dict(self.overrides))
+
+
+def _https_origin(value: str, path: _Path) -> str:
+    """Validate and canonicalize one bare HTTPS origin."""
+    origin = str.__str__(value)
+    message = "origins must contain HTTPS origins without path, query, fragment, or userinfo"
+    if _MALFORMED_URL.search(origin):
+        raise CatalogDefinitionError(message, path=path)
+    try:
+        parts = urlsplit(origin)
+    except ValueError as exc:
+        raise CatalogDefinitionError(message, path=path) from exc
+    authority = _HTTPS_AUTHORITY.fullmatch(parts.netloc)
+    if (
+        parts.scheme.lower() != "https"
+        or authority is None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise CatalogDefinitionError(message, path=path)
+    port = authority["port"]
+    if port is not None and (not _valid_port(port) or int(port) == 0):
+        raise CatalogDefinitionError(message, path=path)
+    ipv6 = authority["ipv6"]
+    if ipv6 is not None:
+        try:
+            IPv6Address(ipv6)
+        except AddressValueError as exc:
+            raise CatalogDefinitionError(message, path=path) from exc
+    host = parts.hostname
+    assert host is not None, "matched HTTPS authority has a host"
+    display = f"[{host}]" if ":" in host else host
+    if port is not None and int(port) != 443:
+        display = f"{display}:{int(port)}"
+    return f"https://{display}"
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaAcquisition:
+    """Declared HTTPS origins and response-byte limit for explicit fetching.
+
+    ``origins`` are canonical bare HTTPS origins and ``max_response_bytes`` is
+    an optional positive response-byte limit. A remote closure needs both for
+    the convenience fetch; inspection alone never fetches.
+
+    :raises CatalogDefinitionError: An origin or response limit is invalid.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    origins: tuple[str, ...] = ()
+    max_response_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        _check_types(
+            self,
+            origins=_ArrayOf(str),
+            max_response_bytes=(int, type(None)),
+        )
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for index, raw in enumerate(self.origins):
+            origin = _https_origin(raw, ("origins", index))
+            if origin in seen:
+                raise CatalogDefinitionError(
+                    f"duplicate acquisition origin {origin!r}",
+                    path=("origins", index),
+                )
+            seen.add(origin)
+            normalized.append(origin)
+        if self.max_response_bytes is not None and self.max_response_bytes <= 0:
+            raise CatalogDefinitionError(
+                "max_response_bytes must be a positive integer",
+                path=("max_response_bytes",),
+            )
+        object.__setattr__(self, "origins", tuple(normalized))
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaResolver:
+    """Declarative location resolver naming one pinned catalog resource.
+
+    ``kind`` is currently ``oasis-xml-catalog``. ``resource`` refers to a
+    resource record whose URL supplies the upstream base URI, or whose local
+    path uses the explicit ``base_uri`` when declared.
+
+    :raises CatalogDefinitionError: The resolver kind or fields are invalid.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    kind: str
+    resource: CatalogRef | str | None = None
+    base_uri: str | None = None
+
+    def __post_init__(self) -> None:
+        _check_types(
+            self,
+            kind=str,
+            resource=(*_REF_TYPES, type(None)),
+            base_uri=_OPTIONAL_TEXT,
+        )
+        kind = str.__str__(self.kind)
+        if kind != "oasis-xml-catalog":
+            raise CatalogDefinitionError(
+                f"unsupported resolver kind {kind!r}; supported kind is oasis-xml-catalog",
+                path=("kind",),
+            )
+        if self.resource is None:
+            raise CatalogDefinitionError("resolver requires a resource", path=("resource",))
+        if isinstance(self.resource, str) and not self.resource.strip():
+            raise CatalogDefinitionError("resource must be a nonblank string", path=("resource",))
+        if isinstance(self.resource, CatalogRef) and self.resource.kind is not CatalogKind.RESOURCE:
+            raise CatalogDefinitionError(
+                "resource must refer to a resource record", path=("resource",)
+            )
+        base_uri = (
+            None
+            if self.base_uri is None
+            else _nonblank_text(self.base_uri, "base_uri", ("base_uri",))
+        )
+        object.__setattr__(self, "kind", kind)
+        object.__setattr__(self, "base_uri", base_uri)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SchemaRecord(_Record):
-    """A schema language and resource, with optional native engine settings.
+    """A schema grammar, ordered resource closure, and direct-compile recipe.
 
     ``language`` is ``xsd``, ``rng``, ``rnc``, ``schematron``, ``nvdl``, or
     ``json-schema``. Reference values take a :class:`CatalogRef` or a string
-    parsed relative to this namespace; ``resource`` refers to a resource and
-    ``suggested_for`` to formats. Lists are accepted for nonblank namespaces
-    and suggested formats. ``engine_settings`` is a mapping whose values may
-    be native arrays or tables; ``extension_data`` maps extension namespaces
-    to native tables. Both are copied and frozen.
+    parsed relative to this namespace; ``resource`` refers to the entry
+    resource and ``suggested_for`` to formats. ``closure`` is the ordered
+    complete resource closure, defaulting to the entry resource alone, and
+    must include the entry resource exactly once. ``binding`` selects an XSD
+    binding policy, ``acquisition`` declares explicit-fetch origins and limits,
+    ``resolver`` names a declarative location resolver, and ``extensions`` may
+    reference the existing declared default extension selection with
+    ``"declared"``. ``engine_settings`` and ``extension_data`` accept native
+    TOML data, copied and frozen.
 
     :raises CatalogIdentityError: An identity part is not a valid token.
     :raises CatalogDefinitionError: A native value violates a schema rule.
@@ -866,6 +1084,11 @@ class SchemaRecord(_Record):
     namespaces: tuple[str, ...] = ()
     engine_settings: Mapping[str, NativeValue] = field(default_factory=dict)
     suggested_for: tuple[CatalogRef, ...] = ()
+    closure: tuple[CatalogRef, ...] | None = None
+    binding: SchemaBinding | None = None
+    acquisition: SchemaAcquisition | None = None
+    resolver: SchemaResolver | None = None
+    extensions: str | None = None
 
     if TYPE_CHECKING:
 
@@ -880,6 +1103,11 @@ class SchemaRecord(_Record):
             namespaces: Sequence[str] = (),
             engine_settings: Mapping[str, NativeInput] = _EMPTY_INPUT,
             suggested_for: Sequence[_RefInput] = (),
+            closure: Sequence[_RefInput] | None = None,
+            binding: SchemaBinding | None = None,
+            acquisition: SchemaAcquisition | None = None,
+            resolver: SchemaResolver | None = None,
+            extensions: str | None = None,
             description: str = "",
             provenance: ManifestProvenance | None = None,
             extension_data: Mapping[str, Mapping[str, NativeInput]] = _EMPTY_INPUT,
@@ -892,6 +1120,11 @@ class SchemaRecord(_Record):
             namespaces=_ArrayOf(str),
             engine_settings=_NATIVE_TABLE,
             suggested_for=_ArrayOf(_REF_TYPES),
+            closure=_OptionalShape(_ArrayOf(_REF_TYPES)),
+            binding=(SchemaBinding, type(None)),
+            acquisition=(SchemaAcquisition, type(None)),
+            resolver=(SchemaResolver, type(None)),
+            extensions=_OPTIONAL_TEXT,
         )
         _Record.__post_init__(self)
         language = str.__str__(self.language)
@@ -900,7 +1133,53 @@ class SchemaRecord(_Record):
                 f"language must be one of {', '.join(_LANGUAGES)}", path=("language",)
             )
         object.__setattr__(self, "language", language)
+        if self.closure is None:
+            object.__setattr__(self, "closure", (self.resource,))
         _normalize_references(self)
+        closure = tuple(cast(tuple[CatalogRef, ...], self.closure))
+        seen: set[CatalogRef] = set()
+        for index, reference in enumerate(closure):
+            if reference in seen:
+                raise CatalogDefinitionError(
+                    f"closure contains duplicate resource {reference}", path=("closure", index)
+                )
+            seen.add(reference)
+        if self.resource not in seen:
+            raise CatalogDefinitionError(
+                "closure must include the schema entry resource exactly once",
+                path=("closure",),
+            )
+        object.__setattr__(self, "closure", closure)
+        if self.binding is not None and language != "xsd":
+            raise CatalogDefinitionError(
+                f"binding is not supported for schema language {language!r}",
+                path=("binding",),
+            )
+        if self.extensions is not None:
+            extension_ref = _nonblank_text(self.extensions, "extensions", ("extensions",))
+            if extension_ref != "declared":
+                raise CatalogDefinitionError(
+                    "extensions must refer to the existing declared default selection as 'declared'",
+                    path=("extensions",),
+                )
+            object.__setattr__(self, "extensions", extension_ref)
+        if self.resolver is not None:
+            resource_ref = _ref(
+                cast(_RefInput, self.resolver.resource),
+                self.namespace,
+                CatalogKind.RESOURCE,
+                "resolver",
+                "resource",
+            )
+            object.__setattr__(
+                self,
+                "resolver",
+                SchemaResolver(
+                    self.resolver.kind,
+                    resource=resource_ref,
+                    base_uri=self.resolver.base_uri,
+                ),
+            )
         object.__setattr__(self, "namespaces", _text_array(self.namespaces, "namespaces"))
         object.__setattr__(self, "engine_settings", _native_table(self.engine_settings))
 

@@ -538,6 +538,11 @@ def test_unknown_record_keys_report_the_allowed_fields(key):
         "namespaces",
         "engine_settings",
         "suggested_for",
+        "closure",
+        "binding",
+        "acquisition",
+        "resolver",
+        "extensions",
     }
 
 

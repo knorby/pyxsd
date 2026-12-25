@@ -112,7 +112,11 @@ __all__ = [
     "ResourceRecord",
     "ResourceUnavailable",
     "ResourceVerificationError",
+    "SchemaAcquisition",
+    "SchemaBinding",
     "SchemaRecord",
+    "SchemaResolver",
+    "SchemaSource",
     "SettingsOverride",
     "SetupCandidate",
     "SetupInstruction",
@@ -218,7 +222,10 @@ if TYPE_CHECKING:
         ProviderRecord,
         RequirementRecord,
         ResourceRecord,
+        SchemaAcquisition,
+        SchemaBinding,
         SchemaRecord,
+        SchemaResolver,
         TransformMode,
         TransformRecord,
         validate_archive_entry,
@@ -232,6 +239,7 @@ if TYPE_CHECKING:
         ResourceOrigin,
         VerifiedResourceStore,
     )
+    from pyxsd.catalog.schema_source import SchemaSource
     from pyxsd.catalog.settings import (
         CatalogLayer,
         CatalogSettings,
@@ -382,7 +390,10 @@ def __getattr__(name: str) -> Any:
         "ProviderRecord",
         "RequirementRecord",
         "ResourceRecord",
+        "SchemaAcquisition",
+        "SchemaBinding",
         "SchemaRecord",
+        "SchemaResolver",
         "TransformMode",
         "TransformRecord",
         "validate_archive_entry",
@@ -390,6 +401,10 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import records
 
         return getattr(records, name)
+    if name == "SchemaSource":
+        from pyxsd.catalog import schema_source
+
+        return schema_source.SchemaSource
     if name == "Catalog":
         from pyxsd.catalog import registry
 

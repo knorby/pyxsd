@@ -50,10 +50,14 @@ from pyxsd.operations import ExtensionInventory
 from pyxsd.schemaless.toml_values import TomlLimits
 
 if TYPE_CHECKING:
+    import os
+
     import pyxsd
     from pyxsd.catalog.extension_resolution import ResolvedExtensions, _ExtensionRef
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.resources import ResolvedResource, VerifiedResourceStore
+    from pyxsd.catalog.schema_source import SchemaSource
+    from pyxsd.remote import RemoteResourcePolicy
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = ["Catalog"]
@@ -325,6 +329,43 @@ class Catalog:
                 self, policy, store=store, fetch_mode=FetchMode.ON_DEMAND
             )
         return ResourceFetcher(policy).fetch(refs, refresh=refresh)
+
+    def schema_source(
+        self,
+        ref: str | CatalogRef | CatalogId,
+        *,
+        cache_root: str | os.PathLike[str] | None = None,
+        remote_policy: RemoteResourcePolicy | None = None,
+    ) -> SchemaSource:
+        """Return an immutable declarative schema source for a schema record.
+
+        ``ref`` follows :meth:`resolve` and must name a
+        :class:`~pyxsd.catalog.SchemaRecord`. Reading the source's declarative
+        fields performs no I/O, fetch, supplier import, or compilation beyond
+        resolving the caller's explicit cache root. ``cache_root`` selects the
+        verified resource store root and ``remote_policy`` may narrow declared
+        acquisition origins and response limits for an explicit fetch or
+        offline compile.
+
+        :raises KeyError: ``ref`` names no record or alias target.
+        :raises CatalogIdentityError: ``ref`` is relative or malformed.
+        :raises CatalogDefinitionError: ``ref`` is not a schema record.
+        :raises TypeError: ``cache_root`` or ``remote_policy`` has an invalid
+            type.
+        """
+        from pyxsd.catalog.schema_source import _new_schema_source
+
+        target = self.resolve(ref)
+        if not isinstance(target, SchemaRecord):
+            raise CatalogDefinitionError(
+                f"schema_source target {target.id} must be a schema record"
+            )
+        return _new_schema_source(
+            self,
+            target,
+            cache_root=cache_root,
+            remote_policy=remote_policy,
+        )
 
     def methods_for(
         self,

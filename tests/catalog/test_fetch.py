@@ -268,3 +268,28 @@ def test_bulk_fetch_checks_remote_boundary_but_allows_custom_local(tmp_path, sto
     assert catalog.fetch([SECOND], store, custom, refresh=refresh)[0].read_bytes() == XSD
     with pytest.raises(TypeError, match="CustomPolicy"):
         catalog.fetch([REF], store, custom, refresh=refresh)
+
+
+def test_schema_source_fetch_verifies_closure_order_and_reuses_cache(tmp_path):
+    schema = (
+        '[schemas.root]\nrevision = "1"\nlanguage = "xsd"\n'
+        'resource = "resource/root@1"\n'
+        'closure = ["resource/root@1", "resource/second@1"]\n'
+        'acquisition = { origins = ["https://a.example"], max_response_bytes = 1048576 }\n'
+    )
+    catalog = load_catalog(tmp_path, entry("root", url=ROOT), entry("second", url=TYPES), schema)
+    transport = Transport({ROOT: response(ROOT, XSD), TYPES: response(TYPES, XSD)})
+    host = RemoteResourcePolicy(
+        transport=transport, resolver=Resolver(), allowed_origins=["https://a.example"]
+    )
+    source = catalog.schema_source(SCHEMA, cache_root=tmp_path / "schema-cache", remote_policy=host)
+    views = source.fetch()
+    assert [str(view.record_id) for view in views] == [REF, SECOND]
+    assert transport.requests == [ROOT, TYPES]
+    source.fetch()
+    assert transport.requests == [ROOT, TYPES]
+    source.fetch(refresh=True)
+    assert transport.requests == [ROOT, TYPES, ROOT, TYPES]
+    schema_obj = source.compile()
+    assert transport.requests == [ROOT, TYPES, ROOT, TYPES]
+    assert not schema_obj.report.has_errors

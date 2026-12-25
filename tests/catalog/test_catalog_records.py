@@ -73,6 +73,11 @@ IDENTITY = ("example.local", "record", "1")
                 "namespaces",
                 "engine_settings",
                 "suggested_for",
+                "closure",
+                "binding",
+                "acquisition",
+                "resolver",
+                "extensions",
             ],
         ),
         (
@@ -465,7 +470,7 @@ def test_schema_normalizes_reference_values_and_sequences(baselines):
         CatalogRef.parse("format/doc", default_namespace=record.namespace),
     )
     resource = CatalogRef.parse("catalog:remote/resource/file@1")
-    assert replace(record, resource=resource).resource is resource
+    assert replace(record, resource=resource, closure=None).resource is resource
     assert record.resource == CatalogRef.parse(
         "resource/file@1", default_namespace=record.namespace
     )

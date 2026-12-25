@@ -22,6 +22,7 @@ from pyxsd.catalog.extensions import (
 )
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef, _token
 from pyxsd.catalog.records import (
+    _BINDING_FIELDS,
     ActionInput,
     ActionSpec,
     CatalogRecord,
@@ -34,7 +35,10 @@ from pyxsd.catalog.records import (
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
+    SchemaAcquisition,
+    SchemaBinding,
     SchemaRecord,
+    SchemaResolver,
     TransformMode,
     TransformRecord,
     _freeze_extensions,
@@ -544,11 +548,115 @@ def _record(
         values["remediation"] = _remediation(table["remediation"], _pointer(pointer, "remediation"))
     if record_type is TransformRecord and "modes" in table:
         values["modes"] = _modes(table["modes"], _pointer(pointer, "modes"), namespace)
+    if record_type is SchemaRecord:
+        if "binding" in table:
+            values["binding"] = _schema_binding(table["binding"], _pointer(pointer, "binding"))
+        if "acquisition" in table:
+            values["acquisition"] = _schema_acquisition(
+                table["acquisition"], _pointer(pointer, "acquisition")
+            )
+        if "resolver" in table:
+            values["resolver"] = _schema_resolver(table["resolver"], _pointer(pointer, "resolver"))
     # Dynamic keys and required arguments were checked against the selected
     # dataclass; its constructor still validates every supplied value.
     construct: Callable[..., CatalogRecord] = record_type
     with _at(pointer):
         return construct(namespace, name, revision, provenance=provenance, **values)
+
+
+def _schema_binding(value: NativeTomlValue, pointer: str) -> SchemaBinding:
+    table = _table(value, pointer)
+    _reject_unknown(table, ("preset", *_BINDING_FIELDS), pointer)
+    preset = (
+        _text(table["preset"], "preset", _pointer(pointer, "preset"))
+        if "preset" in table
+        else "namespaced"
+    )
+    overrides: dict[str, str] = {}
+    for key, item in table.items():
+        if key == "preset":
+            continue
+        field_pointer = _pointer(pointer, key)
+        text = _text(item, key, field_pointer)
+        allowed = _BINDING_FIELDS[key]
+        if text not in allowed:
+            raise CatalogDefinitionError(
+                f"binding override {key} must be one of {', '.join(allowed)}",
+                pointer=field_pointer,
+                path=(key,),
+            )
+        overrides[key] = text
+    try:
+        return SchemaBinding(
+            cast(
+                Literal["strict", "lax", "namespaced", "lax-namespaced"],
+                preset,
+            ),
+            overrides,
+        )
+    except CatalogDefinitionError as error:
+        raise CatalogDefinitionError(
+            error.message,
+            pointer=_pointer(pointer, *error.path),
+            path=error.path,
+        ) from error
+
+
+def _schema_acquisition(value: NativeTomlValue, pointer: str) -> SchemaAcquisition:
+    table = _table(value, pointer)
+    _reject_unknown(table, ("origins", "max_response_bytes"), pointer)
+    origins: list[str] = []
+    if "origins" in table:
+        origins_pointer = _pointer(pointer, "origins")
+        for index, item in enumerate(_array(table["origins"], origins_pointer)):
+            origins.append(_text(item, f"origins[{index}]", _pointer(origins_pointer, index)))
+    max_response: int | None = None
+    if "max_response_bytes" in table:
+        max_pointer = _pointer(pointer, "max_response_bytes")
+        raw_max = table["max_response_bytes"]
+        if type(raw_max) is not int:
+            raise CatalogDefinitionError(
+                "max_response_bytes must be a positive integer",
+                pointer=max_pointer,
+                path=("max_response_bytes",),
+            )
+        max_response = raw_max
+    try:
+        return SchemaAcquisition(tuple(origins), max_response)
+    except CatalogDefinitionError as error:
+        raise CatalogDefinitionError(
+            error.message,
+            pointer=_pointer(pointer, *error.path),
+            path=error.path,
+        ) from error
+
+
+def _schema_resolver(value: NativeTomlValue, pointer: str) -> SchemaResolver:
+    table = _table(value, pointer)
+    _reject_unknown(table, ("kind", "resource", "base_uri"), pointer)
+    kind = _text(
+        _required(table, "kind", pointer),
+        "kind",
+        _pointer(pointer, "kind"),
+    )
+    resource = (
+        _text(table["resource"], "resource", _pointer(pointer, "resource"))
+        if "resource" in table
+        else None
+    )
+    base_uri = (
+        _text(table["base_uri"], "base_uri", _pointer(pointer, "base_uri"))
+        if "base_uri" in table
+        else None
+    )
+    try:
+        return SchemaResolver(kind, resource=resource, base_uri=base_uri)
+    except CatalogDefinitionError as error:
+        raise CatalogDefinitionError(
+            error.message,
+            pointer=_pointer(pointer, *error.path),
+            path=error.path,
+        ) from error
 
 
 def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[TransformMode, ...]:

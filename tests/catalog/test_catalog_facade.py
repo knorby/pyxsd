@@ -23,6 +23,7 @@ from pyxsd.catalog import (
     registry,
     release,
     resources,
+    schema_source,
     settings,
     sources,
 )
@@ -106,11 +107,15 @@ EXPORTS = {
         "ProviderRecord",
         "RequirementRecord",
         "ResourceRecord",
+        "SchemaAcquisition",
+        "SchemaBinding",
         "SchemaRecord",
+        "SchemaResolver",
         "TransformMode",
         "TransformRecord",
         "validate_archive_entry",
     ),
+    schema_source: ("SchemaSource",),
     formulas: ("ResolvedFormula", "resolve_formula"),
     registry: ("Catalog",),
     resources: (
