@@ -139,12 +139,11 @@ class ResolvedExtensions:
 
     ``collections`` contains approved, effective claims in composition order;
     ``claims`` also includes inactive and blocked claims. ``inventory`` is a
-    data-only projection of the effective claims. ``owners`` lists the
-    profile and applicable implementation revisions in policy order;
-    ``implementations`` preserves the full alternative path.
-    Workflow selections identify the validating ``action`` and any
-    ``overlay_sha256``. Direct selections have no owners or action. This
-    value is descriptive; it cannot authorize execution in another catalog.
+    data-only projection of the effective claims. ``owners`` lists the profile
+    owners in policy order. Workflow selections identify the validating
+    ``action`` and any ``overlay_sha256``. Direct selections have no owners or
+    action. This value is descriptive; it cannot authorize execution in another
+    catalog.
     """
 
     target: CatalogId
@@ -156,7 +155,6 @@ class ResolvedExtensions:
     owners: tuple[CatalogId, ...] = ()
     action: str | None = None
     overlay_sha256: str | None = None
-    implementations: tuple[CatalogId, ...] = ()
 
 
 def _policy(value: _PolicyInput) -> ExtensionPolicy:
@@ -228,18 +226,8 @@ def _action_schema(catalog: Catalog, profile: ProfileRecord, action: ActionSpec)
     return cast(SchemaRecord, catalog.resolve(ref))
 
 
-def _workflow_owners(
-    catalog: Catalog, profile: ProfileRecord, implementations: tuple[CatalogId, ...]
-) -> tuple[CatalogRecord, ...]:
-    """Return the profile owners for a validation workflow.
-
-    Route selection no longer nests authored implementation chains, so only
-    the profile itself owns extension selections.
-    """
-    if implementations:
-        raise CatalogDefinitionError(
-            "extension selection paths are declared on profiles, not execution chains"
-        )
+def _workflow_owners(profile: ProfileRecord) -> tuple[CatalogRecord, ...]:
+    """Return the profile owners for a validation workflow."""
     return (profile,)
 
 
@@ -263,7 +251,7 @@ def _workflow(
         actions, action=scope.action if scope.action in actions else None, binding=scope.action
     )
     target = _action_schema(catalog, profile, action)
-    owners = _workflow_owners(catalog, base, scope.implementations)
+    owners = _workflow_owners(base)
     layers = []
     for owner in owners:
         by_action: dict[str, ExtensionPolicy] = {}
@@ -360,7 +348,7 @@ def _source_reason(
     if grant.target != target or grant.resource != resource:
         return "effective target or grammar provenance differs from the grant"
     if grant.collection != collection:
-        return "collection source, implementation, or inventory differs from the grant"
+        return "collection source, supplier revision, or inventory differs from the grant"
     if grant.factory is None:
         if collection.provenance not in catalog._installed_manifests:
             return "collection was not declared by an installed source"
@@ -942,7 +930,6 @@ def _resolve_selection(
         owners=owners,
         action=action,
         overlay_sha256=overlay_digest,
-        implementations=tuple(ref.implementations) if isinstance(ref, ExtensionScope) else (),
     ), factories
 
 

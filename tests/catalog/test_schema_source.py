@@ -6,11 +6,11 @@ import importlib
 import importlib.resources
 import tomllib
 import zipfile
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields, replace
 from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -21,6 +21,7 @@ from pyxsd.catalog import (
     Catalog,
     CatalogDefinitionError,
     CatalogRef,
+    CatalogSettings,
     ExtensionGrant,
     FileCatalogSource,
     ManifestReader,
@@ -1235,13 +1236,13 @@ def _zip_bytes(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def _rect_builder(*, extra: bool = False) -> Extensions:
+def _rect_builder(*, extra: bool = False, value: int = 42) -> Extensions:
     extensions = Extensions(collection="demo:svg", revision="1")
 
     class RectMixin:
         @operation
         def area(self) -> int:
-            return 42
+            return value
 
         if extra:
 
@@ -1253,9 +1254,11 @@ def _rect_builder(*, extra: bool = False) -> Extensions:
     return extensions
 
 
-XSD_RECT = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+XSD_RECT = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+    xmlns:vc="http://www.w3.org/2007/XMLSchema-versioning">
   <xs:complexType name="Rect"/>
   <xs:element name="root" type="Rect"/>
+  <xs:element name="only11" type="xs:string" vc:minVersion="1.1"/>
 </xs:schema>
 """
 
@@ -1682,21 +1685,59 @@ def _cache_catalog(
     return catalog, directory
 
 
+def _clone_catalog(catalog: Catalog, *, records: dict | None = None, **overrides) -> Catalog:
+    clone = object.__new__(Catalog)
+    for field in fields(Catalog):
+        if field.name == "records" and records is not None:
+            value = MappingProxyType(records)
+        else:
+            value = overrides.get(field.name, getattr(catalog, field.name))
+        object.__setattr__(clone, field.name, value)
+    return clone
+
+
+def _clone_with_schema(catalog: Catalog, **changes) -> Catalog:
+    schema = catalog.get(CACHE_SCHEMA_ID)
+    assert isinstance(schema, SchemaRecord)
+    updated = replace(schema, **changes)
+    records = dict(catalog.records)
+    records[updated.id] = updated
+    return _clone_catalog(catalog, records=records)
+
+
+def _clone_with_extra_closure(catalog: Catalog) -> Catalog:
+    schema = catalog.get(CACHE_SCHEMA_ID)
+    assert isinstance(schema, SchemaRecord)
+    entry = catalog.get("catalog:demo/resource/entry@1")
+    extra = replace(entry, name="extra")
+    updated = replace(
+        schema,
+        closure=(*schema.closure, CatalogRef.parse("catalog:demo/resource/extra@1")),
+    )
+    records = dict(catalog.records)
+    records[extra.id] = extra
+    records[updated.id] = updated
+    return _clone_catalog(catalog, records=records)
+
+
 @pytest.fixture
 def schema_sources(tmp_path):
     shared_cache = tmp_path / "shared-cache"
-    base_catalog, _ = _cache_catalog(tmp_path, "base")
-    other_resolver_catalog, _ = _cache_catalog(
-        tmp_path, "other-resolver", resolver_base="https://b.example/schema/catalog.xml"
+    base_catalog, directory = _cache_catalog(tmp_path, "base")
+    other_resolver_catalog = _clone_with_schema(
+        base_catalog,
+        resolver=SchemaResolver(
+            "oasis-xml-catalog",
+            resource="resource/catalog@1",
+            base_uri="https://b.example/schema/catalog.xml",
+        ),
     )
-    other_extension_catalog, _ = _cache_catalog(tmp_path, "other-extension", extra_extension=True)
-    other_engine_catalog, _ = _cache_catalog(
-        tmp_path, "other-engine", engine_settings='{ xsd_version = "1.0" }'
+    other_extension_catalog = Catalog.load(
+        [FileCatalogSource(directory / "catalog.toml")],
+        extension_grants=(
+            ExtensionGrant(base_catalog, EXT_KEY, factory=lambda: _rect_builder(value=7)),
+        ),
     )
-    other_binding_catalog, _ = _cache_catalog(
-        tmp_path, "other-binding", binding='{ preset = "lax", facets = "off" }'
-    )
-    other_revision_catalog, _ = _cache_catalog(tmp_path, "other-revision", revision="2")
     return SimpleNamespace(
         base=base_catalog.schema_source(CACHE_SCHEMA_ID, cache_root=shared_cache),
         base_catalog=base_catalog,
@@ -1706,16 +1747,13 @@ def schema_sources(tmp_path):
         other_extension=other_extension_catalog.schema_source(
             CACHE_SCHEMA_ID, cache_root=shared_cache
         ),
-        other_engine=other_engine_catalog.schema_source(CACHE_SCHEMA_ID, cache_root=shared_cache),
-        other_binding=other_binding_catalog.schema_source(CACHE_SCHEMA_ID, cache_root=shared_cache),
-        other_revision=other_revision_catalog.schema_source(
-            "catalog:demo/schema/cached@2", cache_root=shared_cache
-        ),
     )
 
 
 def test_compile_cache_key_includes_resolver_and_extension_identity(schema_sources):
     base = schema_sources.base.compile()
+    assert schema_sources.other_resolver.record.provenance == schema_sources.base.record.provenance
+    assert schema_sources.other_extension.record.provenance == schema_sources.base.record.provenance
     assert schema_sources.base.compile() is base
     assert schema_sources.base.compile(fresh=True) is not base
     assert schema_sources.other_resolver.compile() is not base
@@ -1724,21 +1762,67 @@ def test_compile_cache_key_includes_resolver_and_extension_identity(schema_sourc
 
 
 def test_compile_cache_key_separates_each_identity_component(schema_sources, tmp_path):
-    base = schema_sources.base.compile()
+    base_source = schema_sources.base
+    base = base_source.compile()
     other_cache = schema_sources.base_catalog.schema_source(
         CACHE_SCHEMA_ID, cache_root=tmp_path / "other-cache"
     )
     assert other_cache.compile() is not base
-    assert schema_sources.base.compile(allow_network=True) is not base
-    assert schema_sources.other_engine.compile() is not base
-    assert schema_sources.other_binding.compile() is not base
-    assert schema_sources.other_revision.compile() is not base
-    declared = schema_sources.base.compile(extensions="declared")
+    assert base_source.compile(allow_network=True) is not base
+
+    engine_catalog = _clone_with_schema(
+        schema_sources.base_catalog, engine_settings={"xsd_version": "1.0"}
+    )
+    engine_source = engine_catalog.schema_source(
+        CACHE_SCHEMA_ID, cache_root=base_source._cache_root
+    )
+    assert engine_source.record.provenance == base_source.record.provenance
+    engine_schema = engine_source.compile()
+    assert engine_schema is not base
+    assert not base.parse(StringIO("<only11>x</only11>")).report.has_errors
+    assert engine_schema.parse(StringIO("<only11>x</only11>")).report.has_errors
+
+    binding_catalog = _clone_with_schema(
+        schema_sources.base_catalog,
+        binding=SchemaBinding("lax", {"facets": "off"}),
+    )
+    binding_source = binding_catalog.schema_source(
+        CACHE_SCHEMA_ID, cache_root=base_source._cache_root
+    )
+    assert binding_source.record.provenance == base_source.record.provenance
+    assert binding_source.compile() is not base
+
+    revision_catalog = _clone_with_schema(schema_sources.base_catalog, revision="2")
+    revision_source = revision_catalog.schema_source(
+        "catalog:demo/schema/cached@2", cache_root=base_source._cache_root
+    )
+    assert revision_source.record.provenance == base_source.record.provenance
+    assert revision_source.compile() is not base
+
+    closure_catalog = _clone_with_extra_closure(schema_sources.base_catalog)
+    closure_source = closure_catalog.schema_source(
+        CACHE_SCHEMA_ID, cache_root=base_source._cache_root
+    )
+    assert closure_source.record.provenance == base_source.record.provenance
+    assert closure_source.compile() is not base
+
+    declared = base_source.compile(extensions="declared")
     assert schema_sources.other_extension.compile(extensions="declared") is not declared
-    assert schema_sources.base.compile(extensions="declared") is declared
-    off = schema_sources.base.compile(extension_policy="off")
-    assert schema_sources.base.compile(extension_policy="off") is off
-    assert schema_sources.base.compile(extension_policy=ExtensionPolicy()) is not base
+    restricted_catalog = _clone_catalog(
+        schema_sources.base_catalog,
+        settings=CatalogSettings(extension_policy=ExtensionPolicy(collections=())),
+    )
+    restricted_source = restricted_catalog.schema_source(
+        CACHE_SCHEMA_ID, cache_root=base_source._cache_root
+    )
+    assert restricted_source.record.provenance == base_source.record.provenance
+    restricted_schema = restricted_source.compile(extensions="declared")
+    assert restricted_schema is not declared
+    assert not restricted_schema.parse(StringIO("<root/>")).methods_at("/root").operations
+    assert base_source.compile(extensions="declared") is declared
+    off = base_source.compile(extension_policy="off")
+    assert base_source.compile(extension_policy="off") is off
+    assert base_source.compile(extension_policy=ExtensionPolicy()) is not base
 
 
 def test_oasis_resolver_local_child_catalog_and_catalog_id_target(tmp_path):
@@ -1891,31 +1975,68 @@ def test_compile_cache_key_separates_extension_suppliers(tmp_path):
     assert second_schema.parse(StringIO("<root/>")).root.area() == 7
 
 
-def test_local_parse_capacity_uses_computed_store_capacity(tmp_path):
-    from pyxsd.catalog.schema_source import _SchemaResourcePolicy
+def _patch_default_source_limit(monkeypatch, limit: int) -> None:
+    from pyxsd.catalog import schema_source as schema_source_module
 
-    capacity = ResourceLimits().source_bytes + 1024
+    real = ResourceLimits
+
+    def small_limits(*args, **kwargs):
+        if not args:
+            kwargs.setdefault("source_bytes", limit)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(schema_source_module, "ResourceLimits", small_limits)
+
+
+def test_local_parse_capacity_end_to_end_for_declared_local_asset(tmp_path, monkeypatch):
+    _patch_default_source_limit(monkeypatch, 512)
+    content = SIMPLE_XSD.replace(b"</xs:schema>", b"<!--" + b"x" * 700 + b"--></xs:schema>")
+    assert len(content) > 512
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
         HEADER
-        + resource_block("entry", path="entry.xsd", content=SIMPLE_XSD, byte_size=capacity)
+        + resource_block("entry", path="entry.xsd", content=content, byte_size=len(content))
         + schema_block(),
         encoding="utf-8",
     )
+    (tmp_path / "entry.xsd").write_bytes(content)
     catalog = Catalog.load([FileCatalogSource(manifest)])
     source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
-    closure = source.closure
-    effective, limits = source._effective_remote_policy(closure, require_acquisition=False)
-    assert limits.source_bytes == capacity
-    store = VerifiedResourceStore(ResourceCache(tmp_path / "store-cache"), limits)
-    policy = _SchemaResourcePolicy(
-        catalog,
-        effective,
-        store=store,
-        closure=closure,
-        schema_id=source.record.id,
+    schema = source.compile()
+    assert not schema.parse(StringIO("<root>ok</root>")).report.has_errors
+
+
+def test_mixed_remote_local_capacity_end_to_end_for_declared_local_asset(tmp_path, monkeypatch):
+    _patch_default_source_limit(monkeypatch, 512)
+    local_content = SIMPLE_XSD.replace(b"</xs:schema>", b"<!--" + b"x" * 700 + b"--></xs:schema>")
+    assert len(local_content) > len(SIMPLE_XSD)
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block(
+            "entry",
+            path="entry.xsd",
+            content=local_content,
+            byte_size=len(local_content),
+        )
+        + resource_block("remote", url=ROOT_URL, content=SIMPLE_XSD)
+        + schema_block(
+            closure='["resource/entry@1", "resource/remote@1"]',
+            acquisition=(
+                f'{{ origins = ["https://a.example"], max_response_bytes = {len(SIMPLE_XSD)} }}'
+            ),
+        ),
+        encoding="utf-8",
     )
-    assert policy._local_parse_policy.limits.response_bytes == capacity
+    (tmp_path / "entry.xsd").write_bytes(local_content)
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    source.fetch()
+    assert transport.requests == [ROOT_URL]
+    schema = source.compile()
+    assert not schema.parse(StringIO("<root>ok</root>")).report.has_errors
 
 
 @pytest.mark.parametrize(

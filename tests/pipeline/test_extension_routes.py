@@ -226,7 +226,6 @@ def test_repeated_sibling_rows_are_deduplicated_by_scope(tmp_path):
     )
     assert len(rows) == 1
     assert rows[0].action == "check"
-    assert rows[0].implementations == ()
 
 
 def test_on_demand_selected_route_requires_explicit_fetch(tmp_path, monkeypatch):

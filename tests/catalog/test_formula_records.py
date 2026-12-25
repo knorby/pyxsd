@@ -28,7 +28,6 @@ from pyxsd.catalog import (
     CatalogRef,
     CatalogSettings,
     ExtensionGrant,
-    ExtensionScope,
     FormulaPreflight,
     FormulaRecord,
     ManifestOffer,
@@ -1595,13 +1594,6 @@ setup = { summary = "Install extra" }
     assert [
         candidate.requirement_id for candidate in preflight.check(ref("formula", "f")).candidates
     ] == [ref("requirement", "req1")]
-    scope = ExtensionScope(
-        CatalogId.parse(ref("profile", "p")),
-        "check",
-        (CatalogId.parse(ref("transform", "t")),),
-    )
-    with pytest.raises(CatalogDefinitionError, match="declared on profiles"):
-        catalog.extension_selection(scope)
     lock = CatalogLock.create(catalog, ref("profile", "p"))
     assert json.loads(lock.to_json())["extensions"]
     assert lock.update(catalog).changes == ()

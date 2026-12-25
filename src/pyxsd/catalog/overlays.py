@@ -295,14 +295,11 @@ class ExtensionScope:
 
     ``profile`` is the canonical profile ID or an overlay applied to that
     profile. ``action`` names a validate action, a bind action, or a unique
-    binding port. A bind resolves back to its validate action. ``implementations``
-    optionally lists the chosen implementation and its nested steps from
-    outermost to innermost; sibling alternatives are resolved separately.
+    binding port. A bind resolves back to its validate action.
     """
 
     profile: CatalogId | ResolvedProfile
     action: str
-    implementations: tuple[CatalogId, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, init=False)

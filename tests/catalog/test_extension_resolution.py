@@ -678,7 +678,6 @@ def test_no_factory_runs_when_the_collection_has_no_enabled_behavior():
         "overlay",
         "same-overlay",
         "other-action",
-        "path",
         None,
     ],
 )
@@ -712,12 +711,10 @@ def test_profile_policy_is_scoped_to_its_profile_action(problem):
         ).apply(catalog.get(profile))
     if problem == "same-overlay":
         profile = ProfileOverlay(profile, (), overlay_id="noop").apply(catalog.get(profile))
-    path = (CatalogId.parse(PROFILE),) if problem == "path" else ()
-    scope = ExtensionScope(profile, "doc" if problem != "other-action" else "other-check", path)
+    scope = ExtensionScope(profile, "doc" if problem != "other-action" else "other-check")
     if problem in (None, "same-overlay"):
         selected = catalog.extension_selection(scope)
         assert tuple(map(str, selected.owners)) == (PROFILE,)
-        assert selected.implementations == ()
         assert selected.action == "check"
         assert selected.policy.collections == (KEY,)
     elif problem == "other-action":
@@ -730,7 +727,6 @@ def test_profile_policy_is_scoped_to_its_profile_action(problem):
             match={
                 "binding": "incompatible",
                 "overlay": "changes",
-                "path": "execution chains",
             }[problem],
         ):
             catalog.extensions_for(scope)

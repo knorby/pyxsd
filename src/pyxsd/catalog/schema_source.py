@@ -61,9 +61,19 @@ class SchemaSource:
 
     Construction and attribute inspection perform no I/O, fetch, supplier
     import, or schema compilation. :meth:`fetch` explicitly acquires the
-    declared closure from verified local, package, or cached remote bytes;
-    :meth:`compile` compiles XSD offline under the declared binding and never
-    degrades to the network.
+    declared closure from verified local, package, or cached remote bytes.
+
+    :meth:`compile` compiles the declared grammar offline under its binding,
+    engine settings, resolver, and extension policy, without degrading to the
+    network. It supports XSD and RELAX NG XML or compact grammars, builds a
+    declarative ``oasis-xml-catalog`` resolver from the closure resource URL or
+    declared local ``base_uri``, defaults to grammar-only compilation, and
+    accepts explicit ``extensions="declared"`` activation or
+    ``extension_policy="off"`` grammar-only override. Successful compilations
+    are cached per process by schema, closure, cache root, acquisition mode,
+    binding, resolver, extension selection/policy, and remote-policy identity;
+    ``fresh=True`` recompiles, and private caller extension builders bypass the
+    shared cache.
     """
 
     _catalog: Catalog
@@ -598,7 +608,6 @@ def _selection_key(catalog: Catalog, selection: ResolvedExtensions) -> tuple[obj
         tuple(str(owner) for owner in resolved.owners),
         resolved.action,
         resolved.overlay_sha256,
-        tuple(str(item) for item in resolved.implementations),
     )
 
 

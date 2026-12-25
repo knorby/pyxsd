@@ -575,10 +575,10 @@ def test_to_manifest_stable_across_hash_seeds():
 
 
 def test_inventory_fragment_composed_in_standard_toml_table_syntax(tmp_path):
-    generated = build_inventory_builder("pyxsd.official:svg", "1").describe()
+    generated = build_inventory_builder("pyxsd-catalog:svg", "1").describe()
     fragment = generated.to_manifest()
     text = (
-        base_records(namespace="pyxsd.official")
+        base_records(namespace="pyxsd-catalog")
         + '\n[extensions."pyxsd.bindings.v1"]\n'
         + '[[extensions."pyxsd.bindings.v1".collections]]\n'
         + 'name = "svg"\nrevision = "1"\ntarget = "schema/s@1"\nbinding = "xsd"\n'
@@ -588,7 +588,7 @@ def test_inventory_fragment_composed_in_standard_toml_table_syntax(tmp_path):
     )
     (tmp_path / "svg.toml").write_text(text, encoding="utf-8")
     catalog = Catalog.load([FileCatalogSource(tmp_path)])
-    result = catalog.methods_for("catalog:pyxsd.official/schema/s@1")
+    result = catalog.methods_for("catalog:pyxsd-catalog/schema/s@1")
     assert result == generated
     assert result.to_manifest() == fragment
 

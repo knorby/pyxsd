@@ -365,12 +365,10 @@ def _profile_extensions(
     catalog: Catalog,
     profile: ProfileRecord | ResolvedProfile,
     extension_policy: _PolicyInput,
-    path: tuple[CatalogId, ...] = (),
 ) -> tuple[ResolvedExtensions, ...]:
     """Resolve each validation action once, targeting workflow-wide choices by grammar."""
     record, ref = _canonical_profile(profile)
-    owners = (record.id, *path)
-    declared = any(catalog.extension_index.selections_for(owner) for owner in owners)
+    declared = bool(catalog.extension_index.selections_for(record.id))
     host = catalog.settings.extension_policy
     if not declared and extension_policy is None and host is None:
         return ()
@@ -402,7 +400,7 @@ def _profile_extensions(
             f"extension selection has no matching validation action for {', '.join(sorted(unmatched))}"
         )
     for action, target, binding, candidates, available, matches in resolved_actions:
-        scope = ExtensionScope(ref, action.id, path)
+        scope = ExtensionScope(ref, action.id)
         policy = request
         declared_restrictions = False
         if requested:

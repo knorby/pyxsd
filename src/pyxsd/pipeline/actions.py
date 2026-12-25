@@ -884,7 +884,7 @@ class _ProfileActions:
 
             profile_ref = self.profile if row.overlay_sha256 is not None else row.owners[0]
             builder = catalog.extensions_for(
-                ExtensionScope(profile_ref, action_id, row.implementations),
+                ExtensionScope(profile_ref, action_id),
                 extension_policy=row.policy,
             )
         self._extension_builders[action_id] = builder
