@@ -1,12 +1,16 @@
 """Extension evidence follows the selected workflow and its dependencies."""
 
 import json
-import shutil
 import tomllib
 from hashlib import sha256
 
 import pytest
-from tests.catalog.test_extension_inventory import DIGEST, collection_entry, manifest_text
+from tests.catalog.test_extension_inventory import (
+    BASE_TABLES,
+    DIGEST,
+    collection_entry,
+    envelope_toml,
+)
 
 from pyxsd import ExtensionPolicy, Extensions, operation, validation_rule
 from pyxsd.catalog import (
@@ -18,7 +22,6 @@ from pyxsd.catalog import (
     CatalogSettings,
     ExtensionGrant,
     FileCatalogSource,
-    FormulaPreflight,
     ProfileOverlay,
     ResourceCache,
     VerifiedResourceStore,
@@ -36,9 +39,10 @@ TARGET = "catalog:demo/schema/s@1"
 OTHER_TARGET = "catalog:demo/schema/other@1"
 KEY = "demo:svg@1"
 OTHER_KEY = "demo:other@1"
-FIRST = "catalog:demo/implementation/i@1"
-SECOND = "catalog:demo/implementation/second@1"
-CHILD = "catalog:demo/implementation/child@1"
+TRANSFORM = "catalog:demo/transform/t@1"
+FIRST = TRANSFORM
+SECOND = TRANSFORM
+CHILD = TRANSFORM
 SECOND_KEY = "demo:alternate@1"
 DATA = "catalog:demo/resource/extension-data@1"
 REQUIREMENT = "catalog:demo/requirement/extension-data@1"
@@ -95,6 +99,16 @@ def action_selection(owner, action, keys, **policy):
     return {"owner": owner, "action": action, "policy": {"collections": list(keys), **policy}}
 
 
+BASE = (
+    BASE_TABLES[: BASE_TABLES.index("[implementations.i]")]
+    + BASE_TABLES[BASE_TABLES.index("[requirements.req1]") :]
+)
+
+
+def manifest_text(payload: dict | None = None, *, namespace: str = "demo") -> str:
+    return envelope_toml(namespace=namespace, payload=payload) + "\n" + BASE
+
+
 def make_catalog(
     tmp_path,
     *,
@@ -105,8 +119,6 @@ def make_catalog(
     revised=False,
     remote_grammar=False,
     defaults=(),
-    mixed=False,
-    external_alternative=False,
     other_collection=False,
     edit=None,
     overrides=(),
@@ -136,29 +148,15 @@ def make_catalog(
     text = manifest_text(payload).replace(DIGEST, sha256(XSD.encode()).hexdigest())
     text = text.replace('representation = "xdm-map"', 'representation = "xdm-document"')
     text = text.replace("[formulas.f]\n", '[formulas.f]\nprofile = "profile/p@1"\n')
-    text = text.replace(
-        'steps = ["transform/t@1"]',
-        'steps = ["transform/t@1"]\nmodes = [{transport = "in-process"}]',
-    )
     if remote_grammar:
         text = text.replace('path = "schema.xsd"', 'url = "https://example.invalid/schema.xsd"')
+    text = text.replace(
+        "[formulas.f]\n",
+        '[formats.nested-in]\nrevision = "1"\nrepresentation = "xdm-document"\n\n'
+        '[formulas.nested]\nrevision = "1"\ninput = "format/data@1"\noutput = "format/data@1"\n\n'
+        "[formulas.f]\n",
+    )
     text += f"""
-[formulas.nested]
-revision = "1"
-input = "format/data@1"
-output = "format/data@1"
-
-[implementations.child]
-revision = "1"
-formula = "formula/nested@1"
-steps = ["transform/t@1"]
-modes = [{{transport = "in-process"}}]
-
-[implementations.second]
-revision = "1"
-formula = "formula/f@1"
-steps = ["implementation/child@1"]
-
 [resources.extension-data]
 revision = "1"
 url = "https://example.invalid/extension-data"
@@ -181,48 +179,6 @@ revision = "1"
 input = "format/data@1"
 output = "format/converted@1"
 provider = "provider/p@1"
-capability = "convert"
-"""
-    if mixed:
-        text = text.replace(
-            'steps = ["implementation/child@1"]',
-            'steps = ["implementation/child@1", "implementation/other-child@1"]',
-        )
-        text += """
-[implementations.other-child]
-revision = "1"
-formula = "formula/nested@1"
-steps = ["transform/t@1"]
-modes = [{transport = "in-process"}]
-"""
-    if external_alternative:
-        text = text.replace(
-            'steps = ["transform/t@1"]\nmodes = [{transport = "in-process"}]\n\n[implementations.second]',
-            'steps = ["transform/external@1"]\n'
-            'modes = [{transport = "cli", requirements = ["requirement/external@1"]}]\n\n'
-            "[implementations.second]",
-        )
-        text += """
-[requirements.external]
-revision = "1"
-layer = "non-python"
-kind = "executable"
-requires = { executable = "second-executable" }
-setup = { summary = "Configure the other transport." }
-
-[providers.external]
-revision = "1"
-kind = "python"
-distribution = "external"
-entry_point = "external:convert"
-capabilities = ["convert"]
-requirements = [{ kind = "python", distribution = "external" }]
-
-[transforms.external]
-revision = "1"
-input = "format/data@1"
-output = "format/data@1"
-provider = "provider/external@1"
 capability = "convert"
 """
     path = tmp_path / "extensions.toml"
@@ -249,9 +205,11 @@ def test_policy_only_change_stales_lock(tmp_path):
     report = ExtensionPolicy(collections=(KEY,), extension_validation="report")
     enforce = ExtensionPolicy(collections=(KEY,), extension_validation="enforce")
     excluded = ExtensionPolicy(collections=(KEY,), exclude=(f"{KEY}#operation:direct:area",))
-    before = CatalogLock.create(catalog, FORMULA, implementation=FIRST, extension_policy=report)
+    before = CatalogLock.create(catalog, FORMULA, transforms=(TRANSFORM,), extension_policy=report)
     for policy in (enforce, excluded):
-        after = CatalogLock.create(catalog, FORMULA, implementation=FIRST, extension_policy=policy)
+        after = CatalogLock.create(
+            catalog, FORMULA, transforms=(TRANSFORM,), extension_policy=policy
+        )
         left, right = json.loads(before.to_json()), json.loads(after.to_json())
         assert left.pop("extensions") != right.pop("extensions")
         assert left == right
@@ -260,21 +218,21 @@ def test_policy_only_change_stales_lock(tmp_path):
         assert before.update(catalog, extension_policy=policy).lock == after
     with pytest.raises(CatalogLockError, match="no matching validation action"):
         before.verify(catalog, extension_policy=ExtensionPolicy(rule_ids=("missing",)))
-    plain_formula = CatalogLock.create(catalog, FORMULA, implementation=FIRST)
+    plain_formula = CatalogLock.create(catalog, FORMULA, transforms=(TRANSFORM,))
     with pytest.raises(CatalogDefinitionError, match="no matching validation action"):
         plain_formula.verify(catalog, extension_policy=ExtensionPolicy(rule_ids=("missing",)))
-    assert before.version == 3
+    assert before.version == 1
     assert CatalogLock.from_json(before.to_json()) == before
     assert before.verify(catalog, extension_policy=report) == ()
     assert str(tmp_path) not in before.to_json()
 
 
-@pytest.mark.parametrize("target, version", [(PROFILE, 1), (FORMULA, 2)])
-def test_unextended_lock_bytes_are_unchanged(tmp_path, target, version):
+@pytest.mark.parametrize("target, route", [(PROFILE, ()), (FORMULA, (TRANSFORM,))])
+def test_unextended_lock_bytes_are_unchanged(tmp_path, target, route):
     catalog = make_catalog(tmp_path)
-    plain = CatalogLock.create(catalog, target)
-    disabled = CatalogLock.create(catalog, target, extension_policy="off")
-    assert plain.version == version
+    plain = CatalogLock.create(catalog, target, transforms=route)
+    disabled = CatalogLock.create(catalog, target, transforms=route, extension_policy="off")
+    assert plain.version == 1
     assert plain.to_json() == disabled.to_json()
     assert plain.verify(catalog, extension_policy="off") == ()
 
@@ -284,7 +242,7 @@ def test_collection_order_and_supplier_replacement_are_normative(tmp_path):
     forward = ExtensionPolicy(collections=(KEY, SECOND_KEY))
     reverse = ExtensionPolicy(collections=(SECOND_KEY, KEY))
     lock = CatalogLock.create(catalog, PROFILE, extension_policy=forward)
-    assert lock.version == 3
+    assert lock.version == 1
     assert CatalogLock.from_json(lock.to_json()).verify(catalog, extension_policy=forward) == ()
     with pytest.raises(CatalogLockError, match="extension selection"):
         lock.verify(catalog, extension_policy=reverse)
@@ -298,46 +256,34 @@ def test_collection_order_and_supplier_replacement_are_normative(tmp_path):
         lock.verify(make_catalog(tmp_path, grants=False), extension_policy=forward)
 
 
-def test_nested_alternatives_provision_only_selected_requirements(tmp_path):
-    catalog = make_catalog(
-        tmp_path,
-        selections=(selection(FIRST, (KEY,)), selection(CHILD, (SECOND_KEY,))),
-    )
+def test_selected_extension_content_is_in_the_formula_closure(tmp_path):
+    catalog = make_catalog(tmp_path)
     formula = resolve_formula(catalog, FORMULA)
-    assert DATA not in {str(record.id) for record in formula_closure(formula, FIRST).resources}
-    assert DATA in {str(record.id) for record in formula_closure(formula, SECOND).resources}
+    plain_closure = formula_closure(formula, transforms=(TRANSFORM,))
+    assert DATA not in {str(record.id) for record in plain_closure.resources}
     explicit = ExtensionPolicy(collections=(SECOND_KEY,))
-    plain = make_catalog(tmp_path)
-    plain_formula = resolve_formula(plain, FORMULA)
-    assert DATA in {
-        str(record.id)
-        for record in formula_closure(
-            plain_formula, SECOND, catalog=plain, extension_policy=explicit
-        ).resources
-    }
-    assert DATA not in {
-        str(record.id) for record in formula_closure(plain_formula, FIRST, catalog=plain).resources
-    }
-    full = json.loads(CatalogLock.create(catalog, FORMULA).to_json())
+    explicit_closure = formula_closure(
+        formula, catalog=catalog, transforms=(TRANSFORM,), extension_policy=explicit
+    )
+    assert DATA in {str(record.id) for record in explicit_closure.resources}
+    full = json.loads(
+        CatalogLock.create(
+            catalog, FORMULA, transforms=(TRANSFORM,), extension_policy=explicit
+        ).to_json()
+    )
     rows = full["extensions"]
-    assert [
-        (row["implementations"], row["target"], [item["key"] for item in row["collections"]])
-        for row in rows
-    ] == [([FIRST], TARGET, [KEY]), ([SECOND, CHILD], TARGET, [SECOND_KEY])]
+    assert [(row["target"], [item["key"] for item in row["collections"]]) for row in rows] == [
+        (TARGET, [SECOND_KEY])
+    ]
     assert DATA in full["resources"]
-
-    report = FormulaPreflight(catalog, VerifiedResourceStore(ResourceCache(tmp_path / "cache")))
-    selected = report.check(FORMULA, implementation=SECOND)
-    requirement = next(item for item in selected.candidates if item.requirement_id == REQUIREMENT)
-    assert requirement.state != "available"
-    assert any("fetch" in item.command.lower() for item in requirement.instructions)
-    assert REQUIREMENT not in {
-        item.requirement_id for item in report.check(FORMULA, implementation=FIRST).candidates
-    }
-    assert REQUIREMENT in {item.requirement_id for item in report.describe(FORMULA).candidates}
-    assert REQUIREMENT in {
-        item.requirement_id for item in report.check(FORMULA, transport="in-process").candidates
-    }
+    assert (
+        DATA
+        not in json.loads(
+            CatalogLock.create(
+                catalog, FORMULA, transforms=(TRANSFORM,), extension_policy="off"
+            ).to_json()
+        )["resources"]
+    )
 
 
 def test_defaults_are_opted_into_and_required_profile_choices_are_floors(tmp_path):
@@ -352,24 +298,29 @@ def test_defaults_are_opted_into_and_required_profile_choices_are_floors(tmp_pat
     assert CatalogLock.create(no_defaults, PROFILE, extension_policy=ExtensionPolicy()).version == 1
     hosted = make_catalog(tmp_path, host=ExtensionPolicy(collections=(KEY,)))
     hosted_lock = CatalogLock.create(hosted, PROFILE)
-    assert hosted_lock.version == 3
+    assert hosted_lock.version == 1
     assert hosted_lock.verify(hosted) == ()
     with pytest.raises(CatalogLockError, match="extension selection"):
         hosted_lock.verify(hosted, extension_policy="off")
 
     catalog = make_catalog(
         tmp_path,
-        selections=(selection(PROFILE, (KEY,), extension_validation="enforce"),),
+        selections=(action_selection(PROFILE, "check", (KEY,), extension_validation="enforce"),),
     )
     with pytest.raises(CatalogDefinitionError, match="cannot relax"):
-        CatalogLock.create(catalog, FORMULA, implementation=FIRST, extension_policy="off")
+        CatalogLock.create(
+            catalog,
+            FORMULA,
+            transforms=(TRANSFORM,),
+            extension_policy="off",
+        )
     with pytest.raises(CatalogDefinitionError, match="no matching validation action"):
         CatalogLock.create(
             catalog, PROFILE, extension_policy=ExtensionPolicy(rule_ids=("missing",))
         )
 
 
-def test_strict_version_3_rejects_duplicate_rows_and_collections(tmp_path):
+def test_strict_extension_evidence_rejects_duplicate_rows_and_collections(tmp_path):
     catalog = make_catalog(tmp_path)
     lock = CatalogLock.create(
         catalog, PROFILE, extension_policy=ExtensionPolicy(collections=(KEY,))
@@ -386,7 +337,7 @@ def test_strict_version_3_rejects_duplicate_rows_and_collections(tmp_path):
     assert error.value.pointer == "/extensions/0/collections/1/key"
 
 
-def test_profile_v3_records_overlay_overrides_and_all_required_resources(tmp_path):
+def test_profile_lock_records_overlay_overrides_and_all_required_resources(tmp_path):
     policy = ExtensionPolicy(collections=(SECOND_KEY,))
     catalog = make_catalog(tmp_path, overrides=(TARGET,))
     overlay = ProfileOverlay(PROFILE, (), overlay_id="publication")
@@ -425,97 +376,39 @@ def without_profile(text):
     return text.replace('profile = "profile/p@1"\n', "")
 
 
-def test_implementation_extension_requires_an_applicable_validation_profile(tmp_path):
-    catalog = make_catalog(tmp_path, selections=(selection(FIRST, (KEY,)),), edit=without_profile)
-    with pytest.raises(CatalogDefinitionError, match="needs a profile"):
-        CatalogLock.create(catalog, FORMULA, implementation=FIRST)
+def test_formula_extension_requires_an_applicable_validation_profile(tmp_path):
     catalog = make_catalog(tmp_path, edit=without_profile)
-    assert CatalogLock.create(catalog, FORMULA, extension_policy="off").version == 2
+    assert CatalogLock.create(catalog, FORMULA, transforms=(TRANSFORM,)).version == 1
     with pytest.raises(CatalogDefinitionError, match="needs a validation profile"):
-        CatalogLock.create(catalog, FORMULA, extension_policy=ExtensionPolicy(collections=(KEY,)))
-
-    def empty_profile(text):
-        start, tail = text.split("[profiles.p]\n")
-        _, end = tail.split("[formulas.f]", 1)
-        return (
-            start
-            + '[profiles.p]\nrevision = "1"\nsource_format = "format/data@1"\nactions = []\n'
-            + "[formulas.f]"
-            + end
+        CatalogLock.create(
+            catalog,
+            FORMULA,
+            transforms=(TRANSFORM,),
+            extension_policy=ExtensionPolicy(collections=(KEY,)),
         )
-
-    catalog = make_catalog(tmp_path, selections=(selection(FIRST, (KEY,)),), edit=empty_profile)
-    with pytest.raises(CatalogDefinitionError, match="has no validation action"):
-        CatalogLock.create(catalog, FORMULA, implementation=FIRST)
-
-
-@pytest.mark.parametrize("nested_name", ["p", "nested"])
-def test_nested_profile_invocations_keep_their_validation_scopes(tmp_path, nested_name):
-    def nested_profile(text):
-        text = text.replace(
-            "[formulas.nested]\n", f'[formulas.nested]\nprofile = "profile/{nested_name}@1"\n'
-        )
-        actions = text.split("[profiles.p]\n", 1)[1].split("[formulas.f]", 1)[0]
-        return text + "\n[profiles.nested]\n" + actions
-
-    catalog = make_catalog(
-        tmp_path,
-        selections=(selection(PROFILE, (KEY,)), selection("catalog:demo/profile/nested@1", (KEY,))),
-        edit=nested_profile,
-    )
-    lock = CatalogLock.create(catalog, FORMULA, implementation=SECOND)
-    rows = json.loads(lock.to_json())["extensions"]
-    expected = (
-        [[PROFILE, SECOND], [PROFILE, CHILD]]
-        if nested_name == "p"
-        else [[PROFILE, SECOND], ["catalog:demo/profile/nested@1", CHILD]]
-    )
-    assert [row["owners"] for row in rows] == expected
-
-
-def test_shared_validation_rejects_incompatible_nested_choices(tmp_path):
-    other = "catalog:demo/implementation/other-child@1"
-    catalog = make_catalog(
-        tmp_path,
-        mixed=True,
-        selections=(selection(CHILD, (KEY,)), selection(other, (SECOND_KEY,))),
-    )
-    with pytest.raises(CatalogDefinitionError, match="incompatible extension selections"):
-        CatalogLock.create(catalog, FORMULA, implementation=SECOND)
-    catalog = make_catalog(
-        tmp_path, mixed=True, selections=(selection(CHILD, (KEY,)), selection(other, (KEY,)))
-    )
-    lock = CatalogLock.create(catalog, FORMULA, implementation=SECOND)
-    assert [row["implementations"] for row in json.loads(lock.to_json())["extensions"]] == [
-        [SECOND, CHILD],
-        [SECOND, other],
-    ]
 
 
 def test_disjoint_sibling_action_selections_do_not_conflict(tmp_path):
-    other = "catalog:demo/implementation/other-child@1"
     catalog = make_catalog(
         tmp_path,
-        mixed=True,
         other_collection=True,
         selections=(
-            selection(CHILD, (KEY,)),
-            action_selection(other, "other-check", (OTHER_KEY,)),
+            action_selection(PROFILE, "check", (KEY,)),
+            action_selection(PROFILE, "other-check", (OTHER_KEY,)),
         ),
     )
-    lock = CatalogLock.create(catalog, FORMULA, implementation=SECOND)
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(TRANSFORM,))
     rows = json.loads(lock.to_json())["extensions"]
-    assert [(row["action"], row["target"]) for row in rows] == [
-        ("check", TARGET),
-        ("other-check", OTHER_TARGET),
-    ]
+    assert {row["action"]: row["target"] for row in rows} == {
+        "check": TARGET,
+        "other-check": OTHER_TARGET,
+    }
     one_sided = make_catalog(
         tmp_path,
-        mixed=True,
         other_collection=True,
-        selections=(selection(CHILD, (KEY,)),),
+        selections=(action_selection(PROFILE, "check", (KEY,)),),
     )
-    lock = CatalogLock.create(one_sided, FORMULA, implementation=SECOND)
+    lock = CatalogLock.create(one_sided, FORMULA, transforms=(TRANSFORM,))
     rows = json.loads(lock.to_json())["extensions"]
     assert [row["action"] for row in rows] == ["check"]
 
@@ -643,45 +536,6 @@ def test_profile_locks_keep_supplied_verified_views(tmp_path):
     assert rebuilt.verify(drifted) == ()
 
 
-def test_profile_choice_gates_implementation_choice(tmp_path):
-    catalog = make_catalog(
-        tmp_path,
-        selections=(selection(PROFILE, (KEY,)), selection(FIRST, (SECOND_KEY,))),
-    )
-    with pytest.raises(CatalogDefinitionError, match="exceed"):
-        CatalogLock.create(catalog, FORMULA, implementation=FIRST)
-    allowed = make_catalog(
-        tmp_path, selections=(selection(PROFILE, (KEY,)), selection(FIRST, (KEY,)))
-    )
-    row = json.loads(CatalogLock.create(allowed, FORMULA, implementation=FIRST).to_json())[
-        "extensions"
-    ][0]
-    assert row["owners"] == [PROFILE, FIRST]
-    assert [item["key"] for item in row["collections"]] == [KEY]
-
-
-def test_offline_preflight_skips_executable_and_provider_for_unselected_transport(
-    tmp_path, monkeypatch
-):
-    from pyxsd.providers import ProviderRegistry
-
-    def unselected(*args, **kwargs):
-        pytest.fail("checked an unselected executable or provider")
-
-    catalog = make_catalog(
-        tmp_path, selections=(selection(CHILD, (SECOND_KEY,)),), external_alternative=True
-    )
-    registry = ProviderRegistry(catalog=catalog, entry_points=lambda: ())
-    registry.register(catalog.get("catalog:demo/provider/external@1"), unselected)
-    monkeypatch.setattr(shutil, "which", unselected)
-    report = FormulaPreflight(
-        catalog, VerifiedResourceStore(ResourceCache(tmp_path / "cache")), providers=registry
-    ).check(FORMULA, transport="in-process")
-    assert [item.implementation_id for item in report.modes] == [FIRST]
-    assert [item.provider_id for item in report.providers] == ["catalog:demo/provider/p@1"]
-    assert REQUIREMENT not in {item.requirement_id for item in report.candidates}
-
-
 @pytest.mark.parametrize(
     "path, bad, pointer",
     [
@@ -719,7 +573,7 @@ def test_offline_preflight_skips_executable_and_provider_for_unselected_transpor
         ),
     ],
 )
-def test_strict_version_3_evidence(tmp_path, path, bad, pointer):
+def test_strict_extension_evidence(tmp_path, path, bad, pointer):
     catalog = make_catalog(tmp_path)
     lock = CatalogLock.create(
         catalog, PROFILE, extension_policy=ExtensionPolicy(collections=(KEY,))
@@ -735,9 +589,7 @@ def test_strict_version_3_evidence(tmp_path, path, bad, pointer):
 
 
 def test_bundle_round_trip_requires_exact_extended_content(tmp_path):
-    catalog = make_catalog(
-        tmp_path, remote_grammar=True, selections=(selection(CHILD, (SECOND_KEY,)),)
-    )
+    catalog = make_catalog(tmp_path, remote_grammar=True)
     store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
     for identity, contents in ((GRAMMAR, XSD.encode()), (DATA, EXTRA)):
         record = catalog.get(identity)
@@ -746,24 +598,28 @@ def test_bundle_round_trip_requires_exact_extended_content(tmp_path):
     resolved = resolve_formula(catalog, FORMULA)
     plain = tmp_path / "plain.tar.zst"
     extended = tmp_path / "extended.tar.zst"
-    plain_index = build_bundle(resolved, store, plain, catalog=catalog, implementation=FIRST)
-    extended_index = build_bundle(resolved, store, extended, catalog=catalog, implementation=SECOND)
+    policy = ExtensionPolicy(collections=(SECOND_KEY,))
+    plain_index = build_bundle(
+        resolved, store, plain, catalog=catalog, transforms=(TRANSFORM,), extension_policy="off"
+    )
+    extended_index = build_bundle(
+        resolved,
+        store,
+        extended,
+        catalog=catalog,
+        transforms=(TRANSFORM,),
+        extension_policy=policy,
+    )
     assert {item.resource_id for item in plain_index.resources} == {GRAMMAR}
     assert {item.resource_id for item in extended_index.resources} == {GRAMMAR, DATA}
-    lock = CatalogLock.create(catalog, FORMULA, implementation=SECOND)
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(TRANSFORM,), extension_policy=policy)
     destination = VerifiedResourceStore(ResourceCache(tmp_path / "imported"))
-    policy = CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=destination)
+    resource_policy = CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=destination)
     import_bundle(extended, store=destination, catalog=catalog, lock=lock)
-    assert {str(item.record_id) for item in lock.resolve(catalog, policy=policy).resources} == {
-        GRAMMAR,
-        DATA,
-    }
-    trimmed = tmp_path / "trimmed.tar.zst"
-    build_bundle(
-        resolved, store, trimmed, catalog=catalog, implementation=SECOND, extension_policy="off"
-    )
+    resolved_lock = lock.resolve(catalog, policy=resource_policy, extension_policy=policy)
+    assert {str(item.record_id) for item in resolved_lock.resources} == {GRAMMAR, DATA}
     with pytest.raises(BundleError, match="does not carry locked resource"):
-        import_bundle(trimmed, store=destination, catalog=catalog, lock=lock)
+        import_bundle(plain, store=destination, catalog=catalog, lock=lock)
 
 
 def test_multi_selector_rule_lock_rows_deduplicate_rule_spellings(tmp_path, monkeypatch):
@@ -809,7 +665,7 @@ def test_multi_selector_rule_lock_rows_deduplicate_rule_spellings(tmp_path, monk
     lock = CatalogLock.create(
         catalog,
         FORMULA,
-        implementation=FIRST,
+        transforms=(TRANSFORM,),
         extension_policy=ExtensionPolicy(collections=(KEY,), extension_validation="enforce"),
     )
     (row,) = json.loads(lock.to_json())["extensions"]

@@ -11,6 +11,7 @@ import re
 import stat
 import sys
 import tarfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -362,14 +363,17 @@ def build_bundle(
     destination: Path,
     *,
     catalog: Catalog,
+    transforms: Iterable[object] = (),
     extension_policy: _PolicyInput = None,
 ) -> BundleIndex:
-    """Write the declared content closure of one resolved formula as a verified bundle.
+    """Write the selected content closure of one resolved formula as a verified bundle.
 
-    The bundle carries the formula's declared closure: every resource its
-    constraints reach. ``extension_policy`` selects any additional content
-    requirements. The selection is not written to the version 1 index; the
-    matching :class:`~pyxsd.catalog.CatalogLock` records it.
+    The bundle carries the formula's declared closure plus the dependencies
+    and content of the exact ordered ``transforms`` selected for its route;
+    unselected transform alternatives contribute nothing. ``extension_policy``
+    selects any additional content requirements. The selection is not written
+    to the version 1 index; the matching :class:`~pyxsd.catalog.CatalogLock`
+    records it.
 
     Only verified cache bytes are read; nothing is fetched, installed, or
     executed. Archive-backed resources are bundled as their complete
@@ -399,7 +403,9 @@ def build_bundle(
     if provenance is None:
         raise BundleError(f"formula {formula.formula.id} has no manifest provenance to bundle")
     _load_codec()
-    closure = formula_closure(formula, catalog=catalog, extension_policy=extension_policy)
+    closure = formula_closure(
+        formula, catalog=catalog, extension_policy=extension_policy, transforms=transforms
+    )
 
     with TemporaryDirectory(prefix="pyxsd-bundle-") as stage_dir:
         stage = Path(stage_dir)
@@ -766,10 +772,9 @@ def _check_lock(index: BundleIndex, lock: CatalogLock | None) -> None:
     if missing_records:
         raise BundleError(f"lock does not record bundle record {missing_records[0]}")
     resource_ids = {item.resource_id for item in index.resources}
-    if lock._extensions:
-        omitted = sorted(lock._resources.keys() - resource_ids)
-        if omitted:
-            raise BundleError(f"bundle does not carry locked resource {omitted[0]}")
+    omitted = sorted(lock._resources.keys() - resource_ids)
+    if omitted:
+        raise BundleError(f"bundle does not carry locked resource {omitted[0]}")
     for referenced in lock._resource_refs.values():
         if referenced not in resource_ids:
             raise BundleError(

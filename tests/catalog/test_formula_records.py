@@ -1598,14 +1598,17 @@ setup = { summary = "Install extra" }
 
 def test_formula_lock_records_and_verifies_without_an_implementation_chain():
     catalog = fixture_catalog()
-    lock = CatalogLock.create(catalog, FORMULA)
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(DIRECT,))
     document = json.loads(lock.to_json())
-    assert document["formula"] == FORMULA
-    assert "implementation" not in document and "steps" not in document
-    assert document["resource_refs"] == {"stylesheet": STYLESHEET}
+    assert document["lock_version"] == 1
+    assert document["records"]["formula"] == FORMULA
+    assert document["records"]["transforms"] == [DIRECT]
+    assert "implementation" not in document["records"] and "steps" not in document
+    assert document["records"]["resource_refs"] == {"stylesheet": STYLESHEET}
+    assert all("manifest_id" in item for item in document["manifests"].values())
     assert CatalogLock.from_json(lock.to_json()) == lock
     assert lock.verify(catalog) == ()
-    assert CatalogLock.create(catalog, catalog.get(FORMULA)) == lock
+    assert CatalogLock.create(catalog, catalog.get(FORMULA), transforms=(DIRECT,)) == lock
     minimal = build(
         (
             "bare.toml",
@@ -1618,6 +1621,20 @@ representation = "xdm-document"
 revision = "1"
 representation = "xdm-document"
 
+[providers.a]
+revision = "1"
+kind = "python"
+distribution = "demo"
+entry_point = "demo:a"
+capabilities = ["convert"]
+
+[transforms.a-b]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/a@1"
+capability = "convert"
+
 [formulas.bare]
 revision = "1"
 input = "format/a@1"
@@ -1625,13 +1642,15 @@ output = "format/b@1"
 """,
         )
     )
-    bare = CatalogLock.create(minimal, ref("formula", "bare"))
+    bare = CatalogLock.create(
+        minimal, ref("formula", "bare"), transforms=(ref("transform", "a-b"),)
+    )
     assert bare.update(minimal).changes == ()
     tampered = json.loads(lock.to_json())
-    tampered["records"].insert(0, FORMULA)
+    tampered["records"]["dependencies"].insert(0, FORMULA)
     with pytest.raises(CatalogLockError, match="must not repeat") as caught:
         CatalogLock.from_json(json.dumps(tampered))
-    assert caught.value.pointer == "/records/0"
+    assert caught.value.pointer == "/records/dependencies/0"
     profile_lock = CatalogLock.create(catalog, PROFILE)
     assert profile_lock.verify(catalog) == ()
     assert profile_lock.resolve(catalog).profile is catalog.get(PROFILE)

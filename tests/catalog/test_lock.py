@@ -33,11 +33,13 @@ from pyxsd.catalog import (
     PackageCatalogSource,
     ProfileOverlay,
     ResourceCache,
+    ResourceRecord,
     ResourceUnavailable,
     ResourceVerificationError,
     VerifiedResourceStore,
 )
-from pyxsd.catalog.lock import CatalogLock, LockChange, LockedResolution, LockUpdate
+from pyxsd.catalog.lock import CatalogLock, LockChange, LockedResolution, LockUpdate, select_lock
+from pyxsd.catalog.resources import ResolvedResource
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourcePolicyError
 
@@ -199,6 +201,11 @@ def test_fixture_holds_only_lock_fields():
         "overlay",
         "plane",
         "profile",
+        "records",
+        "dependencies",
+        "formula",
+        "resource_refs",
+        "transforms",
         "resources",
         ALIAS,
         "lock.toml",
@@ -207,6 +214,7 @@ def test_fixture_holds_only_lock_fields():
         "distribution",
         "distribution_version",
         "entry_point",
+        "manifest_id",
         "manifest_path",
         "manifest_revision",
         "sha256",
@@ -317,11 +325,14 @@ def _modified(text, path, value):
         (("aliases", ALIAS), PROFILE, ALIAS_POINTER),
         (("manifests",), [], "/manifests"),
         (("manifests", "lock.toml"), [], "/manifests/lock.toml"),
-        (("manifests", "lock.toml", "source_id"), None, "/manifests/lock.toml/distribution"),
+        (("manifests", "lock.toml", "source_id"), None, "/manifests/lock.toml/source_id"),
         (("manifests", "lock.toml", "source_id"), " ", "/manifests/lock.toml/source_id"),
         (("manifests", "lock.toml", "source_id"), "other", "/manifests/lock.toml"),
-        (("manifests", "lock.toml", "entry_point"), "entry", "/manifests/lock.toml/entry_point"),
-        (("manifests", "lock.toml", "manifest_path"), "foo", "/manifests/lock.toml/manifest_path"),
+        (("manifests", "lock.toml", "manifest_id"), _DELETE, "/manifests/lock.toml/manifest_id"),
+        (("manifests", "lock.toml", "manifest_id"), "a/../b", "/manifests/lock.toml/manifest_id"),
+        (("manifests", "lock.toml", "manifest_id"), 1, "/manifests/lock.toml/manifest_id"),
+        (("manifests", "lock.toml", "entry_point"), 1, "/manifests/lock.toml/entry_point"),
+        (("manifests", "lock.toml", "manifest_path"), 1, "/manifests/lock.toml/manifest_path"),
         (("manifests", "lock.toml", "distribution"), 1, "/manifests/lock.toml/distribution"),
         (
             ("manifests", "lock.toml", "distribution_version"),
@@ -378,9 +389,7 @@ def test_read_order_and_existing_validator_messages():
     with pytest.raises(CatalogLockError) as caught:
         CatalogLock.from_json(json.dumps(doc))
     assert caught.value.pointer == "/lock_version"
-    assert str(caught.value) == (
-        "unsupported lock version False; this pyxsd reads lock versions 1, 2 and 3"
-    )
+    assert str(caught.value) == ("unsupported lock version False; this pyxsd reads lock version 1")
     doc["lock_version"] = 1
     with pytest.raises(CatalogLockError) as caught:
         CatalogLock.from_json(json.dumps(doc))
@@ -791,9 +800,10 @@ def test_contributing_manifests_added_removed_and_unrelated():
     changes = {
         (change.pointer, change.kind): (change.before, change.after) for change in update.changes
     }
-    assert len(changes) == 14
+    assert len(changes) == 16
     assert changes[("/manifests/alias~0~1one/source_id", "removed")] == ("alias~/one", None)
     assert changes[("/manifests/alias~1two/source_id", "added")] == (None, "alias/two")
+    assert changes[("/manifests/alias~1two/manifest_id", "added")] == (None, "demo/lock")
     assert changes[("/manifests/alias~1two/entry_point", "added")] == (None, None)
     assert update.changes == tuple(
         sorted(update.changes, key=lambda change: (change.pointer, change.kind))
@@ -827,8 +837,9 @@ def test_installed_manifest_version_and_root_are_informational(tmp_path, monkeyp
     assert entry == {
         "source_id": old_key,
         "distribution": "demo-dist",
-        "entry_point": None,
-        "manifest_path": None,
+        "entry_point": "official",
+        "manifest_id": "demo/lock",
+        "manifest_path": "lock.toml",
         "distribution_version": "0.1.1",
         "manifest_revision": "1",
         "sha256": sha256(MANIFEST).hexdigest(),
@@ -863,28 +874,35 @@ def test_installed_manifest_version_and_root_are_informational(tmp_path, monkeyp
 
 
 def test_installed_wire_identity_fields_are_validated():
-    key = "installed:demo-dist:official:sub/lock.toml"
-    pointer = "/manifests/installed:demo-dist:official:sub~1lock.toml"
+    key = "installed:demo-dist:official:demo/lock"
+    pointer = "/manifests/installed:demo-dist:official:demo~1lock"
     doc = json.loads(_fixture_text())
     entry = doc["manifests"].pop("lock.toml")
     doc["profile"]["manifest"] = key
     doc["manifests"][key] = entry
     entry.update(
-        source_id=None,
+        source_id=key,
         distribution="demo-dist",
         entry_point="official",
+        manifest_id="demo/lock",
         manifest_path="sub/lock.toml",
     )
-    for field in ("entry_point", "manifest_path"):
+    assert CatalogLock.from_json(json.dumps(doc)).to_json().endswith("\n")
+    for field, value in (
+        ("source_id", None),
+        ("source_id", "other"),
+        ("entry_point", "moved"),
+        ("distribution", "other"),
+        ("manifest_id", "demo/other"),
+    ):
         with pytest.raises(CatalogLockError) as caught:
-            CatalogLock.from_json(_modified(json.dumps(doc), ("manifests", key, field), None))
-        assert caught.value.pointer == pointer + "/" + field
+            CatalogLock.from_json(_modified(json.dumps(doc), ("manifests", key, field), value))
+        assert caught.value.pointer in {pointer, pointer + "/" + field}
     with pytest.raises(CatalogLockError) as caught:
         CatalogLock.from_json(
-            _modified(json.dumps(doc), ("manifests", key, "entry_point"), "moved")
+            _modified(json.dumps(doc), ("manifests", key, "manifest_id"), "a/../b")
         )
-    assert caught.value.pointer == pointer
-    assert CatalogLock.from_json(json.dumps(doc)).to_json().endswith("\n")
+    assert caught.value.pointer == pointer + "/manifest_id"
 
 
 def test_update_rerecords_only_the_selected_items(selection):
@@ -1111,7 +1129,8 @@ def test_package_resource_locks_declared_path_and_explicit_identity(tmp_path, mo
     doc = json.loads(lock.to_json())
     identity = f"package:{anchor}:lock.toml"
     assert doc["manifests"][identity]["source_id"] == identity
-    assert doc["manifests"][identity]["manifest_path"] is None
+    assert doc["manifests"][identity]["manifest_id"] == "demo/lock"
+    assert doc["manifests"][identity]["manifest_path"] == "lock.toml"
     locked = doc["resources"][DIRECT_ID]
     assert (locked["path"], locked["url"], locked["origins"]) == ("local.xsd", None, [])
     assert f"package:{anchor}:local.xsd" not in lock.to_json()
@@ -1121,10 +1140,12 @@ def test_package_resource_locks_declared_path_and_explicit_identity(tmp_path, mo
 # -- formula selections -----------------------------------------------------------
 
 SKINNED = "catalog:demo/formula/skinned@1"
-SKINNED_DIRECT = "catalog:demo/implementation/skinned-direct@1"
+SKIN_EDGE_ONE = "catalog:demo/transform/skinned-to-html@1"
+SKIN_EDGE_TWO = "catalog:demo/transform/skinned-html-to-out@1"
+SKIN_WHOLE = "catalog:demo/transform/skinned-whole@1"
 SKIN_XSL = b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform"/>\n'
 SKIN_CSS = b"body { color: black }\n"
-OTHER_SKIN = b"/* the other implementation only */\n"
+OTHER_SKIN = b"/* the other route only */\n"
 SKIN_STYLE_ID = "catalog:demo/resource/skinned-style@1"
 SKIN_CSS_ID = "catalog:demo/resource/skinned-css@1"
 OTHER_SKIN_ID = "catalog:demo/resource/other-skin@1"
@@ -1133,9 +1154,8 @@ SKIN_SERVED = {
     "https://example.invalid/skinned-css.css": SKIN_CSS,
     "https://example.invalid/other-skin.xsl": OTHER_SKIN,
 }
-# A formula whose stylesheets no formula resource or data requirement names:
-# each step's transform settings declare them. The direct implementation
-# nests the implementation whose step names the CSS resource.
+# A formula whose route stylesheets no formula resource or data requirement
+# names: each atomic transform owns the resource it pins in its settings.
 SKINNED_MANIFEST = (
     'catalog_version = 1\nmanifest_id = "demo/skinned"\n'
     'namespace = "demo"\nmanifest_revision = "1"\n'
@@ -1167,6 +1187,10 @@ revision = "1"
 representation = "xdm-document"
 media_type = "text/html"
 
+[formats.skinned-out]
+revision = "1"
+representation = "xdm-document"
+
 [providers.demo]
 revision = "1"
 kind = "python"
@@ -1182,10 +1206,10 @@ provider = "provider/demo@1"
 capability = "convert"
 settings = {{ stylesheet = "resource/skinned-style@1" }}
 
-[transforms.skinned-html-to-xml]
+[transforms.skinned-html-to-out]
 revision = "1"
 input = "format/skinned-html@1"
-output = "format/skinned-xml@1"
+output = "format/skinned-out@1"
 provider = "provider/demo@1"
 capability = "render"
 settings = {{ stylesheet = "resource/skinned-css@1" }}
@@ -1193,50 +1217,33 @@ settings = {{ stylesheet = "resource/skinned-css@1" }}
 [transforms.skinned-whole]
 revision = "1"
 input = "format/skinned-xml@1"
-output = "format/skinned-xml@1"
+output = "format/skinned-out@1"
 provider = "provider/demo@1"
 capability = "convert"
 settings = {{ stylesheet = "resource/other-skin@1" }}
 
-[formulas.skinned-html-to-xml]
-revision = "1"
-input = "format/skinned-html@1"
-output = "format/skinned-xml@1"
-
 [formulas.skinned]
 revision = "1"
 input = "format/skinned-xml@1"
-output = "format/skinned-xml@1"
-
-[implementations.skinned-nested]
-revision = "1"
-formula = "formula/skinned-html-to-xml@1"
-steps = ["transform/skinned-html-to-xml@1"]
-
-[implementations.skinned-direct]
-revision = "1"
-formula = "formula/skinned@1"
-steps = ["transform/skinned-to-html@1", "implementation/skinned-nested@1"]
-
-[implementations.skinned-whole]
-revision = "1"
-formula = "formula/skinned@1"
-steps = ["transform/skinned-whole@1"]
+output = "format/skinned-out@1"
 """
 )
 
 
 def test_a_selected_formula_lock_records_the_resources_transform_settings_name(tmp_path):
     catalog = _catalog(SKINNED_MANIFEST.encode(), source_id="skinned.toml")
-    selected = CatalogLock.create(catalog, SKINNED, implementation=SKINNED_DIRECT)
+    selected = CatalogLock.create(catalog, SKINNED, transforms=(SKIN_EDGE_ONE, SKIN_EDGE_TWO))
     document = json.loads(selected.to_json())
-    assert (document["lock_version"], document["implementation"]) == (2, SKINNED_DIRECT)
+    assert document["lock_version"] == 1
+    assert document["records"]["formula"] == SKINNED
+    assert document["records"]["transforms"] == [SKIN_EDGE_ONE, SKIN_EDGE_TWO]
+    assert "implementation" not in document["records"]
     assert list(document["resources"]) == sorted([SKIN_CSS_ID, SKIN_STYLE_ID])
-    assert document["resource_refs"] == {}
+    assert document["records"]["resource_refs"] == {}
     assert CatalogLock.from_json(selected.to_json()).verify(catalog) == ()
-    # The whole formula also locks the stylesheet of its other implementation.
-    full = json.loads(CatalogLock.create(catalog, SKINNED).to_json())
-    assert list(full["resources"]) == sorted([OTHER_SKIN_ID, SKIN_CSS_ID, SKIN_STYLE_ID])
+    # Another route reaches only its own transform's stylesheet.
+    whole = json.loads(CatalogLock.create(catalog, SKINNED, transforms=(SKIN_WHOLE,)).to_json())
+    assert list(whole["resources"]) == [OTHER_SKIN_ID]
     # A lock written without a settings resource no longer matches the selection.
     incomplete = CatalogLock.from_json(
         _modified(selected.to_json(), ("resources", SKIN_CSS_ID), _DELETE)
@@ -1253,7 +1260,7 @@ def test_a_selected_formula_lock_records_the_resources_transform_settings_name(t
     requested = list(transport.requests)
     assert sorted(requested) == sorted(SKIN_SERVED)
     resolved = selected.resolve(catalog, policy=policy)
-    assert resolved.implementation is catalog.get(SKINNED_DIRECT)
+    assert [str(item.id) for item in resolved.transforms] == [SKIN_EDGE_ONE, SKIN_EDGE_TWO]
     assert [(str(view.record_id), view.read_bytes()) for view in resolved.resources] == [
         (SKIN_CSS_ID, SKIN_CSS),
         (SKIN_STYLE_ID, SKIN_XSL),
@@ -1262,7 +1269,7 @@ def test_a_selected_formula_lock_records_the_resources_transform_settings_name(t
 
 
 PACK_FORMULA = "catalog:demo/formula/pack@1"
-PACK_IMPL = "catalog:demo/implementation/pack-impl@1"
+PACK_STEP = "catalog:demo/transform/pack-step@1"
 PACK_RESOURCE = "catalog:demo/resource/pack-archive@1"
 PACK_RESOURCE_POINTER = "/resources/catalog:demo~1resource~1pack-archive@1"
 
@@ -1314,12 +1321,6 @@ revision = "1"
 input = "format/pack-in@1"
 output = "format/pack-out@1"
 requirements = ["requirement/pack-archive@1"]
-
-[implementations.pack-impl]
-revision = "1"
-formula = "formula/pack@1"
-steps = ["transform/pack-step@1"]
-modes = [{{ transport = "in-process" }}]
 """
     ).encode()
 
@@ -1332,9 +1333,11 @@ def test_unpinned_archive_lock_without_views_round_trips_and_resolves(tmp_path):
     views = catalog.fetch([PACK_RESOURCE], store, policy)
     requested = list(transport.requests)
 
-    lock = CatalogLock.create(catalog, PACK_FORMULA, implementation=PACK_IMPL)
+    lock = CatalogLock.create(catalog, PACK_FORMULA, transforms=(PACK_STEP,))
     document = json.loads(lock.to_json())
-    assert document["lock_version"] == 2
+    assert document["lock_version"] == 1
+    assert document["records"]["formula"] == PACK_FORMULA
+    assert document["records"]["transforms"] == [PACK_STEP]
     locked_resource = document["resources"][PACK_RESOURCE]
     assert locked_resource["archive_entry"] == "member.xsd"
     assert locked_resource["member_sha256"] is None
@@ -1359,7 +1362,7 @@ def test_unpinned_archive_lock_without_views_round_trips_and_resolves(tmp_path):
 
     # Locks that do pin the member digest keep their exact serialized shape.
     pinned_lock = CatalogLock.create(
-        catalog, PACK_FORMULA, implementation=PACK_IMPL, resources=views
+        catalog, PACK_FORMULA, transforms=(PACK_STEP,), resources=views
     )
     assert (
         json.loads(pinned_lock.to_json())["resources"][PACK_RESOURCE]["member_sha256"]
@@ -1389,7 +1392,7 @@ def test_unpinned_archive_lock_rejects_added_pin_or_tampered_digest(tmp_path):
     transport = FakeTransport({TYPES: response(TYPES, ARCHIVE)})
     policy = _policy(catalog, store, transport)
     views = catalog.fetch([PACK_RESOURCE], store, policy)
-    lock = CatalogLock.create(catalog, PACK_FORMULA, implementation=PACK_IMPL)
+    lock = CatalogLock.create(catalog, PACK_FORMULA, transforms=(PACK_STEP,))
 
     pinned_catalog = _catalog(_pack_manifest(with_member_digest=True), source_id="pack.toml")
     for candidate in (lock, CatalogLock.from_json(lock.to_json())):
@@ -1407,3 +1410,508 @@ def test_unpinned_archive_lock_rejects_added_pin_or_tampered_digest(tmp_path):
     with pytest.raises(CatalogLockError) as caught_resolve:
         tampered.resolve(catalog, policy=policy)
     assert caught_resolve.value.pointer == PACK_RESOURCE_POINTER + "/member_sha256"
+
+
+# -- version-1 route locks -----------------------------------------------------
+
+ROUTE_FORMULA = "catalog:demo/formula/route@1"
+ROUTE_EDGE_ONE = "catalog:demo/transform/one@1"
+ROUTE_EDGE_TWO = "catalog:demo/transform/two@1"
+ROUTE_DATA_ID = "catalog:demo/resource/route-data@1"
+UNUSED_ID = "catalog:demo/resource/unused@1"
+ROUTE_MANIFEST = (
+    HEADER
+    + b"""
+[resources.route-data]
+revision = "1"
+url = "https://example.invalid/route-data"
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+media_type = "text/plain"
+
+[resources.unused]
+revision = "1"
+url = "https://example.invalid/unused"
+sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
+media_type = "text/plain"
+
+[formats.route-in]
+revision = "1"
+representation = "xdm-document"
+
+[formats.route-mid]
+revision = "1"
+representation = "xdm-document"
+
+[formats.route-out]
+revision = "1"
+representation = "xdm-document"
+
+[providers.route]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert"]
+
+[transforms.one]
+revision = "1"
+input = "format/route-in@1"
+output = "format/route-mid@1"
+provider = "provider/route@1"
+capability = "convert"
+
+[transforms.two]
+revision = "1"
+input = "format/route-mid@1"
+output = "format/route-out@1"
+provider = "provider/route@1"
+capability = "convert"
+guarantees = ["keeps-values"]
+
+[formulas.route]
+revision = "1"
+input = "format/route-in@1"
+output = "format/route-out@1"
+guarantees = ["keeps-values"]
+
+[formulas.route.resources]
+data = "resource/route-data@1"
+"""
+)
+
+
+def _resource_view(catalog, identity):
+    record = catalog.get(identity)
+    assert isinstance(record, ResourceRecord)
+    view = object.__new__(ResolvedResource)
+    for field in ResolvedResource.__dataclass_fields__:
+        value = {
+            "record_id": record.id,
+            "source": record.url if record.url is not None else record.path,
+            "digest": record.entry_sha256 or record.sha256,
+            "source_digest": record.sha256,
+            "archive_entry": record.archive_entry,
+            "provenance": record.provenance,
+            "base_directory": None,
+            "package": None if record.provenance is None else record.provenance.package,
+            "origins": (),
+            "_read": lambda: b"",
+            "_archive": None,
+            "_retrieved_url": None,
+        }[field]
+        object.__setattr__(view, field, value)
+    return view
+
+
+def _escaped(*parts):
+    return "/" + "/".join(str(part).replace("~", "~0").replace("/", "~1") for part in parts)
+
+
+def test_v1_lock_pins_manifest_id_and_discovered_transforms(tmp_path):
+    catalog = _catalog(ROUTE_MANIFEST)
+    views = (_resource_view(catalog, ROUTE_DATA_ID),)
+    lock = CatalogLock.create(
+        catalog,
+        ROUTE_FORMULA,
+        transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO),
+        resources=views,
+    )
+    data = json.loads(lock.to_json())
+    assert data["lock_version"] == 1
+    assert data["records"]["formula"] == ROUTE_FORMULA
+    assert data["records"]["transforms"] == [ROUTE_EDGE_ONE, ROUTE_EDGE_TWO]
+    assert "implementation" not in data["records"]
+    assert all("manifest_id" in item for item in data["manifests"].values())
+    assert lock.version == 1
+    assert CatalogLock.from_json(lock.to_json()) == lock
+    assert lock.verify(catalog, resources=views) == ()
+    update = lock.update(catalog, resources=views)
+    assert update.lock == lock and update.changes == ()
+    changed_catalog = _catalog(
+        ROUTE_MANIFEST.replace(b"[formats.route-in]", b"# note\n[formats.route-in]", 1)
+    )
+    changed = lock.update(changed_catalog, resources=views)
+    assert [change.pointer for change in changed.changes] == ["/manifests/lock.toml/sha256"]
+    assert changed.lock.verify(changed_catalog, resources=views) == ()
+    with pytest.raises(CatalogLockError):
+        lock.verify(changed_catalog, resources=views)
+    assert (
+        lock.to_json()
+        == json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + "\n"
+    )
+
+
+def test_old_lock_versions_and_old_dev_shapes_are_rejected():
+    for version in (0, 2, 3, 4):
+        document = _fixture_text().replace('"lock_version": 1', f'"lock_version": {version}')
+        with pytest.raises(CatalogLockError, match="unsupported lock version"):
+            CatalogLock.from_json(document)
+    for missing in ("records",):
+        doc = json.loads(_fixture_text())
+        del doc[missing]
+        with pytest.raises(CatalogLockError, match="missing lock key"):
+            CatalogLock.from_json(json.dumps(doc))
+
+
+def test_route_lock_fails_closed_on_missing_or_changed_transforms():
+    catalog = _catalog(ROUTE_MANIFEST)
+    lock = CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO))
+    # Missing edge: removing the transform record from the catalog fails at its slot.
+    start = ROUTE_MANIFEST.index(b"[transforms.one]")
+    end = ROUTE_MANIFEST.index(b"[transforms.two]")
+    missing = _catalog(ROUTE_MANIFEST[:start] + ROUTE_MANIFEST[end:])
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(missing)
+    assert caught.value.pointer == "/records/transforms/0"
+    assert "not in the catalog" in caught.value.message
+    # Changed edge ports: the exact sequence no longer connects the formula.
+    broken = _catalog(
+        ROUTE_MANIFEST.replace(
+            b'input = "format/route-mid@1"\noutput = "format/route-out@1"',
+            b'input = "format/route-out@1"\noutput = "format/route-mid@1"',
+        )
+    )
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(broken)
+    assert caught.value.pointer == "/records/transforms"
+    assert "does not connect" in caught.value.message
+    # Changed edge guarantee: the exact sequence no longer satisfies the formula.
+    unguaranteed = _catalog(
+        ROUTE_MANIFEST.replace(
+            b'guarantees = ["keeps-values"]\n\n[formulas.route]', b"\n[formulas.route]"
+        )
+    )
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(unguaranteed)
+    assert caught.value.pointer == "/records/transforms"
+    assert "required formula guarantees" in caught.value.message
+    # Reordered or retyped transforms in the lock itself are rejected.
+    reordered = _modified(
+        lock.to_json(),
+        ("records", "transforms"),
+        [ROUTE_EDGE_TWO, ROUTE_EDGE_ONE],
+    )
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(reordered).verify(catalog)
+    assert caught.value.pointer == "/records/transforms"
+    retyped = _modified(lock.to_json(), ("records", "transforms", 0), ROUTE_FORMULA)
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(retyped)
+    assert caught.value.pointer == "/records/transforms/0"
+    duplicate = _modified(
+        lock.to_json(),
+        ("records", "transforms"),
+        [ROUTE_EDGE_ONE, ROUTE_EDGE_ONE],
+    )
+    with pytest.raises(CatalogLockError, match="repeats") as caught:
+        CatalogLock.from_json(duplicate)
+    assert caught.value.pointer == "/records/transforms/1"
+    # A new alternative edge in another manifest is never selected by verification.
+    extra = ManifestOffer(
+        (
+            b'catalog_version = 1\nmanifest_id = "demo/extra"\n'
+            b'namespace = "demo"\nmanifest_revision = "1"\n\n'
+            b'[transforms.extra]\nrevision = "1"\n'
+            b'input = "format/route-in@1"\noutput = "format/route-out@1"\n'
+            b'provider = "provider/route@1"\ncapability = "convert"\n'
+            b'guarantees = ["keeps-values"]\n'
+        ),
+        "extra.toml",
+    )
+    assert lock.verify(_catalog(ROUTE_MANIFEST, extra=(extra,))) == ()
+
+
+def test_route_lock_fails_closed_on_missing_manifest_evidence():
+    catalog = _catalog(ROUTE_MANIFEST)
+    lock = CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO))
+    tampered = _modified(lock.to_json(), ("manifests",), {})
+    unlisted = CatalogLock.from_json(tampered)
+    with pytest.raises(CatalogLockError) as caught:
+        unlisted.verify(catalog)
+    assert caught.value.pointer == "/manifests"
+    assert "contributes to this selection but is not locked" in caught.value.message
+    changed_manifest = _catalog(
+        ROUTE_MANIFEST.replace(b'manifest_id = "demo/lock"', b'manifest_id = "demo/moved"')
+    )
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(changed_manifest)
+    assert caught.value.pointer == "/manifests/lock.toml/manifest_id"
+    assert "changed" in caught.value.message
+
+
+def test_local_override_provenance_is_locked_and_removal_fails_closed():
+    # Replace transform/one with a local exact-ID alternative from another manifest.
+    alternative = (
+        b'catalog_version = 1\nmanifest_id = "demo/override"\n'
+        b'namespace = "demo"\nmanifest_revision = "1"\n\n'
+        b'[transforms.one]\nrevision = "1"\n'
+        b'input = "format/route-in@1"\noutput = "format/route-mid@1"\n'
+        b'provider = "provider/route@1"\ncapability = "convert"\n'
+        b'description = "local replacement"\n'
+    )
+    base_source = _Source((ManifestOffer(ROUTE_MANIFEST, "base.toml"),))
+    override_source = _Source(
+        (ManifestOffer(alternative, "override.toml"),), overrides=(ROUTE_EDGE_ONE,)
+    )
+    catalog = Catalog.load([base_source, override_source])
+    assert catalog.overrides == {ROUTE_EDGE_ONE: "override.toml"}
+    lock = CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO))
+    document = json.loads(lock.to_json())
+    assert document["manifests"]["override.toml"]["manifest_id"] == "demo/override"
+    assert document["manifests"]["base.toml"]["manifest_id"] == "demo/lock"
+    assert lock.verify(catalog) == ()
+    base_only = Catalog.load([base_source])
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(base_only)
+    assert caught.value.pointer == "/manifests/override.toml"
+    assert "no longer contributes" in caught.value.message
+    with pytest.raises(CatalogLockError):
+        lock.verify(base_only)
+    # A different catalog instance that never loaded the local source is unaffected.
+    assert Catalog.load([base_source]).overrides == {}
+
+
+def test_route_lock_rejects_malformed_selection_shapes():
+    catalog = _catalog(ROUTE_MANIFEST)
+    lock = CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO))
+    # A formula lock records no overlay.
+    overlay = _modified(
+        lock.to_json(),
+        ("overlay",),
+        {
+            "overlay_id": "extra",
+            "base_profile_id": PROFILE,
+            "sha256": _overlay().sha256,
+        },
+    )
+    with pytest.raises(CatalogLockError, match="no overlay") as caught:
+        CatalogLock.from_json(overlay)
+    assert caught.value.pointer == "/overlay"
+    # A lock must select a profile or a formula.
+    empty = json.loads(_fixture_text())
+    empty["profile"] = None
+    empty["overlay"] = None
+    with pytest.raises(CatalogLockError, match="profile or a formula") as caught:
+        CatalogLock.from_json(json.dumps(empty))
+    assert caught.value.pointer == "/records/formula"
+    # A formula lock needs at least one selected transform.
+    no_route = _modified(lock.to_json(), ("records", "transforms"), [])
+    with pytest.raises(CatalogLockError, match="selected transforms") as caught:
+        CatalogLock.from_json(no_route)
+    assert caught.value.pointer == "/records/transforms"
+    # A profile lock records no formula or route data.
+    with_formula = _modified(_fixture_text(), ("records", "formula"), ROUTE_FORMULA)
+    with pytest.raises(CatalogLockError, match="profile lock records no formula") as caught:
+        CatalogLock.from_json(with_formula)
+    assert caught.value.pointer == "/records/formula"
+    with_refs = _modified(
+        _fixture_text(),
+        ("records", "resource_refs"),
+        {"data": ROUTE_DATA_ID},
+    )
+    with pytest.raises(CatalogLockError, match="profile lock records no formula") as caught:
+        CatalogLock.from_json(with_refs)
+    assert caught.value.pointer == "/records"
+    with_transforms = _modified(_fixture_text(), ("records", "transforms"), [ROUTE_EDGE_ONE])
+    with pytest.raises(
+        CatalogLockError, match="profile lock records no route transforms"
+    ) as caught:
+        CatalogLock.from_json(with_transforms)
+    assert caught.value.pointer == "/records/transforms"
+    # Wire lists, IDs, and pointers.
+    for path, value, pointer in (
+        (("records",), [], "/records"),
+        (("records", "formula"), 1, "/records/formula"),
+        (("records", "transforms"), "one", "/records/transforms"),
+        (("records", "transforms", 0), ROUTE_FORMULA, "/records/transforms/0"),
+        (("records", "dependencies"), "one", "/records/dependencies"),
+        (("records", "dependencies", 0), 1, "/records/dependencies/0"),
+        (("records", "resource_refs"), [], "/records/resource_refs"),
+        (("records", "resource_refs", "data"), 1, "/records/resource_refs/data"),
+    ):
+        with pytest.raises(CatalogLockError) as caught:
+            CatalogLock.from_json(_modified(lock.to_json(), path, value))
+        assert caught.value.pointer == pointer
+    duplicate = _modified(
+        lock.to_json(),
+        ("records", "dependencies"),
+        [
+            ROUTE_EDGE_ONE,
+            ROUTE_EDGE_ONE,
+        ],
+    )
+    with pytest.raises(CatalogLockError, match="repeats") as caught:
+        CatalogLock.from_json(duplicate)
+    assert caught.value.pointer == "/records/dependencies/1"
+
+
+def test_route_lock_create_validates_transform_arguments():
+    catalog = _catalog(ROUTE_MANIFEST)
+    for transforms in (ROUTE_EDGE_ONE, 1, {}, b"x", bytearray(b"x")):
+        with pytest.raises(TypeError, match="transforms"):
+            CatalogLock.create(catalog, ROUTE_FORMULA, transforms=transforms)
+    with pytest.raises(CatalogDefinitionError, match="selected route transforms"):
+        CatalogLock.create(catalog, ROUTE_FORMULA)
+    with pytest.raises(CatalogDefinitionError, match="profile lock records no route transforms"):
+        CatalogLock.create(_catalog(), PROFILE, transforms=(ROUTE_EDGE_ONE,))
+    with pytest.raises(CatalogConflict, match="targets"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO),
+            overlay=_overlay(),
+        )
+    with pytest.raises(CatalogDefinitionError, match="transform records"):
+        CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(ROUTE_FORMULA,))
+    with pytest.raises(TypeError, match="route transforms"):
+        CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(object(),))
+    # A copied transform record is not the catalog's own record.
+    with pytest.raises(KeyError):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=(replace(catalog.get(ROUTE_EDGE_ONE)), ROUTE_EDGE_TWO),
+        )
+    # A profile selector accepts no formula transforms.
+    with pytest.raises(CatalogDefinitionError, match="profile lock records no route transforms"):
+        CatalogLock._record_selection(
+            _catalog(),
+            select_lock(_catalog(), PROFILE),
+            (),
+            None,
+            (),
+            transforms=(ROUTE_EDGE_ONE,),
+        )
+
+
+def test_route_lock_resource_refs_and_pins_fail_closed():
+    catalog = _catalog(ROUTE_MANIFEST)
+    lock = CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO))
+    document = json.loads(lock.to_json())
+    assert document["records"]["resource_refs"] == {"data": ROUTE_DATA_ID}
+    assert ROUTE_DATA_ID in document["resources"]
+    assert UNUSED_ID not in document["resources"]
+    # Missing, renamed, and extra named resource references.
+    removed_ref = _modified(lock.to_json(), ("records", "resource_refs", "data"), _DELETE)
+    with pytest.raises(CatalogLockError, match="does not record the formula resource") as caught:
+        CatalogLock.from_json(removed_ref).verify(catalog)
+    assert caught.value.pointer == "/records/resource_refs/data"
+    changed_ref = _modified(lock.to_json(), ("records", "resource_refs", "data"), DIRECT_ID)
+    with pytest.raises(CatalogLockError, match="now resolves to") as caught:
+        CatalogLock.from_json(changed_ref).verify(catalog)
+    assert caught.value.pointer == "/records/resource_refs/data"
+    extra_ref = _modified(
+        lock.to_json(),
+        ("records", "resource_refs"),
+        {"data": ROUTE_DATA_ID, "other": ROUTE_DATA_ID},
+    )
+    with pytest.raises(CatalogLockError, match="no longer names") as caught:
+        CatalogLock.from_json(extra_ref).verify(catalog)
+    assert caught.value.pointer == "/records/resource_refs/other"
+    # Changed or missing resource records and pins.
+    changed_pin = _modified(lock.to_json(), ("resources", ROUTE_DATA_ID, "sha256"), OTHER_SHA256)
+    with pytest.raises(CatalogLockError) as caught:
+        CatalogLock.from_json(changed_pin).verify(catalog)
+    assert caught.value.pointer == _escaped("resources", ROUTE_DATA_ID, "sha256")
+    removed_resource = _modified(lock.to_json(), ("resources", ROUTE_DATA_ID), _DELETE)
+    with pytest.raises(CatalogLockError, match="now requires the resource") as caught:
+        CatalogLock.from_json(removed_resource).verify(catalog)
+    assert caught.value.pointer == "/resources"
+    extra_resource = json.loads(lock.to_json())
+    extra_resource["resources"][UNUSED_ID] = {
+        "archive_entry": None,
+        "member_sha256": None,
+        "origins": [],
+        "path": None,
+        "sha256": "2" * 64,
+        "url": "https://example.invalid/unused",
+    }
+    with pytest.raises(CatalogLockError, match="no longer contributes") as caught:
+        CatalogLock.from_json(json.dumps(extra_resource)).verify(catalog)
+    assert caught.value.pointer == _escaped("resources", UNUSED_ID)
+    # Missing locked record, dependency, formula, and transform.
+    extra_dependency = _modified(
+        lock.to_json(),
+        ("records", "dependencies"),
+        [*document["records"]["dependencies"], UNUSED_ID],
+    )
+    with pytest.raises(CatalogLockError, match="no longer contributes") as caught:
+        CatalogLock.from_json(extra_dependency).verify(catalog)
+    assert caught.value.pointer == _escaped(
+        "records",
+        "dependencies",
+        sorted([*document["records"]["dependencies"], UNUSED_ID]).index(UNUSED_ID),
+    )
+    removed_dependency = _modified(
+        lock.to_json(),
+        ("records", "dependencies"),
+        document["records"]["dependencies"][1:],
+    )
+    with pytest.raises(CatalogLockError, match="now depends on the record") as caught:
+        CatalogLock.from_json(removed_dependency).verify(catalog)
+    assert caught.value.pointer == "/records/dependencies"
+    missing_record = _modified(
+        lock.to_json(),
+        ("records", "dependencies"),
+        [*document["records"]["dependencies"], DIRECT_ID],
+    )
+    with pytest.raises(CatalogLockError, match="not in the catalog") as caught:
+        CatalogLock.from_json(missing_record).verify(catalog)
+    assert caught.value.pointer == _escaped(
+        "records",
+        "dependencies",
+        sorted([*document["records"]["dependencies"], DIRECT_ID]).index(DIRECT_ID),
+    )
+    missing_formula = _modified(lock.to_json(), ("records", "formula"), ROUTE_FORMULA[:-1] + "9")
+    with pytest.raises(CatalogLockError, match="not in the catalog") as caught:
+        CatalogLock.from_json(missing_formula).verify(catalog)
+    assert caught.value.pointer == "/records/formula"
+    # A view from another verification, extra resource, or non-resource is rejected.
+    view = _resource_view(catalog, ROUTE_DATA_ID)
+    conflicting = object.__new__(ResolvedResource)
+    for field in ResolvedResource.__dataclass_fields__:
+        object.__setattr__(
+            conflicting,
+            field,
+            OTHER_SHA256 if field == "source_digest" else getattr(view, field),
+        )
+    with pytest.raises(CatalogConflict, match=OTHER_SHA256):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO),
+            resources=(conflicting,),
+        )
+    unused_view = _resource_view(catalog, UNUSED_ID)
+    with pytest.raises(ValueError, match="not part of the locked formula selection"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO),
+            resources=(unused_view,),
+        )
+    format_view = object.__new__(ResolvedResource)
+    format_record = catalog.get("catalog:demo/format/route-in@1")
+    for field in ResolvedResource.__dataclass_fields__:
+        value = {
+            "record_id": format_record.id,
+            "source": "https://example.invalid/route-in",
+            "digest": "0" * 64,
+            "source_digest": "0" * 64,
+            "archive_entry": None,
+            "provenance": format_record.provenance,
+            "base_directory": None,
+            "package": None,
+            "origins": (),
+            "_read": lambda: b"",
+            "_archive": None,
+            "_retrieved_url": None,
+        }[field]
+        object.__setattr__(format_view, field, value)
+    with pytest.raises(CatalogDefinitionError, match="requires a resource record"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO),
+            resources=(format_view,),
+        )

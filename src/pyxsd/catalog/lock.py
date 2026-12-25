@@ -26,6 +26,7 @@ from pyxsd.catalog.formulas import (
     _dependencies,
     _extension_dependencies,
     _profile_extensions,
+    _route_transforms,
     resolve_formula,
 )
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef, _token
@@ -38,6 +39,8 @@ from pyxsd.catalog.records import (
     ProfileRecord,
     ResourceRecord,
     SchemaRecord,
+    TransformRecord,
+    _manifest_id,
     _resource_path,
     _resource_url,
     _sha256,
@@ -52,18 +55,22 @@ __all__ = ["CatalogLock", "LockChange", "LockUpdate", "LockedResolution", "selec
 
 _PLANE = "pyxsd.catalog"
 _VERSION = 1
-# Written only when a formula selection is recorded.
-_FORMULA_VERSION = 2
-_EXTENSION_VERSION = 3
-_TOP_KEYS = ("aliases", "lock_version", "manifests", "overlay", "plane", "profile", "resources")
-_FORMULA_KEYS = ("formula", "records", "resource_refs")
-_V2_KEYS = (*_TOP_KEYS, *_FORMULA_KEYS)
+_TOP_KEYS = (
+    "aliases",
+    "lock_version",
+    "manifests",
+    "overlay",
+    "plane",
+    "profile",
+    "records",
+    "resources",
+)
+_RECORD_KEYS = ("dependencies", "formula", "resource_refs", "transforms")
 _EXTENSION_KEYS = (
     "target",
     "binding",
     "action",
     "owners",
-    "implementations",
     "overlay_sha256",
     "collections",
     "operations",
@@ -102,10 +109,11 @@ class _Manifest(NamedTuple):
     distribution: str | None
     distribution_version: str | None
     entry_point: str | None
+    manifest_id: str
     manifest_path: str | None
     manifest_revision: str
     sha256: str
-    source_id: str | None
+    source_id: str
 
 
 class _Overlay(NamedTuple):
@@ -124,10 +132,11 @@ class _Resource(NamedTuple):
 
 
 class _Target(NamedTuple):
-    """A resolved lock selection: a profile or a formula."""
+    """A resolved lock selection: a profile or a formula route."""
 
     profile: ProfileRecord | None
     formula: ResolvedFormula | None
+    transforms: tuple[TransformRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,9 +158,10 @@ class LockChange:
 class LockedResolution:
     """The selection, applied overlay, aliases and resources read from a lock.
 
-    A version-1 lock sets ``profile`` and ``overlay``. A formula lock sets
-    ``formula``, the resolved :class:`~pyxsd.catalog.ResolvedFormula`. Aliases
-    are read-only and resources are in canonical ID order. Obtain this value
+    A profile selection sets ``profile`` and ``overlay``. A formula selection
+    sets ``formula``, the resolved :class:`~pyxsd.catalog.ResolvedFormula`,
+    and ``transforms``, the pinned ordered transform records. Aliases are
+    read-only and resources are in canonical ID order. Obtain this value
     through :meth:`CatalogLock.resolve`; direct construction raises
     :exc:`TypeError`.
     """
@@ -161,6 +171,7 @@ class LockedResolution:
     aliases: Mapping[str, CatalogId]
     resources: tuple[ResolvedResource, ...]
     formula: ResolvedFormula | None
+    transforms: tuple[TransformRecord, ...]
 
     def __init__(self) -> None:
         raise TypeError("obtain a LockedResolution through CatalogLock.resolve()")
@@ -186,14 +197,13 @@ class CatalogLock:
     """Immutable, versioned evidence of one catalog and resource selection.
 
     The lock records resolved identities and digests. It never contains
-    provider releases, executable paths or environment data. Version 1
-    records a profile selection. Version 2 records a formula together with
-    its dependency records, named resources, and content. It is written only
-    for a formula selection. Version 3 adds ordered extension evidence for
-    profiles or formulas. The evidence does not authorize supplier execution.
-    Its canonical JSON text defines equality and hashing. Obtain it through
-    :meth:`create`, :meth:`update` or :meth:`from_json`; direct construction
-    raises :exc:`TypeError`.
+    provider releases, executable paths or environment data. Lock version 1
+    records either a profile selection or a formula together with its exact
+    ordered discovered transforms, dependency records, named resources, and
+    content. Optional extension evidence is ordered and never authorizes
+    supplier execution. Its canonical JSON text defines equality and hashing.
+    Obtain it through :meth:`create`, :meth:`update` or :meth:`from_json`;
+    direct construction raises :exc:`TypeError`.
     """
 
     _text: str = field(repr=False)
@@ -203,6 +213,7 @@ class CatalogLock:
     _overlay: _Overlay | None = field(compare=False)
     _resources: Mapping[str, _Resource] = field(compare=False)
     _formula: CatalogId | None = field(compare=False)
+    _transforms: tuple[str, ...] = field(compare=False)
     _records: tuple[str, ...] = field(compare=False)
     _resource_refs: Mapping[str, str] = field(compare=False)
     _extensions: str = field(compare=False, repr=False)
@@ -222,6 +233,7 @@ class CatalogLock:
         overlay: _Overlay | None,
         resources: dict[str, _Resource],
         formula: CatalogId | None = None,
+        transforms: Iterable[str] = (),
         records: Iterable[str] = (),
         resource_refs: Mapping[str, str] | None = None,
         extensions: str = "",
@@ -233,6 +245,7 @@ class CatalogLock:
         object.__setattr__(lock, "_overlay", overlay)
         object.__setattr__(lock, "_resources", MappingProxyType(dict(sorted(resources.items()))))
         object.__setattr__(lock, "_formula", formula)
+        object.__setattr__(lock, "_transforms", tuple(transforms))
         object.__setattr__(lock, "_records", tuple(records))
         object.__setattr__(
             lock,
@@ -248,20 +261,20 @@ class CatalogLock:
 
     def _document(self) -> dict[str, object]:
         document: dict[str, object] = {
-            "lock_version": self.version,
+            "lock_version": _VERSION,
             "plane": _PLANE,
             "profile": None if self._profile is None else self._profile._asdict(),
             "aliases": dict(self._aliases),
             "manifests": {key: value._asdict() for key, value in self._manifests.items()},
             "overlay": None if self._overlay is None else self._overlay._asdict(),
             "resources": {key: value._asdict() for key, value in self._resources.items()},
+            "records": {
+                "formula": None if self._formula is None else str(self._formula),
+                "transforms": list(self._transforms),
+                "dependencies": list(self._records),
+                "resource_refs": dict(self._resource_refs),
+            },
         }
-        if self._formula is not None:
-            document.update(
-                formula=str(self._formula),
-                records=list(self._records),
-                resource_refs=dict(self._resource_refs),
-            )
         if self._extensions:
             document["extensions"] = json.loads(self._extensions)
         return document
@@ -269,9 +282,7 @@ class CatalogLock:
     @property
     def version(self) -> int:
         """Return the lock document's version."""
-        if self._extensions:
-            return _EXTENSION_VERSION
-        return _VERSION if self._formula is None else _FORMULA_VERSION
+        return _VERSION
 
     def to_json(self) -> str:
         """Return the canonical JSON text of the lock's version with a final newline."""
@@ -279,14 +290,15 @@ class CatalogLock:
 
     @classmethod
     def from_json(cls, document: str | bytes | bytearray) -> CatalogLock:
-        """Read a catalog lock from text or strict UTF-8 bytes.
+        """Read a version-1 catalog lock from text or strict UTF-8 bytes.
 
-        The reader rejects duplicate keys and validates all fields before
-        producing a canonical lock. A version-1 lock reads and re-emits
-        byte for byte, exactly as before formula records existed.
+        The reader accepts only ``lock_version = 1``. The reader rejects
+        duplicate keys and validates all fields before producing a canonical
+        lock. Earlier unreleased lock grammars are not read.
 
         :raises TypeError: ``document`` is not text, bytes or a bytearray.
-        :raises CatalogLockError: The document is malformed or unsupported.
+        :raises CatalogLockError: The document is malformed or its version is
+            unsupported.
         """
         if isinstance(document, (bytes, bytearray)):
             try:
@@ -297,42 +309,68 @@ class CatalogLock:
             raise TypeError("document must be a str, bytes or bytearray")
         data = _read_json(document)
         version = data.get("lock_version")
-        if type(version) is not int or (
-            version not in (_VERSION, _FORMULA_VERSION)
-            and not (version == _EXTENSION_VERSION and "extensions" in data)
-        ):
+        if type(version) is not int or version != _VERSION:
             raise CatalogLockError(
-                f"unsupported lock version {version!r}; this pyxsd reads lock versions 1, 2 and 3",
+                f"unsupported lock version {version!r}; this pyxsd reads lock version 1",
                 pointer="/lock_version",
             )
-        extended = version == _EXTENSION_VERSION
-        profile_lock = version == _VERSION or (extended and "formula" not in data)
-        keys = _TOP_KEYS if profile_lock else _V2_KEYS
-        _check_keys(data, (*keys, "extensions") if extended else keys, "")
+        _check_keys(
+            {key: value for key, value in data.items() if key != "extensions"}, _TOP_KEYS, ""
+        )
         if data["plane"] != _PLANE:
             raise CatalogLockError(f"the lock plane must be {_PLANE!r}", pointer="/plane")
-        aliases = _read_aliases(data["aliases"], legacy=version == _VERSION)
+        aliases = _read_aliases(data["aliases"])
         resources = _read_resources(data["resources"])
-        extensions = _read_extensions(data["extensions"]) if extended else ""
-        if profile_lock:
-            profile = _read_profile(data["profile"])
+        extensions = _read_extensions(data["extensions"]) if "extensions" in data else ""
+        profile = None if data["profile"] is None else _read_profile(data["profile"])
+        formula, transforms, dependencies, resource_refs = _read_records(data["records"])
+        if profile is None:
+            if data["overlay"] is not None:
+                raise CatalogLockError(
+                    "a formula lock records no overlay; overlay must be null", pointer="/overlay"
+                )
+            if formula is None:
+                raise CatalogLockError(
+                    "the lock must record a profile or a formula", pointer="/records/formula"
+                )
+            if not transforms:
+                raise CatalogLockError(
+                    "a formula lock must record its selected transforms",
+                    pointer="/records/transforms",
+                )
+            overlay = None
+        else:
+            if formula is not None:
+                raise CatalogLockError(
+                    "a profile lock records no formula; records.formula must be null",
+                    pointer="/records/formula",
+                )
+            if transforms or dependencies or resource_refs:
+                raise CatalogLockError(
+                    "a profile lock records no formula transforms or resources",
+                    pointer="/records",
+                )
+            overlay = _read_overlay(data["overlay"], profile)
+        manifests = _read_manifests(data["manifests"], profile)
+        if profile is not None:
             return cls._new(
                 profile,
                 aliases,
-                _read_manifests(data["manifests"], profile),
-                _read_overlay(data["overlay"], profile),
+                manifests,
+                overlay,
                 resources,
                 extensions=extensions,
             )
-        formula, records, resource_refs = _read_formula_selection(data)
+        assert formula is not None
         return cls._new(
             None,
             aliases,
-            _read_manifests(data["manifests"], None),
+            manifests,
             None,
             resources,
             formula,
-            records,
+            transforms,
+            dependencies,
             resource_refs,
             extensions,
         )
@@ -345,19 +383,22 @@ class CatalogLock:
         *,
         aliases: Iterable[str] = (),
         overlay: ProfileOverlay | None = None,
+        transforms: Iterable[object] = (),
         resources: Iterable[ResolvedResource] = (),
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
         """Record one resolved selection without reading resources or writing files.
 
         ``profile`` names a profile or a formula by full catalog ID or as the
-        catalog's own record. A formula locks its declared closure: the
-        records it depends on and all declared content. Alias keys must
-        already resolve in the catalog. Resource views must already have been
-        verified against catalog source pins, belong to the locked content,
-        and may be omitted; a locked resource without a view is recorded from
-        its catalog pins. ``extension_policy`` selects behavior within the
-        catalog's workflow and host constraints.
+        catalog's own record. A profile locks its declared closure. A formula
+        locks the exact ordered route named by ``transforms``: the selected
+        transform edges, the records they and the formula depend on, and all
+        declared content. Alias keys must already resolve in the catalog.
+        Resource views must already have been verified against catalog source
+        pins, belong to the locked content, and may be omitted; a locked
+        resource without a view is recorded from its catalog pins.
+        ``extension_policy`` selects behavior within the catalog's workflow
+        and host constraints.
 
         :raises TypeError: An argument has an unsupported type.
         :raises KeyError: A selected record, alias or alias target is absent.
@@ -372,8 +413,17 @@ class CatalogLock:
         keys = _alias_keys(aliases)
         _check_overlay(overlay)
         views = _views(resources)
+        route = _transform_argument(transforms)
         target = select_lock(catalog, profile)
-        return cls._record_selection(catalog, target, keys, overlay, views, extension_policy)
+        return cls._record_selection(
+            catalog,
+            target,
+            keys,
+            overlay,
+            views,
+            extension_policy,
+            transforms=route,
+        )
 
     @classmethod
     def _record_selection(
@@ -385,6 +435,7 @@ class CatalogLock:
         views: tuple[ResolvedResource, ...],
         extension_policy: _PolicyInput = None,
         previous: CatalogLock | None = None,
+        transforms: tuple[object, ...] = (),
     ) -> CatalogLock:
         profile = target.profile
         if profile is None:
@@ -396,8 +447,15 @@ class CatalogLock:
                     f"got {formula.formula.id}"
                 )
             return cls._record_formula(
-                catalog, target, aliases, views, extension_policy=extension_policy
+                catalog,
+                target,
+                aliases,
+                views,
+                transforms=transforms,
+                extension_policy=extension_policy,
             )
+        if transforms:
+            raise CatalogDefinitionError("a profile lock records no route transforms")
         locked_overlay = None
         scoped: ProfileRecord | ResolvedProfile = profile
         if overlay is not None:
@@ -405,7 +463,7 @@ class CatalogLock:
             locked_overlay = _overlay_entry(overlay)
         rows = _profile_extensions(catalog, scoped, extension_policy)
         extensions = _extension_text(catalog, rows)
-        locked_aliases = _read_aliases(_locked_aliases(catalog, aliases), legacy=not extensions)
+        locked_aliases = _read_aliases(_locked_aliases(catalog, aliases))
         locked_resources: dict[str, _Resource] = {}
         dependencies = _extension_dependencies(catalog, rows)
         for identity, view in _index_views(views).items():
@@ -455,12 +513,18 @@ class CatalogLock:
         aliases: Iterable[str],
         views: tuple[ResolvedResource, ...],
         *,
+        transforms: Iterable[object] = (),
         previous: CatalogLock | None = None,
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
         resolved = target.formula
         assert resolved is not None
-        closure = _closure(catalog, resolved, extension_policy=extension_policy)
+        selected = _route_transforms(catalog, resolved.formula, transforms)
+        if not selected:
+            raise CatalogDefinitionError("a formula lock requires the selected route transforms")
+        closure = _closure(
+            catalog, resolved, extension_policy=extension_policy, transforms=selected
+        )
         extensions = _extension_text(catalog, closure.extensions)
         indexed = _index_views(views)
         if previous is not None:
@@ -489,6 +553,7 @@ class CatalogLock:
             None,
             locked_resources,
             resolved.formula.id,
+            tuple(str(record.id) for record in selected),
             tuple(str(record.id) for record in closure.records),
             {name: str(record.id) for name, record in resolved.resources.items()},
             extensions,
@@ -506,11 +571,13 @@ class CatalogLock:
 
         This method never rewrites the lock, reads a resource, or probes an
         installed tool. Supplied views are checked against the lock and their
-        origin changes are reported. A version-2 lock is checked against the
-        current formula: its selection must still resolve, and the records
-        and content it depends on must match the lock. Checks stop at the
-        first normative mismatch. Pass the same ``extension_policy`` to
-        verify its currently authorized behavior.
+        origin changes are reported. A formula lock is checked against the
+        current catalog: its selection must still resolve, the exact locked
+        transform sequence must still connect the formula and satisfy its
+        guarantees, and the records and content it depends on must match the
+        lock. Missing or changed edges fail closed; no other route is selected.
+        Checks stop at the first normative mismatch. Pass the same
+        ``extension_policy`` to verify its currently authorized behavior.
 
         :raises TypeError: An argument has an unsupported type.
         :raises CatalogLockError: A normative field no longer matches.
@@ -593,26 +660,41 @@ class CatalogLock:
         record = None if formula is None else catalog.records.get(formula)
         if record is None:
             raise CatalogLockError(
-                f"the locked formula {formula} is not in the catalog", pointer="/formula"
+                f"the locked formula {formula} is not in the catalog",
+                pointer="/records/formula",
             )
         assert isinstance(record, FormulaRecord)
         resolved = self._selection(catalog, record)
+        selected: list[TransformRecord] = []
+        for index, identity in enumerate(self._transforms):
+            pointer = _pointer("/records/transforms", index)
+            transform = catalog.records.get(CatalogId.parse(identity))
+            if transform is None:
+                raise CatalogLockError(
+                    f"the locked transform {identity} is not in the catalog", pointer=pointer
+                )
+            selected.append(cast(TransformRecord, transform))
+        try:
+            transforms = _route_transforms(catalog, record, selected)
+        except CatalogDefinitionError as exc:
+            raise CatalogLockError(str(exc), pointer="/records/transforms") from exc
         try:
             rows = _closure_extensions(catalog, resolved, extension_policy)
         except CatalogDefinitionError as exc:
             if not self._extensions:
                 raise
             raise CatalogLockError(str(exc), pointer="/extensions") from exc
-        closure = _closure(catalog, resolved, extensions=rows)
+        closure = _closure(catalog, resolved, extensions=rows, transforms=transforms)
         self._check_extensions(catalog, rows)
         for index, identity in enumerate(self._records):
             if catalog.records.get(CatalogId.parse(identity)) is None:
                 raise CatalogLockError(
                     f"the locked record {identity} is not in the catalog",
-                    pointer=_pointer("/records", index),
+                    pointer=_pointer("/records/dependencies", index),
                 )
+        refs_pointer = "/records/resource_refs"
         for name, locked in self._resource_refs.items():
-            pointer = _pointer("/resource_refs", name)
+            pointer = _pointer(refs_pointer, name)
             if name not in resolved.resources:
                 raise CatalogLockError(
                     f"the formula {formula} no longer names the resource {name!r}",
@@ -631,7 +713,7 @@ class CatalogLock:
             name = missing_refs[0]
             raise CatalogLockError(
                 f"the lock does not record the formula resource {name!r}",
-                pointer=_pointer("/resource_refs", name),
+                pointer=_pointer(refs_pointer, name),
             )
         current_records = {str(item.id) for item in closure.records}
         current_resources = {str(item.id) for item in closure.resources}
@@ -640,14 +722,14 @@ class CatalogLock:
             raise CatalogLockError(
                 f"the formula selection now depends on the record {added[0]}, "
                 "which the lock does not record",
-                pointer="/records",
+                pointer="/records/dependencies",
             )
         removed = sorted(set(self._records) - current_records)
         if removed:
             first = removed[0]
             raise CatalogLockError(
                 f"the locked record {first} no longer contributes to this selection",
-                pointer=_pointer("/records", self._records.index(first)),
+                pointer=_pointer("/records/dependencies", self._records.index(first)),
             )
         added = sorted(current_resources - set(self._resources))
         if added:
@@ -662,7 +744,10 @@ class CatalogLock:
                 f"the locked resource {removed[0]} no longer contributes to this selection",
                 pointer=_pointer("/resources", removed[0]),
             )
-        return (*closure.selections, *closure.records), _Target(None, resolved)
+        return (
+            (*closure.selections, *closure.records),
+            _Target(None, resolved, transforms),
+        )
 
     def _check_extensions(self, catalog: Catalog, rows: tuple[ResolvedExtensions, ...]) -> None:
         _compare(
@@ -809,6 +894,7 @@ class CatalogLock:
                     pointer=pointer,
                 )
             for name, before, after in (
+                ("manifest_id", locked.manifest_id, current.manifest_id),
                 ("manifest_revision", locked.manifest_revision, current.manifest_revision),
                 ("sha256", locked.sha256, current.sha256),
             ):
@@ -828,7 +914,7 @@ class CatalogLock:
                     )
                 )
         if self._formula is not None or self._extensions:
-            # Every manifest that contributes to a v2 selection must be locked.
+            # Every manifest that contributes to a formula or extension selection must be locked.
             unlisted = sorted(manifests.keys() - self._manifests.keys())
             if unlisted:
                 raise CatalogLockError(
@@ -882,6 +968,7 @@ class CatalogLock:
         object.__setattr__(result, "aliases", MappingProxyType(aliases))
         object.__setattr__(result, "resources", resources)
         object.__setattr__(result, "formula", target.formula)
+        object.__setattr__(result, "transforms", target.transforms)
         return result
 
     def _read_resources(self, policy: CatalogResourcePolicy) -> tuple[ResolvedResource, ...]:
@@ -914,12 +1001,12 @@ class CatalogLock:
     ) -> LockUpdate:
         """Re-record the same selection and list its leaf changes.
 
-        Supply the same overlay ID and current resource views. A version-1
-        lock keeps its resource IDs. A formula lock keeps its formula.
-        ``extension_policy`` may change the version and pinned dependencies;
-        supplied verified views are retained and only obsolete extension
-        dependency pins are pruned. Update preserves the original lock and
-        refreshes informational fields in the returned lock.
+        Supply the same overlay ID and current resource views. The lock keeps
+        its resource IDs. A formula lock keeps its formula and exact ordered
+        transforms. ``extension_policy`` may change extension evidence and
+        pinned dependencies; supplied verified views are retained and only
+        obsolete extension dependency pins are pruned. Update preserves the
+        original lock and refreshes informational fields in the returned lock.
 
         :raises ValueError: The overlay or resource selection differs.
         :raises TypeError: An argument has an unsupported type.
@@ -960,6 +1047,7 @@ class CatalogLock:
                 target,
                 self._aliases,
                 views,
+                transforms=self._transforms,
                 previous=self,
                 extension_policy=extension_policy,
             )
@@ -1049,12 +1137,10 @@ def _nonblank(value: object, pointer: str, label: str) -> str:
     return value
 
 
-def _catalog_id(
-    value: object, pointer: str, kind: CatalogKind | None = None, *, legacy: bool = False
-) -> CatalogId:
+def _catalog_id(value: object, pointer: str, kind: CatalogKind | None = None) -> CatalogId:
     text = _string(value, pointer, "value")
     try:
-        identity = CatalogId._parse(text, legacy=legacy)
+        identity = CatalogId.parse(text)
     except CatalogIdentityError as exc:
         raise CatalogLockError(exc.message, pointer=pointer) from exc
     if kind is not None and identity.kind is not kind:
@@ -1062,6 +1148,7 @@ def _catalog_id(
             CatalogKind.PROFILE: "the locked selection must be a profile",
             CatalogKind.RESOURCE: "locked resources must be resource records",
             CatalogKind.FORMULA: "the locked formula must be a formula record",
+            CatalogKind.TRANSFORM: "the locked transforms must be transform records",
             CatalogKind.SCHEMA: "the locked extension target must be a schema",
             CatalogKind.REQUIREMENT: "the locked extension requirement must be a requirement record",
         }
@@ -1099,18 +1186,18 @@ def _read_profile(value: object) -> _Profile:
     return _Profile(str(identity), _nonblank(data["manifest"], "/profile/manifest", "manifest"))
 
 
-def _read_aliases(value: object, *, legacy: bool) -> dict[str, str]:
+def _read_aliases(value: object) -> dict[str, str]:
     data = _object(value, "/aliases")
     aliases = {}
     for key in sorted(data):
         pointer = _pointer("/aliases", key)
         try:
-            ref = CatalogRef._parse(key, legacy=legacy)
+            ref = CatalogRef.parse(key)
         except CatalogIdentityError as exc:
             raise CatalogLockError(exc.message, pointer=pointer) from exc
         if ref.revision is not None:
             raise CatalogLockError("the locked alias key must be unversioned", pointer=pointer)
-        target = _catalog_id(data[key], pointer, legacy=legacy)
+        target = _catalog_id(data[key], pointer)
         if target.namespace != ref.namespace or target.kind != ref.kind:
             raise CatalogLockError(
                 f"the locked alias {key} and target {target} must have the same namespace and kind",
@@ -1134,30 +1221,32 @@ def _read_manifests(value: object, profile: _Profile | None) -> dict[str, _Manif
 
 def _read_manifest(value: object, pointer: str, identity: str) -> _Manifest:
     data = _object(value, pointer, _Manifest._fields)
-    source = _optional_text(data, pointer, "source_id")
-    entry = path = None
-    distribution: str | None
-    if source is None:
-        distribution = _nonblank(data["distribution"], f"{pointer}/distribution", "distribution")
-        entry = _nonblank(data["entry_point"], f"{pointer}/entry_point", "entry_point")
-        path = _nonblank(data["manifest_path"], f"{pointer}/manifest_path", "manifest_path")
-        expected = f"installed:{distribution}:{entry}:{path}"
-    else:
-        expected = source
-        for key in ("entry_point", "manifest_path"):
-            if data[key] is not None:
-                raise CatalogLockError(f"{key} must be null", pointer=_pointer(pointer, key))
-        distribution = _optional_text(data, pointer, "distribution")
-    if expected != identity:
+    manifest_id = _read_text_field(
+        data, pointer, "manifest_id", lambda item: _manifest_id(item, ())
+    )
+    source = _nonblank(data["source_id"], f"{pointer}/source_id", "source_id")
+    if source != identity:
         raise CatalogLockError(
-            f"the manifest key {identity!r} does not match its source identity {expected!r}",
+            f"the manifest key {identity!r} does not match its source identity {source!r}",
             pointer=pointer,
         )
+    distribution = _optional_text(data, pointer, "distribution")
+    entry = _optional_text(data, pointer, "entry_point")
+    path = _optional_text(data, pointer, "manifest_path")
+    if distribution is not None and entry is not None and path is not None:
+        expected = f"installed:{distribution}:{entry}:{manifest_id}"
+        if source != expected:
+            raise CatalogLockError(
+                f"the manifest key {identity!r} does not match its source identity {expected!r}",
+                pointer=pointer,
+            )
     version = _optional_text(data, pointer, "distribution_version")
     revision = _identity_token(
         data["manifest_revision"], f"{pointer}/manifest_revision", "manifest_revision"
     )
-    return _Manifest(distribution, version, entry, path, revision, _digest(data, pointer), source)
+    return _Manifest(
+        distribution, version, entry, manifest_id, path, revision, _digest(data, pointer), source
+    )
 
 
 def _optional_text(data: dict[str, object], pointer: str, key: str) -> str | None:
@@ -1244,53 +1333,65 @@ def _read_origins(value: object, pointer: str) -> _Origins:
     return tuple(chains)
 
 
-def _read_formula_selection(
-    data: dict[str, object],
-) -> tuple[CatalogId, tuple[str, ...], dict[str, str]]:
-    """Read the formula, record, and named-resource fields."""
-    if data["profile"] is not None:
-        raise CatalogLockError(
-            "a version-2 lock records a formula selection; profile must be null",
-            pointer="/profile",
-        )
-    if data["overlay"] is not None:
-        raise CatalogLockError(
-            "a version-2 lock records a formula selection; overlay must be null",
-            pointer="/overlay",
-        )
-    if data["formula"] is None:
-        raise CatalogLockError("a version-2 lock must record a formula", pointer="/formula")
-    formula = _catalog_id(data["formula"], "/formula", CatalogKind.FORMULA)
-    return (
-        formula,
-        _read_records(data["records"], formula),
-        _read_resource_refs(data["resource_refs"]),
-    )
+def _read_records(
+    value: object,
+) -> tuple[CatalogId | None, tuple[str, ...], tuple[str, ...], dict[str, str]]:
+    """Read the records section of a version-1 lock."""
+    data = _object(value, "/records", _RECORD_KEYS)
+    raw_formula = data["formula"]
+    formula = None
+    if raw_formula is not None:
+        formula = _catalog_id(raw_formula, "/records/formula", CatalogKind.FORMULA)
+    transforms = _read_transforms(data["transforms"], formula)
+    dependencies = _read_dependencies(data["dependencies"], formula)
+    refs = _read_resource_refs(data["resource_refs"])
+    return formula, transforms, dependencies, refs
 
 
-def _read_records(value: object, formula: CatalogId) -> tuple[str, ...]:
+def _read_transforms(value: object, formula: CatalogId | None) -> tuple[str, ...]:
     if not isinstance(value, list):
-        raise CatalogLockError("records must be an array", pointer="/records")
+        raise CatalogLockError("transforms must be an array", pointer="/records/transforms")
+    transforms: list[str] = []
+    for index, item in enumerate(value):
+        pointer = _pointer("/records/transforms", index)
+        identity = _catalog_id(item, pointer, CatalogKind.TRANSFORM)
+        if str(identity) in transforms:
+            raise CatalogLockError(
+                f"the locked transforms list repeats {identity}", pointer=pointer
+            )
+        transforms.append(str(identity))
+    if formula is None and transforms:
+        raise CatalogLockError(
+            "a profile lock records no route transforms", pointer="/records/transforms"
+        )
+    return tuple(transforms)
+
+
+def _read_dependencies(value: object, formula: CatalogId | None) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise CatalogLockError("dependencies must be an array", pointer="/records/dependencies")
     records: set[str] = set()
     for index, item in enumerate(value):
-        pointer = _pointer("/records", index)
+        pointer = _pointer("/records/dependencies", index)
         identity = _catalog_id(item, pointer)
         if identity == formula:
             raise CatalogLockError(
-                f"the locked records list must not repeat {identity}; it has its own field",
+                f"the locked dependencies list must not repeat {identity}; it has its own field",
                 pointer=pointer,
             )
         if str(identity) in records:
-            raise CatalogLockError(f"the locked records list repeats {identity}", pointer=pointer)
+            raise CatalogLockError(
+                f"the locked dependencies list repeats {identity}", pointer=pointer
+            )
         records.add(str(identity))
     return tuple(sorted(records))
 
 
 def _read_resource_refs(value: object) -> dict[str, str]:
-    data = _object(value, "/resource_refs")
+    data = _object(value, "/records/resource_refs")
     refs = {}
     for name in sorted(data):
-        pointer = _pointer("/resource_refs", name)
+        pointer = _pointer("/records/resource_refs", name)
         _nonblank(name, pointer, "resource name")
         refs[name] = str(_catalog_id(data[name], pointer, CatalogKind.RESOURCE))
     return refs
@@ -1311,8 +1412,8 @@ def _extension_array(value: object, pointer: str) -> list[object]:
 def _read_extensions(value: object) -> str:
     rows = _extension_array(value, "/extensions")
     if not rows:
-        raise CatalogLockError("version 3 needs extension evidence", pointer="/extensions")
-    scopes: set[tuple[str, str, tuple[object, ...], tuple[object, ...]]] = set()
+        raise CatalogLockError("the lock needs extension evidence", pointer="/extensions")
+    scopes: set[tuple[str, str, tuple[str, ...]]] = set()
     for index, raw in enumerate(rows):
         pointer = _pointer("/extensions", index)
         row = _object(raw, pointer, _EXTENSION_KEYS)
@@ -1331,7 +1432,6 @@ def _read_extensions(value: object) -> str:
             _digest(row, pointer, "overlay_sha256")
         for name in (
             "owners",
-            "implementations",
             "operations",
             "rules",
             "required_operations",
@@ -1342,17 +1442,16 @@ def _read_extensions(value: object) -> str:
             values = _extension_array(row[name], path)
             for position, item in enumerate(values):
                 _nonblank(item, _pointer(path, position), name)
-                if name in ("owners", "implementations"):
+                if name == "owners":
                     _catalog_id(item, _pointer(path, position))
                 if item in values[:position]:
                     raise CatalogLockError(
                         f"duplicate {name} entry {item!r}", pointer=_pointer(path, position)
                     )
-        scope: tuple[str, str, tuple[str, ...], tuple[str, ...]] = (
+        scope: tuple[str, str, tuple[str, ...]] = (
             cast(str, row["target"]),
             cast(str, row["action"]),
             tuple(cast(list[str], row["owners"])),
-            tuple(cast(list[str], row["implementations"])),
         )
         if scope in scopes:
             raise CatalogLockError("duplicate extension selection", pointer=pointer)
@@ -1428,6 +1527,15 @@ def _alias_keys(values: Iterable[str]) -> tuple[str, ...]:
         if not isinstance(key, str):
             raise TypeError(f"aliases[{index}] must be a str")
     return keys
+
+
+def _transform_argument(values: Iterable[object]) -> tuple[object, ...]:
+    if isinstance(values, (str, bytes, bytearray, Mapping)):
+        raise TypeError("transforms must be an iterable of transform selections")
+    try:
+        return tuple(values)
+    except TypeError as exc:
+        raise TypeError("transforms must be an iterable of transform selections") from exc
 
 
 def _views(values: Iterable[ResolvedResource]) -> tuple[ResolvedResource, ...]:
@@ -1577,6 +1685,7 @@ def _provenance_order(provenance: ManifestProvenance) -> tuple[str, ...]:
     package = provenance.package
     return (
         provenance.source_id,
+        provenance.manifest_id,
         provenance.manifest_revision,
         provenance.sha256,
         provenance.distribution or "",
@@ -1596,25 +1705,15 @@ def _source_id(provenance: ManifestProvenance, *, portable: bool) -> str:
 
 
 def _manifest_entry(provenance: ManifestProvenance, *, portable: bool = False) -> _Manifest:
-    distribution = provenance.distribution
-    entry = provenance.entry_point
-    path = provenance.manifest_path
-    source: str | None = _source_id(provenance, portable=portable)
-    if (
-        None not in (distribution, entry, path)
-        and source == f"installed:{distribution}:{entry}:{path}"
-    ):
-        source = None
-    else:
-        entry = path = None
     return _Manifest(
-        distribution,
+        provenance.distribution,
         provenance.distribution_version,
-        entry,
-        path,
+        provenance.entry_point,
+        provenance.manifest_id,
+        provenance.manifest_path,
         provenance.manifest_revision,
         provenance.sha256,
-        source,
+        _source_id(provenance, portable=portable),
     )
 
 
@@ -1671,7 +1770,7 @@ def _extension_document(catalog: Catalog, row: ResolvedExtensions) -> dict[str, 
     target = cast(SchemaRecord, catalog.get(row.target))
     records = (
         *_extension_dependencies(catalog, (row,)),
-        *(catalog.get(identity) for identity in dict.fromkeys((*row.owners, *row.implementations))),
+        *(catalog.get(identity) for identity in dict.fromkeys(row.owners)),
     )
     provenance = [collection.provenance for collection in row.collections]
     provenance.extend(
@@ -1697,7 +1796,6 @@ def _extension_document(catalog: Catalog, row: ResolvedExtensions) -> dict[str, 
         "binding": row.binding,
         "action": row.action,
         "owners": [str(owner) for owner in row.owners],
-        "implementations": [str(owner) for owner in row.implementations],
         "overlay_sha256": row.overlay_sha256,
         "operations_mode": row.policy.operations,
         "validation_mode": row.policy.extension_validation,

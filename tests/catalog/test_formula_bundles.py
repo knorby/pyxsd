@@ -20,11 +20,11 @@ from pyxsd.catalog import (
     BundleReport,
     BundleResource,
     Catalog,
+    CatalogDefinitionError,
     CatalogId,
     CatalogLock,
     CatalogRef,
     FileCatalogSource,
-    ImplementationRecord,
     ManifestOffer,
     PackageLocator,
     ResourceCache,
@@ -77,15 +77,15 @@ FORMULA = "catalog:demo/formula/bundle-formula@1"
 LOCAL_FORMULA = "catalog:demo/formula/local-formula@1"
 EMPTY_FORMULA = "catalog:demo/formula/empty-formula@1"
 PROFILE_ID = "catalog:demo/profile/bundle-profile@1"
-DIRECT = "catalog:demo/implementation/bundle-direct@1"
-PARENT = "catalog:demo/implementation/bundle-parent@1"
-RENDERER = "catalog:demo/implementation/bundle-renderer@1"
+DIRECT = "catalog:demo/transform/direct@1"
+BAR_TO_HTML = "catalog:demo/transform/bar-to-html@1"
+RENDER_HTML = "catalog:demo/transform/render-html@1"
 ZIP_ID = "catalog:demo/resource/zip-schema@1"
 PROFILE_XSD_ID = "catalog:demo/resource/profile-xsd@1"
 SHARED_A = "catalog:demo/resource/shared-a@1"
 SHARED_B = "catalog:demo/resource/shared-b@1"
 LOCAL_ID = "catalog:demo/resource/local-schema@1"
-ALL_RESOURCE_IDS = [PROFILE_XSD_ID, SHARED_A, SHARED_B, ZIP_ID]
+ALL_RESOURCE_IDS = [PROFILE_XSD_ID, SHARED_A, ZIP_ID]
 # A formula whose stylesheets no formula resource or data requirement names:
 # each step's transform settings declare them. The direct implementation
 # nests the implementation whose step names the CSS resource.
@@ -96,7 +96,10 @@ DIRECT_STYLE_ID = "catalog:demo/resource/direct-style@1"
 NESTED_STYLE_ID = "catalog:demo/resource/nested-style@1"
 ALTERNATIVE_STYLE_ID = "catalog:demo/resource/alternative-style@1"
 SKINNED = "catalog:demo/formula/skinned-formula@1"
-SKINNED_DIRECT = "catalog:demo/implementation/skinned-direct@1"
+SKINNED_EDGE_ONE = "catalog:demo/transform/skinned-to-html@1"
+SKINNED_EDGE_TWO = "catalog:demo/transform/skinned-html-to-foo@1"
+SKINNED_WHOLE = "catalog:demo/transform/skinned-whole@1"
+SKINNED_ROUTE = (SKINNED_EDGE_ONE, SKINNED_EDGE_TWO)
 SKINNED_STYLES = {
     "direct-style": ("https://example.invalid/skinned/direct-style.xsl", DIRECT_STYLE),
     "nested-style": ("https://example.invalid/skinned/nested-style.css", NESTED_STYLE),
@@ -145,21 +148,6 @@ output = "format/foo@1"
 revision = "1"
 input = "format/bar-xml@1"
 output = "format/foo@1"
-
-[implementations.skinned-nested]
-revision = "1"
-formula = "formula/skinned-html-to-foo@1"
-steps = ["transform/skinned-html-to-foo@1"]
-
-[implementations.skinned-direct]
-revision = "1"
-formula = "formula/skinned-formula@1"
-steps = ["transform/skinned-to-html@1", "implementation/skinned-nested@1"]
-
-[implementations.skinned-whole]
-revision = "1"
-formula = "formula/skinned-formula@1"
-steps = ["transform/skinned-whole@1"]
 """
 )
 
@@ -255,6 +243,8 @@ output = "format/foo@1"
 provider = "provider/demo@1"
 capability = "convert"
 required_bindings = ["bar"]
+guarantees = ["keeps-values"]
+modes = [{{ transport = "in-process", requirements = ["requirement/direct-python@1"] }}]
 
 [transforms.bar-to-html]
 revision = "1"
@@ -263,6 +253,7 @@ output = "format/foo-html@1"
 provider = "provider/demo@1"
 capability = "convert"
 required_bindings = ["bar"]
+guarantees = ["keeps-values"]
 
 [transforms.render-html]
 revision = "1"
@@ -270,6 +261,7 @@ input = "format/foo-html@1"
 output = "format/foo@1"
 provider = "provider/demo@1"
 capability = "render"
+guarantees = ["keeps-layout"]
 
 [requirements.bundle-data]
 revision = "1"
@@ -321,34 +313,15 @@ input = "format/bar-xml@1"
 output = "format/foo@1"
 required_bindings = ["bar"]
 
-[implementations.bundle-direct]
+[formulas.duplicate-resources]
 revision = "1"
-formula = "formula/bundle-formula@1"
-steps = ["transform/direct@1"]
-guarantees = ["keeps-values"]
-modes = [{{ transport = "in-process", requirements = ["requirement/direct-python@1"] }}]
+input = "format/bar-xml@1"
+output = "format/foo@1"
 
-[implementations.bundle-parent]
-revision = "1"
-formula = "formula/bundle-formula@1"
-steps = ["transform/bar-to-html@1", "implementation/bundle-renderer@1"]
-guarantees = ["keeps-values"]
+[formulas.duplicate-resources.resources]
+first = "resource/shared-a@1"
+second = "resource/shared-b@1"
 
-[implementations.bundle-renderer]
-revision = "1"
-formula = "formula/renderer-formula@1"
-steps = ["transform/render-html@1"]
-guarantees = ["keeps-layout"]
-
-[implementations.local-direct]
-revision = "1"
-formula = "formula/local-formula@1"
-steps = ["transform/direct@1"]
-
-[implementations.empty-direct]
-revision = "1"
-formula = "formula/empty-formula@1"
-steps = ["transform/direct@1"]
 '''
 
 
@@ -472,7 +445,9 @@ def resealed(tmp_path, bundle, name, mutate_index=None, mutate_members=None, raw
 def build_valid(tmp_path, catalog, store):
     seed(catalog, store)
     destination = tmp_path / "valid.tar.zst"
-    index = build_bundle(resolved_formula(catalog), store, destination, catalog=catalog)
+    index = build_bundle(
+        resolved_formula(catalog), store, destination, catalog=catalog, transforms=(DIRECT,)
+    )
     return destination, index
 
 
@@ -497,19 +472,20 @@ def assert_sentinel_usable(catalog, store):
 def test_build_bundle_fixed_order_canonical_index_and_determinism(tmp_path, catalog, store):
     seed(catalog, store)
     resolved = resolved_formula(catalog)
-    closure = formula_closure(resolved)
+    closure = formula_closure(resolved, transforms=(DIRECT,))
     assert isinstance(closure, FormulaClosure)
     assert [str(record.id) for record in closure.records] == [str(r.id) for r in closure.records]
     assert [str(record.id) for record in closure.resources] == ALL_RESOURCE_IDS
     assert FORMULA not in [str(record.id) for record in closure.records]
-    assert DIRECT in [str(record.id) for record in closure.records]
-    assert PARENT in [str(record.id) for record in closure.records]
-    assert RENDERER in [str(record.id) for record in closure.records]
+    record_ids = {str(record.id) for record in closure.records}
+    assert DIRECT in record_ids and BAR_TO_HTML not in record_ids and RENDER_HTML not in record_ids
+    # A formula closure without a selected route never reaches any transform.
+    assert DIRECT not in {str(record.id) for record in formula_closure(resolved).records}
 
     first = tmp_path / "first.tar.zst"
     second = tmp_path / "second.tar.zst"
-    index = build_bundle(resolved, store, first, catalog=catalog)
-    again = build_bundle(resolved, store, second, catalog=catalog)
+    index = build_bundle(resolved, store, first, catalog=catalog, transforms=(DIRECT,))
+    again = build_bundle(resolved, store, second, catalog=catalog, transforms=(DIRECT,))
     assert index == again
     assert first.read_bytes() == second.read_bytes()
 
@@ -555,8 +531,8 @@ def test_build_bundle_fixed_order_canonical_index_and_determinism(tmp_path, cata
     assert zip_resource.license == "Apache-2.0"
     assert zip_resource.source_url == URLS["zip-schema"]
     shared = [item for item in index.resources if item.digest == shared_digest]
-    assert [item.resource_id for item in shared] == [SHARED_A, SHARED_B]
-    assert len({item.member for item in shared}) == 1
+    assert [item.resource_id for item in shared] == [SHARED_A]
+    assert shared[0].member == f"objects/{shared_digest}"
     assert index.licenses == (BundleLicense(ZIP_ID, license_member, "Apache-2.0"),)
 
     contents = {info.name: data for info, data in members}
@@ -574,39 +550,43 @@ def test_build_bundle_fixed_order_canonical_index_and_determinism(tmp_path, cata
         + "resources:\n"
         + f"  {PROFILE_XSD_ID}  NOASSERTION  {URLS['profile-xsd']}\n"
         + f"  {SHARED_A}  MIT  {URLS['shared-a']}\n"
-        + f"  {SHARED_B}  NOASSERTION  {URLS['shared-b']}\n"
         + f"  {ZIP_ID}  Apache-2.0  {URLS['zip-schema']}\n"
     )
     assert notice == expected_notice
     assert index.notice == "NOTICE"
 
 
-def test_formula_closure_selects_implementations_and_rejects_misuse(catalog):
+def test_formula_closure_selects_exact_route_and_rejects_misuse(catalog):
     resolved = resolved_formula(catalog)
     for selection in (
-        DIRECT,
-        CatalogRef.parse(DIRECT),
-        CatalogId.parse(DIRECT),
-        catalog.get(DIRECT),
+        (DIRECT,),
+        (CatalogRef.parse(DIRECT),),
+        (CatalogId.parse(DIRECT),),
+        (catalog.get(DIRECT),),
     ):
-        closure = formula_closure(resolved, selection)  # type: ignore[arg-type]
+        closure = formula_closure(resolved, transforms=selection)
         ids = [str(record.id) for record in closure.resources]
-        assert SHARED_B not in ids  # the nested renderer's style is out of scope
+        assert SHARED_B not in ids
         assert SHARED_A in ids and ZIP_ID in ids
+        assert DIRECT in {str(record.id) for record in closure.records}
     direct_record = catalog.get(DIRECT)
-    assert isinstance(direct_record, ImplementationRecord)
+    assert direct_record is not None
     with pytest.raises(TypeError, match="ResolvedFormula"):
         formula_closure(object())  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="implementation"):
-        formula_closure(resolved, 1)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="not the catalog"):
-        formula_closure(resolved, replace(direct_record))
-    with pytest.raises(ValueError, match="not an implementation"):
-        formula_closure(resolved, FORMULA)
-    with pytest.raises(ValueError, match="outside formula"):
-        formula_closure(resolved, ref("implementation", "local-direct"))
+    with pytest.raises(TypeError, match="transforms"):
+        formula_closure(resolved, transforms=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="transforms"):
+        formula_closure(resolved, transforms=DIRECT)
     with pytest.raises(KeyError):
-        formula_closure(resolved, ref("implementation", "missing"))
+        formula_closure(resolved, transforms=(replace(direct_record),))
+    with pytest.raises(CatalogDefinitionError, match="transform records"):
+        formula_closure(resolved, transforms=(FORMULA,))
+    with pytest.raises(CatalogDefinitionError, match="does not connect"):
+        formula_closure(resolved, transforms=(RENDER_HTML, BAR_TO_HTML))
+    with pytest.raises(CatalogDefinitionError, match="does not connect"):
+        formula_closure(resolved, transforms=(RENDER_HTML,))
+    with pytest.raises(KeyError):
+        formula_closure(resolved, transforms=(ref("transform", "missing"),))
     with pytest.raises(TypeError, match="catalog must be a Catalog"):
         formula_closure(resolved, catalog=object())  # type: ignore[arg-type]
     orphan = object.__new__(ResolvedFormula)
@@ -665,7 +645,11 @@ def test_build_bundle_includes_package_backed_resources(tmp_path, store, monkeyp
     catalog = Catalog.load([_Source()])
     destination = tmp_path / "pkg.tar.zst"
     index = build_bundle(
-        resolved_formula(catalog, LOCAL_FORMULA), store, destination, catalog=catalog
+        resolved_formula(catalog, LOCAL_FORMULA),
+        store,
+        destination,
+        catalog=catalog,
+        transforms=(DIRECT,),
     )
     # The full declared closure is bundled: the package-backed schema is
     # verified from its package read and recorded with a null source URL.
@@ -674,7 +658,7 @@ def test_build_bundle_includes_package_backed_resources(tmp_path, store, monkeyp
     assert destination.is_file()
 
     fresh = VerifiedResourceStore(ResourceCache(tmp_path / "fresh"))
-    lock = CatalogLock.create(catalog, LOCAL_FORMULA)
+    lock = CatalogLock.create(catalog, LOCAL_FORMULA, transforms=(DIRECT,))
     report = import_bundle(destination, catalog=catalog, store=fresh, lock=lock)
     assert report.resources == (LOCAL_ID,)
     assert report.imported == ()
@@ -693,6 +677,8 @@ def test_build_bundle_rejects_wrong_types_and_write_failures(tmp_path, catalog, 
         build_bundle(resolved, store, destination, catalog=object())  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="destination must be a path"):
         build_bundle(resolved, store, 1, catalog=catalog)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="transforms"):
+        build_bundle(resolved, store, destination, catalog=catalog, transforms=DIRECT)
 
     class BytesPath:
         def __fspath__(self):
@@ -703,7 +689,7 @@ def test_build_bundle_rejects_wrong_types_and_write_failures(tmp_path, catalog, 
 
     fake_formula = replace(resolved.formula, provenance=None)
     orphan = object.__new__(ResolvedFormula)
-    for name in ("profile", "resources", "requirements", "implementations", "_nodes", "_catalog"):
+    for name in ("profile", "resources", "requirements", "_catalog"):
         object.__setattr__(orphan, name, getattr(resolved, name))
     object.__setattr__(orphan, "formula", fake_formula)
     with pytest.raises(BundleError, match="no manifest provenance"):
@@ -748,7 +734,7 @@ def test_build_empty_formula_bundle(tmp_path, catalog, store):
     assert report.resources == () and report.imported == () and report.existing == ()
 
 
-def test_build_bundle_selects_one_implementation(tmp_path, store):
+def test_build_bundle_selects_one_route_and_rejects_unrelated_routes(tmp_path, store):
     path = tmp_path / "skinned.toml"
     path.write_text(manifest_text() + SKINS, encoding="utf-8")
     catalog = Catalog.load([FileCatalogSource(path)])
@@ -757,15 +743,13 @@ def test_build_bundle_selects_one_implementation(tmp_path, store):
         assert isinstance(record, ResourceRecord)
         store.put(record, ResourceData(url, data), provenance=record.provenance)
     resolved = resolve_formula(catalog, SKINNED)
-    selected = CatalogLock.create(catalog, SKINNED, implementation=SKINNED_DIRECT)
+    selected = CatalogLock.create(catalog, SKINNED, transforms=SKINNED_ROUTE)
     destination = tmp_path / "selected.tar.zst"
 
-    index = build_bundle(
-        resolved, store, destination, catalog=catalog, implementation=SKINNED_DIRECT
-    )
+    index = build_bundle(resolved, store, destination, catalog=catalog, transforms=SKINNED_ROUTE)
 
-    # The bundle carries exactly what the selected closure reaches.
-    closure = formula_closure(resolved, SKINNED_DIRECT)
+    # The bundle carries exactly what the selected route closure reaches.
+    closure = formula_closure(resolved, transforms=SKINNED_ROUTE)
     assert (
         [item.resource_id for item in index.resources]
         == [str(record.id) for record in closure.resources]
@@ -778,13 +762,19 @@ def test_build_bundle_selects_one_implementation(tmp_path, store):
     # The selection stays in the lock: bundle format version 1 gains no field.
     document = json.loads(members["bundle.json"])
     assert document["version"] == 1
-    assert "implementation" not in document and SKINNED_DIRECT not in document["records"]
-    assert tuple(document["records"]) == tuple(json.loads(selected.to_json())["records"])
+    assert "implementation" not in document
+    assert tuple(document["records"]) == tuple(
+        json.loads(selected.to_json())["records"]["dependencies"]
+    )
 
-    # The same selection is deterministic and accepts the catalog's own record.
+    # The same selection is deterministic and accepts the catalog's own records.
     repeated = tmp_path / "repeated.tar.zst"
     again = build_bundle(
-        resolved, store, repeated, catalog=catalog, implementation=catalog.get(SKINNED_DIRECT)
+        resolved,
+        store,
+        repeated,
+        catalog=catalog,
+        transforms=(catalog.get(SKINNED_EDGE_ONE), catalog.get(SKINNED_EDGE_TWO)),
     )
     assert again == index
     assert repeated.read_bytes() == destination.read_bytes()
@@ -803,24 +793,41 @@ def test_build_bundle_selects_one_implementation(tmp_path, store):
     assert isinstance(alternative, ResourceRecord)
     assert fresh.cached(alternative, authorize=allow) is None
 
-    # A bundle of the whole formula carries what the selected lock does not
-    # record: here the selection itself, which the lock keeps in its own field.
+    # A bundle with no selected route omits the selected route's assets.
     whole = tmp_path / "whole.tar.zst"
     build_bundle(resolved, store, whole, catalog=catalog)
-    with pytest.raises(BundleError) as caught:
+    with pytest.raises(BundleError, match="does not carry locked resource"):
         import_bundle(
             whole,
             catalog=catalog,
             store=VerifiedResourceStore(ResourceCache(tmp_path / "whole-cache")),
             lock=selected,
         )
-    assert str(caught.value) == f"lock does not record bundle record {SKINNED_DIRECT}"
-    # An implementation of another formula does not select this one.
-    with pytest.raises(ValueError, match="outside formula"):
+    # An edge of another formula does not form a route for this formula.
+    with pytest.raises(CatalogDefinitionError, match=r"does not connect|end at"):
         build_bundle(
-            resolved, store, tmp_path / "absent.tar.zst", catalog=catalog, implementation=PARENT
+            resolved,
+            store,
+            tmp_path / "absent.tar.zst",
+            catalog=catalog,
+            transforms=(BAR_TO_HTML,),
         )
     assert not (tmp_path / "absent.tar.zst").exists()
+
+
+def test_build_bundle_deduplicates_identical_resource_objects(tmp_path, catalog, store):
+    seed(catalog, store)
+    destination = tmp_path / "duplicates.tar.zst"
+    resolved = resolved_formula(catalog, ref("formula", "duplicate-resources"))
+    index = build_bundle(resolved, store, destination, catalog=catalog)
+    assert [item.resource_id for item in index.resources] == sorted([SHARED_A, SHARED_B])
+    assert len({item.member for item in index.resources}) == 1
+    members = members_by_name(destination)
+    assert set(members) == {
+        "bundle.json",
+        "NOTICE",
+        f"objects/{sha256(SHARED_CSS).hexdigest()}",
+    }
 
 
 # -- import --------------------------------------------------------------------
@@ -834,8 +841,8 @@ def test_import_round_trip_offline_includes_and_repeat(tmp_path, catalog, store)
     assert report.formula == FORMULA
     assert report.records == index.records
     assert report.resources == tuple(ALL_RESOURCE_IDS)
-    assert report.imported == (PROFILE_XSD_ID, SHARED_A, ZIP_ID)
-    assert report.existing == (SHARED_B,)
+    assert report.imported == tuple(ALL_RESOURCE_IDS)
+    assert report.existing == ()
     assert report.index_digest == sha256(members_by_name(bundle)["bundle.json"]).hexdigest()
     assert report.notice.startswith("pyxsd catalog bundle\nformula: " + FORMULA)
 
@@ -843,7 +850,6 @@ def test_import_round_trip_offline_includes_and_repeat(tmp_path, catalog, store)
         ZIP_ID: MAIN_XSD,
         PROFILE_XSD_ID: PROFILE_XSD,
         SHARED_A: SHARED_CSS,
-        SHARED_B: SHARED_CSS,
     }
     for resource_id, expected in expected_selected.items():
         record = catalog.get(resource_id)
@@ -1272,7 +1278,7 @@ def test_bundle_error_accepts_optional_remediation():
 
 def test_import_lock_match_and_mismatches(tmp_path, catalog, store):
     bundle, _ = build_valid(tmp_path, catalog, store)
-    matching = CatalogLock.create(catalog, FORMULA)
+    matching = CatalogLock.create(catalog, FORMULA, transforms=(DIRECT,))
     fresh = VerifiedResourceStore(ResourceCache(tmp_path / "matching"))
     report = import_bundle(bundle, catalog=catalog, store=fresh, lock=matching)
     assert report.resources == tuple(ALL_RESOURCE_IDS)
@@ -1285,11 +1291,13 @@ def test_import_lock_match_and_mismatches(tmp_path, catalog, store):
     cases = [
         tampered_lock(lambda doc: doc["resources"][ZIP_ID].update(sha256="0" * 64)),
         tampered_lock(lambda doc: doc["resources"].pop(ZIP_ID)),
-        tampered_lock(lambda doc: doc.update(records=doc["records"][1:])),
-        tampered_lock(lambda doc: doc["resource_refs"].update(stylesheet=LOCAL_ID)),
+        tampered_lock(
+            lambda doc: doc["records"].update(dependencies=doc["records"]["dependencies"][1:])
+        ),
+        tampered_lock(lambda doc: doc["records"]["resource_refs"].update(stylesheet=LOCAL_ID)),
         CatalogLock.create(catalog, PROFILE_ID),
-        CatalogLock.create(catalog, LOCAL_FORMULA),
-        CatalogLock.create(catalog, FORMULA, implementation=DIRECT),
+        CatalogLock.create(catalog, LOCAL_FORMULA, transforms=(DIRECT,)),
+        CatalogLock.create(catalog, FORMULA, transforms=(BAR_TO_HTML, RENDER_HTML)),
     ]
     for number, lock in enumerate(cases):
         fresh = VerifiedResourceStore(ResourceCache(tmp_path / f"lock-{number}"))

@@ -536,7 +536,7 @@ def test_install_downloads_exact_asset_and_matches_direct_import(
         "catalog:demo/resource/shared-a@1",
         ZIP_ID,
     )
-    assert report.existing == ("catalog:demo/resource/shared-b@1",)
+    assert report.existing == ()
 
     direct_path = tmp_path / "direct.tar.zst"
     direct_path.write_bytes(bundle)
@@ -948,7 +948,7 @@ def test_cli_install_json_and_text(tmp_path, catalog, store, monkeypatch, capsys
         "catalog:demo/resource/shared-a@1",
         ZIP_ID,
     }
-    assert payload["existing"] == ["catalog:demo/resource/shared-b@1"]
+    assert payload["existing"] == []
     assert network_calls == [True]
     assert transport.requests == [RELEASE_URL]
     assert sorted(path.name for path in (cache / "objects" / "sha256").iterdir())
@@ -961,7 +961,7 @@ def test_cli_install_json_and_text(tmp_path, catalog, store, monkeypatch, capsys
     out = capsys.readouterr().out
     assert f"installed bundle: {FORMULA}" in out
     assert f"imported {ZIP_ID}" in out
-    assert "existing catalog:demo/resource/shared-b@1" in out
+    assert "existing " not in out
     assert transport.requests == [RELEASE_URL, RELEASE_URL]
 
     code = run_cli(

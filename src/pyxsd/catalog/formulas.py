@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import cast
@@ -158,6 +158,76 @@ def resolve_formula(catalog: Catalog, formula: _FormulaSelection) -> ResolvedFor
     object.__setattr__(result, "requirements", MappingProxyType(dict(sorted(requirements.items()))))
     object.__setattr__(result, "_catalog", catalog)
     return result
+
+
+_TransformSelection = str | CatalogRef | CatalogId | TransformRecord
+
+
+def _route_transform(catalog: Catalog, selection: object) -> TransformRecord:
+    """Resolve one selected route transform from the catalog."""
+    if isinstance(selection, TransformRecord):
+        if catalog.get(selection.id) is not selection:
+            raise KeyError(str(selection.id))
+        return selection
+    if isinstance(selection, CatalogRef):
+        record = _target(catalog, selection)
+    elif isinstance(selection, (str, CatalogId)):
+        record = catalog.get(selection)
+    else:
+        raise TypeError("route transforms must be transform records, references, or canonical IDs")
+    if not isinstance(record, TransformRecord):
+        raise CatalogDefinitionError(
+            f"route transforms must be transform records; {record.id} is a {record.id.kind.value}"
+        )
+    return record
+
+
+def _route_transforms(
+    catalog: Catalog, formula: FormulaRecord, transforms: Iterable[object]
+) -> tuple[TransformRecord, ...]:
+    """Resolve and validate one exact ordered route for ``formula``.
+
+    Every transform must exist in ``catalog`` as a transform record, the
+    edges must connect the formula's input format to its output format in
+    order, and their union must supply every formula guarantee. The sequence
+    is never rediscovered or widened to another route.
+
+    :raises TypeError: ``transforms`` is a text buffer or mapping, or an item
+        has an unsupported type.
+    :raises KeyError: A selected transform record is absent or is a copy.
+    :raises CatalogIdentityError: A reference is malformed.
+    :raises CatalogDefinitionError: An edge has the wrong kind, is out of
+        order, does not connect the formula ports, or misses a guarantee.
+    """
+    if isinstance(transforms, (str, bytes, bytearray, Mapping)):
+        raise TypeError("transforms must be an iterable of transform selections")
+    try:
+        items = tuple(transforms)
+    except TypeError as exc:
+        raise TypeError("transforms must be an iterable of transform selections") from exc
+    selected = tuple(_route_transform(catalog, item) for item in items)
+    current, target = _ports(catalog, formula)
+    guaranteed: set[str] = set()
+    for record in selected:
+        input_format = _target(catalog, record.input).id
+        output_format = _target(catalog, record.output).id
+        if input_format != current:
+            raise CatalogDefinitionError(
+                f"transform {record.id} input format {input_format} does not connect to {current}"
+            )
+        current = output_format
+        guaranteed.update(record.guarantees)
+    if selected and current != target:
+        raise CatalogDefinitionError(
+            f"route transforms end at {current}, not at formula output {target}"
+        )
+    if selected:
+        missing = sorted(set(formula.guarantees) - guaranteed)
+        if missing:
+            raise CatalogDefinitionError(
+                "route does not provide required formula guarantees: " + ", ".join(missing)
+            )
+    return selected
 
 
 def _profile_dependencies(catalog: Catalog, profile: ProfileRecord) -> Iterator[CatalogRecord]:
@@ -433,14 +503,16 @@ def _closure(
     *,
     extension_policy: _PolicyInput = None,
     extensions: tuple[ResolvedExtensions, ...] | None = None,
+    transforms: tuple[TransformRecord, ...] = (),
 ) -> _Closure:
     """Collect the records and content a formula selection depends on.
 
-    Records are the formula's ports and profile, its named resources, and
-    declared requirements. Follow profile actions and bundle requirements to
-    their declared dependencies. Resources are the content those records
-    name: formula resources, data requirements, profile schemas, and the
-    resources a transform declares or its settings pin. Nothing is read or
+    Records are the formula's ports and profile, its named resources, its
+    declared requirements, and the selected route transforms. Follow profile
+    actions and bundle requirements to their declared dependencies. Resources
+    are the content those records name: formula resources, data requirements,
+    profile schemas, and the resources a selected transform declares or its
+    settings pin. Unselected transforms are never reached. Nothing is read or
     probed or routed.
     """
     selections: tuple[CatalogRecord, ...] = (resolved.formula,)
@@ -448,6 +520,7 @@ def _closure(
         extensions = _closure_extensions(catalog, resolved, extension_policy)
     pending: list[CatalogRecord] = [
         resolved.formula,
+        *transforms,
         *_extension_requirements(catalog, extensions),
     ]
     seen: set[CatalogId] = set()
@@ -490,6 +563,7 @@ def formula_closure(
     *,
     catalog: Catalog | None = None,
     extension_policy: _PolicyInput = None,
+    transforms: Iterable[object] = (),
 ) -> FormulaClosure:
     """Return the declared records and content resources of a formula selection.
 
@@ -497,9 +571,14 @@ def formula_closure(
     catalog that resolved ``formula`` is used. ``extension_policy`` narrows or
     selects the catalog extension behavior for each validation action. Only
     effective collections contribute setup and content dependencies.
+    ``transforms`` is the exact ordered route selected for the formula; only
+    its edges and their dependencies join the closure.
 
-    :raises TypeError: ``formula`` is not a :class:`ResolvedFormula`, or no
-        catalog is available or it is not a :class:`Catalog`.
+    :raises TypeError: ``formula`` is not a :class:`ResolvedFormula`, no
+        catalog is available or it is not a :class:`Catalog`, or
+        ``transforms`` is not an iterable of transform selections.
+    :raises CatalogDefinitionError: The selected transform sequence does not
+        connect the formula ports or misses a formula guarantee.
     """
     if not isinstance(formula, ResolvedFormula):
         raise TypeError("formula must be a ResolvedFormula")
@@ -509,5 +588,6 @@ def formula_closure(
         raise TypeError("formula_closure requires a catalog; pass one or resolve the formula first")
     if not isinstance(catalog, Catalog):
         raise TypeError("catalog must be a Catalog")
-    closure = _closure(catalog, formula, extension_policy=extension_policy)
+    selected = _route_transforms(catalog, formula.formula, transforms)
+    closure = _closure(catalog, formula, extension_policy=extension_policy, transforms=selected)
     return FormulaClosure(closure.records, closure.resources)
