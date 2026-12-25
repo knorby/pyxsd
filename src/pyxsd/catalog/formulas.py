@@ -188,16 +188,18 @@ def _route_transforms(
     """Resolve and validate one exact ordered route for ``formula``.
 
     Every transform must exist in ``catalog`` as a transform record, the
-    edges must connect the formula's input format to its output format in
-    order, and their union must supply every formula guarantee. The sequence
-    is never rediscovered or widened to another route.
+    edges must form a simple cycle-free path from the formula's input format
+    to its output format in order, and their union must supply every formula
+    guarantee. Repeated transform IDs and revisited formats fail closed. The
+    sequence is never rediscovered or widened to another route.
 
     :raises TypeError: ``transforms`` is a text buffer or mapping, or an item
         has an unsupported type.
     :raises KeyError: A selected transform record is absent or is a copy.
     :raises CatalogIdentityError: A reference is malformed.
     :raises CatalogDefinitionError: An edge has the wrong kind, is out of
-        order, does not connect the formula ports, or misses a guarantee.
+        order, repeats a transform or format, does not connect the formula
+        ports, or misses a guarantee.
     """
     if isinstance(transforms, (str, bytes, bytearray, Mapping)):
         raise TypeError("transforms must be an iterable of transform selections")
@@ -206,7 +208,13 @@ def _route_transforms(
     except TypeError as exc:
         raise TypeError("transforms must be an iterable of transform selections") from exc
     selected = tuple(_route_transform(catalog, item) for item in items)
+    seen_transforms: set[CatalogId] = set()
+    for record in selected:
+        if record.id in seen_transforms:
+            raise CatalogDefinitionError(f"route repeats transform {record.id}")
+        seen_transforms.add(record.id)
     current, target = _ports(catalog, formula)
+    visited = {current}
     guaranteed: set[str] = set()
     for record in selected:
         input_format = _target(catalog, record.input).id
@@ -215,6 +223,11 @@ def _route_transforms(
             raise CatalogDefinitionError(
                 f"transform {record.id} input format {input_format} does not connect to {current}"
             )
+        if output_format in visited:
+            raise CatalogDefinitionError(
+                f"route revisits format {output_format} after transform {record.id}"
+            )
+        visited.add(output_format)
         current = output_format
         guaranteed.update(record.guarantees)
     if selected and current != target:

@@ -5,12 +5,6 @@ import tomllib
 from hashlib import sha256
 
 import pytest
-from tests.catalog.test_extension_inventory import (
-    BASE_TABLES,
-    DIGEST,
-    collection_entry,
-    envelope_toml,
-)
 
 from pyxsd import ExtensionPolicy, Extensions, operation, validation_rule
 from pyxsd.catalog import (
@@ -32,6 +26,7 @@ from pyxsd.catalog.formulas import formula_closure
 from pyxsd.catalog.records import ResourceRecord
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData
+from pyxsd.schemaless.toml_values import encode_toml
 
 FORMULA = "catalog:demo/formula/f@1"
 PROFILE = "catalog:demo/profile/p@1"
@@ -40,9 +35,6 @@ OTHER_TARGET = "catalog:demo/schema/other@1"
 KEY = "demo:svg@1"
 OTHER_KEY = "demo:other@1"
 TRANSFORM = "catalog:demo/transform/t@1"
-FIRST = TRANSFORM
-SECOND = TRANSFORM
-CHILD = TRANSFORM
 SECOND_KEY = "demo:alternate@1"
 DATA = "catalog:demo/resource/extension-data@1"
 REQUIREMENT = "catalog:demo/requirement/extension-data@1"
@@ -99,10 +91,105 @@ def action_selection(owner, action, keys, **policy):
     return {"owner": owner, "action": action, "policy": {"collections": list(keys), **policy}}
 
 
-BASE = (
-    BASE_TABLES[: BASE_TABLES.index("[implementations.i]")]
-    + BASE_TABLES[BASE_TABLES.index("[requirements.req1]") :]
-)
+DIGEST = "a" * 64
+
+
+def envelope_toml(namespace: str = "demo", *, payload: dict | None = None) -> str:
+    root: dict = {
+        "catalog_version": 1,
+        "manifest_id": f"{namespace}/manifest",
+        "namespace": namespace,
+        "manifest_revision": "1",
+    }
+    if payload is not None:
+        root["extensions"] = {"pyxsd.bindings.v1": payload}
+    return encode_toml(root)
+
+
+def collection_entry(**overrides) -> dict:
+    entry = {
+        "name": "svg",
+        "revision": "1",
+        "target": "schema/s@1",
+        "binding": "xsd",
+        "supplier": "demo-dist",
+        "implementation_revision": "1.2",
+        "inventory": {"operations": []},
+    }
+    entry.update(overrides)
+    return entry
+
+
+BASE = f'''[resources.r]
+revision = "1"
+path = "schema.xsd"
+sha256 = "{DIGEST}"
+media_type = "text/xml"
+
+[schemas.s]
+revision = "1"
+language = "xsd"
+resource = "resource/r@1"
+
+[schemas.other]
+revision = "1"
+language = "xsd"
+resource = "resource/r@1"
+
+[formats.data]
+revision = "1"
+representation = "xdm-map"
+
+[formats.result]
+revision = "1"
+representation = "xdm-document"
+
+[profiles.p]
+revision = "1"
+source_format = "format/data@1"
+actions = [
+  {{ id = "check", kind = "validate", schema = "schema/s@1" }},
+  {{ id = "other-check", kind = "validate", schema = "schema/other@1" }},
+  {{ id = "bind-doc", kind = "bind", from = "check", name = "doc" }},
+  {{ id = "grp", kind = "group", actions = [{{ id = "inner", kind = "validate", schema = "schema/other@1" }}] }},
+  {{ id = "gate", kind = "gate", require = ["check"] }},
+]
+bindings = ["doc"]
+
+[formulas.f]
+revision = "1"
+input = "format/data@1"
+output = "format/result@1"
+
+[transforms.t]
+revision = "1"
+input = "format/data@1"
+output = "format/result@1"
+provider = "provider/p@1"
+capability = "convert"
+
+[providers.p]
+revision = "1"
+kind = "python"
+distribution = "demo"
+entry_point = "demo:p"
+capabilities = ["convert"]
+requirements = [{{ kind = "python", distribution = "demo" }}]
+
+[requirements.req1]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = {{ distribution = "demo", extra = "x" }}
+setup = {{ summary = "Install extra" }}
+
+[requirements.req2]
+revision = "1"
+layer = "python"
+kind = "extra"
+requires = {{ distribution = "demo", extra = "y" }}
+setup = {{ summary = "Install other extra" }}
+'''
 
 
 def manifest_text(payload: dict | None = None, *, namespace: str = "demo") -> str:

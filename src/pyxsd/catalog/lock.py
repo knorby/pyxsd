@@ -936,10 +936,10 @@ class CatalogLock:
         If resources are locked, ``policy`` must belong to ``catalog``. Each
         read is a standalone schema read. Policy refusals, unavailable
         resources and content verification errors propagate unchanged. A
-        version-1 lock resolves its profile; a formula lock resolves its
-        formula without probing any installed tool. ``extension_policy`` must
-        reproduce the extension evidence recorded
-        by the lock; it never grants supplier execution.
+        profile lock resolves its profile; a formula lock resolves its formula
+        and pinned transforms without probing any installed tool.
+        ``extension_policy`` must reproduce the extension evidence recorded by
+        the lock; it never grants supplier execution.
 
         :raises CatalogLockError: The lock or a read member digest does not match.
         :raises TypeError: An argument has an unsupported type.

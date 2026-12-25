@@ -37,7 +37,9 @@ from pyxsd.catalog import (
     ResourceUnavailable,
     ResourceVerificationError,
     VerifiedResourceStore,
+    resolve_formula,
 )
+from pyxsd.catalog.formulas import formula_closure
 from pyxsd.catalog.lock import CatalogLock, LockChange, LockedResolution, LockUpdate, select_lock
 from pyxsd.catalog.resources import ResolvedResource
 from pyxsd.remote import RemoteResourcePolicy
@@ -1086,7 +1088,7 @@ def test_manifest_of_a_locked_resource_contributes_even_without_aliases(tmp_path
     base = MANIFEST[:start] + MANIFEST[end:]
     resource = ManifestOffer(
         HEADER + MANIFEST[start:end],
-        "installed:data-dist:archive:resources.toml",
+        "installed:data-dist:archive:demo/lock",
         distribution="data-dist",
         entry_point="archive",
         manifest_path="resources.toml",
@@ -1095,15 +1097,16 @@ def test_manifest_of_a_locked_resource_contributes_even_without_aliases(tmp_path
     _, member = _fetch(catalog, _store(tmp_path / "store"))
     lock = CatalogLock.create(catalog, PROFILE, resources=[member])
     assert set(json.loads(lock.to_json())["manifests"]) == {"lock.toml", resource.source_id}
+    assert CatalogLock.from_json(lock.to_json()).verify(catalog) == ()
     renamed = replace(
         resource,
-        source_id="installed:renamed-dist:archive:resources.toml",
+        source_id="installed:renamed-dist:archive:demo/lock",
         distribution="renamed-dist",
     )
     _assert_mismatch(
         lock,
         _catalog(base, extra=(renamed,)),
-        f"/manifests/{resource.source_id}",
+        _escaped("manifests", resource.source_id),
         resource.source_id,
         "no longer contributes",
     )
@@ -1915,3 +1918,105 @@ def test_route_lock_resource_refs_and_pins_fail_closed():
             transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO),
             resources=(format_view,),
         )
+
+
+LOOP_FORMULA = "catalog:demo/formula/loop@1"
+LOOP_TRANSFORM = "catalog:demo/transform/loop@1"
+CYCLE_FORMULA = "catalog:demo/formula/cycle@1"
+CYCLE_X_Y = "catalog:demo/transform/x-y@1"
+CYCLE_Y_X = "catalog:demo/transform/y-x@1"
+CYCLE_X_Z = "catalog:demo/transform/x-z@1"
+CYCLE_MANIFEST = (
+    HEADER
+    + b"""
+[formats.x]
+revision = "1"
+representation = "xdm-document"
+
+[formats.y]
+revision = "1"
+representation = "xdm-document"
+
+[formats.z]
+revision = "1"
+representation = "xdm-document"
+
+[providers.route]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert"]
+
+[transforms.loop]
+revision = "1"
+input = "format/x@1"
+output = "format/x@1"
+provider = "provider/route@1"
+capability = "convert"
+
+[transforms.x-y]
+revision = "1"
+input = "format/x@1"
+output = "format/y@1"
+provider = "provider/route@1"
+capability = "convert"
+
+[transforms.y-x]
+revision = "1"
+input = "format/y@1"
+output = "format/x@1"
+provider = "provider/route@1"
+capability = "convert"
+
+[transforms.x-z]
+revision = "1"
+input = "format/x@1"
+output = "format/z@1"
+provider = "provider/route@1"
+capability = "convert"
+
+[formulas.loop]
+revision = "1"
+input = "format/x@1"
+output = "format/x@1"
+
+[formulas.cycle]
+revision = "1"
+input = "format/x@1"
+output = "format/z@1"
+"""
+)
+
+
+def test_route_validation_rejects_duplicate_and_cyclic_transforms():
+    catalog = _catalog(CYCLE_MANIFEST)
+    loop_formula = resolve_formula(catalog, LOOP_FORMULA)
+    with pytest.raises(CatalogDefinitionError, match="repeats transform"):
+        CatalogLock.create(catalog, LOOP_FORMULA, transforms=(LOOP_TRANSFORM, LOOP_TRANSFORM))
+    with pytest.raises(CatalogDefinitionError, match="revisits format"):
+        CatalogLock.create(catalog, LOOP_FORMULA, transforms=(LOOP_TRANSFORM,))
+    with pytest.raises(CatalogDefinitionError, match="repeats transform"):
+        formula_closure(loop_formula, transforms=(LOOP_TRANSFORM, LOOP_TRANSFORM))
+    with pytest.raises(CatalogDefinitionError, match="revisits format"):
+        formula_closure(loop_formula, transforms=(LOOP_TRANSFORM,))
+    cycle_formula = resolve_formula(catalog, CYCLE_FORMULA)
+    cyclic = (CYCLE_X_Y, CYCLE_Y_X, CYCLE_X_Z)
+    with pytest.raises(CatalogDefinitionError, match="revisits format"):
+        CatalogLock.create(catalog, CYCLE_FORMULA, transforms=cyclic)
+    with pytest.raises(CatalogDefinitionError, match="revisits format"):
+        formula_closure(cycle_formula, transforms=cyclic)
+    # A valid simple route round-trips through from_json and rejects cyclic updates.
+    valid = CatalogLock.create(catalog, CYCLE_FORMULA, transforms=(CYCLE_X_Z,))
+    assert CatalogLock.from_json(valid.to_json()).verify(catalog) == ()
+    cyclic_document = json.loads(valid.to_json())
+    cyclic_document["records"]["transforms"] = list(cyclic)
+    cyclic_lock = CatalogLock.from_json(json.dumps(cyclic_document))
+    with pytest.raises(CatalogDefinitionError, match="revisits format"):
+        cyclic_lock.update(catalog)
+    loop_document = json.loads(valid.to_json())
+    loop_document["records"]["formula"] = LOOP_FORMULA
+    loop_document["records"]["transforms"] = [LOOP_TRANSFORM]
+    loop_lock = CatalogLock.from_json(json.dumps(loop_document))
+    with pytest.raises(CatalogDefinitionError, match="revisits format"):
+        loop_lock.update(catalog)
