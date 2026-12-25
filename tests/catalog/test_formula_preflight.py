@@ -2162,3 +2162,134 @@ def test_check_chain_provider_absence_validation_and_trusted_formula_state(tmp_p
     )
     with pytest.raises(TypeError, match="trusted must be a bool"):
         preflight.check(ref("formula", "chain-formula"), trusted=1)
+
+
+def test_check_route_steps_builds_blocked_setup_without_catalog_resolution(tmp_path, store):
+    from pyxsd.catalog.ids import CatalogId
+    from pyxsd.pipeline.routes import RouteStep
+
+    catalog = _write_catalog(tmp_path, CHAIN_SETUP_MANIFEST)
+    preflight = api.FormulaPreflight(catalog, store, platform="linux")
+    requirement = ref("requirement", "missing-service")
+    step = RouteStep(
+        transform_id=CatalogId.parse("catalog:demo/transform/association-0001@1"),
+        provider_id=CatalogId.parse("catalog:demo/provider/provider-demo@1"),
+        input_format=PipelineFormatRef("application/xml", catalog_id="catalog:demo/format/a@1"),
+        output_format=PipelineFormatRef(
+            "application/vnd.demo.b+xml", catalog_id="catalog:demo/format/b@1"
+        ),
+        capability="transform.xslt",
+        fidelity="lossless",
+        requirement_ids=(requirement,),
+    )
+    route_id = "route-" + "a" * 64
+    report = preflight.check_route_steps(
+        route_id,
+        (step,),
+        transports=("in-process",),
+        remediation=(Remediation("Association edge is disabled."),),
+    )
+    assert isinstance(report, api.SetupReport)
+    assert report.formula == route_id
+    assert report.profile is None
+    assert report.candidates == ()
+    assert report.providers == ()
+    assert report.modes == (
+        api.SetupMode(
+            "catalog:demo/transform/association-0001@1",
+            "in-process",
+            "blocked",
+            (requirement,),
+        ),
+    )
+    (route,) = report.routes
+    assert route.id == route_id
+    assert route.state == "blocked"
+    assert route.steps == (
+        preflight_module.SetupRouteStep(
+            "catalog:demo/transform/association-0001@1",
+            "in-process",
+            (requirement,),
+        ),
+    )
+    assert route.intermediate_formats == (
+        "catalog:demo/format/a@1",
+        "catalog:demo/format/b@1",
+    )
+    assert route.instructions == (api.SetupInstruction(None, "Association edge is disabled."),)
+    defaulted = preflight.check_route_steps(route_id, (step,), remediation=())
+    assert defaulted.routes[0].steps[0].transport == "in-process"
+    assert defaulted.routes[0].state == "blocked"
+    second = RouteStep(
+        transform_id=CatalogId.parse("catalog:demo/transform/association-0002@1"),
+        provider_id=CatalogId.parse("catalog:demo/provider/provider-demo@1"),
+        input_format=PipelineFormatRef(
+            "application/vnd.demo.b+xml", catalog_id="catalog:demo/format/b@1"
+        ),
+        output_format=PipelineFormatRef(
+            "application/vnd.demo.c+xml", catalog_id="catalog:demo/format/c@1"
+        ),
+        capability="transform.xslt",
+        fidelity="lossless",
+        requirement_ids=(),
+    )
+    multi = preflight.check_route_steps(
+        route_id,
+        (step, second),
+        transports=("in-process", "cli"),
+        remediation=(Remediation("Multi-step blocked."),),
+    )
+    multi_route = multi.routes[0]
+    assert [item.transform_id for item in multi_route.steps] == [
+        "catalog:demo/transform/association-0001@1",
+        "catalog:demo/transform/association-0002@1",
+    ]
+    assert [item.transport for item in multi_route.steps] == ["in-process", "cli"]
+    assert multi_route.intermediate_formats == (
+        "catalog:demo/format/a@1",
+        "catalog:demo/format/b@1",
+        "catalog:demo/format/c@1",
+    )
+    assert all(mode.state == "blocked" for mode in multi.modes)
+
+
+def test_route_setup_validation_rejects_bad_ids_steps_and_remediation(tmp_path, store):
+    from pyxsd.catalog.ids import CatalogId
+    from pyxsd.pipeline.routes import RouteStep
+
+    catalog = _write_catalog(tmp_path, CHAIN_SETUP_MANIFEST)
+    preflight = api.FormulaPreflight(catalog, store, platform="linux")
+    step = RouteStep(
+        transform_id=CatalogId.parse("catalog:demo/transform/association-0001@1"),
+        provider_id=CatalogId.parse("catalog:demo/provider/provider-demo@1"),
+        input_format=PipelineFormatRef("application/xml", catalog_id="catalog:demo/format/a@1"),
+        output_format=PipelineFormatRef(
+            "application/vnd.demo.b+xml", catalog_id="catalog:demo/format/b@1"
+        ),
+        capability="transform.xslt",
+        fidelity="lossless",
+        requirement_ids=(),
+    )
+    route_id = "route-" + "b" * 64
+    with pytest.raises(TypeError, match="route_id must be a string"):
+        preflight.check_chain((ref("transform", "mixed"),), route_id=7)
+    with pytest.raises(ValueError, match="route_id must not be blank"):
+        preflight.check_chain((ref("transform", "mixed"),), route_id="  ")
+    with pytest.raises(TypeError, match="iterable of Remediation"):
+        preflight.check_chain((ref("transform", "mixed"),), remediation="bad")
+    with pytest.raises(TypeError, match="must contain Remediation"):
+        preflight.check_chain((ref("transform", "mixed"),), remediation=(object(),))
+    with pytest.raises(TypeError, match="route_id must be a string"):
+        preflight.check_route_steps(7, ())
+    with pytest.raises(ValueError, match="route_id must not be blank"):
+        preflight.check_route_steps("", ())
+    with pytest.raises(TypeError, match="iterable of RouteStep"):
+        preflight.check_route_steps(route_id, "bad")
+    with pytest.raises(TypeError, match="must contain RouteStep"):
+        preflight.check_route_steps(route_id, (object(),))
+    with pytest.raises(TypeError, match="transports must be an iterable of strings"):
+        preflight.check_route_steps(route_id, (step,), transports="in-process")
+    with pytest.raises(ValueError, match="one transport for each step"):
+        preflight.check_route_steps(route_id, (step,), transports=("in-process", "cli"))
+    with pytest.raises(TypeError, match="must contain Remediation"):
+        preflight.check_route_steps(route_id, (step,), remediation=(object(),))

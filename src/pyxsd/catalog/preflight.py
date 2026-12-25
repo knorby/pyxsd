@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.settings import CatalogSettings
     from pyxsd.pipeline.errors import Remediation
     from pyxsd.pipeline.providers import ExecutableProviderAdapter
-    from pyxsd.pipeline.routes import RouteCandidate
+    from pyxsd.pipeline.routes import RouteCandidate, RouteStep
     from pyxsd.pipeline.values import FormatRef
     from pyxsd.providers.base import ProviderContext, ProviderProbe
     from pyxsd.providers.registry import ProviderRegistry
@@ -123,6 +123,26 @@ def _validate_optional_text(**fields: object) -> None:
 def _validate_choice(name: str, value: str, choices: Iterable[str]) -> None:
     if not isinstance(value, str) or value not in choices:
         raise TypeError(f"{name} must be one of {', '.join(choices)}")
+
+
+def _route_identity(value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError("route_id must be a string")
+    if not value.strip():
+        raise ValueError("route_id must not be blank")
+    return value
+
+
+def _remediation_items(remediation: Iterable[Remediation]) -> tuple[Remediation, ...]:
+    from pyxsd.pipeline.errors import Remediation as _Remediation
+
+    if isinstance(remediation, (str, bytes, bytearray)):
+        raise TypeError("remediation must be an iterable of Remediation values")
+    items = tuple(remediation)
+    for item in items:
+        if not isinstance(item, _Remediation):
+            raise TypeError("remediation must contain Remediation values")
+    return items
 
 
 def _items(values: Iterable[_T], item_type: type[_T], name: str) -> tuple[_T, ...]:
@@ -575,9 +595,11 @@ class FormulaPreflight:
 
         if type(trusted) is not bool:
             raise TypeError("trusted must be a bool")
+        if route_id is not None:
+            route_id = _route_identity(route_id)
         if isinstance(transforms, (str, bytes, bytearray)):
             raise TypeError("transforms must be an iterable of transform references")
-        remediation_items = tuple(remediation)
+        remediation_items = _remediation_items(remediation)
         records: list[TransformRecord] = []
         for item in transforms:
             if isinstance(item, TransformRecord):
@@ -772,6 +794,75 @@ class FormulaPreflight:
             self._platform,
             tuple(candidates),
             tuple(evidence.report for evidence in ordered_probes),
+            tuple(modes),
+            (route,),
+        )
+
+    def check_route_steps(
+        self,
+        route_id: str,
+        steps: Iterable[RouteStep],
+        *,
+        transports: Iterable[str] | None = None,
+        remediation: Iterable[Remediation] = (),
+    ) -> SetupReport:
+        """Check setup for a blocked route whose steps may be synthetic.
+
+        Catalog-backed chains use :meth:`check_chain`; this helper serves
+        selected association/profile candidates whose synthetic transform
+        edges are not catalog records. It builds one validated blocked
+        :class:`SetupReport` route directly from the selected steps,
+        per-step transports, and display-only remediation without resolving
+        catalog transforms or probing providers. Missing transports default
+        to ``in-process`` for each step.
+
+        :raises TypeError: An argument has an unsupported type.
+        :raises ValueError: ``route_id`` is blank or transports do not match
+            the step count.
+        """
+        from pyxsd.pipeline.routes import RouteStep
+
+        identity = _route_identity(route_id)
+        remediation_items = _remediation_items(remediation)
+        if isinstance(steps, (str, bytes, bytearray)):
+            raise TypeError("steps must be an iterable of RouteStep values")
+        step_items = tuple(steps)
+        for step in step_items:
+            if not isinstance(step, RouteStep):
+                raise TypeError("steps must contain RouteStep values")
+        if transports is None:
+            transport_items = tuple("in-process" for _ in step_items)
+        else:
+            if isinstance(transports, (str, bytes, bytearray)):
+                raise TypeError("transports must be an iterable of strings")
+            transport_items = tuple(transports)
+            if len(transport_items) != len(step_items):
+                raise ValueError("transports must contain one transport for each step")
+        modes: list[SetupMode] = []
+        setup_steps: list[SetupRouteStep] = []
+        formats: list[str] = []
+        for index, (step, transport) in enumerate(zip(step_items, transport_items, strict=True)):
+            requirement_ids = tuple(step.requirement_ids)
+            transform_id = str(step.transform_id)
+            setup_steps.append(SetupRouteStep(transform_id, transport, requirement_ids))
+            modes.append(SetupMode(transform_id, transport, "blocked", requirement_ids))
+            if index == 0:
+                formats.append(_format_name(step.input_format))
+            formats.append(_format_name(step.output_format))
+        instructions = tuple(SetupInstruction(None, item.summary) for item in remediation_items)
+        route = SetupRoute(
+            identity,
+            "blocked",
+            tuple(setup_steps),
+            tuple(formats),
+            tuple(dict.fromkeys(instructions)),
+        )
+        return SetupReport(
+            identity,
+            None,
+            self._platform,
+            (),
+            (),
             tuple(modes),
             (route,),
         )

@@ -2382,3 +2382,107 @@ def test_real_worker_clean_rejects_external_chain_modes_with_setup(tmp_path):
     assert any("cli is unavailable under the resource policy" in command for command in commands)
     assert any("runner is unavailable under the resource policy" in command for command in commands)
     assert list(out_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("document", "hints", "reason"),
+    [
+        (STYLESHEET_PI + VALID, "inspect", "disabled"),
+        (b'<?xml-stylesheet href="#frag" type="text/xsl"?>' + VALID, "document", "fragment-only"),
+    ],
+)
+def test_real_worker_blocked_synthetic_route_reports_route_setup(tmp_path, document, hints, reason):
+    scene = make_scene(tmp_path, document=document)
+    config = make_config(scene, source_format=UBL_ID, target_format=XHTML_ID, hints=hints)
+    routes = direct(make_operation(scene, config, "routes"))["routes"]
+    blocked = [
+        item
+        for item in routes["blocked"]
+        if item["steps"] and item["steps"][0]["transform_id"].endswith("association-0001@1")
+    ]
+    assert blocked
+    route_id = blocked[0]["id"]
+    out_dir = scoped(tmp_path, "synthetic")
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id=route_id,
+                outputs=("result.xml",),
+                output_directory=str(out_dir),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == route_id
+    assert setup["candidates"] == [] and setup["providers"] == []
+    (setup_route,) = setup["routes"]
+    assert setup_route["id"] == route_id
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"][0]["transform_id"].endswith("association-0001@1")
+    assert setup_route["steps"][0]["transport"] == "in-process"
+    assert setup_route["intermediate_formats"]
+    assert any(reason in item["command"].lower() for item in setup_route["instructions"])
+    assert setup["modes"][0]["state"] == "blocked"
+    assert list(out_dir.iterdir()) == []
+
+
+def test_worker_setup_failure_never_masks_route_blocked(tmp_path, monkeypatch):
+    from pyxsd.catalog.preflight import FormulaPreflight
+
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("setup construction failed")
+
+    monkeypatch.setattr(FormulaPreflight, "check_chain", broken)
+    scene = make_scene(tmp_path)
+    config = make_config(scene, source_format=UBL_ID, target_format=PDF_ID)
+    routes = direct(make_operation(scene, config, "routes"))["routes"]
+    (blocked,) = routes["blocked"]
+    out_dir = scoped(tmp_path, "fallback-route")
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id=blocked["id"],
+                outputs=("result.pdf",),
+                output_directory=str(out_dir),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == blocked["id"]
+    (setup_route,) = setup["routes"]
+    assert setup_route["id"] == blocked["id"]
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"][0]["transform_id"] == TO_PDF_ID
+    assert setup_route["instructions"]
+    assert list(out_dir.iterdir()) == []
+
+    chain_out = scoped(tmp_path, "fallback-chain")
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                make_config(scene, source_format=UBL_ID),
+                "run",
+                transform_ids=(TO_PDF_ID,),
+                outputs=("result.pdf",),
+                output_directory=str(chain_out),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == f"transform-chain:{TO_PDF_ID}"
+    (setup_route,) = setup["routes"]
+    assert setup_route["id"] == setup["formula"]
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"] == []
+    assert setup_route["instructions"]
+    assert list(chain_out.iterdir()) == []

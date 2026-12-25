@@ -1055,18 +1055,22 @@ def _align_setup_routes(report: Any, routes: Any) -> Any:
     return replace(report, routes=tuple(aligned))
 
 
-def _formula_setup_payload(
-    scene: _Scene, formula: str, routes: Any, *, trusted: bool = True
-) -> dict[str, JsonValue]:
+def _setup_preflight(scene: _Scene) -> Any:
     from pyxsd.catalog.preflight import FormulaPreflight
 
-    report = FormulaPreflight(
+    return FormulaPreflight(
         scene.catalog,
         scene.store,
         providers=getattr(scene.pipeline, "_providers", None),
         settings=scene.catalog.settings,
         policy=scene.catalog_policy,
-    ).check(
+    )
+
+
+def _formula_setup_payload(
+    scene: _Scene, formula: str, routes: Any, *, trusted: bool = True
+) -> dict[str, JsonValue]:
+    report = _setup_preflight(scene).check(
         formula,
         extension_policy=_extension_policy_input(scene.operation.config),
         trusted=trusted,
@@ -1075,27 +1079,46 @@ def _formula_setup_payload(
     return cast(dict[str, JsonValue], _jsonable(asdict(report)))
 
 
+def _candidate_setup_payload(
+    scene: _Scene,
+    candidate: Any,
+    remediation: Sequence[Any],
+    *,
+    trusted: bool = False,
+) -> dict[str, JsonValue]:
+    from pyxsd.catalog.records import TransformRecord
+
+    preflight = _setup_preflight(scene)
+    records: list[TransformRecord] = []
+    for step in candidate.steps:
+        record = scene.catalog.records.get(step.transform_id)
+        if not isinstance(record, TransformRecord):
+            report = preflight.check_route_steps(
+                candidate.id,
+                candidate.steps,
+                transports=candidate.step_transports,
+                remediation=remediation,
+            )
+            return cast(dict[str, JsonValue], _jsonable(asdict(report)))
+        records.append(record)
+    report = preflight.check_chain(
+        tuple(records),
+        route_id=candidate.id,
+        trusted=trusted,
+        remediation=remediation,
+    )
+    return cast(dict[str, JsonValue], _jsonable(asdict(report)))
+
+
 def _chain_setup_payload(
     scene: _Scene,
     operation: PipelineOperation,
     *,
-    transforms: Iterable[Any] | None = None,
-    route_id: str | None = None,
     trusted: bool = False,
     remediation: Sequence[Any] = (),
 ) -> dict[str, JsonValue]:
-    from pyxsd.catalog.preflight import FormulaPreflight
-
-    selected = tuple(operation.transform_ids) if transforms is None else tuple(transforms)
-    report = FormulaPreflight(
-        scene.catalog,
-        scene.store,
-        providers=getattr(scene.pipeline, "_providers", None),
-        settings=scene.catalog.settings,
-        policy=scene.catalog_policy,
-    ).check_chain(
-        selected,
-        route_id=route_id,
+    report = _setup_preflight(scene).check_chain(
+        tuple(operation.transform_ids),
         trusted=trusted,
         remediation=remediation,
     )
@@ -1255,33 +1278,45 @@ def _run(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[
             error_remediation = (
                 (error.remediation,) if getattr(error, "remediation", None) is not None else ()
             )
-            if formula is not None:
-                from pyxsd.pipeline.routes import RouteSet
+            remediation = tuple(
+                dict.fromkeys(
+                    (*(candidate.remediation if candidate is not None else ()), *error_remediation)
+                )
+            )
+            try:
+                if formula is not None:
+                    from pyxsd.pipeline.routes import RouteSet
 
-                assert candidate is not None
-                blocked_candidate = replace(
-                    candidate,
-                    status="blocked",
-                    remediation=tuple(dict.fromkeys((*candidate.remediation, *error_remediation))),
+                    assert candidate is not None
+                    blocked_candidate = replace(
+                        candidate,
+                        status="blocked",
+                        remediation=remediation,
+                    )
+                    routes = RouteSet((), (blocked_candidate,), 0, 0)
+                    setup = _formula_setup_payload(scene, formula, routes, trusted=trusted)
+                elif candidate is not None:
+                    setup = _candidate_setup_payload(scene, candidate, remediation, trusted=trusted)
+                else:
+                    setup = _chain_setup_payload(
+                        scene,
+                        operation,
+                        trusted=trusted,
+                        remediation=remediation,
+                    )
+            except Exception:
+                fallback_id = (
+                    candidate.id
+                    if candidate is not None
+                    else "transform-chain:" + ",".join(operation.transform_ids)
                 )
-                routes = RouteSet((), (blocked_candidate,), 0, 0)
-                setup = _formula_setup_payload(scene, formula, routes, trusted=trusted)
-            elif candidate is not None:
-                setup = _chain_setup_payload(
-                    scene,
-                    operation,
-                    transforms=tuple(step.transform_id for step in candidate.steps),
-                    route_id=candidate.id,
-                    trusted=trusted,
-                    remediation=(*candidate.remediation, *error_remediation),
+                report = _setup_preflight(scene).check_route_steps(
+                    fallback_id,
+                    candidate.steps if candidate is not None else (),
+                    transports=candidate.step_transports if candidate is not None else None,
+                    remediation=remediation,
                 )
-            else:
-                setup = _chain_setup_payload(
-                    scene,
-                    operation,
-                    trusted=trusted,
-                    remediation=error_remediation,
-                )
+                setup = cast(dict[str, JsonValue], _jsonable(asdict(report)))
             details = {**fault.fault.details, "setup": setup}
             raise ToolError(
                 fault.fault.code,

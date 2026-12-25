@@ -1903,7 +1903,7 @@ def test_pipeline_settings_change_route_identity(tmp_path):
 
 def test_disabled_and_fragment_stylesheet_candidates_retained(tmp_path):
     async def scenario():
-        async with connected(tmp_path) as (client, _services):
+        async with connected(tmp_path) as (client, services):
             workspace = await create_workspace(client)
             await upload_files(client, workspace, base_files(STYLESHEET_PI + VALID))
             _r, disabled = await call(
@@ -1920,6 +1920,34 @@ def test_disabled_and_fragment_stylesheet_candidates_retained(tmp_path):
             assert blocked
             assert blocked[0]["steps"][0]["transform_id"].endswith("association-0001@1")
             assert "disabled" in blocked[0]["remediation"][0]["summary"]
+            before = await services.outputs.list()
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=XHTML_ID,
+                    hints="inspect",
+                    route_id=blocked[0]["id"],
+                    outputs=["result.xml"],
+                ),
+            )
+            assert result.is_error
+            fault = payload["data"]["fault"]
+            assert fault["code"] == "route-blocked"
+            setup = fault["details"]["setup"]
+            assert setup["formula"] == blocked[0]["id"]
+            (setup_route,) = setup["routes"]
+            assert setup_route["id"] == blocked[0]["id"]
+            assert setup_route["state"] == "blocked"
+            assert setup_route["steps"][0]["transform_id"].endswith("association-0001@1")
+            assert setup_route["steps"][0]["transport"] == "in-process"
+            assert any(
+                "disabled" in item["command"].lower() for item in setup_route["instructions"]
+            )
+            assert payload["artifacts"] == []
+            assert await services.outputs.list() == before
 
             fragment_doc = '<?xml-stylesheet href="#frag" type="text/xsl"?>' + VALID
             await upload_files(client, workspace, {"invoice.xml": fragment_doc})
@@ -1940,6 +1968,34 @@ def test_disabled_and_fragment_stylesheet_candidates_retained(tmp_path):
             ]
             assert frag_blocked
             assert "fragment-only" in frag_blocked[0]["remediation"][0]["summary"]
+            before = await services.outputs.list()
+            result, payload = await call(
+                client,
+                "pyxsd_pipeline_run",
+                pipeline_args(
+                    workspace,
+                    source_format=UBL_ID,
+                    target_format=XHTML_ID,
+                    hints="document",
+                    route_id=frag_blocked[0]["id"],
+                    outputs=["result.xml"],
+                ),
+            )
+            assert result.is_error
+            fault = payload["data"]["fault"]
+            assert fault["code"] == "route-blocked"
+            setup = fault["details"]["setup"]
+            assert setup["formula"] == frag_blocked[0]["id"]
+            (setup_route,) = setup["routes"]
+            assert setup_route["id"] == frag_blocked[0]["id"]
+            assert setup_route["state"] == "blocked"
+            assert setup_route["steps"][0]["transform_id"].endswith("association-0001@1")
+            assert setup_route["steps"][0]["transport"] == "in-process"
+            assert any(
+                "fragment-only" in item["command"].lower() for item in setup_route["instructions"]
+            )
+            assert payload["artifacts"] == []
+            assert await services.outputs.list() == before
 
             await upload_files(client, workspace, {"invoice.xml": STYLESHEET_PI + VALID})
             _r, enabled = await call(
